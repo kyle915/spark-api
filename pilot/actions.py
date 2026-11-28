@@ -62,17 +62,24 @@ def parse_brand_insight_id(raw_id: str | int | None) -> int | None:
     return int(val)
 
 
-def eligible_stores_for_insight(insight: BrandInsight) -> list[dict[str, Any]]:
-    """Return eligible canonical stores for a BrandInsight:
-    - `store:<key>` -> that exact store
-    - `chain:<key>` -> all known stores of that chain in this brand workspace
-    - `brand` -> all known stores in this brand workspace."""
-    tenant = insight.tenant
-    scope = insight.scope_key or ""
-
+def build_known_stores_map(tenant: Tenant) -> dict[str, dict[str, Any]]:
+    """Preload canonical store metadata once for a tenant workspace."""
     known_stores: dict[str, dict[str, Any]] = {}
 
-    for v in CanonicalVisit.objects.filter(tenant=tenant).exclude(store_key=""):
+    for v in (
+        CanonicalVisit.objects.filter(tenant=tenant)
+        .exclude(store_key="")
+        .only(
+            "store_key",
+            "store_label",
+            "chain_key",
+            "retailer_id",
+            "address",
+            "market",
+            "city",
+            "state_code",
+        )
+    ):
         known_stores.setdefault(
             v.store_key,
             {
@@ -111,6 +118,22 @@ def eligible_stores_for_insight(insight: BrandInsight) -> list[dict[str, Any]]:
                 },
             )
 
+    return known_stores
+
+
+def eligible_stores_for_insight(
+    insight: BrandInsight,
+    *,
+    known_stores: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Return eligible canonical stores for a BrandInsight:
+    - `store:<key>` -> that exact store
+    - `chain:<key>` -> all known stores of that chain in this brand workspace
+    - `brand` -> all known stores in this brand workspace."""
+    scope = insight.scope_key or ""
+    if known_stores is None:
+        known_stores = build_known_stores_map(insight.tenant)
+
     if scope.startswith("store:"):
         target_key = scope[len("store:") :]
         if target_key in known_stores:
@@ -139,6 +162,125 @@ def eligible_stores_for_insight(insight: BrandInsight) -> list[dict[str, Any]]:
     all_list = list(known_stores.values())
     all_list.sort(key=lambda item: item["store_label"])
     return all_list
+
+
+def build_store_evidence_batch(
+    access: ResolvedWorkspaceAccess,
+    insights: list[BrandInsight],
+) -> dict[int, dict[str, Any]]:
+    """Batch-assemble store cost + POS + visit count snapshots for a list of
+    insights in O(1) queries instead of scanning visits/POS per insight."""
+    from pilot.models import CrewPurchaseAdjustment, RetailerSalesImport, RetailerSalesRow
+
+    store_insights = [
+        ins
+        for ins in insights
+        if (ins.scope_key or "").startswith("store:")
+    ]
+    if not store_insights:
+        return {}
+
+    if not access.can_view_brand_consolidated:
+        return {}
+
+    store_keys = {ins.scope_key[len("store:") :] for ins in store_insights}
+    min_visit_start = min(
+        ins.period_start - timedelta(days=60) for ins in store_insights
+    )
+    max_visit_end = max(ins.period_end for ins in store_insights)
+
+    all_visits = list(
+        brand_included_visits_queryset(access.tenant)
+        .prefetch_related("cost_lines")
+        .filter(
+            store_key__in=store_keys,
+            visit_date__gte=min_visit_start,
+            visit_date__lte=max_visit_end,
+        )
+    )
+    visits_by_store: dict[str, list[tuple[CanonicalVisit, Any]]] = {}
+    for v in all_visits:
+        csum = compute_visit_cost_summary(v, list(v.cost_lines.all()))
+        visits_by_store.setdefault(v.store_key, []).append((v, csum))
+
+    has_active_pos = RetailerSalesImport.objects.filter(
+        tenant=access.tenant, is_active_version=True
+    ).exists()
+
+    pos_rows_by_store: dict[str, list[RetailerSalesRow]] = {}
+    crew_map: dict[tuple[str, int, date], int] = {}
+    if has_active_pos:
+        min_pos_start = min(
+            ins.period_start - timedelta(days=28) for ins in store_insights
+        )
+        for r in RetailerSalesRow.objects.filter(
+            tenant=access.tenant,
+            sales_import__is_active_version=True,
+            match_status=RetailerSalesRow.MATCH_MATCHED,
+            store_key__in=store_keys,
+            week_start__gte=min_pos_start,
+            week_start__lte=max_visit_end,
+        ).exclude(product_id__isnull=True):
+            pos_rows_by_store.setdefault(r.store_key, []).append(r)
+
+        for adj in CrewPurchaseAdjustment.objects.filter(
+            tenant=access.tenant,
+            store_key__in=store_keys,
+        ):
+            w_end_bound = adj.week_start + timedelta(days=6)
+            if adj.week_start <= adj.purchase_date <= w_end_bound:
+                ckey = (adj.store_key, adj.product_id, adj.week_start)
+                crew_map[ckey] = crew_map.get(ckey, 0) + adj.units_purchased
+
+    result: dict[int, dict[str, Any]] = {}
+    for ins in store_insights:
+        sk = ins.scope_key[len("store:") :]
+        v_start = ins.period_start - timedelta(days=60)
+        v_end = ins.period_end
+        supported_cost = Decimal("0.00")
+        incomplete_cost = False
+        rep_units = 0
+        matched_visits = 0
+        for v, csum in visits_by_store.get(sk, []):
+            if v_start <= v.visit_date <= v_end:
+                matched_visits += 1
+                supported_cost += csum.supported_cost
+                if csum.is_incomplete:
+                    incomplete_cost = True
+                rep_units += v.rep_observed_units or 0
+
+        adj_pos_units: int | None = None
+        if has_active_pos:
+            p_start = ins.period_start - timedelta(days=28)
+            p_end = ins.period_end
+            cell_map: dict[tuple[int, date], RetailerSalesRow] = {}
+            for r in pos_rows_by_store.get(sk, []):
+                if r.week_start is not None and p_start <= r.week_start <= p_end:
+                    assert r.product_id is not None
+                    cell_map[(r.product_id, r.week_start)] = r
+            if cell_map:
+                adj_pos_units = sum(
+                    max(
+                        int(r.register_units or 0)
+                        - crew_map.get((sk, pid, wk), 0),
+                        0,
+                    )
+                    for (pid, wk), r in cell_map.items()
+                )
+
+        result[ins.id] = {
+            "visit_count": (ins.facts or {}).get("visits")
+            or (ins.facts or {}).get("recaps")
+            or matched_visits,
+            "comparison_period": f"{ins.period_start.isoformat()} to {ins.period_end.isoformat()}",
+            "supported_brand_cost": str(quantize_money(supported_cost)),
+            "has_incomplete_cost": incomplete_cost,
+            "rep_observed_units": rep_units,
+            "pos_available": has_active_pos,
+            "adjusted_register_units": adj_pos_units,
+        }
+
+    return result
 
 
 def build_store_evidence_for_insight(

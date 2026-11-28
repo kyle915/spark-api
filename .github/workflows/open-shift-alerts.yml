@@ -16,9 +16,10 @@ name: Open shift alerts
 # Schedule: every 10 minutes. notified_at dedup keeps a drop to a single
 # fan-out regardless of cron jitter.
 
+# Scheduled execution moved to `shift-ops-tick.yml` (every 10m sequential tick).
+# Manual `workflow_dispatch` preserved for ad-hoc / dry-run invocations.
+
 on:
-  schedule:
-    - cron: "*/10 * * * *"
   workflow_dispatch:
     inputs:
       radius_miles:

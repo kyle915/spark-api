@@ -570,14 +570,28 @@ class WalkupAdminQueries:
                 resolved_tid = None
 
         def _go():
-            qs = AmbassadorEvent.objects.filter(
-                source=AmbassadorEvent.SOURCE_WALKUP, is_approved=False
+            from utils.sidebar_counts_cache import cached_sidebar_value
+
+            scope_key = (
+                ("admin", resolved_tid)
+                if is_admin
+                else ("allowed", tuple(sorted(allowed or set())))
             )
-            if not is_admin:
-                qs = qs.filter(tenant_id__in=(allowed or set()))
-            elif resolved_tid is not None:
-                qs = qs.filter(tenant_id=resolved_tid)
-            return qs.count()
+
+            def _compute():
+                qs = AmbassadorEvent.objects.filter(
+                    source=AmbassadorEvent.SOURCE_WALKUP, is_approved=False
+                )
+                if not is_admin:
+                    qs = qs.filter(tenant_id__in=(allowed or set()))
+                elif resolved_tid is not None:
+                    qs = qs.filter(tenant_id=resolved_tid)
+                return qs.count()
+
+            return cached_sidebar_value(
+                ("pending_walkup_count", scope_key),
+                _compute,
+            )
 
         return await sync_to_async(_go)()
 

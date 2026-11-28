@@ -62,13 +62,23 @@ jobs:
             exit 1
           fi
 
-          STATUS=$(curl -sS -o /tmp/cron-response.json -w '%{http_code}' \
-            -X POST "$CRON_URL?lead_hours=$LEAD_HOURS&alert_hours=$ALERT_HOURS&dry_run=$DRY_RUN" \
-            -H "X-Cron-Secret: $CRON_SECRET")
+          STATUS="000"
+          for ATTEMPT in 1 2 3 4; do
+            STATUS=$(curl -sS -o /tmp/cron-response.json -w '%{http_code}' \
+              --max-time 180 \
+              -X POST "$CRON_URL?lead_hours=$LEAD_HOURS&alert_hours=$ALERT_HOURS&dry_run=$DRY_RUN" \
+              -H "X-Cron-Secret: $CRON_SECRET") || STATUS="000"
+            echo "Attempt $ATTEMPT -> HTTP $STATUS"
+            if [ "$STATUS" = "200" ]; then
+              cat /tmp/cron-response.json
+              exit 0
+            fi
+            if [ "$STATUS" = "400" ] || [ "$STATUS" = "401" ] || [ "$STATUS" = "403" ]; then
+              break
+            fi
+            [ "$ATTEMPT" -lt 4 ] && sleep 15
+          done
 
-          echo "HTTP $STATUS"
-          cat /tmp/cron-response.json
-          if [ "$STATUS" != "200" ]; then
-            echo "::error::Cron endpoint returned $STATUS — see body above."
-            exit 1
-          fi
+          cat /tmp/cron-response.json || true
+          echo "::error::Cron endpoint returned $STATUS — see body above."
+          exit 1

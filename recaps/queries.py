@@ -1605,26 +1605,51 @@ class RecapQueries:
             )
         )
 
+        is_sidebar_badge_query = (
+            not q
+            and filters is not None
+            and filters.approved is False
+            and filters.archived is False
+            and filters.needs_store_map is None
+            and getattr(filters, "event_id", None) is None
+            and getattr(filters, "retailer_id", None) is None
+            and getattr(filters, "ambassador_id", None) is None
+            and getattr(filters, "start_date", None) is None
+            and getattr(filters, "end_date", None) is None
+            and getattr(filters, "recap_type", None) is None
+            and getattr(filters, "status", None) is None
+        )
+
         def _go() -> types.RecapTypeCounts:
-            counts = recap_type_counts(custom_qs)
-            if legacy_qs is not None:
-                for key, n in recap_type_counts(legacy_qs).items():
-                    counts[key] = counts.get(key, 0) + n
-            offered = {
-                recap_type_for_name(name) or RECAP_TYPE_RETAIL
-                for name in EventType.objects.filter(
-                    tenant_id=tenant_id,
-                    checkin_selectable_for_tenants__id=tenant_id,
-                ).values_list("name", flat=True)
-            }
-            return types.RecapTypeCounts(
-                total=sum(counts.values()),
-                types=[
-                    types.RecapTypeCount(key=key, label=label, count=counts.get(key, 0))
-                    for key, label in RECAP_TYPES
-                    if counts.get(key) or key in offered
-                ],
-            )
+            from utils.sidebar_counts_cache import cached_sidebar_value
+
+            def _compute() -> types.RecapTypeCounts:
+                counts = recap_type_counts(custom_qs)
+                if legacy_qs is not None:
+                    for key, n in recap_type_counts(legacy_qs).items():
+                        counts[key] = counts.get(key, 0) + n
+                offered = {
+                    recap_type_for_name(name) or RECAP_TYPE_RETAIL
+                    for name in EventType.objects.filter(
+                        tenant_id=tenant_id,
+                        checkin_selectable_for_tenants__id=tenant_id,
+                    ).values_list("name", flat=True)
+                }
+                return types.RecapTypeCounts(
+                    total=sum(counts.values()),
+                    types=[
+                        types.RecapTypeCount(key=key, label=label, count=counts.get(key, 0))
+                        for key, label in RECAP_TYPES
+                        if counts.get(key) or key in offered
+                    ],
+                )
+
+            if is_sidebar_badge_query:
+                return cached_sidebar_value(
+                    ("recaps_needs_review", tenant_id),
+                    _compute,
+                )
+            return _compute()
 
         return await sync_to_async(_go)()
 

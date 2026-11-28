@@ -1909,27 +1909,34 @@ class RequestQueries:
             from events.missing_recaps_gate import (
                 missing_recaps_disabled_for_tenant_id,
             )
+            from utils.sidebar_counts_cache import cached_sidebar_value
 
-            data = admin_payloads.compute_sidebar_request_counts(
-                qs, tenant_id=resolved_tenant_id
-            )
-            recaps_due = data.recaps_due
-            # Per-tenant Missing Recaps gate (empty by default). Zero the
-            # sidebar badge only when a slug is re-added to the disabled set.
-            tenant_ids = list(
-                qs.order_by().values_list("tenant_id", flat=True).distinct()[:2]
-            )
-            if len(tenant_ids) == 1 and missing_recaps_disabled_for_tenant_id(
-                tenant_ids[0]
-            ):
-                recaps_due = 0
-            return types.SidebarRequestCounts(
-                tracker=data.tracker,
-                approvals=data.approvals,
-                approvals_sla_breach=data.approvals_sla_breach,
-                upcoming=data.upcoming,
-                done_30d=data.done_30d,
-                recaps_due=recaps_due,
+            def _compute():
+                data = admin_payloads.compute_sidebar_request_counts(
+                    qs, tenant_id=resolved_tenant_id
+                )
+                recaps_due = data.recaps_due
+                # Per-tenant Missing Recaps gate (empty by default). Zero the
+                # sidebar badge only when a slug is re-added to the disabled set.
+                tenant_ids = list(
+                    qs.order_by().values_list("tenant_id", flat=True).distinct()[:2]
+                )
+                if len(tenant_ids) == 1 and missing_recaps_disabled_for_tenant_id(
+                    tenant_ids[0]
+                ):
+                    recaps_due = 0
+                return types.SidebarRequestCounts(
+                    tracker=data.tracker,
+                    approvals=data.approvals,
+                    approvals_sla_breach=data.approvals_sla_breach,
+                    upcoming=data.upcoming,
+                    done_30d=data.done_30d,
+                    recaps_due=recaps_due,
+                )
+
+            return cached_sidebar_value(
+                ("sidebar_request_counts", resolved_tenant_id),
+                _compute,
             )
 
         return await sync_to_async(_go)()
@@ -1974,18 +1981,27 @@ class RequestQueries:
         tenant_id: strawberry.ID | None = None,
     ) -> List[types.SidebarAlertCandidate]:
         """Last-48h pending/approved/declined rows for the unread-alerts chip."""
-        qs = await _scoped_requests(info, tenant_id)
+        resolved_tenant_id = await RequestQueriesService().resolve_tenant_id(
+            info,
+            tenant_id=tenant_id,
+        )
+        qs = admin_payloads.scoped_requests(resolved_tenant_id)
 
         def _go():
-            return [
-                types.SidebarAlertCandidate(
-                    id=row.id,
-                    created_at=row.created_at,
-                    updated_at=row.updated_at,
-                    status_slug=row.status_slug,
-                )
-                for row in admin_payloads.list_alert_candidates(qs)
-            ]
+            from utils.sidebar_counts_cache import cached_sidebar_value
+
+            return cached_sidebar_value(
+                ("sidebar_alert_candidates", resolved_tenant_id),
+                lambda: [
+                    types.SidebarAlertCandidate(
+                        id=row.id,
+                        created_at=row.created_at,
+                        updated_at=row.updated_at,
+                        status_slug=row.status_slug,
+                    )
+                    for row in admin_payloads.list_alert_candidates(qs)
+                ],
+            )
 
         return await sync_to_async(_go)()
 

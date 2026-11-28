@@ -178,7 +178,7 @@ def _is_admin_access(role_slug, is_staff, is_super, email) -> bool:
     return email_grants_ignite_admin(email)
 
 
-async def resolve_request_user_access(user):
+async def resolve_request_user_access(user, *, request=None):
     """Authoritatively resolve (role_slug, is_staff, is_super, email) for a
     request user.
 
@@ -187,7 +187,19 @@ async def resolve_request_user_access(user):
     genuine spark-admins (the tracker / Invite-BA / client-view blanks). We
     re-read from the DB by pk (then by email as a fallback), and log a warning
     if we can't resolve a DB row so the cause is visible.
+
+    When ``request`` is supplied, memoizes the resolved tuple on the request
+    instance so multi-field GraphQL queries do not re-query ``User`` /
+    ``UserStatus`` for every sibling root field.
     """
+    cache_key = (
+        getattr(user, "pk", None),
+        (getattr(user, "email", "") or "").strip().lower(),
+    )
+    if request is not None:
+        req_cache = getattr(request, "_spark_user_access_cache", None)
+        if isinstance(req_cache, dict) and cache_key in req_cache:
+            return req_cache[cache_key]
 
     @sync_to_async
     def _resolve():
@@ -259,7 +271,18 @@ async def resolve_request_user_access(user):
             fallback_email,
         )
 
-    return await _resolve()
+    resolved = await _resolve()
+    if request is not None:
+        req_cache = getattr(request, "_spark_user_access_cache", None)
+        if not isinstance(req_cache, dict):
+            req_cache = {}
+            try:
+                setattr(request, "_spark_user_access_cache", req_cache)
+            except Exception:
+                req_cache = None
+        if isinstance(req_cache, dict):
+            req_cache[cache_key] = resolved
+    return resolved
 
 
 class StrictIsAuthenticated(BasePermission):
@@ -275,11 +298,12 @@ class IsClientOrSparkAdmin(BasePermission):
     message = "You do not have permission to perform this action. Client or Spark Admin access required."
 
     async def has_permission(self, source, info, **kwargs) -> bool:
-        user = info.context.request.user
+        request = info.context.request
+        user = request.user
         if not user or not user.is_authenticated:
             return False
         role_slug, is_staff, is_super, email = await resolve_request_user_access(
-            user
+            user, request=request
         )
         return _is_admin_access(role_slug, is_staff, is_super, email) or (
             role_slug == "client"
@@ -297,10 +321,11 @@ class IsSparkAdminAccess(BasePermission):
     message = "Only Ignite admins have access to this."
 
     async def has_permission(self, source, info, **kwargs) -> bool:
-        user = info.context.request.user
+        request = info.context.request
+        user = request.user
         if not user or not user.is_authenticated:
             return False
         role_slug, is_staff, is_super, email = await resolve_request_user_access(
-            user
+            user, request=request
         )
         return _is_admin_access(role_slug, is_staff, is_super, email)

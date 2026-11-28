@@ -793,15 +793,14 @@ def build_retailer_pos_measurement(
 
     # Index all historical matched rows by (store_key, product_id) for trailing
     # non-demo baseline fallback when baseline_units wasn't provided inline.
-    all_hist_matched = list(
-        RetailerSalesRow.objects.filter(
-            tenant=access.tenant,
-            sales_import__is_active_version=True,
-            match_status=RetailerSalesRow.MATCH_MATCHED,
-        )
-        .exclude(week_start__isnull=True)
-        .order_by("week_start")
-    )
+    all_hist_qs = RetailerSalesRow.objects.filter(
+        tenant=access.tenant,
+        sales_import__is_active_version=True,
+        match_status=RetailerSalesRow.MATCH_MATCHED,
+    ).exclude(week_start__isnull=True)
+    if store_key:
+        all_hist_qs = all_hist_qs.filter(store_key=store_key)
+    all_hist_matched = list(all_hist_qs.order_by("week_start"))
     hist_by_store_sku: dict[tuple[str, int], list[RetailerSalesRow]] = {}
     for hr in all_hist_matched:
         if hr.product_id is not None and hr.store_key:
@@ -823,14 +822,17 @@ def build_retailer_pos_measurement(
 
     # Map demo store-weeks -> list of CanonicalVisits (for store-week deduplication!).
     visits_by_store_week: dict[tuple[str, date], list[CanonicalVisit]] = {}
+    demo_weeks_qs = brand_included_visits_queryset(access.tenant).only(
+        "store_key", "visit_date"
+    )
+    if store_key:
+        demo_weeks_qs = demo_weeks_qs.filter(store_key=store_key)
     demo_store_weeks_all: set[tuple[str, date]] = set(
         (
             v.store_key,
             monday_of_week(v.visit_date),
         )
-        for v in brand_included_visits_queryset(access.tenant).only(
-            "store_key", "visit_date"
-        )
+        for v in demo_weeks_qs
         if v.store_key
     )
     for v in visits:

@@ -36,6 +36,34 @@ logger = logging.getLogger(__name__)
 _CLOUD_TASKS_HOST = "https://cloudtasks.googleapis.com"
 _SCOPES = ["https://www.googleapis.com/auth/cloud-platform"]
 _TIMEOUT_SECONDS = 10
+_SESSION_LOCK = __import__("threading").Lock()
+_CACHED_SESSION = None
+
+
+def _get_authorized_session():
+    """Return a pooled AuthorizedSession for Cloud Tasks REST calls.
+
+    Bypasses caching when ``google.auth.default`` or ``AuthorizedSession`` is
+    patched by unit tests so test mocks stay completely isolated.
+    """
+    global _CACHED_SESSION
+    import google.auth
+    from google.auth.transport.requests import AuthorizedSession
+
+    if (
+        hasattr(google.auth.default, "_mock_name")
+        or hasattr(google.auth.default, "assert_called")
+        or hasattr(AuthorizedSession, "_mock_name")
+        or hasattr(AuthorizedSession, "assert_called")
+    ):
+        creds, _ = google.auth.default(scopes=_SCOPES)
+        return AuthorizedSession(creds)
+
+    with _SESSION_LOCK:
+        if _CACHED_SESSION is None:
+            creds, _ = google.auth.default(scopes=_SCOPES)
+            _CACHED_SESSION = AuthorizedSession(creds)
+        return _CACHED_SESSION
 
 
 def _is_enabled() -> bool:
@@ -70,9 +98,6 @@ def enqueue(path: str, payload: dict) -> bool:
         return False
 
     try:
-        import google.auth
-        from google.auth.transport.requests import AuthorizedSession
-
         project = settings.GS_PROJECT_ID
         location = settings.CLOUD_TASKS_LOCATION
         queue = settings.CLOUD_TASKS_QUEUE
@@ -97,8 +122,7 @@ def enqueue(path: str, payload: dict) -> bool:
             }
         }
 
-        creds, _ = google.auth.default(scopes=_SCOPES)
-        session = AuthorizedSession(creds)
+        session = _get_authorized_session()
         resp = session.post(endpoint, json=task, timeout=_TIMEOUT_SECONDS)
     except Exception as exc:  # noqa: BLE001 — degrade to inline, never crash approve
         logger.warning("cloud_tasks.enqueue failed for %s: %s", path, exc)

@@ -151,6 +151,73 @@ jobs:
                   list(pool.map(delete_rev, targets))
           PY
 
+      # Provision/self-heal the Cloud Tasks queue (`spark-background-tasks`,
+      # max-concurrent-dispatches=1 so WeasyPrint PDF + email work paces itself
+      # smoothly on our 1-vCPU warm instance without triggering autoscale spikes,
+      # $0/mo under GCP's 1M free operations/mo) and resolve a stable
+      # CLOUD_TASKS_SECRET preserved across rolling deploys.
+      - name: Provision Cloud Tasks queue & resolve task secret
+        id: cloud_tasks
+        continue-on-error: true
+        run: |
+          QUEUE_NAME="spark-background-tasks"
+          BASE_URL="https://spark-api-new-490085168610.us-central1.run.app"
+
+          EXISTING_SECRET=$(python3 - <<'PY'
+          import json, os, subprocess
+          svc = json.loads(subprocess.check_output([
+              "gcloud", "run", "services", "describe", os.environ["CLOUD_RUN_SERVICE"],
+              f"--region={os.environ['GCP_REGION']}",
+              f"--project={os.environ['GCP_PROJECT_ID']}",
+              "--format=json",
+          ], text=True))
+          containers = (((svc.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers") or []
+          for env_item in (containers[0].get("env") or [] if containers else []):
+              if env_item.get("name") == "CLOUD_TASKS_SECRET" and env_item.get("value"):
+                  print(env_item["value"], end="")
+                  break
+          PY
+          )
+          if [ -z "$EXISTING_SECRET" ]; then
+            EXISTING_SECRET=$(openssl rand -hex 32)
+          fi
+          echo "::add-mask::$EXISTING_SECRET"
+
+          if ! gcloud tasks queues describe "$QUEUE_NAME" \
+            --location="$GCP_REGION" --project="$GCP_PROJECT_ID" --quiet >/dev/null 2>&1; then
+            gcloud tasks queues create "$QUEUE_NAME" \
+              --location="$GCP_REGION" \
+              --project="$GCP_PROJECT_ID" \
+              --max-concurrent-dispatches=1 \
+              --max-dispatches-per-second=2 \
+              --max-attempts=3 \
+              --min-backoff=10s \
+              --max-backoff=120s \
+              --quiet || true
+          else
+            gcloud tasks queues update "$QUEUE_NAME" \
+              --location="$GCP_REGION" \
+              --project="$GCP_PROJECT_ID" \
+              --max-concurrent-dispatches=1 \
+              --max-dispatches-per-second=2 \
+              --quiet || true
+          fi
+
+          gcloud tasks queues add-iam-policy-binding "$QUEUE_NAME" \
+            --location="$GCP_REGION" \
+            --project="$GCP_PROJECT_ID" \
+            --member="serviceAccount:$CLOUD_RUN_RUNTIME_SA" \
+            --role="roles/cloudtasks.enqueuer" \
+            --quiet || true
+
+          # Always export the Cloud Tasks env configuration so Cloud Run has
+          # CLOUD_TASKS_QUEUE / LOCATION / HANDLER_BASE_URL / SECRET set even if
+          # the deploy SA lacks cloudtasks.queues.get (enqueue_or_background
+          # degrades gracefully to a DB-isolated background thread on any error).
+          echo "tasks_secret=$EXISTING_SECRET" >> "$GITHUB_OUTPUT"
+          echo "queue_name=$QUEUE_NAME" >> "$GITHUB_OUTPUT"
+          echo "handler_base_url=$BASE_URL" >> "$GITHUB_OUTPUT"
+
       # `gcloud run deploy --source .` zips the source, ships to Cloud
       # Build, builds the Dockerfile, and updates the service while
       # preserving env vars and secrets.
@@ -165,7 +232,14 @@ jobs:
       - name: Deploy to Cloud Run
         env:
           RUN_ID: ${{ github.run_id }}
+          TASKS_SECRET: ${{ steps.cloud_tasks.outputs.tasks_secret }}
+          TASKS_QUEUE: ${{ steps.cloud_tasks.outputs.queue_name }}
+          TASKS_BASE_URL: ${{ steps.cloud_tasks.outputs.handler_base_url }}
         run: |
+          EXTRA_ARGS=()
+          if [ -n "$TASKS_SECRET" ] && [ -n "$TASKS_QUEUE" ]; then
+            EXTRA_ARGS+=(--update-env-vars="CLOUD_TASKS_QUEUE=${TASKS_QUEUE},CLOUD_TASKS_LOCATION=${GCP_REGION},CLOUD_TASKS_HANDLER_BASE_URL=${TASKS_BASE_URL},CLOUD_TASKS_SECRET=${TASKS_SECRET}")
+          fi
           gcloud run deploy "$CLOUD_RUN_SERVICE" \
             --source . \
             --region "$GCP_REGION" \
@@ -176,6 +250,7 @@ jobs:
             --cpu-boost \
             --set-cloudsql-instances="spark-479222:us-central1:spark-db-new" \
             --revision-suffix="gha${RUN_ID}" \
+            "${EXTRA_ARGS[@]}" \
             --quiet
 
       # Schema migrate + Girl Beer template repair once per deploy.

@@ -311,6 +311,11 @@ else:
 # bucket serves directly.
 GS_DEFAULT_ACL = None  # Use bucket's default ACL (uniform bucket-level access)
 GS_QUERYSTRING_AUTH = env.bool("GS_QUERYSTRING_AUTH", default=False)
+# Cache static media (tenant logos, product artwork, campaign assets) for 7 days
+# in browsers instead of GCS's default 1-hour TTL to cut repeat egress & latency.
+GS_OBJECT_PARAMETERS = {
+    "cache_control": "public, max-age=604800",
+}
 
 # File storage backend.
 #

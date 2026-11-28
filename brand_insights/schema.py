@@ -119,13 +119,20 @@ class BrandInsightBatchResult:
     count: int
 
 
-def _brand_item(row, *, access=None, latest_actions=None) -> StoreInsight:
+def _brand_item(
+    row,
+    *,
+    access=None,
+    latest_actions=None,
+    known_stores=None,
+    evidence_by_id=None,
+) -> StoreInsight:
     from pilot.actions import (
         build_store_evidence_for_insight,
         eligible_stores_for_insight,
     )
 
-    elig = eligible_stores_for_insight(row)
+    elig = eligible_stores_for_insight(row, known_stores=known_stores)
     facts = row.facts or {}
     v_count = facts.get("visits") or facts.get("recaps")
     comp_period = f"{row.period_start.isoformat()} to {row.period_end.isoformat()}"
@@ -133,11 +140,16 @@ def _brand_item(row, *, access=None, latest_actions=None) -> StoreInsight:
     adj_pos: int | None = None
     if access is not None and row.scope_key.startswith("store:"):
         sk = row.scope_key[len("store:") :]
-        ev = build_store_evidence_for_insight(access, row, sk)
-        if v_count is None:
-            v_count = ev.get("visit_count")
-        supp_cost = ev.get("supported_brand_cost")
-        adj_pos = ev.get("adjusted_register_units")
+        ev = (
+            evidence_by_id.get(row.id)
+            if evidence_by_id is not None
+            else build_store_evidence_for_insight(access, row, sk)
+        )
+        if ev is not None:
+            if v_count is None:
+                v_count = ev.get("visit_count")
+            supp_cost = ev.get("supported_brand_cost")
+            adj_pos = ev.get("adjusted_register_units")
 
     act = None
     if latest_actions:
@@ -261,14 +273,40 @@ class BrandInsightQueries:
             ).filter(tenant_id=target).order_by("-created_at", "-id"):
                 latest_actions.setdefault(a.store_key, a)
 
+            from pilot.actions import (
+                build_known_stores_map,
+                build_store_evidence_batch,
+            )
+
             view = brand_view(target, include_drafts=staff)
+            all_rows = list(view["recommendations"]) + list(view["alerts"])
+            known_stores = (
+                build_known_stores_map(tenant_obj) if all_rows else {}
+            )
+            evidence_by_id = (
+                build_store_evidence_batch(access, all_rows)
+                if access is not None and all_rows
+                else {}
+            )
             return TenantStoreInsights(
                 recommendations=[
-                    _brand_item(r, access=access, latest_actions=latest_actions)
+                    _brand_item(
+                        r,
+                        access=access,
+                        latest_actions=latest_actions,
+                        known_stores=known_stores,
+                        evidence_by_id=evidence_by_id,
+                    )
                     for r in view["recommendations"]
                 ],
                 alerts=[
-                    _brand_item(r, access=access, latest_actions=latest_actions)
+                    _brand_item(
+                        r,
+                        access=access,
+                        latest_actions=latest_actions,
+                        known_stores=known_stores,
+                        evidence_by_id=evidence_by_id,
+                    )
                     for r in view["alerts"]
                 ],
             )

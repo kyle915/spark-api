@@ -12746,4 +12746,119 @@ def _registered_views() -> dict[str, Any]:
         "ld-data-census": LdDataCensusView,
         "export-ld-recaps": ExportLdRecapsView,
         "check-cron-health": CheckCronHealthView,
+        "shift-ops-tick": ShiftOpsTickView,
     }
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class ShiftOpsTickView(View):
+    """POST `/internal/cron/shift-ops-tick`.
+
+    Consolidated 10-minute shift-operations tick that runs the lightweight,
+    idempotent shift reminder / alert / clock-sync checks sequentially on a
+    single warm Cloud Run worker instead of firing 8-9 concurrent GitHub
+    Actions workflows every 10-15 minutes.
+
+    Records an individual ``digest.CronRun`` heartbeat for every sub-step so
+    System Health and ``check-cron-health`` continue monitoring each job by
+    its canonical name, and isolates errors per step so one failure never
+    skips subsequent reminders.
+    """
+
+    def post(self, request: HttpRequest) -> HttpResponse:
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+
+        from django.db import connections
+        from django.http import QueryDict
+        from digest.models import record_cron_run
+        from staffing.cron import NoShowCascadeCronView
+        from timeclock.cron import ClockLinksCronView
+
+        raw_dry = (
+            request.GET.get("dry_run") or request.POST.get("dry_run") or ""
+        ).strip().lower()
+        dry_run = raw_dry in ("1", "true", "yes", "on")
+
+        steps: list[tuple[str, type[View], dict[str, str]]] = [
+            ("activation-reminders", SendActivationRemindersView, {}),
+            ("ambassador-job-reminders", SendAmbassadorJobRemindersView, {}),
+            ("send-open-shift-alerts", SendOpenShiftAlertsView, {}),
+            ("pre-shift-checklists", SendPreShiftChecklistsView, {}),
+            ("shift-sms", SendShiftSmsView, {}),
+            ("send-event-confirmations", SendEventConfirmationsView, {}),
+            ("no-show-alerts", SendNoShowAlertsView, {}),
+            ("noshow-cascade", NoShowCascadeCronView, {}),
+            (
+                "clock-links",
+                ClockLinksCronView,
+                {"action": "sync", "apply": "false" if dry_run else "true"},
+            ),
+        ]
+
+        results: dict[str, dict[str, Any]] = {}
+        failed: list[str] = []
+
+        for step_name, view_cls, extra_params in steps:
+            for conn in connections.all(initialized_only=True):
+                if not conn.in_atomic_block:
+                    try:
+                        if conn.connection is not None and not conn.is_usable():
+                            conn.close()
+                    except Exception:  # noqa: BLE001
+                        conn.close()
+            sub = HttpRequest()
+            sub.method = "POST"
+            sub.path = f"/internal/cron/{step_name}"
+            sub.META = dict(request.META)
+            q = QueryDict(mutable=True)
+            if dry_run:
+                q["dry_run"] = "true"
+            for k, v in extra_params.items():
+                q[k] = v
+            sub.GET = q
+            sub._body = b""  # noqa: SLF001
+
+            try:
+                resp = view_cls.as_view()(sub)
+                status_code = int(getattr(resp, "status_code", 500) or 500)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("shift-ops-tick step %s crashed", step_name)
+                status_code = 500
+                results[step_name] = {
+                    "status": 500,
+                    "ok": False,
+                    "error": _concise_exc(exc),
+                }
+                failed.append(step_name)
+            else:
+                ok = 200 <= status_code < 300
+                results[step_name] = {"status": status_code, "ok": ok}
+                if not ok:
+                    failed.append(step_name)
+
+            try:
+                record_cron_run(step_name, status=status_code)
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "shift-ops-tick could not record heartbeat for %s",
+                    step_name,
+                    exc_info=True,
+                )
+
+        return JsonResponse(
+            {
+                "ok": len(failed) == 0,
+                "dry_run": dry_run,
+                "failed": failed,
+                "steps": results,
+            },
+            status=200 if not failed else 500,
+        )
+
+    def get(self, request: HttpRequest) -> HttpResponse:
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+        return JsonResponse({"ok": True, "endpoint": "shift-ops-tick"})

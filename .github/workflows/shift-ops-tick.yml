@@ -1,0 +1,88 @@
+name: Shift ops tick
+
+# Consolidated 10-minute shift operations tick (`POST /internal/cron/shift-ops-tick`).
+#
+# Runs all lightweight, idempotent 10–15 minute shift reminder & alert sweeps
+# sequentially on one warm Cloud Run worker instead of spawning 8–9 concurrent
+# GitHub Actions workflows that collide on :00 / :10 / :15 / :30:
+#   - activation-reminders
+#   - ambassador-job-reminders
+#   - send-open-shift-alerts
+#   - pre-shift-checklists
+#   - shift-sms
+#   - send-event-confirmations
+#   - no-show-alerts
+#   - noshow-cascade
+#   - clock-links (action=sync&apply=true)
+#
+# Each sub-step still stamps its individual `digest.CronRun` heartbeat so
+# System Health and `check-cron-health` monitor every job independently, and
+# transient HTTP 500/502/503/504 or network blips (e.g. a 60s Cloud SQL
+# maintenance restart) retry automatically with 15s spacing.
+
+on:
+  schedule:
+    - cron: "3-59/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Evaluate all shift-ops steps without sending or stamping"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  fire-shift-ops-tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Fire consolidated shift-ops-tick endpoint (with transient retry)
+        env:
+          CRON_URL: https://spark-api-new-490085168610.us-central1.run.app/internal/cron/shift-ops-tick
+          CRON_SECRET: ${{ secrets.INTERNAL_CRON_SECRET }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$CRON_SECRET" ]; then
+            echo "::error::INTERNAL_CRON_SECRET is not set in repo secrets."
+            exit 1
+          fi
+
+          STATUS="000"
+          for ATTEMPT in 1 2 3 4; do
+            STATUS=$(curl -sS -o /tmp/cron-response.json -w '%{http_code}' \
+              --max-time 240 \
+              -X POST "$CRON_URL?dry_run=$DRY_RUN" \
+              -H "X-Cron-Secret: $CRON_SECRET") || STATUS="000"
+
+            echo "Attempt $ATTEMPT -> HTTP $STATUS"
+            if [ "$STATUS" = "200" ]; then
+              cat /tmp/cron-response.json
+              echo
+              exit 0
+            fi
+
+            # Do not retry auth/config client errors (401/403/400).
+            if [ "$STATUS" = "400" ] || [ "$STATUS" = "401" ] || [ "$STATUS" = "403" ]; then
+              cat /tmp/cron-response.json || true
+              echo "::error::Cron endpoint returned non-retryable HTTP $STATUS."
+              exit 1
+            fi
+
+            if [ "$ATTEMPT" -lt 4 ]; then
+              echo "Transient HTTP $STATUS; retrying in 15s..."
+              sleep 15
+            fi
+          done
+
+          cat /tmp/cron-response.json || true
+          echo "::error::Cron endpoint returned HTTP $STATUS after 4 attempts."
+          exit 1

@@ -133,14 +133,16 @@ class SparkGraphQLMixin:
             resolve_request_user_access,
         )
 
+        request = getattr(info.context, "request", None) if info else None
         if not user:
-            request = getattr(info.context, "request", None) if info else None
             user = getattr(request, "user", None) if request else None
 
         if not user or not getattr(user, "is_authenticated", False):
             return False
 
-        return _is_admin_access(*await resolve_request_user_access(user))
+        return _is_admin_access(
+            *await resolve_request_user_access(user, request=request)
+        )
 
     async def get_user_tenant(
         self,
@@ -159,6 +161,7 @@ class SparkGraphQLMixin:
             Tenant: The tenant for the user.
         """
         user = user or await self.get_user(info)
+        request = getattr(getattr(info, "context", None), "request", None)
         is_spark_request = await self.is_admin_request(info, user=user)
         has_explicit_tenant = tenant_id is not None or tenant_uuid is not None
         resolved_tenant_id: int | None = None
@@ -168,30 +171,56 @@ class SparkGraphQLMixin:
             except (TypeError, ValueError, GraphQLError):
                 raise GraphQLError("Invalid tenant ID.")
 
-        if not has_explicit_tenant:
+        selected = selected_tenant_uuid(info) if not has_explicit_tenant else None
+        cache_key = (
+            getattr(user, "pk", None),
+            bool(is_spark_request),
+            resolved_tenant_id,
+            tenant_uuid,
+            selected,
+        )
+        req_cache = (
+            getattr(request, "_spark_resolved_tenant_cache", None)
+            if request is not None
+            else None
+        )
+        if isinstance(req_cache, dict) and cache_key in req_cache:
+            return req_cache[cache_key]
+
+        tenant: Tenant | None = None
+        if not has_explicit_tenant and selected:
             # A user on several brands has no single "own" tenant, so every
             # lookup that doesn't name one failed with "not a member of this
             # tenant". The app sends the brand the person has selected; use
             # it when they are an active member of it, else fall through to
             # the old single-membership lookup.
-            selected = selected_tenant_uuid(info)
-            if selected:
-                try:
-                    return await self.get_tenant(user, tenant_uuid=selected)
-                except GraphQLError:
-                    pass
+            try:
+                tenant = await self.get_tenant(user, tenant_uuid=selected)
+            except GraphQLError:
+                tenant = None
 
-        if is_spark_request and has_explicit_tenant:
-            tenant = await self._get_tenant_without_membership(
-                tenant_id=resolved_tenant_id,
-                tenant_uuid=tenant_uuid,
-            )
-        else:
-            tenant = await self.get_tenant(
-                user,
-                tenant_id=resolved_tenant_id,
-                tenant_uuid=tenant_uuid,
-            )
+        if tenant is None:
+            if is_spark_request and has_explicit_tenant:
+                tenant = await self._get_tenant_without_membership(
+                    tenant_id=resolved_tenant_id,
+                    tenant_uuid=tenant_uuid,
+                )
+            else:
+                tenant = await self.get_tenant(
+                    user,
+                    tenant_id=resolved_tenant_id,
+                    tenant_uuid=tenant_uuid,
+                )
+
+        if request is not None and tenant is not None:
+            if not isinstance(req_cache, dict):
+                req_cache = {}
+                try:
+                    setattr(request, "_spark_resolved_tenant_cache", req_cache)
+                except Exception:
+                    req_cache = None
+            if isinstance(req_cache, dict):
+                req_cache[cache_key] = tenant
 
         return tenant
 

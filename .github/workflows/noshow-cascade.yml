@@ -7,9 +7,10 @@ name: No-show backup cascade
 #
 # Secret-gated via `X-Cron-Secret` (shared INTERNAL_CRON_SECRET).
 
+# Scheduled execution moved to `shift-ops-tick.yml` (every 10m sequential tick).
+# Manual `workflow_dispatch` preserved for ad-hoc / dry-run invocations.
+
 on:
-  schedule:
-    - cron: "*/15 * * * *"
   workflow_dispatch:
     inputs:
       checkin_grace_minutes:

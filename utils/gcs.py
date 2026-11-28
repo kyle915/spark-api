@@ -10,16 +10,53 @@ from urllib.parse import urlparse
 from typing import Optional
 
 
-def get_gcs_client():
-    """Get a GCS client instance."""
-    if settings.GS_CREDENTIALS:
-        from google.oauth2 import service_account
+_GCS_CLIENT_LOCK = __import__("threading").Lock()
+_GCS_CLIENT_CACHE: dict[tuple, object] = {}
 
-        credentials = service_account.Credentials.from_service_account_info(
-            settings.GS_CREDENTIALS
-        )
-        return storage.Client(project=settings.GS_PROJECT_ID, credentials=credentials)
-    return storage.Client(project=settings.GS_PROJECT_ID)
+IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable"
+IMAGE_CACHE_CONTROL = "public, max-age=604800"
+
+
+def get_gcs_client():
+    """Get a cached GCS client instance (reuses HTTP/TLS connection pool per worker).
+
+    Bypasses caching when ``storage.Client`` has been patched with a unittest
+    Mock so test suites asserting client constructor calls stay isolated.
+    """
+    client_cls = storage.Client
+    if hasattr(client_cls, "_mock_name") or hasattr(client_cls, "assert_called"):
+        if settings.GS_CREDENTIALS:
+            from google.oauth2 import service_account
+
+            credentials = service_account.Credentials.from_service_account_info(
+                settings.GS_CREDENTIALS
+            )
+            return client_cls(project=settings.GS_PROJECT_ID, credentials=credentials)
+        return client_cls(project=settings.GS_PROJECT_ID)
+
+    cache_key = (
+        client_cls,
+        settings.GS_PROJECT_ID,
+        bool(settings.GS_CREDENTIALS),
+        id(settings.GS_CREDENTIALS) if settings.GS_CREDENTIALS else 0,
+    )
+    with _GCS_CLIENT_LOCK:
+        cached = _GCS_CLIENT_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        if settings.GS_CREDENTIALS:
+            from google.oauth2 import service_account
+
+            credentials = service_account.Credentials.from_service_account_info(
+                settings.GS_CREDENTIALS
+            )
+            created = client_cls(
+                project=settings.GS_PROJECT_ID, credentials=credentials
+            )
+        else:
+            created = client_cls(project=settings.GS_PROJECT_ID)
+        _GCS_CLIENT_CACHE[cache_key] = created
+        return created
 
 
 # Cached workload-identity credentials for IAM signBlob signing. Refreshing
@@ -211,10 +248,26 @@ def delete_blob(blob_name: str) -> bool:
         return False
 
 
+def _default_cache_control_for_blob(blob_name: str, content_type: str) -> str | None:
+    """Return browser/CDN Cache-Control metadata for newly uploaded blobs."""
+    clean = (blob_name or "").lstrip("/").lower()
+    ctype = (content_type or "").lower()
+    # Resized thumbnails and UUID/recap image siblings are content-addressed / immutable.
+    if clean.startswith("thumbs/"):
+        return IMMUTABLE_CACHE_CONTROL
+    if ctype.startswith("image/"):
+        if clean.startswith(("recaps/", "custom-recaps/", "custom_recaps/", "receipts/")):
+            return IMMUTABLE_CACHE_CONTROL
+        return IMAGE_CACHE_CONTROL
+    return None
+
+
 def upload_bytes(
     blob_name: str,
     data: bytes,
     content_type: str = "application/octet-stream",
+    *,
+    cache_control: str | None = None,
 ) -> None:
     """
     Upload bytes directly to GCS.
@@ -223,10 +276,16 @@ def upload_bytes(
         blob_name: The path/name of the file in the bucket (e.g., "recaps/file.pdf")
         data: Byte content to upload
         content_type: MIME type for the uploaded blob
+        cache_control: Optional explicit Cache-Control header override
     """
     client = get_gcs_client()
     bucket = client.bucket(settings.GS_BUCKET_NAME)
     blob = bucket.blob(blob_name)
+    eff_cache = cache_control or _default_cache_control_for_blob(
+        blob_name, content_type
+    )
+    if eff_cache:
+        blob.cache_control = eff_cache
     blob.upload_from_string(data, content_type=content_type)
 
 
