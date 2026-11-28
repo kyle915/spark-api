@@ -61,51 +61,107 @@ jobs:
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@v2
 
-      # A cancelled traffic-route left a revision created but never
-      # Ready. Subsequent deploys then failed health against that
-      # stuck latestCreatedRevision. Drop non-serving unhealthy
-      # revisions so --source can mint a clean one.
-      - name: Drop stuck non-serving revisions
-        timeout-minutes: 2
+      # Drop non-serving unhealthy revisions AND prune excess retired revisions
+      # beyond the 10 newest Ready revisions (preserving any revision referenced
+      # in status.traffic, including 0%-percent tagged revisions like gb-catchup).
+      # Fetches service traffic JSON once instead of inside a per-revision loop.
+      - name: Prune stuck and excess non-serving revisions
+        timeout-minutes: 3
         continue-on-error: true
         run: |
-          set +e
-          gcloud run revisions list \
-            --service="$CLOUD_RUN_SERVICE" \
-            --region="$GCP_REGION" \
-            --project="$GCP_PROJECT_ID" \
-            --format='csv[no-heading](metadata.name,status.conditions[0].status)' \
-            | while IFS=, read -r name status; do
-                [ -z "$name" ] && continue
-                pct=$(gcloud run services describe "$CLOUD_RUN_SERVICE" \
-                  --region="$GCP_REGION" --project="$GCP_PROJECT_ID" \
-                  --format=json \
-                  | python3 -c "import json,sys; d=json.load(sys.stdin); rev=sys.argv[1]; print(sum(int(t.get('percent') or 0) for t in (d.get('status') or {}).get('traffic') or [] if t.get('revisionName')==rev))" "$name")
-                if [ "${pct:-0}" != "0" ]; then
-                  echo "keep serving $name (${pct}%)"
+          python3 - <<'PY'
+          import concurrent.futures
+          import json
+          import os
+          import subprocess
+
+          service = os.environ["CLOUD_RUN_SERVICE"]
+          region = os.environ["GCP_REGION"]
+          project = os.environ["GCP_PROJECT_ID"]
+
+          svc = json.loads(
+              subprocess.check_output(
+                  [
+                      "gcloud", "run", "services", "describe", service,
+                      f"--region={region}", f"--project={project}", "--format=json",
+                  ],
+                  text=True,
+              )
+          )
+          protected = set()
+          for entry in (svc.get("status") or {}).get("traffic") or []:
+              rev_name = entry.get("revisionName")
+              if rev_name and (int(entry.get("percent") or 0) > 0 or entry.get("tag")):
+                  protected.add(rev_name)
+          for key in ("latestReadyRevisionName", "latestCreatedRevisionName"):
+              val = (svc.get("status") or {}).get(key)
+              if val and val in protected:
+                  protected.add(val)
+
+          revs = json.loads(
+              subprocess.check_output(
+                  [
+                      "gcloud", "run", "revisions", "list",
+                      f"--service={service}", f"--region={region}", f"--project={project}",
+                      "--sort-by=~metadata.creationTimestamp", "--format=json",
+                  ],
+                  text=True,
+              )
+          )
+
+          ready_kept = 0
+          unhealthy_to_delete = []
+          retired_to_delete = []
+          for r in revs:
+              name = (r.get("metadata") or {}).get("name")
+              if not name or name in protected:
+                  if name in protected:
+                      print(f"keep protected revision {name}")
                   continue
-                fi
-                if [ "$status" != "True" ]; then
-                  echo "deleting stuck revision $name (status=$status)"
-                  gcloud run revisions delete "$name" \
-                    --region="$GCP_REGION" --project="$GCP_PROJECT_ID" --quiet
-                fi
-              done
-          set -e
+              conds = (r.get("status") or {}).get("conditions") or []
+              ready = next((c.get("status") for c in conds if c.get("type") == "Ready"), None)
+              if ready != "True":
+                  unhealthy_to_delete.append(name)
+              elif ready_kept < 10:
+                  ready_kept += 1
+              else:
+                  retired_to_delete.append(name)
+
+          # Delete unhealthy revisions first, then prune up to 120 retired revisions per deploy.
+          targets = unhealthy_to_delete + retired_to_delete[:120]
+          print(
+              f"Protected={len(protected)}, keeping {ready_kept} recent Ready revisions; "
+              f"deleting {len(unhealthy_to_delete)} stuck + {min(len(retired_to_delete), 120)} "
+              f"of {len(retired_to_delete)} retired revisions."
+          )
+
+          def delete_rev(rev_name: str) -> None:
+              subprocess.run(
+                  [
+                      "gcloud", "run", "revisions", "delete", rev_name,
+                      f"--region={region}", f"--project={project}", "--quiet",
+                  ],
+                  check=False,
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+              )
+
+          if targets:
+              with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                  list(pool.map(delete_rev, targets))
+          PY
 
       # `gcloud run deploy --source .` zips the source, ships to Cloud
       # Build, builds the Dockerfile, and updates the service while
-      # preserving env vars, secrets, and Cloud SQL connections.
+      # preserving env vars and secrets.
       # Traffic is handled in the next step: a named-revision pin
       # from the previous deploy would otherwise leave the new
       # revision at 0%.
       #
-      # --min-instances 1 keeps one warm container so the first
-      # morning click is not a scale-from-zero stall. --cpu-boost
-      # allocates extra startup CPU for faster scale-out boot.
-      # --quiet skips the "deploy to <env>?" interactive prompt.
-      # --revision-suffix forces a unique revision so a prior
-      # failed/cancelled create cannot block the next deploy.
+      # Right-sized to 1 vCPU / 1 GiB while keeping --min-instances 1
+      # and --cpu-boost so 1 warm container stays ready 24/7 at half the
+      # idle CPU/Memory cost, and attaches only the active Cloud SQL
+      # instance (`spark-db-new`, verified via `spark-new-database-url`).
       - name: Deploy to Cloud Run
         env:
           RUN_ID: ${{ github.run_id }}
@@ -114,8 +170,11 @@ jobs:
             --source . \
             --region "$GCP_REGION" \
             --project "$GCP_PROJECT_ID" \
+            --cpu 1 \
+            --memory 1Gi \
             --min-instances 1 \
             --cpu-boost \
+            --set-cloudsql-instances="spark-479222:us-central1:spark-db-new" \
             --revision-suffix="gha${RUN_ID}" \
             --quiet
 
@@ -163,12 +222,6 @@ jobs:
       # → Grant Access → role: Service Account Admin → principal:
       # the deploy SA email).
       - name: Ensure runtime SA can self-sign (GCS signed URLs)
-        # Non-fatal: if the deploy SA is missing the meta-permission
-        # (iam.serviceAccountAdmin on CLOUD_RUN_RUNTIME_SA) this
-        # step logs the error and moves on. The manually-applied
-        # binding from the IAM Console stays in place, so uploads
-        # keep working. Once the meta-permission is granted, future
-        # deploys self-heal automatically.
         continue-on-error: true
         run: |
           gcloud iam service-accounts add-iam-policy-binding \
@@ -177,6 +230,59 @@ jobs:
             --role="roles/iam.serviceAccountTokenCreator" \
             --project="$GCP_PROJECT_ID" \
             --quiet
+
+      # Self-heal Artifact Registry 10-image retention policies and 14-day
+      # lifecycle cleanup on Cloud Build / Cloud Run source staging buckets
+      # (never touching application media buckets like sparkio-production).
+      - name: Enforce Artifact Registry & build-staging bucket retention
+        continue-on-error: true
+        run: |
+          cat > /tmp/ar-cleanup-policy.json <<'JSON'
+          [
+            {
+              "name": "keep-recent-10",
+              "action": { "type": "Keep" },
+              "mostRecentVersions": { "keepCount": 10 }
+            },
+            {
+              "name": "delete-older-than-7d",
+              "action": { "type": "Delete" },
+              "condition": {
+                "tagState": "ANY",
+                "olderThan": "7d"
+              }
+            }
+          ]
+          JSON
+          for repo in cloud-run-source-deploy spark-api-new ignite-bdr-pilot; do
+            gcloud artifacts repositories set-cleanup-policies "$repo" \
+              --location="$GCP_REGION" \
+              --project="$GCP_PROJECT_ID" \
+              --policy=/tmp/ar-cleanup-policy.json \
+              --no-dry-run \
+              --quiet || true
+          done
+
+          cat > /tmp/build-staging-lifecycle.json <<'JSON'
+          {
+            "rule": [
+              {
+                "action": { "type": "Delete" },
+                "condition": { "age": 14 }
+              }
+            ]
+          }
+          JSON
+          for bucket in \
+            gs://run-sources-spark-479222-us-central1 \
+            gs://spark-479222_cloudbuild \
+            gs://ignite-bdr-build-490085168610; do
+            gcloud storage buckets update "$bucket" \
+              --lifecycle-file=/tmp/build-staging-lifecycle.json \
+              --clear-soft-delete \
+              --project="$GCP_PROJECT_ID" \
+              --quiet || true
+          done
 
       # Smoke check after the deploy — assert the newly created
       # revision is the one serving traffic and `serverInfo.databaseOk`
