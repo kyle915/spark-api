@@ -22,9 +22,9 @@ name: Ambassador job reminders
 # the cadence on purpose so no shift slips between two runs; the dedup stamps
 # keep each reminder to a single send.
 
+# Scheduled execution consolidated into `shift-ops-tick.yml` (every 10m sequential tick).
+# Manual `workflow_dispatch` preserved.
 on:
-  schedule:
-    - cron: "1,11,21,31,41,51 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:

@@ -19,9 +19,9 @@ name: Activation reminders
 # two runs even with GitHub Actions' on-the-hour cron jitter; the dedup
 # stamp keeps it to a single ping per shift.
 
+# Scheduled execution consolidated into `shift-ops-tick.yml` (every 10m sequential tick).
+# Manual `workflow_dispatch` preserved.
 on:
-  schedule:
-    - cron: "8,18,28,38,48,58 * * * *"
   workflow_dispatch:
     inputs:
       lead_minutes:

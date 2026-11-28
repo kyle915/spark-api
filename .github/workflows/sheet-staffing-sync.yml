@@ -1,7 +1,7 @@
 name: Sheet staffing sync
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "5,20,35,50 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -27,10 +27,19 @@ jobs:
             echo "::error::INTERNAL_CRON_SECRET is not set in repo secrets."
             exit 1
           fi
-          STATUS=$(curl -sS -o /tmp/cron-response.json -w '%{http_code}' -X POST "$CRON_URL?dry_run=$DRY_RUN" -H "X-Cron-Secret: $CRON_SECRET")
-          echo "HTTP $STATUS"
-          cat /tmp/cron-response.json
-          if [ "$STATUS" != "200" ]; then
-            echo "::error::Cron endpoint returned $STATUS"
-            exit 1
-          fi
+          STATUS="000"
+          for ATTEMPT in 1 2 3 4; do
+            STATUS=$(curl -sS -o /tmp/cron-response.json -w '%{http_code}' --max-time 240 -X POST "$CRON_URL?dry_run=$DRY_RUN" -H "X-Cron-Secret: $CRON_SECRET") || STATUS="000"
+            echo "Attempt $ATTEMPT -> HTTP $STATUS"
+            if [ "$STATUS" = "200" ]; then
+              cat /tmp/cron-response.json
+              exit 0
+            fi
+            if [ "$STATUS" = "400" ] || [ "$STATUS" = "401" ] || [ "$STATUS" = "403" ]; then
+              break
+            fi
+            [ "$ATTEMPT" -lt 4 ] && sleep 15
+          done
+          cat /tmp/cron-response.json || true
+          echo "::error::Cron endpoint returned $STATUS"
+          exit 1

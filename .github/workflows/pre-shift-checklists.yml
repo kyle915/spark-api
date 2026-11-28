@@ -22,9 +22,9 @@ name: Pre-shift checklists
 # the cadence on purpose so no shift slips between two runs; the dedup stamp
 # keeps each checklist to a single send (~2h before start).
 
+# Scheduled execution consolidated into `shift-ops-tick.yml` (every 10m sequential tick).
+# Manual `workflow_dispatch` preserved.
 on:
-  schedule:
-    - cron: "2,12,22,32,42,52 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:

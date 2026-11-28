@@ -102,6 +102,7 @@ jobs:
           fi
           echo "dry_run=$DRY_RUN tenant_id=${TENANT_ID:-all} dates=${DATE_FROM:-}..${DATE_TO:-} since_days=$SINCE_DAYS limit=$LIMIT reread_older=$REREAD_OLDER flags=$FLAGS file_ids=${FILE_IDS:-} find_merchant=${FIND_MERCHANT:-}"
           STATUS=$(curl -sS -o /tmp/resp.json -w '%{http_code}' \
+            --retry 3 --retry-delay 15 --retry-connrefused \
             --max-time 900 \
             -X POST "$CRON_URL" \
             -H "X-Cron-Secret: $CRON_SECRET" \

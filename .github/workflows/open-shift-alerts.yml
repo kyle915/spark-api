@@ -17,9 +17,9 @@ name: Open shift alerts
 # stampede the hosted-runner queue). notified_at dedup keeps a drop to a single
 # fan-out regardless of cron jitter.
 
+# Scheduled execution consolidated into `shift-ops-tick.yml` (every 10m sequential tick).
+# Manual `workflow_dispatch` preserved.
 on:
-  schedule:
-    - cron: "6,16,26,36,46,56 * * * *"
   workflow_dispatch:
     inputs:
       radius_miles:

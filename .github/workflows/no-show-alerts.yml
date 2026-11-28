@@ -16,9 +16,9 @@ name: No-show alerts
 # are wider than the cadence so nothing slips; the alert stamp keeps it
 # single-shot.
 
+# Scheduled execution consolidated into `shift-ops-tick.yml` (every 10m sequential tick).
+# Manual `workflow_dispatch` preserved.
 on:
-  schedule:
-    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
     inputs:
       threshold_minutes:

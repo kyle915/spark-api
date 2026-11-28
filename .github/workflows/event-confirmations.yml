@@ -36,9 +36,9 @@ name: Event confirmations
 # BEFORE CHANGING THE SWEEP, dispatch this with dry_run=true and read the log —
 # it reports every (confirmation, stage) it would fire without sending anything.
 
+# Scheduled execution consolidated into `shift-ops-tick.yml` (every 10m sequential tick).
+# Manual `workflow_dispatch` preserved.
 on:
-  schedule:
-    - cron: "4,19,34,49 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
