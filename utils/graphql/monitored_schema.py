@@ -20,12 +20,34 @@ import logging
 
 from graphql import GraphQLError
 from gqlauth.core.middlewares import JwtSchema
+from strawberry.extensions import SchemaExtension
+from strawberry.types.graphql import OperationType
+
+from utils.sidebar_counts_cache import invalidate_sidebar_counts
 
 logger = logging.getLogger("spark.graphql")
 _expected_logger = logging.getLogger("spark.graphql.expected")
 
 
+class _InvalidateSidebarCountsOnMutation(SchemaExtension):
+    """Invalidate short-TTL sidebar badge cache after any GraphQL mutation
+    (including bulk ``QuerySet.update`` / ``bulk_create`` paths that bypass
+    Django ``post_save`` / ``post_delete`` signals)."""
+
+    def on_operation(self):
+        yield
+        if self.execution_context.operation_type == OperationType.MUTATION:
+            invalidate_sidebar_counts()
+
+
 class MonitoredJwtSchema(JwtSchema):
+    def __init__(self, *args, **kwargs):
+        exts = list(kwargs.get("extensions") or [])
+        if _InvalidateSidebarCountsOnMutation not in exts:
+            exts.append(_InvalidateSidebarCountsOnMutation)
+        kwargs["extensions"] = exts
+        super().__init__(*args, **kwargs)
+
     def process_errors(self, errors, execution_context=None) -> None:
         for error in errors or []:
             original = getattr(error, "original_error", None)

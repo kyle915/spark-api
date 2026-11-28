@@ -30,12 +30,26 @@ _SIGNALS_CONNECTED = False
 _MAX_ENTRIES = 512
 
 
+_IGNORED_SIGNAL_MODELS = frozenset(
+    {
+        "CronRun",
+        "BackendErrorEvent",
+        "UsageBucket",
+        "AbuseAuditEvent",
+        "Session",
+    }
+)
+
+
 def _ttl_seconds() -> float:
     return float(getattr(settings, "SIDEBAR_COUNTS_CACHE_TTL_SECONDS", 15.0))
 
 
-def invalidate_sidebar_counts(*_args: Any, **_kwargs: Any) -> None:
+def invalidate_sidebar_counts(*_args: Any, **kwargs: Any) -> None:
     """Bump generation counter and clear cached sidebar counts immediately."""
+    sender = kwargs.get("sender")
+    if sender is not None and getattr(sender, "__name__", "") in _IGNORED_SIGNAL_MODELS:
+        return
     global _EPOCH
     with _LOCK:
         _EPOCH += 1
@@ -49,34 +63,14 @@ def _ensure_signals_connected() -> None:
     with _LOCK:
         if _SIGNALS_CONNECTED:
             return
-        from django.apps import apps
-
-        watched = (
-            ("events", "Request"),
-            ("events", "Event"),
-            ("events", "EventType"),
-            ("events", "RequestStatus"),
-            ("recaps", "Recap"),
-            ("recaps", "CustomRecap"),
-            ("ambassadors", "AmbassadorEvent"),
-            ("tenants", "TenantedUser"),
+        post_save.connect(
+            invalidate_sidebar_counts,
+            dispatch_uid="sidebar_counts_invalidate_any_save",
         )
-        for app_label, model_name in watched:
-            try:
-                model = apps.get_model(app_label, model_name)
-            except LookupError:
-                continue
-            uid = f"sidebar_counts_invalidate_{app_label}_{model_name}"
-            post_save.connect(
-                invalidate_sidebar_counts,
-                sender=model,
-                dispatch_uid=f"{uid}_save",
-            )
-            post_delete.connect(
-                invalidate_sidebar_counts,
-                sender=model,
-                dispatch_uid=f"{uid}_delete",
-            )
+        post_delete.connect(
+            invalidate_sidebar_counts,
+            dispatch_uid="sidebar_counts_invalidate_any_delete",
+        )
         _SIGNALS_CONNECTED = True
 
 
