@@ -1,6 +1,12 @@
 from django.contrib import admin
 
-from .models import AmbassadorReadLog, AuditLogEntry, RateLimitCounter, UsageBucket
+from .models import (
+    AmbassadorReadLog,
+    AuditLogEntry,
+    PersistedQuery,
+    RateLimitCounter,
+    UsageBucket,
+)
 
 
 @admin.register(AuditLogEntry)
@@ -48,3 +54,16 @@ class AmbassadorReadLogAdmin(admin.ModelAdmin):
 class RateLimitCounterAdmin(admin.ModelAdmin):
     list_display = ("key", "window_start", "count")
     search_fields = ("key",)
+
+
+@admin.register(PersistedQuery)
+class PersistedQueryAdmin(admin.ModelAdmin):
+    list_display = (
+        "operation_name",
+        "sha256_hash",
+        "doc_id",
+        "created_at",
+        "last_seen_at",
+    )
+    search_fields = ("operation_name", "sha256_hash", "doc_id")
+    readonly_fields = ("created_at", "last_seen_at")

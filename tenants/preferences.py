@@ -23,7 +23,72 @@ from strawberry.scalars import JSON
 from asgiref.sync import sync_to_async
 
 from utils.graphql.inputs import SparkGraphQLInput
+from utils.graphql.territory import normalize_chains, normalize_states
 from .models import UserPreference
+
+
+_VALID_TERRITORY_MODES = frozenset({"territory", "national"})
+
+
+def _normalize_territory(raw) -> dict:
+    """Normalize and validate a ``territory`` preference payload."""
+    if not isinstance(raw, dict):
+        raise ValueError("territory must be an object.")
+    raw_states = raw.get("states")
+    if raw_states is not None and not isinstance(raw_states, list):
+        raise ValueError("territory.states must be a list.")
+    raw_chains = raw.get("chains")
+    if raw_chains is not None and not isinstance(raw_chains, list):
+        raise ValueError("territory.chains must be a list.")
+    mode_raw = raw.get("mode")
+    mode = "national" if mode_raw is None else str(mode_raw).strip().lower()
+    if mode not in _VALID_TERRITORY_MODES:
+        raise ValueError("territory.mode must be 'territory' or 'national'.")
+    return {
+        "states": normalize_states(raw_states),
+        "chains": normalize_chains(raw_chains),
+        "mode": mode,
+    }
+
+
+def _merge_preferences(current: dict, incoming: dict) -> dict:
+    """Shallow-merge ``incoming`` over ``current``, validating & deep-merging
+    ``territory`` and ``territoriesByTenant`` so saving one tenant never
+    clobbers another tenant's territory."""
+    merged = dict(current)
+    updates = dict(incoming)
+
+    if "territory" in updates:
+        raw_t = updates.pop("territory")
+        if raw_t is None:
+            merged.pop("territory", None)
+        else:
+            merged["territory"] = _normalize_territory(raw_t)
+
+    if "territoriesByTenant" in updates:
+        raw_map = updates.pop("territoriesByTenant")
+        if raw_map is None:
+            merged.pop("territoriesByTenant", None)
+        else:
+            if not isinstance(raw_map, dict):
+                raise ValueError("territoriesByTenant must be an object.")
+            existing_map = (
+                dict(merged.get("territoriesByTenant") or {})
+                if isinstance(merged.get("territoriesByTenant"), dict)
+                else {}
+            )
+            for tid_key, terr_val in raw_map.items():
+                key = str(tid_key).strip()
+                if not key:
+                    continue
+                if terr_val is None:
+                    existing_map.pop(key, None)
+                else:
+                    existing_map[key] = _normalize_territory(terr_val)
+            merged["territoriesByTenant"] = existing_map
+
+    merged.update(updates)
+    return merged
 
 
 @strawberry.type
@@ -133,8 +198,7 @@ class MyPreferencesMutations:
             pref, _ = UserPreference.objects.get_or_create(user=user)
             if incoming:
                 current = pref.prefs if isinstance(pref.prefs, dict) else {}
-                current.update(incoming)
-                pref.prefs = current
+                pref.prefs = _merge_preferences(current, incoming)
                 pref.save(update_fields=["prefs", "updated_at"])
             return UserPreferencesType(prefs=pref.merged())
 

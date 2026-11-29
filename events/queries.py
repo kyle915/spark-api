@@ -1633,6 +1633,18 @@ def _apply_request_list_filters(
                 )
             )
 
+    from utils.graphql.territory import request_chains_q, request_states_q
+
+    if not skip_state_code and getattr(filters, "states", None):
+        st_q = request_states_q(filters.states)
+        if st_q is not None:
+            queryset = queryset.filter(st_q)
+
+    if getattr(filters, "chains", None):
+        ch_q = request_chains_q(filters.chains)
+        if ch_q is not None:
+            queryset = queryset.filter(ch_q)
+
     if filters.client_id:
         client_id = _resolve_filter_id(filters.client_id, "client")
         queryset = queryset.filter(client_id=client_id)

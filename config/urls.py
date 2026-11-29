@@ -1,7 +1,7 @@
 from django.urls import path, include
 from django.views.decorators.csrf import csrf_exempt
 from django.conf import settings
-from strawberry.django.views import AsyncGraphQLView
+from utils.abuse.graphql_view import SparkGraphQLView as AsyncGraphQLView
 
 from .schema_ambassador import schema_ambassador
 from .schema_client import schema_clients

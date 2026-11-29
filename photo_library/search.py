@@ -57,6 +57,7 @@ class Filters:
     product_ids: list[int] = field(default_factory=list)
     store: str = ""
     states: list[str] = field(default_factory=list)
+    chains: list[str] = field(default_factory=list)
     start: date | None = None
     end: date | None = None
     min_quality: int | None = None
@@ -128,6 +129,7 @@ def clean_filters(raw: dict, *, is_staff: bool) -> Filters:
         product_ids=product_ids[:20],
         store=" ".join(str(raw.get("store") or "").split())[:MAX_STORE],
         states=list(dict.fromkeys(states)),
+        chains=_clean_chains_for_photo_library(raw.get("chains")),
         start=start,
         end=end,
         min_quality=min_quality,
@@ -173,6 +175,12 @@ def visible_files(tenant_id: int, filters: Filters):
     return qs
 
 
+def _clean_chains_for_photo_library(raw_chains) -> list[str]:
+    from utils.graphql.territory import normalize_chains
+
+    return [c[:MAX_STORE] for c in normalize_chains(raw_chains)[:20]]
+
+
 def _store_q(needle: str) -> Q:
     return (
         Q(custom_recap__retailer__name__icontains=needle)
@@ -198,6 +206,17 @@ def narrow(qs, filters: Filters):
             Q(custom_recap__state__code__in=filters.states)
             | Q(custom_recap__state__isnull=True, custom_recap__event__state__code__in=filters.states)
         )
+    if filters.chains:
+        from utils.graphql.territory import recap_chains_q
+
+        ch_q = recap_chains_q(
+            filters.chains,
+            is_custom=True,
+            recap_prefix="custom_recap__",
+            event_prefix="custom_recap__event__",
+        )
+        if ch_q is not None:
+            qs = qs.filter(ch_q)
     if filters.shows:
         qs = qs.filter(library_tag__status="tagged", library_tag__shows__overlap=filters.shows)
     if filters.crowd_sizes:

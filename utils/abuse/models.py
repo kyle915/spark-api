@@ -39,6 +39,7 @@ class AuditLogEntry(models.Model):
     KIND_AMBASSADOR_READ = "ambassador_read"
     KIND_THROTTLED = "throttled"
     KIND_LOGIN = "login"
+    KIND_PERSISTED_QUERY = "persisted_query"
     KIND_CHOICES = [
         (KIND_EXPORT, "Export"),
         (KIND_BULK, "Bulk action"),
@@ -46,6 +47,7 @@ class AuditLogEntry(models.Model):
         (KIND_AMBASSADOR_READ, "Ambassador read"),
         (KIND_THROTTLED, "Throttled / rejected"),
         (KIND_LOGIN, "Login throttle"),
+        (KIND_PERSISTED_QUERY, "Persisted query"),
     ]
 
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
@@ -141,3 +143,23 @@ class AmbassadorReadLog(models.Model):
                 fields=["day", "user", "ambassador_key"], name="abuse_ba_read_uniq"
             )
         ]
+
+
+class PersistedQuery(models.Model):
+    """Relay / Apollo Automatic Persisted Query (APQ) store."""
+
+    sha256_hash = models.CharField(max_length=64, unique=True)
+    doc_id = models.CharField(max_length=128, null=True, blank=True, unique=True)
+    operation_name = models.CharField(
+        max_length=120, blank=True, default="", db_index=True
+    )
+    query = models.TextField()
+    created_at = models.DateTimeField(auto_now_add=True)
+    last_seen_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self) -> str:  # pragma: no cover - admin nicety
+        label = self.operation_name or "anonymous"
+        return f"{label} ({self.sha256_hash[:12]})"

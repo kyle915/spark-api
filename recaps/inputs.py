@@ -30,6 +30,9 @@ class RecapFiltersInput(SparkGraphQLInput):
     # retailer name + 2-letter state code, not Relay ids).
     retailer_name: str | None = None
     state_code: str | None = None
+    # R10 "My Territory" multi-value filters (2-letter state codes & chains).
+    states: list[str] | None = None
+    chains: list[str] | None = None
     # True = shared_at is set (link copied / emailed). False = not yet shared.
     shared: bool | None = None
     # True = archived_at is set (ops parked; not client-visible).

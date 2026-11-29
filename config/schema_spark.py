@@ -19,6 +19,7 @@ from utils.utils import BlockIntrospectionForAnonymous
 from legal.graphql_extension import LegalAcceptanceGate
 from legal.schema import LegalMutations, LegalQueries
 from utils.abuse.graphql_extension import SparkGuardrails, guardrail_extensions
+from utils.abuse.persisted_queries import PersistedQueryExtension
 from utils.graphql.gcs_schema import GCSQuery
 
 # Spark Schemas
@@ -31,6 +32,7 @@ schema_spark = JwtSchema(
     query=QuerySpark,
     mutation=MutationSpark,
     extensions=[
+        PersistedQueryExtension,
         DjangoOptimizerExtension,
         BlockIntrospectionForAnonymous,
         LegalAcceptanceGate,

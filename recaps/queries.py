@@ -1427,6 +1427,15 @@ async def _legacy_recaps_list_queryset(
         state_code=filters.state_code if filters else None,
         ambassador_name=filters.ambassador_name if filters else None,
     )
+    if filters:
+        from utils.graphql.territory import recap_chains_q, recap_states_q
+
+        st_q = recap_states_q(getattr(filters, "states", None))
+        if st_q is not None:
+            queryset = queryset.filter(st_q)
+        ch_q = recap_chains_q(getattr(filters, "chains", None), is_custom=False)
+        if ch_q is not None:
+            queryset = queryset.filter(ch_q)
     return _apply_activation_bucket_filter(
         queryset,
         activation_bucket=filters.activation_bucket if filters else None,
@@ -1476,6 +1485,15 @@ async def _custom_recaps_list_queryset(
         state_code=filters.state_code if filters else None,
         ambassador_name=filters.ambassador_name if filters else None,
     )
+    if filters:
+        from utils.graphql.territory import recap_chains_q, recap_states_q
+
+        st_q = recap_states_q(getattr(filters, "states", None))
+        if st_q is not None:
+            queryset = queryset.filter(st_q)
+        ch_q = recap_chains_q(getattr(filters, "chains", None), is_custom=True)
+        if ch_q is not None:
+            queryset = queryset.filter(ch_q)
     # Custom list cards label by template name (same as FE
     # activationBucketForTypeName on customRecapTemplate.name).
     queryset = _apply_activation_bucket_filter(
@@ -1618,6 +1636,8 @@ class RecapQueries:
             and getattr(filters, "end_date", None) is None
             and getattr(filters, "recap_type", None) is None
             and getattr(filters, "status", None) is None
+            and not getattr(filters, "states", None)
+            and not getattr(filters, "chains", None)
         )
 
         def _go() -> types.RecapTypeCounts:

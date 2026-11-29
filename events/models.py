@@ -391,6 +391,7 @@ class ActivationPlan(models.Model):
         default=list,
         blank=True,
     )
+    target_count = models.PositiveIntegerField(null=True, blank=True)
     tenant = models.ForeignKey(
         Tenant,
         on_delete=models.CASCADE,

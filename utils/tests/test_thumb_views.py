@@ -28,10 +28,22 @@ def _jpeg_with_orientation(orientation, width=2000, height=1000) -> bytes:
     return out.getvalue()
 
 
+def _rgba_png_bytes(width=1200, height=800) -> bytes:
+    img = Image.new("RGBA", (width, height), (90, 120, 40, 128))
+    out = io.BytesIO()
+    img.save(out, format="PNG")
+    return out.getvalue()
+
+
 @pytest.fixture
 def gcs(monkeypatch):
     """In-memory stand-in for the GCS helpers the view uses."""
     store: dict[str, bytes] = {"recaps/photo.jpg": _jpeg_bytes()}
+    content_types: dict[str, str] = {}
+
+    def fake_upload(name, data, content_type="", **_kwargs):
+        store[name] = data
+        content_types[name] = content_type
 
     monkeypatch.setattr(
         thumb_views, "blob_exists", lambda name: name in store
@@ -39,14 +51,12 @@ def gcs(monkeypatch):
     monkeypatch.setattr(
         thumb_views, "download_blob_bytes", lambda name: store.get(name)
     )
-    monkeypatch.setattr(
-        thumb_views,
-        "upload_bytes",
-        lambda name, data, content_type="": store.__setitem__(name, data),
-    )
+    monkeypatch.setattr(thumb_views, "upload_bytes", fake_upload)
     monkeypatch.setattr(
         thumb_views, "public_url", lambda name: f"https://gcs/{name}"
     )
+    store_meta = {"store": store, "content_types": content_types}
+    _ = store_meta
     return store
 
 
@@ -71,10 +81,13 @@ class TestThumbEndpoint:
     def test_generates_resizes_and_redirects(self, client, gcs):
         resp = client.get(self.URL, {"path": "recaps/photo.jpg", "w": "400"})
         assert resp.status_code == 302
-        assert resp["Location"] == "https://gcs/thumbs/w400/recaps/photo.jpg.jpg"
+        assert resp["Location"] == "https://gcs/thumbs/w400/recaps/photo.jpg.webp"
+        assert resp["Cache-Control"] == "public, max-age=31536000, immutable"
+        assert "Accept" in [v.strip() for v in resp["Vary"].split(",")]
         thumb = Image.open(
-            io.BytesIO(gcs["thumbs/w400/recaps/photo.jpg.jpg"])
+            io.BytesIO(gcs["thumbs/w400/recaps/photo.jpg.webp"])
         )
+        assert thumb.format == "WEBP"
         assert thumb.width == 400
         # Aspect ratio preserved (1200x800 → 400x266ish).
         assert 260 <= thumb.height <= 270
@@ -87,14 +100,15 @@ class TestThumbEndpoint:
         resp = client.get(self.URL, {"path": "recaps/rotated.jpg", "w": "400"})
         assert resp.status_code == 302
         thumb = Image.open(
-            io.BytesIO(gcs["thumbs/w400/recaps/rotated.jpg.jpg"])
+            io.BytesIO(gcs["thumbs/w400/recaps/rotated.jpg.webp"])
         )
+        assert thumb.format == "WEBP"
         # Corrected orientation → portrait 400x800, not sideways 400x200.
         assert thumb.width == 400
         assert thumb.height == 800
 
     def test_existing_thumb_skips_regeneration(self, client, gcs, monkeypatch):
-        gcs["thumbs/w400/recaps/photo.jpg.jpg"] = b"cached"
+        gcs["thumbs/w400/recaps/photo.jpg.webp"] = b"cached"
 
         def boom(name):  # download must never be called
             raise AssertionError("regenerated despite cached thumb")
@@ -129,7 +143,7 @@ class TestThumbEndpoint:
         with caplog.at_level("ERROR"):
             resp = client.get(self.URL, {"path": blob, "w": "400"})
         assert resp.status_code == 404
-        assert f"thumbs/w400/{blob}.jpg" not in gcs
+        assert f"thumbs/w400/{blob}.webp" not in gcs
         assert "Thumb generation failed" not in caplog.text
 
     def test_pdf_magic_bytes_skip_misnamed_blob(self, client, gcs, caplog):
@@ -140,7 +154,7 @@ class TestThumbEndpoint:
                 self.URL, {"path": "recaps/photos/mystery", "w": "400"}
             )
         assert resp.status_code == 404
-        assert "thumbs/w400/recaps/photos/mystery.jpg" not in gcs
+        assert "thumbs/w400/recaps/photos/mystery.webp" not in gcs
         assert "Thumb generation failed" not in caplog.text
 
     def test_non_image_content_type_is_skipped(self, client, gcs, monkeypatch):
@@ -158,7 +172,7 @@ class TestThumbEndpoint:
     ):
         gcs["recaps/IMG_1.heic"] = b"fake-heic-bytes"
         gcs["recaps/IMG_1.jpg"] = _jpeg_bytes()
-        gcs["thumbs/w400/recaps/IMG_1.jpg.jpg"] = b"cached-sibling-thumb"
+        gcs["thumbs/w400/recaps/IMG_1.jpg.webp"] = b"cached-sibling-thumb"
 
         def boom(name):
             raise AssertionError(f"must not download HEIC blob {name}")
@@ -166,7 +180,7 @@ class TestThumbEndpoint:
         monkeypatch.setattr(thumb_views, "download_blob_bytes", boom)
         resp = client.get(self.URL, {"path": "recaps/IMG_1.heic", "w": "400"})
         assert resp.status_code == 302
-        assert resp["Location"] == "https://gcs/thumbs/w400/recaps/IMG_1.jpg.jpg"
+        assert resp["Location"] == "https://gcs/thumbs/w400/recaps/IMG_1.jpg.webp"
 
     def test_heic_redirects_to_sibling_public_url_when_thumb_missing(
         self, client, gcs, monkeypatch
@@ -203,7 +217,98 @@ class TestThumbEndpoint:
         assert client.get(self.URL, {"path": ""}).status_code == 400
         assert (
             client.get(
-                self.URL, {"path": "thumbs/w400/recaps/photo.jpg.jpg"}
+                self.URL, {"path": "thumbs/w400/recaps/photo.jpg.webp"}
             ).status_code
             == 400
         )
+
+    def test_jpg_fallback_via_query_param_and_accept_header(self, client, gcs):
+        resp_q = client.get(
+            self.URL, {"path": "recaps/photo.jpg", "w": "400", "format": "jpg"}
+        )
+        assert resp_q.status_code == 302
+        assert resp_q["Location"] == "https://gcs/thumbs/w400/recaps/photo.jpg.jpg"
+        jpg_thumb = Image.open(io.BytesIO(gcs["thumbs/w400/recaps/photo.jpg.jpg"]))
+        assert jpg_thumb.format == "JPEG"
+        assert jpg_thumb.width == 400
+
+        # Legacy non-WebP Accept header also gets JPEG.
+        gcs["recaps/legacy.jpg"] = _jpeg_bytes()
+        resp_h = client.get(
+            self.URL,
+            {"path": "recaps/legacy.jpg", "w": "400"},
+            HTTP_ACCEPT="image/jpeg, image/png",
+        )
+        assert resp_h.status_code == 302
+        assert resp_h["Location"] == "https://gcs/thumbs/w400/recaps/legacy.jpg.jpg"
+        assert "Accept" in [v.strip() for v in resp_h["Vary"].split(",")]
+
+    def test_rgba_png_preserves_alpha_in_webp(self, client, gcs):
+        gcs["products/logo.png"] = _rgba_png_bytes()
+        resp = client.get(self.URL, {"path": "products/logo.png", "w": "400"})
+        assert resp.status_code == 302
+        assert resp["Location"] == "https://gcs/thumbs/w400/products/logo.png.webp"
+        thumb = Image.open(io.BytesIO(gcs["thumbs/w400/products/logo.png.webp"]))
+        assert thumb.format == "WEBP"
+        assert "A" in thumb.mode
+
+    def test_webp_upload_uses_image_webp_and_quality_80(self, client, monkeypatch):
+        store = {"recaps/q.jpg": _jpeg_bytes()}
+        seen_ctypes = {}
+
+        def fake_upload(name, data, content_type=""):
+            store[name] = data
+            seen_ctypes[name] = content_type
+
+        monkeypatch.setattr(thumb_views, "blob_exists", lambda name: name in store)
+        monkeypatch.setattr(thumb_views, "download_blob_bytes", lambda name: store.get(name))
+        monkeypatch.setattr(thumb_views, "upload_bytes", fake_upload)
+        monkeypatch.setattr(thumb_views, "public_url", lambda name: f"https://gcs/{name}")
+
+        assert thumb_views._WEBP_QUALITY == 80
+        resp = client.get(self.URL, {"path": "recaps/q.jpg", "w": "400"})
+        assert resp.status_code == 302
+        assert seen_ctypes["thumbs/w400/recaps/q.jpg.webp"] == "image/webp"
+
+    def test_webp_failure_falls_back_to_existing_jpg_or_original(
+        self, client, gcs, monkeypatch
+    ):
+        # 1. Existing .jpg thumb survives when WebP encoding fails.
+        gcs["thumbs/w400/recaps/photo.jpg.jpg"] = b"legacy-jpg-thumb"
+
+        def boom_webp(_img):
+            raise RuntimeError("webp encode boom")
+
+        monkeypatch.setattr(thumb_views, "_encode_webp", boom_webp)
+        resp = client.get(self.URL, {"path": "recaps/photo.jpg", "w": "400"})
+        assert resp.status_code == 302
+        assert resp["Location"] == "https://gcs/thumbs/w400/recaps/photo.jpg.jpg"
+
+        # 2. If no .jpg thumb exists either, falls back to original blob URL.
+        gcs["recaps/other.jpg"] = _jpeg_bytes()
+        resp2 = client.get(self.URL, {"path": "recaps/other.jpg", "w": "400"})
+        assert resp2.status_code == 302
+        assert resp2["Location"] == "https://gcs/recaps/other.jpg"
+
+    def test_private_media_preserves_private_cache_and_referrer(
+        self, client, gcs, monkeypatch, settings
+    ):
+        settings.PRIVATE_MEDIA_ENABLED = True
+        settings.GS_BUCKET_NAME = "bkt"
+        monkeypatch.setattr(
+            thumb_views,
+            "serve_url",
+            lambda blob: (f"https://signed/{blob}", 900),
+        )
+        from utils import private_media
+
+        tok = private_media.mint_token("recaps/photo.jpg")
+        resp = client.get(
+            self.URL,
+            {"path": f"https://api.test/api/public/media/o/{tok}/photo.jpg", "w": "400"},
+        )
+        assert resp.status_code == 302
+        assert resp["Location"] == "https://signed/thumbs/w400/recaps/photo.jpg.webp"
+        assert resp["Cache-Control"] == "private, max-age=900"
+        assert resp["Referrer-Policy"] == "no-referrer"
+        assert "Accept" in [v.strip() for v in resp["Vary"].split(",")]

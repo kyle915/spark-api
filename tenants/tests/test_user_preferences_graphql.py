@@ -222,3 +222,107 @@ class TestUserPreferencesGraphQL(BaseGraphQLTestCase):
         assert payload["success"] is False
         assert "not authenticated" in payload["message"].lower()
         assert payload["preferences"] is None
+
+    @pytest.mark.asyncio
+    async def test_territory_normalization_and_nested_per_tenant_merge(self):
+        """territory normalizes states/chains/mode; territoriesByTenant deep-merges."""
+        user = await self._create_client_user("prefs-terr", "terr@test.com")
+
+        # 1. Save territory + tenant 101 in territoriesByTenant
+        res1 = await self._execute_mutation(
+            SET_MY_PREFERENCES_MUTATION,
+            {
+                "input": {
+                    "prefs": {
+                        "timezone": "America/New_York",
+                        "territory": {
+                            "states": [" tx ", "CA", "tx", "invalid-code"],
+                            "chains": ["  Whole   Foods ", "whole foods", "Sprouts"],
+                            "mode": "territory",
+                        },
+                        "territoriesByTenant": {
+                            "101": {
+                                "states": ["tx", "ny"],
+                                "chains": ["Whole Foods"],
+                                "mode": "territory",
+                            }
+                        },
+                    }
+                }
+            },
+            self.endpoint_path,
+            user=user,
+        )
+        assert res1.errors is None
+        p1 = res1.data["setMyPreferences"]
+        assert p1["success"] is True, p1
+        prefs1 = p1["preferences"]["prefs"]
+        assert prefs1["territory"] == {
+            "states": ["TX", "CA"],
+            "chains": ["Whole Foods", "Sprouts"],
+            "mode": "territory",
+        }
+        assert prefs1["territoriesByTenant"]["101"] == {
+            "states": ["TX", "NY"],
+            "chains": ["Whole Foods"],
+            "mode": "territory",
+        }
+
+        # 2. Save tenant 202 in territoriesByTenant without clobbering tenant 101 or timezone
+        res2 = await self._execute_mutation(
+            SET_MY_PREFERENCES_MUTATION,
+            {
+                "input": {
+                    "prefs": {
+                        "territoriesByTenant": {
+                            "202": {
+                                "states": ["ca"],
+                                "chains": ["Target"],
+                                "mode": "national",
+                            }
+                        }
+                    }
+                }
+            },
+            self.endpoint_path,
+            user=user,
+        )
+        assert res2.errors is None
+        p2 = res2.data["setMyPreferences"]
+        assert p2["success"] is True
+        prefs2 = p2["preferences"]["prefs"]
+        assert prefs2["timezone"] == "America/New_York"
+        assert prefs2["currency"] == "USD ($)"
+        assert prefs2["activations"] == DEFAULT_PREFS["activations"]
+        assert prefs2["territoriesByTenant"]["101"] == {
+            "states": ["TX", "NY"],
+            "chains": ["Whole Foods"],
+            "mode": "territory",
+        }
+        assert prefs2["territoriesByTenant"]["202"] == {
+            "states": ["CA"],
+            "chains": ["Target"],
+            "mode": "national",
+        }
+
+        # 3. Invalid mode returns success=False safely without clobbering saved prefs
+        bad = await self._execute_mutation(
+            SET_MY_PREFERENCES_MUTATION,
+            {
+                "input": {
+                    "prefs": {
+                        "territory": {"states": ["TX"], "chains": [], "mode": "mars"}
+                    }
+                }
+            },
+            self.endpoint_path,
+            user=user,
+        )
+        assert bad.errors is None
+        assert bad.data["setMyPreferences"]["success"] is False
+
+        # Saved prefs remain intact
+        read_after = await self._execute_mutation(
+            MY_PREFERENCES_QUERY, {}, self.endpoint_path, user=user
+        )
+        assert read_after.data["myPreferences"]["prefs"]["territory"]["mode"] == "territory"

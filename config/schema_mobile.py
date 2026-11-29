@@ -16,6 +16,7 @@ from availability.schema import AvailabilityQueryMobile, AvailabilityMutationsMo
 from documents.schema import DocumentQueryMobile, DocumentMutationsMobile
 from announcements.schema import AnnouncementQueryMobile
 from utils.abuse.graphql_extension import MobileGuardrails, guardrail_extensions
+from utils.abuse.persisted_queries import PersistedQueryExtension
 from utils.graphql.gcs_schema import GCSQuery
 
 QueryMobile = merge_types(
@@ -52,6 +53,7 @@ schema_mobile = JwtSchema(
     query=QueryMobile,
     mutation=MutationMobile,
     extensions=[
+        PersistedQueryExtension,
         DjangoOptimizerExtension,
         BlockIntrospectionForAnonymous,
         *guardrail_extensions(MobileGuardrails),

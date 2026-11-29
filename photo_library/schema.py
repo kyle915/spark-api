@@ -32,6 +32,7 @@ class PhotoLibraryFilterInput:
     product_ids: list[str] | None = None
     store: str | None = None
     states: list[str] | None = None
+    chains: list[str] | None = None
     start_date: str | None = None
     end_date: str | None = None
     min_quality: int | None = None
@@ -59,6 +60,7 @@ class PhotoLibraryFilters:
     product_ids: list[str]
     store: str
     states: list[str]
+    chains: list[str] = strawberry.field(default_factory=list)
     start_date: str | None
     end_date: str | None
     min_quality: int | None
@@ -139,6 +141,7 @@ def _filters_type(filters) -> PhotoLibraryFilters:
         product_ids=[str(p) for p in filters.product_ids],
         store=filters.store,
         states=filters.states,
+        chains=filters.chains,
         start_date=filters.start.isoformat() if filters.start else None,
         end_date=filters.end.isoformat() if filters.end else None,
         min_quality=filters.min_quality,
@@ -173,6 +176,7 @@ def _raw(filters: PhotoLibraryFilterInput | None) -> dict:
         "product_ids": filters.product_ids,
         "store": filters.store,
         "states": filters.states,
+        "chains": filters.chains,
         "start_date": filters.start_date,
         "end_date": filters.end_date,
         "min_quality": filters.min_quality,

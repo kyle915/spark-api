@@ -843,6 +843,16 @@ ABUSE_USAGE_FLUSH_INTERVAL_SECONDS = env.float(
 # Daily detector report recipients (Ignite team only — never brands).
 ABUSE_ALERT_EMAILS = env.list("ABUSE_ALERT_EMAILS", default=BACKEND_ERROR_ALERT_EMAILS)
 
+# Relay / Apollo Automatic Persisted Queries (APQ).
+# Default False so existing raw GraphQL callers continue uninterrupted while
+# clients roll out APQ; flip True to enforce pre-registered/hashed queries.
+GRAPHQL_REQUIRE_PERSISTED_QUERIES = env.bool(
+    "GRAPHQL_REQUIRE_PERSISTED_QUERIES", default=False
+)
+GRAPHQL_PERSISTED_QUERY_CACHE_SIZE = env.int(
+    "GRAPHQL_PERSISTED_QUERY_CACHE_SIZE", default=2048
+)
+
 # Weekly mileage reimbursement report recipients (Monday cron).
 MILEAGE_REPORT_EMAILS = env.list(
     "MILEAGE_REPORT_EMAILS", default=["kyle@igniteproductions.co"]

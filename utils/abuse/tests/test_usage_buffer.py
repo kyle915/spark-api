@@ -117,8 +117,8 @@ def test_materialize_thumbs_from_bytes_generates_w400_and_w800():
         written = materialize_thumbs_from_bytes("recaps/sample-photo.jpg", raw)
 
     assert written == [
-        "thumbs/w400/recaps/sample-photo.jpg.jpg",
-        "thumbs/w800/recaps/sample-photo.jpg.jpg",
+        "thumbs/w400/recaps/sample-photo.jpg.webp",
+        "thumbs/w800/recaps/sample-photo.jpg.webp",
     ]
     assert [u[0] for u in uploaded] == written
-    assert all(u[2] == "image/jpeg" and u[1] > 0 for u in uploaded)
+    assert all(u[2] == "image/webp" and u[1] > 0 for u in uploaded)

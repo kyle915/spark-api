@@ -49,7 +49,7 @@ def test_gcs_upload_bytes_sets_immutable_and_image_cache_control(settings):
     mock_client_instance.bucket.return_value = mock_bucket
 
     with patch.object(gcs.storage, "Client", return_value=mock_client_instance):
-        gcs.upload_bytes("thumbs/w400/recaps/photo1.jpg", b"jpeg", content_type="image/jpeg")
+        gcs.upload_bytes("thumbs/w400/recaps/photo1.jpg.webp", b"webp", content_type="image/webp")
         assert mock_blob.cache_control == gcs.IMMUTABLE_CACHE_CONTROL
 
         mock_blob_recap = MagicMock()

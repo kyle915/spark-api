@@ -145,15 +145,23 @@ def media_object(request: HttpRequest, token: str, name: str = "") -> HttpRespon
             NOT_IMAGE,
             parse_width,
             redirect_to_blob,
+            request_prefers_webp,
             resolve_thumb_blob,
+            resolve_thumb_blob_for_format,
         )
 
         if blob.startswith("thumbs/"):
             return redirect_to_blob(blob)
-        target = resolve_thumb_blob(blob, parse_width(request.GET.get("w")))
+        width = parse_width(request.GET.get("w"))
+        prefer_webp = request_prefers_webp(request)
+        target = (
+            resolve_thumb_blob(blob, width)
+            if prefer_webp
+            else resolve_thumb_blob_for_format(blob, width, prefer_webp=False)
+        )
         if target is NOT_IMAGE:
             return HttpResponse(status=404)
-        return redirect_to_blob(target)
+        return redirect_to_blob(target, vary_accept=True)
 
     content_type = playback_content_type(blob)
     if content_type:

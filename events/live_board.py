@@ -21,6 +21,12 @@ from asgiref.sync import sync_to_async
 from events.models import Event
 from utils.graphql.permissions import IsClientOrSparkAdmin
 from utils.graphql.mixins import resolve_id_to_int
+from utils.graphql.territory import (
+    event_chains_q,
+    event_states_q,
+    recap_chains_q,
+    recap_states_q,
+)
 from events.staffing_board import _accessible_tenants, _iso, _venue_local
 
 # Minutes after start with no clock-in before a BA counts as a no-show
@@ -276,6 +282,48 @@ class SheetShiftRow:
 
 
 @strawberry.type
+class ClientLiveActivation:
+    """Client-safe summary of one activation happening today (zero BA PII)."""
+
+    event_uuid: str
+    store: str
+    retailer_name: str | None = None
+    city: str | None = None
+    state: str | None = None
+    start_local: str | None = None
+    end_local: str | None = None
+    clock_in_local: str | None = None
+    # "on_floor" | "starting_soon" | "wrapped"
+    status: str = "starting_soon"
+
+
+@strawberry.type
+class ClientLivePhoto:
+    """Client-safe approved field photo (no paperwork, no BA PII)."""
+
+    id: str
+    url: str
+    store: str
+    state: str
+    category: str
+    event_date: str
+
+
+@strawberry.type
+class ClientLiveSummary:
+    """Tenant-scoped live weekend/today summary for brand client users."""
+
+    date: str
+    total_today: int
+    on_floor_count: int
+    starting_soon_count: int
+    wrapped_count: int
+    states: list[str]
+    activations: list[ClientLiveActivation]
+    photos: list[ClientLivePhoto]
+
+
+@strawberry.type
 class LiveBoardQueries:
     @strawberry.field(permission_classes=[IsClientOrSparkAdmin])
     async def client_live_token(
@@ -386,9 +434,12 @@ class LiveBoardQueries:
         tenant_id: strawberry.ID | None = None,
     ) -> list[LiveBoardShift]:
         """Today's (or `date`'s) shifts with each BA's live clock status.
-        Tenant-scoped; capped at 400 shifts. `date` is YYYY-MM-DD (local)."""
+        Ignite staff only — brand users receive an empty list (use
+        ``clientLiveActivations`` for the PII-free client live summary)."""
         user = info.context.request.user
-        is_admin, allowed = await _accessible_tenants(user)
+        is_admin, _allowed = await _accessible_tenants(user)
+        if not is_admin:
+            return []
         resolved_tid = None
         if tenant_id is not None:
             try:
@@ -417,9 +468,7 @@ class LiveBoardQueries:
             open_ids = _open_shift_event_ids(now)
 
             scoped = Event.objects.all()
-            if not is_admin:
-                scoped = scoped.filter(tenant_id__in=(allowed or set()))
-            elif resolved_tid is not None:
+            if resolved_tid is not None:
                 scoped = scoped.filter(tenant_id=resolved_tid)
             # The venue's day, not the UTC day: an evening shift out west is
             # stored on the next UTC date and used to drop off today's board.
@@ -558,3 +607,303 @@ class LiveBoardQueries:
             return shifts
 
         return await sync_to_async(_go)()
+
+    @strawberry.field(permission_classes=[IsClientOrSparkAdmin])
+    async def client_live_activations(
+        self,
+        info: strawberry.Info,
+        tenant_id: strawberry.ID | None = None,
+        date: str | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
+    ) -> ClientLiveSummary:
+        """Client-safe summary of today's live activations & approved photos.
+
+        Strictly tenant-scoped and contains ZERO BA personal contact info
+        (no names, emails, phones, street addresses, pay rates, or phone GPS).
+        """
+        user = info.context.request.user
+        is_admin, allowed = await _accessible_tenants(user)
+        resolved_tid: int | None = None
+        if tenant_id is not None:
+            try:
+                resolved_tid = resolve_id_to_int(tenant_id)
+            except Exception:  # noqa: BLE001
+                resolved_tid = None
+
+        try:
+            day = _date.fromisoformat(str(date)) if date else _ops_today()
+        except (TypeError, ValueError):
+            day = _ops_today()
+        day_iso = day.isoformat()
+
+        def _empty() -> ClientLiveSummary:
+            return ClientLiveSummary(
+                date=day_iso,
+                total_today=0,
+                on_floor_count=0,
+                starting_soon_count=0,
+                wrapped_count=0,
+                states=[],
+                activations=[],
+                photos=[],
+            )
+
+        if tenant_id is not None and resolved_tid is None:
+            return _empty()
+        if not is_admin:
+            allowed_set = set(allowed or set())
+            if not allowed_set:
+                return _empty()
+            if resolved_tid is not None and resolved_tid not in allowed_set:
+                return _empty()
+            target_tids = [resolved_tid] if resolved_tid is not None else sorted(allowed_set)
+        else:
+            target_tids = [resolved_tid] if resolved_tid is not None else None
+
+        def _go() -> ClientLiveSummary:
+            from django.db.models import Q
+            from django.utils import timezone
+            from ambassadors.attendance_hours import clock_facts
+            from events.venue_day import event_ids_on_venue_day
+            from recaps.models import CustomRecapFile
+            from recaps.photo_gallery import _IMAGE_SUFFIXES, _image_url
+            from recaps.tenant_overview import _approved_only
+            from recaps.types import _PAPERWORK_CATEGORY_RE
+
+            now = timezone.now()
+            open_ids = _open_shift_event_ids(now)
+
+            scoped = Event.objects.filter(
+                Q(request__isnull=True) | Q(request__deleted_at__isnull=True)
+            )
+            if target_tids is not None:
+                scoped = scoped.filter(tenant_id__in=target_tids)
+            st_q = event_states_q(states)
+            if st_q is not None:
+                scoped = scoped.filter(st_q)
+            ch_q = event_chains_q(chains)
+            if ch_q is not None:
+                scoped = scoped.filter(ch_q)
+
+            day_ids = event_ids_on_venue_day(scoped, day)
+            qs = (
+                scoped.filter(Q(id__in=day_ids) | Q(id__in=open_ids))
+                .select_related(
+                    "tenant",
+                    "request",
+                    "request__location",
+                    "request__location__state",
+                    "request__state",
+                    "retailer",
+                    "retailer__location",
+                    "retailer__location__state",
+                    "location",
+                    "location__state",
+                    "state",
+                    "timezone",
+                )
+                .prefetch_related("ambassadors_events")
+                .order_by("start_time", "name")
+            )
+            events = list(qs[:400])
+            event_ids = [ev.id for ev in events]
+            facts = clock_facts(event_ids)
+
+            activations: list[ClientLiveActivation] = []
+            on_floor_count = 0
+            starting_soon_count = 0
+            wrapped_count = 0
+
+            for ev in events:
+                active_facts = []
+                has_active_booking = False
+                for ae in ev.ambassadors_events.all():
+                    f = facts.get((ev.id, ae.ambassador_id))
+                    if not ae.is_approved and not f:
+                        continue
+                    has_active_booking = True
+                    if f:
+                        active_facts.append(f)
+
+                if not has_active_booking:
+                    continue
+
+                if any(f.get("latest_kind") == "clock_in" for f in active_facts):
+                    status = "on_floor"
+                    on_floor_count += 1
+                elif active_facts and all(
+                    f.get("latest_kind") == "clock_out" for f in active_facts
+                ):
+                    status = "wrapped"
+                    wrapped_count += 1
+                else:
+                    status = "starting_soon"
+                    starting_soon_count += 1
+
+                first_ins = [
+                    f.get("first_in") for f in active_facts if f.get("first_in") is not None
+                ]
+                earliest_in = min(first_ins) if first_ins else None
+
+                retailer_name = None
+                if ev.retailer_id and getattr(ev, "retailer", None):
+                    retailer_name = ev.retailer.name
+                elif ev.request_id and getattr(ev, "request", None):
+                    retailer_name = getattr(ev.request, "retailer_name", None)
+                store = retailer_name or ev.name or ""
+
+                city = (
+                    getattr(getattr(ev, "location", None), "name", None)
+                    or getattr(
+                        getattr(getattr(ev, "retailer", None), "location", None),
+                        "name",
+                        None,
+                    )
+                    or getattr(
+                        getattr(getattr(ev, "request", None), "location", None),
+                        "name",
+                        None,
+                    )
+                    or None
+                )
+                state_code = (
+                    getattr(getattr(ev, "state", None), "code", None)
+                    or getattr(
+                        getattr(getattr(ev, "location", None), "state", None),
+                        "code",
+                        None,
+                    )
+                    or getattr(
+                        getattr(
+                            getattr(getattr(ev, "retailer", None), "location", None),
+                            "state",
+                            None,
+                        ),
+                        "code",
+                        None,
+                    )
+                    or getattr(
+                        getattr(getattr(ev, "request", None), "state", None),
+                        "code",
+                        None,
+                    )
+                    or getattr(
+                        getattr(
+                            getattr(getattr(ev, "request", None), "location", None),
+                            "state",
+                            None,
+                        ),
+                        "code",
+                        None,
+                    )
+                    or ""
+                ).strip().upper() or None
+
+                activations.append(
+                    ClientLiveActivation(
+                        event_uuid=str(ev.uuid),
+                        store=store,
+                        retailer_name=retailer_name,
+                        city=city,
+                        state=state_code,
+                        start_local=_venue_local(ev, getattr(ev, "start_time", None)),
+                        end_local=_venue_local(ev, getattr(ev, "end_time", None)),
+                        clock_in_local=_venue_local(ev, earliest_in),
+                        status=status,
+                    )
+                )
+
+            states_present = sorted({a.state for a in activations if a.state})
+
+            # Approved, non-archived, non-paperwork field photos for the same scope.
+            photos: list[ClientLivePhoto] = []
+            photo_qs = CustomRecapFile.objects.filter(
+                custom_recap__archived_at__isnull=True,
+            ).filter(
+                Q(custom_recap__event__request__isnull=True)
+                | Q(custom_recap__event__request__deleted_at__isnull=True)
+            )
+            if target_tids is not None:
+                photo_qs = photo_qs.filter(custom_recap__tenant_id__in=target_tids)
+            photo_qs = _approved_only(photo_qs, "custom_recap__")
+            img_q = Q()
+            for suffix in _IMAGE_SUFFIXES:
+                img_q |= Q(url__iendswith=suffix)
+            photo_qs = (
+                photo_qs.filter(img_q)
+                .exclude(
+                    file_recap_category__name__iregex=_PAPERWORK_CATEGORY_RE.pattern
+                )
+                .exclude(receipt_reading__status="read")
+                .exclude(photo_score__kind__in=["receipt", "screenshot"])
+            )
+            pst_q = recap_states_q(
+                states,
+                recap_prefix="custom_recap__",
+                event_prefix="custom_recap__event__",
+            )
+            if pst_q is not None:
+                photo_qs = photo_qs.filter(pst_q)
+            pch_q = recap_chains_q(
+                chains,
+                is_custom=True,
+                recap_prefix="custom_recap__",
+                event_prefix="custom_recap__event__",
+            )
+            if pch_q is not None:
+                photo_qs = photo_qs.filter(pch_q)
+            photo_qs = (
+                photo_qs.select_related(
+                    "file_recap_category",
+                    "custom_recap",
+                    "custom_recap__event",
+                    "custom_recap__event__retailer",
+                    "custom_recap__event__state",
+                    "custom_recap__retailer",
+                    "custom_recap__state",
+                )
+                .order_by("-custom_recap__event__date", "-id")[:12]
+            )
+            for pf in photo_qs:
+                url = _image_url(pf)
+                if not url:
+                    continue
+                recap = pf.custom_recap
+                ev = getattr(recap, "event", None)
+                when = getattr(ev, "date", None) or getattr(ev, "start_time", None)
+                p_store = (
+                    getattr(getattr(recap, "retailer", None), "name", None)
+                    or getattr(getattr(ev, "retailer", None), "name", None)
+                    or getattr(ev, "name", None)
+                    or recap.name
+                    or ""
+                )
+                p_state = (
+                    getattr(getattr(recap, "state", None), "code", None)
+                    or getattr(getattr(ev, "state", None), "code", None)
+                    or ""
+                ).strip().upper()
+                photos.append(
+                    ClientLivePhoto(
+                        id=str(pf.id),
+                        url=url,
+                        store=p_store,
+                        state=p_state,
+                        category=getattr(pf.file_recap_category, "name", None) or "",
+                        event_date=when.date().isoformat() if when else "",
+                    )
+                )
+
+            return ClientLiveSummary(
+                date=day_iso,
+                total_today=len(activations),
+                on_floor_count=on_floor_count,
+                starting_soon_count=starting_soon_count,
+                wrapped_count=wrapped_count,
+                states=states_present,
+                activations=activations,
+                photos=photos,
+            )
+
+        return await sync_to_async(_go, thread_sensitive=True)()

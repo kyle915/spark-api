@@ -18,12 +18,19 @@ from strawberry import relay
 
 from events import models
 from events.inputs import BaseTenantInput
+from events.staffing_board import _accessible_tenants
 from utils.graphql.inputs import SparkGraphQLInput
 from utils.graphql.mixins import (
     SparkGraphQLMixin,
     resolve_id_to_int,
 )
-from utils.graphql.permissions import StrictIsAuthenticated
+from utils.graphql.permissions import IsClientOrSparkAdmin, StrictIsAuthenticated
+from utils.graphql.territory import (
+    event_chains_q,
+    event_states_q,
+    request_chains_q,
+    request_states_q,
+)
 from utils.utils import build_mutation_response
 
 
@@ -78,9 +85,24 @@ class ActivationPlanType:
     markets: List[str]
     request_count: int
     pipeline: ActivationPlanPipeline
+    target_count: int | None = None
     owner_id: strawberry.ID | None = None
     owner_name: str | None = None
     owner_email: str | None = None
+
+
+@strawberry.type
+class ProgramPacingType:
+    """Tenant-scoped activation pacing against a plan/contract target."""
+
+    completed: int
+    scheduled: int
+    target: int | None
+    remaining: int | None
+    pace_pct: float | None
+    plan_name: str | None = None
+    start_date: str | None = None
+    end_date: str | None = None
 
 
 @strawberry.type
@@ -107,6 +129,7 @@ class CreateActivationPlanInput(BaseTenantInput):
     start_date: str | None = None
     end_date: str | None = None
     markets: list[str] | None = None
+    target_count: int | None = None
     owner_id: strawberry.ID | None = None
 
 
@@ -118,6 +141,8 @@ class UpdateActivationPlanInput(SparkGraphQLInput):
     start_date: str | None = None
     end_date: str | None = None
     markets: list[str] | None = None
+    target_count: int | None = None
+    clear_target_count: bool | None = None
     owner_id: strawberry.ID | None = None
     clear_owner: bool | None = None
 
@@ -217,6 +242,7 @@ def _serialize_plan(plan: models.ActivationPlan) -> ActivationPlanType:
         start_date=plan.start_date.isoformat() if plan.start_date else None,
         end_date=plan.end_date.isoformat() if plan.end_date else None,
         markets=list(plan.markets or []),
+        target_count=plan.target_count,
         request_count=pipe.planned,
         pipeline=pipe,
         owner_id=owner_id,
@@ -334,6 +360,172 @@ class ActivationPlanQueries:
 
         return await sync_to_async(_get)()
 
+    @strawberry.field(permission_classes=[IsClientOrSparkAdmin])
+    async def program_pacing(
+        self,
+        info: strawberry.Info,
+        tenant_id: strawberry.ID,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        activation_plan_id: strawberry.ID | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
+    ) -> ProgramPacingType:
+        """Tenant-scoped completed / scheduled / target activation pacing."""
+        user = info.context.request.user
+        is_admin, allowed = await _accessible_tenants(user)
+        tid = resolve_id_to_int(tenant_id)
+        if not is_admin and tid not in (allowed or set()):
+            raise GraphQLError("Not allowed for this tenant.")
+
+        start_d = _parse_date(start_date)
+        end_d = _parse_date(end_date)
+        plan_pk = resolve_id_to_int(activation_plan_id) if activation_plan_id else None
+
+        def _compute() -> ProgramPacingType:
+            from django.db.models import Sum
+            from django.db.models.functions import Coalesce
+            from recaps import models as rm
+            from recaps.filed import custom_filed_q, legacy_filed_q
+            from recaps.tenant_overview import (
+                _ACTIVATION_STATUS_Q,
+                _inclusive_dates_to_window,
+            )
+
+            eff_start = start_d
+            eff_end = end_d
+            plan = None
+            if plan_pk is not None:
+                plan = models.ActivationPlan.objects.filter(
+                    id=plan_pk, tenant_id=tid
+                ).first()
+                if plan is None:
+                    raise GraphQLError("Plan not found.")
+                if eff_start is None and plan.start_date is not None:
+                    eff_start = plan.start_date
+                if eff_end is None and plan.end_date is not None:
+                    eff_end = plan.end_date
+                target = plan.target_count
+                plan_name = plan.name
+            else:
+                plan_name = None
+                plan_qs = models.ActivationPlan.objects.filter(
+                    tenant_id=tid, target_count__isnull=False
+                )
+                if eff_start is not None:
+                    plan_qs = plan_qs.filter(
+                        Q(end_date__isnull=True) | Q(end_date__gte=eff_start)
+                    )
+                if eff_end is not None:
+                    plan_qs = plan_qs.filter(
+                        Q(start_date__isnull=True) | Q(start_date__lte=eff_end)
+                    )
+                agg = plan_qs.aggregate(total=Sum("target_count"))
+                target = agg["total"]
+
+            approved_legacy = rm.Recap.objects.filter(
+                legacy_filed_q(),
+                event_id=OuterRef("pk"),
+                approved=True,
+                archived_at__isnull=True,
+            )
+            approved_custom = rm.CustomRecap.objects.filter(
+                custom_filed_q(),
+                event_id=OuterRef("pk"),
+                approved=True,
+                archived_at__isnull=True,
+                exclude_from_aggregates=False,
+            )
+            ev_qs = models.Event.objects.filter(
+                tenant_id=tid, exclude_from_dashboard=False
+            ).filter(Q(request__isnull=True) | Q(request__deleted_at__isnull=True))
+            if plan is not None:
+                ev_qs = ev_qs.filter(request__activation_plan_id=plan.id)
+            window = _inclusive_dates_to_window(eff_start, eff_end)
+            if window is not None:
+                win_start, win_end = window
+                ev_qs = ev_qs.annotate(
+                    _evtdate=Coalesce("date", "start_time", "request__date")
+                ).filter(_evtdate__gte=win_start)
+                if win_end is not None:
+                    ev_qs = ev_qs.filter(_evtdate__lt=win_end)
+            st_ev_q = event_states_q(states)
+            if st_ev_q is not None:
+                ev_qs = ev_qs.filter(st_ev_q)
+            ch_ev_q = event_chains_q(chains)
+            if ch_ev_q is not None:
+                ev_qs = ev_qs.filter(ch_ev_q)
+            completed = (
+                ev_qs.annotate(
+                    _has_approved=Exists(approved_legacy) | Exists(approved_custom)
+                )
+                .filter(_has_approved=True)
+                .count()
+            )
+
+            req_approved_legacy = rm.Recap.objects.filter(
+                legacy_filed_q(),
+                event__request_id=OuterRef("pk"),
+                approved=True,
+                archived_at__isnull=True,
+            )
+            req_approved_custom = rm.CustomRecap.objects.filter(
+                custom_filed_q(),
+                event__request_id=OuterRef("pk"),
+                approved=True,
+                archived_at__isnull=True,
+                exclude_from_aggregates=False,
+            )
+            req_qs = models.Request.objects.filter(
+                tenant_id=tid, deleted_at__isnull=True
+            ).filter(_ACTIVATION_STATUS_Q)
+            if plan is not None:
+                req_qs = req_qs.filter(activation_plan_id=plan.id)
+            if eff_start is not None:
+                req_qs = req_qs.filter(date__date__gte=eff_start)
+            if eff_end is not None:
+                req_qs = req_qs.filter(date__date__lte=eff_end)
+            st_req_q = request_states_q(states)
+            if st_req_q is not None:
+                req_qs = req_qs.filter(st_req_q)
+            ch_req_q = request_chains_q(chains)
+            if ch_req_q is not None:
+                req_qs = req_qs.filter(ch_req_q)
+            scheduled = (
+                req_qs.annotate(
+                    _has_approved=Exists(req_approved_legacy)
+                    | Exists(req_approved_custom)
+                )
+                .filter(_has_approved=False)
+                .count()
+            )
+
+            if target is not None:
+                target_int = int(target)
+                remaining = max(0, target_int - completed - scheduled)
+                pace_pct = (
+                    round((completed / target_int) * 100, 1)
+                    if target_int > 0
+                    else None
+                )
+            else:
+                target_int = None
+                remaining = None
+                pace_pct = None
+
+            return ProgramPacingType(
+                completed=completed,
+                scheduled=scheduled,
+                target=target_int,
+                remaining=remaining,
+                pace_pct=pace_pct,
+                plan_name=plan_name,
+                start_date=eff_start.isoformat() if eff_start else None,
+                end_date=eff_end.isoformat() if eff_end else None,
+            )
+
+        return await sync_to_async(_compute, thread_sensitive=True)()
+
 
 @strawberry.type
 class ActivationPlanMutations:
@@ -358,12 +550,15 @@ class ActivationPlanMutations:
 
             def _create() -> models.ActivationPlan:
                 _check_owner(owner_id, tenant.id, is_admin)
+                if input.target_count is not None and input.target_count < 0:
+                    raise GraphQLError("targetCount must be non-negative.")
                 return models.ActivationPlan.objects.create(
                     name=name,
                     concept_brief=(input.concept_brief or "").strip(),
                     start_date=_parse_date(input.start_date),
                     end_date=_parse_date(input.end_date),
                     markets=_clean_markets(input.markets),
+                    target_count=input.target_count,
                     tenant=tenant,
                     owner_id=owner_id or user.id,
                     created_by=user,
@@ -425,6 +620,12 @@ class ActivationPlanMutations:
                     )
                 if input.markets is not None:
                     plan.markets = _clean_markets(input.markets)
+                if input.clear_target_count:
+                    plan.target_count = None
+                elif input.target_count is not None:
+                    if input.target_count < 0:
+                        raise GraphQLError("targetCount must be non-negative.")
+                    plan.target_count = input.target_count
                 if input.clear_owner:
                     plan.owner_id = None
                 elif input.owner_id:

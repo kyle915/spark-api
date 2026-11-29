@@ -20,6 +20,7 @@ from events.queries import RequestQueriesService
 from tenants.models import Tenant
 from utils.graphql.mixins import SELECTED_TENANT_HEADER
 from utils.graphql.permissions import IsClientOrSparkAdmin
+from utils.graphql.territory import request_chains_q, request_states_q
 
 DATE_FIELD_SCHEDULED = "date"
 DATE_FIELD_CREATED = "created_at"
@@ -78,6 +79,8 @@ def compute_tenant_requests_rollup(
     start_date: date | None = None,
     end_date: date | None = None,
     date_field: str = DATE_FIELD_SCHEDULED,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
 ) -> TenantRequestsRollup:
     """Aggregate live requests for one tenant in SQL without hydrating rows."""
     use_created = (date_field or "").strip().lower() in {
@@ -96,6 +99,12 @@ def compute_tenant_requests_rollup(
         qs = qs.filter(**{f"{col}__date__gte": start_date})
     if end_date is not None:
         qs = qs.filter(**{f"{col}__date__lte": end_date})
+    st_q = request_states_q(states)
+    if st_q is not None:
+        qs = qs.filter(st_q)
+    ch_q = request_chains_q(chains)
+    if ch_q is not None:
+        qs = qs.filter(ch_q)
 
     day_rows = list(
         qs.annotate(_day=TruncDate(col, tzinfo=dt_timezone.utc))
@@ -169,6 +178,8 @@ class RequestRollupQueries:
         start_date: date | None = None,
         end_date: date | None = None,
         date_field: str = DATE_FIELD_SCHEDULED,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> TenantRequestsRollup:
         """Server-computed request counts by day, type, and top retailers."""
         service = RequestQueriesService()
@@ -190,6 +201,8 @@ class RequestRollupQueries:
                 start_date=start_date,
                 end_date=end_date,
                 date_field=date_field,
+                states=states,
+                chains=chains,
             ),
             thread_sensitive=True,
         )()

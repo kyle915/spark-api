@@ -2233,6 +2233,8 @@ def conversion_window_totals(
     detail: bool = False,
     by_month: bool = False,
     approved_between: tuple | None = None,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
 ) -> dict:
     """Retail + On-Premise CONV totals for one inclusive window.
 
@@ -2265,16 +2267,28 @@ def conversion_window_totals(
         bucket["base"] += base
         bucket["sold"] += units
 
+    from utils.graphql.territory import recap_chains_q, recap_states_q
+
+    legacy_state_q = recap_states_q(states)
+    legacy_chain_q = recap_chains_q(chains, is_custom=False)
+    custom_state_q = recap_states_q(states)
+    custom_chain_q = recap_chains_q(chains, is_custom=True)
+
     # Activation type: the Request's type, else the Event's own type
     # (standing walk-up / agency events have no Request), else the
     # recap template's name. Keying on the Request alone dropped every
     # walk-up recap from CONV.
+    legacy_base_qs = Recap.objects.filter(
+        approved_q, event__tenant_id=tenant_id, archived_at__isnull=True
+    )
+    if legacy_state_q is not None:
+        legacy_base_qs = legacy_base_qs.filter(legacy_state_q)
+    if legacy_chain_q is not None:
+        legacy_base_qs = legacy_base_qs.filter(legacy_chain_q)
     legacy = (
         _approved_only(
             _filter_event_window(
-                Recap.objects.filter(
-                    approved_q, event__tenant_id=tenant_id, archived_at__isnull=True
-                ),
+                legacy_base_qs,
                 "event__",
                 window,
             ),
@@ -2343,12 +2357,17 @@ def conversion_window_totals(
                     }
                 )
 
+    custom_base_qs = CustomRecap.objects.filter(
+        approved_q, tenant_id=tenant_id, archived_at__isnull=True
+    )
+    if custom_state_q is not None:
+        custom_base_qs = custom_base_qs.filter(custom_state_q)
+    if custom_chain_q is not None:
+        custom_base_qs = custom_base_qs.filter(custom_chain_q)
     custom = (
         _approved_only(
             _filter_event_window(
-                CustomRecap.objects.filter(
-                    approved_q, tenant_id=tenant_id, archived_at__isnull=True
-                ),
+                custom_base_qs,
                 "event__",
                 window,
             ),
@@ -2722,6 +2741,9 @@ def tenant_conversion_kpis(
     tenant_id: int,
     start: date | None,
     end: date | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
 ) -> dict:
     """Retail + On-Premise conversion for an inclusive date window + prior twin.
 
@@ -2765,8 +2787,12 @@ def tenant_conversion_kpis(
     prev_end = start - timedelta(days=1)
     prev_start = prev_end - timedelta(days=days - 1)
 
-    cur = conversion_window_totals(tenant_id, start, end)
-    prev = conversion_window_totals(tenant_id, prev_start, prev_end)
+    cur = conversion_window_totals(
+        tenant_id, start, end, states=states, chains=chains
+    )
+    prev = conversion_window_totals(
+        tenant_id, prev_start, prev_end, states=states, chains=chains
+    )
     cur_sold, cur_sampled = cur["sold"], cur["base"]
     prev_sold, prev_sampled = prev["sold"], prev["base"]
 

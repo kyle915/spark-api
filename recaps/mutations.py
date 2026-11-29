@@ -2384,6 +2384,10 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                             )
                             if heic_conversion.is_heic_blob(blob_name):
                                 heic_conversion.schedule_jpg_sibling_blob(blob_name)
+                            else:
+                                from utils.thumb_views import schedule_photo_thumbs
+
+                                schedule_photo_thumbs([blob_name])
                     else:
                         blob_to_file = {
                             extract_blob_name_from_url(str(file.url)): file
@@ -2502,6 +2506,10 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                             )
                             if heic_conversion.is_heic_blob(blob_name):
                                 heic_conversion.schedule_jpg_sibling_blob(blob_name)
+                            else:
+                                from utils.thumb_views import schedule_photo_thumbs
+
+                                schedule_photo_thumbs([blob_name])
                             final_files.append(custom_recap_file)
 
                         removed_files = list(blob_to_file.values())
@@ -3477,6 +3485,10 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                         file_recap_category=file_recap_category,
                         created_by=self.user,
                     )
+                else:
+                    from utils.thumb_views import schedule_photo_thumbs
+
+                    schedule_photo_thumbs([blob_name])
                 return recap
 
         return await create_file()
@@ -3566,6 +3578,10 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 # <img> (displayUrl rewrites .heic→.jpg when present).
                 if heic_conversion.is_heic_blob(blob_name):
                     heic_conversion.schedule_jpg_sibling_blob(blob_name)
+                else:
+                    from utils.thumb_views import schedule_photo_thumbs
+
+                    schedule_photo_thumbs([blob_name])
                 return custom_recap
 
         return await create_file()

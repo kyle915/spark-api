@@ -44,6 +44,7 @@ def _narrowed(filters) -> bool:
         for name in (
             "rmm_asigned_id", "distributor_id", "distributor_ids",
             "state_id", "state_ids", "retailer_id", "retailer_ids",
+            "states", "chains",
         )
     )
 

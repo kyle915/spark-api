@@ -77,6 +77,7 @@ from legal.schema import LegalMutations, LegalQueries
 from pilot.schema import PilotMutations, PilotQueries
 from utils.graphql.gcs_schema import GCSQuery
 from utils.abuse.graphql_extension import guardrail_extensions
+from utils.abuse.persisted_queries import PersistedQueryExtension
 
 # Clients Schemas
 QueryClients = merge_types(
@@ -182,6 +183,7 @@ schema_clients = JwtSchema(
     query=QueryClients,
     mutation=MutationClients,
     extensions=[
+        PersistedQueryExtension,
         DjangoOptimizerExtension,
         BlockIntrospectionForAnonymous,
         LegalAcceptanceGate,

@@ -392,6 +392,16 @@ class DashboardQueriesService(SparkGraphQLMixin):
                 | Q(request__retailer_id__in=retailer_ids)
             )
 
+        from utils.graphql.territory import event_chains_q, event_states_q
+
+        st_q = event_states_q(getattr(filters, "states", None))
+        if st_q is not None:
+            queryset = queryset.filter(st_q)
+
+        ch_q = event_chains_q(getattr(filters, "chains", None))
+        if ch_q is not None:
+            queryset = queryset.filter(ch_q)
+
         return queryset
 
     def _get_event_dashboard_date_range(
@@ -494,6 +504,17 @@ class DashboardQueriesService(SparkGraphQLMixin):
         )
         if retailer_ids:
             filter_dict['retailer_ids'] = ",".join(str(r) for r in retailer_ids)
+
+        from utils.graphql.territory import normalize_chains, normalize_states
+
+        states_norm = sorted(normalize_states(getattr(filters, "states", None)))
+        if states_norm:
+            filter_dict["states"] = ",".join(states_norm)
+        chains_norm = sorted(
+            c.casefold() for c in normalize_chains(getattr(filters, "chains", None))
+        )
+        if chains_norm:
+            filter_dict["chains"] = ",".join(chains_norm)
         tenant_id = self._resolve_filter_tenant_id(filters)
         if tenant_id:
             filter_dict['tenant_id'] = str(tenant_id)

@@ -157,6 +157,13 @@ def ensure_jpg_sibling(
         logger.warning("HEIC sibling upload failed (%s): %s", jpg_blob, exc)
         return None
 
+    try:
+        from utils.thumb_views import materialize_thumbs_from_bytes
+
+        materialize_thumbs_from_bytes(jpg_blob, jpg_bytes)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("HEIC sibling thumb prewarm failed (%s): %s", jpg_blob, exc)
+
     sibling = models.RecapFile.objects.create(
         recap_id=recap_id,
         name="Auto-generated JPG variant",
@@ -212,6 +219,13 @@ def ensure_jpg_sibling_blob(heic_blob_name: str) -> Optional[str]:
     except Exception as exc:
         logger.warning("HEIC sibling blob upload failed (%s): %s", jpg_blob, exc)
         return None
+
+    try:
+        from utils.thumb_views import materialize_thumbs_from_bytes
+
+        materialize_thumbs_from_bytes(jpg_blob, jpg_bytes)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("HEIC sibling blob thumb prewarm failed (%s): %s", jpg_blob, exc)
 
     return jpg_blob
 

@@ -46,6 +46,7 @@ from PIL import UnidentifiedImageError
 
 from utils import private_media
 from utils.gcs import (
+    IMMUTABLE_CACHE_CONTROL,
     blob_exists,
     download_blob_bytes,
     extract_blob_name_from_url,
@@ -61,23 +62,48 @@ logger = logging.getLogger(__name__)
 ALLOWED_WIDTHS = (400, 800)
 # Don't try to resize originals beyond this size (pathological uploads).
 _MAX_ORIGINAL_BYTES = 40 * 1024 * 1024
+_WEBP_QUALITY = 80
 _JPEG_QUALITY = 78
 # Browsers may cache the redirect itself; the thumb object is immutable.
 _REDIRECT_CACHE = "public, max-age=86400"
+_PUBLIC_IMMUTABLE_CACHE = IMMUTABLE_CACHE_CONTROL
 _PDF_MAGIC = b"%PDF"
 # Not enough signal to skip Pillow — some uploads have no useful type.
 _UNKNOWN_CONTENT_TYPES = frozenset({"", "application/octet-stream"})
 
 
-def _thumb_blob_name(blob: str, width: int) -> str:
-    # Thumbs always store as JPEG regardless of source extension; keeping
-    # the original path inside the key makes the mapping auditable.
-    return f"thumbs/w{width}/{blob}.jpg"
+def _thumb_blob_name(blob: str, width: int, ext: str = "webp") -> str:
+    # Keeping the original path inside the key makes the mapping auditable.
+    return f"thumbs/w{width}/{blob}.{ext}"
 
 
-def _redirect(url: str) -> HttpResponse:
+def _jpg_thumb_blob_name(blob: str, width: int) -> str:
+    return _thumb_blob_name(blob, width, ext="jpg")
+
+
+def request_prefers_webp(request: HttpRequest) -> bool:
+    """Return True unless the caller asks for JPEG or sends a non-WebP Accept."""
+    fmt = (request.GET.get("format") or "").strip().lower()
+    if fmt in ("jpg", "jpeg"):
+        return False
+    if fmt == "webp":
+        return True
+    accept = (request.headers.get("accept") or "").strip().lower()
+    if (
+        accept
+        and "image/webp" not in accept
+        and "*/*" not in accept
+        and "image/*" not in accept
+    ):
+        return False
+    return True
+
+
+def _redirect(url: str, *, cache_control: str = _REDIRECT_CACHE, vary_accept: bool = False) -> HttpResponse:
     resp = HttpResponseRedirect(url)
-    resp["Cache-Control"] = _REDIRECT_CACHE
+    resp["Cache-Control"] = cache_control
+    if vary_accept:
+        resp["Vary"] = "Accept"
     return resp
 
 
@@ -117,16 +143,40 @@ class _NotImage:
 NOT_IMAGE = _NotImage()
 
 
-def resolve_thumb_blob(blob: str, width: int):
-    """The blob to serve for a ``width`` thumbnail of ``blob``.
+def _encode_webp(img) -> bytes:
+    if img.mode not in ("RGB", "RGBA", "L", "LA"):
+        has_alpha = "A" in img.mode or "transparency" in img.info
+        img = img.convert("RGBA" if has_alpha else "RGB")
+    out = io.BytesIO()
+    img.save(out, format="WEBP", quality=_WEBP_QUALITY, method=4)
+    return out.getvalue()
 
-    Returns the thumb (materializing it on first request), a HEIC's JPG
-    sibling or sibling thumb, or the original when no thumb can be made
-    (missing/oversized/narrow/undecodable photo). Returns ``NOT_IMAGE`` for
-    documents. Never raises. Callers decide HOW to serve the returned key
-    (public URL vs signed URL), so this works for public and private objects.
-    """
-    thumb_blob = _thumb_blob_name(blob, width)
+
+def _encode_jpeg(img) -> bytes:
+    if img.mode not in ("RGB", "L"):
+        img = img.convert("RGB")
+    out = io.BytesIO()
+    img.save(out, format="JPEG", quality=_JPEG_QUALITY, optimize=True)
+    return out.getvalue()
+
+
+def _upload_thumb_bytes(thumb_blob: str, data: bytes, content_type: str) -> None:
+    if private_media.enabled() and not private_media.is_public_blob(thumb_blob):
+        upload_bytes(
+            thumb_blob,
+            data,
+            content_type=content_type,
+            cache_control="private, no-store",
+        )
+    else:
+        upload_bytes(thumb_blob, data, content_type=content_type)
+
+
+def _resolve_thumb_blob(blob: str, width: int, *, prefer_webp: bool = True):
+    """Internal thumbnail resolver supporting WebP primary + JPEG fallback."""
+    webp_thumb = _thumb_blob_name(blob, width, ext="webp")
+    jpg_thumb = _jpg_thumb_blob_name(blob, width)
+    thumb_blob = webp_thumb if prefer_webp else jpg_thumb
 
     if _is_non_image_blob(blob):
         return NOT_IMAGE
@@ -136,10 +186,13 @@ def resolve_thumb_blob(blob: str, width: int):
     # else the sibling. Conversion is scheduled at upload.
     if is_heic_blob(blob):
         sibling = jpg_blob_name_for(blob)
-        sibling_thumb = _thumb_blob_name(sibling, width)
+        sibling_webp = _thumb_blob_name(sibling, width, ext="webp")
+        sibling_jpg = _jpg_thumb_blob_name(sibling, width)
         try:
-            if blob_exists(sibling_thumb):
-                return sibling_thumb
+            if prefer_webp and blob_exists(sibling_webp):
+                return sibling_webp
+            if blob_exists(sibling_jpg):
+                return sibling_jpg
             if blob_exists(sibling):
                 return sibling
         except Exception:  # noqa: BLE001 — degrade without Pillow on HEIC
@@ -154,6 +207,8 @@ def resolve_thumb_blob(blob: str, width: int):
 
         data = download_blob_bytes(blob)
         if data is None or len(data) > _MAX_ORIGINAL_BYTES:
+            if prefer_webp and blob_exists(jpg_thumb):
+                return jpg_thumb
             return blob
         if _is_non_image_blob(blob, data):
             return NOT_IMAGE
@@ -169,25 +224,45 @@ def resolve_thumb_blob(blob: str, width: int):
         # carries the tag and the browser displays it correctly — the "sideways
         # in the grid, right when opened" bug. Mirrors the recap PDF path.
         img = ImageOps.exif_transpose(img) or img
-        if img.mode not in ("RGB", "L"):
-            img = img.convert("RGB")
         # Never upscale — a photo narrower than the target is fine as-is.
         if img.width <= width:
             return blob
         ratio = width / float(img.width)
         img = img.resize((width, max(1, int(img.height * ratio))))
 
-        out = io.BytesIO()
-        img.save(out, format="JPEG", quality=_JPEG_QUALITY, optimize=True)
-        upload_bytes(thumb_blob, out.getvalue(), content_type="image/jpeg")
+        if prefer_webp:
+            encoded = _encode_webp(img)
+            _upload_thumb_bytes(thumb_blob, encoded, "image/webp")
+        else:
+            encoded = _encode_jpeg(img)
+            _upload_thumb_bytes(thumb_blob, encoded, "image/jpeg")
         return thumb_blob
     except UnidentifiedImageError:
         # Bytes that looked like they might be a photo but aren't. Quiet 404
         # so a stray CSV/PDF-without-extension does not fire an alert.
         return NOT_IMAGE
-    except Exception:  # noqa: BLE001 — degrade to the original, never break
+    except Exception:  # noqa: BLE001 — degrade to legacy jpg thumb or original
         logger.exception("Thumb generation failed for blob=%r", blob)
+        if prefer_webp:
+            try:
+                if blob_exists(jpg_thumb):
+                    return jpg_thumb
+            except Exception:  # noqa: BLE001
+                pass
         return blob
+
+
+def resolve_thumb_blob(blob: str, width: int):
+    """The blob to serve for a ``width`` thumbnail of ``blob``.
+
+    Preserves the 2-positional-arg signature for callers and test monkeypatches.
+    """
+    return _resolve_thumb_blob(blob, width, prefer_webp=True)
+
+
+def resolve_thumb_blob_for_format(blob: str, width: int, *, prefer_webp: bool = True):
+    """Format-negotiated variant of :func:`resolve_thumb_blob`."""
+    return _resolve_thumb_blob(blob, width, prefer_webp=prefer_webp)
 
 
 def materialize_thumbs_from_bytes(
@@ -195,7 +270,7 @@ def materialize_thumbs_from_bytes(
     data: bytes,
     widths: tuple[int, ...] = ALLOWED_WIDTHS,
 ) -> list[str]:
-    """Decode ``data`` once and upload resized JPEG thumbs for all ``widths``.
+    """Decode ``data`` once and upload resized WebP thumbs for all ``widths``.
 
     Used both by background upload pre-warming and single-width thumb creation
     so both ``w400`` and ``w800`` exist in GCS before any gallery opens.
@@ -211,19 +286,16 @@ def materialize_thumbs_from_bytes(
         img = Image.open(io.BytesIO(data))
         img.load()
         img = ImageOps.exif_transpose(img) or img
-        if img.mode not in ("RGB", "L"):
-            img = img.convert("RGB")
 
         written: list[str] = []
         for width in widths:
             if img.width <= width:
                 continue
-            thumb_blob = _thumb_blob_name(blob, width)
+            thumb_blob = _thumb_blob_name(blob, width, ext="webp")
             ratio = width / float(img.width)
             resized = img.resize((width, max(1, int(img.height * ratio))))
-            out = io.BytesIO()
-            resized.save(out, format="JPEG", quality=_JPEG_QUALITY, optimize=True)
-            upload_bytes(thumb_blob, out.getvalue(), content_type="image/jpeg")
+            encoded = _encode_webp(resized)
+            _upload_thumb_bytes(thumb_blob, encoded, "image/webp")
             written.append(thumb_blob)
         return written
     except Exception:  # noqa: BLE001
@@ -235,12 +307,14 @@ def ensure_photo_thumbs(
     blob: str,
     widths: tuple[int, ...] = ALLOWED_WIDTHS,
 ) -> list[str]:
-    """Ensure ``thumbs/w{w}/{blob}.jpg`` exist in GCS for a renderable image blob."""
+    """Ensure ``thumbs/w{w}/{blob}.webp`` exist in GCS for a renderable image blob."""
     clean = (blob or "").split("?", 1)[0].lstrip("/")
     if not clean or clean.startswith("thumbs/") or is_heic_blob(clean) or _is_non_image_blob(clean):
         return []
     try:
-        missing = [w for w in widths if not blob_exists(_thumb_blob_name(clean, w))]
+        missing = [
+            w for w in widths if not blob_exists(_thumb_blob_name(clean, w, ext="webp"))
+        ]
         if not missing:
             return []
         data = download_blob_bytes(clean)
@@ -292,11 +366,18 @@ def parse_width(raw) -> int:
     return width if width in ALLOWED_WIDTHS else 400
 
 
-def redirect_to_blob(blob: str) -> HttpResponse:
+def redirect_to_blob(blob: str, *, vary_accept: bool = False) -> HttpResponse:
     """302 to ``blob`` — public URL when that still works, else signed."""
+    cache_val = (
+        _PUBLIC_IMMUTABLE_CACHE if blob.startswith("thumbs/") else _REDIRECT_CACHE
+    )
     if not private_media.enabled():
         url = public_url(blob)
-        return _redirect(url) if url else HttpResponse(status=404)
+        return (
+            _redirect(url, cache_control=cache_val, vary_accept=vary_accept)
+            if url
+            else HttpResponse(status=404)
+        )
     try:
         url, max_age = serve_url(blob)
     except Exception:  # noqa: BLE001 — signing outage: fail closed, quietly
@@ -305,10 +386,14 @@ def redirect_to_blob(blob: str) -> HttpResponse:
     if not url:
         return HttpResponse(status=404)
     if max_age is None:
-        return _redirect(url)
+        return _redirect(url, cache_control=cache_val, vary_accept=vary_accept)
     resp = HttpResponseRedirect(url)
-    resp["Cache-Control"] = f"private, max-age={max_age}"
+    resp["Cache-Control"] = (
+        f"private, max-age={max_age}" if max_age > 0 else "private, no-store"
+    )
     resp["Referrer-Policy"] = "no-referrer"
+    if vary_accept:
+        resp["Vary"] = "Accept"
     return resp
 
 
@@ -346,7 +431,12 @@ def thumb(request: HttpRequest) -> HttpResponse:
         return HttpResponse(status=400)
 
     width = parse_width(request.GET.get("w"))
-    target = resolve_thumb_blob(blob, width)
+    prefer_webp = request_prefers_webp(request)
+    target = (
+        resolve_thumb_blob(blob, width)
+        if prefer_webp
+        else resolve_thumb_blob_for_format(blob, width, prefer_webp=False)
+    )
     if target is NOT_IMAGE:
         return _not_an_image()
-    return redirect_to_blob(target)
+    return redirect_to_blob(target, vary_accept=True)

@@ -113,6 +113,9 @@ class RequestFiltersInput(BaseTenantInput):
     has_activation_plan: bool | None = None
     # 2-letter US state code (retailer / location / address fallback).
     state_code: str | None = None
+    # R10 "My Territory" multi-value filters (2-letter state codes & chains).
+    states: list[str] | None = None
+    chains: list[str] | None = None
     created_within_hours: int | None = None
     edited: bool | None = None
     reviewed: bool | None = None

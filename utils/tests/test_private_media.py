@@ -75,6 +75,8 @@ class TestClassification:
             ("products/a.jpg", True),
             ("tenants/images/logo.png", True),
             ("receipt-campaign-images/hero.png", True),
+            ("thumbs/w400/products/a.jpg.webp", True),
+            ("thumbs/w400/recaps/a.jpg.webp", False),
             ("thumbs/w400/products/a.jpg.jpg", True),
             ("thumbs/w400/recaps/a.jpg.jpg", False),
             ("recaps/a.jpg", False),
@@ -261,13 +263,13 @@ class TestMediaEndpoint:
 
         def fake_resolve(blob, width):
             seen["args"] = (blob, width)
-            return f"thumbs/w{width}/{blob}.jpg"
+            return f"thumbs/w{width}/{blob}.webp"
 
         monkeypatch.setattr(thumb_views, "resolve_thumb_blob", fake_resolve)
         resp = client.get(self._path("recaps/abc/a.jpg") + "?w=800")
         assert resp.status_code == 302
         assert seen["args"] == ("recaps/abc/a.jpg", 800)
-        assert fake_signer[-1][0] == "thumbs/w800/recaps/abc/a.jpg.jpg"
+        assert fake_signer[-1][0] == "thumbs/w800/recaps/abc/a.jpg.webp"
 
     @override_settings(**ON)
     def test_signing_outage_is_503_not_public_fallback(self, client, monkeypatch):
@@ -305,13 +307,13 @@ class TestLegacyPathEndpointsWhenPrivate:
     def test_thumb_accepts_media_url_and_public_keys(self, client, fake_signer, monkeypatch):
         from utils import thumb_views
 
-        monkeypatch.setattr(thumb_views, "resolve_thumb_blob", lambda b, w: f"thumbs/w{w}/{b}.jpg")
+        monkeypatch.setattr(thumb_views, "resolve_thumb_blob", lambda b, w: f"thumbs/w{w}/{b}.webp")
         resp = client.get("/api/public/img/thumb", {"path": media_url("recaps/a.jpg"), "w": 400})
         assert resp.status_code == 302
-        assert fake_signer[-1][0] == "thumbs/w400/recaps/a.jpg.jpg"
+        assert fake_signer[-1][0] == "thumbs/w400/recaps/a.jpg.webp"
         # Catalog thumbs stay on the direct public URL while it works.
         resp = client.get("/api/public/img/thumb", {"path": "products/p.jpg", "w": 400})
-        assert resp["Location"] == "https://storage.googleapis.com/bkt/thumbs/w400/products/p.jpg.jpg"
+        assert resp["Location"] == "https://storage.googleapis.com/bkt/thumbs/w400/products/p.jpg.webp"
 
 
 # --------------------------------------------------------------------------

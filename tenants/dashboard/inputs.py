@@ -39,6 +39,10 @@ class EventDashboardFiltersInput(BaseTenantInput):
     retailer_id: strawberry.ID | None = None
     retailer_ids: list[strawberry.ID] | None = None
 
+    # R10 "My Territory" multi-value filters (2-letter US state codes & chain names).
+    states: list[str] | None = None
+    chains: list[str] | None = None
+
     # Optional year for goals progress (e.g. 2025); when not set, year is derived from dashboard date range
     year: int | None = None
 

@@ -510,6 +510,7 @@ class Request(Node):
             start_date=plan.start_date.isoformat() if plan.start_date else None,
             end_date=plan.end_date.isoformat() if plan.end_date else None,
             markets=list(plan.markets or []),
+            target_count=plan.target_count,
             request_count=0,
             pipeline=ActivationPlanPipeline(
                 planned=0, approved=0, staffed=0, executed=0, verified=0

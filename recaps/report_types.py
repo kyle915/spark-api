@@ -909,9 +909,16 @@ def _empty_conversion_kpis(
 
 
 def _build_conversion_kpis(
-    tenant_id: int, start: date, end: date
+    tenant_id: int,
+    start: date,
+    end: date,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
 ) -> TenantConversionKpis:
-    data = tenant_conversion_kpis(tenant_id, start=start, end=end)
+    data = tenant_conversion_kpis(
+        tenant_id, start=start, end=end, states=states, chains=chains
+    )
     return TenantConversionKpis(
         sold=int(data["sold"]),
         engagements=int(data["engagements"]),
@@ -2956,6 +2963,8 @@ class CampaignReportQueries:
         tenant_id: strawberry.ID,
         start_date: str,
         end_date: str,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> TenantConversionKpis:
         """Retail + On-Premise conversion (sold ÷ engagements) for a date window.
 
@@ -2979,7 +2988,9 @@ class CampaignReportQueries:
 
             if not Tenant.objects.filter(id=target_tenant_id).exists():
                 return None
-            return _build_conversion_kpis(target_tenant_id, start_d, end_d)
+            return _build_conversion_kpis(
+                target_tenant_id, start_d, end_d, states=states, chains=chains
+            )
 
         try:
             data = await sync_to_async(_build, thread_sensitive=True)()
