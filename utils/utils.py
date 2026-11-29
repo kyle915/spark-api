@@ -1,8 +1,36 @@
+import re
+from typing import Any, Type, TypeVar
+
+from graphql import BREAK, GraphQLError, Visitor, parse, visit
 from strawberry.extensions import SchemaExtension
-from graphql import GraphQLError
-from typing import Any, Type, TypeVar, Union
 
 from utils.graphql.inputs import SparkGraphQLInput
+
+_INTROSPECTION_FIELD_RE = re.compile(r"\b(?:__schema|__type)\b", re.IGNORECASE)
+
+
+def _has_introspection_field(query_str: str) -> bool:
+    """Return True if ``query_str`` contains a ``__schema`` or ``__type`` field."""
+    if not query_str or not _INTROSPECTION_FIELD_RE.search(query_str):
+        return False
+    try:
+        doc = parse(query_str, max_tokens=5000)
+    except GraphQLError:
+        # Unparseable / oversized query containing a word-boundary introspection
+        # token should fail closed for anonymous callers.
+        return True
+
+    found = False
+
+    class _Visitor(Visitor):
+        def enter_field(self, node, *_args):
+            nonlocal found
+            if node.name.value in ("__schema", "__type"):
+                found = True
+                return BREAK
+
+    visit(doc, _Visitor())
+    return found
 
 
 class BlockIntrospectionForAnonymous(SchemaExtension):
@@ -16,15 +44,17 @@ class BlockIntrospectionForAnonymous(SchemaExtension):
     ]
 
     def on_request_start(self):
-        request = self.execution_context.context["request"]
+        ctx = self.execution_context.context
+        request = ctx.get("request") if isinstance(ctx, dict) else getattr(ctx, "request", None)
         user = getattr(request, "user", None)
-        query_str = (self.execution_context.query or "").strip().lower()
+        raw_query = self.execution_context.query or ""
 
         if not (user and user.is_authenticated):
-            if self.execution_context.operation_name in self.allowed_mutations:
-                return True  # Allow the mutation to be executed
-
-            if "__schema" in query_str or "__type" in query_str:
+            # Inspect actual AST fields rather than short-circuiting on
+            # operation_name (which allowed spoofed operationName="SocialAuthGoogle"
+            # to run __schema) and rather than substring-matching "__type" (which
+            # blocked legitimate __typename selections).
+            if _has_introspection_field(raw_query):
                 raise GraphQLError(
                     "Introspection is disabled for unauthenticated users.")
 

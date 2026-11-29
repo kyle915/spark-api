@@ -28,6 +28,18 @@ logger = logging.getLogger("recaps.mutations")
 JOB_PREFIX = "connecteam-imports/jobs/"
 
 
+def is_valid_connecteam_gcs_path(gcs_path: str) -> bool:
+    """True only for object keys under the Connecteam PDF upload prefix."""
+    path = (gcs_path or "").strip()
+    return bool(
+        path
+        and path.startswith("connecteam-imports/")
+        and not path.startswith(JOB_PREFIX)
+        and ".." not in path
+        and "\\" not in path
+    )
+
+
 def _job_blob(job_id: str) -> str:
     return f"{JOB_PREFIX}{job_id}.json"
 

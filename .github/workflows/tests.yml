@@ -93,6 +93,8 @@ jobs:
                   "pilot/tests",
                   "brand_insights/tests",
                   "staffing/tests",
+                  "utils/tests",
+                  "utils/abuse/tests",
               ],
               text=True,
           ).splitlines()

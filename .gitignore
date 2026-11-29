@@ -209,6 +209,7 @@ __marimo__/
 
 #schemas
 *.graphql
+!utils/abuse/tests/fe_ops/*.graphql
 
 # Local overrides that may contain client routing / PII
 .env.*

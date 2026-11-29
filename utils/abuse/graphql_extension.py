@@ -206,6 +206,8 @@ class GuardrailsExtension(SchemaExtension):
     """See module docstring. ``schema_label`` namespaces the limiter keys."""
 
     schema_label = "clients"
+    enforce_ambassador_scraping = True
+    enforce_client_page_cap = True
 
     # ---- token limit ------------------------------------------------------
     def on_parse(self):
@@ -270,7 +272,7 @@ class GuardrailsExtension(SchemaExtension):
 
         async def _preflight():
             # 1) introspection — staff/spark-admin only (DEBUG keeps old behaviour)
-            if not settings.DEBUG and identity.is_authenticated and not identity.is_admin:
+            if not settings.DEBUG and not identity.is_admin:
                 if any(f.name.value in ("__schema", "__type") for f in _iter_fields(op.selection_set, fragments)):
                     raise GraphQLError(
                         "Schema introspection is not available.",
@@ -298,7 +300,12 @@ class GuardrailsExtension(SchemaExtension):
             blocked = None
             if rules:
                 blocked = await sync_to_async(hit_many)(rules)
-            if blocked is None and identity.is_brand and root_names & policy.AMBASSADOR_LIST_FIELDS:
+            if (
+                self.enforce_ambassador_scraping
+                and blocked is None
+                and identity.is_brand
+                and root_names & policy.AMBASSADOR_LIST_FIELDS
+            ):
                 if await sync_to_async(self._over_distinct_ambassadors)(identity, lim):
                     await sync_to_async(self._log_throttle)(identity, op_label, ip, ua,
                                                             "RATE_LIMITED:ambassador_distinct")
@@ -312,7 +319,7 @@ class GuardrailsExtension(SchemaExtension):
                                         code=code, retry_after=blocked.retry_after)
 
             # 4) brand page-size cap (clamp, never reject)
-            if identity.is_brand and lim.client_page_cap > 0:
+            if self.enforce_client_page_cap and identity.is_brand and lim.client_page_cap > 0:
                 self._clamp_page_sizes(op, fragments, variables, lim.client_page_cap)
 
         try:
@@ -351,7 +358,11 @@ class GuardrailsExtension(SchemaExtension):
             else:
                 add(f"{p}:gql:u{uid}:1m", lim.user_per_minute, 60)
                 add(f"{p}:gql:u{uid}:1h", lim.user_per_hour, 3600)
-                if root_names & policy.AMBASSADOR_LIST_FIELDS:
+                if (
+                    self.enforce_ambassador_scraping
+                    and identity.is_brand
+                    and root_names & policy.AMBASSADOR_LIST_FIELDS
+                ):
                     add(f"{p}:amb:u{uid}:1m", lim.ambassador_per_minute, 60)
                     add(f"{p}:amb:u{uid}:1h", lim.ambassador_per_hour, 3600)
                     add(f"{p}:amb:u{uid}:1d", lim.ambassador_per_day, 86400)
@@ -412,6 +423,10 @@ class GuardrailsExtension(SchemaExtension):
     @staticmethod
     def _clamp_page_sizes(op, fragments, variables: dict, cap: int) -> None:
         exempt = set(getattr(settings, "ABUSE_PAGE_CAP_EXEMPT_FIELDS", ()) or ())
+        var_defs = {
+            vd.variable.name.value: vd
+            for vd in (getattr(op, "variable_definitions", None) or ())
+        }
         for field in _iter_fields(op.selection_set, fragments):
             if field.name.value in exempt:
                 continue
@@ -427,9 +442,20 @@ class GuardrailsExtension(SchemaExtension):
                         pass
                 elif isinstance(node, VariableNode):
                     name = node.name.value
-                    val = variables.get(name)
-                    if isinstance(val, int) and not isinstance(val, bool) and val > cap:
-                        variables[name] = cap
+                    if name in variables:
+                        val = variables.get(name)
+                        if isinstance(val, int) and not isinstance(val, bool) and val > cap:
+                            variables[name] = cap
+                    else:
+                        var_def = var_defs.get(name)
+                        if var_def is not None and isinstance(
+                            var_def.default_value, IntValueNode
+                        ):
+                            try:
+                                if int(var_def.default_value.value) > cap:
+                                    var_def.default_value.value = str(cap)
+                            except ValueError:
+                                pass
 
     def _after(self, identity, op_label, roots, root_args, ip, ua, fragments):
         ctx = self.execution_context
@@ -440,7 +466,7 @@ class GuardrailsExtension(SchemaExtension):
         paged = any(_is_paged(a or {}) for a in root_args.values())
 
         size = 0
-        if identity.is_brand and data:
+        if not identity.is_admin and data:
             try:
                 size = len(json.dumps(data, default=str))
             except (TypeError, ValueError):
@@ -470,7 +496,8 @@ class GuardrailsExtension(SchemaExtension):
                     row_count=self._row_count(args, value), success=success, ip=ip, ua=ua,
                 )
             if (
-                identity.is_brand
+                self.enforce_ambassador_scraping
+                and identity.is_brand
                 and name in policy.AMBASSADOR_LOGGED_FIELDS
                 and value is not None
                 and gschema is not None
@@ -506,6 +533,18 @@ class GuardrailsExtension(SchemaExtension):
 
 class ClientsGuardrails(GuardrailsExtension):
     schema_label = "clients"
+
+
+class SparkGuardrails(GuardrailsExtension):
+    schema_label = "spark"
+
+
+class AmbassadorGuardrails(GuardrailsExtension):
+    schema_label = "ambassador"
+
+
+class MobileGuardrails(GuardrailsExtension):
+    schema_label = "mobile"
 
 
 def guardrail_extensions(extension_cls=ClientsGuardrails) -> list:

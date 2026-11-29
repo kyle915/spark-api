@@ -25,4 +25,6 @@ def _legal_gate_off_by_default(settings):
         settings.LEGAL_ACCEPTANCE_ENFORCED = False
     if "ABUSE_USAGE_FLUSH_INTERVAL_SECONDS" not in os.environ:
         settings.ABUSE_USAGE_FLUSH_INTERVAL_SECONDS = 0.0
+    if os.environ.get("ABUSE_HTTP_RATE_LIMIT_ENABLED", "").lower() != "true":
+        settings.ABUSE_HTTP_RATE_LIMIT_ENABLED = False
     yield

@@ -801,5 +801,8 @@ class ParseConnecteamRecapPdfInput(SparkGraphQLInput):
     CustomRecap against a template). This path is read-only: decode,
     parse, map labels onto the legacy form fields, return the values."""
 
-    # Base64-encoded PDF bytes (same transport as the import flow).
-    pdf_base64: str
+    # Preferred: GCS blob path after a signed-URL PUT (getUploadUrl).
+    # Keeps >15MB PDFs outside Django's DATA_UPLOAD_MAX_MEMORY_SIZE cap.
+    pdf_gcs_path: str | None = None
+    # Legacy/small-PDF fallback: base64-encoded PDF bytes.
+    pdf_base64: str | None = None

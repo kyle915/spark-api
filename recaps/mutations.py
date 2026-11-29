@@ -37,6 +37,7 @@ from jobs.models import Job, AmbassadorJob
 from tenants.models import Role, TenantedUser, Tenant
 from utils.graphql.inputs import SparkGraphQLInput
 from utils.graphql.permissions import (
+    IsSparkAdminAccess,
     StrictIsAuthenticated,
     resolve_request_user_access,
     _is_admin_access,
@@ -5807,6 +5808,7 @@ class RecapMutations:
         from recaps.mutation_parts.connecteam import (
             enqueue_connecteam_import,
             execute_connecteam_import_from_bytes,
+            is_valid_connecteam_gcs_path,
             write_connecteam_job,
         )
 
@@ -5873,11 +5875,7 @@ class RecapMutations:
         gcs_path = (getattr(input, "pdf_gcs_path", None) or "").strip()
         # Only PDFs uploaded through getUploadUrl's import prefix may be
         # read back here — never an arbitrary object in the bucket.
-        if gcs_path and (
-            not gcs_path.startswith("connecteam-imports/")
-            or gcs_path.startswith("connecteam-imports/jobs/")
-            or ".." in gcs_path
-        ):
+        if gcs_path and not is_valid_connecteam_gcs_path(gcs_path):
             return build_mutation_response(
                 types.ImportConnecteamRecapPdfResponse,
                 success=False,
@@ -5935,7 +5933,7 @@ class RecapMutations:
         )
 
 
-    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    @relay.mutation(permission_classes=[IsSparkAdminAccess])
     async def parse_connecteam_recap_pdf(
         self,
         info: strawberry.Info,
@@ -5954,14 +5952,73 @@ class RecapMutations:
         import base64
 
         from recaps.connecteam import parse_pdf_bytes, map_legacy_fields
+        from recaps.mutation_parts.connecteam import is_valid_connecteam_gcs_path
+        from utils.gcs import download_blob_bytes
 
-        try:
-            pdf_bytes = base64.b64decode(input.pdf_base64, validate=True)
-        except Exception:
+        request = getattr(info.context, "request", None)
+        user = getattr(request, "user", None)
+        if not user or not user.is_authenticated:
             return build_mutation_response(
                 types.ParseConnecteamRecapPdfResponse,
                 success=False,
-                message="pdf_base64 is not valid base64.",
+                message="Authentication required.",
+                input_obj=input,
+            )
+        role_slug, is_staff, is_super, email = await resolve_request_user_access(
+            user, request=request
+        )
+        if not _is_admin_access(role_slug, is_staff, is_super, email):
+            return build_mutation_response(
+                types.ParseConnecteamRecapPdfResponse,
+                success=False,
+                message="Only Spark admins can parse Connecteam PDFs.",
+                input_obj=input,
+            )
+
+        gcs_path = (getattr(input, "pdf_gcs_path", None) or "").strip()
+        if gcs_path:
+            if not is_valid_connecteam_gcs_path(gcs_path):
+                return build_mutation_response(
+                    types.ParseConnecteamRecapPdfResponse,
+                    success=False,
+                    message="Invalid PDF upload path.",
+                    input_obj=input,
+                )
+            try:
+                pdf_bytes = await sync_to_async(download_blob_bytes)(gcs_path)
+            except Exception as e:
+                logging.getLogger(__name__).exception(
+                    "connecteam-parse: GCS download failed path=%s",
+                    gcs_path,
+                )
+                return build_mutation_response(
+                    types.ParseConnecteamRecapPdfResponse,
+                    success=False,
+                    message=f"Couldn't read uploaded PDF from storage: {e}",
+                    input_obj=input,
+                )
+            if not pdf_bytes:
+                return build_mutation_response(
+                    types.ParseConnecteamRecapPdfResponse,
+                    success=False,
+                    message="Uploaded PDF is empty or missing from storage.",
+                    input_obj=input,
+                )
+        elif input.pdf_base64:
+            try:
+                pdf_bytes = base64.b64decode(input.pdf_base64, validate=True)
+            except Exception:
+                return build_mutation_response(
+                    types.ParseConnecteamRecapPdfResponse,
+                    success=False,
+                    message="pdf_base64 is not valid base64.",
+                    input_obj=input,
+                )
+        else:
+            return build_mutation_response(
+                types.ParseConnecteamRecapPdfResponse,
+                success=False,
+                message="Upload the PDF to storage first (pdfGcsPath), or send pdfBase64.",
                 input_obj=input,
             )
 

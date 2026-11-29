@@ -8,6 +8,7 @@ from events.schema import EventQueryAmbassadors, EventMutationsAmbassadors
 from tenants.schema import MutationAmbassadors, QueryAmbassadors
 from jobs.schema import AmbassadorJobQueries, AmbassadorJobMutations
 from ambassadors.schema import AmbassadorMutations
+from utils.abuse.graphql_extension import AmbassadorGuardrails, guardrail_extensions
 from utils.utils import BlockIntrospectionForAnonymous
 
 
@@ -22,5 +23,6 @@ schema_ambassador = JwtSchema(
     extensions=[
         DjangoOptimizerExtension,
         BlockIntrospectionForAnonymous,
+        *guardrail_extensions(AmbassadorGuardrails),
     ],
 )

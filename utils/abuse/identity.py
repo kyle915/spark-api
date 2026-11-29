@@ -59,9 +59,14 @@ class Identity:
         return self.user_id is not None
 
     @property
+    def is_ambassador(self) -> bool:
+        """Authenticated brand ambassador (never treated as a brand scraper)."""
+        return self.user_id is not None and not self.is_admin and self.role_slug == "ambassador"
+
+    @property
     def is_brand(self) -> bool:
-        """Authenticated, not an Ignite/staff/spark-admin user."""
-        return self.user_id is not None and not self.is_admin
+        """Authenticated brand/client user (not an admin and not an ambassador)."""
+        return self.user_id is not None and not self.is_admin and not self.is_ambassador
 
 
 ANONYMOUS = Identity(None, "", None, False, None)

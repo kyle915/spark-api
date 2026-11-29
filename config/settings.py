@@ -34,10 +34,28 @@ SECRET_KEY = env("SECRET_KEY")
 DEBUG = env("DEBUG")
 
 ALLOWED_HOSTS = env.list("ALLOWED_HOSTS")
-# Session cookie (used by the AI connection page) only over HTTPS outside
-# local development. Browsers see HTTPS on Cloud Run even though Django sits
-# behind the TLS proxy.
+# Session/CSRF cookies only over HTTPS outside local development. Browsers see
+# HTTPS on Cloud Run even though Django sits behind the TLS proxy.
 SESSION_COOKIE_SECURE = env.bool("SESSION_COOKIE_SECURE", default=not DEBUG)
+CSRF_COOKIE_SECURE = env.bool("CSRF_COOKIE_SECURE", default=not DEBUG)
+# Cloud Run GFE terminates TLS and forwards X-Forwarded-Proto: https.
+# Required so request.is_secure() is True and SecurityMiddleware emits HSTS.
+SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+SECURE_SSL_REDIRECT = env.bool("SECURE_SSL_REDIRECT", default=False)
+
+if not DEBUG:
+    SECURE_HSTS_SECONDS = env.int("SECURE_HSTS_SECONDS", default=31536000)
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = env.bool(
+        "SECURE_HSTS_INCLUDE_SUBDOMAINS", default=True
+    )
+    SECURE_HSTS_PRELOAD = env.bool("SECURE_HSTS_PRELOAD", default=True)
+    SECURE_CONTENT_TYPE_NOSNIFF = True
+    SECURE_REFERRER_POLICY = "strict-origin-when-cross-origin"
+    X_FRAME_OPTIONS = "SAMEORIGIN"
+
+# Optional primary Fernet key(s) (comma-separated for rotation) used by
+# utils/encryption.py via MultiFernet, falling back to SECRET_KEY-derived Fernet.
+FIELD_ENCRYPTION_KEY = env("FIELD_ENCRYPTION_KEY", default="")
 CORS_ALLOWED_ORIGINS = env.list(
     "CORS_ALLOWED_ORIGINS", default=["http://localhost:3000"]
 )
@@ -141,8 +159,10 @@ STRAWBERRY_DJANGO = {
 
 MIDDLEWARE = [
     "corsheaders.middleware.CorsMiddleware",
+    "utils.abuse.middleware.rate_limit_middleware",
     "django.middleware.gzip.GZipMiddleware",
     "django.middleware.security.SecurityMiddleware",
+    "utils.security_headers.security_headers_middleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
@@ -258,17 +278,18 @@ USE_I18N = True
 USE_TZ = True
 
 
-# Request body size — bumped past Django's 2.5MB default to make
-# Connecteam-PDF imports work. A typical recap PDF with photos is
-# 1–3MB; base64-encoding for the GraphQL payload adds ~33%, plus
-# the rest of the request envelope. Past the default ceiling Django
-# returns a 413 HTML page that the frontend can't parse as JSON
-# ("Unexpected token '<', '<!doctype'... is not valid JSON" — see
-# Nevena's Trevor Simmons import attempt). 100MB ceiling covers
-# multi-page recap PDFs with lots of high-res photos without
-# enabling pathological uploads.
-DATA_UPLOAD_MAX_MEMORY_SIZE = 100 * 1024 * 1024  # 100MB
-FILE_UPLOAD_MAX_MEMORY_SIZE = 100 * 1024 * 1024  # 100MB
+# Request body / in-memory upload caps. Large Connecteam PDFs upload directly
+# to GCS via getUploadUrl and pass pdfGcsPath instead of huge base64 GraphQL
+# payloads, so a 15MB default protects worker memory while staying configurable.
+DATA_UPLOAD_MAX_MEMORY_MB = env.int("DATA_UPLOAD_MAX_MEMORY_MB", default=15)
+if DATA_UPLOAD_MAX_MEMORY_MB < 1:
+    raise ImproperlyConfigured("DATA_UPLOAD_MAX_MEMORY_MB must be >= 1.")
+DATA_UPLOAD_MAX_MEMORY_SIZE = DATA_UPLOAD_MAX_MEMORY_MB * 1024 * 1024
+FILE_UPLOAD_MAX_MEMORY_SIZE = (
+    env.int("FILE_UPLOAD_MAX_MEMORY_MB", default=DATA_UPLOAD_MAX_MEMORY_MB)
+    * 1024
+    * 1024
+)
 
 
 # Static files (CSS, JavaScript, Images)
@@ -770,6 +791,19 @@ BACKEND_ERROR_ALERT_EMAILS = env.list(
 # Every limit is env-overridable; see utils/abuse/policy.py for the buckets.
 # ---------------------------------------------------------------------------
 ABUSE_GUARDRAILS_ENABLED = env.bool("ABUSE_GUARDRAILS_ENABLED", default=True)
+ABUSE_HTTP_RATE_LIMIT_ENABLED = env.bool(
+    "ABUSE_HTTP_RATE_LIMIT_ENABLED", default=True
+)
+ABUSE_HTTP_PUBLIC_PER_MINUTE = env.int("ABUSE_HTTP_PUBLIC_PER_MINUTE", default=120)
+ABUSE_HTTP_PUBLIC_PER_HOUR = env.int("ABUSE_HTTP_PUBLIC_PER_HOUR", default=2000)
+ABUSE_HTTP_MEDIA_PER_MINUTE = env.int("ABUSE_HTTP_MEDIA_PER_MINUTE", default=600)
+ABUSE_HTTP_MEDIA_PER_HOUR = env.int("ABUSE_HTTP_MEDIA_PER_HOUR", default=10000)
+ABUSE_HTTP_CHECKIN_PER_MINUTE = env.int("ABUSE_HTTP_CHECKIN_PER_MINUTE", default=600)
+ABUSE_HTTP_CHECKIN_PER_HOUR = env.int("ABUSE_HTTP_CHECKIN_PER_HOUR", default=10000)
+ABUSE_HTTP_OAUTH_PER_MINUTE = env.int("ABUSE_HTTP_OAUTH_PER_MINUTE", default=60)
+ABUSE_HTTP_OAUTH_PER_HOUR = env.int("ABUSE_HTTP_OAUTH_PER_HOUR", default=600)
+ABUSE_HTTP_MCP_PER_MINUTE = env.int("ABUSE_HTTP_MCP_PER_MINUTE", default=120)
+ABUSE_HTTP_MCP_PER_HOUR = env.int("ABUSE_HTTP_MCP_PER_HOUR", default=3000)
 # X-Forwarded-For entries appended by trusted proxies. Cloud Run's Google
 # front end appends the real client IP as the LAST entry → 1. Use 2 if an
 # external HTTPS load balancer is ever put in front of the service.
