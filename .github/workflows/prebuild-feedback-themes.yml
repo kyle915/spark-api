@@ -1,7 +1,7 @@
 name: Build consumer feedback themes ahead of time
 on:
   schedule:
-    - cron: "50 */3 * * *"
+    - cron: "27 */3 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -35,7 +35,15 @@ jobs:
           # Cloud Run cuts a request at 300 s. The command stops starting new
           # date ranges with under 60 s of this budget left, and one range can
           # take a few model calls, so 150 keeps the whole run well inside it.
-          STATUS=$(curl -sS --max-time 840 -o /tmp/cron-response.json -w '%{http_code}' -X POST "$CRON_URL?dry_run=$DRY_RUN&tenant=$TENANT&max_seconds=150" -H "X-Cron-Secret: $CRON_SECRET" || true)
+          STATUS="000"
+          for ATTEMPT in 1 2 3; do
+            STATUS=$(curl -sS --max-time 840 -o /tmp/cron-response.json -w '%{http_code}' -X POST "$CRON_URL?dry_run=$DRY_RUN&tenant=$TENANT&max_seconds=150" -H "X-Cron-Secret: $CRON_SECRET") || STATUS="000"
+            echo "Attempt $ATTEMPT -> HTTP $STATUS"
+            if [ "$STATUS" = "200" ] || [ "$STATUS" = "400" ] || [ "$STATUS" = "401" ] || [ "$STATUS" = "403" ] || [ "$STATUS" = "504" ]; then
+              break
+            fi
+            [ "$ATTEMPT" -lt 3 ] && sleep 15
+          done
           echo "HTTP $STATUS"
           # A 504 / 502 from Cloud Run is an HTML or text page, not JSON. Say
           # so plainly instead of failing on a Python JSONDecodeError.

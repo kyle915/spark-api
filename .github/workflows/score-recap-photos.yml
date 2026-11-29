@@ -60,15 +60,22 @@ jobs:
             echo "::error::INTERNAL_CRON_SECRET is not set in repo secrets."
             exit 1
           fi
-          STATUS=$(curl -sS -o /tmp/resp.json -w '%{http_code}' \
-            --max-time 900 \
-            -X POST "$CRON_URL" \
-            -H "X-Cron-Secret: $CRON_SECRET" \
-            --data-urlencode "tenant_id=$TENANT_ID" \
-            --data-urlencode "since_days=$SINCE_DAYS" \
-            --data-urlencode "limit=$LIMIT" \
-            --data-urlencode "max_photos=$MAX_PHOTOS")
-          echo "HTTP $STATUS"
-          cat /tmp/resp.json
+          STATUS="000"
+          for ATTEMPT in 1 2 3; do
+            STATUS=$(curl -sS -o /tmp/resp.json -w '%{http_code}' \
+              --max-time 900 \
+              -X POST "$CRON_URL" \
+              -H "X-Cron-Secret: $CRON_SECRET" \
+              --data-urlencode "tenant_id=$TENANT_ID" \
+              --data-urlencode "since_days=$SINCE_DAYS" \
+              --data-urlencode "limit=$LIMIT" \
+              --data-urlencode "max_photos=$MAX_PHOTOS") || STATUS="000"
+            echo "Attempt $ATTEMPT -> HTTP $STATUS"
+            if [ "$STATUS" = "200" ] || [ "$STATUS" = "400" ] || [ "$STATUS" = "401" ] || [ "$STATUS" = "403" ] || [ "$STATUS" = "504" ]; then
+              break
+            fi
+            [ "$ATTEMPT" -lt 3 ] && sleep 15
+          done
+          cat /tmp/resp.json || true
           echo
           [ "$STATUS" != "200" ] && exit 1 || exit 0

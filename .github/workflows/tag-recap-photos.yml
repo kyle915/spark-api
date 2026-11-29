@@ -15,12 +15,12 @@ name: Tag recap photos (photo library)
 #
 # Sends nothing and changes no recap. Secret-gated via `X-Cron-Secret`.
 #
-# Schedule: hourly at :53 (offset from score-recap-photos at :41).
+# Schedule: hourly at :56 (offset from score-recap-photos at :41 and read-recap-receipts at :53).
 # NOTE: schedules only fire from the default branch (main).
 
 on:
   schedule:
-    - cron: "53 * * * *"
+    - cron: "56 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -62,15 +62,30 @@ jobs:
             echo "::error::INTERNAL_CRON_SECRET is not set in repo secrets."
             exit 1
           fi
-          STATUS=$(curl -sS --max-time 900 -o /tmp/cron-response.json -w '%{http_code}' \
-            -X POST "$CRON_URL" \
-            -H "X-Cron-Secret: $CRON_SECRET" \
-            --data-urlencode "dry_run=$DRY_RUN" \
-            --data-urlencode "tenant=$TENANT" \
-            --data-urlencode "max_calls=$MAX_CALLS" \
-            --data-urlencode "max_seconds=240")
-          echo "HTTP $STATUS"
-          python3 -c "import json;d=json.load(open('/tmp/cron-response.json'));print(d.get('log') or d)"
+          STATUS="000"
+          for ATTEMPT in 1 2 3; do
+            STATUS=$(curl -sS --max-time 900 -o /tmp/cron-response.json -w '%{http_code}' \
+              -X POST "$CRON_URL" \
+              -H "X-Cron-Secret: $CRON_SECRET" \
+              --data-urlencode "dry_run=$DRY_RUN" \
+              --data-urlencode "tenant=$TENANT" \
+              --data-urlencode "max_calls=$MAX_CALLS" \
+              --data-urlencode "max_seconds=240") || STATUS="000"
+            echo "Attempt $ATTEMPT -> HTTP $STATUS"
+            if [ "$STATUS" = "200" ] || [ "$STATUS" = "400" ] || [ "$STATUS" = "401" ] || [ "$STATUS" = "403" ] || [ "$STATUS" = "504" ]; then
+              break
+            fi
+            [ "$ATTEMPT" -lt 3 ] && sleep 15
+          done
+          python3 - <<'PY'
+          import json, os
+          raw = open("/tmp/cron-response.json", encoding="utf-8", errors="replace").read() if os.path.exists("/tmp/cron-response.json") else ""
+          try:
+              d = json.loads(raw)
+              print(d.get("log") or d)
+          except ValueError:
+              print("Non-JSON response:", " ".join(raw.split())[:300] or "(empty body)")
+          PY
           if [ "$STATUS" != "200" ]; then
             echo "::error::Cron endpoint returned $STATUS"
             exit 1

@@ -38,14 +38,22 @@ jobs:
             echo "::error::INTERNAL_CRON_SECRET is not set in repo secrets."
             exit 1
           fi
-          BODY=$(curl -sS -w "\nHTTP %{http_code}" \
-            -X POST "https://spark-api-new-490085168610.us-central1.run.app/internal/cron/read-shelf-photos" \
-            -H "X-Cron-Secret: ${{ secrets.INTERNAL_CRON_SECRET }}" \
-            --data-urlencode "tenant_id=${{ inputs.tenant_id }}" \
-            --data-urlencode "limit=${{ inputs.limit || '40' }}" \
-            --data-urlencode "since_days=${{ inputs.since_days || '45' }}" \
-            --data-urlencode "max_seconds=240" \
-            --max-time 540)
-          echo "$BODY"
-          STATUS=$(echo "$BODY" | tail -1 | awk '{print $2}')
+          STATUS="000"
+          for ATTEMPT in 1 2 3; do
+            STATUS=$(curl -sS -o /tmp/resp.json -w '%{http_code}' \
+              -X POST "https://spark-api-new-490085168610.us-central1.run.app/internal/cron/read-shelf-photos" \
+              -H "X-Cron-Secret: ${{ secrets.INTERNAL_CRON_SECRET }}" \
+              --data-urlencode "tenant_id=${{ inputs.tenant_id }}" \
+              --data-urlencode "limit=${{ inputs.limit || '40' }}" \
+              --data-urlencode "since_days=${{ inputs.since_days || '45' }}" \
+              --data-urlencode "max_seconds=240" \
+              --max-time 540) || STATUS="000"
+            echo "Attempt $ATTEMPT -> HTTP $STATUS"
+            if [ "$STATUS" = "200" ] || [ "$STATUS" = "400" ] || [ "$STATUS" = "401" ] || [ "$STATUS" = "403" ] || [ "$STATUS" = "504" ]; then
+              break
+            fi
+            [ "$ATTEMPT" -lt 3 ] && sleep 15
+          done
+          cat /tmp/resp.json || true
+          echo
           [ "$STATUS" = "200" ] || exit 1
