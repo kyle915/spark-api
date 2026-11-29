@@ -101,8 +101,21 @@ def build_material(tenant, question: str = "") -> dict:
     """
     from academy.models import AcademyModule, TrainingHub, TrainingResource
     from events.models import Product
+    from tenants.brand_kit import _format_msrp, effective_target_msrp
+    from tenants.models import normalize_shopper_faqs
 
-    notes = _clip(_clean(getattr(tenant, "ba_product_notes", "")), NOTES_MAX_CHARS)
+    raw_notes = _clean(getattr(tenant, "ba_product_notes", ""))
+    msrp = effective_target_msrp(tenant)
+    faqs = normalize_shopper_faqs(getattr(tenant, "shopper_faqs", None))
+    note_blocks: list[str] = []
+    if raw_notes:
+        note_blocks.append(raw_notes)
+    if msrp is not None:
+        note_blocks.append(f"Target MSRP: ${_format_msrp(msrp)}")
+    if faqs:
+        faq_lines = [f"Q: {row['question']}\nA: {row['answer']}" for row in faqs]
+        note_blocks.append("Shopper FAQs:\n" + "\n".join(faq_lines))
+    notes = _clip("\n\n".join(note_blocks), NOTES_MAX_CHARS)
     sections: list[tuple[str, str, str]] = []
     if notes:
         sections.append(("NOTES", "Product notes from the brand team (most authoritative)", notes))
@@ -321,8 +334,12 @@ def public_state(tenant) -> dict:
         return {"hasMaterial": False, "hasNotes": False, "aiAvailable": False}
     from academy.models import AcademyModule, TrainingHub
     from events.models import Product
+    from tenants.brand_kit import effective_target_msrp
+    from tenants.models import normalize_shopper_faqs
 
-    has_notes = bool(_clean(getattr(tenant, "ba_product_notes", "")))
+    has_notes = bool(_clean(getattr(tenant, "ba_product_notes", ""))) or (
+        effective_target_msrp(tenant) is not None
+    ) or bool(normalize_shopper_faqs(getattr(tenant, "shopper_faqs", None)))
     try:
         has_material = (
             has_notes

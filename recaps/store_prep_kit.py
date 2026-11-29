@@ -153,6 +153,9 @@ def build_store_prep_kit(event) -> dict:
         "skus": [],
         "resources": [],
         "stockRisk": None,
+        "talkingPoints": "",
+        "targetMsrp": None,
+        "shopperFaqs": [],
     }
     if event is None or not getattr(event, "tenant_id", None):
         return empty
@@ -177,12 +180,27 @@ def build_store_prep_kit(event) -> dict:
     except Exception:  # noqa: BLE001
         logger.exception("store prep kit stock risk failed event=%s", getattr(event, "id", None))
 
+    talking_points = ""
+    target_msrp = None
+    shopper_faqs: list[dict] = []
+    tenant = getattr(event, "tenant", None)
+    if tenant is not None:
+        from tenants.brand_kit import _format_msrp, effective_target_msrp
+        from tenants.models import normalize_shopper_faqs
+
+        talking_points = (getattr(tenant, "ba_product_notes", None) or "").strip()
+        target_msrp = _format_msrp(effective_target_msrp(tenant))
+        shopper_faqs = normalize_shopper_faqs(getattr(tenant, "shopper_faqs", None))
+
     return {
         "logisticsNotes": logistics,
         "lastShelfVisit": last_shelf,
         "skus": _sku_names(event),
         "resources": _resources(event),
         "stockRisk": stock_risk,
+        "talkingPoints": talking_points,
+        "targetMsrp": target_msrp,
+        "shopperFaqs": shopper_faqs,
     }
 
 
@@ -196,6 +214,12 @@ def prep_kit_is_empty(kit: dict | None) -> bool:
     if kit.get("skus"):
         return False
     if kit.get("resources"):
+        return False
+    if (kit.get("talkingPoints") or "").strip():
+        return False
+    if kit.get("targetMsrp") is not None and str(kit.get("targetMsrp")).strip():
+        return False
+    if kit.get("shopperFaqs"):
         return False
     risk = kit.get("stockRisk")
     if isinstance(risk, dict) and risk.get("level") in ("high", "watch"):

@@ -1,0 +1,889 @@
+"""GraphQL tests for R12 Dedicated Flavor / SKU Launch Scorecard (+ R10 Territory)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+import json
+import uuid
+
+import pytest
+from asgiref.sync import sync_to_async
+from django.core.cache import cache
+from django.utils import timezone
+
+from ambassadors.models import AmbassadorEvent
+from ambassadors.tests.base import AmbassadorsGraphQLTestCase
+from config.schema_client import schema_clients
+from events import models as event_models
+from events.retailer_aliases import alias_key
+from recaps import models as recap_models
+from recaps.sku_scorecard import _scrub_quote
+from tenants.models import TenantedUser
+from utils.ai_text import AiUnavailable
+
+
+SKU_SCORECARD_QUERY = """
+query TenantSkuScorecard(
+  $tenantId: ID!
+  $startDate: String
+  $endDate: String
+  $states: [String!]
+  $chains: [String!]
+  $productIds: [ID!]
+  $limit: Int
+) {
+  tenantSkuScorecard(
+    tenantId: $tenantId
+    startDate: $startDate
+    endDate: $endDate
+    states: $states
+    chains: $chains
+    productIds: $productIds
+    limit: $limit
+  ) {
+    totalSkus
+    totalDemos
+    totalSamples
+    totalUnitsSold
+    startDate
+    endDate
+    items {
+      productId
+      productName
+      category
+      imageUrl
+      demosCount
+      samplesCount
+      unitsSold
+      unitsPerDemo
+      conversionPct
+      firstTimePct
+      themesSource
+      topRetailers {
+        retailerName
+        demosCount
+        samplesCount
+        unitsSold
+        unitsPerDemo
+      }
+      feedbackThemes {
+        category
+        label
+        sentiment
+        mentionCount
+        quote
+      }
+      sampleQuotes {
+        text
+        retailerName
+        state
+        eventDate
+      }
+    }
+  }
+}
+"""
+
+
+def _completion(payload: dict) -> dict:
+    return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+
+@pytest.mark.django_db(transaction=True)
+class TestTenantSkuScorecard(AmbassadorsGraphQLTestCase):
+    @pytest.fixture(autouse=True)
+    def setup(self, db, settings):
+        cache.clear()
+        settings.GS_BUCKET_NAME = "spark-test-bkt"
+        settings.OPENAI_API_KEY = ""
+        settings.OPENAI_MODEL_SMALL = "gpt-5-mini"
+        settings.OPENAI_MODEL = "gpt-4o-mini"
+
+        self.schema = schema_clients
+        self.endpoint = "/api/v615204/graphql/clients"
+        self.roles = self.setup_default_roles()
+        self.sys = self.get_system_user()
+        uid = str(uuid.uuid4())[:8]
+
+        self.tenant = self.create_tenant(
+            name="Scorecard Beverage", slug=f"scorecard-{uid}"
+        )
+        self.other_tenant = self.create_tenant(
+            name="Other Brand", slug=f"other-scorecard-{uid}"
+        )
+        self.location = self.create_location(
+            name="ATX", code="ATX", zip_code="78701", tenant=self.tenant
+        )
+        self.tx_state, _ = event_models.State.objects.get_or_create(
+            code="TX", defaults={"name": "Texas", "created_by": self.sys}
+        )
+        self.fl_state, _ = event_models.State.objects.get_or_create(
+            code="FL", defaults={"name": "Florida", "created_by": self.sys}
+        )
+
+        self.client_row = self.create_client(
+            name="Client", email=f"c-{uid}@example.com", tenant=self.tenant
+        )
+        self.distributor = self.create_distributor(
+            name="Distro",
+            email=f"d-{uid}@example.com",
+            location=self.location,
+            tenant=self.tenant,
+        )
+        self.status = self.create_request_status(
+            name="Scheduled", tenant=self.tenant, create_event=True
+        )
+        self.retail_type = self.create_request_type("Retail Sampling", self.tenant)
+        self.event_type = event_models.EventType.objects.create(
+            name="Retail Sampling",
+            slug=f"retail-sampling-{uid}",
+            tenant=self.tenant,
+            created_by=self.sys,
+        )
+        self.template = recap_models.CustomRecapTemplate.objects.create(
+            name="Retail Template",
+            event_type=self.event_type,
+            tenant=self.tenant,
+            product_samples=True,
+            created_by=self.sys,
+        )
+        self.section = recap_models.RecapSection.objects.create(
+            name="Summary", tenant=self.tenant, created_by=self.sys
+        )
+        self.text_field_type, _ = recap_models.CustomRecapFieldType.objects.get_or_create(
+            name="text", defaults={"created_by": self.sys}
+        )
+        self.num_field_type, _ = recap_models.CustomRecapFieldType.objects.get_or_create(
+            name="number", defaults={"created_by": self.sys}
+        )
+
+        # Fields for custom recaps
+        self.f_sold_tropical = recap_models.CustomField.objects.create(
+            name="Units sold: Tropical Punch",
+            custom_recap_template=self.template,
+            custom_field_type=self.num_field_type,
+            recap_section=self.section,
+            created_by=self.sys,
+        )
+        self.f_sold_lime = recap_models.CustomField.objects.create(
+            name="Units sold: Classic Lime",
+            custom_recap_template=self.template,
+            custom_field_type=self.num_field_type,
+            recap_section=self.section,
+            created_by=self.sys,
+        )
+        self.f_sold_total = recap_models.CustomField.objects.create(
+            name="Total cans sold",
+            custom_recap_template=self.template,
+            custom_field_type=self.num_field_type,
+            recap_section=self.section,
+            created_by=self.sys,
+        )
+        self.f_sampled = recap_models.CustomField.objects.create(
+            name="Consumers sampled",
+            custom_recap_template=self.template,
+            custom_field_type=self.num_field_type,
+            recap_section=self.section,
+            created_by=self.sys,
+        )
+        self.f_first_time = recap_models.CustomField.objects.create(
+            name="First time consumers",
+            custom_recap_template=self.template,
+            custom_field_type=self.num_field_type,
+            recap_section=self.section,
+            created_by=self.sys,
+        )
+        self.f_feedback = recap_models.CustomField.objects.create(
+            name="Consumer feedback & quotes",
+            custom_recap_template=self.template,
+            custom_field_type=self.text_field_type,
+            recap_section=self.section,
+            created_by=self.sys,
+        )
+        # Plain Notes and BA Name must NEVER be read as consumer quotes.
+        self.f_plain_notes = recap_models.CustomField.objects.create(
+            name="Notes",
+            custom_recap_template=self.template,
+            custom_field_type=self.text_field_type,
+            recap_section=self.section,
+            created_by=self.sys,
+        )
+        self.f_ba_name = recap_models.CustomField.objects.create(
+            name="BA Name",
+            custom_recap_template=self.template,
+            custom_field_type=self.text_field_type,
+            recap_section=self.section,
+            created_by=self.sys,
+        )
+
+        # Catalog SKUs
+        self.ptype = event_models.ProductType.objects.create(
+            name="12oz Can", tenant=self.tenant, created_by=self.sys
+        )
+        self.tropical = event_models.Product.objects.create(
+            name="Tropical Punch",
+            image="products/tropical.png",
+            product_type=self.ptype,
+            tenant=self.tenant,
+            created_by=self.sys,
+        )
+        self.lime = event_models.Product.objects.create(
+            name="Classic Lime",
+            image="products/lime.png",
+            product_type=self.ptype,
+            tenant=self.tenant,
+            created_by=self.sys,
+        )
+        self.mango = event_models.Product.objects.create(
+            name="Mango Chill",
+            product_type=self.ptype,
+            tenant=self.tenant,
+            created_by=self.sys,
+        )
+
+        # Users
+        self.client_user = self.create_user(
+            username=f"sc-client-{uid}@brand.com",
+            email=f"sc-client-{uid}@brand.com",
+            role=self.roles["client"],
+            password="password123",
+        )
+        self.create_tenanted_user(self.client_user, self.tenant)
+
+        self.other_client = self.create_user(
+            username=f"sc-other-{uid}@other.com",
+            email=f"sc-other-{uid}@other.com",
+            role=self.roles["client"],
+            password="password123",
+        )
+        self.create_tenanted_user(self.other_client, self.other_tenant)
+
+        self.inactive_client = self.create_user(
+            username=f"sc-inactive-{uid}@brand.com",
+            email=f"sc-inactive-{uid}@brand.com",
+            role=self.roles["client"],
+            password="password123",
+        )
+        TenantedUser.objects.create(
+            user=self.inactive_client, tenant=self.tenant, is_active=False
+        )
+
+        self.admin_user = self.create_user(
+            username=f"sc-admin-{uid}@igniteproductions.co",
+            email=f"sc-admin-{uid}@igniteproductions.co",
+            role=self.roles["spark_admin"],
+            password="password123",
+        )
+
+        self.ba_user = self.create_user(
+            username=f"sc-ba-{uid}@example.com",
+            email=f"sc-ba-{uid}@example.com",
+            first_name="Jordan",
+            last_name="Rivera",
+            role=self.roles["ambassador"],
+            password="password123",
+        )
+        self.ba = self.create_ambassador(self.ba_user, phone="512-555-0199")
+
+        self.booked_ba_user = self.create_user(
+            username=f"sc-booked-{uid}@example.com",
+            email=f"sc-booked-{uid}@example.com",
+            first_name="Taylor",
+            last_name="Brooks",
+            role=self.roles["ambassador"],
+            password="password123",
+        )
+        self.booked_ba = self.create_ambassador(self.booked_ba_user, phone="512-555-0188")
+
+        self.today = timezone.localdate()
+        self.start = (self.today - timedelta(days=29)).isoformat()
+        self.end = self.today.isoformat()
+
+    def _retailer(self, name: str):
+        return self.create_retailer(
+            name=name,
+            address="100 Main St",
+            store_contact="mgr",
+            location=self.location,
+            tenant=self.tenant,
+        )
+
+    def _make_event_and_custom_recap(
+        self,
+        *,
+        retailer,
+        state,
+        day_offset: int = 0,
+        approved: bool = True,
+        archived: bool = False,
+        exclude_from_aggregates: bool = False,
+        exclude_from_dashboard: bool = False,
+        deleted_request: bool = False,
+        ambassador=None,
+        external_ba_name: str | None = None,
+    ):
+        day = self.today - timedelta(days=day_offset)
+        when = timezone.make_aware(datetime(day.year, day.month, day.day, 12, 0))
+        req = self.create_request(
+            name=f"req-{retailer.name}-{day_offset}",
+            date=when,
+            address=f"100 Main St, Austin, {state.code}",
+            client=self.client_row,
+            distributor=self.distributor,
+            retailer=retailer,
+            request_type=self.retail_type,
+            tenant=self.tenant,
+            status=self.status,
+            state=state,
+        )
+        event = req.event_set.first() or self.create_event(
+            name=f"ev-{retailer.name}", tenant=self.tenant
+        )
+        event_models.Event.objects.filter(id=event.id).update(
+            date=when,
+            state=state,
+            retailer=retailer,
+            request=req,
+            exclude_from_dashboard=exclude_from_dashboard,
+        )
+        if deleted_request:
+            event_models.Request.objects.filter(id=req.id).update(
+                deleted_at=timezone.now()
+            )
+        recap = recap_models.CustomRecap.objects.create(
+            name=f"recap-{retailer.name}-{day_offset}",
+            approved=approved,
+            archived_at=timezone.now() if archived else None,
+            exclude_from_aggregates=exclude_from_aggregates,
+            event=event,
+            tenant=self.tenant,
+            custom_recap_template=self.template,
+            retailer=retailer,
+            state=state,
+            ambassador=ambassador,
+            external_ba_name=external_ba_name,
+            total_engagements=0,
+            created_by=self.sys,
+        )
+        return event, recap
+
+    def _add_cfv(self, recap, field, value: str):
+        return recap_models.CustomFieldValue.objects.create(
+            custom_recap=recap,
+            custom_field=field,
+            value=value,
+            created_by=self.sys,
+        )
+
+    @pytest.mark.asyncio
+    async def test_sku_metrics_non_splitting_retailers_aliases_and_visibility_gates(self):
+        def _seed():
+            heb_101 = self._retailer("HEB #101")
+            h_e_b_202 = self._retailer("H-E-B #202")
+            wf = self._retailer("Whole Foods")
+            sprouts = self._retailer("Sprouts")
+            target = self._retailer("Target")
+            publix = self._retailer("Publix")
+            kroger = self._retailer("Kroger")
+
+            event_models.RetailerAlias.objects.create(
+                tenant=self.tenant,
+                alias_key=alias_key("H-E-B"),
+                alias_name="H-E-B",
+                canonical_name="HEB",
+                status=event_models.RetailerAlias.STATUS_ACCEPTED,
+            )
+
+            # 1) Multi-SKU custom recap WITH explicit per-SKU sold lines at HEB #101 (TX)
+            _e1, r1 = self._make_event_and_custom_recap(
+                retailer=heb_101, state=self.tx_state, day_offset=1
+            )
+            recap_models.CustomRecapProductSample.objects.create(
+                custom_recap=r1, product=self.tropical, quantity=50, created_by=self.sys
+            )
+            recap_models.CustomRecapProductSample.objects.create(
+                custom_recap=r1, product=self.lime, quantity=30, created_by=self.sys
+            )
+            self._add_cfv(r1, self.f_sold_tropical, "20")
+            self._add_cfv(r1, self.f_sold_lime, "6")
+            self._add_cfv(r1, self.f_sampled, "80")
+            self._add_cfv(r1, self.f_first_time, "40")
+            self._add_cfv(
+                r1,
+                self.f_feedback,
+                "Tropical Punch has a crisp refreshing taste and great price at $3.49!",
+            )
+            self._add_cfv(
+                r1,
+                self.f_feedback,
+                "Classic Lime can packaging looks cool and I will buy it again.",
+            )
+
+            # 2) Multi-SKU custom recap WITHOUT per-SKU sold lines (only aggregate total) ->
+            # MUST NOT split aggregate total across SKUs!
+            _e2, r2 = self._make_event_and_custom_recap(
+                retailer=h_e_b_202, state=self.tx_state, day_offset=2
+            )
+            recap_models.CustomRecapProductSample.objects.create(
+                custom_recap=r2, product=self.tropical, quantity=20, created_by=self.sys
+            )
+            recap_models.CustomRecapProductSample.objects.create(
+                custom_recap=r2, product=self.lime, quantity=20, created_by=self.sys
+            )
+            self._add_cfv(r2, self.f_sold_total, "10")
+
+            # 3) Legacy Recap single-SKU fallback for Tropical Punch at Whole Foods (TX)
+            e3, _r3_placeholder = self._make_event_and_custom_recap(
+                retailer=wf, state=self.tx_state, day_offset=3, approved=False
+            )
+            legacy_event = self.create_event(
+                name="Legacy WF", tenant=self.tenant, date=timezone.now(), state=self.tx_state, retailer=wf
+            )
+            legacy_recap = recap_models.Recap.objects.create(
+                name="legacy-wf",
+                approved=True,
+                event=legacy_event,
+                retailer=wf,
+                state=self.tx_state,
+                products_sold=10,
+                total_engagements=20,
+                created_by=self.sys,
+            )
+            recap_models.ProductSamples.objects.create(
+                recap=legacy_recap, product=self.tropical, quantity=30, created_by=self.sys
+            )
+            recap_models.ConsumerEngagements.objects.create(
+                recap=legacy_recap, total_consumer=30, first_time_consumers=15, created_by=self.sys
+            )
+            recap_models.ConsumerFeedback.objects.create(
+                recap=legacy_recap,
+                quotes="Tropical Punch flavor is smooth and not too sweet.",
+                created_by=self.sys,
+            )
+
+            # 4) Extra retailers for Tropical Punch to verify Top-5 cap (Sprouts, Target, Publix, Kroger)
+            for idx, (ret, st, qty, sold) in enumerate(
+                [
+                    (sprouts, self.fl_state, 10, 4),
+                    (target, self.fl_state, 10, 3),
+                    (publix, self.fl_state, 10, 2),
+                    (kroger, self.fl_state, 10, 1),
+                ],
+                start=4,
+            ):
+                _ex, rx = self._make_event_and_custom_recap(
+                    retailer=ret, state=st, day_offset=idx
+                )
+                recap_models.CustomRecapProductSample.objects.create(
+                    custom_recap=rx, product=self.tropical, quantity=qty, created_by=self.sys
+                )
+                self._add_cfv(rx, self.f_sold_tropical, str(sold))
+
+            # 5) Excluded recaps (MUST NEVER COUNT): unapproved, archived, exclude_from_aggregates,
+            # exclude_from_dashboard, soft-deleted request, out-of-window.
+            for bad_kwargs in (
+                {"approved": False},
+                {"archived": True},
+                {"exclude_from_aggregates": True},
+                {"exclude_from_dashboard": True},
+                {"deleted_request": True},
+                {"day_offset": 60},
+            ):
+                _eb, rb = self._make_event_and_custom_recap(
+                    retailer=wf, state=self.tx_state, **bad_kwargs
+                )
+                recap_models.CustomRecapProductSample.objects.create(
+                    custom_recap=rb, product=self.tropical, quantity=999, created_by=self.sys
+                )
+                self._add_cfv(rb, self.f_sold_tropical, "999")
+
+        await sync_to_async(_seed)()
+
+        # Full query
+        res = await self._execute_query_authenticated(
+            SKU_SCORECARD_QUERY,
+            {"tenantId": str(self.tenant.id), "startDate": self.start, "endDate": self.end},
+            self.client_user,
+            self.endpoint,
+        )
+        assert res.errors is None, res.errors
+        sc = res.data["tenantSkuScorecard"]
+        assert sc["totalSkus"] == 2
+        assert sc["totalSamples"] == 190  # Tropical: 50+20+30+40=140, Lime: 30+20=50
+        assert sc["totalUnitsSold"] == 46  # Tropical: 20+0+10+10=40, Lime: 6+0=6
+
+        trop = sc["items"][0]
+        assert trop["productName"] == "Tropical Punch"
+        assert trop["category"] == "12oz Can"
+        assert "tropical.png" in trop["imageUrl"]
+        assert trop["demosCount"] == 7
+        assert trop["samplesCount"] == 140
+        assert trop["unitsSold"] == 40
+        assert trop["unitsPerDemo"] == 5.7
+        assert trop["conversionPct"] == 28.6  # 40 / 140 * 100
+        # First-time across r1 (40/80) + legacy_recap (15/30) = 55 / 110 = 50.0%
+        assert trop["firstTimePct"] == 50.0
+        assert trop["themesSource"] == "deterministic"
+        assert len(trop["topRetailers"]) == 5
+        # HEB #101 + H-E-B #202 fold into "HEB"
+        assert trop["topRetailers"][0]["retailerName"] == "HEB"
+        assert trop["topRetailers"][0]["demosCount"] == 2
+        assert trop["topRetailers"][0]["samplesCount"] == 70
+        assert trop["topRetailers"][0]["unitsSold"] == 20
+        assert trop["topRetailers"][1]["retailerName"] == "Whole Foods"
+        assert trop["topRetailers"][1]["unitsSold"] == 10
+
+        lime = sc["items"][1]
+        assert lime["productName"] == "Classic Lime"
+        assert lime["samplesCount"] == 50
+        assert lime["unitsSold"] == 6
+
+        # R10 Territory filter: states=["TX"] and chains=["Whole Foods"]
+        tx_wf = await self._execute_query_authenticated(
+            SKU_SCORECARD_QUERY,
+            {
+                "tenantId": str(self.tenant.id),
+                "startDate": self.start,
+                "endDate": self.end,
+                "states": ["tx"],
+                "chains": ["Whole Foods"],
+            },
+            self.client_user,
+            self.endpoint,
+        )
+        assert tx_wf.errors is None, tx_wf.errors
+        tx_data = tx_wf.data["tenantSkuScorecard"]
+        assert tx_data["totalSkus"] == 1
+        assert tx_data["totalSamples"] == 30
+        assert tx_data["totalUnitsSold"] == 10
+        assert tx_data["items"][0]["topRetailers"][0]["retailerName"] == "Whole Foods"
+
+        # productIds filter
+        only_lime = await self._execute_query_authenticated(
+            SKU_SCORECARD_QUERY,
+            {
+                "tenantId": str(self.tenant.id),
+                "startDate": self.start,
+                "endDate": self.end,
+                "productIds": [str(self.lime.id)],
+            },
+            self.client_user,
+            self.endpoint,
+        )
+        assert only_lime.errors is None, only_lime.errors
+        assert only_lime.data["tenantSkuScorecard"]["totalSkus"] == 1
+        assert only_lime.data["tenantSkuScorecard"]["items"][0]["productName"] == "Classic Lime"
+
+    @pytest.mark.asyncio
+    async def test_authorization_and_tenant_isolation(self):
+        unauth = await self._execute_mutation(
+            SKU_SCORECARD_QUERY, {"tenantId": str(self.tenant.id)}, self.endpoint
+        )
+        assert unauth.errors
+
+        amb = await self._execute_query_authenticated(
+            SKU_SCORECARD_QUERY,
+            {"tenantId": str(self.tenant.id)},
+            self.ba_user,
+            self.endpoint,
+        )
+        assert amb.errors
+
+        foreign = await self._execute_query_authenticated(
+            SKU_SCORECARD_QUERY,
+            {"tenantId": str(self.tenant.id)},
+            self.other_client,
+            self.endpoint,
+        )
+        assert foreign.errors
+
+        inactive = await self._execute_query_authenticated(
+            SKU_SCORECARD_QUERY,
+            {"tenantId": str(self.tenant.id)},
+            self.inactive_client,
+            self.endpoint,
+        )
+        assert inactive.errors
+
+        admin_res = await self._execute_query_authenticated(
+            SKU_SCORECARD_QUERY,
+            {"tenantId": str(self.tenant.id)},
+            self.admin_user,
+            self.endpoint,
+        )
+        assert admin_res.errors is None, admin_res.errors
+
+    @pytest.mark.asyncio
+    async def test_ai_small_model_cache_fallback_and_zero_pii_quotes(self, monkeypatch, settings):
+        def _seed_pii_and_comments():
+            heb = self._retailer("HEB")
+            ev, r1 = self._make_event_and_custom_recap(
+                retailer=heb,
+                state=self.tx_state,
+                day_offset=1,
+                ambassador=self.ba,
+                external_ba_name="Casey External",
+            )
+            AmbassadorEvent.objects.create(
+                event=ev,
+                ambassador=self.booked_ba,
+                tenant=self.tenant,
+                is_approved=True,
+                created_by=self.sys,
+            )
+            recap_models.CustomRecapProductSample.objects.create(
+                custom_recap=r1, product=self.tropical, quantity=40, created_by=self.sys
+            )
+            # 3 clean shopper comments for AI grouping (including period-terminated BA sign-offs)
+            self._add_cfv(
+                r1,
+                self.f_feedback,
+                "Tropical Punch tastes super refreshing and crisp! - Jordan",
+            )
+            self._add_cfv(
+                r1,
+                self.f_feedback,
+                "Tropical Punch was a huge hit with shoppers — Jordan.",
+            )
+            self._add_cfv(
+                r1,
+                self.f_feedback,
+                "Good Tropical Punch demo - Taylor.",
+            )
+            self._add_cfv(
+                r1,
+                self.f_feedback,
+                "Shoppers loved the bright Tropical Punch can design on the shelf.",
+            )
+            self._add_cfv(
+                r1,
+                self.f_feedback,
+                "Great price for Tropical Punch at $3.49, would buy again.",
+            )
+            # PII / internal comments that MUST be scrubbed or dropped
+            self._add_cfv(
+                r1,
+                self.f_feedback,
+                "Jordan Rivera and Taylor Brooks said email me at ba@example.com or 512-555-0199.",
+            )
+            self._add_cfv(
+                r1,
+                self.f_feedback,
+                "Drop off at 450 Oak Avenue Suite 200, pay via Venmo @jordanba $25/hr.",
+            )
+            self._add_cfv(
+                r1,
+                self.f_feedback,
+                "Casey External handled the shift.",
+            )
+            # Plain Notes and BA Name fields must never appear
+            self._add_cfv(r1, self.f_plain_notes, "SECRET-PLAIN-NOTES-DO-NOT-SHOW")
+            self._add_cfv(r1, self.f_ba_name, "Jordan Rivera")
+
+        await sync_to_async(_seed_pii_and_comments)()
+
+        settings.OPENAI_API_KEY = "test-key"
+        calls = []
+
+        def fake_post(url, payload, headers, timeout):
+            calls.append(payload)
+            return _completion(
+                {
+                    "themes": [
+                        {
+                            "category": "taste",
+                            "label": "Refreshing tropical flavor",
+                            "sentiment": "positive",
+                            "comments": [1, 3],
+                            "quote": 1,
+                        },
+                        {
+                            "category": "packaging",
+                            "label": "Eye-catching can design",
+                            "sentiment": "positive",
+                            "comments": [2],
+                            "quote": 2,
+                        },
+                    ]
+                }
+            )
+
+        monkeypatch.setattr("utils.ai_text._post_json", fake_post)
+
+        # First call invokes OPENAI_MODEL_SMALL
+        res1 = await self._execute_query_authenticated(
+            SKU_SCORECARD_QUERY,
+            {"tenantId": str(self.tenant.id), "startDate": self.start, "endDate": self.end},
+            self.client_user,
+            self.endpoint,
+        )
+        assert res1.errors is None, res1.errors
+        assert len(calls) == 1
+        assert calls[0]["model"] == "gpt-5-mini"
+
+        outbound_prompt = json.dumps(calls[0])
+        for forbidden in (
+            "ba@example.com",
+            "512-555-0199",
+            "450 Oak Avenue",
+            "Venmo",
+            "@jordanba",
+            "$25/hr",
+            "SECRET-PLAIN-NOTES-DO-NOT-SHOW",
+            "Jordan",
+            "Taylor",
+            "Casey",
+        ):
+            assert forbidden not in outbound_prompt
+
+        item = res1.data["tenantSkuScorecard"]["items"][0]
+        assert item["themesSource"] == "ai"
+        assert item["feedbackThemes"][0]["mentionCount"] == 2
+        assert item["feedbackThemes"][0]["category"] == "taste"
+        assert "Jordan" not in (item["feedbackThemes"][0]["quote"] or "")
+
+        # Verify zero PII in sampleQuotes and trailing "- Jordan" / "— Jordan." / "- Taylor." stripped
+        quotes_text = "\n".join(q["text"] for q in item["sampleQuotes"])
+        assert "Tropical Punch tastes super refreshing and crisp!" in quotes_text
+        assert "Tropical Punch was a huge hit with shoppers" in quotes_text
+        assert "Good Tropical Punch demo" in quotes_text
+        for forbidden in (
+            "Jordan",
+            "Taylor",
+            "Casey",
+            "ba@example.com",
+            "512-555-0199",
+            "450 Oak Avenue",
+            "Venmo",
+            "@jordanba",
+            "[removed]",
+            "SECRET-PLAIN-NOTES-DO-NOT-SHOW",
+        ):
+            assert forbidden not in quotes_text
+
+        # Second identical call hits Django cache (zero additional OpenAI calls)
+        res2 = await self._execute_query_authenticated(
+            SKU_SCORECARD_QUERY,
+            {"tenantId": str(self.tenant.id), "startDate": self.start, "endDate": self.end},
+            self.client_user,
+            self.endpoint,
+        )
+        assert res2.errors is None, res2.errors
+        assert len(calls) == 1
+        assert res2.data["tenantSkuScorecard"]["items"][0]["themesSource"] == "ai"
+
+        # When cache cleared and AI raises AiUnavailable, deterministic fallback activates cleanly
+        cache.clear()
+
+        def fail_post(url, payload, headers, timeout):
+            raise AiUnavailable("timeout")
+
+        monkeypatch.setattr("utils.ai_text._post_json", fail_post)
+        res3 = await self._execute_query_authenticated(
+            SKU_SCORECARD_QUERY,
+            {"tenantId": str(self.tenant.id), "startDate": self.start, "endDate": self.end},
+            self.client_user,
+            self.endpoint,
+        )
+        assert res3.errors is None, res3.errors
+        item3 = res3.data["tenantSkuScorecard"]["items"][0]
+        assert item3["themesSource"] == "deterministic"
+        assert {t["category"] for t in item3["feedbackThemes"]} >= {"taste", "price", "packaging"}
+
+    def test_scrub_quote_period_signoffs_and_single_letter_guard(self):
+        assert (
+            _scrub_quote("Great event — Jordan.", ["Jordan Rivera"], {"jordan", "rivera"})
+            == "Great event"
+        )
+        assert (
+            _scrub_quote("Good demo - Sarah.", ["Sarah Jenkins"], {"sarah", "jenkins"})
+            == "Good demo"
+        )
+        assert (
+            _scrub_quote("Nice — O’Connor.", ["Sean O'Connor"], {"sean", "o'connor"})
+            == "Nice"
+        )
+        assert (
+            _scrub_quote("Great event — Jordan?", ["Jordan Rivera"], {"jordan", "rivera"})
+            == "Great event"
+        )
+        assert (
+            _scrub_quote("Great event — Jordan R.", ["Jordan Rivera"], {"jordan", "rivera"})
+            == "Great event"
+        )
+        assert (
+            _scrub_quote("Great event — Jordan, BA.", ["Jordan Rivera"], {"jordan", "rivera"})
+            == "Great event"
+        )
+        assert (
+            _scrub_quote("Great event — Jordan (BA)", ["Jordan Rivera"], {"jordan", "rivera"})
+            == "Great event"
+        )
+        assert (
+            _scrub_quote("Awesome! — J.", ["Jordan Rivera"], {"j", "jordan", "rivera"})
+            == "Awesome! — J."
+        )
+        assert (
+            _scrub_quote("Awesome! — J. R.", ["Jordan Rivera"], {"j", "jordan", "rivera"})
+            == "Awesome! — J. R."
+        )
+
+    @pytest.mark.asyncio
+    async def test_chains_filter_expands_accepted_retailer_aliases(self):
+        def _seed():
+            heb = self._retailer("HEB #101")
+            h_e_b = self._retailer("H-E-B")
+            wf = self._retailer("Whole Foods")
+            event_models.RetailerAlias.objects.create(
+                tenant=self.tenant,
+                alias_key=alias_key("H-E-B"),
+                alias_name="H-E-B",
+                canonical_name="HEB",
+                status=event_models.RetailerAlias.STATUS_ACCEPTED,
+            )
+            for idx, (ret, qty, sold) in enumerate([(heb, 20, 5), (h_e_b, 30, 7), (wf, 50, 11)], start=1):
+                _ev, rec = self._make_event_and_custom_recap(
+                    retailer=ret, state=self.tx_state, day_offset=idx
+                )
+                recap_models.CustomRecapProductSample.objects.create(
+                    custom_recap=rec, product=self.tropical, quantity=qty, created_by=self.sys
+                )
+                self._add_cfv(rec, self.f_sold_tropical, str(sold))
+
+        await sync_to_async(_seed)()
+
+        by_canonical = await self._execute_query_authenticated(
+            SKU_SCORECARD_QUERY,
+            {
+                "tenantId": str(self.tenant.id),
+                "startDate": self.start,
+                "endDate": self.end,
+                "chains": ["HEB"],
+            },
+            self.client_user,
+            self.endpoint,
+        )
+        assert by_canonical.errors is None, by_canonical.errors
+        sc = by_canonical.data["tenantSkuScorecard"]
+        assert sc["totalDemos"] == 2
+        assert sc["totalSamples"] == 50
+        assert sc["totalUnitsSold"] == 12
+        assert sc["items"][0]["topRetailers"][0]["retailerName"] == "HEB"
+        assert sc["items"][0]["topRetailers"][0]["demosCount"] == 2
+
+        by_alias = await self._execute_query_authenticated(
+            SKU_SCORECARD_QUERY,
+            {
+                "tenantId": str(self.tenant.id),
+                "startDate": self.start,
+                "endDate": self.end,
+                "chains": ["H-E-B"],
+            },
+            self.client_user,
+            self.endpoint,
+        )
+        assert by_alias.errors is None, by_alias.errors
+        sc2 = by_alias.data["tenantSkuScorecard"]
+        assert sc2["totalDemos"] == 2
+        assert sc2["totalSamples"] == 50
+        assert sc2["totalUnitsSold"] == 12

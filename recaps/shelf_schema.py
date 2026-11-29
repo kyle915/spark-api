@@ -118,6 +118,12 @@ class StorePrepKitStockRisk:
 
 
 @strawberry.type
+class StorePrepKitFaq:
+    question: str
+    answer: str
+
+
+@strawberry.type
 class StorePrepKit:
     """Pre-shift briefing for a BA shift card (logistics + last shelf + SKUs)."""
 
@@ -126,6 +132,9 @@ class StorePrepKit:
     resources: list[StorePrepKitResource]
     last_shelf_visit: StorePrepKitLastShelf | None = None
     stock_risk: StorePrepKitStockRisk | None = None
+    talking_points: str = ""
+    target_msrp: str | None = None
+    shopper_faqs: list[StorePrepKitFaq] = strawberry.field(default_factory=list)
 
 
 @strawberry.type
@@ -641,6 +650,22 @@ def _kit_type(raw: dict) -> StorePrepKit:
             if isinstance(risk, dict)
             else None
         ),
+        talking_points=str(raw.get("talkingPoints") or ""),
+        target_msrp=(
+            str(raw.get("targetMsrp"))
+            if raw.get("targetMsrp") is not None and str(raw.get("targetMsrp")).strip()
+            else None
+        ),
+        shopper_faqs=[
+            StorePrepKitFaq(
+                question=str(row.get("question") or ""),
+                answer=str(row.get("answer") or ""),
+            )
+            for row in (raw.get("shopperFaqs") or [])
+            if isinstance(row, dict)
+            and (row.get("question") or "").strip()
+            and (row.get("answer") or "").strip()
+        ],
     )
 
 

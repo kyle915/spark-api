@@ -1,4 +1,5 @@
 import re
+from urllib.parse import urlsplit
 
 from uuid6 import uuid7
 from asgiref.sync import sync_to_async
@@ -87,14 +88,25 @@ def normalize_checkin_resources(value) -> list[dict]:
             continue
         label = str(entry.get("label") or "").strip()[:80]
         url = str(entry.get("url") or "").strip()
-        if not label or not url:
+        if not label or not url or len(url) > 500:
+            continue
+        if (
+            any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url)
+            or "\\" in url
+        ):
             continue
 
         low = url.lower()
-        if not (
-            low.startswith(("http://", "https://"))
-            or (url.startswith("/") and not url.startswith("//"))
-        ):
+        if low.startswith(("http://", "https://")):
+            try:
+                parsed = urlsplit(url)
+                hostname = parsed.hostname
+                port = parsed.port
+            except ValueError:
+                continue
+            if not parsed.netloc or not hostname or (port is not None and port < 1):
+                continue
+        elif not (url.startswith("/") and not url.startswith(("//", "/\\"))):
             continue
 
         kind = str(entry.get("kind") or "").strip().lower()
@@ -112,6 +124,29 @@ def normalize_checkin_resources(value) -> list[dict]:
             resource["hideOnRecapOnly"] = True
         out.append(resource)
         if len(out) >= MAX_CHECKIN_RESOURCES:
+            break
+    return out
+
+
+MAX_SHOPPER_FAQS = 25
+SHOPPER_FAQ_QUESTION_MAX_CHARS = 240
+SHOPPER_FAQ_ANSWER_MAX_CHARS = 600
+
+
+def normalize_shopper_faqs(value) -> list[dict]:
+    """Normalize Brand Kit shopper FAQs into ``[{"question", "answer"}, ...]``."""
+    if not isinstance(value, (list, tuple)):
+        return []
+    out: list[dict] = []
+    for entry in value:
+        if not isinstance(entry, dict):
+            continue
+        question = " ".join(str(entry.get("question") or "").split())[:SHOPPER_FAQ_QUESTION_MAX_CHARS]
+        answer = " ".join(str(entry.get("answer") or "").split())[:SHOPPER_FAQ_ANSWER_MAX_CHARS]
+        if not question or not answer:
+            continue
+        out.append({"question": question, "answer": answer})
+        if len(out) >= MAX_SHOPPER_FAQS:
             break
     return out
 
@@ -388,6 +423,13 @@ class Tenant(Asyncable, models.Model):
     # caffeine is in it" for a BA to find mid-shift. Empty = the box says the
     # lead hasn't added notes yet. See ambassadors/product_qa.py.
     ba_product_notes = models.TextField(blank=True, default="")
+    # Brand Kit target MSRP (kept in sync with ExecutiveSnapshotConfig.target_msrp
+    # when Brand Kit proposals are approved) and approved shopper FAQs surfaced
+    # on BA Store Prep Kit and check-in product Q&A.
+    target_msrp = models.DecimalField(
+        max_digits=8, decimal_places=2, null=True, blank=True
+    )
+    shopper_faqs = models.JSONField(default=list, blank=True)
     # The brand's own public website ("https://famusenergy.com"). The
     # product-questions box also answers from a bounded, polite crawl of this
     # site (homepage + product/FAQ/about pages, Shopify products.json), stored
@@ -1855,3 +1897,68 @@ class NotificationPreference(models.Model):
 
     def __str__(self) -> str:  # pragma: no cover - admin/debug only
         return f"{self.user_id}:{self.category}={self.email_enabled}"
+
+
+class BrandKitProposal(models.Model):
+    """Client-proposed Brand Kit update awaiting Ignite admin review.
+
+    Never overwrites live Tenant / Store Prep Kit / Product Q&A fields until
+    an Ignite admin approves it via ``reviewBrandKitProposal``.
+    """
+
+    STATUS_PENDING = "pending"
+    STATUS_APPROVED = "approved"
+    STATUS_DECLINED = "declined"
+    STATUS_CHOICES = [
+        (STATUS_PENDING, "Pending"),
+        (STATUS_APPROVED, "Approved"),
+        (STATUS_DECLINED, "Declined"),
+    ]
+
+    id = models.BigAutoField(primary_key=True)
+    uuid = models.UUIDField(default=uuid7, unique=True, editable=False)
+    tenant = models.ForeignKey(
+        Tenant,
+        on_delete=models.CASCADE,
+        related_name="brand_kit_proposals",
+    )
+    status = models.CharField(
+        max_length=16,
+        choices=STATUS_CHOICES,
+        default=STATUS_PENDING,
+        db_index=True,
+    )
+    proposed_talking_points = models.TextField(null=True, blank=True)
+    proposed_shopper_faqs = models.JSONField(null=True, blank=True)
+    proposed_target_msrp = models.DecimalField(
+        max_digits=8, decimal_places=2, null=True, blank=True
+    )
+    clear_target_msrp = models.BooleanField(default=False)
+    proposed_prep_links = models.JSONField(null=True, blank=True)
+    summary_note = models.CharField(max_length=500, blank=True, default="")
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="brand_kit_proposals_created",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, editable=False)
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="brand_kit_proposals_reviewed",
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    review_note = models.CharField(max_length=500, blank=True, default="")
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        indexes = [
+            models.Index(fields=["tenant", "status", "-created_at"]),
+        ]
+
+    def __str__(self) -> str:
+        return f"BrandKitProposal #{self.pk} ({self.status}) @ tenant {self.tenant_id}"

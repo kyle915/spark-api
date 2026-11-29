@@ -9,11 +9,32 @@ def test_prep_kit_is_empty_when_blank():
     assert prep_kit_is_empty({}) is True
     assert prep_kit_is_empty(None) is True
     assert prep_kit_is_empty({"logisticsNotes": "", "skus": [], "resources": []}) is True
+    assert (
+        prep_kit_is_empty(
+            {
+                "logisticsNotes": "",
+                "skus": [],
+                "resources": [],
+                "talkingPoints": "",
+                "targetMsrp": None,
+                "shopperFaqs": [],
+            }
+        )
+        is True
+    )
 
 
 def test_prep_kit_not_empty_with_logistics_or_risk():
     assert prep_kit_is_empty({"logisticsNotes": "Cooler aisle 4"}) is False
     assert prep_kit_is_empty({"skus": ["Mango"]}) is False
+    assert prep_kit_is_empty({"talkingPoints": "100mg caffeine, zero sugar."}) is False
+    assert prep_kit_is_empty({"targetMsrp": "4.99"}) is False
+    assert (
+        prep_kit_is_empty(
+            {"shopperFaqs": [{"question": "Is it vegan?", "answer": "Yes."}]}
+        )
+        is False
+    )
     assert (
         prep_kit_is_empty(
             {"stockRisk": {"level": "high", "reason": "Last visit OOS"}}
@@ -66,3 +87,25 @@ def test_stock_risk_levels():
         },
     )
     assert ok["level"] == "none"
+
+
+def test_kit_type_maps_brand_kit_fields():
+    from recaps.shelf_schema import _kit_type
+
+    kit = _kit_type(
+        {
+            "logisticsNotes": "Ask for Bev manager",
+            "skus": ["Lime"],
+            "resources": [],
+            "talkingPoints": "Crisp lime flavor, 0g sugar.",
+            "targetMsrp": "3.99",
+            "shopperFaqs": [
+                {"question": "Caffeine?", "answer": "Zero caffeine."}
+            ],
+        }
+    )
+    assert kit.talking_points == "Crisp lime flavor, 0g sugar."
+    assert kit.target_msrp == "3.99"
+    assert len(kit.shopper_faqs) == 1
+    assert kit.shopper_faqs[0].question == "Caffeine?"
+    assert kit.shopper_faqs[0].answer == "Zero caffeine."

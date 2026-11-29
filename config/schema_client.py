@@ -38,11 +38,13 @@ from recaps.explain_schema import DashboardExplainQueries
 from recaps.list_search import ListSearchQueries
 from recaps.month_highlight import MonthHighlightQueries
 from recaps.store_profile import StoreProfileQueries
+from recaps.sku_scorecard import SkuScorecardQueries
 from receipts.schema import ReceiptQueryClient, ReceiptMutationsClient
 from billing.schema import BillingQueryClient, BillingMutationsClient
 from ambassadors.schema import AmbassadorQueryClient, AmbassadorMutationsClient
 from tenants.schema import QueryClients, MutationClients
 from tenants.standing_checkin_graphql import StandingCheckinMutations
+from tenants.brand_kit import BrandKitMutations, BrandKitQueries
 from tenants.brand_groups import BrandGroupMutations, BrandGroupQueries
 from tenants.dashboard.schema import DashboardQueries
 from tenants.dashboard.mutations import DashboardMutations
@@ -97,6 +99,7 @@ QueryClients = merge_types(
         ClientRecapDeckQueries,
         ListSearchQueries,
         StoreProfileQueries,
+        SkuScorecardQueries,
         MonthHighlightQueries,
         NotificationPreferenceQueries,
         RecapAiQueries,
@@ -115,6 +118,7 @@ QueryClients = merge_types(
         RecapMetricMappingQueries,
         AmbassadorQueryClient,
         QueryClients,
+        BrandKitQueries,
         ClientJobQueries,
         DashboardQueries,
         BrandGroupQueries,
@@ -159,6 +163,7 @@ MutationClients = merge_types(
         ClientRecapDraftMutations,
         ClientRecapDeckMutations,
         MutationClients,
+        BrandKitMutations,
         ClientJobMutations,
         AmbassadorMutationsClient,
         DashboardMutations,
