@@ -5,10 +5,11 @@ import logging
 from unittest.mock import patch
 
 import pytest
+from django.test import Client, override_settings
 from graphql import GraphQLError as CoreGraphQLError
 
 from digest.models import BackendErrorEvent
-from utils.error_monitor import ErrorEventLogHandler, report_backend_error
+from utils.error_monitor import report_backend_error
 
 
 @pytest.mark.django_db(transaction=True)
@@ -72,3 +73,30 @@ class TestErrorMonitor:
              patch("utils.mailer.logger.error") as err:
             ResendMailDriver().send(env_)
         assert err.call_count == 1
+
+    def test_disallowed_host_returns_400_without_recording_error_event(self):
+        before = BackendErrorEvent.objects.count()
+        with override_settings(ALLOWED_HOSTS=["testserver"]):
+            resp = Client().get("/", HTTP_HOST="scanner.invalid")
+        assert resp.status_code == 400
+        assert BackendErrorEvent.objects.count() == before
+        assert not BackendErrorEvent.objects.filter(
+            signature__contains="DisallowedHost"
+        ).exists()
+
+    def test_django_request_and_other_security_errors_still_recorded(self):
+        logging.getLogger("django.request").error("Internal Server Error: /boom")
+        logging.getLogger("django.security.SuspiciousFileOperation").error(
+            "Attempted access to '/etc/passwd'"
+        )
+        logging.getLogger("spark.test.monitor").error("genuine app failure")
+
+        assert BackendErrorEvent.objects.filter(
+            signature__startswith="django.request:"
+        ).exists()
+        assert BackendErrorEvent.objects.filter(
+            signature__startswith="django.security.SuspiciousFileOperation:"
+        ).exists()
+        assert BackendErrorEvent.objects.filter(
+            signature__startswith="spark.test.monitor:"
+        ).exists()

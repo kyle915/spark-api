@@ -1,0 +1,62 @@
+# Version control & CI/CD
+.git/
+.gitignore
+.github/
+
+# Virtual environments & Python caches
+.venv/
+venv/
+env/
+ENV/
+__pycache__/
+*.py[codz]
+*$py.class
+
+# Tests & QA tooling (not needed at runtime)
+**/tests/
+**/test_*.py
+**/*_tests.py
+**/tests.py
+conftest.py
+pytest.ini
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.hypothesis/
+.tox/
+.nox/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Local databases, dumps & temp files
+*.sqlite3
+db.sqlite3*
+*.sql
+*.sql.gz
+*.dump
+tmp/
+
+# Secrets & local overrides (defense in depth)
+.env
+.env.*
+!.env.example
+.env.from-prod
+events/data/*.local.json
+*.pem
+*serviceAccount*.json
+*credentials*.json
+*-adminsdk*.json
+
+# Non-runtime repo files & local media
+fly.toml
+docs/
+media/
+README.md
+schema_clients.graphql
+.DS_Store
+.idea/
+.vscode/
+.cursorignore
+.cursorindexingignore

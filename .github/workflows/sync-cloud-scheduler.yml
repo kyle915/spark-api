@@ -1,0 +1,52 @@
+name: Sync Cloud Scheduler
+
+# Manually syncs Spark's 34 `/internal/cron/*` jobs to Google Cloud Scheduler
+# (`spark-479222` / `us-central1`) via `scripts/sync_cloud_scheduler.py`.
+# Defaults to `--dry-run`; set `apply: true` to create/update live jobs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "Apply changes to Cloud Scheduler (false = dry-run preview only)"
+        required: false
+        default: false
+        type: boolean
+      base_url:
+        description: "Optional override for Cloud Run base URL"
+        required: false
+        default: "https://spark-api-new-490085168610.us-central1.run.app"
+        type: string
+
+jobs:
+  sync-cloud-scheduler:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_DEPLOY_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Run Cloud Scheduler sync
+        env:
+          INTERNAL_CRON_SECRET: ${{ secrets.INTERNAL_CRON_SECRET }}
+          INPUT_APPLY: ${{ inputs.apply }}
+          INPUT_BASE_URL: ${{ inputs.base_url }}
+        run: |
+          set -euo pipefail
+          MODE_FLAG="--dry-run"
+          if [ "${INPUT_APPLY}" = "true" ]; then
+            MODE_FLAG="--apply"
+          fi
+          BASE_URL="${INPUT_BASE_URL:-https://spark-api-new-490085168610.us-central1.run.app}"
+          python3 scripts/sync_cloud_scheduler.py \
+            "$MODE_FLAG" \
+            --project=spark-479222 \
+            --location=us-central1 \
+            --base-url="$BASE_URL"

@@ -1,42 +1,58 @@
-ARG PYTHON_VERSION=3.13-slim
-FROM python:${PYTHON_VERSION}
+FROM python:3.13-slim AS builder
 
-ENV PYTHONDONTWRITEBYTECODE=1
-ENV PYTHONUNBUFFERED=1
-ENV UV_SYSTEM_PYTHON=1
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_NO_CACHE=1 \
+    UV_PYTHON_DOWNLOADS=never \
+    UV_PYTHON=/usr/local/bin/python3
 
-# Build + runtime deps.
-#
-#   libpq-dev / gcc  → psycopg build
-#   libgobject-2.0-0 / libpango-1.0-0 / libpangoft2-1.0-0 / libcairo2 /
-#   libgdk-pixbuf-2.0-0 / libffi-dev / shared-mime-info / fonts-liberation
-#                    → WeasyPrint runtime, used by recaps/pdf.py to render
-#                       the recap PDF. Without these the runtime raises
-#                       "cannot load library 'libgobject-2.0-0'" and the
-#                       GenerateRecapPdfMutation falls over.
+# Build deps needed to compile any C extensions / wheels in builder stage only.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libpq-dev \
     gcc \
-    libgobject-2.0-0 \
-    libpango-1.0-0 \
-    libpangoft2-1.0-0 \
-    libcairo2 \
-    libgdk-pixbuf-2.0-0 \
+    libpq-dev \
     libffi-dev \
-    shared-mime-info \
-    fonts-liberation \
     && rm -rf /var/lib/apt/lists/*
 
-RUN mkdir -p /code
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 
 WORKDIR /code
-
-RUN pip install uv
 
 COPY pyproject.toml uv.lock /code/
 
 RUN uv sync --frozen --no-dev
 
+
+FROM python:3.13-slim AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    VIRTUAL_ENV=/code/.venv \
+    PATH="/code/.venv/bin:$PATH"
+
+# Runtime-only shared libraries:
+#   libpq5            -> PostgreSQL client library
+#   libgobject-2.0-0 / libpango-1.0-0 / libpangoft2-1.0-0 / libpangocairo-1.0-0 /
+#   libcairo2 / libgdk-pixbuf-2.0-0 / libffi8 / shared-mime-info / fonts-liberation
+#                     -> WeasyPrint runtime, used by recaps/pdf.py to render
+#                        the recap PDF.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libpq5 \
+    libgobject-2.0-0 \
+    libpango-1.0-0 \
+    libpangoft2-1.0-0 \
+    libpangocairo-1.0-0 \
+    libcairo2 \
+    libgdk-pixbuf-2.0-0 \
+    libffi8 \
+    shared-mime-info \
+    fonts-liberation \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /code
+
+COPY --from=builder /code/.venv /code/.venv
 COPY . /code
 
 RUN chmod +x /code/scripts/entrypoint.sh

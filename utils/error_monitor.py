@@ -41,6 +41,9 @@ _EXCLUDED_LOGGER_PREFIXES = (
     # strawberry's default error logging would double-report the expected
     # GraphQL denials; the schema hook feeds us the unexpected ones.
     "strawberry.execution",
+    # Untrusted Host headers from internet scanners are rejected cleanly by
+    # Django with HTTP 400 and still logged to console, so do not alert on them.
+    "django.security.DisallowedHost",
 )
 
 

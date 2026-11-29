@@ -15,15 +15,21 @@
 
 set -euo pipefail
 
+if [ -d /code/.venv/bin ]; then
+  export PATH="/code/.venv/bin:$PATH"
+elif [ -d .venv/bin ]; then
+  export PATH="$(pwd)/.venv/bin:$PATH"
+fi
+
 if [ "${1:-}" = "migrate-only" ]; then
   echo ">>> entrypoint: migrate-only (deploy job)"
-  uv run python manage.py migrate --noinput
+  python manage.py migrate --noinput
   echo ">>> entrypoint: migrations complete"
   echo ">>> entrypoint: repairing Girl Beer recap template (idempotent)"
-  uv run python manage.py repair_girl_beer_template --tenant-slug girl-beer || true
+  python manage.py repair_girl_beer_template --tenant-slug girl-beer || true
   echo ">>> entrypoint: Girl Beer template repair done"
   echo ">>> entrypoint: pivot retail row 2 confirmation repair (no email)"
-  uv run python manage.py repair_pivot_retail_row || true
+  python manage.py repair_pivot_retail_row || true
   echo ">>> entrypoint: pivot retail row 2 repair done"
   exit 0
 fi
@@ -32,7 +38,7 @@ RUN_MIGRATIONS_ON_BOOT="${RUN_MIGRATIONS_ON_BOOT:-0}"
 
 if [ "$RUN_MIGRATIONS_ON_BOOT" = "1" ]; then
   echo ">>> entrypoint: running migrations"
-  uv run python manage.py migrate --noinput
+  python manage.py migrate --noinput
   echo ">>> entrypoint: migrations complete"
 else
   echo ">>> entrypoint: RUN_MIGRATIONS_ON_BOOT=0, skipping migrate"
@@ -44,7 +50,7 @@ fi
 # only if you need a one-off boot-time catch-up.
 if [ "${RUN_GIRL_BEER_REPAIR_ON_BOOT:-0}" = "1" ]; then
   echo ">>> entrypoint: repairing Girl Beer recap template (idempotent)"
-  uv run python manage.py repair_girl_beer_template --tenant-slug girl-beer || true
+  python manage.py repair_girl_beer_template --tenant-slug girl-beer || true
   echo ">>> entrypoint: Girl Beer template repair done"
 fi
 
@@ -55,7 +61,7 @@ fi
 # RUN_HEIC_BACKFILL_ON_BOOT=1 if you ever need a one-off catch-up.
 if [ "${RUN_HEIC_BACKFILL_ON_BOOT:-0}" = "1" ]; then
   echo ">>> entrypoint: backfilling HEIC->JPG siblings in background (idempotent)"
-  ( uv run python manage.py backfill_heic_jpg_siblings --apply || true ) &
+  ( python manage.py backfill_heic_jpg_siblings --apply || true ) &
 fi
 
 # Run multiple Hypercorn workers so a heavy PDF export or report aggregation
@@ -63,6 +69,6 @@ fi
 # Override via WEB_CONCURRENCY in Cloud Run env vars without a code deploy.
 WEB_CONCURRENCY="${WEB_CONCURRENCY:-2}"
 echo ">>> entrypoint: starting hypercorn (workers=${WEB_CONCURRENCY})"
-exec uv run hypercorn config.asgi:application \
+exec hypercorn config.asgi:application \
   --bind "0.0.0.0:${PORT:-8000}" \
   --workers "$WEB_CONCURRENCY"

@@ -33,7 +33,29 @@ SECRET_KEY = env("SECRET_KEY")
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = env("DEBUG")
 
-ALLOWED_HOSTS = env.list("ALLOWED_HOSTS")
+_raw_allowed_hosts = env.list("ALLOWED_HOSTS")
+_required_allowed_hosts = [
+    "api.igniteproductions.co",
+    "mcp.igniteproductions.co",
+    "spark-api-new-490085168610.us-central1.run.app",
+]
+if "*" in _raw_allowed_hosts:
+    ALLOWED_HOSTS = _raw_allowed_hosts
+else:
+    ALLOWED_HOSTS = list(
+        dict.fromkeys(_raw_allowed_hosts + _required_allowed_hosts)
+    )
+
+_env_csrf_trusted_origins = env.list("CSRF_TRUSTED_ORIGINS", default=[])
+_required_csrf_trusted_origins = [
+    "https://api.igniteproductions.co",
+    "https://admin.igniteproductions.co",
+    "https://client.igniteproductions.co",
+    "https://spark-api-new-490085168610.us-central1.run.app",
+]
+CSRF_TRUSTED_ORIGINS = list(
+    dict.fromkeys(_env_csrf_trusted_origins + _required_csrf_trusted_origins)
+)
 # Session/CSRF cookies only over HTTPS outside local development. Browsers see
 # HTTPS on Cloud Run even though Django sits behind the TLS proxy.
 SESSION_COOKIE_SECURE = env.bool("SESSION_COOKIE_SECURE", default=not DEBUG)
@@ -561,11 +583,11 @@ SHIFT_SMS_EVENTS_FROM = env(
 SHIFT_SMS_MIN_SHIFT_MINUTES = env.int("SHIFT_SMS_MIN_SHIFT_MINUTES", default=20)
 QUO_API_BASE_URL = env("QUO_API_BASE_URL", default="https://api.quo.com")
 # Absolute base for backend-rendered public pages linked from emails (e.g. the
-# one-click shift-extension approval page under /api/public/). Falls back to the
-# Cloud Run service URL so prod emails work without extra config.
+# one-click shift-extension approval page under /api/public/). Uses the custom
+# API domain while Cloud Run `.run.app` stays in ALLOWED_HOSTS for tasks/crons.
 PUBLIC_API_BASE_URL = env(
     "PUBLIC_API_BASE_URL",
-    default="https://spark-api-new-490085168610.us-central1.run.app",
+    default="https://api.igniteproductions.co",
 )
 EMAIL_LOGO_CID = env("EMAIL_LOGO_CID", default="spark-logo")
 EMAIL_LOGO_PATH = env(
