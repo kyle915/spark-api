@@ -13,12 +13,14 @@ name: Weekly client summaries
 # cron ENDPOINT deploys from develop. So this workflow must live on BOTH
 # branches, same as client-weekly-digest.yml.
 #
-# Schedule: 14:40 UTC Monday = 07:40 PT (DST) / 06:40 PST. Off the hour to
-# avoid GHA's on-the-hour cron jitter.
+# Schedule: 03:40 UTC (7:40 PM PST / 8:40 PM PDT nightly catch-up & refresh)
+# and 14:40 UTC (6:40 AM PST / 7:40 AM PDT morning, incl. Monday roll-over).
+# Sweeps the last 4 finished weeks so late-approved recaps generate missing
+# summaries that night and refresh unedited, unsent auto-published summaries.
 
 on:
   schedule:
-    - cron: "40 14 * * 1"
+    - cron: "40 3,14 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -39,6 +41,11 @@ on:
         required: false
         default: ""
         type: string
+      lookback_weeks:
+        description: "Number of finished weeks to sweep when week_start is blank (default: 4)"
+        required: false
+        default: "4"
+        type: string
 
 jobs:
   draft:
@@ -48,10 +55,11 @@ jobs:
         env:
           CRON_URL: https://spark-api-new-490085168610.us-central1.run.app/internal/cron/generate-weekly-client-summaries
           CRON_SECRET: ${{ secrets.INTERNAL_CRON_SECRET }}
-          # The scheduled run has no inputs and writes drafts.
+          # The scheduled run has no inputs and writes drafts across the last 4 finished weeks.
           DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
           TENANT_ID: ${{ github.event.inputs.tenant_id || '' }}
           WEEK_START: ${{ github.event.inputs.week_start || '' }}
+          LOOKBACK_WEEKS: ${{ github.event.inputs.lookback_weeks || '4' }}
         run: |
           set -euo pipefail
           if [ -z "$CRON_SECRET" ]; then
@@ -64,6 +72,8 @@ jobs:
           fi
           if [ -n "$WEEK_START" ]; then
             QUERY="${QUERY}&week_start=${WEEK_START}"
+          elif [ -n "$LOOKBACK_WEEKS" ]; then
+            QUERY="${QUERY}&lookback_weeks=${LOOKBACK_WEEKS}"
           fi
           STATUS=$(curl -sS --max-time 900 -o /tmp/cron-response.json -w '%{http_code}' \
             -X POST "${CRON_URL}?${QUERY}" \
