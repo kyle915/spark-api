@@ -1139,6 +1139,112 @@ class TestSummaryAndThemes(AmbassadorsGraphQLTestCase):
         assert {t["result"] for t in body["tenants"]} == {"not_written"}
         assert await self._summaries() == []
 
+    @pytest.mark.asyncio
+    async def test_daily_catchup_and_auto_refresh_respects_staff_locks(self):
+        from recaps import models as recap_models
+        from tenants.models import TenantWeeklySummary
+
+        self._model_writes("Initial summary from earlier approved recaps.")
+        with override_settings(INTERNAL_CRON_SECRET=CRON_SECRET):
+            first = await sync_to_async(Client().post)(
+                f"{CRON_PATH}?dry_run=false&lookback_weeks=4",
+                HTTP_X_CRON_SECRET=CRON_SECRET,
+            )
+        first_body = first.json()
+        assert first.status_code == 200
+        assert first_body["lookback_weeks"] == 4
+        # Catch-up writes Alpha's older finished week (-20 days) + Alpha & Beta's latest finished week!
+        assert first_body["written"] == 3
+        assert first_body["refreshed"] == 0
+        calls_after_first = self.post.call_count
+        assert calls_after_first == 3
+
+        # Re-running with no new approved recaps makes ZERO OpenAI calls.
+        with override_settings(INTERNAL_CRON_SECRET=CRON_SECRET):
+            noop = await sync_to_async(Client().post)(
+                f"{CRON_PATH}?dry_run=false&lookback_weeks=4",
+                HTTP_X_CRON_SECRET=CRON_SECRET,
+            )
+        noop_body = noop.json()
+        assert noop_body["written"] == 0 and noop_body["refreshed"] == 0
+        assert self.post.call_count == calls_after_first
+
+        # Approve a previously pending recap on Alpha's finished week -> untouched summary auto-refreshes!
+        pending = await sync_to_async(
+            lambda: recap_models.Recap.objects.filter(
+                event__tenant=self.tenant,
+                event__date__date__gte=self.week_start,
+                event__date__date__lte=self.week_end,
+                approved=False,
+            ).first()
+        )()
+        assert pending is not None
+
+        def _approve_pending():
+            pending.approved = True
+            pending.approved_at = timezone.now()
+            pending.save()
+
+        await sync_to_async(_approve_pending)()
+
+        with override_settings(INTERNAL_CRON_SECRET=CRON_SECRET):
+            dry = await sync_to_async(Client().post)(
+                f"{CRON_PATH}?dry_run=true&week_start={self.start}",
+                HTTP_X_CRON_SECRET=CRON_SECRET,
+            )
+        assert {t["tenant_name"]: t["result"] for t in dry.json()["tenants"]} == {
+            "Alpha Brand": "would_refresh",
+            "Beta Brand": "exists",
+        }
+        assert self.post.call_count == calls_after_first
+
+        self._model_writes("Refreshed summary including newly approved recap.")
+        with override_settings(INTERNAL_CRON_SECRET=CRON_SECRET):
+            refreshed = await sync_to_async(Client().post)(
+                f"{CRON_PATH}?dry_run=false&week_start={self.start}",
+                HTTP_X_CRON_SECRET=CRON_SECRET,
+            )
+        ref_body = refreshed.json()
+        assert ref_body["written"] == 0 and ref_body["refreshed"] == 1
+        assert {t["tenant_name"]: t["result"] for t in ref_body["tenants"]} == {
+            "Alpha Brand": "refreshed",
+            "Beta Brand": "exists",
+        }
+        alpha_row = await sync_to_async(
+            lambda: TenantWeeklySummary.objects.get(
+                tenant=self.tenant, period="week", week_start=self.week_start
+            )
+        )()
+        assert alpha_row.body == "Refreshed summary including newly approved recap."
+        assert alpha_row.status == "reviewed"
+
+        # Now lock Beta by stamping sent_at, and add a new approved recap on Beta -> must NOT overwrite!
+        def _lock_beta_sent_and_add_recap():
+            beta_row = TenantWeeklySummary.objects.get(
+                tenant=self.other, period="week", week_start=self.week_start
+            )
+            beta_row.sent_at = timezone.now()
+            beta_row.sent_to = ["buyer@beta.test"]
+            beta_row.save(update_fields=["sent_at", "sent_to", "updated_at"])
+            ev2 = self._event(self.other, "Beta Store Two", self.request_b, 2)
+            self._recap(ev2, consumers=50, quotes="Great fizz")
+
+        await sync_to_async(_lock_beta_sent_and_add_recap)()
+        calls_before_locked = self.post.call_count
+
+        with override_settings(INTERNAL_CRON_SECRET=CRON_SECRET):
+            locked_resp = await sync_to_async(Client().post)(
+                f"{CRON_PATH}?dry_run=false&week_start={self.start}",
+                HTTP_X_CRON_SECRET=CRON_SECRET,
+            )
+        locked_body = locked_resp.json()
+        assert locked_body["written"] == 0 and locked_body["refreshed"] == 0
+        assert {t["tenant_name"]: t["result"] for t in locked_body["tenants"]} == {
+            "Alpha Brand": "exists",
+            "Beta Brand": "exists",
+        }
+        assert self.post.call_count == calls_before_locked
+
 
 # ─── Pure functions ─────────────────────────────────────────────────
 

@@ -50,4 +50,9 @@ urlpatterns = [
         views.resolve_event_map_point_view,
         name="tasks.resolve_event_map_point",
     ),
+    path(
+        "refresh-weekly-summary",
+        views.refresh_weekly_summary_view,
+        name="tasks.refresh_weekly_summary",
+    ),
 ]

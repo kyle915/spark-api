@@ -1930,6 +1930,7 @@ class GenerateWeeklyClientSummariesView(View):
 
         from recaps.weekly_summary import (
             PERIODS,
+            catch_up_week_drafts,
             generate_week_drafts,
             period_bounds,
             week_bounds,
@@ -1939,6 +1940,11 @@ class GenerateWeeklyClientSummariesView(View):
         dry_run = raw not in ("0", "false", "no", "off")
         tenant = (request.GET.get("tenant_id") or request.POST.get("tenant_id") or "").strip()
         week_start = (request.GET.get("week_start") or request.POST.get("week_start") or "").strip()
+        raw_lookback = (
+            request.GET.get("lookback_weeks")
+            or request.POST.get("lookback_weeks")
+            or ""
+        ).strip()
         tenant_id = None
         if tenant:
             try:
@@ -1946,6 +1952,20 @@ class GenerateWeeklyClientSummariesView(View):
             except ValueError:
                 return JsonResponse(
                     {"ok": False, "error": "tenant_id must be an integer"},
+                    status=400,
+                )
+        lookback_weeks = 1
+        if raw_lookback:
+            try:
+                lookback_weeks = int(raw_lookback)
+            except ValueError:
+                return JsonResponse(
+                    {"ok": False, "error": "lookback_weeks must be an integer"},
+                    status=400,
+                )
+            if lookback_weeks < 1 or lookback_weeks > 12:
+                return JsonResponse(
+                    {"ok": False, "error": "lookback_weeks must be between 1 and 12"},
                     status=400,
                 )
         period = (request.GET.get("period") or request.POST.get("period") or "week").lower()
@@ -1967,13 +1987,20 @@ class GenerateWeeklyClientSummariesView(View):
             )
 
         try:
-            summary = generate_week_drafts(
-                bounds[0],
-                bounds[1],
-                tenant_id=tenant_id,
-                apply=not dry_run,
-                period=period,
-            )
+            if period == "week" and not week_start and lookback_weeks > 1:
+                summary = catch_up_week_drafts(
+                    lookback_weeks=lookback_weeks,
+                    tenant_id=tenant_id,
+                    apply=not dry_run,
+                )
+            else:
+                summary = generate_week_drafts(
+                    bounds[0],
+                    bounds[1],
+                    tenant_id=tenant_id,
+                    apply=not dry_run,
+                    period=period,
+                )
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("Weekly client summaries cron failed")
             return JsonResponse(
@@ -12523,15 +12550,30 @@ class GeocodeAccountMapView(View):
 
         execute = _param("execute").lower() in ("1", "true", "yes", "on")
         args: list[str] = ["--apply"] if execute else []
-        for name in ("tenant", "limit"):
-            raw = _param(name)
-            if not raw:
-                continue
+        raw_tenant = _param("tenant")
+        if raw_tenant:
+            if raw_tenant.isdigit():
+                args += ["--tenant", str(int(raw_tenant))]
+            else:
+                from tenants.models import Tenant
+
+                t_row = (
+                    Tenant.objects.filter(slug__iexact=raw_tenant).first()
+                    or Tenant.objects.filter(request_url_name__iexact=raw_tenant).first()
+                    or Tenant.objects.filter(name__iexact=raw_tenant).first()
+                )
+                if t_row is None:
+                    return JsonResponse(
+                        {"ok": False, "error": "invalid-tenant"}, status=400
+                    )
+                args += ["--tenant", str(int(t_row.id))]
+        raw_limit = _param("limit")
+        if raw_limit:
             try:
-                args += [f"--{name}", str(int(raw))]
+                args += ["--limit", str(int(raw_limit))]
             except ValueError:
                 return JsonResponse(
-                    {"ok": False, "error": f"invalid-{name}"}, status=400
+                    {"ok": False, "error": "invalid-limit"}, status=400
                 )
         out = io.StringIO()
         try:

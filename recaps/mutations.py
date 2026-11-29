@@ -3978,6 +3978,15 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 )
             except Exception:  # noqa: BLE001
                 pass
+            try:
+                from recaps.weekly_summary import schedule_weekly_summary_catchup
+
+                await sync_to_async(schedule_weekly_summary_catchup, thread_sensitive=True)(
+                    getattr(recap, "event_id", None),
+                    tenant_id=getattr(getattr(recap, "event", None), "tenant_id", None),
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
         return recap
 
@@ -4154,12 +4163,34 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                     )(getattr(slice_recap, "event_id", None))
                 except Exception:  # noqa: BLE001
                     pass
+                try:
+                    from recaps.weekly_summary import schedule_weekly_summary_catchup
+
+                    await sync_to_async(
+                        schedule_weekly_summary_catchup, thread_sensitive=True
+                    )(
+                        getattr(slice_recap, "event_id", None),
+                        tenant_id=getattr(slice_recap, "tenant_id", None),
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             try:
                 from events.recap_store_geocoder import schedule_event_store_resolution
 
                 await sync_to_async(
                     schedule_event_store_resolution, thread_sensitive=True
                 )(getattr(custom_recap, "event_id", None))
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                from recaps.weekly_summary import schedule_weekly_summary_catchup
+
+                await sync_to_async(
+                    schedule_weekly_summary_catchup, thread_sensitive=True
+                )(
+                    getattr(custom_recap, "event_id", None),
+                    tenant_id=getattr(custom_recap, "tenant_id", None),
+                )
             except Exception:  # noqa: BLE001
                 pass
 

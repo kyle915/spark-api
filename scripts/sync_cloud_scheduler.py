@@ -405,10 +405,10 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
     CronJobSpec(
         job_id="weekly-client-summaries",
         slug="generate-weekly-client-summaries",
-        schedule="40 14 * * 1",
-        query_params=(("dry_run", "false"),),
+        schedule="40 3,14 * * *",
+        query_params=(("dry_run", "false"), ("lookback_weeks", "4")),
         attempt_deadline_s=900,
-        description="Weekly Monday client email summary drafts",
+        description="Daily morning & nightly catch-up/refresh for weekly client summaries",
         workflow_file="weekly-client-summaries.yml",
     ),
     CronJobSpec(

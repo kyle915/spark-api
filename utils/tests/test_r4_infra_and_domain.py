@@ -138,7 +138,9 @@ class TestCloudSchedulerSyncParity(SimpleTestCase):
 
         weekly = by_id["weekly-client-summaries"]
         weekly_qs = parse_qs(urlparse(weekly.build_uri("https://example.run.app")).query)
-        self.assertEqual(weekly_qs, {"dry_run": ["false"]})
+        self.assertEqual(
+            weekly_qs, {"dry_run": ["false"], "lookback_weeks": ["4"]}
+        )
 
         rollup = by_id["daily-retail-rollup"]
         rollup_qs = parse_qs(urlparse(rollup.build_uri("https://example.run.app")).query)

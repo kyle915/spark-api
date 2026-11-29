@@ -367,3 +367,49 @@ async def resolve_event_map_point_view(request: HttpRequest) -> HttpResponse:
         return JsonResponse({"ok": False}, status=200)
 
     return JsonResponse({"ok": True, "outcome": res.outcome})
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+async def refresh_weekly_summary_view(request: HttpRequest) -> HttpResponse:
+    """POST `/api/tasks/refresh-weekly-summary`.
+
+    Body JSON: ``{"event_id": int, "tenant_id"?: int}``. Best-effort weekly
+    summary catch-up / auto-refresh for already-finished weeks via
+    :func:`recaps.weekly_summary.refresh_finished_week_for_event`.
+    Always returns 200 after attempting so Cloud Tasks does not retry-storm.
+    """
+    if not _secret_ok(request):
+        return HttpResponseForbidden("Forbidden")
+
+    from asgiref.sync import sync_to_async
+
+    from recaps.weekly_summary import refresh_finished_week_for_event
+
+    try:
+        body = json.loads((request.body or b"").decode("utf-8") or "{}")
+    except (ValueError, UnicodeDecodeError):
+        logger.warning("refresh-weekly-summary: could not parse request body.")
+        return JsonResponse({"ok": False, "error": "bad-json"}, status=200)
+
+    event_id = body.get("event_id") if isinstance(body, dict) else None
+    raw_tenant_id = body.get("tenant_id") if isinstance(body, dict) else None
+    if not isinstance(event_id, int):
+        return JsonResponse({"ok": False, "error": "bad-payload"}, status=200)
+    tenant_id = raw_tenant_id if isinstance(raw_tenant_id, int) else None
+
+    try:
+        res = await sync_to_async(refresh_finished_week_for_event)(
+            event_id, tenant_id=tenant_id
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("refresh-weekly-summary failed event_id=%s", event_id)
+        return JsonResponse({"ok": False}, status=200)
+
+    return JsonResponse(
+        {
+            "ok": True,
+            "written": (res or {}).get("written", 0),
+            "refreshed": (res or {}).get("refreshed", 0),
+        }
+    )

@@ -32,11 +32,15 @@ from __future__ import annotations
 import json
 import logging
 import re
-from datetime import date, timedelta
+import sys
+import threading
+from datetime import date, datetime, timedelta
 
 import strawberry
 from asgiref.sync import sync_to_async
-from django.db.models import Count
+from django.conf import settings
+from django.db import connection, transaction
+from django.db.models import Count, Max
 from django.utils import timezone
 
 from recaps.consumer_breakdown import (
@@ -329,7 +333,12 @@ def compose_summary(
 
 
 def generate_summary_draft(
-    tenant_id: int, start: date, end: date, period: str = PERIOD_WEEK
+    tenant_id: int,
+    start: date,
+    end: date,
+    period: str = PERIOD_WEEK,
+    *,
+    facts: dict | None = None,
 ):
     """Write (or rewrite) the summary for one brand and week.
 
@@ -345,7 +354,8 @@ def generate_summary_draft(
     """
     from tenants.models import TenantWeeklySummary
 
-    facts = week_facts(tenant_id, start, end, period)
+    if facts is None:
+        facts = week_facts(tenant_id, start, end, period)
     body, reason = compose_summary(facts, period)
     if body is None:
         return None, reason
@@ -371,6 +381,58 @@ def generate_summary_draft(
         },
     )
     return row, None
+
+
+def _is_auto_refreshable_summary(row) -> bool:
+    """True only when ``row`` is an untouched, unsent, auto-published weekly summary.
+
+    Any summary that a staff member manually edited (``edited_body``), emailed
+    (``sent_at`` / ``sent_to``), manually stamped reviewed (``reviewed_by_id``),
+    or pulled back to ``draft`` to hide from the brand is locked from
+    background auto-refresh. Monthly drafts are always locked.
+    """
+    from tenants.models import TenantWeeklySummary
+
+    if row.period != PERIOD_WEEK:
+        return False
+    if (row.edited_body or "").strip():
+        return False
+    if getattr(row, "sent_at", None) is not None:
+        return False
+    if _sent_to_list(getattr(row, "sent_to", None)):
+        return False
+    if row.reviewed_by_id is not None:
+        return False
+    return row.status == TenantWeeklySummary.STATUS_REVIEWED
+
+
+def _latest_approved_recap_activity(window) -> dict[int, datetime]:
+    """Latest ``updated_at`` / ``approved_at`` per tenant across approved recaps in ``window``."""
+    legacy = _approved_only(_filter_event_window(Recap.objects.all(), "event__", window), "")
+    custom = _approved_only(_filter_event_window(CustomRecap.objects.all(), "event__", window), "")
+
+    latest: dict[int, datetime] = {}
+    for tid, max_upd, max_app in (
+        legacy.order_by()
+        .values_list("event__tenant_id")
+        .annotate(max_upd=Max("updated_at"), max_app=Max("approved_at"))
+    ):
+        ts = max((t for t in (max_upd, max_app) if t is not None), default=None)
+        if tid is not None and ts is not None:
+            prev = latest.get(tid)
+            if prev is None or ts > prev:
+                latest[tid] = ts
+    for tid, max_upd, max_app in (
+        custom.order_by()
+        .values_list("tenant_id")
+        .annotate(max_upd=Max("updated_at"), max_app=Max("approved_at"))
+    ):
+        ts = max((t for t in (max_upd, max_app) if t is not None), default=None)
+        if tid is not None and ts is not None:
+            prev = latest.get(tid)
+            if prev is None or ts > prev:
+                latest[tid] = ts
+    return latest
 
 
 def _recap_counts(window, *, approved: bool) -> dict[int, int]:
@@ -439,27 +501,76 @@ def generate_week_drafts(
     apply: bool = False,
     period: str = PERIOD_WEEK,
 ) -> dict:
-    """The Monday job: a draft for every brand with approved recaps that
-    week and no draft yet. An existing draft is never overwritten here, so
-    staff edits are safe. Sends nothing."""
+    """Draft missing summaries and auto-refresh untouched weekly summaries when new recaps are approved.
+
+    - Any brand with approved recaps in ``[start, end]`` and no stored row gets a new summary.
+    - Any brand with an untouched, unsent, auto-published weekly summary whose
+      approved-recap facts changed since ``generated_at`` is refreshed automatically.
+    - Any summary that staff manually edited, emailed, manually reviewed, or
+      pulled back to draft stays locked (``result = "exists"``). Sends nothing.
+    """
     from tenants.models import Tenant, TenantWeeklySummary
 
     window = _inclusive_dates_to_window(start, end)
     approved = _recap_counts(window, approved=True)
-    existing = set(
-        TenantWeeklySummary.objects.filter(period=period, week_start=start).values_list(
-            "tenant_id", flat=True
-        )
+    latest_activity = (
+        _latest_approved_recap_activity(window) if period == PERIOD_WEEK else {}
     )
+    existing_qs = TenantWeeklySummary.objects.filter(period=period, week_start=start)
+    if tenant_id is not None:
+        existing_qs = existing_qs.filter(tenant_id=tenant_id)
+    existing_rows = {row.tenant_id: row for row in existing_qs}
+
     tenants = Tenant.active().filter(id__in=set(approved))
     if tenant_id is not None:
         tenants = tenants.filter(id=tenant_id)
     results = []
     for tenant in tenants.order_by("id"):
         entry = {"tenant_id": tenant.id, "tenant_name": tenant.name}
-        if tenant.id in existing:
-            entry["result"] = "exists"
-        elif not apply:
+        existing_row = existing_rows.get(tenant.id)
+        if existing_row is not None:
+            if not _is_auto_refreshable_summary(existing_row):
+                entry["result"] = "exists"
+                results.append(entry)
+                continue
+
+            stored_approved = int((existing_row.facts or {}).get("approved_recaps") or 0)
+            latest_ts = latest_activity.get(tenant.id)
+            maybe_changed = (approved.get(tenant.id, 0) != stored_approved) or (
+                latest_ts is not None
+                and existing_row.generated_at is not None
+                and latest_ts > existing_row.generated_at
+            )
+            if not maybe_changed:
+                entry["result"] = "exists"
+                results.append(entry)
+                continue
+
+            new_facts = week_facts(tenant.id, start, end, period)
+            if new_facts == (existing_row.facts or {}):
+                entry["result"] = "exists"
+                results.append(entry)
+                continue
+
+            if not apply:
+                entry["result"] = "would_refresh"
+            else:
+                try:
+                    row, reason = generate_summary_draft(
+                        tenant.id, start, end, period, facts=new_facts
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.exception(
+                        "weekly summary refresh failed tenant=%s", tenant.id
+                    )
+                    row, reason = None, REASON_UNAVAILABLE
+                entry["result"] = "refreshed" if row is not None else "not_written"
+                if reason:
+                    entry["reason"] = reason
+            results.append(entry)
+            continue
+
+        if not apply:
             entry["result"] = "would_write"
         else:
             try:
@@ -477,9 +588,135 @@ def generate_week_drafts(
         "week_end": end.isoformat(),
         "mode": "apply" if apply else "dry_run",
         "written": sum(1 for r in results if r["result"] == "written"),
+        "refreshed": sum(1 for r in results if r["result"] == "refreshed"),
         "emails_sent": 0,
         "tenants": results,
     }
+
+
+def catch_up_week_drafts(
+    *,
+    lookback_weeks: int = 4,
+    tenant_id: int | None = None,
+    apply: bool = False,
+    today: date | None = None,
+) -> dict:
+    """Sweep the last ``lookback_weeks`` finished weeks (oldest to newest).
+
+    Catches any finished week whose first recaps were approved after Monday
+    morning, and refreshes any unedited, unsent auto-published summary when
+    additional recaps for that week were approved later in the week.
+    """
+    n_weeks = max(1, min(int(lookback_weeks or 1), 12))
+    latest_start, latest_end = _ops_week(today)
+    weeks_out: list[dict] = []
+    for offset in range(n_weeks - 1, -1, -1):
+        w_start = latest_start - timedelta(days=7 * offset)
+        w_end = w_start + timedelta(days=6)
+        weeks_out.append(
+            generate_week_drafts(
+                w_start,
+                w_end,
+                tenant_id=tenant_id,
+                apply=apply,
+                period=PERIOD_WEEK,
+            )
+        )
+    latest = weeks_out[-1]
+    return {
+        "period": PERIOD_WEEK,
+        "week_start": latest_start.isoformat(),
+        "week_end": latest_end.isoformat(),
+        "lookback_weeks": n_weeks,
+        "mode": "apply" if apply else "dry_run",
+        "written": sum(w["written"] for w in weeks_out),
+        "refreshed": sum(w["refreshed"] for w in weeks_out),
+        "emails_sent": 0,
+        "tenants": latest["tenants"],
+        "weeks": weeks_out,
+    }
+
+
+def refresh_finished_week_for_event(
+    event_id: int | None, *, tenant_id: int | None = None
+) -> dict | None:
+    """If ``event_id`` falls inside an already-finished week, draft or auto-refresh its summary."""
+    if not event_id:
+        return None
+    from events.models import Event
+
+    ev = Event.objects.filter(pk=int(event_id)).only("id", "tenant_id", "date").first()
+    if ev is None or getattr(ev, "date", None) is None:
+        return None
+    tid = int(tenant_id) if tenant_id is not None else getattr(ev, "tenant_id", None)
+    if not tid:
+        return None
+    ev_day = ev.date.date() if isinstance(ev.date, datetime) else ev.date
+    bounds = week_bounds(ev_day.isoformat())
+    if bounds is None:
+        return None
+    w_start, w_end = bounds
+    _, latest_finished_end = _ops_week()
+    if w_end > latest_finished_end:
+        return None
+    return generate_week_drafts(
+        w_start, w_end, tenant_id=tid, apply=True, period=PERIOD_WEEK
+    )
+
+
+def schedule_weekly_summary_catchup(
+    event_id: int | None, *, tenant_id: int | None = None
+) -> None:
+    """Best-effort, non-blocking weekly summary catch-up/refresh when a recap is approved."""
+    if not event_id:
+        return
+    from utils.outbound import block_if_suppressed
+
+    eid = int(event_id)
+    tid = int(tenant_id) if tenant_id is not None else None
+    if block_if_suppressed("refresh weekly summary", eid):
+        return
+
+    def _run_bg() -> None:
+        from utils.db import close_thread_connections, fresh_db_connection
+
+        close_thread_connections()
+        try:
+            fresh_db_connection(refresh_finished_week_for_event)(eid, tenant_id=tid)
+        except Exception:  # noqa: BLE001
+            logger.debug(
+                "weekly_summary: async catch-up skipped event_id=%s",
+                eid,
+                exc_info=True,
+            )
+        finally:
+            close_thread_connections()
+
+    def _kick() -> None:
+        from utils.cloud_tasks import enqueue
+
+        payload: dict[str, int] = {"event_id": eid}
+        if tid is not None:
+            payload["tenant_id"] = tid
+        if enqueue("/api/tasks/refresh-weekly-summary", payload):
+            return
+        if "pytest" in sys.modules:
+            if getattr(settings, "WEEKLY_SUMMARY_EAGER_IN_TESTS", False):
+                try:
+                    refresh_finished_week_for_event(eid, tenant_id=tid)
+                except Exception:  # noqa: BLE001
+                    logger.debug(
+                        "weekly_summary: inline pytest catch-up skipped event_id=%s",
+                        eid,
+                        exc_info=True,
+                    )
+            return
+        threading.Thread(target=_run_bg, daemon=True).start()
+
+    if connection.in_atomic_block:
+        transaction.on_commit(_kick)
+    else:
+        _kick()
 
 
 # ─── GraphQL (Ignite staff only) ────────────────────────────────────
