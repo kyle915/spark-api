@@ -856,6 +856,315 @@ class TestCustomDomainAndNoR1OgContract(SimpleTestCase):
                 self.assertEqual(resp.status_code, 404, f"Expected 404 for dropped R1 endpoint {suffix}")
 
 
+class TestRecapStoreGeocoderContract(SimpleTestCase):
+    """R16 / F29 (Non-DB): Flagship OpenAI tier, Places ToS 1-way flow, US state guardrail, storeKey regex."""
+
+    def test_openai_store_geocode_model_setting_and_flagship_chain(self):
+        from events import recap_store_geocoder as geocoder
+        from utils import ai_text
+
+        self.assertTrue(hasattr(settings, "OPENAI_STORE_GEOCODE_MODEL"))
+        self.assertEqual(geocoder.OPENAI_TIMEOUT_SECONDS, 20.0)
+
+        code = (
+            "import json, os, django\n"
+            "os.environ['DJANGO_SETTINGS_MODULE'] = 'config.settings'\n"
+            "django.setup()\n"
+            "from django.conf import settings\n"
+            "print(json.dumps({'model': settings.OPENAI_STORE_GEOCODE_MODEL}))\n"
+        )
+        proc_default = _run_python_with_env(code, {}, unset_keys=("OPENAI_STORE_GEOCODE_MODEL",))
+        self.assertEqual(proc_default.returncode, 0, proc_default.stderr)
+        self.assertEqual(json.loads(proc_default.stdout.strip().splitlines()[-1])["model"], "")
+
+        proc_custom = _run_python_with_env(code, {"OPENAI_STORE_GEOCODE_MODEL": "gpt-5.4-custom"})
+        self.assertEqual(proc_custom.returncode, 0, proc_custom.stderr)
+        self.assertEqual(
+            json.loads(proc_custom.stdout.strip().splitlines()[-1])["model"],
+            "gpt-5.4-custom",
+        )
+
+        ctx = geocoder._build_context(
+            raw_address="",
+            retailer_name="New Seasons Market",
+            event_name="Walk-up 11/15/2026",
+            city_or_location="Portland",
+            state_code="OR",
+            cfv_pairs=[("Store Name", "New Seasons Market Division")],
+        )
+
+        # Flagship chain tries OPENAI_STORE_GEOCODE_MODEL -> OPENAI_MODEL -> gpt-5.4 -> gpt-4.1 -> gpt-4o
+        # and NEVER uses small=True, gpt-5-mini, or gpt-4o-mini.
+        seen_models: list[str] = []
+        seen_payloads: list[dict] = []
+        seen_timeouts: list[float] = []
+
+        def fake_post(url, payload, headers, timeout=30.0):
+            seen_models.append(payload["model"])
+            seen_payloads.append(payload)
+            seen_timeouts.append(timeout)
+            if payload["model"] != "gpt-4o":
+                raise ai_text.AiUnavailable("model unavailable on probe")
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "is_physical_store": True,
+                                    "store_name": "New Seasons Market",
+                                    "city": "Portland",
+                                    "state": "OR",
+                                    "places_query": "New Seasons Market Division Portland OR",
+                                }
+                            )
+                        }
+                    }
+                ]
+            }
+
+        with (
+            override_settings(
+                OPENAI_API_KEY="sk-e2e-test",
+                OPENAI_STORE_GEOCODE_MODEL="gpt-5.4-override",
+                OPENAI_MODEL="gpt-6.1-terra",
+                OPENAI_MODEL_SMALL="gpt-5-mini",
+            ),
+            mock.patch("utils.ai_text._post_json", side_effect=fake_post),
+        ):
+            norm = geocoder._normalize_query_with_openai(ctx)
+
+        self.assertEqual(
+            seen_models,
+            ["gpt-5.4-override", "gpt-6.1-terra", "gpt-5.4", "gpt-4.1", "gpt-4o"],
+        )
+        for m in seen_models:
+            self.assertNotIn("mini", m.lower())
+        for payload in seen_payloads:
+            self.assertNotIn("temperature", payload)
+            self.assertGreaterEqual(payload["max_completion_tokens"], 4000)
+        self.assertTrue(all(t == 20.0 for t in seen_timeouts))
+        self.assertTrue(norm["is_physical_store"])
+        self.assertEqual(norm["places_query"], "New Seasons Market Division Portland OR")
+
+        # Empty OPENAI_API_KEY triggers deterministic fallback with zero HTTP calls.
+        with (
+            override_settings(OPENAI_API_KEY=""),
+            mock.patch("utils.ai_text._post_json") as post_mock,
+        ):
+            fallback = geocoder._normalize_query_with_openai(ctx)
+        post_mock.assert_not_called()
+        self.assertTrue(fallback["is_physical_store"])
+        self.assertIn("New Seasons Market", fallback["places_query"])
+        self.assertIn("Portland", fallback["places_query"])
+        self.assertIn("OR", fallback["places_query"])
+
+    def test_us_state_guardrail_rejects_wrong_state_and_border_country_candidates(self):
+        from events.us_state_bounds import point_matches_expected_state
+
+        # Valid in-state OR match
+        self.assertTrue(
+            point_matches_expected_state(
+                45.5048,
+                -122.6456,
+                expected_state="OR",
+                resolved_address="1954 SE Division St, Portland, OR 97214, USA",
+                require_resolved_state=True,
+            )
+        )
+        # Wrong-state chain collision (Minot, ND coords for Menomonie, WI)
+        self.assertFalse(
+            point_matches_expected_state(
+                48.23,
+                -101.30,
+                expected_state="WI",
+                raw_address="207 Pine Ave E, Menomonie, WI 54751",
+            )
+        )
+        # resolved_address can NEVER override expected_state or raw_address
+        self.assertFalse(
+            point_matches_expected_state(
+                37.7749,
+                -122.4194,
+                expected_state="OR",
+                raw_address="Portland, OR",
+                resolved_address="100 Market St, San Francisco, CA 94105, USA",
+                require_resolved_state=True,
+            )
+        )
+        # Canadian border city inside WA border pad (Vancouver, BC)
+        self.assertFalse(
+            point_matches_expected_state(
+                49.2827,
+                -123.1207,
+                expected_state="WA",
+                resolved_address="700 W Georgia St, Vancouver, BC V7Y 1G5, Canada",
+                require_resolved_state=True,
+            )
+        )
+        self.assertFalse(
+            point_matches_expected_state(
+                49.05,
+                -122.80,
+                expected_state="WA",
+                resolved_address="100 Peace Portal Dr, Surrey, BC, Canada",
+                require_resolved_state=False,
+            )
+        )
+        # Mexican border city inside CA border pad (Tijuana, Mexico)
+        self.assertFalse(
+            point_matches_expected_state(
+                32.5149,
+                -117.0382,
+                expected_state="CA",
+                resolved_address="Av. Revolucion 123, Tijuana, B.C., Mexico",
+                require_resolved_state=True,
+            )
+        )
+        self.assertFalse(
+            point_matches_expected_state(
+                32.5149,
+                -117.0382,
+                expected_state="CA",
+                resolved_address="Av. Revolucion 123, Tijuana, Mexico",
+                require_resolved_state=False,
+            )
+        )
+
+    def test_places_text_search_tos_and_transient_vs_not_found_outcomes(self):
+        from events import geocoding
+        from events import recap_store_geocoder as geocoder
+
+        # 1. Missing Google key -> NO_KEY (never NOT_FOUND)
+        with mock.patch("events.recap_store_geocoder._google_maps_api_key", return_value=""):
+            outcome, pt, _rn, _ra, _det = geocoder._places_text_search(
+                "New Seasons Market Portland OR", expected_state="OR"
+            )
+        self.assertEqual(outcome, geocoding.NO_KEY)
+        self.assertIsNone(pt)
+
+        # 2. Transient HTTP 503 -> ERROR (never NOT_FOUND)
+        err_resp = mock.MagicMock(status_code=503)
+        with (
+            mock.patch("events.recap_store_geocoder._google_maps_api_key", return_value="gmaps-key"),
+            mock.patch("events.recap_store_geocoder.requests.post", return_value=err_resp),
+        ):
+            outcome, pt, _rn, _ra, _det = geocoder._places_text_search(
+                "New Seasons Market Portland OR", expected_state="OR"
+            )
+        self.assertEqual(outcome, geocoding.ERROR)
+        self.assertIsNone(pt)
+
+        # 3. Genuine miss (empty places or all border/wrong-state) -> NOT_FOUND
+        border_only = mock.MagicMock(status_code=200)
+        border_only.json.return_value = {
+            "places": [
+                {
+                    "displayName": {"text": "Canadian Store"},
+                    "formattedAddress": "100 Granville St, Vancouver, BC V6B 1A1, Canada",
+                    "location": {"latitude": 49.2827, "longitude": -123.1207},
+                }
+            ]
+        }
+        with (
+            mock.patch("events.recap_store_geocoder._google_maps_api_key", return_value="gmaps-key"),
+            mock.patch("events.recap_store_geocoder.requests.post", return_value=border_only),
+        ):
+            outcome, pt, _rn, _ra, _det = geocoder._places_text_search(
+                "Store Bellingham WA", expected_state="WA"
+            )
+        self.assertEqual(outcome, geocoding.NOT_FOUND)
+        self.assertIsNone(pt)
+
+        # 4. 1-way ToS boundary: PII scrubbed before OpenAI, Google Places output never enters OpenAI
+        ctx = geocoder._build_context(
+            raw_address="",
+            retailer_name="Zupan's Market",
+            event_name="Walk-up 11/15/2026 (503-555-0199)",
+            city_or_location="Portland",
+            state_code="OR",
+            cfv_pairs=[
+                ("Store Name", "Zupan's Market Burnside"),
+                ("Manager Email", "mgr@store.test"),
+            ],
+            people_names=["Jordan", "Alvarez"],
+        )
+        ai_prompts: list[str] = []
+
+        def fake_gen_json(system, user, *, schema, max_tokens=2000, small=False, timeout=None, models=None):
+            self.assertFalse(small)
+            self.assertIn("gpt-5.4", models)
+            self.assertNotIn("gpt-5-mini", models)
+            self.assertNotIn("gpt-4o-mini", models)
+            ai_prompts.append(user)
+            return {
+                "is_physical_store": True,
+                "store_name": "Zupan's Market",
+                "city": "Portland",
+                "state": "OR",
+                "places_query": "Zupan's Market Burnside Portland OR",
+            }
+
+        ok_places = mock.MagicMock(status_code=200)
+        ok_places.json.return_value = {
+            "places": [
+                {
+                    "displayName": {"text": "Zupan's Markets Burnside"},
+                    "formattedAddress": "2340 W Burnside St, Portland, OR 97210, USA",
+                    "location": {"latitude": 45.5231, "longitude": -122.6990},
+                }
+            ]
+        }
+        with (
+            mock.patch("events.recap_store_geocoder.generate_json", side_effect=fake_gen_json) as gen_mock,
+            mock.patch("events.recap_store_geocoder._google_maps_api_key", return_value="gmaps-key"),
+            mock.patch("events.recap_store_geocoder.requests.post", return_value=ok_places) as post_mock,
+        ):
+            res = geocoder.resolve_store_context(ctx)
+
+        self.assertEqual(res.outcome, geocoding.OK)
+        self.assertEqual(res.point, (45.5231, -122.6990))
+        self.assertEqual(res.resolved_name, "Zupan's Markets Burnside")
+        self.assertEqual(res.resolved_address, "2340 W Burnside St, Portland, OR 97210, USA")
+        self.assertEqual(gen_mock.call_count, 1)
+        self.assertEqual(post_mock.call_count, 1)
+        self.assertEqual(post_mock.call_args.args[0], geocoder.PLACES_TEXT_URL)
+        self.assertEqual(
+            post_mock.call_args.kwargs["headers"]["X-Goog-FieldMask"],
+            "places.displayName,places.formattedAddress,places.location",
+        )
+        self.assertEqual(post_mock.call_args.kwargs["json"]["regionCode"], "US")
+        self.assertNotIn("503-555-0199", ai_prompts[0])
+        self.assertNotIn("mgr@store.test", ai_prompts[0])
+        self.assertNotIn("Jordan", ai_prompts[0])
+        self.assertNotIn("2340 W Burnside", ai_prompts[0])
+
+    def test_store_key_regex_and_store_context_hash_boundaries(self):
+        from events.map_points import address_hash, store_context_hash
+        from recaps.store_places import valid_key
+
+        for good in ("s1", "e0", "e42", " s12 ", "e" + ("9" * 18)):
+            self.assertEqual(valid_key(good), good.strip())
+        for bad in ("", None, "x123", "e", "s", "e-1", "e" + ("9" * 19), "list:1", "e12;DROP"):
+            self.assertIsNone(valid_key(bad))
+
+        addr = "1954 SE Division St, Portland, OR 97214"
+        self.assertNotEqual(address_hash(addr), store_context_hash(raw_address=addr))
+        h1 = store_context_hash(
+            retailer_name="New Seasons",
+            city_or_location="Portland",
+            state_code="OR",
+            custom_location_fields=[("Store", "Division"), ("City", "Portland")],
+        )
+        h2 = store_context_hash(
+            retailer_name="New Seasons",
+            city_or_location="Portland",
+            state_code="OR",
+            custom_location_fields=[("City", "Portland"), ("Store", "Division")],
+        )
+        self.assertEqual(h1, h2)
+
+
 # ===========================================================================
 # PART B — DB-Backed Opaque-Box E2E Tests (Requires Postgres)
 # ===========================================================================
@@ -3307,3 +3616,906 @@ class TestTenantSkuScorecardE2EDB(AmbassadorsGraphQLTestCase):
                 q, {"tenantId": str(self.tenant.id)}, user=actor
             )
             assert denied.errors
+
+
+@pytest.mark.django_db(transaction=True)
+class TestRecapAccountStoresE2EDB(AmbassadorsGraphQLTestCase):
+    """R16 / F29 (DB): Flagship OpenAI + Places ToS flow, state guardrail, e<pk>+s<pk> pins/profiles/signals, repair & task."""
+
+    @pytest.fixture(autouse=True)
+    def _setup(self, db, settings):
+        from django.core.cache import cache
+        from config.schema_client import schema_clients
+        from events import models as em
+        from recaps import models as rm
+
+        cache.clear()
+        settings.DEBUG = False
+        settings.GS_BUCKET_NAME = "spark-test-bkt"
+        self.schema = schema_clients
+        self.endpoint_path = GRAPHQL_ENDPOINTS["clients"]
+        self.roles = self.setup_default_roles()
+        self.sys = self.get_system_user()
+
+        self.tenant = self.create_tenant(name="R16 Brew Brand")
+        self.other_tenant = self.create_tenant(name="R16 Foreign Brand")
+        self.admin = self.create_user(
+            username="r16_admin@igniteproductions.co",
+            email="r16_admin@igniteproductions.co",
+            role=self.roles["spark_admin"],
+            is_staff=True,
+        )
+        self.client_user = self.create_user(
+            username="r16_client@brand.test",
+            email="r16_client@brand.test",
+            role=self.roles["client"],
+        )
+        self.create_tenanted_user(self.client_user, self.tenant)
+        self.other_client = self.create_user(
+            username="r16_other@other.test",
+            email="r16_other@other.test",
+            role=self.roles["client"],
+        )
+        self.create_tenanted_user(self.other_client, self.other_tenant)
+
+        self.state_or, _ = em.State.objects.get_or_create(
+            code="OR", defaults={"name": "Oregon", "created_by": self.sys}
+        )
+        self.state_wa, _ = em.State.objects.get_or_create(
+            code="WA", defaults={"name": "Washington", "created_by": self.sys}
+        )
+        self.state_ca, _ = em.State.objects.get_or_create(
+            code="CA", defaults={"name": "California", "created_by": self.sys}
+        )
+        self.loc_pdx = self.create_location(
+            name="Portland", code="PDX", zip_code="97214", state=self.state_or, tenant=self.tenant
+        )
+        self.loc_eug = self.create_location(
+            name="Eugene", code="EUG", zip_code="97403", state=self.state_or, tenant=self.tenant
+        )
+        self.tz_pdt, _ = em.TimeZone.objects.get_or_create(
+            code="PDT", defaults={"name": "Pacific Daylight Time", "offset": -7}
+        )
+        self.client_row = self.create_client(
+            name="R16 Client", email="c@r16.test", tenant=self.tenant
+        )
+        self.distro = self.create_distributor(
+            name="R16 Distro", email="d@r16.test", location=self.loc_pdx, tenant=self.tenant
+        )
+        self.rt = self.create_request_type("Retail Sampling", self.tenant)
+        self.st_done = self.create_request_status("Done", self.tenant)
+        self.et = self.create_event_type("Retail Sampling", self.tenant)
+        self.tpl = rm.CustomRecapTemplate.objects.create(
+            name="R16 Template", event_type=self.et, tenant=self.tenant, created_by=self.sys
+        )
+        self.sec = rm.RecapSection.objects.create(
+            name="Store Details", tenant=self.tenant, created_by=self.sys
+        )
+        self.ft_text, _ = rm.CustomRecapFieldType.objects.get_or_create(
+            name="text", defaults={"created_by": self.sys}
+        )
+        self.cf_store = rm.CustomField.objects.create(
+            name="Store Name",
+            custom_recap_template=self.tpl,
+            custom_field_type=self.ft_text,
+            recap_section=self.sec,
+            created_by=self.sys,
+        )
+        self.cf_city = rm.CustomField.objects.create(
+            name="City",
+            custom_recap_template=self.tpl,
+            custom_field_type=self.ft_text,
+            recap_section=self.sec,
+            created_by=self.sys,
+        )
+        self.cf_mgr = rm.CustomField.objects.create(
+            name="Manager Email",
+            custom_recap_template=self.tpl,
+            custom_field_type=self.ft_text,
+            recap_section=self.sec,
+            created_by=self.sys,
+        )
+        yield
+        cache.clear()
+
+    def _seed_walkup_recap(
+        self,
+        *,
+        name: str,
+        address: str = "",
+        coordinates=None,
+        state=None,
+        location=None,
+        retailer=None,
+        store_field: str = "",
+        city_field: str = "",
+        mgr_email: str = "",
+        when=None,
+        approved: bool = True,
+        legacy: bool = False,
+        store_signals=None,
+        products_sold: int = 8,
+        total_engagements: int = 30,
+    ):
+        from datetime import timedelta
+        from django.utils import timezone
+        from recaps import models as rm
+
+        when = when or (timezone.now() - timedelta(days=2))
+        ev = self.create_event(
+            name=name,
+            tenant=self.tenant,
+            request=None,
+            date=when,
+            address=address,
+            coordinates=coordinates,
+            state=state,
+            location=location,
+            retailer=retailer,
+            timezone=self.tz_pdt,
+        )
+        if legacy:
+            recap = rm.Recap.objects.create(
+                name=name,
+                submited_at=when,
+                event=ev,
+                retailer=retailer,
+                state=state,
+                location=location,
+                approved=approved,
+                external_ba_name="Jordan Alvarez",
+                total_engagements=total_engagements,
+                products_sold=products_sold,
+                created_by=self.sys,
+            )
+            return ev, recap
+
+        recap = rm.CustomRecap.objects.create(
+            name=name,
+            submitted_at=when,
+            total_engagements=total_engagements,
+            event=ev,
+            tenant=self.tenant,
+            custom_recap_template=self.tpl,
+            retailer=retailer,
+            state=state,
+            location=location,
+            approved=approved,
+            external_ba_name="Jordan Alvarez",
+            store_signals=store_signals,
+            created_by=self.sys,
+        )
+        if store_field:
+            rm.CustomFieldValue.objects.create(
+                custom_recap=recap, custom_field=self.cf_store, value=store_field, created_by=self.sys
+            )
+        if city_field:
+            rm.CustomFieldValue.objects.create(
+                custom_recap=recap, custom_field=self.cf_city, value=city_field, created_by=self.sys
+            )
+        if mgr_email:
+            rm.CustomFieldValue.objects.create(
+                custom_recap=recap, custom_field=self.cf_mgr, value=mgr_email, created_by=self.sys
+            )
+        return ev, recap
+
+    @staticmethod
+    def _places_reply(places: list[dict], status_code: int = 200):
+        resp = mock.MagicMock(status_code=status_code)
+        resp.json.return_value = {"places": places}
+        return resp
+
+    def test_flagship_geocoder_tos_one_way_guardrail_not_found_cache_and_geofence_immutability(self):
+        from events import geocoding
+        from events import models as em
+        from events.recap_store_geocoder import (
+            PLACES_TEXT_URL,
+            resolve_event_store_location,
+            resolve_request_store_location,
+        )
+        from utils import ai_text
+
+        ev, _ = self._seed_walkup_recap(
+            name="Walk-up WA Demo (503-555-0144)",
+            address="",
+            coordinates=None,
+            state=self.state_wa,
+            store_field="Chuck's Produce Salmon Creek",
+            city_field="Vancouver",
+            mgr_email="manager@chucks.test",
+        )
+        poisoned_ev, _ = self._seed_walkup_recap(
+            name="New Seasons Market Division",
+            address="",
+            coordinates=[37.7749, -122.4194],  # Poisoned CA geofence on an OR event!
+            state=self.state_or,
+            location=self.loc_pdx,
+            store_field="New Seasons Market Division",
+            city_field="Portland",
+        )
+        req_with_geofence = self.create_request(
+            name="Scheduled Geofenced Store",
+            date=self.loc_pdx.created_at,
+            address="Market of Choice Eugene OR",
+            client=self.client_row,
+            distributor=self.distro,
+            retailer=self.create_retailer(
+                "Market of Choice", "1960 Franklin Blvd", "mgr", self.loc_eug, self.tenant
+            ),
+            request_type=self.rt,
+            tenant=self.tenant,
+            status=self.st_done,
+            state=self.state_or,
+            coordinates=[45.5048, -122.6456],
+        )
+
+        # 1. NO_KEY and transient HTTP 503 NEVER persist not_found
+        with (
+            override_settings(OPENAI_API_KEY=""),
+            mock.patch("events.recap_store_geocoder._google_maps_api_key", return_value=""),
+        ):
+            r_nokey = resolve_event_store_location(ev.pk)
+        assert r_nokey.outcome == geocoding.NO_KEY
+        assert not em.EventMapPoint.objects.filter(event=ev).exists()
+
+        with (
+            override_settings(OPENAI_API_KEY=""),
+            mock.patch("events.recap_store_geocoder._google_maps_api_key", return_value="gmaps-key"),
+            mock.patch(
+                "events.recap_store_geocoder.requests.post",
+                return_value=self._places_reply([], status_code=503),
+            ),
+        ):
+            r_err = resolve_event_store_location(ev.pk)
+        assert r_err.outcome == geocoding.ERROR
+        assert not em.EventMapPoint.objects.filter(event=ev).exists()
+
+        # 2. Flagship OpenAI -> Places 1-way flow + state & border-country guardrail
+        ai_calls: list[dict] = []
+
+        def fake_ai_post(url, payload, headers, timeout=30.0):
+            ai_calls.append({"url": url, "payload": payload, "timeout": timeout})
+            if payload["model"] in ("gpt-5.4-flagship", "gpt-6.1-terra", "gpt-5.4", "gpt-4.1"):
+                raise ai_text.AiUnavailable("fallback probe")
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "is_physical_store": True,
+                                    "store_name": "Chuck's Produce",
+                                    "city": "Vancouver",
+                                    "state": "WA",
+                                    "places_query": "Chuck's Produce Salmon Creek Vancouver WA",
+                                }
+                            )
+                        }
+                    }
+                ]
+            }
+
+        # Places returns: (0) Vancouver, BC Canada inside WA border pad -> REJECT;
+        # (1) Wrong state OR -> REJECT; (2) Valid Vancouver, WA -> ACCEPT!
+        places_reply = self._places_reply(
+            [
+                {
+                    "displayName": {"text": "Canadian Produce Market"},
+                    "formattedAddress": "100 Granville St, Vancouver, BC V6B 1A1, Canada",
+                    "location": {"latitude": 49.2827, "longitude": -123.1207},
+                },
+                {
+                    "displayName": {"text": "Chuck's Wrong OR"},
+                    "formattedAddress": "100 Fake Ave, Portland, OR 97214, USA",
+                    "location": {"latitude": 45.5152, "longitude": -122.6784},
+                },
+                {
+                    "displayName": {"text": "Chuck's Produce & Street Market"},
+                    "formattedAddress": "2302 NE 117th St, Vancouver, WA 98686, USA",
+                    "location": {"latitude": 45.7069, "longitude": -122.6464},
+                },
+            ]
+        )
+
+        with (
+            override_settings(
+                OPENAI_API_KEY="sk-r16-test",
+                OPENAI_STORE_GEOCODE_MODEL="gpt-5.4-flagship",
+                OPENAI_MODEL="gpt-6.1-terra",
+                OPENAI_MODEL_SMALL="gpt-5-mini",
+            ),
+            mock.patch("utils.ai_text._post_json", side_effect=fake_ai_post),
+            mock.patch("events.recap_store_geocoder._google_maps_api_key", return_value="gmaps-key"),
+            mock.patch("events.recap_store_geocoder.requests.post", return_value=places_reply) as post_mock,
+        ):
+            r_ok = resolve_event_store_location(ev.pk)
+
+        assert r_ok.outcome == geocoding.OK
+        assert r_ok.point == (45.7069, -122.6464)
+        assert r_ok.resolved_name == "Chuck's Produce & Street Market"
+        assert r_ok.resolved_address == "2302 NE 117th St, Vancouver, WA 98686, USA"
+
+        tried_models = [c["payload"]["model"] for c in ai_calls]
+        assert tried_models == ["gpt-5.4-flagship", "gpt-6.1-terra", "gpt-5.4", "gpt-4.1", "gpt-4o"]
+        assert "gpt-5-mini" not in tried_models
+        assert "gpt-4o-mini" not in tried_models
+        for call in ai_calls:
+            assert "temperature" not in call["payload"]
+            assert call["payload"]["max_completion_tokens"] >= 4000
+            assert call["timeout"] == 20.0
+            prompt_blob = json.dumps(call["payload"]["messages"])
+            assert "manager@chucks.test" not in prompt_blob
+            assert "503-555-0144" not in prompt_blob
+            assert "Jordan" not in prompt_blob
+            # Google Places output NEVER passed into OpenAI
+            assert "2302 NE 117th St" not in prompt_blob
+            assert "Granville" not in prompt_blob
+
+        assert post_mock.call_count == 1
+        assert post_mock.call_args.args[0] == PLACES_TEXT_URL
+        assert (
+            post_mock.call_args.kwargs["headers"]["X-Goog-FieldMask"]
+            == "places.displayName,places.formattedAddress,places.location"
+        )
+        assert post_mock.call_args.kwargs["json"]["regionCode"] == "US"
+
+        # 3. Genuine miss (border/empty only) caches not_found and reuses on second call
+        ev_miss, _ = self._seed_walkup_recap(
+            name="Unknown Border Venue",
+            address="",
+            state=self.state_ca,
+            store_field="Tijuana Duty Free",
+            city_field="San Ysidro",
+        )
+        tijuana_only = self._places_reply(
+            [
+                {
+                    "displayName": {"text": "Tijuana Store"},
+                    "formattedAddress": "Av. Revolucion 10, Tijuana, B.C., Mexico",
+                    "location": {"latitude": 32.5149, "longitude": -117.0382},
+                }
+            ]
+        )
+        with (
+            override_settings(OPENAI_API_KEY=""),
+            mock.patch("events.recap_store_geocoder._google_maps_api_key", return_value="gmaps-key"),
+            mock.patch("events.recap_store_geocoder.requests.post", return_value=tijuana_only),
+        ):
+            r_miss = resolve_event_store_location(ev_miss.pk)
+        assert r_miss.outcome == geocoding.NOT_FOUND
+        assert em.EventMapPoint.objects.get(event=ev_miss).status == "not_found"
+
+        with (
+            mock.patch("utils.ai_text._post_json") as ai2,
+            mock.patch("events.recap_store_geocoder.requests.post") as post2,
+        ):
+            r_miss_cached = resolve_event_store_location(ev_miss.pk)
+        assert r_miss_cached.outcome == geocoding.NOT_FOUND
+        assert r_miss_cached.used_cache is True
+        ai2.assert_not_called()
+        post2.assert_not_called()
+
+        # 4. Poisoned Event.coordinates does NOT block resolution and NEVER gets overwritten;
+        #    valid Request.coordinates geofence is also strictly untouched.
+        or_places = self._places_reply(
+            [
+                {
+                    "displayName": {"text": "New Seasons Market - Seven Corners"},
+                    "formattedAddress": "1954 SE Division St, Portland, OR 97214, USA",
+                    "location": {"latitude": 45.5048, "longitude": -122.6456},
+                }
+            ]
+        )
+        with (
+            override_settings(OPENAI_API_KEY=""),
+            mock.patch("events.recap_store_geocoder._google_maps_api_key", return_value="gmaps-key"),
+            mock.patch("events.recap_store_geocoder.requests.post", return_value=or_places),
+        ):
+            resolve_event_store_location(poisoned_ev.pk)
+            resolve_request_store_location(req_with_geofence.pk)
+
+        ev.refresh_from_db()
+        poisoned_ev.refresh_from_db()
+        req_with_geofence.refresh_from_db()
+        assert ev.coordinates is None
+        assert poisoned_ev.coordinates == [37.7749, -122.4194]
+        assert req_with_geofence.coordinates == [45.5048, -122.6456]
+
+    @pytest.mark.asyncio
+    async def test_unified_store_grouping_pin_parity_store_places_profile_signals_and_vague_exclusion(self):
+        from datetime import timedelta
+        from asgiref.sync import sync_to_async
+        from django.utils import timezone
+        from events import models as em
+        from events.account_stores import build_store_index
+        from events.admin_payloads import count_account_map_pins, list_account_map_pins, scoped_requests
+        from events.recap_store_geocoder import gather_event_store_context, gather_request_store_context
+        from recaps.store_places import _KEY_RE, named_store_links, store_header, tenant_places
+        from recaps.store_signals import list_account_map_store_signals
+
+        now = timezone.now()
+
+        def _seed():
+            ret_moc = self.create_retailer(
+                "Market of Choice", "1960 Franklin Blvd", "mgr", self.loc_eug, self.tenant
+            )
+            req = self.create_request(
+                name="visit",
+                date=now - timedelta(days=1),
+                address="Market of Choice",
+                client=self.client_row,
+                distributor=self.distro,
+                retailer=ret_moc,
+                request_type=self.rt,
+                tenant=self.tenant,
+                status=self.st_done,
+                state=self.state_or,
+                location=self.loc_eug,
+                coordinates=[],
+            )
+            em.RequestMapPoint.objects.create(
+                request=req,
+                lat=44.0454,
+                lng=-123.0631,
+                address_hash=gather_request_store_context(req).digest,
+                status="ok",
+                resolved_name="Market of Choice - Eugene",
+                resolved_address="1960 Franklin Blvd, Eugene, OR 97403, USA",
+            )
+            # Request-less filed recap at the exact same address merges into s<req.pk>
+            ev_merge, _ = self._seed_walkup_recap(
+                name="Walk-up MOC Eugene",
+                address="1960 Franklin Blvd, Eugene, OR 97403, USA",
+                state=self.state_or,
+                location=self.loc_eug,
+                when=now - timedelta(days=5),
+                approved=True,
+            )
+
+            # Two request-less filed recaps (1 CustomRecap + 1 legacy Recap) at same physical store -> e<lowest_ev.pk>
+            ev1, recap1 = self._seed_walkup_recap(
+                name="Walk-up Seven Corners 1",
+                address="",
+                state=self.state_or,
+                location=self.loc_pdx,
+                store_field="New Seasons Market Division",
+                city_field="Portland",
+                when=now - timedelta(days=10),
+                approved=True,
+                store_signals={
+                    "has_signal": True,
+                    "stockout_risk": {"flagged": True, "detail": "Shelf down to 3 bottles"},
+                    "reorder_opportunity": {"flagged": True, "detail": "Buyer wants 4 cases"},
+                    "manager_contact": {"flagged": False, "contact": "", "detail": ""},
+                    "competitor_promo": {"flagged": False, "competitor": "", "detail": ""},
+                },
+            )
+            em.EventMapPoint.objects.create(
+                event=ev1,
+                lat=45.5048,
+                lng=-122.6456,
+                address_hash=gather_event_store_context(ev1).digest,
+                status="ok",
+                resolved_name="New Seasons Market - Seven Corners",
+                resolved_address="1954 SE Division St, Portland, OR 97214, USA",
+            )
+
+            ev2, recap2 = self._seed_walkup_recap(
+                name="New Seasons Market - Seven Corners",
+                address="1954 SE Division St, Portland, OR 97214, USA",
+                state=self.state_or,
+                location=self.loc_pdx,
+                when=now - timedelta(days=3),
+                approved=True,
+                legacy=True,
+            )
+            em.EventMapPoint.objects.create(
+                event=ev2,
+                lat=45.5048,
+                lng=-122.6456,
+                address_hash=gather_event_store_context(ev2).digest,
+                status="ok",
+                resolved_name="New Seasons Market - Seven Corners",
+                resolved_address="1954 SE Division St, Portland, OR 97214, USA",
+            )
+
+            # Unplaceable vague recap ("Product Seeding" / bare state "Oregon") must be excluded everywhere
+            vague_ev, vague_recap = self._seed_walkup_recap(
+                name="Product Seeding",
+                address="Oregon",
+                state=self.state_or,
+                store_field="",
+                city_field="",
+                when=now - timedelta(days=4),
+                approved=True,
+            )
+            return req, ev_merge, ev1, recap1, ev2, recap2, vague_ev, vague_recap
+
+        req, ev_merge, ev1, recap1, ev2, recap2, vague_ev, vague_recap = await sync_to_async(_seed)()
+        e_key = f"e{min(ev1.pk, ev2.pk)}"
+        s_key = f"s{req.pk}"
+
+        map_q = """
+        query AccountMapPins($tenantId: ID, $first: Int, $offset: Int) {
+          accountMapPinTotal(tenantId: $tenantId)
+          accountMapPins(tenantId: $tenantId, first: $first, offset: $offset) {
+            id
+            name
+            address
+            lat
+            lng
+            statusSlug
+            locationName
+            stateCode
+            coverageClass
+            visitCount
+            planned
+            storeKey
+            locationSource
+            lastVisitDate
+          }
+        }
+        """
+        res_all = await self._execute_mutation(
+            map_q, {"tenantId": str(self.tenant.id), "first": 100, "offset": 0}, user=self.client_user
+        )
+        assert res_all.errors is None, res_all.errors
+        assert res_all.data["accountMapPinTotal"] == 2
+        pins = res_all.data["accountMapPins"]
+        assert len(pins) == 2
+        by_key = {p["storeKey"]: p for p in pins}
+        assert set(by_key) == {e_key, s_key}
+        assert by_key[e_key]["visitCount"] == 2
+        assert by_key[e_key]["coverageClass"] == "repeat"
+        assert by_key[e_key]["lastVisitDate"] is not None
+        assert by_key[e_key]["name"] == "New Seasons Market - Seven Corners"
+        assert by_key[s_key]["visitCount"] == 1
+        assert by_key[s_key]["coverageClass"] == "sampled"
+
+        # Exact pagination parity across GraphQL & admin_payloads
+        paged_keys = []
+        for off in range(2):
+            pg = await self._execute_mutation(
+                map_q, {"tenantId": str(self.tenant.id), "first": 1, "offset": off}, user=self.client_user
+            )
+            assert pg.errors is None
+            assert pg.data["accountMapPinTotal"] == 2
+            assert len(pg.data["accountMapPins"]) == 1
+            paged_keys.append(pg.data["accountMapPins"][0]["storeKey"])
+        assert set(paged_keys) == {e_key, s_key}
+
+        empty_pg = await self._execute_mutation(
+            map_q, {"tenantId": str(self.tenant.id), "first": 1, "offset": 2}, user=self.client_user
+        )
+        assert empty_pg.data["accountMapPins"] == []
+
+        # GraphQL storeProfile, recapStoreKey, tenantStoreLinks for e<pk> + vague exclusion + cross-tenant isolation
+        profile_q = """
+        query StoreProfileE2E($tenantId: ID!, $storeKey: String!, $recapId: ID!, $vagueId: ID!) {
+          storeProfile(tenantId: $tenantId, storeKey: $storeKey) {
+            storeKey
+            name
+            address
+            city
+            state
+            totals { visits approvedRecaps consumers unitsSold }
+            visits { eventId status title date recapUuid }
+            staff { inReview }
+          }
+          recapStoreKey(tenantId: $tenantId, recapId: $recapId)
+          vagueKey: recapStoreKey(tenantId: $tenantId, recapId: $vagueId)
+          tenantStoreLinks(tenantId: $tenantId) { name storeKey }
+        }
+        """
+        prof_res = await self._execute_mutation(
+            profile_q,
+            {
+                "tenantId": str(self.tenant.id),
+                "storeKey": e_key,
+                "recapId": str(recap1.uuid),
+                "vagueId": str(vague_recap.uuid),
+            },
+            user=self.client_user,
+        )
+        assert prof_res.errors is None, prof_res.errors
+        sp = prof_res.data["storeProfile"]
+        assert sp is not None
+        assert sp["storeKey"] == e_key
+        assert sp["name"] == "New Seasons Market - Seven Corners"
+        assert sp["city"] == "Portland"
+        assert sp["state"] == "OR"
+        assert sp["totals"]["visits"] == 2
+        assert sp["totals"]["approvedRecaps"] == 2
+        assert sp["staff"] is None
+        assert prof_res.data["recapStoreKey"] == e_key
+        assert prof_res.data["vagueKey"] is None
+        assert any(lnk["storeKey"] == e_key for lnk in prof_res.data["tenantStoreLinks"])
+
+        # Foreign tenant user cannot read this storeProfile
+        foreign_prof = await self._execute_mutation(
+            "query($t: ID!, $k: String!) { storeProfile(tenantId: $t, storeKey: $k) { storeKey } }",
+            {"t": str(self.tenant.id), "k": e_key},
+            user=self.other_client,
+        )
+        assert foreign_prof.data["storeProfile"] is None
+
+        def _check_python_consumers():
+            qs = scoped_requests(self.tenant.id)
+            assert count_account_map_pins(qs, tenant_id=self.tenant.id) == 2
+            assert len(list_account_map_pins(qs, tenant_id=self.tenant.id)) == 2
+
+            idx = build_store_index(self.tenant.id)
+            assert idx.by_event[ev_merge.pk] == s_key
+            assert idx.by_event[ev1.pk] == e_key
+            assert idx.by_event[ev2.pk] == e_key
+            assert vague_ev.pk not in idx.by_event
+
+            assert _KEY_RE.match(e_key)
+            places = tenant_places(self.tenant.id)
+            assert e_key in places.keys()
+            assert sorted(places.events_of(e_key)) == sorted([ev1.pk, ev2.pk])
+            mapped = places.for_events(em.Event.objects.filter(tenant_id=self.tenant.id))
+            assert mapped.get(ev1.pk) == e_key
+            assert mapped.get(ev2.pk) == e_key
+            assert vague_ev.pk not in mapped
+
+            hdr = store_header(self.tenant.id, places, e_key)
+            assert hdr["name"] == "New Seasons Market - Seven Corners"
+            assert hdr["state"] == "OR"
+            assert any(link["store_key"] == e_key for link in named_store_links(self.tenant.id))
+
+            sigs = list_account_map_store_signals(self.tenant.id)
+            assert any(
+                s["store_key"] == e_key and "3 bottles" in s["stockout_risk"] for s in sigs
+            )
+
+        await sync_to_async(_check_python_consumers)()
+
+    def test_repair_command_and_task_endpoint_e2e(self):
+        from io import StringIO
+        from asgiref.sync import async_to_sync
+        from django.core.management import call_command
+        from django.utils import timezone
+        from events import account_map_intel as intel
+        from events import models as em
+
+        now = timezone.now()
+        ret_zupans = self.create_retailer(
+            "Zupan's Market", "2340 W Burnside St", "mgr", self.loc_pdx, self.tenant
+        )
+        req_unplaced = self.create_request(
+            name="Zupan's Burnside Req",
+            date=now,
+            address="Zupan's Market Burnside",
+            client=self.client_row,
+            distributor=self.distro,
+            retailer=ret_zupans,
+            request_type=self.rt,
+            tenant=self.tenant,
+            status=self.st_done,
+            state=self.state_or,
+            location=self.loc_pdx,
+            coordinates=[],
+        )
+        ev_unplaced, _ = self._seed_walkup_recap(
+            name="Market of Choice Walk-up",
+            address="",
+            coordinates=None,
+            state=self.state_or,
+            location=self.loc_eug,
+            store_field="Market of Choice",
+            city_field="Eugene",
+            when=now,
+        )
+
+        # 1. geocode_account_map --dry-run (default): 0 API calls, mentions requests + events, no addresses leaked
+        dry_out = StringIO()
+        with (
+            mock.patch(
+                "events.management.commands.geocode_account_map.geocoding.geocoding_status",
+                return_value="Google geocoding: working.",
+            ),
+            mock.patch("events.recap_store_geocoder.generate_json") as gen_dry,
+            mock.patch("events.recap_store_geocoder.requests.post") as post_dry,
+        ):
+            call_command("geocode_account_map", tenant=self.tenant.id, stdout=dry_out)
+        gen_dry.assert_not_called()
+        post_dry.assert_not_called()
+        dry_txt = dry_out.getvalue()
+        assert "DRY RUN" in dry_txt
+        assert "1 request(s)" in dry_txt
+        assert "1 event(s)" in dry_txt
+        assert "Burnside" not in dry_txt
+        assert not em.RequestMapPoint.objects.filter(request=req_unplaced).exists()
+        assert not em.EventMapPoint.objects.filter(event=ev_unplaced).exists()
+
+        # 2. geocode_account_map --apply resolves BOTH Request and Event, preserves coordinates
+        def fake_places(url, json=None, headers=None, timeout=6.0):
+            q = (json or {}).get("textQuery", "")
+            if "Zupan" in q:
+                return self._places_reply(
+                    [
+                        {
+                            "displayName": {"text": "Zupan's Markets Burnside"},
+                            "formattedAddress": "2340 W Burnside St, Portland, OR 97210, USA",
+                            "location": {"latitude": 45.5231, "longitude": -122.6990},
+                        }
+                    ]
+                )
+            return self._places_reply(
+                [
+                    {
+                        "displayName": {"text": "Market of Choice Eugene"},
+                        "formattedAddress": "1960 Franklin Blvd, Eugene, OR 97403, USA",
+                        "location": {"latitude": 44.0454, "longitude": -123.0631},
+                    }
+                ]
+            )
+
+        apply_out = StringIO()
+        with (
+            override_settings(OPENAI_API_KEY=""),
+            mock.patch(
+                "events.management.commands.geocode_account_map.geocoding.geocoding_status",
+                return_value="Google geocoding: working.",
+            ),
+            mock.patch("events.recap_store_geocoder._google_maps_api_key", return_value="gmaps-key"),
+            mock.patch("events.recap_store_geocoder.requests.post", side_effect=fake_places),
+        ):
+            call_command(
+                "geocode_account_map", tenant=self.tenant.id, apply=True, sleep=0, stdout=apply_out
+            )
+        assert "2 found" in apply_out.getvalue()
+        assert em.RequestMapPoint.objects.get(request=req_unplaced).status == "ok"
+        assert em.EventMapPoint.objects.get(event=ev_unplaced).status == "ok"
+        req_unplaced.refresh_from_db()
+        ev_unplaced.refresh_from_db()
+        assert req_unplaced.coordinates == []
+        assert ev_unplaced.coordinates is None
+
+        # 3. repair_account_map_pins_sync + GraphQL repairAccountMapPins across Request & Event
+        req2 = self.create_request(
+            name="Chuck's Req",
+            date=now,
+            address="Chuck's Produce Salmon Creek WA",
+            client=self.client_row,
+            distributor=self.distro,
+            retailer=ret_zupans,
+            request_type=self.rt,
+            tenant=self.tenant,
+            status=self.st_done,
+            state=self.state_wa,
+            coordinates=[],
+        )
+        ev2, _ = self._seed_walkup_recap(
+            name="Chuck's Event",
+            address="",
+            coordinates=None,
+            state=self.state_wa,
+            store_field="Chuck's Produce",
+            city_field="Vancouver",
+            when=now,
+        )
+        wa_reply = self._places_reply(
+            [
+                {
+                    "displayName": {"text": "Chuck's Produce"},
+                    "formattedAddress": "2302 NE 117th St, Vancouver, WA 98686, USA",
+                    "location": {"latitude": 45.7069, "longitude": -122.6464},
+                }
+            ]
+        )
+        with (
+            override_settings(OPENAI_API_KEY=""),
+            mock.patch("events.recap_store_geocoder._google_maps_api_key", return_value="gmaps-key"),
+            mock.patch("events.recap_store_geocoder.requests.post", return_value=wa_reply),
+        ):
+            rep = intel.repair_account_map_pins_sync(self.tenant.id, limit=10)
+        assert rep.repaired == 2
+        assert rep.not_found == 0
+        assert rep.remaining == 0
+        assert em.RequestMapPoint.objects.get(request=req2).status == "ok"
+        assert em.EventMapPoint.objects.get(event=ev2).status == "ok"
+
+        # Idempotent GraphQL repairAccountMapPins mutation -> repaired=0
+        rep_mut = """
+        mutation Repair($tenantId: ID) {
+          repairAccountMapPins(tenantId: $tenantId, limit: 10) {
+            repaired
+            notFound
+            remaining
+            lookupAvailable
+          }
+        }
+        """
+        gql_rep = async_to_sync(self._execute_mutation)(
+            rep_mut, {"tenantId": str(self.tenant.id)}, user=self.client_user
+        )
+        assert gql_rep.errors is None, gql_rep.errors
+        assert gql_rep.data["repairAccountMapPins"]["repaired"] == 0
+
+        # 4. /api/tasks/resolve-event-map-point endpoint (_secret_ok auth + success)
+        ev_task, _ = self._seed_walkup_recap(
+            name="Whole Foods Pearl District",
+            address="",
+            coordinates=None,
+            state=self.state_or,
+            location=self.loc_pdx,
+            store_field="Whole Foods Market Pearl",
+            city_field="Portland",
+            when=now,
+        )
+        http_client = Client()
+
+        # Unconfigured secret fails closed (403)
+        with override_settings(CLOUD_TASKS_SECRET="", ALLOWED_HOSTS=["*"]):
+            r_unconf = http_client.post(
+                "/api/tasks/resolve-event-map-point",
+                data=json.dumps({"event_id": ev_task.pk}),
+                content_type="application/json",
+                HTTP_X_TASKS_SECRET="anything",
+            )
+        assert r_unconf.status_code == 403
+
+        with override_settings(CLOUD_TASKS_SECRET="r16-task-secret", ALLOWED_HOSTS=["*"]):
+            # Missing / wrong secret rejected (403)
+            r_missing = http_client.post(
+                "/api/tasks/resolve-event-map-point",
+                data=json.dumps({"event_id": ev_task.pk}),
+                content_type="application/json",
+            )
+            assert r_missing.status_code == 403
+
+            r_bad_secret = http_client.post(
+                "/api/tasks/resolve-event-map-point",
+                data=json.dumps({"event_id": ev_task.pk}),
+                content_type="application/json",
+                HTTP_X_TASKS_SECRET="wrong-secret",
+            )
+            assert r_bad_secret.status_code == 403
+
+            # GET rejected (405)
+            r_get = http_client.get(
+                "/api/tasks/resolve-event-map-point",
+                HTTP_X_TASKS_SECRET="r16-task-secret",
+            )
+            assert r_get.status_code == 405
+
+            # Bad JSON / missing event_id returns 200 ok=False (prevents Cloud Tasks retry storm)
+            r_bad_json = http_client.post(
+                "/api/tasks/resolve-event-map-point",
+                data="{not-json",
+                content_type="application/json",
+                HTTP_X_TASKS_SECRET="r16-task-secret",
+            )
+            assert r_bad_json.status_code == 200
+            assert r_bad_json.json()["ok"] is False
+
+            # Valid secret resolves event without mutating Event.coordinates
+            wf_reply = self._places_reply(
+                [
+                    {
+                        "displayName": {"text": "Whole Foods Market Pearl"},
+                        "formattedAddress": "1210 NW Couch St, Portland, OR 97209, USA",
+                        "location": {"latitude": 45.5236, "longitude": -122.6834},
+                    }
+                ]
+            )
+            with (
+                override_settings(OPENAI_API_KEY=""),
+                mock.patch("events.recap_store_geocoder._google_maps_api_key", return_value="gmaps-key"),
+                mock.patch("events.recap_store_geocoder.requests.post", return_value=wf_reply),
+            ):
+                r_ok = http_client.post(
+                    "/api/tasks/resolve-event-map-point",
+                    data=json.dumps({"event_id": ev_task.pk}),
+                    content_type="application/json",
+                    HTTP_X_TASKS_SECRET="r16-task-secret",
+                )
+        assert r_ok.status_code == 200
+        assert r_ok.json() == {"ok": True, "outcome": "ok"}
+        emp_task = em.EventMapPoint.objects.get(event=ev_task)
+        assert emp_task.status == "ok"
+        assert emp_task.resolved_name == "Whole Foods Market Pearl"
+        ev_task.refresh_from_db()
+        assert ev_task.coordinates is None
