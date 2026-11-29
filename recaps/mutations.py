@@ -938,6 +938,14 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         await sync_to_async(kick_recap_feedback_extract, thread_sensitive=True)(
             recap.id, False
         )
+        try:
+            from events.recap_store_geocoder import schedule_event_store_resolution
+
+            await sync_to_async(schedule_event_store_resolution, thread_sensitive=True)(
+                getattr(recap, "event_id", None)
+            )
+        except Exception:  # noqa: BLE001
+            pass
         return recap
 
     async def update_recap(self) -> models.Recap:
@@ -1407,6 +1415,14 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 job=recap.job,
                 ambassador=recap.ambassador,
             )
+        try:
+            from events.recap_store_geocoder import schedule_event_store_resolution
+
+            await sync_to_async(schedule_event_store_resolution, thread_sensitive=True)(
+                getattr(recap, "event_id", None)
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
         return recap
 
@@ -1807,6 +1823,14 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
 
             await sync_to_async(extract_and_save_recap_store_signals, thread_sensitive=True)(
                 custom_recap.id
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from events.recap_store_geocoder import schedule_event_store_resolution
+
+            await sync_to_async(schedule_event_store_resolution, thread_sensitive=True)(
+                getattr(custom_recap, "event_id", None)
             )
         except Exception:  # noqa: BLE001
             pass
@@ -2547,6 +2571,14 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 delete_blob(blob_name)
         if edit_changes:
             await sync_to_async(metric_edits.refresh_after_edit)(custom_recap)
+        try:
+            from events.recap_store_geocoder import schedule_event_store_resolution
+
+            await sync_to_async(schedule_event_store_resolution, thread_sensitive=True)(
+                getattr(custom_recap, "event_id", None)
+            )
+        except Exception:  # noqa: BLE001
+            pass
         return custom_recap
 
     async def create_custom_field(self) -> models.CustomField:
@@ -3938,6 +3970,14 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 )
             except Exception:  # noqa: BLE001
                 logger.debug("recap.approved webhook skipped recap=%s", recap.id)
+            try:
+                from events.recap_store_geocoder import schedule_event_store_resolution
+
+                await sync_to_async(schedule_event_store_resolution, thread_sensitive=True)(
+                    getattr(recap, "event_id", None)
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
         return recap
 
@@ -4106,6 +4146,22 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                         "recap-approved notification failed for custom_recap=%s",
                         slice_id,
                     )
+                try:
+                    from events.recap_store_geocoder import schedule_event_store_resolution
+
+                    await sync_to_async(
+                        schedule_event_store_resolution, thread_sensitive=True
+                    )(getattr(slice_recap, "event_id", None))
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                from events.recap_store_geocoder import schedule_event_store_resolution
+
+                await sync_to_async(
+                    schedule_event_store_resolution, thread_sensitive=True
+                )(getattr(custom_recap, "event_id", None))
+            except Exception:  # noqa: BLE001
+                pass
 
         return custom_recap
 

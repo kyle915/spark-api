@@ -332,3 +332,38 @@ def marketing_close_sync_view(request: HttpRequest) -> HttpResponse:
         return JsonResponse({"ok": False}, status=200)
 
     return JsonResponse({"ok": True, "reason": result.get("reason", "")})
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+async def resolve_event_map_point_view(request: HttpRequest) -> HttpResponse:
+    """POST `/api/tasks/resolve-event-map-point`.
+
+    Body JSON: ``{"event_id": int}``. Best-effort store resolution via
+    :func:`events.recap_store_geocoder.resolve_event_store_location`.
+    Always returns 200 after attempting so Cloud Tasks does not retry-storm.
+    """
+    if not _secret_ok(request):
+        return HttpResponseForbidden("Forbidden")
+
+    from asgiref.sync import sync_to_async
+
+    from events.recap_store_geocoder import resolve_event_store_location
+
+    try:
+        body = json.loads((request.body or b"").decode("utf-8") or "{}")
+    except (ValueError, UnicodeDecodeError):
+        logger.warning("resolve-event-map-point: could not parse request body.")
+        return JsonResponse({"ok": False, "error": "bad-json"}, status=200)
+
+    event_id = body.get("event_id") if isinstance(body, dict) else None
+    if not isinstance(event_id, int):
+        return JsonResponse({"ok": False, "error": "bad-payload"}, status=200)
+
+    try:
+        res = await sync_to_async(resolve_event_store_location)(event_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("resolve-event-map-point failed event_id=%s", event_id)
+        return JsonResponse({"ok": False}, status=200)
+
+    return JsonResponse({"ok": True, "outcome": res.outcome})

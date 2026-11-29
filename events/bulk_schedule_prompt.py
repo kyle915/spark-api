@@ -420,6 +420,48 @@ def _load_tenant_bulk_context(
                 if num and marked:
                     raw_meta[skey]["store_number"] = num
 
+    e_keys = sorted(
+        {
+            skey
+            for skey in places.index.by_event.values()
+            if skey.startswith("e") and skey not in raw_meta
+        }
+    )
+    if e_keys:
+        from events.map_points import event_map_points
+        from events.models import Event
+        from recaps.store_places import store_header
+
+        for skey in e_keys:
+            hdr = store_header(tenant_id, places, skey)
+            if not (hdr.get("name") or hdr.get("address")):
+                continue
+            lat = lng = None
+            ev_ids = places.events_of(skey)
+            if ev_ids:
+                evs = list(
+                    Event.objects.filter(tenant_id=tenant_id, pk__in=ev_ids)
+                    .only("id", "address", "coordinates")
+                    .order_by("pk")
+                )
+                pts = event_map_points(evs)
+                for ev in evs:
+                    if ev.pk in pts:
+                        lat, lng = pts[ev.pk][0], pts[ev.pk][1]
+                        break
+            best_name = hdr.get("name", "")
+            _, num, marked = split_store_number(best_name) if best_name else ("", "", False)
+            raw_meta[skey] = {
+                "key": skey,
+                "name": best_name,
+                "store_number": num if (num and marked) else "",
+                "address": hdr.get("address", ""),
+                "city": hdr.get("city", ""),
+                "state": hdr.get("state", ""),
+                "lat": lat,
+                "lng": lng,
+            }
+
     recaps = recap_facts(tenant_id, today - timedelta(days=365), today)
     event_ids = {int(r["event_id"]) for r in recaps if r.get("event_id")}
     ev_to_store = places.for_event_ids(event_ids)

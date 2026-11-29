@@ -45,4 +45,9 @@ urlpatterns = [
         views.marketing_close_sync_view,
         name="tasks.marketing_close_sync",
     ),
+    path(
+        "resolve-event-map-point",
+        views.resolve_event_map_point_view,
+        name="tasks.resolve_event_map_point",
+    ),
 ]

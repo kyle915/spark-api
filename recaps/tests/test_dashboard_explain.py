@@ -894,3 +894,37 @@ class TestDashboardExplain(AmbassadorsGraphQLTestCase):
         ):
             data = await self._run(SAMPLE_NEXT_Q, variables, self.client_user)
         assert len(data["tenantSampleNext"]["items"]) == 2
+
+    @pytest.mark.asyncio
+    async def test_sample_next_with_request_placed_via_event_map_point(self):
+        def seed_with_event_map_point():
+            from events.map_points import address_hash
+
+            self._seed_sample_next()
+            heb_req = event_models.Request.objects.get(
+                tenant=self.tenant, address="10 Old Rd, Houston, TX 77002"
+            )
+            heb_ev = (
+                event_models.Event.objects.filter(request=heb_req)
+                .order_by("id")
+                .first()
+            )
+            event_models.EventMapPoint.objects.create(
+                event=heb_ev,
+                lat=29.7604,
+                lng=-95.3698,
+                status=event_models.EventMapPoint.STATUS_OK,
+                address_hash=address_hash(heb_ev.address),
+                resolved_name="HEB",
+                resolved_address="10 Old Rd, Houston, TX 77002",
+            )
+
+        await sync_to_async(seed_with_event_map_point)()
+        with patch(GENERATE, side_effect=AiUnavailable("off")):
+            data = await self._run(
+                SAMPLE_NEXT_Q, {"tenantId": str(self.tenant.id)}, self.admin
+            )
+        items = data["tenantSampleNext"]["items"]
+        heb_item = next(i for i in items if i["name"] == "HEB" and i["kind"] == "revisit")
+        assert heb_item["lat"] == pytest.approx(29.7604)
+        assert heb_item["lng"] == pytest.approx(-95.3698)

@@ -239,6 +239,38 @@ def _resolve_store_target(
                 if not st and req.address:
                     st = (parse_address_geo(req.address).state_code or "").upper()
                 return coords, st
+        ev_ids = places.events_of(clean)
+        if ev_ids:
+            from events.map_points import event_map_point_details
+
+            ev = (
+                Event.objects.select_related("state")
+                .filter(tenant_id=tenant_id, pk__in=ev_ids)
+                .order_by("pk")
+                .first()
+            )
+            if ev is not None:
+                details = event_map_point_details([ev])
+                detail = details.get(ev.pk)
+                coords = (
+                    list(ev.coordinates)
+                    if _valid_coords(getattr(ev, "coordinates", None))
+                    else (
+                        [float(detail.lat), float(detail.lng)]
+                        if detail is not None
+                        else None
+                    )
+                )
+                st = (
+                    (getattr(getattr(ev, "state", None), "code", "") or "")
+                    .strip()
+                    .upper()
+                )
+                if not st:
+                    eff_addr = ev.address or (detail.resolved_address if detail else "")
+                    if eff_addr:
+                        st = (parse_address_geo(eff_addr).state_code or "").upper()
+                return coords, st
     except Exception:  # noqa: BLE001 — degrade gracefully
         logger.debug("smart_ba_matches: store_key resolve fallback failed", exc_info=True)
 

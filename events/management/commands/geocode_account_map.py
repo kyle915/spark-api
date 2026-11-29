@@ -37,8 +37,8 @@ from collections import Counter
 from django.core.management.base import BaseCommand
 
 from events import geocoding
-from events.map_points import address_hash, event_map_points, is_lookup_worthy
-from events.us_state_bounds import point_matches_address_state, trusted_account_map_point
+from events.map_points import event_map_point_details
+from events.us_state_bounds import point_matches_expected_state, trusted_account_map_point
 
 MAX_CONSECUTIVE_FAILURES = 3
 
@@ -71,31 +71,94 @@ class Command(BaseCommand):
 
     # ── finding the work ─────────────────────────────────────────────
 
+    @staticmethod
+    def _obj_state_code(obj) -> str:
+        loc = getattr(obj, "location", None)
+        ret_loc = getattr(getattr(obj, "retailer", None), "location", None)
+        st = (
+            getattr(obj, "state", None)
+            or getattr(loc, "state", None)
+            or getattr(ret_loc, "state", None)
+        )
+        return (getattr(st, "code", None) or "").strip().upper()
+
     def _candidates(self, tenant_id):
         """Requests the map cannot draw today, plus why the rest are skipped."""
         from events.models import Event, Request, RequestMapPoint
+        from events.recap_store_geocoder import gather_request_store_context
 
         qs = (
             Request.objects.filter(deleted_at__isnull=True)
-            .only("id", "tenant_id", "address", "coordinates")
+            .select_related(
+                "retailer",
+                "retailer__location",
+                "retailer__location__state",
+                "location",
+                "location__state",
+                "state",
+            )
+            .only(
+                "id",
+                "tenant_id",
+                "name",
+                "address",
+                "coordinates",
+                "retailer_id",
+                "retailer_name",
+                "retailer_address",
+                "retailer__name",
+                "retailer__location__name",
+                "retailer__location__state__code",
+                "retailer__location__state__name",
+                "location__name",
+                "location__state__code",
+                "location__state__name",
+                "state__code",
+                "state__name",
+            )
             .order_by("id")
         )
         if tenant_id:
             qs = qs.filter(tenant_id=tenant_id)
         requests = list(qs)
 
-        unplaced = [r for r in requests if trusted_account_map_point(r) is None]
+        unplaced = [
+            r
+            for r in requests
+            if trusted_account_map_point(r, state_code=self._obj_state_code(r)) is None
+        ]
+        req_states = {r.pk: self._obj_state_code(r) for r in unplaced}
         events = list(
             Event.objects.filter(request_id__in=[r.pk for r in unplaced])
-            .only("id", "request_id", "coordinates", "address")
+            .select_related("state", "location__state")
+            .only(
+                "id",
+                "request_id",
+                "coordinates",
+                "address",
+                "state__code",
+                "location__state__code",
+            )
         )
-        ev_points = event_map_points(events)
+        ev_details = event_map_point_details(events)
         placed_by_event = {
             ev.request_id
             for ev in events
-            if ev.id in ev_points
-            and point_matches_address_state(
-                ev_points[ev.id][0], ev_points[ev.id][1], ev.address
+            if ev.id in ev_details
+            and point_matches_expected_state(
+                ev_details[ev.id].lat,
+                ev_details[ev.id].lng,
+                expected_state=(
+                    getattr(getattr(ev, "state", None), "code", None)
+                    or getattr(
+                        getattr(getattr(ev, "location", None), "state", None),
+                        "code",
+                        None,
+                    )
+                    or req_states.get(ev.request_id, "")
+                ),
+                raw_address=ev.address,
+                resolved_address=ev_details[ev.id].resolved_address,
             )
         }
         stored = {
@@ -106,61 +169,152 @@ class Command(BaseCommand):
         }
 
         tally = Counter(total=len(requests))
-        todo = []  # (request, digest)
+        todo = []  # (request, digest, ctx)
         for req in requests:
-            if trusted_account_map_point(req) is not None:
+            if trusted_account_map_point(req, state_code=self._obj_state_code(req)) is not None:
                 tally["has_own_position"] += 1
                 continue
             if req.pk in placed_by_event:
                 tally["placed_by_event"] += 1
                 continue
-            digest = address_hash(req.address)
+            ctx = gather_request_store_context(req)
             row = stored.get(req.pk)
             if (
                 row is not None
-                and row.address_hash == digest
+                and row.address_hash == ctx.digest
                 and (
                     row.status != RequestMapPoint.STATUS_OK
-                    or point_matches_address_state(row.lat, row.lng, req.address)
+                    or point_matches_expected_state(
+                        row.lat,
+                        row.lng,
+                        expected_state=ctx.state_code,
+                        raw_address=ctx.raw_address,
+                        resolved_address=row.resolved_address,
+                    )
                 )
             ):
                 tally["already_looked_up"] += 1
                 continue
-            if not is_lookup_worthy(req.address):
+            if not ctx.has_place_signal:
                 tally["no_street_address"] += 1
                 continue
-            todo.append((req, digest))
+            todo.append((req, ctx.digest, ctx))
+        return todo, tally
+
+    def _event_candidates(self, tenant_id):
+        """Request-less filed-recap Events the map cannot draw today."""
+        from django.db.models import Exists, OuterRef
+
+        from events.models import Event, EventMapPoint
+        from events.recap_store_geocoder import gather_event_store_contexts
+        from recaps.filed import custom_filed_q, legacy_filed_q
+        from recaps.models import CustomRecap, Recap
+
+        has_filed = Exists(
+            Recap.objects.filter(
+                event_id=OuterRef("pk"), archived_at__isnull=True
+            ).filter(legacy_filed_q())
+        ) | Exists(
+            CustomRecap.objects.filter(
+                event_id=OuterRef("pk"), archived_at__isnull=True
+            ).filter(custom_filed_q())
+        )
+        qs = (
+            Event.objects.filter(request_id__isnull=True)
+            .exclude(co_activation_host__request__deleted_at__isnull=False)
+            .filter(has_filed)
+            .select_related(
+                "retailer",
+                "retailer__location",
+                "retailer__location__state",
+                "location",
+                "location__state",
+                "state",
+            )
+            .only(
+                "id",
+                "tenant_id",
+                "name",
+                "address",
+                "coordinates",
+                "retailer_id",
+                "retailer__name",
+                "retailer__location__name",
+                "retailer__location__state__code",
+                "retailer__location__state__name",
+                "location__name",
+                "location__state__code",
+                "location__state__name",
+                "state__code",
+                "state__name",
+            )
+            .order_by("id")
+        )
+        if tenant_id:
+            qs = qs.filter(tenant_id=tenant_id)
+        events = list(qs)
+        tally = Counter(total=len(events))
+        if not events:
+            return [], tally
+
+        unplaced = [
+            ev
+            for ev in events
+            if trusted_account_map_point(ev, state_code=self._obj_state_code(ev)) is None
+        ]
+        tally["has_own_position"] = len(events) - len(unplaced)
+        if not unplaced:
+            return [], tally
+
+        stored = {
+            row.event_id: row
+            for row in EventMapPoint.objects.filter(
+                event_id__in=[ev.pk for ev in unplaced]
+            )
+        }
+        contexts = gather_event_store_contexts(unplaced)
+        todo = []
+        for ev in unplaced:
+            ctx = contexts[int(ev.pk)]
+            row = stored.get(ev.pk)
+            if (
+                row is not None
+                and row.address_hash == ctx.digest
+                and (
+                    row.status != EventMapPoint.STATUS_OK
+                    or point_matches_expected_state(
+                        row.lat,
+                        row.lng,
+                        expected_state=ctx.state_code,
+                        raw_address=ctx.raw_address,
+                        resolved_address=row.resolved_address,
+                    )
+                )
+            ):
+                tally["already_looked_up"] += 1
+                continue
+            if not ctx.has_place_signal:
+                tally["no_place_signal"] += 1
+                continue
+            todo.append((ev, ctx.digest, ctx))
         return todo, tally
 
     @staticmethod
-    def _known_answers(digests) -> dict[str, tuple[str, float | None, float | None]]:
-        """Answers already held for these address hashes, from any table."""
-        from events.models import AccountListEntry, EventMapPoint, RequestMapPoint
+    def _known_answers(digests):
+        """Answers already held for these address/context hashes, from any table."""
+        from events.recap_store_geocoder import load_known_store_answers
 
-        known: dict[str, tuple[str, float | None, float | None]] = {}
-        if not digests:
-            return known
-        for model in (EventMapPoint, RequestMapPoint):
-            for row in model.objects.filter(address_hash__in=digests).order_by("updated_at"):
-                if row.status == model.STATUS_OK and geocoding.valid_lat_lng(row.lat, row.lng):
-                    known[row.address_hash] = (model.STATUS_OK, row.lat, row.lng)
-                elif row.status == model.STATUS_NOT_FOUND:
-                    known.setdefault(row.address_hash, (model.STATUS_NOT_FOUND, None, None))
-        for h, lat, lng in AccountListEntry.objects.filter(
-            address_hash__in=digests,
-            position_status__in=(
-                AccountListEntry.POSITION_OK,
-                AccountListEntry.POSITION_PROVIDED,
-            ),
-        ).values_list("address_hash", "lat", "lng"):
-            if geocoding.valid_lat_lng(lat, lng):
-                known[h] = ("ok", lat, lng)
-        return known
+        return load_known_store_answers(digests)
 
     # ── running ──────────────────────────────────────────────────────
 
     def handle(self, *args, **opts):
-        from events.models import RequestMapPoint
+        from events.models import EventMapPoint, RequestMapPoint
+        from events.recap_store_geocoder import (
+            resolve_store_context,
+            save_event_map_point,
+            save_request_map_point,
+        )
 
         apply = bool(opts.get("apply"))
         tenant_id = opts.get("tenant")
@@ -174,78 +328,134 @@ class Command(BaseCommand):
             + (f", tenant {tenant_id}" if tenant_id else ", all tenants")
         )
 
-        todo, tally = self._candidates(tenant_id)
-        known = self._known_answers({digest for _r, digest in todo})
-        reusable = [(r, d) for r, d in todo if d in known]
-        to_look_up = [(r, d) for r, d in todo if d not in known]
-        distinct_addresses = len({d for _r, d in to_look_up})
-        by_tenant = Counter(r.tenant_id for r, _d in todo)
+        req_todo, req_tally = self._candidates(tenant_id)
+        ev_todo, ev_tally = self._event_candidates(tenant_id)
+        all_digests = {d for _r, d, _c in req_todo} | {d for _e, d, _c in ev_todo}
+        known = self._known_answers(all_digests)
+
+        reusable_req = [(r, d, c) for r, d, c in req_todo if d in known]
+        lookup_req = [(r, d, c) for r, d, c in req_todo if d not in known]
+        distinct_addresses = len({d for _r, d, _c in lookup_req})
+        by_tenant = Counter(r.tenant_id for r, _d, _c in req_todo)
 
         self.stdout.write(
-            f"Requests: {tally['total']} live. "
-            f"{tally['has_own_position']} have their own position, "
-            f"{tally['placed_by_event']} are placed by an event, "
-            f"{tally['already_looked_up']} were already looked up, "
-            f"{tally['no_street_address']} have no street address."
+            f"Requests: {req_tally['total']} live. "
+            f"{req_tally['has_own_position']} have their own position, "
+            f"{req_tally['placed_by_event']} are placed by an event, "
+            f"{req_tally['already_looked_up']} were already looked up, "
+            f"{req_tally['no_street_address']} have no street address."
         )
         self.stdout.write(
-            f"Without a position: {len(todo)} request(s) — "
-            f"{len(reusable)} can reuse a stored answer, "
-            f"{len(to_look_up)} need a lookup "
+            f"Without a position: {len(req_todo)} request(s) — "
+            f"{len(reusable_req)} can reuse a stored answer, "
+            f"{len(lookup_req)} need a lookup "
             f"({distinct_addresses} distinct address(es))."
         )
         for tid, n in sorted(by_tenant.items(), key=lambda kv: (-kv[1], kv[0])):
             self.stdout.write(f"  tenant {tid}: {n}")
 
+        reusable_ev = [(e, d, c) for e, d, c in ev_todo if d in known]
+        lookup_ev = [(e, d, c) for e, d, c in ev_todo if d not in known]
+        if ev_tally["total"]:
+            ev_distinct = len({d for _e, d, _c in lookup_ev})
+            self.stdout.write(
+                f"Filed-recap events (no request): {ev_tally['total']} live. "
+                f"{ev_tally['has_own_position']} have their own position, "
+                f"{ev_tally['already_looked_up']} were already looked up, "
+                f"{ev_tally['no_place_signal']} have no store signal."
+            )
+            self.stdout.write(
+                f"Without a position (events): {len(ev_todo)} event(s) — "
+                f"{len(reusable_ev)} can reuse a stored answer, "
+                f"{len(lookup_ev)} need a lookup "
+                f"({ev_distinct} distinct context(s))."
+            )
+
         if not apply:
             if verbose:
-                for req, digest in todo:
+                for req, digest, _ctx in req_todo:
                     what = "reuse" if digest in known else "look up"
                     self.stdout.write(f"request {req.pk} tenant {req.tenant_id}: would {what}")
+                for ev, digest, _ctx in ev_todo:
+                    what = "reuse" if digest in known else "look up"
+                    self.stdout.write(f"event {ev.pk} tenant {ev.tenant_id}: would {what}")
+            total_distinct = len({d for _o, d, _c in lookup_req + lookup_ev})
             self.stdout.write(
-                f"Dry run: {len(reusable)} would reuse, "
-                f"{min(distinct_addresses, limit)} Google lookup(s) within --limit {limit}."
+                f"Dry run: {len(reusable_req) + len(reusable_ev)} would reuse, "
+                f"{min(total_distinct, limit)} Google lookup(s) within --limit {limit}."
             )
             return
 
         stored_ok = stored_not_found = reused = failed = 0
         lookups = streak = 0
         stopped = ""
-        for req, digest in reusable + to_look_up:
-            label = f"request {req.pk} tenant {req.tenant_id}"
-            if digest in known:
-                status, lat, lng = known[digest]
-                if status != "ok" or point_matches_address_state(lat, lng, req.address):
-                    self._store(req, digest, status, lat, lng)
-                    reused += 1
-                    continue
-            if stopped or lookups >= limit:
+        work_items = (
+            [("req", r, d, c) for r, d, c in reusable_req]
+            + [("ev", e, d, c) for e, d, c in reusable_ev]
+            + [("req", r, d, c) for r, d, c in lookup_req]
+            + [("ev", e, d, c) for e, d, c in lookup_ev]
+        )
+        for kind, obj, digest, ctx in work_items:
+            label = (
+                f"request {obj.pk} tenant {obj.tenant_id}"
+                if kind == "req"
+                else f"event {obj.pk} tenant {obj.tenant_id}"
+            )
+            in_known = digest in known
+            if not in_known and (stopped or lookups >= limit):
                 failed += 1 if stopped else 0
                 continue
-            if lookups and pause:
+            if not in_known and lookups and pause:
                 time.sleep(pause)
-            lookups += 1
-            outcome, point, detail = geocoding.lookup_address(req.address)
-            if outcome == geocoding.OK and point is not None:
-                self._store(req, digest, RequestMapPoint.STATUS_OK, point[0], point[1])
-                known[digest] = (RequestMapPoint.STATUS_OK, point[0], point[1])
-                stored_ok += 1
-                streak = 0
-            elif outcome == geocoding.NOT_FOUND:
-                self._store(req, digest, RequestMapPoint.STATUS_NOT_FOUND, None, None)
-                known[digest] = (RequestMapPoint.STATUS_NOT_FOUND, None, None)
-                stored_not_found += 1
-                streak = 0
-                self.stdout.write(f"{label}: not found ({detail})")
+            res = resolve_store_context(
+                ctx, known=known, lookup_fn=geocoding.lookup_address
+            )
+            if not res.used_cache:
+                lookups += 1
+            if res.outcome == geocoding.OK and res.point is not None:
+                if kind == "req":
+                    save_request_map_point(int(obj.pk), digest, res)
+                else:
+                    save_event_map_point(int(obj.pk), digest, res)
+                if res.used_cache:
+                    reused += 1
+                else:
+                    known[digest] = (
+                        RequestMapPoint.STATUS_OK,
+                        res.point[0],
+                        res.point[1],
+                        res.resolved_name,
+                        res.resolved_address,
+                    )
+                    stored_ok += 1
+                    streak = 0
+            elif res.outcome == geocoding.NOT_FOUND:
+                if kind == "req":
+                    save_request_map_point(int(obj.pk), digest, res)
+                else:
+                    save_event_map_point(int(obj.pk), digest, res)
+                if res.used_cache:
+                    reused += 1
+                else:
+                    known[digest] = (
+                        EventMapPoint.STATUS_NOT_FOUND,
+                        None,
+                        None,
+                        "",
+                        "",
+                    )
+                    stored_not_found += 1
+                    streak = 0
+                    self.stdout.write(f"{label}: not found ({res.detail})")
             else:
                 failed += 1
                 streak += 1
-                self.stdout.write(f"{label}: lookup failed, retried next run ({detail})")
-                if outcome == geocoding.NO_KEY:
+                self.stdout.write(f"{label}: lookup failed, retried next run ({res.detail})")
+                if res.outcome == geocoding.NO_KEY:
                     stopped = "no Google key"
                 elif streak >= MAX_CONSECUTIVE_FAILURES:
                     stopped = "Google lookups are failing"
-        left = sum(1 for _r, d in to_look_up if d not in known)
+        left = sum(1 for _o, d, _c in lookup_req + lookup_ev if d not in known)
         self.stdout.write(
             f"Done: {stored_ok} found, {stored_not_found} not found, {reused} reused, "
             f"{failed} failed, {lookups} Google lookup(s), {left} left for the next run"

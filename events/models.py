@@ -1869,6 +1869,8 @@ class EventMapPoint(models.Model):
     source = models.CharField(max_length=16, default=SOURCE_GEOCODED)
     address_hash = models.CharField(max_length=64, db_index=True)
     status = models.CharField(max_length=12, default=STATUS_OK)
+    resolved_name = models.CharField(max_length=255, blank=True, default="")
+    resolved_address = models.CharField(max_length=500, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -1902,6 +1904,8 @@ class RequestMapPoint(models.Model):
     source = models.CharField(max_length=16, default=SOURCE_GEOCODED)
     address_hash = models.CharField(max_length=64, db_index=True)
     status = models.CharField(max_length=12, default=STATUS_OK)
+    resolved_name = models.CharField(max_length=255, blank=True, default="")
+    resolved_address = models.CharField(max_length=500, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

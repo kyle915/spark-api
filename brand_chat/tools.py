@@ -405,7 +405,7 @@ def build_wave_proposal(
 
         candidates.append(
             {
-                "store_key": skey if skey.startswith("s") else None,
+                "store_key": skey if skey.startswith(("s", "e")) else None,
                 "store": name,
                 "city": city or None,
                 "state": st or None,
@@ -553,6 +553,26 @@ def _load_tenant_wave_inputs(
     for skey, counts in name_counts.items():
         if counts and skey in directory:
             directory[skey]["name"] = counts.most_common(1)[0][0]
+
+    e_keys = sorted(
+        {
+            skey
+            for skey in places.index.by_event.values()
+            if skey.startswith("e") and skey not in directory
+        }
+    )
+    if e_keys:
+        from recaps.store_places import store_header
+
+        for skey in e_keys:
+            hdr = store_header(tenant_id, places, skey)
+            if hdr.get("name") or hdr.get("address"):
+                directory[skey] = {
+                    "name": hdr.get("name", ""),
+                    "address": hdr.get("address", ""),
+                    "city": hdr.get("city", ""),
+                    "state": hdr.get("state", ""),
+                }
 
     future_events = live_events(tenant_id).filter(start_time__date__gte=today)
     upcoming_keys.update(places.for_events(future_events).values())

@@ -44,6 +44,7 @@ def scoped_requests(tenant_id: int | None) -> QuerySet[Request]:
     qs = Request.objects.filter(deleted_at__isnull=True)
     if tenant_id is not None:
         qs = qs.filter(tenant_id=tenant_id)
+    qs._spark_tenant_id = tenant_id
     return qs
 
 
@@ -329,13 +330,212 @@ def _account_map_pin_queryset(qs: QuerySet[Request]) -> QuerySet[Request]:
     )
 
 
-def count_account_map_pins(qs: QuerySet[Request]) -> int:
+_GENERIC_PIN_LABELS = frozenset(
+    {
+        "visit",
+        "demo",
+        "shift",
+        "sampling",
+        "retail sampling",
+        "walk-up",
+        "walk up",
+        "walkup",
+        "event",
+        "activation",
+    }
+)
+
+
+def _infer_tenant_id(qs: QuerySet[Request], explicit: int | None = None) -> int | None:
+    if explicit is not None:
+        return explicit
+    marked = getattr(qs, "_spark_tenant_id", None)
+    if marked is not None:
+        return int(marked)
+    try:
+        for child in getattr(getattr(getattr(qs, "query", None), "where", None), "children", ()):
+            lhs = getattr(child, "lhs", None)
+            target = getattr(lhs, "target", None)
+            col = getattr(target, "column", None)
+            lookup = getattr(child, "lookup_name", None)
+            if col == "tenant_id" and lookup == "exact":
+                rhs = getattr(child, "rhs", None)
+                if rhs is not None:
+                    return int(rhs)
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _placed_requestless_filed_events_qs(tenant_id: int | None):
+    has_filed = Exists(
+        Recap.objects.filter(
+            event_id=OuterRef("pk"), archived_at__isnull=True
+        ).filter(legacy_filed_q())
+    ) | Exists(
+        CustomRecap.objects.filter(
+            event_id=OuterRef("pk"), archived_at__isnull=True
+        ).filter(custom_filed_q())
+    )
+    qs = (
+        Event.objects.filter(request_id__isnull=True)
+        .exclude(co_activation_host__request__deleted_at__isnull=False)
+        .filter(has_filed)
+        .filter(_has_coordinates_q() | Q(map_point__status="ok"))
+    )
+    if tenant_id is not None:
+        qs = qs.filter(tenant_id=tenant_id)
+    return qs
+
+
+def _extra_event_pin_candidates(
+    qs: QuerySet[Request],
+    *,
+    tenant_id: int | None,
+    stores=None,
+) -> list[tuple]:
+    """Return ``[(ev, skey, lat, lng, source, res_name, res_addr, recap_meta), ...]``
+    for placed request-less filed-recap Events that do not duplicate an already-placed
+    ``s<pk>`` Request store (one representative Event per ``e<pk>`` store)."""
+    from events.account_stores import build_store_index
+    from events.map_points import event_map_point_details
+    from events.market import parse_address_geo
+    from events.us_state_bounds import point_matches_expected_state, trusted_account_map_point
+
+    events = list(
+        _placed_requestless_filed_events_qs(tenant_id)
+        .select_related(
+            "retailer",
+            "retailer__location",
+            "retailer__location__state",
+            "location",
+            "state",
+        )
+        .only(
+            "id",
+            "tenant_id",
+            "retailer_id",
+            "name",
+            "address",
+            "coordinates",
+            "date",
+            "start_time",
+            "retailer__name",
+            "retailer__location__name",
+            "retailer__location__state__code",
+            "location__name",
+            "state__code",
+        )
+        .order_by("-date", "-start_time", "-id")
+    )
+    if not events:
+        return []
+
+    if stores is None:
+        stores = build_store_index(tenant_id)
+
+    placed_req_stores = {
+        stores.store_for_request(int(rpk))
+        for rpk in _account_map_pin_queryset(qs).values_list("pk", flat=True)
+    }
+
+    ev_ids = [int(ev.pk) for ev in events]
+    ev_details = event_map_point_details(events)
+
+    recap_meta: dict[int, tuple[str, str, str]] = {}
+    for ev_id, r_name, loc_name, st_code in (
+        CustomRecap.objects.filter(
+            custom_filed_q(), event_id__in=ev_ids, archived_at__isnull=True
+        )
+        .values_list("event_id", "retailer__name", "location__name", "state__code")
+        .order_by("event_id", "-approved", "-submitted_at", "-id")
+    ):
+        eid = int(ev_id)
+        if eid not in recap_meta:
+            recap_meta[eid] = (r_name or "", loc_name or "", st_code or "")
+    missing_meta = [eid for eid in ev_ids if eid not in recap_meta]
+    if missing_meta:
+        for ev_id, r_name, loc_name, st_code in (
+            Recap.objects.filter(
+                legacy_filed_q(), event_id__in=missing_meta, archived_at__isnull=True
+            )
+            .values_list("event_id", "retailer__name", "location__name", "state__code")
+            .order_by("event_id", "-approved", "-submited_at", "-id")
+        ):
+            eid = int(ev_id)
+            if eid not in recap_meta:
+                recap_meta[eid] = (r_name or "", loc_name or "", st_code or "")
+
+    best_by_store: dict[str, tuple] = {}
+    for ev in events:
+        skey = stores.by_event.get(int(ev.pk))
+        if not skey:
+            continue
+        if skey in placed_req_stores:
+            continue
+        r_name, r_loc, r_st = recap_meta.get(int(ev.pk), ("", "", ""))
+        ev_state = getattr(getattr(ev, "state", None), "code", None)
+        ret = getattr(ev, "retailer", None)
+        ret_loc_state = getattr(getattr(ret, "location", None), "state", None)
+        raw_geo = parse_address_geo(ev.address) if ev.address else None
+        eff_state = (
+            r_st
+            or ev_state
+            or (ret_loc_state.code if ret_loc_state else "")
+            or (raw_geo.state_code if raw_geo else "")
+            or ""
+        ).upper()
+
+        own = trusted_account_map_point(ev, state_code=eff_state)
+        detail = ev_details.get(int(ev.pk))
+        if own is not None:
+            lat, lng = own
+            source = "event"
+            res_name = detail.resolved_name if detail else ""
+            res_addr = detail.resolved_address if detail else ""
+        elif detail is not None and point_matches_expected_state(
+            detail.lat,
+            detail.lng,
+            expected_state=eff_state,
+            raw_address=ev.address,
+            resolved_address=detail.resolved_address,
+        ):
+            lat, lng = detail.lat, detail.lng
+            source = detail.source
+            res_name = detail.resolved_name
+            res_addr = detail.resolved_address
+        else:
+            continue
+        if not is_plottable_lat_lng(lat, lng):
+            continue
+        if skey not in best_by_store:
+            best_by_store[skey] = (
+                ev,
+                skey,
+                lat,
+                lng,
+                source,
+                res_name,
+                res_addr,
+                (r_name, r_loc, r_st),
+            )
+    return list(best_by_store.values())
+
+
+def count_account_map_pins(
+    qs: QuerySet[Request], *, tenant_id: int | None = None
+) -> int:
     """How many pin rows exist before the 2,000-row page cap."""
-    return _account_map_pin_queryset(qs).count()
+    base_count = _account_map_pin_queryset(qs).count()
+    eff_tenant = _infer_tenant_id(qs, tenant_id)
+    if not _placed_requestless_filed_events_qs(eff_tenant).exists():
+        return base_count
+    extra = _extra_event_pin_candidates(qs, tenant_id=eff_tenant)
+    return base_count + len(extra)
 
 
-def _event_positions(request_ids: list[int]) -> dict[int, tuple[float, float, str]]:
-    """``{request_id: (lat, lng, source)}`` from each request's events.
+def _event_position_details(request_ids: list[int]) -> dict[int, object]:
+    """``{request_id: MapPointDetail}`` from each request's events.
 
     An event's own coordinates win over a looked-up point; among equals the
     oldest event wins, so a pin does not move between loads. Cross-state
@@ -343,28 +543,79 @@ def _event_positions(request_ids: list[int]) -> dict[int, tuple[float, float, st
     cannot pull an Account Map pin into another state. Two queries for the
     whole page.
     """
-    from events.map_points import SOURCE_EVENT, event_map_points
-    from events.us_state_bounds import point_matches_address_state
+    from events.map_points import SOURCE_EVENT, MapPointDetail, event_map_point_details
+    from events.us_state_bounds import point_matches_expected_state
 
     if not request_ids:
         return {}
     events = list(
         Event.objects.filter(request_id__in=request_ids)
-        .only("id", "request_id", "coordinates", "address")
+        .select_related(
+            "state",
+            "location__state",
+            "request__state",
+            "request__location__state",
+        )
+        .only(
+            "id",
+            "request_id",
+            "coordinates",
+            "address",
+            "state__code",
+            "location__state__code",
+            "request__state__code",
+            "request__location__state__code",
+        )
         .order_by("id")
     )
-    points = event_map_points(events)
-    out: dict[int, tuple[float, float, str]] = {}
+    points = event_map_point_details(events)
+    out: dict[int, MapPointDetail] = {}
     for event in events:
-        point = points.get(event.id)
-        if point is None:
+        detail = points.get(event.id)
+        if detail is None:
             continue
-        if not point_matches_address_state(point[0], point[1], event.address):
+        req = getattr(event, "request", None)
+        ev_state = (
+            getattr(getattr(event, "state", None), "code", None)
+            or getattr(getattr(getattr(event, "location", None), "state", None), "code", None)
+            or getattr(getattr(req, "state", None), "code", None)
+            or getattr(getattr(getattr(req, "location", None), "state", None), "code", None)
+            or ""
+        )
+        if not point_matches_expected_state(
+            detail.lat,
+            detail.lng,
+            expected_state=ev_state,
+            raw_address=event.address,
+            resolved_address=detail.resolved_address,
+        ):
             continue
         held = out.get(event.request_id)
-        if held is None or (held[2] != SOURCE_EVENT and point[2] == SOURCE_EVENT):
-            out[event.request_id] = point
+        if held is None or (held.source != SOURCE_EVENT and detail.source == SOURCE_EVENT):
+            out[event.request_id] = detail
     return out
+
+
+def _event_positions(request_ids: list[int]) -> dict[int, tuple[float, float, str]]:
+    """``{request_id: (lat, lng, source)}`` from each request's events."""
+    return {
+        rid: (detail.lat, detail.lng, detail.source)
+        for rid, detail in _event_position_details(request_ids).items()
+    }
+
+
+def _request_state_code(row) -> str:
+    st = getattr(row, "state", None)
+    if st and getattr(st, "code", None):
+        return str(st.code).strip().upper()
+    loc = getattr(row, "location", None)
+    if loc and getattr(getattr(loc, "state", None), "code", None):
+        return str(loc.state.code).strip().upper()
+    ret = getattr(row, "retailer", None)
+    ret_loc = getattr(ret, "location", None) if ret else None
+    if ret_loc and getattr(getattr(ret_loc, "state", None), "code", None):
+        return str(ret_loc.state.code).strip().upper()
+    return ""
 
 
 def list_account_map_pins(
@@ -382,113 +633,297 @@ def list_account_map_pins(
     Visit counts and "planned" are per physical STORE (``store_key``), not per
     Retailer row: see :mod:`events.account_stores`.
     """
-    from events.account_stores import build_store_index
-    from events.map_points import SOURCE_GEOCODED, request_map_points
-    from events.store_labels import clean_store_label, is_date_only
-    from events.us_state_bounds import (
-        point_matches_address_state,
-        trusted_account_map_point,
-    )
+    from datetime import datetime as _dt
+    from datetime import timezone as _dt_tz
 
-    start = max(0, offset)
-    rows = list(
-        _account_map_pin_queryset(qs)
-        .select_related(
-            "status",
-            "retailer",
-            "retailer__location",
-            "retailer__location__state",
-            "location",
-            "state",
-        )
-        .order_by("-date", "-pk")[start : start + limit]
+    from events.account_stores import build_store_index
+    from events.map_points import (
+        SOURCE_GEOCODED,
+        is_lookup_worthy,
+        request_map_point_details,
     )
-    if not rows:
-        return []
-    stores = build_store_index(tenant_id)
-    # Accepted store-name aliases tidy the LABEL only ("HEB" shown as
-    # "H-E-B"). Which pin a request belongs to is still its place.
+    from events.market import parse_address_geo
     from events.retailer_aliases import (
         accepted_alias_map,
         accepted_alias_maps,
         resolve_store_name,
     )
+    from events.store_labels import clean_store_label, is_date_only
+    from events.us_state_bounds import (
+        point_matches_expected_state,
+        trusted_account_map_point,
+    )
+
+    start = max(0, offset)
+    eff_tenant = _infer_tenant_id(qs, tenant_id)
+    has_requestless = _placed_requestless_filed_events_qs(eff_tenant).exists()
+
+    stores = None
+    extra_events: list[tuple] = []
+    if has_requestless:
+        stores = build_store_index(eff_tenant)
+        extra_events = _extra_event_pin_candidates(
+            qs, tenant_id=eff_tenant, stores=stores
+        )
+
+    if not extra_events:
+        rows = list(
+            _account_map_pin_queryset(qs)
+            .select_related(
+                "status",
+                "retailer",
+                "retailer__location",
+                "retailer__location__state",
+                "location",
+                "location__state",
+                "state",
+            )
+            .order_by("-date", "-pk")[start : start + limit]
+        )
+        page_items: list[tuple[str, object]] = [("req", r) for r in rows]
+        if not page_items:
+            return []
+    else:
+        epoch = _dt(1970, 1, 1, tzinfo=_dt_tz.utc)
+
+        def _dt_key(val) -> _dt:
+            if val is None:
+                return epoch
+            if not isinstance(val, _dt):
+                return _dt(val.year, val.month, val.day, tzinfo=_dt_tz.utc)
+            if timezone.is_naive(val):
+                return timezone.make_aware(val, _dt_tz.utc)
+            return val
+
+        req_keys = list(
+            _account_map_pin_queryset(qs)
+            .order_by("-date", "-pk")
+            .values_list("pk", "date")
+        )
+        merged: list[tuple[tuple, str, object]] = [
+            ((_dt_key(r_date), 1, int(r_pk)), "req", int(r_pk))
+            for r_pk, r_date in req_keys
+        ]
+        for item in extra_events:
+            ev = item[0]
+            merged.append(
+                ((_dt_key(ev.date or ev.start_time), 0, int(ev.pk)), "ev", item)
+            )
+        merged.sort(key=lambda t: t[0], reverse=True)
+        sliced = merged[start : start + limit]
+        if not sliced:
+            return []
+        req_ids_needed = [val for _sk, kind, val in sliced if kind == "req"]
+        req_by_id = (
+            {
+                r.pk: r
+                for r in _account_map_pin_queryset(qs)
+                .filter(pk__in=req_ids_needed)
+                .select_related(
+                    "status",
+                    "retailer",
+                    "retailer__location",
+                    "retailer__location__state",
+                    "location",
+                    "location__state",
+                    "state",
+                )
+            }
+            if req_ids_needed
+            else {}
+        )
+        page_items = []
+        for _sk, kind, val in sliced:
+            if kind == "req":
+                req_obj = req_by_id.get(val)
+                if req_obj is not None:
+                    page_items.append(("req", req_obj))
+            else:
+                page_items.append(("ev", val))
+        rows = [obj for kind, obj in page_items if kind == "req"]
+
+    if stores is None:
+        stores = build_store_index(eff_tenant)
 
     alias_maps = (
-        {tenant_id: accepted_alias_map(tenant_id)}
-        if tenant_id is not None
+        {eff_tenant: accepted_alias_map(eff_tenant)}
+        if eff_tenant is not None
         else accepted_alias_maps()
     )
-    from_events = _event_positions(
-        [row.pk for row in rows if trusted_account_map_point(row) is None]
-    )
-    from_request_address = request_map_points(
-        [
-            row
-            for row in rows
-            if trusted_account_map_point(row) is None and row.pk not in from_events
-        ]
+    unplaced_rows = [
+        row
+        for row in rows
+        if trusted_account_map_point(row, state_code=_request_state_code(row)) is None
+    ]
+    from_events = _event_position_details([row.pk for row in unplaced_rows])
+    from_request_address = request_map_point_details(
+        [row for row in unplaced_rows if row.pk not in from_events]
     )
     pins: list[AccountMapPinData] = []
-    for row in rows:
-        own = trusted_account_map_point(row)
-        if own is not None:
-            lat, lng, source = own[0], own[1], LOCATION_REQUEST
-        elif row.pk in from_events:
-            lat, lng, source = from_events[row.pk]
-        elif row.pk in from_request_address and point_matches_address_state(
-            from_request_address[row.pk][0],
-            from_request_address[row.pk][1],
-            row.address,
-        ):
-            lat, lng = from_request_address[row.pk]
-            source = SOURCE_GEOCODED
-        else:
-            continue
-        if not is_plottable_lat_lng(lat, lng):
-            continue
-        status = row.status
-        slug = ((status.slug or status.name) if status else "") or ""
-        retailer = row.retailer
-        loc = (retailer.location if retailer else None) or row.location
-        state = (loc.state if loc else None) or row.state
-        aliases = alias_maps.get(row.tenant_id)
-        # Request names are usually "<store> · <date>"; a date is not a
-        # store, and it put one retailer-menu entry per visit on the map.
-        retailer_label = clean_store_label(
-            (resolve_store_name(retailer.name, aliases) if retailer else "") or ""
-        )
-        if is_date_only(retailer_label):
-            retailer_label = ""
-        request_label = clean_store_label(row.name)
-        if is_date_only(request_label):
-            request_label = ""
-        street = (row.address or "").split(",")[0].strip()
-        name = retailer_label or request_label or street or "—"
-        store_key = stores.store_for_request(row.pk)
-        visit_count = stores.visit_count(store_key)
-        pins.append(
-            AccountMapPinData(
-                id=to_base64("Request", row.pk),
-                name=name,
-                address=row.address or "",
-                lat=lat,
-                lng=lng,
-                status_slug=slug.lower(),
-                date=_serialize_dt(row.date, offset_minutes=0),
-                retailer_name=retailer_label,
-                location_name=(loc.name if loc else None) or "",
-                state_code=(state.code if state else None) or "",
-                coverage_class=coverage_class_for(visit_count),
-                visit_count=visit_count,
-                planned=stores.is_planned(store_key),
-                store_key=store_key,
-                location_source=source,
-                last_visit_date=_serialize_dt(
-                    stores.last_visit(store_key), offset_minutes=0
-                ),
+    for kind, obj in page_items:
+        if kind == "req":
+            row = obj
+            req_state = _request_state_code(row)
+            own = trusted_account_map_point(row, state_code=req_state)
+            resolved_name = ""
+            resolved_address = ""
+            if own is not None:
+                lat, lng, source = own[0], own[1], LOCATION_REQUEST
+            elif row.pk in from_events:
+                ev_detail = from_events[row.pk]
+                lat, lng, source = ev_detail.lat, ev_detail.lng, ev_detail.source
+                resolved_name = ev_detail.resolved_name
+                resolved_address = ev_detail.resolved_address
+            elif row.pk in from_request_address:
+                rmp = from_request_address[row.pk]
+                if point_matches_expected_state(
+                    rmp.lat,
+                    rmp.lng,
+                    expected_state=req_state,
+                    raw_address=row.address,
+                    resolved_address=rmp.resolved_address,
+                ):
+                    lat, lng = rmp.lat, rmp.lng
+                    source = SOURCE_GEOCODED
+                    resolved_name = rmp.resolved_name
+                    resolved_address = rmp.resolved_address
+                else:
+                    continue
+            else:
+                continue
+            if not is_plottable_lat_lng(lat, lng):
+                continue
+            status = row.status
+            slug = ((status.slug or status.name) if status else "") or ""
+            retailer = row.retailer
+            loc = (retailer.location if retailer else None) or row.location
+            state = (loc.state if loc else None) or row.state
+            aliases = alias_maps.get(row.tenant_id)
+            retailer_label = clean_store_label(
+                (resolve_store_name(retailer.name, aliases) if retailer else "") or ""
             )
-        )
+            if is_date_only(retailer_label):
+                retailer_label = ""
+            request_label = clean_store_label(row.name)
+            if is_date_only(request_label):
+                request_label = ""
+            res_label = clean_store_label(resolved_name)
+            if is_date_only(res_label):
+                res_label = ""
+            effective_address = (
+                (row.address or "").strip()
+                if is_lookup_worthy(row.address)
+                else (resolved_address or row.address or "").strip()
+            )
+            street = effective_address.split(",")[0].strip()
+            if retailer_label:
+                name = retailer_label
+            elif request_label and request_label.casefold() not in _GENERIC_PIN_LABELS:
+                name = request_label
+            elif res_label:
+                name = res_label
+            elif request_label:
+                name = request_label
+            else:
+                name = street or "—"
+            geo = parse_address_geo(effective_address) if effective_address else None
+            location_name = (
+                (loc.name if loc else None) or (geo.city if geo else "") or ""
+            )
+            state_code = (
+                (state.code if state else None) or (geo.state_code if geo else "") or ""
+            )
+            store_key = stores.store_for_request(row.pk)
+            visit_count = stores.visit_count(store_key)
+            pins.append(
+                AccountMapPinData(
+                    id=to_base64("Request", row.pk),
+                    name=name,
+                    address=effective_address,
+                    lat=lat,
+                    lng=lng,
+                    status_slug=slug.lower(),
+                    date=_serialize_dt(row.date, offset_minutes=0),
+                    retailer_name=retailer_label,
+                    location_name=location_name,
+                    state_code=state_code.upper(),
+                    coverage_class=coverage_class_for(visit_count),
+                    visit_count=visit_count,
+                    planned=stores.is_planned(store_key),
+                    store_key=store_key,
+                    location_source=source,
+                    last_visit_date=_serialize_dt(
+                        stores.last_visit(store_key), offset_minutes=0
+                    ),
+                )
+            )
+        else:
+            ev, skey, lat, lng, source, resolved_name, resolved_address, (r_name, r_loc, r_st) = obj
+            retailer = ev.retailer
+            loc = (retailer.location if retailer else None) or ev.location
+            state = (loc.state if loc else None) or ev.state
+            aliases = alias_maps.get(ev.tenant_id)
+            raw_ret_name = r_name or (retailer.name if retailer else "") or ""
+            retailer_label = clean_store_label(
+                resolve_store_name(raw_ret_name, aliases) if raw_ret_name else ""
+            )
+            if is_date_only(retailer_label):
+                retailer_label = ""
+            res_label = clean_store_label(
+                resolve_store_name(resolved_name, aliases) if resolved_name else ""
+            )
+            if is_date_only(res_label):
+                res_label = ""
+            ev_label = clean_store_label(ev.name)
+            if is_date_only(ev_label):
+                ev_label = ""
+            effective_address = (
+                (ev.address or "").strip()
+                if is_lookup_worthy(ev.address)
+                else (resolved_address or ev.address or "").strip()
+            )
+            street = effective_address.split(",")[0].strip()
+            if retailer_label:
+                name = retailer_label
+            elif res_label:
+                name = res_label
+            elif ev_label and ev_label.casefold() not in _GENERIC_PIN_LABELS:
+                name = ev_label
+            else:
+                name = ev_label or street or "—"
+            geo = parse_address_geo(effective_address) if effective_address else None
+            location_name = (
+                (loc.name if loc else None) or r_loc or (geo.city if geo else "") or ""
+            )
+            state_code = (
+                (state.code if state else None)
+                or r_st
+                or (geo.state_code if geo else "")
+                or ""
+            )
+            visit_count = stores.visit_count(skey)
+            pins.append(
+                AccountMapPinData(
+                    id=to_base64("Event", ev.pk),
+                    name=name,
+                    address=effective_address,
+                    lat=lat,
+                    lng=lng,
+                    status_slug="completed",
+                    date=_serialize_dt(ev.date or ev.start_time, offset_minutes=0),
+                    retailer_name=retailer_label or res_label,
+                    location_name=location_name,
+                    state_code=state_code.upper(),
+                    coverage_class=coverage_class_for(visit_count),
+                    visit_count=visit_count,
+                    planned=stores.is_planned(skey),
+                    store_key=skey,
+                    location_source=source,
+                    last_visit_date=_serialize_dt(
+                        stores.last_visit(skey), offset_minutes=0
+                    ),
+                )
+            )
     return pins
 
 

@@ -105,6 +105,18 @@ def run_finalize_recap(recap_id: int) -> bool:
                 exc_info=True,
             )
 
+        if event_id:
+            try:
+                from events.recap_store_geocoder import resolve_event_store_location
+
+                resolve_event_store_location(int(event_id))
+            except Exception:  # noqa: BLE001 — best-effort enrichment never fails finalize
+                logger.warning(
+                    "checkin recap: store resolution skipped id=%s",
+                    recap_id,
+                    exc_info=True,
+                )
+
         if errors:
             logger.error(
                 "%s recap_id=%s steps=%s",

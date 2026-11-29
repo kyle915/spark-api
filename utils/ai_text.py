@@ -32,6 +32,7 @@ from __future__ import annotations
 import base64
 import json
 import time
+from collections.abc import Sequence
 from typing import Callable, TypeVar
 
 from django.conf import settings
@@ -300,6 +301,7 @@ def generate_json(
     max_tokens: int = 2000,
     small: bool = False,
     timeout: float | None = None,
+    models: Sequence[str] | None = None,
 ) -> dict | None:
     """Generate a strict-JSON object matching ``schema`` (structured outputs).
 
@@ -369,6 +371,20 @@ def generate_json(
         return parsed
 
     try:
+        if models is not None:
+            candidates: list[str] = []
+            seen_models: set[str] = set()
+            for m in models:
+                clean_m = (m or "").strip()
+                if clean_m and clean_m not in seen_models:
+                    seen_models.add(clean_m)
+                    candidates.append(clean_m)
+            for candidate in candidates:
+                try:
+                    return _ask(candidate)
+                except Exception:
+                    continue
+            return None
         return _with_model_fallback(_ask, small=small)
     except Exception:
         # ANY mid-flight failure (HTTP/model error incl. a model that rejects

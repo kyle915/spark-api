@@ -48,10 +48,10 @@ from graphql import GraphQLError
 
 from events import geocoding
 from events.account_list import AccountListEntryInput
-from events.map_points import address_hash, event_map_points, is_lookup_worthy, normalise_address
+from events.map_points import event_map_point_details, normalise_address
 from events.market import parse_address_geo
 from events.staffing_board import _accessible_tenants
-from events.us_state_bounds import point_matches_address_state, trusted_account_map_point
+from events.us_state_bounds import point_matches_expected_state, trusted_account_map_point
 from events.us_states import US_STATE_CODES, US_STATE_NAME_TO_CODE
 from utils.ai_text import (
     OPENAI_CHAT_COMPLETIONS_URL,
@@ -212,130 +212,266 @@ class AccountMapRepairResult:
 def repair_account_map_pins_sync(
     tenant_id: int | None, limit: int = _REPAIR_BATCH_MAX
 ) -> AccountMapRepairResult:
-    """Geocode up to ``limit`` unplaced or cross-state mismatched requests."""
-    from events.models import AccountListEntry, Event, EventMapPoint, Request, RequestMapPoint
+    """Geocode up to ``limit`` unplaced or cross-state mismatched requests and
+    request-less filed-recap events."""
+    from django.db.models import Exists, OuterRef
+
+    from events.models import Event, EventMapPoint, Request, RequestMapPoint
+    from events.recap_store_geocoder import (
+        gather_event_store_contexts,
+        gather_request_store_context,
+        load_known_store_answers,
+        resolve_store_context,
+        save_event_map_point,
+        save_request_map_point,
+    )
+    from recaps.filed import custom_filed_q, legacy_filed_q
+    from recaps.models import CustomRecap, Recap
 
     limit = max(1, min(int(limit or _REPAIR_BATCH_MAX), _REPAIR_BATCH_MAX))
     qs = (
         Request.objects.filter(deleted_at__isnull=True)
-        .only("id", "tenant_id", "address", "coordinates")
+        .select_related(
+            "retailer",
+            "retailer__location",
+            "retailer__location__state",
+            "location",
+            "location__state",
+            "state",
+        )
+        .only(
+            "id",
+            "tenant_id",
+            "name",
+            "address",
+            "coordinates",
+            "retailer_id",
+            "retailer_name",
+            "retailer_address",
+            "retailer__name",
+            "retailer__location__name",
+            "retailer__location__state__code",
+            "retailer__location__state__name",
+            "location__name",
+            "location__state__code",
+            "location__state__name",
+            "state__code",
+            "state__name",
+        )
         .order_by("-date", "-id")
     )
     if tenant_id is not None:
         qs = qs.filter(tenant_id=tenant_id)
+    def _obj_state_code(obj) -> str:
+        loc = getattr(obj, "location", None)
+        ret_loc = getattr(getattr(obj, "retailer", None), "location", None)
+        st = (
+            getattr(obj, "state", None)
+            or getattr(loc, "state", None)
+            or getattr(ret_loc, "state", None)
+        )
+        return (getattr(st, "code", None) or "").strip().upper()
+
     requests_list = list(qs[:2500])
-    unplaced = [r for r in requests_list if trusted_account_map_point(r) is None]
-    if not unplaced:
-        return AccountMapRepairResult(
-            repaired=0, not_found=0, remaining=0, lookup_available=True
-        )
+    unplaced_reqs = [
+        r
+        for r in requests_list
+        if trusted_account_map_point(r, state_code=_obj_state_code(r)) is None
+    ]
 
-    events = list(
-        Event.objects.filter(request_id__in=[r.pk for r in unplaced]).only(
-            "id", "request_id", "coordinates", "address"
-        )
-    )
-    ev_points = event_map_points(events)
-    placed_by_event = {
-        ev.request_id
-        for ev in events
-        if ev.id in ev_points
-        and point_matches_address_state(
-            ev_points[ev.id][0], ev_points[ev.id][1], ev.address
-        )
-    }
-    stored = {
-        row.request_id: row
-        for row in RequestMapPoint.objects.filter(
-            request_id__in=[r.pk for r in unplaced]
-        )
-    }
-
-    todo: list[tuple[object, str]] = []
-    for req in unplaced:
-        if req.pk in placed_by_event:
-            continue
-        if not is_lookup_worthy(req.address):
-            continue
-        digest = address_hash(req.address)
-        row = stored.get(req.pk)
-        if (
-            row is not None
-            and row.address_hash == digest
-            and (
-                row.status != RequestMapPoint.STATUS_OK
-                or point_matches_address_state(row.lat, row.lng, req.address)
+    todo: list[tuple[str, object, object]] = []
+    if unplaced_reqs:
+        req_states = {r.pk: _obj_state_code(r) for r in unplaced_reqs}
+        req_events = list(
+            Event.objects.filter(request_id__in=[r.pk for r in unplaced_reqs])
+            .select_related("state", "location__state")
+            .only(
+                "id",
+                "request_id",
+                "coordinates",
+                "address",
+                "state__code",
+                "location__state__code",
             )
-        ):
-            continue
-        todo.append((req, digest))
+        )
+        ev_details = event_map_point_details(req_events)
+        placed_by_event = {
+            ev.request_id
+            for ev in req_events
+            if ev.id in ev_details
+            and point_matches_expected_state(
+                ev_details[ev.id].lat,
+                ev_details[ev.id].lng,
+                expected_state=(
+                    getattr(getattr(ev, "state", None), "code", None)
+                    or getattr(
+                        getattr(getattr(ev, "location", None), "state", None),
+                        "code",
+                        None,
+                    )
+                    or req_states.get(ev.request_id, "")
+                ),
+                raw_address=ev.address,
+                resolved_address=ev_details[ev.id].resolved_address,
+            )
+        }
+        stored_req = {
+            row.request_id: row
+            for row in RequestMapPoint.objects.filter(
+                request_id__in=[r.pk for r in unplaced_reqs]
+            )
+        }
+        for req in unplaced_reqs:
+            if req.pk in placed_by_event:
+                continue
+            ctx = gather_request_store_context(req)
+            if not ctx.has_place_signal:
+                continue
+            row = stored_req.get(req.pk)
+            if (
+                row is not None
+                and row.address_hash == ctx.digest
+                and (
+                    row.status != RequestMapPoint.STATUS_OK
+                    or point_matches_expected_state(
+                        row.lat,
+                        row.lng,
+                        expected_state=ctx.state_code,
+                        raw_address=ctx.raw_address,
+                        resolved_address=row.resolved_address,
+                    )
+                )
+            ):
+                continue
+            todo.append(("req", req, ctx))
+
+    has_filed = Exists(
+        Recap.objects.filter(
+            event_id=OuterRef("pk"), archived_at__isnull=True
+        ).filter(legacy_filed_q())
+    ) | Exists(
+        CustomRecap.objects.filter(
+            event_id=OuterRef("pk"), archived_at__isnull=True
+        ).filter(custom_filed_q())
+    )
+    ev_qs = (
+        Event.objects.filter(request_id__isnull=True)
+        .exclude(co_activation_host__request__deleted_at__isnull=False)
+        .filter(has_filed)
+        .select_related(
+            "retailer",
+            "retailer__location",
+            "retailer__location__state",
+            "location",
+            "location__state",
+            "state",
+        )
+        .only(
+            "id",
+            "tenant_id",
+            "name",
+            "address",
+            "coordinates",
+            "date",
+            "retailer_id",
+            "retailer__name",
+            "retailer__location__name",
+            "retailer__location__state__code",
+            "retailer__location__state__name",
+            "location__name",
+            "location__state__code",
+            "location__state__name",
+            "state__code",
+            "state__name",
+        )
+        .order_by("-date", "-id")
+    )
+    if tenant_id is not None:
+        ev_qs = ev_qs.filter(tenant_id=tenant_id)
+    unplaced_evs = [
+        ev
+        for ev in ev_qs[:1000]
+        if trusted_account_map_point(ev, state_code=_obj_state_code(ev)) is None
+    ]
+    if unplaced_evs:
+        stored_ev = {
+            row.event_id: row
+            for row in EventMapPoint.objects.filter(
+                event_id__in=[ev.pk for ev in unplaced_evs]
+            )
+        }
+        ev_contexts = gather_event_store_contexts(unplaced_evs)
+        for ev in unplaced_evs:
+            ctx = ev_contexts[int(ev.pk)]
+            if not ctx.has_place_signal:
+                continue
+            row = stored_ev.get(ev.pk)
+            if (
+                row is not None
+                and row.address_hash == ctx.digest
+                and (
+                    row.status != EventMapPoint.STATUS_OK
+                    or point_matches_expected_state(
+                        row.lat,
+                        row.lng,
+                        expected_state=ctx.state_code,
+                        raw_address=ctx.raw_address,
+                        resolved_address=row.resolved_address,
+                    )
+                )
+            ):
+                continue
+            todo.append(("ev", ev, ctx))
 
     if not todo:
         return AccountMapRepairResult(
             repaired=0, not_found=0, remaining=0, lookup_available=True
         )
 
-    digests = {d for _, d in todo}
-    known: dict[str, tuple[str, float | None, float | None]] = {}
-    for model in (EventMapPoint, RequestMapPoint):
-        for row in model.objects.filter(address_hash__in=digests).order_by("updated_at"):
-            if row.status == model.STATUS_OK and geocoding.valid_lat_lng(row.lat, row.lng):
-                known[row.address_hash] = (model.STATUS_OK, float(row.lat), float(row.lng))
-    for h, lat, lng in AccountListEntry.objects.filter(
-        address_hash__in=digests,
-        position_status__in=(
-            AccountListEntry.POSITION_OK,
-            AccountListEntry.POSITION_PROVIDED,
-        ),
-    ).values_list("address_hash", "lat", "lng"):
-        if geocoding.valid_lat_lng(lat, lng):
-            known[h] = ("ok", float(lat), float(lng))
+    known = load_known_store_answers(ctx.digest for _kind, _obj, ctx in todo)
 
-    repaired = not_found = failures = lookups = 0
+    repaired = not_found = failures = lookups = processed = 0
     lookup_available = True
     started = time.monotonic()
 
-    def _save(req_obj, digest_val: str, status_val: str, lat_val, lng_val) -> None:
-        RequestMapPoint.objects.update_or_create(
-            request_id=req_obj.pk,
-            defaults={
-                "lat": lat_val,
-                "lng": lng_val,
-                "source": RequestMapPoint.SOURCE_GEOCODED,
-                "address_hash": digest_val,
-                "status": status_val,
-            },
-        )
-
-    processed = 0
-    for req, digest in todo:
+    for kind, obj, ctx in todo:
         if time.monotonic() - started > _REPAIR_BUDGET_SECONDS:
             break
-        if digest in known:
-            st, k_lat, k_lng = known[digest]
-            if st == "ok" and point_matches_address_state(k_lat, k_lng, req.address):
-                _save(req, digest, RequestMapPoint.STATUS_OK, k_lat, k_lng)
-                repaired += 1
-                processed += 1
-                continue
-        if lookups >= limit:
+        in_known = ctx.digest in known
+        if not in_known and lookups >= limit:
             continue
-        lookups += 1
-        outcome, point, _detail = geocoding.lookup_address(req.address)
-        if outcome == geocoding.OK and point is not None:
+        res = resolve_store_context(
+            ctx, known=known, lookup_fn=geocoding.lookup_address
+        )
+        if not res.used_cache:
+            lookups += 1
+        if res.outcome == geocoding.OK and res.point is not None:
             failures = 0
-            _save(req, digest, RequestMapPoint.STATUS_OK, point[0], point[1])
-            known[digest] = ("ok", point[0], point[1])
+            if kind == "req":
+                save_request_map_point(int(obj.pk), ctx.digest, res)
+            else:
+                save_event_map_point(int(obj.pk), ctx.digest, res)
+            known[ctx.digest] = (
+                "ok",
+                res.point[0],
+                res.point[1],
+                res.resolved_name,
+                res.resolved_address,
+            )
             repaired += 1
             processed += 1
-        elif outcome == geocoding.NOT_FOUND:
+        elif res.outcome == geocoding.NOT_FOUND:
             failures = 0
-            _save(req, digest, RequestMapPoint.STATUS_NOT_FOUND, None, None)
+            if kind == "req":
+                save_request_map_point(int(obj.pk), ctx.digest, res)
+            else:
+                save_event_map_point(int(obj.pk), ctx.digest, res)
+            known[ctx.digest] = ("not_found", None, None, "", "")
             not_found += 1
             processed += 1
         else:
             failures += 1
-            if outcome == geocoding.NO_KEY or failures >= 3:
+            if res.outcome == geocoding.NO_KEY or failures >= 3:
                 lookup_available = False
                 break
 

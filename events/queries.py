@@ -2080,7 +2080,12 @@ class RequestQueries:
     ) -> int:
         """Plottable-candidate pin rows for this tenant, before the page cap."""
         qs = await _scoped_requests(info, tenant_id)
-        return await sync_to_async(admin_payloads.count_account_map_pins)(qs)
+        resolved_tenant_id = await RequestQueriesService().resolve_tenant_id(
+            info, tenant_id=tenant_id
+        )
+        return await sync_to_async(admin_payloads.count_account_map_pins)(
+            qs, tenant_id=resolved_tenant_id
+        )
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def account_map_coverage(

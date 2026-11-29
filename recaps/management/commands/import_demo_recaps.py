@@ -603,6 +603,13 @@ class Command(BaseCommand):
                         request_uuid=str(req.uuid),
                     )
 
+            try:
+                from events.recap_store_geocoder import schedule_event_store_resolution
+
+                schedule_event_store_resolution(getattr(event, "id", None))
+            except Exception:  # noqa: BLE001
+                pass
+
             results.append(row_res)
             w(
                 self.style.SUCCESS(

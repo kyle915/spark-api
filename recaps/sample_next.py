@@ -154,6 +154,7 @@ def _visited_stores(tenant_id: int, index, today: date) -> dict[str, dict]:
             retailer_id=retailer_id or request_retailer_id,
             address=address,
             coordinates=coordinates,
+            event_id=r["event_id"],
         )
         if key in stores:
             stores[key]["recaps"] += 1

@@ -274,7 +274,8 @@ def test_recap_status_is_not_an_events_filter():
 
 def test_a_store_key_has_one_shape():
     assert valid_key(" s42 ") == "s42"
-    for bad in ("42", "s", "s4x", "s1 OR 1=1", "", None, "S42"):
+    assert valid_key(" e42 ") == "e42"
+    for bad in ("42", "s", "e", "s4x", "e4x", "s1 OR 1=1", "e1 OR 1=1", "", None, "S42", "E42"):
         assert valid_key(bad) is None
 
 

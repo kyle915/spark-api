@@ -42,3 +42,29 @@ def test_no_small_model_set_means_everything_uses_the_main_one():
     with patch("utils.ai_text._post_json", return_value=_reply('{"a": 1}')) as post:
         ai_text.generate_json("s", "u", schema={"type": "object"}, small=True)
     assert post.call_args.args[1]["model"] == "gpt-6.1-terra"
+
+
+@override_settings(OPENAI_API_KEY="test-key")
+def test_generate_json_with_explicit_models_walks_flagship_chain_without_mini():
+    calls: list[str] = []
+
+    def fake_post(url, payload, headers, timeout=30.0):
+        calls.append(payload["model"])
+        assert "temperature" not in payload
+        assert payload["max_completion_tokens"] >= ai_text._MIN_COMPLETION_TOKENS
+        if payload["model"] in ("gpt-6.1-terra", "gpt-5.4"):
+            raise ai_text.AiUnavailable("model unavailable")
+        return _reply('{"ok": true}')
+
+    with patch("utils.ai_text._post_json", side_effect=fake_post):
+        out = ai_text.generate_json(
+            "s",
+            "u",
+            schema={"type": "object"},
+            max_tokens=500,
+            models=("gpt-6.1-terra", "gpt-5.4", "gpt-4.1", "gpt-4o"),
+        )
+    assert out == {"ok": True}
+    assert calls == ["gpt-6.1-terra", "gpt-5.4", "gpt-4.1"]
+    assert "gpt-5-mini" not in calls
+    assert "gpt-4o-mini" not in calls

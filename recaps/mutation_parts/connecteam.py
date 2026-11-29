@@ -332,6 +332,15 @@ async def execute_connecteam_import_from_bytes(
             input_obj=input_obj,
         )
 
+    try:
+        from events.recap_store_geocoder import schedule_event_store_resolution
+
+        await sync_to_async(schedule_event_store_resolution, thread_sensitive=True)(
+            getattr(recap, "event_id", None) or getattr(event, "id", None)
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
     matched = sum(1 for mr in match_results if mr.field_id and mr.pdf_value)
     unmatched = sum(1 for mr in match_results if not mr.field_id)
     stats = [

@@ -126,16 +126,33 @@ def resolve_non_request_store(tenant_id: int, raw_key: str) -> dict | None:
     return None
 def _store_coordinates_for_key(tenant_id: int, places, store_key: str):
     req_ids = places.requests_of(store_key)
-    if not req_ids:
-        return None
-    for coords in (
-        Request.objects.filter(tenant_id=tenant_id, pk__in=req_ids)
-        .values_list("coordinates", flat=True)
-        .order_by("pk")
-    ):
-        pt = _point(coords)
-        if pt is not None:
-            return pt
+    if req_ids:
+        for coords in (
+            Request.objects.filter(tenant_id=tenant_id, pk__in=req_ids)
+            .values_list("coordinates", flat=True)
+            .order_by("pk")
+        ):
+            pt = _point(coords)
+            if pt is not None:
+                return pt
+    ev_ids = places.events_of(store_key)
+    if ev_ids:
+        from events.map_points import event_map_points
+        from events.models import Event
+
+        events = list(
+            Event.objects.filter(tenant_id=tenant_id, pk__in=ev_ids)
+            .only("id", "address", "coordinates")
+            .order_by("pk")
+        )
+        for ev in events:
+            pt = _point(ev.coordinates)
+            if pt is not None:
+                return pt
+        pts = event_map_points(events)
+        for ev in events:
+            if ev.pk in pts:
+                return [float(pts[ev.pk][0]), float(pts[ev.pk][1])]
     return None
 
 

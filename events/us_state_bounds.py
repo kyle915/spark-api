@@ -17,8 +17,17 @@ trip false positives, while wrong-state chain collisions are caught every time.
 
 from __future__ import annotations
 
+import re
+
 from events.geocoding import in_service_area
 from events.market import parse_address_geo
+from events.us_states import US_STATE_NAME_TO_CODE
+
+_NON_US_ADDR_RE = re.compile(
+    r"(?:,\s*(?:canada|mexico|uk|united kingdom|england)\s*$"
+    r"|\b[ABCEGHJ-NPRSTVXY]\d[ABCEGHJ-NPRSTV-Z]\s*\d[ABCEGHJ-NPRSTV-Z]\d\b)",
+    re.IGNORECASE,
+)
 
 # ~0.30 deg (~20 miles) pad around each state's geographic extremes so border
 # suburbs / street-side geocodes right across a state line never false-fail.
@@ -83,13 +92,23 @@ US_STATE_BBOX: dict[str, tuple[float, float, float, float]] = {
 }
 
 
+def _normalize_us_state(state_code: str | None) -> str:
+    raw = (state_code or "").strip()
+    if not raw:
+        return ""
+    up = raw.upper()
+    if up in US_STATE_BBOX:
+        return up
+    return US_STATE_NAME_TO_CODE.get(raw.lower(), "")
+
+
 def in_state_bounds(lat: float, lng: float, state_code: str | None) -> bool:
     """True when ``(lat, lng)`` sits inside ``state_code``'s padded box.
 
     Unknown / empty state codes return True so international or unparsed test
     addresses ("2 Done St") are not rejected.
     """
-    code = (state_code or "").strip().upper()
+    code = _normalize_us_state(state_code) or (state_code or "").strip().upper()
     if not code:
         return True
     bbox = US_STATE_BBOX.get(code)
@@ -125,9 +144,57 @@ def point_matches_address_state(
     return in_state_bounds(float(lat), float(lng), code)
 
 
-def trusted_account_map_point(obj) -> tuple[float, float] | None:
+def point_matches_expected_state(
+    lat,
+    lng,
+    *,
+    expected_state: str | None = None,
+    raw_address: str | None = None,
+    resolved_address: str | None = None,
+    require_resolved_state: bool = False,
+) -> bool:
+    """True when ``(lat, lng)`` is in North America AND agrees with Spark's
+    expected US state (``expected_state`` or state parsed from ``raw_address``).
+
+    Unlike :func:`point_matches_address_state`, ``resolved_address`` can NEVER
+    override ``expected_state`` or ``raw_address``. When Spark has an expected
+    state:
+    - ``(lat, lng)`` must fall inside that state's padded bounding box;
+    - if ``resolved_address`` parses to a US state, it must equal Spark's state;
+    - if ``resolved_address`` lacks a parsed US state, it is rejected when
+      ``require_resolved_state=True`` (e.g. Google Places ``formattedAddress``
+      for ``Vancouver, BC, Canada`` or ``Tijuana, Mexico``) or when it
+      contains non-US country/postal markers.
+    """
+    if not in_service_area(lat, lng):
+        return False
+    exp = _normalize_us_state(expected_state)
+    raw_parsed = parse_address_geo(raw_address).state_code if raw_address else None
+    spark_state = exp or raw_parsed or ""
+    res_clean = " ".join(str(resolved_address or "").split())
+    res_parsed = parse_address_geo(res_clean).state_code if res_clean else None
+
+    if spark_state:
+        if not in_state_bounds(float(lat), float(lng), spark_state):
+            return False
+        if res_clean:
+            if res_parsed:
+                if res_parsed != spark_state:
+                    return False
+            elif require_resolved_state or _NON_US_ADDR_RE.search(res_clean):
+                return False
+        return True
+
+    if res_parsed:
+        return in_state_bounds(float(lat), float(lng), res_parsed)
+    return True
+
+
+def trusted_account_map_point(
+    obj, *, state_code: str | None = None
+) -> tuple[float, float] | None:
     """``(lat, lng)`` from ``obj.coordinates`` ONLY when it lies in North
-    America AND matches ``obj.address``'s US state (if ``obj.address`` has one).
+    America AND matches ``state_code`` / ``obj.address``'s US state (if known).
 
     Used exclusively by the Account Map so poisoned cross-state coordinates
     (e.g. a Wisconsin store stamped with Minot, ND coordinates from venue
@@ -138,6 +205,11 @@ def trusted_account_map_point(obj) -> tuple[float, float] | None:
     if not coords or not isinstance(coords, (list, tuple)) or len(coords) < 2:
         return None
     address = getattr(obj, "address", None)
-    if not point_matches_address_state(coords[0], coords[1], address):
+    if not point_matches_expected_state(
+        coords[0],
+        coords[1],
+        expected_state=state_code,
+        raw_address=address,
+    ):
         return None
     return float(coords[0]), float(coords[1])

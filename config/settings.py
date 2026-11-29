@@ -719,6 +719,10 @@ OPENAI_MODEL = env("OPENAI_MODEL", default="gpt-6.1-terra")
 # checks) run many times and need no long reasoning, so they use a smaller
 # model. Set to "" to run everything on OPENAI_MODEL.
 OPENAI_MODEL_SMALL = env("OPENAI_MODEL_SMALL", default="gpt-5-mini")
+# Flagship model override for recap store-name/address normalization
+# (events/recap_store_geocoder.py); empty falls through OPENAI_MODEL ->
+# gpt-5.4 -> gpt-4.1 -> gpt-4o.
+OPENAI_STORE_GEOCODE_MODEL = env("OPENAI_STORE_GEOCODE_MODEL", default="")
 # Speech-to-text for the check-in voice recap. Falls back to whisper-1 when
 # this id is not available on the account.
 OPENAI_TRANSCRIBE_MODEL = env("OPENAI_TRANSCRIBE_MODEL", default="gpt-4o-transcribe")
