@@ -338,10 +338,13 @@ def _event_positions(request_ids: list[int]) -> dict[int, tuple[float, float, st
     """``{request_id: (lat, lng, source)}`` from each request's events.
 
     An event's own coordinates win over a looked-up point; among equals the
-    oldest event wins, so a pin does not move between loads. Two queries for
-    the whole page.
+    oldest event wins, so a pin does not move between loads. Cross-state
+    mismatched coordinates are ignored so poisoned venue-autocomplete points
+    cannot pull an Account Map pin into another state. Two queries for the
+    whole page.
     """
     from events.map_points import SOURCE_EVENT, event_map_points
+    from events.us_state_bounds import point_matches_address_state
 
     if not request_ids:
         return {}
@@ -355,6 +358,8 @@ def _event_positions(request_ids: list[int]) -> dict[int, tuple[float, float, st
     for event in events:
         point = points.get(event.id)
         if point is None:
+            continue
+        if not point_matches_address_state(point[0], point[1], event.address):
             continue
         held = out.get(event.request_id)
         if held is None or (held[2] != SOURCE_EVENT and point[2] == SOURCE_EVENT):
@@ -378,8 +383,12 @@ def list_account_map_pins(
     Retailer row: see :mod:`events.account_stores`.
     """
     from events.account_stores import build_store_index
-    from events.map_points import own_point
+    from events.map_points import SOURCE_GEOCODED, request_map_points
     from events.store_labels import clean_store_label, is_date_only
+    from events.us_state_bounds import (
+        point_matches_address_state,
+        trusted_account_map_point,
+    )
 
     start = max(0, offset)
     rows = list(
@@ -411,21 +420,27 @@ def list_account_map_pins(
         else accepted_alias_maps()
     )
     from_events = _event_positions(
-        [row.pk for row in rows if own_point(row) is None]
+        [row.pk for row in rows if trusted_account_map_point(row) is None]
     )
-    from events.map_points import SOURCE_GEOCODED, request_map_points
-
     from_request_address = request_map_points(
-        [row for row in rows if own_point(row) is None and row.pk not in from_events]
+        [
+            row
+            for row in rows
+            if trusted_account_map_point(row) is None and row.pk not in from_events
+        ]
     )
     pins: list[AccountMapPinData] = []
     for row in rows:
-        own = own_point(row)
+        own = trusted_account_map_point(row)
         if own is not None:
             lat, lng, source = own[0], own[1], LOCATION_REQUEST
         elif row.pk in from_events:
             lat, lng, source = from_events[row.pk]
-        elif row.pk in from_request_address:
+        elif row.pk in from_request_address and point_matches_address_state(
+            from_request_address[row.pk][0],
+            from_request_address[row.pk][1],
+            row.address,
+        ):
             lat, lng = from_request_address[row.pk]
             source = SOURCE_GEOCODED
         else:

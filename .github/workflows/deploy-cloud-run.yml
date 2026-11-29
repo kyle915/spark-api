@@ -159,6 +159,8 @@ jobs:
       - name: Provision Cloud Tasks queue & resolve task env vars
         id: cloud_tasks
         continue-on-error: true
+        env:
+          REPO_GOOGLE_MAPS_API_KEY: ${{ secrets.GOOGLE_MAPS_API_KEY }}
         run: |
           QUEUE_NAME="spark-background-tasks"
 
@@ -212,6 +214,9 @@ jobs:
               sec = secrets.token_hex(32)
               print(f"::add-mask::{sec}", flush=True)
               desired["CLOUD_TASKS_SECRET"] = sec
+          gmaps_key = (os.environ.get("REPO_GOOGLE_MAPS_API_KEY") or "").strip()
+          if "GOOGLE_MAPS_API_KEY" not in by_name and gmaps_key:
+              desired["GOOGLE_MAPS_API_KEY"] = gmaps_key
           pairs = []
           for k, v in desired.items():
               existing = by_name.get(k)

@@ -90,8 +90,14 @@ def in_service_area(lat, lng) -> bool:
     return 14.0 <= lat <= 72.0 and -170.0 <= lng <= -50.0
 
 
-def _usable_point(result) -> tuple[float, float] | None:
-    """The position in one Google result, or None when it is too vague."""
+def _usable_point(
+    result,
+    *,
+    expected_address: str | None = None,
+    expected_state: str | None = None,
+) -> tuple[float, float] | None:
+    """The position in one Google result, or None when it is too vague or in
+    the wrong US state."""
     if not isinstance(result, dict):
         return None
     geometry = result.get("geometry") or {}
@@ -109,6 +115,15 @@ def _usable_point(result) -> tuple[float, float] | None:
     lat, lng = location.get("lat"), location.get("lng")
     if not in_service_area(lat, lng):
         return None
+    if (expected_state or expected_address) and (
+        "address_components" in result or "formatted_address" in result
+    ):
+        from events.us_state_bounds import point_matches_address_state
+
+        if not point_matches_address_state(
+            lat, lng, expected_address, state_code=expected_state
+        ):
+            return None
     return float(lat), float(lng)
 
 
@@ -125,38 +140,77 @@ def _lookup(address: str) -> tuple[str, tuple[float, float] | None, str, str]:
         key = _api_key()
         if not key:
             return NO_KEY, None, "no GOOGLE_MAPS_API_KEY set", ""
-        try:
+
+        from events.market import parse_address_geo
+
+        geo = parse_address_geo(address)
+        expected_state = geo.state_code
+        zip_code = geo.zip
+
+        def _query_google(params: dict) -> tuple[int, dict, str]:
             resp = requests.get(
                 GEOCODE_URL,
-                # Prefer United States matches for an ambiguous address.
-                params={"address": address, "key": key, "region": "us"},
+                params=params,
                 timeout=TIMEOUT_SECONDS,
+            )
+            try:
+                payload = resp.json()
+            except Exception:  # noqa: BLE001
+                payload = None
+            if not isinstance(payload, dict):
+                payload = {}
+            msg = _redact(payload.get("error_message") or "", key).strip()
+            return resp.status_code, payload, msg
+
+        try:
+            status_code, data, message = _query_google(
+                {"address": address, "key": key, "region": "us"}
             )
         except Exception as exc:  # noqa: BLE001 — the message can hold the URL + key
             return ERROR, None, f"request failed: {type(exc).__name__}", ""
 
-        try:
-            data = resp.json()
-        except Exception:  # noqa: BLE001
-            data = None
-        if not isinstance(data, dict):
-            data = {}
-        message = _redact(data.get("error_message") or "", key).strip()
-
-        if resp.status_code != 200:
-            return ERROR, None, f"HTTP {resp.status_code}", message
+        if status_code != 200:
+            return ERROR, None, f"HTTP {status_code}", message
 
         status = str(data.get("status") or "").upper()
-        if status == "ZERO_RESULTS":
-            return NOT_FOUND, None, "no results", ""
-        if status != "OK":
+        if status not in ("OK", "ZERO_RESULTS"):
             # REQUEST_DENIED, OVER_QUERY_LIMIT, INVALID_REQUEST, UNKNOWN_ERROR…
             return ERROR, None, status or "unreadable reply", message
 
         for result in data.get("results") or []:
-            point = _usable_point(result)
+            point = _usable_point(
+                result, expected_address=address, expected_state=expected_state
+            )
             if point is not None:
                 return OK, point, "found", ""
+
+        # If the address carries a 5-digit US ZIP code and the initial lookup
+        # returned nothing inside the expected state (e.g. an ambiguous street
+        # name matched another town), retry constrained to that postal code.
+        if zip_code:
+            try:
+                z_code, z_data, _z_msg = _query_google(
+                    {
+                        "address": address,
+                        "components": f"postal_code:{zip_code}|country:US",
+                        "key": key,
+                        "region": "us",
+                    }
+                )
+            except Exception:  # noqa: BLE001
+                z_code, z_data = 0, {}
+            if z_code == 200 and str(z_data.get("status") or "").upper() == "OK":
+                for result in z_data.get("results") or []:
+                    point = _usable_point(
+                        result,
+                        expected_address=address,
+                        expected_state=expected_state,
+                    )
+                    if point is not None:
+                        return OK, point, "found", ""
+
+        if status == "ZERO_RESULTS":
+            return NOT_FOUND, None, "no results", ""
         return NOT_FOUND, None, "only an approximate (city-level) match", ""
     except Exception as exc:  # noqa: BLE001 — a geocoder must never break a caller
         logger.warning("Geocode lookup failed (%s)", type(exc).__name__)

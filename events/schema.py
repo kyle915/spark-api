@@ -25,6 +25,7 @@ from events.event_confirmation_schema import (
 )
 from events.staffing_board import StaffingBoardQueries
 from events.account_list import AccountListMutations, AccountListQueries
+from events.account_map_intel import AccountMapIntelMutations, AccountMapIntelQueries
 from events.staffing_search import StaffingSearchQueries
 from events.request_intake import RequestIntakeMutations
 from events.retailer_aliases import RetailerAliasMutations, RetailerAliasQueries
@@ -61,6 +62,7 @@ class EventQueryClient(
     LiveBoardQueries,
     # Uploaded account lists (Account Map): staff, or a brand's own users.
     AccountListQueries,
+    AccountMapIntelQueries,
     # Store names that look like the same store: staff only.
     RetailerAliasQueries,
     # Admin-only in practice: every resolver is gated by IsClientOrSparkAdmin
@@ -157,6 +159,7 @@ class EventMutationsClient(
     StoreLogisticsMutations,
     WaveRequestMutations,
     AccountListMutations,
+    AccountMapIntelMutations,
     # Staff only: accept / dismiss store-name suggestions, and read a pasted
     # email or sheet row into a draft request (creates nothing).
     RetailerAliasMutations,

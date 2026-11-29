@@ -37,7 +37,8 @@ from collections import Counter
 from django.core.management.base import BaseCommand
 
 from events import geocoding
-from events.map_points import address_hash, event_map_points, is_lookup_worthy, own_point
+from events.map_points import address_hash, event_map_points, is_lookup_worthy
+from events.us_state_bounds import point_matches_address_state, trusted_account_map_point
 
 MAX_CONSECUTIVE_FAILURES = 3
 
@@ -83,13 +84,19 @@ class Command(BaseCommand):
             qs = qs.filter(tenant_id=tenant_id)
         requests = list(qs)
 
-        unplaced = [r for r in requests if own_point(r) is None]
+        unplaced = [r for r in requests if trusted_account_map_point(r) is None]
         events = list(
             Event.objects.filter(request_id__in=[r.pk for r in unplaced])
             .only("id", "request_id", "coordinates", "address")
         )
+        ev_points = event_map_points(events)
         placed_by_event = {
-            ev.request_id for ev in events if ev.id in event_map_points(events)
+            ev.request_id
+            for ev in events
+            if ev.id in ev_points
+            and point_matches_address_state(
+                ev_points[ev.id][0], ev_points[ev.id][1], ev.address
+            )
         }
         stored = {
             row.request_id: row
@@ -101,7 +108,7 @@ class Command(BaseCommand):
         tally = Counter(total=len(requests))
         todo = []  # (request, digest)
         for req in requests:
-            if own_point(req) is not None:
+            if trusted_account_map_point(req) is not None:
                 tally["has_own_position"] += 1
                 continue
             if req.pk in placed_by_event:
@@ -109,7 +116,14 @@ class Command(BaseCommand):
                 continue
             digest = address_hash(req.address)
             row = stored.get(req.pk)
-            if row is not None and row.address_hash == digest:
+            if (
+                row is not None
+                and row.address_hash == digest
+                and (
+                    row.status != RequestMapPoint.STATUS_OK
+                    or point_matches_address_state(row.lat, row.lng, req.address)
+                )
+            ):
                 tally["already_looked_up"] += 1
                 continue
             if not is_lookup_worthy(req.address):
@@ -201,9 +215,10 @@ class Command(BaseCommand):
             label = f"request {req.pk} tenant {req.tenant_id}"
             if digest in known:
                 status, lat, lng = known[digest]
-                self._store(req, digest, status, lat, lng)
-                reused += 1
-                continue
+                if status != "ok" or point_matches_address_state(lat, lng, req.address):
+                    self._store(req, digest, status, lat, lng)
+                    reused += 1
+                    continue
             if stopped or lookups >= limit:
                 failed += 1 if stopped else 0
                 continue

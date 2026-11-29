@@ -187,7 +187,11 @@ def save_entries(tenant_id: int, rows, user) -> AccountListSaveResult:
             address_hash=address_hash(lookup) if lookup else "",
             created_by=user if getattr(user, "pk", None) else None,
         )
-        if geocoding.valid_lat_lng(row.lat, row.lng):
+        from events.us_state_bounds import point_matches_address_state
+
+        if geocoding.valid_lat_lng(row.lat, row.lng) and point_matches_address_state(
+            row.lat, row.lng, lookup, state_code=state
+        ):
             entry.lat, entry.lng = float(row.lat), float(row.lng)
             entry.position_status = AccountListEntry.POSITION_PROVIDED
         elif is_lookup_worthy(lookup):

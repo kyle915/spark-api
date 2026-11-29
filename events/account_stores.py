@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 
 from django.utils import timezone
 
-from events.map_points import is_lookup_worthy, normalise_address, own_point
+from events.map_points import is_lookup_worthy, normalise_address
 
 # 4 decimal places of a degree is about 11 m: the same building.
 _CELL_DECIMALS = 4
@@ -56,16 +56,19 @@ def _far_apart(a, b) -> bool:
 
 
 class _Holder:
-    """Anything with ``coordinates``, so :func:`own_point` can read a tuple."""
+    """Anything with ``coordinates`` + ``address``, for trusted map points."""
 
-    __slots__ = ("coordinates",)
+    __slots__ = ("coordinates", "address")
 
-    def __init__(self, coordinates):
+    def __init__(self, coordinates, address=None):
         self.coordinates = coordinates
+        self.address = address
 
 
-def _point(coordinates):
-    return own_point(_Holder(coordinates))
+def _point(coordinates, address=None):
+    from events.us_state_bounds import trusted_account_map_point
+
+    return trusted_account_map_point(_Holder(coordinates, address))
 
 
 @dataclass
@@ -106,7 +109,7 @@ class StoreIndex:
             return self.by_request[request_id]
         for key in (
             _address_key(tenant_id, address),
-            _cell_key(tenant_id, _point(coordinates)),
+            _cell_key(tenant_id, _point(coordinates, address)),
         ):
             if key and self.by_place.get(key):
                 return self.by_place[key]
@@ -144,7 +147,7 @@ def _group_requests(rows) -> StoreIndex:
         pk = int(pk)
         parent[pk] = pk
         retailers[pk] = retailer_id
-        point = _point(coordinates)
+        point = _point(coordinates, address)
         keys: list[str] = []
         address_key = _address_key(tenant_id, address)
         if address_key:
