@@ -10094,6 +10094,8 @@ class RecapDataHealthView(View):
         # Default to emailing the digest unless explicitly disabled.
         if _get("email") == "" or _flag("email"):
             cmd_args.append("--email")
+        if _flag("force_email"):
+            cmd_args.append("--force-email")
 
         out = io.StringIO()
         try:

@@ -82,3 +82,121 @@ class TestRecapDataHealth(AmbassadorsGraphQLTestCase):
         log = self._run("--max-units", "5000")
         assert "flagged    : 1" in log
         assert "cans 9000 > 5000" in log
+
+    def test_audit_runs_in_constant_queries_without_n_plus_1(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from django.utils import timezone
+
+        ft = recap_models.CustomRecapFieldType.objects.create(
+            name="number", created_by=self.system_user
+        )
+        section = recap_models.RecapSection.objects.create(
+            name="KPIs", tenant=self.tenant, created_by=self.system_user
+        )
+        f_consumers = recap_models.CustomField.objects.create(
+            name="Consumers Sampled",
+            custom_recap_template=self.template,
+            custom_field_type=ft,
+            recap_section=section,
+            created_by=self.system_user,
+        )
+        f_cans = recap_models.CustomField.objects.create(
+            name="Cans Sold",
+            custom_recap_template=self.template,
+            custom_field_type=ft,
+            recap_section=section,
+            created_by=self.system_user,
+        )
+        f_willing = recap_models.CustomField.objects.create(
+            name="Consumers Willing to Purchase",
+            custom_recap_template=self.template,
+            custom_field_type=ft,
+            recap_section=section,
+            created_by=self.system_user,
+        )
+        # Confirm one field mapping to verify confirmed_metrics is also loaded once.
+        recap_models.RecapFieldMetricMapping.objects.create(
+            custom_field=f_cans,
+            metric="units_sold_single",
+            confirmed_by=self.system_user,
+            confirmed_at=timezone.now(),
+        )
+
+        # Create 25 recaps x 3 field values (75 CustomFieldValue rows).
+        # Unprefetched execution used to fire >125 SQL queries here; prefetched
+        # chunk iteration must stay O(1) (<= 6 queries total).
+        for idx in range(25):
+            cr = self._recap(f"Batch Event {idx}")
+            recap_models.CustomFieldValue.objects.bulk_create(
+                [
+                    recap_models.CustomFieldValue(
+                        custom_recap=cr,
+                        custom_field=f_consumers,
+                        value="50" if idx < 24 else "2400",
+                        created_by=self.system_user,
+                    ),
+                    recap_models.CustomFieldValue(
+                        custom_recap=cr,
+                        custom_field=f_cans,
+                        value="12",
+                        created_by=self.system_user,
+                    ),
+                    recap_models.CustomFieldValue(
+                        custom_recap=cr,
+                        custom_field=f_willing,
+                        value="30",
+                        created_by=self.system_user,
+                    ),
+                ]
+            )
+
+        with CaptureQueriesContext(connection) as ctx:
+            log = self._run("--max-consumers", "1000", "--max-units", "5000")
+
+        assert "scanned    : 25 custom recap(s)" in log
+        assert "flagged    : 1" in log
+        assert "consumers 2400 > 1000" in log
+        assert len(ctx.captured_queries) <= 6, (
+            f"Expected <= 6 SQL queries for 25 recaps, got {len(ctx.captured_queries)}"
+        )
+
+    def test_duplicate_email_guard_skips_repeat_within_12h_unless_forced(self, monkeypatch):
+        from django.utils import timezone
+
+        from digest.models import CronRun
+        from recaps.management.commands.audit_recap_data_health import Command
+
+        cr = self._recap("Flagged Event")
+        self._field(cr, "Consumers Sampled", "2500")
+
+        sent_calls: list[tuple[int, str]] = []
+        monkeypatch.setattr(
+            Command,
+            "_send_digest",
+            lambda self_cmd, flags, scope: sent_calls.append((len(flags), scope)),
+        )
+
+        # First run with no recent CronRun sends the digest.
+        log1 = self._run("--email")
+        assert "Flag digest emailed." in log1
+        assert len(sent_calls) == 1
+
+        # Simulate _heartbeat having stamped a successful run 10 minutes ago.
+        CronRun.objects.create(
+            name="recap-data-health",
+            last_run_at=timezone.now(),
+            last_status=200,
+            last_ok=True,
+            run_count=1,
+        )
+
+        # Immediate re-run skips duplicate email.
+        log2 = self._run("--email")
+        assert "Flag digest skipped" in log2
+        assert len(sent_calls) == 1
+
+        # --force-email overrides the 12h guard when explicitly requested.
+        log3 = self._run("--email", "--force-email")
+        assert "Flag digest emailed." in log3
+        assert len(sent_calls) == 2

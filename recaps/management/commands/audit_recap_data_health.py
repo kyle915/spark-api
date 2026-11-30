@@ -24,9 +24,13 @@ to one client; otherwise every tenant with custom recaps is scanned. With
 from __future__ import annotations
 
 import datetime
+import time
 
 from django.core.management.base import BaseCommand
 from django.utils import timezone
+
+CHUNK_SIZE = 500
+DUPLICATE_EMAIL_GUARD_HOURS = 12
 
 
 class Command(BaseCommand):
@@ -45,9 +49,24 @@ class Command(BaseCommand):
             "--email", action="store_true",
             help="Email the flag digest to the Ignite team.",
         )
+        parser.add_argument(
+            "--force-email",
+            action="store_true",
+            help=(
+                "Send the flag digest even if recap-data-health already "
+                f"completed within the last {DUPLICATE_EMAIL_GUARD_HOURS}h."
+            ),
+        )
 
     def handle(self, *args, **opts):
-        from recaps.models import CustomRecap
+        from django.db.models import Prefetch, Q
+
+        from recaps import metric_mapping
+        from recaps.models import (
+            CustomFieldValue,
+            CustomRecap,
+            CustomRecapProductSample,
+        )
         from recaps.report_service import (
             CampaignReportKpis,
             _accumulate_custom,
@@ -55,17 +74,64 @@ class Command(BaseCommand):
         )
         from tenants.models import Tenant
 
+        t0 = time.monotonic()
         w = self.stdout.write
         max_consumers = opts["max_consumers"]
         max_units = opts["max_units"]
 
-        qs = CustomRecap.objects.select_related("event", "event__tenant", "ambassador__user")
-
+        tenant = None
         if opts["tenant_slug"]:
             tenant = Tenant.objects.filter(slug=opts["tenant_slug"]).first()
             if tenant is None:
                 w(f"no tenant with slug {opts['tenant_slug']!r}")
                 return
+
+        try:
+            confirmed = metric_mapping.confirmed_metrics(
+                tenant_id=tenant.id if tenant is not None else None
+            )
+        except Exception:  # noqa: BLE001
+            confirmed = {}
+
+        qs = (
+            CustomRecap.objects.select_related(
+                "event", "event__tenant", "ambassador__user"
+            )
+            .defer(
+                "store_suggestions",
+                "location_fill",
+                "submit_checks",
+                "store_signals",
+            )
+            .prefetch_related(
+                Prefetch(
+                    "custom_field_value",
+                    queryset=(
+                        CustomFieldValue.objects.select_related("custom_field")
+                        .only(
+                            "id",
+                            "custom_recap_id",
+                            "custom_field_id",
+                            "value",
+                            "custom_field__id",
+                            "custom_field__name",
+                        )
+                        .order_by("id")
+                    ),
+                ),
+                Prefetch(
+                    "custom_recap_product_sample",
+                    queryset=CustomRecapProductSample.objects.only(
+                        "id",
+                        "custom_recap_id",
+                        "quantity",
+                    ).order_by("id"),
+                ),
+            )
+            .order_by("id")
+        )
+
+        if tenant is not None:
             qs = qs.filter(event__tenant=tenant)
 
         if not opts["all_time"]:
@@ -74,8 +140,6 @@ class Command(BaseCommand):
             end = timezone.make_aware(datetime.datetime(year + 1, 1, 1))
             # Window on the event's date (fallback start_time), matching the
             # dashboard's event-date basis.
-            from django.db.models import Q
-
             qs = qs.filter(
                 Q(event__date__gte=start, event__date__lt=end)
                 | Q(event__start_time__gte=start, event__start_time__lt=end)
@@ -86,11 +150,11 @@ class Command(BaseCommand):
 
         flags: list[dict] = []
         scanned = 0
-        for cr in qs.iterator():
+        for cr in qs.iterator(chunk_size=CHUNK_SIZE):
             scanned += 1
             try:
                 kpis = CampaignReportKpis()
-                _accumulate_custom(cr, kpis)
+                _accumulate_custom(cr, kpis, confirmed)
             except Exception as exc:  # noqa: BLE001 — never let one recap abort
                 flags.append(self._flag(cr, "parse-error", repr(exc)[:120]))
                 continue
@@ -101,16 +165,42 @@ class Command(BaseCommand):
             if reasons:
                 flags.append(self._flag(cr, "; ".join(reasons), None))
 
+        elapsed_s = time.monotonic() - t0
         w("")
         w(f"scope      : {scope}")
         w(f"scanned    : {scanned} custom recap(s)")
         w(f"flagged    : {len(flags)}")
+        w(f"elapsed    : {elapsed_s:.2f}s")
         for f in flags:
             w(f"  ⚑ #{f['id']} {f['tenant']} · {f['event']} · {f['ba']} — {f['reason']}")
 
         if flags and opts["email"]:
-            self._send_digest(flags, scope)
-            w(self.style.SUCCESS("Flag digest emailed."))
+            if (
+                not opts.get("force_email")
+                and not opts["tenant_slug"]
+                and self._recent_successful_cron_run(hours=DUPLICATE_EMAIL_GUARD_HOURS)
+            ):
+                w(
+                    "Flag digest skipped (recap-data-health already succeeded "
+                    f"within the last {DUPLICATE_EMAIL_GUARD_HOURS}h; "
+                    "pass --force-email to override)."
+                )
+            else:
+                self._send_digest(flags, scope)
+                w(self.style.SUCCESS("Flag digest emailed."))
+
+    def _recent_successful_cron_run(self, *, hours: int) -> bool:
+        try:
+            from digest.models import CronRun
+
+            cutoff = timezone.now() - datetime.timedelta(hours=hours)
+            return CronRun.objects.filter(
+                name="recap-data-health",
+                last_ok=True,
+                last_run_at__gte=cutoff,
+            ).exists()
+        except Exception:  # noqa: BLE001
+            return False
 
     def _flag(self, cr, reason: str, extra: str | None) -> dict:
         amb = getattr(cr, "ambassador", None)
