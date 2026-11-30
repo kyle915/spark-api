@@ -83,16 +83,22 @@ class StoreLogisticsMutations:
     ) -> SaveStoreLogisticsNotesPayload:
         """Save persistent door/store logistics notes for a physical store.
 
-        Strictly tenant-scoped: brand users can only write notes for a store
-        belonging to their own brand; Ignite staff can write for the requested
-        brand.
+        Strictly Ignite-staff-only and tenant-scoped: brand users can read saved
+        door notes on Store Profiles, while only Ignite staff can create or
+        update them.
         """
         user = info.context.request.user
-        target, _staff = await _scope(info, input.tenant_id)
+        target, staff = await _scope(info, input.tenant_id)
         if target is None:
             return SaveStoreLogisticsNotesPayload(
                 success=False,
                 message="You do not have access to this brand.",
+                client_mutation_id=input.client_mutation_id,
+            )
+        if not staff:
+            return SaveStoreLogisticsNotesPayload(
+                success=False,
+                message="Only Ignite staff can update store logistics notes.",
                 client_mutation_id=input.client_mutation_id,
             )
 

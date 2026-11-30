@@ -94,19 +94,29 @@ def _norm_number(token: str) -> str:
     return token.replace(",", "").replace("%", "")
 
 
-def numbers_are_grounded(text: str, facts: dict) -> bool:
-    """Every number in ``text`` appears in the fact packet."""
+def ungrounded_tokens(text: str, facts: dict) -> list[str]:
+    """Numbers or guarded terms in ``text`` that are absent from ``facts``."""
     allowed = {_norm_number(token) for token in _NUMBER.findall(json.dumps(facts))}
+    offenders: list[str] = []
     for token in _NUMBER.findall(text or ""):
-        if _norm_number(token) not in allowed:
-            return False
+        if _norm_number(token) not in allowed and token not in offenders:
+            offenders.append(token)
     blob = json.dumps(facts).lower()
     lowered = (text or "").lower()
     if "conversion" in lowered and "conversion" not in blob:
-        return False
-    if "samples handed out" in lowered and "samples handed out" not in blob:
-        return False
-    return True
+        offenders.append("conversion")
+    if (
+        "samples handed out" in lowered
+        and "samples handed out" not in blob
+        and "samples_handed_out" not in blob
+    ):
+        offenders.append("samples handed out")
+    return offenders
+
+
+def numbers_are_grounded(text: str, facts: dict) -> bool:
+    """Every number in ``text`` appears in the fact packet."""
+    return len(ungrounded_tokens(text, facts)) == 0
 
 
 def fallback_narration(facts: dict) -> str:

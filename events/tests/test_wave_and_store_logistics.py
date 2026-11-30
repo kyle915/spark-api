@@ -615,22 +615,23 @@ class TestWaveRequestsAndStoreLogistics(EventsGraphQLTestCase):
             == "Initial CSV note: park on level P2."
         )
 
-        # 2. Cross-tenant user cannot save notes on this store
-        bad_save = await self._execute_mutation(
-            SAVE_LOGISTICS_MUTATION,
-            {
-                "input": {
-                    "tenantId": str(self.tenant.id),
-                    "storeKey": store_key,
-                    "notes": "Hijack attempt",
-                }
-            },
-            user=self.other_client,
-        )
-        assert bad_save.errors is None, bad_save.errors
-        assert bad_save.data["saveStoreLogisticsNotes"]["success"] is False
+        # 2. Cross-tenant user and brand client user cannot save notes on this store
+        for non_staff in (self.other_client, self.client_user):
+            bad_save = await self._execute_mutation(
+                SAVE_LOGISTICS_MUTATION,
+                {
+                    "input": {
+                        "tenantId": str(self.tenant.id),
+                        "storeKey": store_key,
+                        "notes": "Hijack attempt",
+                    }
+                },
+                user=non_staff,
+            )
+            assert bad_save.errors is None, bad_save.errors
+            assert bad_save.data["saveStoreLogisticsNotes"]["success"] is False
 
-        # 3. Brand user saves updated Store Logistics Notes -> syncs AccountListEntry & EventConfirmation brief
+        # 3. Ignite staff saves updated Store Logistics Notes -> syncs AccountListEntry & EventConfirmation brief
         updated_note = "Check in at receiving dock B; ask for Marcus; bring 2 bags of ice."
         saved = await self._execute_mutation(
             SAVE_LOGISTICS_MUTATION,
@@ -641,7 +642,7 @@ class TestWaveRequestsAndStoreLogistics(EventsGraphQLTestCase):
                     "notes": updated_note,
                 }
             },
-            user=self.client_user,
+            user=self.admin,
         )
         assert saved.errors is None, saved.errors
         assert saved.data["saveStoreLogisticsNotes"]["success"] is True
@@ -751,7 +752,7 @@ class TestWaveRequestsAndStoreLogistics(EventsGraphQLTestCase):
 
         entry = await sync_to_async(_seed_unvisited_entry)()
 
-        # Save via list:<dedupe_key> (emitted by sample_next.py)
+        # Save via list:<dedupe_key> (emitted by sample_next.py) — Ignite staff only
         dedupe_store_key = f"list:{entry.dedupe_key}"
         saved_dedupe = await self._execute_mutation(
             SAVE_LOGISTICS_MUTATION,
@@ -762,12 +763,12 @@ class TestWaveRequestsAndStoreLogistics(EventsGraphQLTestCase):
                     "notes": "Ask for grocery manager on aisle 1.",
                 }
             },
-            user=self.client_user,
+            user=self.admin,
         )
         assert saved_dedupe.errors is None, saved_dedupe.errors
         assert saved_dedupe.data["saveStoreLogisticsNotes"]["success"] is True
 
-        # Save via list:<uuid> (emitted by accountStores.ts)
+        # Save via list:<uuid> (emitted by accountStores.ts) — Ignite staff only
         uuid_store_key = f"list:{entry.uuid}"
         saved_uuid = await self._execute_mutation(
             SAVE_LOGISTICS_MUTATION,
@@ -778,7 +779,7 @@ class TestWaveRequestsAndStoreLogistics(EventsGraphQLTestCase):
                     "notes": "Updated via UUID key: check in at customer service.",
                 }
             },
-            user=self.client_user,
+            user=self.admin,
         )
         assert saved_uuid.errors is None, saved_uuid.errors
         assert saved_uuid.data["saveStoreLogisticsNotes"]["success"] is True

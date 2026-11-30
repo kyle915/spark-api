@@ -5244,9 +5244,15 @@ class RequestMutations:
                 "ADMIN_FRONTEND_URL",
                 "https://admin.igniteproductions.co",
             ).rstrip("/")
-            request_url = (
+            default_request_url = (
                 (input.request_url or "").strip()
                 or f"{base}/request/view/{request_obj.uuid}"
+            )
+            from utils.deep_links import client_frontend_base_url, with_tenant
+
+            client_request_url = with_tenant(
+                f"{client_frontend_base_url()}/request/view/{request_obj.uuid}",
+                getattr(request_obj, "tenant", None),
             )
 
             # Best-effort: per-recipient mailer so one bad address
@@ -5265,6 +5271,12 @@ class RequestMutations:
                     or (target_user.email if target_user else None)
                     or None
                 )
+                recipient_url = (
+                    client_request_url
+                    if target_user is not None
+                    and getattr(target_user, "role_id", None) == ROLE_ID.Client
+                    else default_request_url
+                )
                 mailer = NoteMentionMailer(
                     request=request_obj,
                     mentioned_email=to_email,
@@ -5272,7 +5284,7 @@ class RequestMutations:
                     note_body=body,
                     author_name=author_name,
                     author_email=author_email,
-                    request_url=request_url,
+                    request_url=recipient_url,
                 )
                 try:
                     await sync_to_async(mailer.send)()

@@ -105,6 +105,19 @@ def _admin_request_url(request: models.Request | None) -> str:
     )
 
 
+def _client_request_url(request: models.Request | None) -> str:
+    """Canonical deep-link to the request detail page on the client portal."""
+    if not request or not getattr(request, "uuid", None):
+        return ""
+    from utils.deep_links import client_frontend_base_url, with_tenant
+
+    base = client_frontend_base_url()
+    return with_tenant(
+        f"{base}/request/view/{request.uuid}",
+        getattr(request, "tenant", None),
+    )
+
+
 def _request_product_names(request) -> list[str]:
     """Distinct SKU/product names selected on a request, for the email detail
     table. Best-effort and sync-safe: envelope() runs synchronously, so the
@@ -442,7 +455,7 @@ class RequestorRequestApprovedMailer(Mailer):
                 "products": _request_product_names(self.request),
                 "location": self.location,
                 "request_id": getattr(self.request, "id", None),
-                "request_url": _admin_request_url(self.request),
+                "request_url": _client_request_url(self.request),
                 "first_name": first_name,
                 "requestor_name": requestor_name,
                 "requestor_email": getattr(self.request, "requestor_email", None)
@@ -558,7 +571,7 @@ class RequestorRequestDeclinedMailer(Mailer):
                 "products": _request_product_names(self.request),
                 "location": self.location,
                 "request_id": getattr(self.request, "id", None),
-                "request_url": _admin_request_url(self.request),
+                "request_url": _client_request_url(self.request),
                 "first_name": first_name,
                 "requestor_name": requestor_name,
                 "requestor_email": getattr(self.request, "requestor_email", None)
@@ -731,6 +744,9 @@ class RmmAssignedRequestMailer(Mailer):
         admin_base = getattr(
             settings, "ADMIN_FRONTEND_URL", "https://admin.igniteproductions.co",
         ).rstrip("/")
+        from utils.deep_links import client_frontend_base_url
+
+        client_base = client_frontend_base_url()
         # Mint a signed token bound to the first recipient. RMM emails
         # are typically To: a single mapped client + CC: the Ignite team,
         # so embedding the To:'s email in the token gives us an audit
@@ -747,7 +763,7 @@ class RmmAssignedRequestMailer(Mailer):
             review_link = self.review_link
         elif primary_recipient:
             token = make_approval_token(self.request.id, primary_recipient)
-            review_link = f"{admin_base}/approve/{token}"
+            review_link = f"{client_base}/approve/{token}"
         else:
             from utils.deep_links import with_tenant
 
@@ -768,7 +784,7 @@ class RmmAssignedRequestMailer(Mailer):
                 "products": _request_product_names(self.request),
                 "location": self.location,
                 "request_id": getattr(self.request, "id", None),
-                "request_url": _admin_request_url(self.request),
+                "request_url": _client_request_url(self.request),
                 "rmm_first_name": self.rmm_first_name,
                 "state_code": self.state_code,
                 "review_link": review_link,
@@ -870,7 +886,7 @@ class RequestorRequestCreatedMailer(Mailer):
                 "products": _request_product_names(self.request),
                 "location": self.location,
                 "request_id": getattr(self.request, "id", None),
-                "request_url": _admin_request_url(self.request),
+                "request_url": _client_request_url(self.request),
                 "requestor_name": requestor_name,
                 "requestor_email": getattr(self.request, "requestor_email", None)
                 or getattr(self.request, "client_email", None),
@@ -951,7 +967,7 @@ class RequestorRequestAutoApprovedMailer(Mailer):
                 "products": _request_product_names(self.request),
                 "location": self.location,
                 "request_id": request_id,
-                "request_url": _admin_request_url(self.request),
+                "request_url": _client_request_url(self.request),
                 "location_name": location_name,
                 "submitted_name": submitted_name,
                 "submitted_email": submitted_email,

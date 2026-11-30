@@ -1372,3 +1372,36 @@ def test_month_bounds_is_first_to_last_day():
     assert month_bounds(None, date(2026, 11, 1)) == (date(2026, 10, 1), date(2026, 10, 31))
     assert month_bounds(None, date(2027, 1, 15)) == (date(2026, 12, 1), date(2026, 12, 31))
     assert month_bounds("nonsense") is None
+
+
+def test_samples_handed_out_snake_case_and_state_count_are_grounded():
+    from recaps.weekly_narration import numbers_are_grounded, ungrounded_tokens
+    from recaps.weekly_summary import fallback_weekly_summary
+
+    facts = {
+        "brand": "American Ice",
+        "week": "Nov 16 to Nov 22, 2026",
+        "events_run": 5,
+        "approved_recaps": 5,
+        "consumers_sampled": 180,
+        "samples_handed_out": 240,
+        "units_sold": 36,
+        "states": [
+            {"state": "TX", "consumers_sampled": 60},
+            {"state": "OK", "consumers_sampled": 50},
+            {"state": "AR", "consumers_sampled": 40},
+            {"state": "LA", "consumers_sampled": 30},
+        ],
+        "state_count": 4,
+    }
+    draft = (
+        "American Ice ran 5 events from Nov 16 to Nov 22, 2026 across 4 states. "
+        "There were 240 samples handed out and 36 units sold across 180 consumers sampled."
+    )
+    assert ungrounded_tokens(draft, facts) == []
+    assert numbers_are_grounded(draft, facts) is True
+
+    fallback = fallback_weekly_summary(facts)
+    assert numbers_are_grounded(fallback, facts) is True
+    assert "American Ice ran 5 events" in fallback
+    assert "240 samples" in fallback

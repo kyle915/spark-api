@@ -33,9 +33,9 @@ from tenants.tests.base import BaseGraphQLTestCase
 
 User = get_user_model()
 
-SET_PW = "https://admin.igniteproductions.co/reset-password/tok-invite"
-MAGIC = "https://admin.igniteproductions.co/magic/tok-invite"
-LOGIN = "https://admin.igniteproductions.co/login"
+SET_PW = "https://client.igniteproductions.co/reset-password/tok-invite"
+MAGIC = "https://client.igniteproductions.co/magic/tok-invite"
+LOGIN = "https://client.igniteproductions.co/login"
 
 
 def _mailer(user, **overrides):
@@ -336,6 +336,9 @@ class TestInviteUserWelcomeEmail(BaseGraphQLTestCase):
         assert "/reset-password/" in kwargs["set_password_link"]
         assert "/magic/" in kwargs["magic_link"]
         assert kwargs["login_url"].endswith("/login")
+        assert kwargs["set_password_link"].startswith("https://client.igniteproductions.co/")
+        assert kwargs["magic_link"].startswith("https://client.igniteproductions.co/")
+        assert kwargs["login_url"] == "https://client.igniteproductions.co/login"
 
         user = await sync_to_async(
             lambda: User.objects.filter(email="ross@liquid-death.com").first()

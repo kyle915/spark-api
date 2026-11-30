@@ -243,6 +243,15 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
         workflow_file="daily-retail-rollup.yml",
     ),
     CronJobSpec(
+        job_id="geocode-account-map",
+        slug="geocode-account-map",
+        schedule="18 */2 * * *",
+        query_params=(("execute", "true"), ("limit", "75")),
+        attempt_deadline_s=300,
+        description="Every 2h Account Map store discovery and Places backfill",
+        workflow_file="geocode-account-map.yml",
+    ),
+    CronJobSpec(
         job_id="link-walkin-recaps-to-requests",
         slug="link-walkin-recaps-to-requests",
         schedule="0 9 * * *",

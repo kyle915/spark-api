@@ -240,9 +240,14 @@ class Command(BaseCommand):
         token = signing.dumps(
             {"u": user.id, "e": user.email}, salt="spark.magic-link.v1"
         )
-        base = getattr(
-            settings, "ADMIN_FRONTEND_URL", "https://admin.igniteproductions.co"
-        ).rstrip("/")
+        if getattr(user, "role_id", None) == ROLE_MAP["client"]:
+            from utils.deep_links import client_frontend_base_url
+
+            base = client_frontend_base_url()
+        else:
+            base = getattr(
+                settings, "ADMIN_FRONTEND_URL", "https://admin.igniteproductions.co"
+            ).rstrip("/")
         link = f"{base}/magic/{token}"
 
         mailer = MagicLinkMailer(

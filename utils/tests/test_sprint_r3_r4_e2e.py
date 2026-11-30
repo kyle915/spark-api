@@ -61,7 +61,7 @@ GRAPHQL_ENDPOINTS = {
     "mobile_legacy": "/api/v348263/graphql/mobile",
 }
 
-# Authoritative unique cron slugs triggered by the 34 active GHA `schedule:`
+# Authoritative unique cron slugs triggered by the 35 active GHA `schedule:`
 # workflows (before M6 disables duplicate GHA schedule triggers).
 EXPECTED_SCHEDULED_CRON_SLUGS = frozenset({
     "activation-autopilot",
@@ -74,6 +74,7 @@ EXPECTED_SCHEDULED_CRON_SLUGS = frozenset({
     "export-recaps-to-sheet",
     "generate-brand-insights",
     "generate-weekly-client-summaries",
+    "geocode-account-map",
     "link-walkin-recaps-to-requests",
     "prebuild-feedback-themes",
     "process-pos-feed-drops",
@@ -765,12 +766,12 @@ class TestCloudSchedulerSyncScript(SimpleTestCase):
             self.assertIn(
                 "Cloud Scheduler sync [DRY-RUN] project=spark-479222 location=us-central1 "
                 "base_url=https://spark-api-new-490085168610.us-central1.run.app "
-                "jobs=34 existing=0",
+                "jobs=35 existing=0",
                 out,
             )
-            self.assertIn("Summary [DRY-RUN]: total=34 create=34 update=0", out)
+            self.assertIn("Summary [DRY-RUN]: total=35 create=35 update=0", out)
             create_lines = [ln for ln in out.splitlines() if ln.startswith("[CREATE] ")]
-            self.assertEqual(len(create_lines), 34)
+            self.assertEqual(len(create_lines), 35)
 
             self.assertIn("monthly-client-drafts", out)
             self.assertIn("period=month&dry_run=false", out)

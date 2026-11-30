@@ -14,6 +14,9 @@ name: Geocode Account Map requests (dry run by default)
 # Secret travels in the X-Cron-Secret header, never in the URL.
 
 on:
+  schedule:
+    # Every 2 hours at :18 UTC (~900 stores/day at limit=75; no-ops in <1s once 0 left).
+    - cron: "18 */2 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -22,14 +25,14 @@ on:
         default: true
         type: boolean
       tenant:
-        description: "Numeric tenant id. Empty = all tenants."
+        description: "Tenant id or slug. Empty = all tenants."
         required: false
         default: ""
         type: string
       limit:
         description: "Most Google lookups in one run."
         required: false
-        default: "300"
+        default: "75"
         type: string
 
 jobs:
@@ -42,15 +45,15 @@ jobs:
           CRON_SECRET: ${{ secrets.INTERNAL_CRON_SECRET }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
           TENANT: ${{ github.event.inputs.tenant || '' }}
-          LIMIT: ${{ github.event.inputs.limit || '300' }}
+          LIMIT: ${{ github.event.inputs.limit || '75' }}
         run: |
           set -euo pipefail
           if [ -z "$CRON_SECRET" ]; then
             echo "::error::INTERNAL_CRON_SECRET is not set in repo secrets."
             exit 1
           fi
-          if [ "$DRY_RUN" = "false" ]; then EXECUTE="true"; else EXECUTE="false"; fi
-          echo "dry_run=$DRY_RUN -> execute=$EXECUTE"
+          if [ "${GITHUB_EVENT_NAME:-}" = "schedule" ] || [ "$DRY_RUN" = "false" ]; then EXECUTE="true"; else EXECUTE="false"; fi
+          echo "event=${GITHUB_EVENT_NAME:-} dry_run=$DRY_RUN -> execute=$EXECUTE limit=$LIMIT"
           QS="execute=$EXECUTE&limit=$LIMIT"
           if [ -n "$TENANT" ]; then QS="$QS&tenant=$TENANT"; fi
           STATUS=$(curl -sS -o /tmp/cron-response.json -w '%{http_code}' \

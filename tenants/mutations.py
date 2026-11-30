@@ -689,6 +689,12 @@ def _admin_frontend_base() -> str:
     ).rstrip("/")
 
 
+def _client_frontend_base() -> str:
+    from utils.deep_links import client_frontend_base_url
+
+    return client_frontend_base_url()
+
+
 def _resolve_tenant_name_for_invite(user, tenant_id: int | None = None) -> str | None:
     """Best tenant label for a client invite email."""
     if tenant_id:
@@ -707,7 +713,7 @@ def _resolve_tenant_name_for_invite(user, tenant_id: int | None = None) -> str |
 
 def _client_invite_mailer(user, *, tenant_name: str | None = None) -> ClientInviteMailer:
     """Welcome / workspace invite with set-password, Google SSO, and magic link."""
-    base = _admin_frontend_base()
+    base = _client_frontend_base()
     invite_token = signing.dumps(
         {"u": user.id, "e": user.email, "k": "invite"},
         salt=CLIENT_INVITE_SALT,
@@ -931,7 +937,11 @@ class SparkUserMutations:
             {"u": user.id, "e": user.email, "k": "pwd"},
             salt="spark.password-reset.v1",
         )
-        base = getattr(settings, "ADMIN_FRONTEND_URL", "https://admin.igniteproductions.co").rstrip("/")
+        base = (
+            _client_frontend_base()
+            if getattr(user, "role_id", None) == ROLE_ID.Client
+            else _admin_frontend_base()
+        )
         link = f"{base}/reset-password/{token}"
 
         try:
@@ -1280,9 +1290,7 @@ class SparkUserMutations:
                 client_mutation_id=input.client_mutation_id,
             )
 
-        base = getattr(
-            settings, "ADMIN_FRONTEND_URL", "https://admin.igniteproductions.co",
-        ).rstrip("/")
+        base = _client_frontend_base()
         email_re = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
         @sync_to_async

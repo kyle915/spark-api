@@ -28,6 +28,39 @@ TENANT_LINK_PARAM = "t"
 LEGACY_TENANT_LINK_PARAM = "tenant"
 _TENANT_LINK_KEYS = frozenset({TENANT_LINK_PARAM, LEGACY_TENANT_LINK_PARAM})
 
+DEFAULT_CLIENT_FRONTEND_URL = "https://client.igniteproductions.co"
+_NON_CLIENT_PORTAL_HOSTS = frozenset(
+    {
+        "localhost",
+        "127.0.0.1",
+        "0.0.0.0",
+        "spark.igniteproductions.co",
+        "admin.igniteproductions.co",
+        "spark-admin.web.app",
+        "spark-new-admin.web.app",
+    }
+)
+
+
+def client_frontend_base_url() -> str:
+    """Canonical client portal origin (``https://client.igniteproductions.co``).
+
+    Honors ``settings.CLIENT_FRONTEND_URL`` when explicitly set to a dedicated
+    client portal host, and falls back to ``https://client.igniteproductions.co``
+    whenever ``CLIENT_FRONTEND_URL`` is unset, ``localhost`` (the local-dev
+    settings default), the retired ``spark.igniteproductions.co`` redirect host,
+    or the admin host.
+    """
+    from django.conf import settings
+
+    raw = str(getattr(settings, "CLIENT_FRONTEND_URL", "") or "").strip().rstrip("/")
+    if not raw:
+        return DEFAULT_CLIENT_FRONTEND_URL
+    host = (urlsplit(raw).hostname or "").lower()
+    if not host or host in _NON_CLIENT_PORTAL_HOSTS:
+        return DEFAULT_CLIENT_FRONTEND_URL
+    return raw
+
 
 def _tenant_uuid(tenant=None, tenant_id=None) -> str:
     uuid = getattr(tenant, "uuid", None) if tenant is not None else None

@@ -100,20 +100,20 @@ def _match_ignore(rel_path: str, patterns: list[str]) -> bool:
 
 
 class TestCloudSchedulerSyncParity(SimpleTestCase):
-    """Verify 34-workflow parity, cron expressions, query params, flags, and retry policy."""
+    """Verify 35-workflow parity, cron expressions, query params, flags, and retry policy."""
 
     def test_scheduled_jobs_match_all_34_active_github_workflows(self):
         workflows = _discover_scheduled_workflows()
-        self.assertEqual(len(workflows), 34)
+        self.assertEqual(len(workflows), 35)
 
         by_workflow = {job.workflow_file: job for job in sync_cloud_scheduler.SCHEDULED_JOBS}
-        self.assertEqual(len(sync_cloud_scheduler.SCHEDULED_JOBS), 34)
+        self.assertEqual(len(sync_cloud_scheduler.SCHEDULED_JOBS), 35)
         self.assertEqual(set(by_workflow.keys()), set(workflows.keys()))
 
-        # 33 unique /internal/cron/* endpoints across the 34 scheduled workflows.
+        # 34 unique /internal/cron/* endpoints across the 35 scheduled workflows.
         workflow_slugs = {s for info in workflows.values() for s in info["slugs"]}
         spec_slugs = {job.slug for job in sync_cloud_scheduler.SCHEDULED_JOBS}
-        self.assertEqual(len(workflow_slugs), 33)
+        self.assertEqual(len(workflow_slugs), 34)
         self.assertEqual(spec_slugs, workflow_slugs)
 
         for wf_name, info in workflows.items():
@@ -415,7 +415,7 @@ class TestCloudSchedulerSyncCLI(SimpleTestCase):
 
             self.assertEqual(p1.returncode, 0, p1.stderr)
             self.assertEqual(p1.stdout, p2.stdout)
-            self.assertIn("Summary [DRY-RUN]: total=34 create=34 update=0", p1.stdout)
+            self.assertIn("Summary [DRY-RUN]: total=35 create=35 update=0", p1.stdout)
             calls = [json.loads(line) for line in log_path.read_text().splitlines()]
             self.assertTrue(all(c[:3] == ["scheduler", "jobs", "list"] for c in calls))
 
@@ -457,7 +457,7 @@ class TestCloudSchedulerSyncCLI(SimpleTestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertIn("Summary [APPLY]: total=34 create=32 update=2", proc.stdout)
+            self.assertIn("Summary [APPLY]: total=35 create=33 update=2", proc.stdout)
             self.assertNotIn("top-secret-cron-token-xyz", proc.stdout)
             self.assertNotIn("top-secret-cron-token-xyz", proc.stderr)
             self.assertIn("X-Cron-Secret=<REDACTED>", proc.stdout)
@@ -465,7 +465,7 @@ class TestCloudSchedulerSyncCLI(SimpleTestCase):
             calls = [json.loads(line) for line in log_path.read_text().splitlines()]
             create_calls = [c for c in calls if c[:3] == ["scheduler", "jobs", "create"]]
             update_calls = [c for c in calls if c[:3] == ["scheduler", "jobs", "update"]]
-            self.assertEqual(len(create_calls), 32)
+            self.assertEqual(len(create_calls), 33)
             self.assertEqual(len(update_calls), 2)
             self.assertTrue(
                 any("--headers=X-Cron-Secret=top-secret-cron-token-xyz" in c for c in create_calls)
@@ -524,7 +524,7 @@ class TestCloudSchedulerSyncCLI(SimpleTestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertIn("Summary [APPLY]: total=34 create=33 update=1", proc.stdout)
+            self.assertIn("Summary [APPLY]: total=35 create=34 update=1", proc.stdout)
             self.assertNotIn(secret, proc.stdout)
             self.assertNotIn(secret, proc.stderr)
             self.assertIn("^@^X-Cron-Secret=<REDACTED>", proc.stdout)
@@ -532,7 +532,7 @@ class TestCloudSchedulerSyncCLI(SimpleTestCase):
             calls = [json.loads(line) for line in log_path.read_text().splitlines()]
             create_calls = [c for c in calls if c[:3] == ["scheduler", "jobs", "create"]]
             update_calls = [c for c in calls if c[:3] == ["scheduler", "jobs", "update"]]
-            self.assertEqual(len(create_calls), 33)
+            self.assertEqual(len(create_calls), 34)
             self.assertEqual(len(update_calls), 1)
             self.assertTrue(
                 all(f"--headers=^@^X-Cron-Secret={secret}" in c for c in create_calls)

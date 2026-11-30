@@ -66,7 +66,11 @@ from recaps.tenant_overview import (
     _tenant_kpi_totals_window,
     tenant_conversion_kpis,
 )
-from recaps.weekly_narration import numbers_are_grounded, previous_complete_week
+from recaps.weekly_narration import (
+    numbers_are_grounded,
+    previous_complete_week,
+    ungrounded_tokens,
+)
 from utils.ai_text import AiUnavailable, generate_summary
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import StrictIsAuthenticated
@@ -254,6 +258,7 @@ def week_facts(
         facts["states"] = [
             {"state": r["label"], "consumers_sampled": r["consumers"]} for r in states
         ]
+        facts["state_count"] = len(states)
 
     prev_start, prev_end = _previous_period(period, start, end)
     prev_events, _prev_recaps = _tenant_event_recap_counts_window(
@@ -274,6 +279,8 @@ def week_facts(
         {"type": kinds.get(c.kind, "comment"), "text": c.text}
         for c in comments[:MAX_COMMENTS]
     ]
+    if facts["consumer_comments"]:
+        facts["comment_count"] = len(facts["consumer_comments"])
     if period == PERIOD_MONTH:
         # The same stored themes the report shows for these dates; the
         # counts are the ones computed there, not the model's.
@@ -306,6 +313,75 @@ def _tidy(text: str) -> str:
     return "\n\n".join(paragraphs)
 
 
+def fallback_weekly_summary(facts: dict, period: str = PERIOD_WEEK) -> str:
+    """Deterministic, 100%-grounded summary built strictly from ``facts``."""
+    brand = (facts.get("brand") or "The program").strip()
+    span = (facts.get(period) or "").strip()
+    events_run = int(facts.get("events_run") or 0)
+    event_word = "event" if events_run == 1 else "events"
+
+    state_codes = [
+        str(s.get("state")).strip()
+        for s in (facts.get("states") or [])
+        if isinstance(s, dict) and s.get("state")
+    ]
+    store_names = [
+        str(s.get("store")).strip()
+        for s in (facts.get("stores") or [])
+        if isinstance(s, dict) and s.get("store")
+    ]
+
+    p1 = f"{brand} ran {events_run} {event_word}"
+    if span:
+        p1 += f" from {span}" if period == PERIOD_WEEK else f" in {span}"
+    if state_codes:
+        p1 += f" across {', '.join(state_codes)}."
+    else:
+        p1 += "."
+    if store_names:
+        p1 += f" Listed locations included {', '.join(store_names[:3])}."
+
+    sampled = int(facts.get("consumers_sampled") or 0)
+    metric_parts = [f"sampled {sampled} consumers"]
+    if "samples_handed_out" in facts:
+        metric_parts.append(f"handed out {facts['samples_handed_out']} samples")
+    if "units_sold" in facts:
+        metric_parts.append(f"sold {facts['units_sold']} units")
+    if len(metric_parts) == 1:
+        p2 = f"The program {metric_parts[0]}."
+    elif len(metric_parts) == 2:
+        p2 = f"The program {metric_parts[0]} and {metric_parts[1]}."
+    else:
+        p2 = f"The program {', '.join(metric_parts[:-1])}, and {metric_parts[-1]}."
+    if "first_time_consumers" in facts:
+        p2 += f" First-time consumers totaled {facts['first_time_consumers']}."
+    conv = facts.get("conversion")
+    if isinstance(conv, dict) and conv.get("conversion_percent") is not None:
+        p2 += (
+            f" Conversion was {conv['conversion_percent']}%, based on "
+            f"{conv['units_sold']} units sold across "
+            f"{conv['sampled_at_those_events']} consumers sampled at retail and "
+            "on-premise events."
+        )
+
+    paragraphs = [p1, p2]
+    if period == PERIOD_MONTH:
+        paragraphs.insert(0, "Hi team,")
+
+    prev = facts.get(f"previous_{period}")
+    if isinstance(prev, dict) and prev.get("events_run"):
+        prev_events = int(prev["events_run"])
+        prev_word = "event" if prev_events == 1 else "events"
+        prev_span = prev.get(period) or f"the previous {period}"
+        prep = "From" if period == PERIOD_WEEK else "In"
+        paragraphs.append(
+            f"{prep} {prev_span}, the program ran {prev_events} {prev_word} and "
+            f"sampled {prev['consumers_sampled']} consumers."
+        )
+
+    return "\n\n".join(paragraphs)
+
+
 def compose_summary(
     facts: dict, period: str = PERIOD_WEEK
 ) -> tuple[str | None, str | None]:
@@ -313,9 +389,10 @@ def compose_summary(
     if not int(facts.get("approved_recaps") or 0):
         return None, REASON_NO_RECAPS
     system = _SYSTEM_MONTH if period == PERIOD_MONTH else _SYSTEM
-    user = "FACTS:\n" + json.dumps(facts, indent=2, ensure_ascii=False)
-    # One more try when a draft holds a number that is not in the facts;
-    # after that it is not kept.
+    base_user = "FACTS:\n" + json.dumps(facts, indent=2, ensure_ascii=False)
+    user = base_user
+    # One more try when a draft holds a number that is not in the facts,
+    # naming the exact offending tokens so the model can strip them.
     for _attempt in range(2):
         try:
             text = generate_summary(system, user)
@@ -327,8 +404,16 @@ def compose_summary(
         body = _tidy(text or "")
         if not body:
             return None, REASON_UNAVAILABLE
-        if numbers_are_grounded(body, facts):
+        offenders = ungrounded_tokens(body, facts)
+        if not offenders:
             return body, None
+        user = (
+            base_user
+            + "\n\nIMPORTANT: Your previous draft included numbers or terms not "
+            f"present in FACTS ({', '.join(offenders)}). Rewrite the summary "
+            "using ONLY exact numbers that appear verbatim in FACTS. Never count "
+            "items, derive new percentages, or write any number not in FACTS."
+        )
     return None, REASON_UNGROUNDED
 
 
@@ -339,6 +424,7 @@ def generate_summary_draft(
     period: str = PERIOD_WEEK,
     *,
     facts: dict | None = None,
+    allow_grounded_fallback: bool = False,
 ):
     """Write (or rewrite) the summary for one brand and week.
 
@@ -357,6 +443,15 @@ def generate_summary_draft(
     if facts is None:
         facts = week_facts(tenant_id, start, end, period)
     body, reason = compose_summary(facts, period)
+    if (
+        body is None
+        and reason == REASON_UNGROUNDED
+        and allow_grounded_fallback
+        and int(facts.get("approved_recaps") or 0) > 0
+    ):
+        candidate = fallback_weekly_summary(facts, period)
+        if candidate and numbers_are_grounded(candidate, facts):
+            body, reason = candidate, None
     if body is None:
         return None, reason
     now = timezone.now()
@@ -557,7 +652,12 @@ def generate_week_drafts(
             else:
                 try:
                     row, reason = generate_summary_draft(
-                        tenant.id, start, end, period, facts=new_facts
+                        tenant.id,
+                        start,
+                        end,
+                        period,
+                        facts=new_facts,
+                        allow_grounded_fallback=(period == PERIOD_WEEK),
                     )
                 except Exception:  # noqa: BLE001
                     logger.exception(
@@ -574,7 +674,13 @@ def generate_week_drafts(
             entry["result"] = "would_write"
         else:
             try:
-                row, reason = generate_summary_draft(tenant.id, start, end, period)
+                row, reason = generate_summary_draft(
+                    tenant.id,
+                    start,
+                    end,
+                    period,
+                    allow_grounded_fallback=(period == PERIOD_WEEK),
+                )
             except Exception:  # noqa: BLE001
                 logger.exception("weekly summary failed tenant=%s", tenant.id)
                 row, reason = None, REASON_UNAVAILABLE
@@ -608,7 +714,9 @@ def catch_up_week_drafts(
     additional recaps for that week were approved later in the week.
     """
     n_weeks = max(1, min(int(lookback_weeks or 1), 12))
-    latest_start, latest_end = _ops_week(today)
+    bounds = week_bounds(None, today)
+    assert bounds is not None
+    latest_start, latest_end = bounds
     weeks_out: list[dict] = []
     for offset in range(n_weeks - 1, -1, -1):
         w_start = latest_start - timedelta(days=7 * offset)
