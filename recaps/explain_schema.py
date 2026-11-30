@@ -91,13 +91,45 @@ class SampleNext:
     items: list[SampleNextItem]
 
 
+_CLIENT_PORTAL_HOSTS = frozenset(
+    {
+        "client.igniteproductions.co",
+        "spark-new-client.web.app",
+        "spark-new-client.firebaseapp.com",
+    }
+)
+
+
+def _is_client_portal_request(info: strawberry.Info) -> bool:
+    """True when the GraphQL call originates from the Brand Client Portal host."""
+    from urllib.parse import urlparse
+
+    request = getattr(info.context, "request", None) if info.context else None
+    if request is None:
+        return False
+    headers = getattr(request, "headers", None) or {}
+    for header_name in ("Origin", "Referer"):
+        raw = (headers.get(header_name) or "").strip()
+        if not raw:
+            continue
+        try:
+            host = (urlparse(raw).hostname or "").strip().lower()
+        except ValueError:
+            host = ""
+        if host in _CLIENT_PORTAL_HOSTS:
+            return True
+    return False
+
+
 async def _scope(info: strawberry.Info, tenant_id) -> tuple[int | None, bool]:
-    """(the tenant to read, whether the caller is Ignite staff)."""
+    """(the tenant to read, whether the caller gets Ignite staff-only fields)."""
     from recaps.report_types import _CampaignReportService
 
     service = _CampaignReportService()
     try:
         target = await service.resolve_target_tenant_id(info, tenant_id)
+        if _is_client_portal_request(info):
+            return target, False
         staff = await service.is_staff_caller(info)
     except Exception:  # noqa: BLE001 — out of scope reads as "nothing"
         return None, False

@@ -928,3 +928,23 @@ class TestDashboardExplain(AmbassadorsGraphQLTestCase):
         heb_item = next(i for i in items if i["name"] == "HEB" and i["kind"] == "revisit")
         assert heb_item["lat"] == pytest.approx(29.7604)
         assert heb_item["lng"] == pytest.approx(-95.3698)
+
+
+def test_is_client_portal_request_suppresses_staff_scope():
+    from types import SimpleNamespace
+
+    from recaps.explain_schema import _is_client_portal_request
+
+    def _info(origin="", referer=""):
+        headers = {}
+        if origin:
+            headers["Origin"] = origin
+        if referer:
+            headers["Referer"] = referer
+        return SimpleNamespace(context=SimpleNamespace(request=SimpleNamespace(headers=headers)))
+
+    assert _is_client_portal_request(_info(origin="https://client.igniteproductions.co")) is True
+    assert _is_client_portal_request(_info(referer="https://client.igniteproductions.co/store/s42")) is True
+    assert _is_client_portal_request(_info(origin="https://spark-new-client.web.app")) is True
+    assert _is_client_portal_request(_info(origin="https://admin.igniteproductions.co")) is False
+    assert _is_client_portal_request(_info()) is False
