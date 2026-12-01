@@ -145,6 +145,116 @@ def test_not_a_receipt_has_no_detail():
     assert interpret_detail(receipt(is_receipt=False))["ticket_number"] == ""
 
 
+def test_king_soopers_informational_savings_lines_are_dropped_not_double_counted():
+    brew_tokens = brand_tokens("Brew Dr. Kombucha")
+    items = []
+    for label in (
+        "BREW DR ICED",
+        "BRW DR ICE TEA LMN",
+        "BRW DR ICE TEA LMN",
+        "BREW DR ICED TEA",
+        "BREW DR ICED",
+        "BREW DR ICED TEA",
+        "BRW DR ICE MNG PSN",
+        "BREW DR ICED TEA",
+        "BRW DR ICE MNG PSN",
+    ):
+        items.append({"name": label, "qty": "1", "unitPrice": "2.70", "amount": "2.70", "isBrandProduct": True})
+        items.append({"name": "SOOPER SAVINGS", "qty": "", "unitPrice": "", "amount": "-0.29", "isBrandProduct": False})
+
+    raw = {
+        "isReceipt": True,
+        "totalLegible": True,
+        "total": "26.10",
+        "merchant": "King Soopers",
+        "storeNumber": "138",
+        "date": "2026-11-27",
+        "lines": [{"amount": "26.10", "kind": "charge"}],
+        "address": "",
+        "city": "Erie",
+        "state": "CO",
+        "ticketNumber": "168",
+        "register": "651",
+        "time": "15:13",
+        "items": items,
+        "subtotal": "",
+        "fees": "",
+        "tax": "1.80",
+        "cardLast4": "0205",
+        "confidence": 0.95,
+        "receiptCount": 1,
+    }
+    out = interpret_detail(raw, brew_tokens)
+    assert out["arithmetic_ok"] is True
+    assert out["arithmetic_note"] == ""
+    assert out["confidence"] == 0.95
+    assert len(out["line_items"]) == 9
+    assert all("SAVINGS" not in i["name"] for i in out["line_items"])
+    assert sum(Decimal(i["amount"]) for i in out["line_items"]) == Decimal("24.30")
+
+    # Also reconciles when model emitted unsigned +0.29 or when subtotal is printed.
+    unsigned_items = [
+        {**it, "amount": "0.29"} if it["name"] == "SOOPER SAVINGS" else it
+        for it in items
+    ]
+    out_unsigned = interpret_detail({**raw, "items": unsigned_items, "subtotal": "24.30"}, brew_tokens)
+    assert out_unsigned["arithmetic_ok"] is True
+    assert len(out_unsigned["line_items"]) == 9
+
+
+def test_real_discounts_and_mixed_coupons_reconcile_cleanly():
+    brew_tokens = brand_tokens("Brew Dr. Kombucha")
+    # 1. Costco-style gross item + real subtracted INSTANT SAVINGS (-3.50) stays kept.
+    costco = receipt(
+        store="441",
+        total="15.49",
+        subtotal="15.49",
+        tax="0.00",
+        items=[
+            ("BREW DR VARIETY CASE", "1", "18.99", "18.99"),
+            ("INSTANT SAVINGS", "1", "-3.50", "-3.50"),
+        ],
+    )
+    out_costco = interpret_detail(costco, brew_tokens)
+    assert out_costco["arithmetic_ok"] is True
+    assert len(out_costco["line_items"]) == 2
+
+    # 2. Unsigned real discount ("PROMO SAVINGS 2.00" off $10.99 -> $8.99 subtotal) flips negative.
+    unsigned_real = receipt(
+        store="500",
+        total="9.62",
+        subtotal="8.99",
+        tax="0.63",
+        items=[
+            ("BREW DR 4PK", "1", "10.99", "10.99"),
+            ("PROMO SAVINGS", "1", "2.00", "2.00"),
+        ],
+    )
+    out_flipped = interpret_detail(unsigned_real, brew_tokens)
+    assert out_flipped["arithmetic_ok"] is True
+    assert [i["amount"] for i in out_flipped["line_items"]] == ["10.99", "-2.00"]
+
+    # 3. King Soopers informational SOOPER SAVINGS (-0.29) + real DIGITAL COUPON (-1.00):
+    #    drops SOOPER SAVINGS while preserving DIGITAL COUPON.
+    mixed = receipt(
+        store="138",
+        total="4.73",
+        subtotal="",
+        tax="0.33",
+        items=[
+            ("BREW DR ICED", "2", "2.70", "5.40"),
+            ("SOOPER SAVINGS", "", "", "-0.58"),
+            ("DIGITAL COUPON", "", "", "-1.00"),
+        ],
+    )
+    out_mixed = interpret_detail(mixed, brew_tokens)
+    assert out_mixed["arithmetic_ok"] is True
+    assert [(i["name"], i["amount"]) for i in out_mixed["line_items"]] == [
+        ("BREW DR ICED", "5.40"),
+        ("DIGITAL COUPON", "-1.00"),
+    ]
+
+
 # ─── With the database ──────────────────────────────────────────────
 
 
@@ -516,6 +626,125 @@ class TestReceiptAudit(AmbassadorsGraphQLTestCase):
         assert body["flags"]["dry_run"] is True
         assert bad.status_code == 400
         assert not recap_models.ReceiptReading.objects.exists()
+
+    def test_reconcile_stored_readings_repairs_historical_sooper_savings_and_clears_math_flag(self):
+        r = self.recap("King Soopers #138 Erie", store_number="138")
+        f = self.file(r, "king_soopers.jpg")
+        raw_items = []
+        stored_items = []
+        for idx in range(9):
+            raw_items.append(
+                {
+                    "name": f"Fizz Test Iced Tea {idx}",
+                    "qty": "1",
+                    "unitPrice": "2.70",
+                    "amount": "2.70",
+                    "isBrandProduct": True,
+                }
+            )
+            raw_items.append(
+                {
+                    "name": "SOOPER SAVINGS",
+                    "qty": "",
+                    "unitPrice": "",
+                    "amount": "-0.29",
+                    "isBrandProduct": False,
+                }
+            )
+            stored_items.append(
+                {"name": f"Fizz Test Iced Tea {idx}", "qty": 1.0, "unitPrice": "2.70", "amount": "2.70", "isBrand": True}
+            )
+            stored_items.append(
+                {"name": "SOOPER SAVINGS", "qty": None, "unitPrice": None, "amount": "-0.29", "isBrand": False}
+            )
+        raw_payload = {
+            "isReceipt": True,
+            "totalLegible": True,
+            "total": "26.10",
+            "merchant": "King Soopers",
+            "storeNumber": "138",
+            "date": "2026-10-23",
+            "lines": [{"amount": "26.10", "kind": "charge"}],
+            "address": "",
+            "city": "Erie",
+            "state": "CO",
+            "ticketNumber": "168",
+            "register": "651",
+            "time": "15:13",
+            "items": raw_items,
+            "subtotal": "",
+            "fees": "",
+            "tax": "1.80",
+            "cardLast4": "0205",
+            "confidence": 0.95,
+            "receiptCount": 1,
+        }
+        reading = recap_models.ReceiptReading.objects.create(
+            custom_recap_file=f,
+            status="read",
+            total=Decimal("26.10"),
+            merchant="King Soopers",
+            store_number="138",
+            city="Erie",
+            state_code="CO",
+            receipt_date="2026-10-23",
+            purchase_time="15:13",
+            ticket_number="168",
+            register="651",
+            tax=Decimal("1.80"),
+            card_last4="0205",
+            confidence=0.4,
+            arithmetic_ok=False,
+            arithmetic_note="Items $21.69 + fees $0.00 + tax $1.80 = $23.49, but the printed total is $26.10 (off by $2.61)",
+            line_items=stored_items,
+            raw=raw_payload,
+            reader_version=3,
+        )
+        recap_models.RecapFlag.objects.create(
+            tenant=self.tenant,
+            custom_recap=r,
+            kind=recap_models.RecapFlag.KIND_RECEIPT_MATH,
+            severity="low",
+            explanation="The total on ticket 168 doesn't add up.",
+            dedupe_key=f"file:{f.id}",
+            details={"fileId": f.id},
+        )
+
+        with override_settings(INTERNAL_CRON_SECRET="s3cret", RECEIPT_FLAGS_ENABLED=True):
+            dry_res = Client().post(
+                "/internal/cron/read-recap-receipts",
+                {"dry_run": "true", "limit": "1"},
+                HTTP_X_CRON_SECRET="s3cret",
+            )
+            assert dry_res.status_code == 200
+            assert dry_res.json()["reconciled"]["reconciled"] == 1
+            reading.refresh_from_db()
+            assert reading.arithmetic_ok is False  # dry_run leaves DB untouched
+
+            live_res = Client().post(
+                "/internal/cron/read-recap-receipts",
+                {"dry_run": "false", "limit": "1"},
+                HTTP_X_CRON_SECRET="s3cret",
+            )
+        assert live_res.status_code == 200
+        payload = live_res.json()
+        assert payload["reconciled"]["reconciled"] == 1
+        assert payload["reconciled"]["cleared_math_flags"] == 1
+
+        reading.refresh_from_db()
+        assert reading.arithmetic_ok is True
+        assert reading.arithmetic_note == ""
+        assert reading.confidence == 0.95
+        assert len(reading.line_items) == 9
+
+        assert not recap_models.RecapFlag.objects.filter(
+            custom_recap=r, kind=recap_models.RecapFlag.KIND_RECEIPT_MATH
+        ).exists()
+        spend = recap_spend(r.id)["totals"]
+        assert spend["total"] == Decimal("26.10")
+        assert spend["product"] == Decimal("24.30")
+        assert spend["unitemized"] == Decimal("0.00")
+        assert spend["tax"] == Decimal("1.80")
 
     # GraphQL, through the real schema, with the field set the web app uses
 

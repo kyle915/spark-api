@@ -137,9 +137,14 @@ RECEIPT_USER_V3 = (
     "number, the purchase date (YYYY-MM-DD; a two-digit year such as "
     "11/24/26 means 2026) and time (24-hour HH:MM).\n"
     "List every purchased item in `items` with its name as printed, "
-    "quantity, unit price and line amount (a discount or coupon is a "
-    "negative amount, including store savings and loyalty-card lines such as "
-    "'KROGER SAVINGS 0.29' printed without a minus sign). Put bag fees, bottle deposits, CRV and similar fees "
+    "quantity, unit price and line amount. Include a discount or coupon line "
+    "(as a negative amount) only when it is subtracted from the item price "
+    "above it to reach the subtotal/total (such as a coupon or instant rebate "
+    "printed with a minus sign like '-1.00' or '3.00-'); omit informational "
+    "savings or loyalty callouts whose discount is already built into the "
+    "item's printed price (such as 'SOOPER SAVINGS 0.29', 'KROGER SAVINGS "
+    "0.29', 'MEMBER SAVINGS', 'YOU SAVED' or 'REG 2.99' printed without a "
+    "minus sign under a sale-priced item). Put bag fees, bottle deposits, CRV and similar fees "
     "in `fees` (their sum), not in items. Give the printed subtotal and "
     "sales tax. Set isBrandProduct on an item when it is one of the brand's "
     "products listed below. Give cardLast4 only if exactly four card digits "
@@ -504,6 +509,154 @@ def parse_receipt_count(parsed: dict | None) -> int:
     return max(1, min(count, 20))
 
 
+_INFORMATIONAL_SAVINGS_RE = re.compile(
+    r"\b(?:"
+    r"savings?|"
+    r"you\s+save[ds]?|"
+    r"total\s+save[ds]?|"
+    r"reg(?:ular)?\s+price|"
+    r"orig(?:inal)?\s+price|"
+    r"member\s+(?:price|disc(?:ount)?)|"
+    r"card\s+(?:price|disc(?:ount)?)|"
+    r"loyalty\s*(?:disc(?:ount)?|card)?|"
+    r"club\s+card|"
+    r"price\s+plus|"
+    r"vic\s+(?:card|special)|"
+    r"mega\s+event|"
+    r"bonus\s+(?:buy|card)"
+    r")\b",
+    re.IGNORECASE,
+)
+_DISCOUNT_CALLOUT_RE = re.compile(
+    r"\b(?:"
+    r"save[ds]?|discounts?|disc|coupons?|cpn|promo(?:tion)?s?|rebates?|"
+    r"markdowns?|rewards?|m?perks"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _negate_item(item: dict, amount: Decimal) -> tuple[dict, Decimal]:
+    neg = -abs(amount)
+    unit = parse_signed_money(item.get("unitPrice"))
+    neg_unit = str(-abs(unit)) if unit is not None and unit > 0 else item.get("unitPrice")
+    return {**item, "amount": str(neg), "unitPrice": neg_unit}, neg
+
+
+def reconcile_savings_items(
+    items: list[dict],
+    amounts: list[Decimal],
+    fees: Decimal | None,
+    tax: Decimal | None,
+    subtotal: Decimal | None,
+    total: Decimal | None,
+) -> tuple[list[dict], list[Decimal], bool | None, str]:
+    """Reconcile informational loyalty/savings callouts vs real discounts.
+
+    Grocery chains print savings two ways:
+      1. Net-priced item + informational callout (King Soopers ``SOOPER
+         SAVINGS 0.29``, Kroger, Safeway, Publix): the item line above is
+         ALREADY the discounted sale price, so counting the savings line
+         again under-counts (or over-counts) the receipt by the exact savings
+         sum.
+      2. Gross-priced item + real subtracted discount (Costco ``INSTANT
+         SAVINGS 3.50-``, manufacturer coupons): the discount line is
+         genuinely subtracted to reach the subtotal/total.
+
+    When all lines already satisfy :func:`check_arithmetic`, nothing is
+    touched. Otherwise we test dropping informational savings callouts (or
+    flipping unsigned real discounts) and accept a transform when it makes
+    the receipt reconcile against the printed subtotal/total.
+    """
+    ok, note = check_arithmetic(amounts, fees, tax, subtotal, total)
+    if ok is True or not items or (subtotal is None and total is None):
+        return items, amounts, ok, note
+
+    def _is_info(name: str) -> bool:
+        return bool(_INFORMATIONAL_SAVINGS_RE.search(name or ""))
+
+    def _is_disc(name: str) -> bool:
+        return bool(
+            _INFORMATIONAL_SAVINGS_RE.search(name or "")
+            or _DISCOUNT_CALLOUT_RE.search(name or "")
+        )
+
+    candidates: list[tuple[list[dict], list[Decimal]]] = []
+
+    # 1. Drop informational savings callouts (keeps real coupons like DIGITAL COUPON -1.00).
+    no_info = [(it, amt) for it, amt in zip(items, amounts) if not _is_info(it["name"])]
+    if 0 < len(no_info) < len(items):
+        candidates.append(([p[0] for p in no_info], [p[1] for p in no_info]))
+
+    # 2. Drop all savings / discount / coupon callout lines (for stores that
+    #    label already-applied callouts "PROMO DISCOUNT 0.29" or "MEMBER COUPON").
+    no_disc = [(it, amt) for it, amt in zip(items, amounts) if not _is_disc(it["name"])]
+    if 0 < len(no_disc) < len(items) and len(no_disc) != len(no_info):
+        candidates.append(([p[0] for p in no_disc], [p[1] for p in no_disc]))
+
+    # 3. Flip unsigned real discounts (printed without a minus sign under a
+    #    gross-priced item and emitted as +X.XX by the model).
+    pos_disc = [
+        idx
+        for idx, (it, amt) in enumerate(zip(items, amounts))
+        if amt > 0 and (_is_info(it["name"]) or (_is_disc(it["name"]) and not it.get("isBrand")))
+    ]
+    if pos_disc:
+        flipped = [
+            _negate_item(it, amt) if idx in pos_disc else (it, amt)
+            for idx, (it, amt) in enumerate(zip(items, amounts))
+        ]
+        candidates.append(([p[0] for p in flipped], [p[1] for p in flipped]))
+
+    # 4. Drop informational savings AND flip positive coupon/discount lines.
+    if 0 < len(no_info) < len(items):
+        mixed_pos = [
+            idx
+            for idx, (it, amt) in enumerate(no_info)
+            if amt > 0 and _is_disc(it["name"]) and not it.get("isBrand")
+        ]
+        if mixed_pos:
+            mixed = [
+                _negate_item(it, amt) if idx in mixed_pos else (it, amt)
+                for idx, (it, amt) in enumerate(no_info)
+            ]
+            candidates.append(([p[0] for p in mixed], [p[1] for p in mixed]))
+
+    for cand_items, cand_amounts in candidates:
+        c_ok, c_note = check_arithmetic(cand_amounts, fees, tax, subtotal, total)
+        if c_ok is True:
+            return cand_items, cand_amounts, c_ok, c_note
+
+    # 5. Near-exact fallback: if informational savings lines clearly caused the
+    #    bulk of the discrepancy alongside a minor fee/rounding gap (<= $0.50),
+    #    still strip the duplicate savings callouts.
+    if 0 < len(no_info) < len(items):
+        target = (
+            subtotal
+            if subtotal is not None
+            else (abs(total) - (fees or Decimal("0")) - (tax or Decimal("0")))
+        )
+        cand_a_items = [p[0] for p in no_info]
+        cand_a_amounts = [p[1] for p in no_info]
+        err_with = abs(sum(amounts, Decimal("0")) - target)
+        err_without = abs(sum(cand_a_amounts, Decimal("0")) - target)
+        savings_mag = abs(
+            sum(
+                (amt for it, amt in zip(items, amounts) if _is_info(it["name"])),
+                Decimal("0"),
+            )
+        )
+        if (
+            savings_mag >= Decimal("0.10")
+            and err_without <= Decimal("0.50")
+            and (err_with - err_without) >= (savings_mag * Decimal("0.8")).quantize(_CENT)
+        ):
+            c_ok, c_note = check_arithmetic(cand_a_amounts, fees, tax, subtotal, total)
+            return cand_a_items, cand_a_amounts, c_ok, c_note
+
+    return items, amounts, ok, note
+
+
 def interpret_detail(parsed: dict | None, tokens: set[str] | None = None) -> dict:
     """Model output → the v3 fields (address, ticket, items, fees, tax,
     card last four, confidence, arithmetic, duplicate keys). Pure."""
@@ -549,7 +702,9 @@ def interpret_detail(parsed: dict | None, tokens: set[str] | None = None) -> dic
     subtotal = parse_signed_money(parsed.get("subtotal"))
     total = parse_total(parsed.get("total")) if parsed.get("totalLegible") is True else None
     if items_ok:
-        ok, note = check_arithmetic(amounts, fees, tax, subtotal, total)
+        items, amounts, ok, note = reconcile_savings_items(
+            items, amounts, fees, tax, subtotal, total
+        )
     else:
         ok, note = False, "Some item amounts could not be read"
     try:
@@ -967,6 +1122,120 @@ def read_pending_receipts(
             )
     report_extra["capped"] = budget < limit and pending.count() > 0
     return {**counts, **report_extra, "ai_unavailable": False, "recap_ids": sorted(touched)}
+
+
+def reconcile_stored_readings(
+    *,
+    tenant_id: int | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """Re-interpret stored ``ReceiptReading.raw`` payloads whose arithmetic was
+    not ``True`` — zero vision API calls.
+
+    Repairs historical readings where informational loyalty/savings lines
+    (e.g. ``SOOPER SAVINGS``, ``KROGER SAVINGS``) were counted as extra negative
+    items, updates ``line_items`` / ``arithmetic_ok`` / ``arithmetic_note`` /
+    ``confidence``, removes parser-generated unreviewed ``receipt_math`` flags
+    on repaired files, and returns touched ``recap_ids`` for flag evaluation.
+    """
+    from recaps.models import RecapFlag, ReceiptReading
+
+    qs = (
+        ReceiptReading.objects.filter(
+            status=ReceiptReading.STATUS_READ,
+            custom_recap_file__custom_recap__isnull=False,
+        )
+        .exclude(arithmetic_ok=True)
+        .select_related("custom_recap_file", "custom_recap_file__custom_recap")
+    )
+    if tenant_id:
+        qs = qs.filter(custom_recap_file__custom_recap__tenant_id=tenant_id)
+    if date_from or date_to:
+        qs = qs.filter(_event_window_q("custom_recap_file__custom_recap__", date_from, date_to))
+
+    hints: dict[int, tuple[str, set[str]]] = {}
+    scanned = 0
+    updated = 0
+    cleared_math_flags = 0
+    touched: set[int] = set()
+    samples: list[dict] = []
+
+    for row in qs.order_by("-id")[:5000]:
+        raw = row.raw
+        if not isinstance(raw, dict) or raw.get("isReceipt") is not True or not raw.get("items"):
+            continue
+        scanned += 1
+        recap = row.custom_recap_file.custom_recap
+        tid = recap.tenant_id
+        if tid not in hints:
+            try:
+                hints[tid] = brand_hint_for_tenant(tid)
+            except Exception:  # noqa: BLE001
+                hints[tid] = ("", set())
+        _, tokens = hints[tid]
+        detail = interpret_detail(raw, tokens)
+        new_items = detail["line_items"]
+        new_ok = detail["arithmetic_ok"]
+        new_note = detail["arithmetic_note"]
+        new_conf = detail["confidence"]
+        if (
+            new_items == (row.line_items or [])
+            and new_ok == row.arithmetic_ok
+            and new_note == (row.arithmetic_note or "")
+            and new_conf == row.confidence
+        ):
+            continue
+
+        updated += 1
+        touched.add(recap.id)
+        if len(samples) < 25:
+            samples.append(
+                {
+                    "fileId": row.custom_recap_file_id,
+                    "recapId": recap.id,
+                    "merchant": row.merchant,
+                    "ticket": row.ticket_number,
+                    "beforeOk": row.arithmetic_ok,
+                    "afterOk": new_ok,
+                    "beforeLines": len(row.line_items or []),
+                    "afterLines": len(new_items),
+                }
+            )
+        if dry_run:
+            continue
+
+        row.line_items = new_items
+        row.arithmetic_ok = new_ok
+        row.arithmetic_note = new_note
+        row.confidence = new_conf
+        row.save(update_fields=["line_items", "arithmetic_ok", "arithmetic_note", "confidence"])
+
+        if new_ok is True:
+            deleted, _ = RecapFlag.objects.filter(
+                custom_recap_id=recap.id,
+                kind=RecapFlag.KIND_RECEIPT_MATH,
+                dedupe_key=f"file:{row.custom_recap_file_id}",
+                resolved_by__isnull=True,
+            ).delete()
+            cleared_math_flags += deleted
+
+        try:
+            from pilot.finance import sync_auto_match_after_ocr
+
+            sync_auto_match_after_ocr(row)
+        except Exception:  # noqa: BLE001
+            logger.exception("auto-match sync for reconciled reading %s failed", row.id)
+
+    return {
+        "scanned": scanned,
+        "reconciled": updated,
+        "cleared_math_flags": cleared_math_flags,
+        "dry_run": dry_run,
+        "recap_ids": sorted(touched),
+        "samples": samples,
+    }
 
 
 def _save_failure(recap_file, attempts: int, error: str, *, called: bool) -> None:

@@ -3573,7 +3573,7 @@ class ReadRecapReceiptsView(View):
             return _param(name).lower() in ("1", "true", "yes", "on")
 
         from recaps.receipt_flags import check_recaps, flags_enabled
-        from recaps.receipt_reader import read_pending_receipts
+        from recaps.receipt_reader import read_pending_receipts, reconcile_stored_readings
 
         dry_run = _bool("dry_run")
         tenant_id = _int("tenant_id", None)
@@ -3619,6 +3619,25 @@ class ReadRecapReceiptsView(View):
                 {"ok": False, "error": "read-failed", "detail": str(exc)}, status=500
             )
 
+        reconcile_raw = _param("reconcile").lower()
+        run_reconcile = not file_ids and reconcile_raw not in ("0", "false", "no", "off")
+        reconciled: dict = {"skipped": True}
+        if run_reconcile:
+            try:
+                reconciled = reconcile_stored_readings(
+                    tenant_id=tenant_id,
+                    date_from=date_from,
+                    date_to=date_to,
+                    dry_run=dry_run,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Receipt stored-reading reconciliation failed")
+                reconciled = {"error": str(exc)[:200]}
+
+        touched_recap_ids = list(
+            dict.fromkeys([*(report.get("recap_ids") or []), *(reconciled.get("recap_ids") or [])])
+        )
+
         flags_mode = (_param("flags") or "on").lower()
         flag_report: dict = {"skipped": True}
         run_flags = flags_mode != "off" and (flags_enabled() or (flags_mode == "force" and dry_run))
@@ -3626,7 +3645,7 @@ class ReadRecapReceiptsView(View):
             try:
                 flag_report = check_recaps(
                     tenant_id=tenant_id,
-                    recap_ids=report.get("recap_ids") or [],
+                    recap_ids=touched_recap_ids,
                     since_hours=max(1, min(_int("flag_hours", 2) or 2, 24 * 60)),
                     date_from=date_from,
                     date_to=date_to,
@@ -3639,7 +3658,13 @@ class ReadRecapReceiptsView(View):
         elif flags_mode != "off":
             flag_report = {"skipped": True, "reason": "RECEIPT_FLAGS_ENABLED is off"}
         report = {**report, "recap_ids": len(report.get("recap_ids") or [])}
-        return JsonResponse({"ok": True, "report": report, "flags": flag_report})
+        reconciled_summary = {
+            **reconciled,
+            "recap_ids": len(reconciled.get("recap_ids") or []),
+        }
+        return JsonResponse(
+            {"ok": True, "report": report, "reconciled": reconciled_summary, "flags": flag_report}
+        )
 
     def post(self, request: HttpRequest) -> HttpResponse:
         return self._run(request)

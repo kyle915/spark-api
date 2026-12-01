@@ -158,6 +158,17 @@ def summarize_receipt(rows: list) -> dict:
             product += amount
         else:
             other += amount
+    # When real store/coupon discounts exceed non-brand items (other < 0),
+    # apply that net discount against brand product spend so Brand product $
+    # never exceeds the receipt's actual pre-tax spend or invents Unitemized $.
+    if other < _ZERO and product > _ZERO:
+        shift = min(product, -other)
+        product = (product - shift).quantize(_CENT)
+        other = (other + shift).quantize(_CENT)
+    if other < _ZERO:
+        other = _ZERO
+    if product < _ZERO:
+        product = _ZERO
     total = _d(with_total.total) if with_total else None
     fees = _d((with_total or lines_from).fees)
     tax = _d((with_total or lines_from).tax)
