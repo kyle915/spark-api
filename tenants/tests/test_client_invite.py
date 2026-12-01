@@ -665,3 +665,59 @@ class TestRequestMagicLinkResendForClient(BaseGraphQLTestCase):
         magic_cls.return_value.send_async_now.assert_not_awaited()
         _, kwargs = invite_cls.call_args
         assert kwargs["tenant_name"] == "Torch THC"
+
+
+@pytest.mark.django_db(transaction=True)
+class TestAddTenantUserCommandClientInvite(BaseGraphQLTestCase):
+    """`add_tenant_user --apply --send-invite --role client` must verify
+    `UserStatus` and send the 7-day `ClientInviteMailer` welcome invite on
+    `client.igniteproductions.co` (never the 30-minute `MagicLinkMailer`)."""
+
+    @pytest.fixture(autouse=True)
+    def setup(self, db):
+        self.roles = self.setup_default_roles()
+
+    def test_add_tenant_user_client_verifies_status_and_sends_welcome_invite(self):
+        import io
+        from django.core.management import call_command
+        from gqlauth.models import UserStatus
+
+        tenant = self.create_tenant(name="American Ice")
+        sent: list[ClientInviteMailer] = []
+
+        with patch.object(
+            ClientInviteMailer,
+            "send_now",
+            autospec=True,
+            side_effect=lambda mailer_self: sent.append(mailer_self),
+        ):
+            out = io.StringIO()
+            call_command(
+                "add_tenant_user",
+                "--tenant-id",
+                str(tenant.id),
+                "--email",
+                "andy@americanice.com",
+                "--first-name",
+                "Andy",
+                "--last-name",
+                "Dunham",
+                "--role",
+                "client",
+                "--apply",
+                "--send-invite",
+                stdout=out,
+            )
+
+        user = User.objects.get(email="andy@americanice.com")
+        assert user.first_name == "Andy"
+        assert user.last_name == "Dunham"
+        assert TenantedUser.objects.filter(user=user, tenant=tenant, is_active=True).exists()
+        assert UserStatus.objects.get(user=user).verified is True
+
+        assert len(sent) == 1
+        env = sent[0].envelope()
+        assert env.subject == "You're invited to American Ice on Spark"
+        assert "client.igniteproductions.co/reset-password/" in sent[0].set_password_link
+        assert "client.igniteproductions.co/magic/" in sent[0].magic_link
+        assert sent[0].expires_days == 7

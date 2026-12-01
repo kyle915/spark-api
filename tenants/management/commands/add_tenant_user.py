@@ -15,9 +15,11 @@ sign in until someone sends the link, which is a state you can undo by doing
 nothing.
 
 Everything below matches `tenants.mutations.invite_user` on purpose — the same
-role map, the same unusable-password marker, the same MagicLinkMailer envelope
-and 30-minute expiry — so the two paths can't drift into sending two different
-emails or creating two different kinds of user.
+role map, the same unusable-password marker, the same UserStatus verification,
+and the same ClientInviteMailer (7-day welcome invite with Set Password, Google
+SSO, and one-click sign-in on client.igniteproductions.co for client contacts;
+30-minute MagicLinkMailer for admins/BAs) — so the two paths can't drift into
+sending two different emails or creating two different kinds of user.
 
 Idempotent. An existing user keeps their role (a role someone already set is
 not ours to overwrite), gains the tenant link if missing, and is reactivated if
@@ -185,12 +187,14 @@ class Command(BaseCommand):
             self.stdout.write("=" * 72)
             return
 
-        self._send_invite(user)
+        self._send_invite(user, tenant=tenant)
 
     # ------------------------------------------------------------------
 
     def _create_or_get(self, email, first_name, last_name, role_id, tenant):
         """Create the user (or reuse an existing one) and ensure the link."""
+        from tenants.mutations import _ensure_verified
+
         with transaction.atomic():
             user = User.objects.filter(email__iexact=email).first()
             created = False
@@ -210,13 +214,25 @@ class Command(BaseCommand):
                     role_id=role_id,
                 )
                 created = True
-            elif not user.is_active:
-                # delete_user soft-deletes by flipping this; magic-link login
-                # hard-rejects inactive users, so a re-invite without this
-                # looks successful and dead-ends.
-                user.is_active = True
-                user.save(update_fields=["is_active"])
-                self.stdout.write("  ~ reactivated a previously removed account")
+            else:
+                updates: list[str] = []
+                if not user.is_active:
+                    # delete_user soft-deletes by flipping this; magic-link login
+                    # hard-rejects inactive users, so a re-invite without this
+                    # looks successful and dead-ends.
+                    user.is_active = True
+                    updates.append("is_active")
+                    self.stdout.write("  ~ reactivated a previously removed account")
+                if first_name and not (user.first_name or "").strip():
+                    user.first_name = first_name
+                    updates.append("first_name")
+                if last_name and not (user.last_name or "").strip():
+                    user.last_name = last_name
+                    updates.append("last_name")
+                if updates:
+                    user.save(update_fields=updates)
+
+            _ensure_verified(user)
 
             if role_id == ROLE_MAP["admin"]:
                 tenants_qs = Tenant.objects.all()
@@ -233,21 +249,43 @@ class Command(BaseCommand):
                     link.save(update_fields=["is_active"])
             return user, created
 
-    def _send_invite(self, user) -> None:
+    def _send_invite(self, user, *, tenant=None) -> None:
         """Same token, link and envelope as `invite_user`."""
+        if getattr(user, "role_id", None) == ROLE_MAP["client"]:
+            from tenants.mutations import (
+                _client_invite_mailer,
+                _resolve_tenant_name_for_invite,
+            )
+
+            tenant_name = _resolve_tenant_name_for_invite(
+                user, tenant.id if tenant is not None else None
+            )
+            mailer = _client_invite_mailer(user, tenant_name=tenant_name)
+            mailer.send_now()
+
+            self.stdout.write("")
+            self.stdout.write("=" * 72)
+            self.stdout.write(
+                self.style.SUCCESS(
+                    f"Workspace welcome invite emailed to {user.email} "
+                    f"(tenant={tenant_name or 'Spark'}, valid 7 days)."
+                )
+            )
+            self.stdout.write(
+                "Includes Set Password, Continue with Google, and One-click "
+                "sign-in on client.igniteproductions.co."
+            )
+            self.stdout.write("=" * 72)
+            return
+
         from tenants.envelopes import MagicLinkMailer
 
         token = signing.dumps(
             {"u": user.id, "e": user.email}, salt="spark.magic-link.v1"
         )
-        if getattr(user, "role_id", None) == ROLE_MAP["client"]:
-            from utils.deep_links import client_frontend_base_url
-
-            base = client_frontend_base_url()
-        else:
-            base = getattr(
-                settings, "ADMIN_FRONTEND_URL", "https://admin.igniteproductions.co"
-            ).rstrip("/")
+        base = getattr(
+            settings, "ADMIN_FRONTEND_URL", "https://admin.igniteproductions.co"
+        ).rstrip("/")
         link = f"{base}/magic/{token}"
 
         mailer = MagicLinkMailer(
