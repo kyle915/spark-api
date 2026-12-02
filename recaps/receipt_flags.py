@@ -159,19 +159,154 @@ def _recap_phrase(recap) -> str:
 # ─── What we know about one recap ───────────────────────────────────
 
 
+STORE_MISMATCH_NEARBY_MILES = 8.0
+
+
 class EventStore:
     """The store the event was at, as far as Spark knows."""
 
-    def __init__(self, chain: str = "", store_number: str = "", city: str = "",
-                 state_code: str = "", address: str = ""):
+    def __init__(
+        self,
+        chain: str = "",
+        store_number: str = "",
+        city: str = "",
+        state_code: str = "",
+        address: str = "",
+        addresses: tuple[str, ...] = (),
+        point: tuple[float, float] | None = None,
+    ):
         self.chain = chain
         self.store_number = store_number
         self.city = city
         self.state_code = state_code
         self.address = address
+        self.addresses = addresses or ((address,) if address else ())
+        self.point = point
+
+    def all_addresses(self) -> tuple[str, ...]:
+        seen: list[str] = []
+        for raw in (self.address, *self.addresses):
+            cleaned = (raw or "").strip()
+            if cleaned and cleaned not in seen:
+                seen.append(cleaned)
+        return tuple(seen)
 
     def label(self) -> str:
         return _store_label(self.chain, self.store_number, self.city)
+
+
+def _event_point_and_addresses(event) -> tuple[tuple[float, float] | None, tuple[str, ...]]:
+    from events.models import EventMapPoint, RequestMapPoint
+    from recaps.recap_location import _coords
+
+    if event is None:
+        return None, ()
+    req = getattr(event, "request", None)
+    raw_addrs: list[str] = [
+        getattr(event, "address", "") or "",
+        getattr(req, "address", "") or "",
+        getattr(req, "retailer_address", "") or "",
+    ]
+    point = _coords(getattr(event, "coordinates", None))
+    ev_id = getattr(event, "id", None)
+    if ev_id:
+        emp = (
+            EventMapPoint.objects.filter(event_id=ev_id, status=EventMapPoint.STATUS_OK)
+            .values_list("lat", "lng", "resolved_address")
+            .first()
+        )
+        if emp:
+            if point is None:
+                point = _coords((emp[0], emp[1]))
+            if emp[2]:
+                raw_addrs.append(emp[2])
+    if point is None and req is not None:
+        point = _coords(getattr(req, "coordinates", None))
+    req_id = getattr(req, "id", None)
+    if req_id:
+        rmp = (
+            RequestMapPoint.objects.filter(
+                request_id=req_id, status=RequestMapPoint.STATUS_OK
+            )
+            .values_list("lat", "lng", "resolved_address")
+            .first()
+        )
+        if rmp:
+            if point is None:
+                point = _coords((rmp[0], rmp[1]))
+            if rmp[2]:
+                raw_addrs.append(rmp[2])
+    deduped: list[str] = []
+    for item in raw_addrs:
+        cleaned = (item or "").strip()
+        if cleaned and cleaned not in deduped:
+            deduped.append(cleaned)
+    return point, tuple(deduped)
+
+
+def _city_point_from_db(city: str, state_code: str = "") -> tuple[float, float] | None:
+    """Resolve a city centroid from existing geocoded rows in Spark's DB
+    (zero external network calls). Used only to avoid flagging adjacent
+    postal-suburb aliases such as Stone Mountain vs Mountain Park, GA."""
+    from events.models import AccountListEntry, EventMapPoint, RequestMapPoint
+    from recaps.recap_location import _coords
+
+    norm = _norm_city(city)
+    if not norm:
+        return None
+    st = (state_code or "").strip().upper()
+
+    acct_qs = AccountListEntry.objects.filter(
+        city__iexact=city.strip(),
+        position_status__in=(
+            AccountListEntry.POSITION_OK,
+            AccountListEntry.POSITION_PROVIDED,
+        ),
+        lat__isnull=False,
+        lng__isnull=False,
+    )
+    if st:
+        acct_qs = acct_qs.filter(state__iexact=st)
+    acct_row = acct_qs.values_list("lat", "lng").first()
+    if acct_row and _coords(acct_row):
+        return _coords(acct_row)
+
+    emp_qs = EventMapPoint.objects.filter(
+        status=EventMapPoint.STATUS_OK,
+        lat__isnull=False,
+        lng__isnull=False,
+        event__location__name__iexact=city.strip(),
+    )
+    if st:
+        emp_qs = emp_qs.filter(
+            Q(event__state__code__iexact=st) | Q(event__location__state__code__iexact=st)
+        )
+    emp_row = emp_qs.values_list("lat", "lng").first()
+    if emp_row and _coords(emp_row):
+        return _coords(emp_row)
+
+    rmp_qs = RequestMapPoint.objects.filter(
+        status=RequestMapPoint.STATUS_OK,
+        lat__isnull=False,
+        lng__isnull=False,
+        resolved_address__icontains=city.strip(),
+    )
+    if st:
+        rmp_qs = rmp_qs.filter(resolved_address__icontains=f", {st}")
+    for lat, lng, resolved in rmp_qs.values_list("lat", "lng", "resolved_address")[:5]:
+        if _locality_in_address(norm, resolved) and _coords((lat, lng)):
+            return _coords((lat, lng))
+    return None
+
+
+def _locality_in_address(norm_city: str, address: str) -> bool:
+    if not norm_city or not address:
+        return False
+    parts = [" ".join(seg.lower().replace(".", " ").split()) for seg in address.split(",")]
+    for seg in parts:
+        if seg == norm_city or seg.startswith(f"{norm_city} "):
+            return True
+    return False
 
 
 def event_store_of(recap) -> EventStore:
@@ -189,12 +324,18 @@ def event_store_of(recap) -> EventStore:
         chain = chain or e_chain
         number = number or e_number
     store_number = (getattr(cur, "store_number", "") or "").strip().lstrip("0") or number
+    point, addresses = _event_point_and_addresses(event)
+    primary_address = (getattr(event, "address", "") or "").strip() or (
+        addresses[0] if addresses else ""
+    )
     return EventStore(
         chain=chain or retailer,
         store_number=store_number,
         city=getattr(cur, "city", "") or "",
         state_code=getattr(cur, "state_code", "") or "",
-        address=getattr(event, "address", "") or "",
+        address=primary_address,
+        addresses=addresses,
+        point=point,
     )
 
 
@@ -362,9 +503,12 @@ def _norm_city(city: str) -> str:
 
 
 def store_mismatch_flags(recap, readings, store: EventStore | None = None) -> list[dict]:
-    from recaps.recap_location import chain_in_text, same_street_address
+    from recaps.recap_location import _miles, chain_in_text, same_street_address
 
     store = store or event_store_of(recap)
+    known_addresses = store.all_addresses()
+    event_point = store.point
+    event_city_point_looked_up = False
     flags = []
     for r in readings:
         if r.status not in ("read", "unreadable"):
@@ -381,7 +525,7 @@ def store_mismatch_flags(recap, readings, store: EventStore | None = None) -> li
             "receiptCity": r.city,
             "eventCity": store.city,
         }
-        if r.address and store.address and same_street_address(r.address, store.address):
+        if r.address and any(same_street_address(r.address, addr) for addr in known_addresses):
             continue
         if r.store_number and store.store_number and r.store_number != store.store_number:
             flags.append(
@@ -402,6 +546,26 @@ def store_mismatch_flags(recap, readings, store: EventStore | None = None) -> li
             r.city and store.city and _norm_city(r.city) != _norm_city(store.city)
             and not (r.store_number and r.store_number == store.store_number)
         ):
+            norm_r_city = _norm_city(r.city)
+            if not other_chain and any(
+                _locality_in_address(norm_r_city, addr) for addr in known_addresses
+            ):
+                continue
+            if not other_chain:
+                if event_point is None and not event_city_point_looked_up:
+                    event_city_point_looked_up = True
+                    event_point = _city_point_from_db(store.city, store.state_code)
+                receipt_point = (
+                    _city_point_from_db(r.city, r.state_code or store.state_code)
+                    if event_point is not None
+                    else None
+                )
+                if (
+                    event_point is not None
+                    and receipt_point is not None
+                    and _miles(receipt_point, event_point) <= STORE_MISMATCH_NEARBY_MILES
+                ):
+                    continue
             flags.append(
                 _flag(
                     "store_mismatch",

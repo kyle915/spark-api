@@ -177,6 +177,21 @@ class ResolveRecapFlagPayload:
     flag: RecapStaffFlag | None
 
 
+@strawberry.input
+class RecheckRecapReceiptsInput:
+    recap_id: strawberry.ID
+    reread_all: bool = False
+
+
+@strawberry.type
+class RecheckRecapReceiptsPayload:
+    success: bool
+    message: str
+    read_count: int
+    repaired_count: int
+    audit: RecapReceiptAudit | None
+
+
 # ─── Builders (sync, DB) ────────────────────────────────────────────
 
 
@@ -479,6 +494,74 @@ class ReceiptAuditQueries:
             return None
 
 
+def recheck_recap_receipts_sync(
+    recap_id: int, *, reread_all: bool = False
+) -> tuple[bool, str, int, int, RecapReceiptAudit | None]:
+    from django.db.models import Q
+
+    from recaps.models import CustomRecap, CustomRecapFile, ReceiptReading
+    from recaps.receipt_flags import evaluate_recap
+    from recaps.receipt_reader import (
+        _receipt_file_q,
+        read_pending_receipts,
+        reconcile_stored_readings,
+    )
+
+    if not CustomRecap.objects.filter(id=recap_id).exists():
+        return False, "Recap not found.", 0, 0, None
+
+    files_qs = CustomRecapFile.objects.filter(_receipt_file_q(), custom_recap_id=recap_id)
+    if reread_all:
+        target_ids = list(files_qs.order_by("id").values_list("id", flat=True)[:20])
+    else:
+        target_ids = list(
+            files_qs.filter(
+                Q(receipt_reading__isnull=True)
+                | Q(
+                    receipt_reading__status__in=(
+                        ReceiptReading.STATUS_PENDING,
+                        ReceiptReading.STATUS_FAILED,
+                    )
+                )
+            )
+            .order_by("id")
+            .values_list("id", flat=True)[:20]
+        )
+
+    read_count = 0
+    ai_unavailable = False
+    capped = False
+    if target_ids:
+        read_report = read_pending_receipts(
+            file_ids=target_ids,
+            limit=max(1, len(target_ids)),
+        )
+        read_count = int(read_report.get("read", 0)) + int(
+            read_report.get("unreadable", 0)
+        ) + int(read_report.get("not_a_receipt", 0))
+        ai_unavailable = bool(read_report.get("ai_unavailable"))
+        capped = bool(read_report.get("capped"))
+
+    reconcile_report = reconcile_stored_readings(recap_id=recap_id)
+    repaired_count = int(reconcile_report.get("updated", 0))
+    evaluate_recap(recap_id)
+    audit = build_recap_audit(recap_id)
+
+    if ai_unavailable and target_ids:
+        msg = "Receipt vision model is unavailable right now; re-checked stored readings and flags."
+    elif capped and target_ids:
+        msg = "Daily receipt OCR cap reached; re-checked stored readings and flags."
+    elif read_count and repaired_count:
+        msg = f"Read {read_count} receipt(s), repaired {repaired_count}, and refreshed flags."
+    elif read_count:
+        msg = f"Read {read_count} receipt(s) and refreshed flags."
+    elif repaired_count:
+        msg = f"Repaired {repaired_count} receipt reading(s) and refreshed flags."
+    else:
+        msg = "Re-checked receipts and refreshed flags."
+    return True, msg, read_count, repaired_count, audit
+
+
 @strawberry.type
 class ReceiptAuditMutations:
     @strawberry.mutation(permission_classes=[StrictIsAuthenticated])
@@ -499,3 +582,49 @@ class ReceiptAuditMutations:
             logger.exception("resolveRecapFlag failed: %s", exc)
             return ResolveRecapFlagPayload(success=False, message="Could not update the flag.", flag=None)
         return ResolveRecapFlagPayload(success=ok, message=message, flag=flag)
+
+    @strawberry.mutation(permission_classes=[StrictIsAuthenticated])
+    async def recheck_recap_receipts(
+        self, info: strawberry.Info, input: RecheckRecapReceiptsInput
+    ) -> RecheckRecapReceiptsPayload:
+        """Read any waiting receipt photos on one recap (or re-read all when
+        ``rereadAll`` is true), reconcile stored readings, and refresh flags.
+        Ignite staff only."""
+        if not await _is_staff(info):
+            return RecheckRecapReceiptsPayload(
+                success=False,
+                message="Not allowed.",
+                read_count=0,
+                repaired_count=0,
+                audit=None,
+            )
+        try:
+            rid = resolve_id_to_int(str(input.recap_id).strip())
+        except Exception:  # noqa: BLE001
+            return RecheckRecapReceiptsPayload(
+                success=False,
+                message="Invalid recap ID.",
+                read_count=0,
+                repaired_count=0,
+                audit=None,
+            )
+        try:
+            ok, msg, read_count, repaired_count, audit = await sync_to_async(
+                recheck_recap_receipts_sync, thread_sensitive=True
+            )(rid, reread_all=bool(input.reread_all))
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("recheckRecapReceipts failed recap=%s: %s", rid, exc)
+            return RecheckRecapReceiptsPayload(
+                success=False,
+                message="Could not re-check receipts.",
+                read_count=0,
+                repaired_count=0,
+                audit=None,
+            )
+        return RecheckRecapReceiptsPayload(
+            success=ok,
+            message=msg,
+            read_count=read_count,
+            repaired_count=repaired_count,
+            audit=audit,
+        )

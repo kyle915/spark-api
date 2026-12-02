@@ -15,8 +15,8 @@ name: Geocode Account Map requests (dry run by default)
 
 on:
   schedule:
-    # Every 2 hours at :18 UTC (~900 stores/day at limit=75; no-ops in <1s once 0 left).
-    - cron: "18 */2 * * *"
+    # Once daily at 06:18 UTC (initial 7,184-store backfill is 100% caught up; catches newly submitted requests).
+    - cron: "18 6 * * *"
   workflow_dispatch:
     inputs:
       dry_run:

@@ -766,12 +766,12 @@ class TestCloudSchedulerSyncScript(SimpleTestCase):
             self.assertIn(
                 "Cloud Scheduler sync [DRY-RUN] project=spark-479222 location=us-central1 "
                 "base_url=https://spark-api-new-490085168610.us-central1.run.app "
-                "jobs=35 existing=0",
+                "jobs=44 existing=0",
                 out,
             )
-            self.assertIn("Summary [DRY-RUN]: total=35 create=35 update=0", out)
+            self.assertIn("Summary [DRY-RUN]: total=44 create=44 update=0", out)
             create_lines = [ln for ln in out.splitlines() if ln.startswith("[CREATE] ")]
-            self.assertEqual(len(create_lines), 35)
+            self.assertEqual(len(create_lines), 44)
 
             self.assertIn("monthly-client-drafts", out)
             self.assertIn("period=month&dry_run=false", out)

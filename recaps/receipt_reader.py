@@ -1127,6 +1127,7 @@ def read_pending_receipts(
 def reconcile_stored_readings(
     *,
     tenant_id: int | None = None,
+    recap_id: int | None = None,
     date_from: date | None = None,
     date_to: date | None = None,
     dry_run: bool = False,
@@ -1150,6 +1151,8 @@ def reconcile_stored_readings(
         .exclude(arithmetic_ok=True)
         .select_related("custom_recap_file", "custom_recap_file__custom_recap")
     )
+    if recap_id:
+        qs = qs.filter(custom_recap_file__custom_recap_id=recap_id)
     if tenant_id:
         qs = qs.filter(custom_recap_file__custom_recap__tenant_id=tenant_id)
     if date_from or date_to:

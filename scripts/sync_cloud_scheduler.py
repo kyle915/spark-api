@@ -65,6 +65,19 @@ class CronJobSpec:
 
 SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
     CronJobSpec(
+        job_id="abuse-usage-watch",
+        slug="abuse-usage-watch",
+        schedule="20 14 * * *",
+        query_params=(
+            ("dry_run", "false"),
+            ("notify", "true"),
+            ("window_hours", "24"),
+        ),
+        attempt_deadline_s=300,
+        description="Daily suspicious GraphQL usage detector",
+        workflow_file="abuse-usage-watch.yml",
+    ),
+    CronJobSpec(
         job_id="activation-autopilot",
         slug="activation-autopilot",
         schedule="0 */6 * * *",
@@ -167,6 +180,23 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
         workflow_file="daily-document-expiry-reminders.yml",
     ),
     CronJobSpec(
+        job_id="daily-ld-recaps",
+        slug="export-ld-recaps",
+        schedule="0 11 * * *",
+        query_params=(
+            ("tenant_slug", "ighn-liquid-death"),
+            (
+                "sheet_url",
+                "https://docs.google.com/spreadsheets/d/1P1k5bpGuce_qAeh1qg9kNI4QjzRYLZhHTDm2vnQQKi0/edit",
+            ),
+            ("tab", "Spark Recaps"),
+            ("dry_run", "false"),
+        ),
+        attempt_deadline_s=300,
+        description="Daily Liquid Death raw recaps Google Sheet export",
+        workflow_file="daily-ld-recaps.yml",
+    ),
+    CronJobSpec(
         job_id="daily-ld-summary",
         slug="export-ld-summary",
         schedule="15 11 * * *",
@@ -245,11 +275,20 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
     CronJobSpec(
         job_id="geocode-account-map",
         slug="geocode-account-map",
-        schedule="18 */2 * * *",
+        schedule="18 6 * * *",
         query_params=(("execute", "true"), ("limit", "75")),
         attempt_deadline_s=300,
-        description="Every 2h Account Map store discovery and Places backfill",
+        description="Daily Account Map store discovery and Places backfill",
         workflow_file="geocode-account-map.yml",
+    ),
+    CronJobSpec(
+        job_id="geocode-events",
+        slug="geocode-events",
+        schedule="*/30 * * * *",
+        query_params=(("dry_run", "false"), ("limit", "100")),
+        attempt_deadline_s=300,
+        description="Every 30m event map coordinate lookup",
+        workflow_file="geocode-events.yml",
     ),
     CronJobSpec(
         job_id="link-walkin-recaps-to-requests",
@@ -302,6 +341,29 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
         workflow_file="process-pos-feed-drops.yml",
     ),
     CronJobSpec(
+        job_id="propose-recap-retailers",
+        slug="propose-recap-retailers",
+        schedule="20 * * * *",
+        query_params=(("dry_run", "false"), ("days", "120"), ("limit", "25")),
+        attempt_deadline_s=840,
+        description="Hourly recap retailer suggestion sweep",
+        workflow_file="propose-recap-retailers.yml",
+    ),
+    CronJobSpec(
+        job_id="read-recap-receipts",
+        slug="read-recap-receipts",
+        schedule="8,23,38,53 * * * *",
+        query_params=(
+            ("dry_run", "false"),
+            ("since_days", "45"),
+            ("limit", "40"),
+            ("flags", "on"),
+        ),
+        attempt_deadline_s=900,
+        description="Every 15m recap receipt AI reader and flag checker",
+        workflow_file="read-recap-receipts.yml",
+    ),
+    CronJobSpec(
         job_id="read-shelf-photos",
         slug="read-shelf-photos",
         schedule="20 */3 * * *",
@@ -337,6 +399,15 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
         workflow_file="recap-nudges.yml",
     ),
     CronJobSpec(
+        job_id="reconcile-tracker-rows",
+        slug="reconcile-tracker-rows",
+        schedule="*/30 * * * *",
+        query_params=(("apply", "true"),),
+        attempt_deadline_s=540,
+        description="Every 30m additive request tracker sheet row reconciliation",
+        workflow_file="reconcile-tracker-rows.yml",
+    ),
+    CronJobSpec(
         job_id="score-recap-photos",
         slug="score-recap-photos",
         schedule="41 * * * *",
@@ -357,6 +428,15 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
         attempt_deadline_s=300,
         description="Monthly 1st-of-month scheduled client reports",
         workflow_file="send-scheduled-client-reports.yml",
+    ),
+    CronJobSpec(
+        job_id="sheet-staffing-sync",
+        slug="sync-sheet-staffing",
+        schedule="5,20,35,50 * * * *",
+        query_params=(("dry_run", "false"),),
+        attempt_deadline_s=240,
+        description="Every 15m Google Sheet staffing sync",
+        workflow_file="sheet-staffing-sync.yml",
     ),
     CronJobSpec(
         job_id="shift-confirmations",
@@ -388,6 +468,24 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
         attempt_deadline_s=300,
         description="Every 4h incremental tenant Google Sheet sync",
         workflow_file="sync-tenant-to-sheet-incremental.yml",
+    ),
+    CronJobSpec(
+        job_id="tag-consumer-mentions",
+        slug="tag-consumer-mentions",
+        schedule="20 9 * * *",
+        query_params=(("dry_run", "false"), ("max_calls", "40"), ("max_seconds", "240")),
+        attempt_deadline_s=840,
+        description="Daily recap consumer brand-mention tagger",
+        workflow_file="tag-consumer-mentions.yml",
+    ),
+    CronJobSpec(
+        job_id="tag-recap-photos",
+        slug="tag-recap-photos",
+        schedule="56 * * * *",
+        query_params=(("dry_run", "false"), ("max_calls", "100"), ("max_seconds", "240")),
+        attempt_deadline_s=900,
+        description="Hourly searchable photo library tagger",
+        workflow_file="tag-recap-photos.yml",
     ),
     CronJobSpec(
         job_id="walkup-draft-reminders",

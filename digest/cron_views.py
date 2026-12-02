@@ -10116,6 +10116,8 @@ class RecapDataHealthView(View):
             cmd_args += ["--max-consumers", _get("max_consumers")]
         if _get("max_units"):
             cmd_args += ["--max-units", _get("max_units")]
+        if _flag("unapproved_only"):
+            cmd_args.append("--unapproved-only")
         # Default to emailing the digest unless explicitly disabled.
         if _get("email") == "" or _flag("email"):
             cmd_args.append("--email")

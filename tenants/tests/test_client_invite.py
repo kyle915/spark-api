@@ -721,3 +721,96 @@ class TestAddTenantUserCommandClientInvite(BaseGraphQLTestCase):
         assert "client.igniteproductions.co/reset-password/" in sent[0].set_password_link
         assert "client.igniteproductions.co/magic/" in sent[0].magic_link
         assert sent[0].expires_days == 7
+
+
+@pytest.mark.django_db(transaction=True)
+class TestUsersRosterVisibility(BaseGraphQLTestCase):
+    @pytest.fixture(autouse=True)
+    def setup(self, db):
+        from config.schema_client import schema_clients
+
+        self.roles = self.setup_default_roles()
+        self.schema = schema_clients
+        self.endpoint_path = "/api/v1/graphql/clients"
+
+    @pytest.mark.asyncio
+    async def test_users_query_exposes_last_login_to_admins_only_and_allows_500(self):
+        from django.utils import timezone
+
+        admin = await sync_to_async(self.create_user)(
+            username="admin-roster@igniteproductions.co",
+            email="admin-roster@igniteproductions.co",
+            role=self.roles["spark_admin"],
+        )
+        tenant = await sync_to_async(self.create_tenant)(name="American Ice Roster")
+        peer = await sync_to_async(self.create_user)(
+            username="peer@americanice.com",
+            email="peer@americanice.com",
+            role=self.roles["client"],
+        )
+        active_client = await sync_to_async(self.create_user)(
+            username="active@americanice.com",
+            email="active@americanice.com",
+            role=self.roles["client"],
+        )
+        active_client.last_login = timezone.now()
+        await sync_to_async(active_client.save)(update_fields=["last_login"])
+        await sync_to_async(TenantedUser.objects.create)(user=peer, tenant=tenant, is_active=True)
+        await sync_to_async(TenantedUser.objects.create)(
+            user=active_client, tenant=tenant, is_active=True
+        )
+
+        # Create 105 BA accounts on the tenant to verify first:500 is not clamped to 100.
+        def _seed_bas():
+            bas = [
+                User(
+                    username=f"ba-{i}@spark-roster.test",
+                    email=f"ba-{i}@spark-roster.test",
+                    role=self.roles["ambassador"],
+                    is_active=True,
+                )
+                for i in range(105)
+            ]
+            created_bas = User.objects.bulk_create(bas)
+            TenantedUser.objects.bulk_create(
+                [TenantedUser(user=u, tenant=tenant, is_active=True) for u in created_bas]
+            )
+
+        await sync_to_async(_seed_bas)()
+
+        query = """
+            query UsersRoster($filters: UserFiltersInput, $first: Int) {
+              users(filters: $filters, first: $first) {
+                totalCount
+                edges {
+                  node {
+                    email
+                    passwordSet
+                    lastLogin
+                  }
+                }
+              }
+            }
+        """
+        admin_res = await self._execute_mutation(
+            query,
+            {"filters": {"tenantId": str(tenant.id)}, "first": 500},
+            self.endpoint_path,
+            user=admin,
+        )
+        assert admin_res.errors is None, admin_res.errors
+        edges = admin_res.data["users"]["edges"]
+        assert len(edges) >= 107
+        by_email = {e["node"]["email"]: e["node"] for e in edges}
+        assert by_email["active@americanice.com"]["lastLogin"] is not None
+
+        peer_res = await self._execute_mutation(
+            query,
+            {"filters": {"tenantId": str(tenant.id)}, "first": 500},
+            self.endpoint_path,
+            user=peer,
+        )
+        assert peer_res.errors is None, peer_res.errors
+        peer_by_email = {e["node"]["email"]: e["node"] for e in peer_res.data["users"]["edges"]}
+        assert peer_by_email["active@americanice.com"]["lastLogin"] is None
+        assert peer_by_email["peer@americanice.com"]["lastLogin"] is None

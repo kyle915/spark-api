@@ -856,3 +856,133 @@ class TestReceiptAudit(AmbassadorsGraphQLTestCase):
         payload = done.data["resolveRecapFlag"]
         assert payload["success"] is True and payload["flag"]["resolvedAt"]
         assert payload["flag"]["resolutionNote"] == "Store confirmed the copy"
+
+    def test_store_mismatch_suppresses_nearby_postal_suburb_but_flags_distant_city(self):
+        from events import models as event_models
+
+        event_models.AccountListEntry.objects.create(
+            tenant=self.tenant,
+            name="Kroger Stone Mountain",
+            address="1227 Rockbridge Rd SW",
+            city="Stone Mountain",
+            state="GA",
+            zip="30087",
+            chain="Kroger",
+            lat=33.8082,
+            lng=-84.1702,
+            position_status=event_models.AccountListEntry.POSITION_OK,
+            dedupe_key="kroger-stone-mountain-1227",
+        )
+        event_models.AccountListEntry.objects.create(
+            tenant=self.tenant,
+            name="Kroger Macon",
+            address="4650 Forsyth Rd",
+            city="Macon",
+            state="GA",
+            zip="31210",
+            chain="Kroger",
+            lat=32.8780,
+            lng=-83.7115,
+            position_status=event_models.AccountListEntry.POSITION_OK,
+            dedupe_key="kroger-macon-4650",
+        )
+
+        mp_loc = event_models.Location.objects.create(
+            name="Mountain Park", code="mountain-park", zip="30087", created_by=self.sys
+        )
+
+        # Mountain Park, GA (~3.4 miles from Stone Mountain) — adjacent postal suburb.
+        nearby = self.recap("Kroger Mountain Park", store_number="", location=mp_loc)
+        nearby.event.coordinates = [33.8426, -84.1302]
+        nearby.event.save(update_fields=["coordinates"])
+        self.file(nearby, "suburb.jpg")
+        self.read_all(
+            {
+                "suburb.jpg": {
+                    **receipt(store="", city="Stone Mountain"),
+                    "merchant": "KROGER",
+                    "state": "GA",
+                    "address": "",
+                }
+            }
+        )
+        flags_nearby, _ = compute_recap_flags(nearby.id)
+        assert not any(f["kind"] == "store_mismatch" for f in flags_nearby)
+
+        # Macon, GA (~72 miles away) — genuinely different market, still flagged.
+        distant = self.recap("Kroger Mountain Park", store_number="", location=mp_loc)
+        distant.event.coordinates = [33.8426, -84.1302]
+        distant.event.save(update_fields=["coordinates"])
+        self.file(distant, "macon.jpg")
+        self.read_all(
+            {
+                "macon.jpg": {
+                    **receipt(store="", city="Macon"),
+                    "merchant": "KROGER",
+                    "state": "GA",
+                    "address": "",
+                }
+            }
+        )
+        flags_distant, _ = compute_recap_flags(distant.id)
+        assert any(f["kind"] == "store_mismatch" for f in flags_distant)
+
+    @pytest.mark.asyncio
+    async def test_recheck_recap_receipts_mutation_is_staff_only_and_reads_waiting(self):
+        from asgiref.sync import sync_to_async
+
+        RECHECK = """
+        mutation RecheckRecapReceipts($input: RecheckRecapReceiptsInput!) {
+          recheckRecapReceipts(input: $input) {
+            success
+            message
+            readCount
+            repairedCount
+            audit {
+              waitingCount
+              totals { total product tax receipts }
+              readings { fileId status merchant total arithmeticOk }
+            }
+          }
+        }
+        """
+        r = await sync_to_async(
+            lambda: self.recap("Total Wine #903 Palm Beach Gardens", store_number="903")
+        )()
+        await sync_to_async(lambda: self.file(r, "pending.jpg"))()
+
+        denied = await self._execute_mutation(
+            RECHECK,
+            {"input": {"recapId": str(r.id)}},
+            self.endpoint_path,
+            user=self.brand_user,
+        )
+        assert denied.errors is None
+        assert denied.data["recheckRecapReceipts"]["success"] is False
+        assert denied.data["recheckRecapReceipts"]["audit"] is None
+
+        raw_payload = receipt()
+
+        def vision(*_a, **kw):
+            kw.get("meta", {}).update(
+                {"model": "test-model", "input_tokens": 900, "output_tokens": 300}
+            )
+            return raw_payload
+
+        with (
+            patch("utils.gcs.download_blob_bytes", return_value=_jpeg(11)),
+            patch("utils.gcs.extract_blob_name_from_url", side_effect=lambda u: u),
+            patch("recaps.receipt_reader.generate_vision_json", side_effect=vision),
+        ):
+            ok_res = await self._execute_mutation(
+                RECHECK,
+                {"input": {"recapId": str(r.id)}},
+                self.endpoint_path,
+                user=self.admin,
+            )
+        assert ok_res.errors is None, ok_res.errors
+        payload = ok_res.data["recheckRecapReceipts"]
+        assert payload["success"] is True
+        assert payload["readCount"] == 1
+        assert payload["audit"]["waitingCount"] == 0
+        assert payload["audit"]["totals"]["total"] == "62.70"

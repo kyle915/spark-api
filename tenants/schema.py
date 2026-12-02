@@ -74,6 +74,30 @@ class CustomUserType(Node):
         except Exception:
             return False
 
+    @strawberry.field(name="lastLogin")
+    async def last_login_iso(self, info) -> str | None:
+        """ISO-8601 timestamp of the user's most recent sign-in.
+
+        Visible to the user themselves and to Ignite/Spark admins (used on
+        Team and Client Detail cards to distinguish pending invites from
+        active logins); returns None for everyone else.
+        """
+        dt = getattr(self, "last_login", None)
+        if not dt:
+            return None
+        try:
+            requester = info.context.request.user
+            if getattr(requester, "pk", None) == getattr(self, "pk", None):
+                return dt.isoformat()
+            role_slug, is_staff, is_super, email = await resolve_request_user_access(
+                requester
+            )
+            if _is_admin_access(role_slug, is_staff, is_super, email):
+                return dt.isoformat()
+        except Exception:
+            return None
+        return None
+
     @strawberry.field(name="image")
     def image_url(self) -> str | None:
         """Return the public URL for the user image if any. Aliased
@@ -614,7 +638,7 @@ class QuerySpark(
         if not (see_all or is_client):
             raise GraphQLError("You do not have permission to perform this action.")
 
-        queryset = User.objects.select_related("role").all()
+        queryset = User.objects.filter(is_active=True).select_related("role")
         requester_tenant_ids: list[int] = []
 
         if not see_all:
@@ -670,7 +694,7 @@ class QuerySpark(
                 last=last,
                 before=before,
                 default_limit=10,
-                max_limit=100,
+                max_limit=500,
             )
         except ValueError as exc:
             raise GraphQLError(str(exc)) from exc
@@ -897,7 +921,7 @@ class QueryClients(
         if not (see_all or is_client):
             raise GraphQLError("You do not have permission to perform this action.")
 
-        queryset = User.objects.select_related("role").all()
+        queryset = User.objects.filter(is_active=True).select_related("role")
         requester_tenant_ids: list[int] = []
 
         if not see_all:
@@ -953,7 +977,7 @@ class QueryClients(
                 last=last,
                 before=before,
                 default_limit=10,
-                max_limit=100,
+                max_limit=500,
             )
         except ValueError as exc:
             raise GraphQLError(str(exc)) from exc

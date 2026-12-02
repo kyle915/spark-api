@@ -352,3 +352,15 @@ class TestCheckinRecapNeedsAPhoto(AmbassadorsGraphQLTestCase):
             == "This recap was already approved. Contact Ignite to change it."
         )
         assert self._photo_count(recap) == 1
+
+    def test_duplicate_sha256_within_same_bucket_collapses_to_single_photo(self):
+        same_sha = "a" * 64
+        other_sha = "b" * 64
+        recap = self._submit(
+            [
+                {"blobName": self._blob("shot-1"), "sha256": same_sha},
+                {"blobName": self._blob("shot-1-doubletap"), "sha256": same_sha},
+                {"blobName": self._blob("shot-2"), "sha256": other_sha},
+            ]
+        )
+        assert self._photo_count(recap) == 2

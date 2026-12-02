@@ -4151,6 +4151,7 @@ type CustomUserType implements Node {
   role: RoleType!
   requiresPasswordChange: Boolean!
   passwordSet: Boolean!
+  lastLogin: String
   image: String
   ambassador: BaSelfProfileType
 }
@@ -7224,6 +7225,7 @@ type Mutation {
   suggestRecapMetricMapping(templateId: ID!): RecapMetricSuggestionResult!
   saveRecapMetricMapping(templateId: ID!, fields: [RecapFieldMetricInput!]!): SaveRecapMetricMappingResult!
   resolveRecapFlag(input: ResolveRecapFlagInput!): ResolveRecapFlagPayload!
+  recheckRecapReceipts(input: RecheckRecapReceiptsInput!): RecheckRecapReceiptsPayload!
   setTenantGoals(tenantId: ID!, year: Int!, targetConsumersReached: Int = null, targetSamplesDistributed: Int = null, targetProductsSold: Int = null, targetTotalEngagements: Int = null): TenantGoals!
   setProgramShareEnabled(input: SetProgramShareEnabledInput!): SetProgramShareEnabledResponse!
   issueCheckinCode(input: IssueCheckinCodeInput!): IssueCheckinCodeResponse!
@@ -9840,6 +9842,19 @@ type RecentEvent {
   consumers: Int!
   intentRate: Float!
   status: String!
+}
+
+input RecheckRecapReceiptsInput {
+  recapId: ID!
+  rereadAll: Boolean! = false
+}
+
+type RecheckRecapReceiptsPayload {
+  success: Boolean!
+  message: String!
+  readCount: Int!
+  repairedCount: Int!
+  audit: RecapReceiptAudit
 }
 
 """
@@ -13680,13 +13695,13 @@ type UserType {
   isActive: Boolean!
   dateJoined: DateTime!
   status: UserStatusType!
-  email: String!
   id: ID!
-  lastName: String
 
   """Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only."""
   username: String!
+  lastName: String
   firstName: String
+  email: String!
   archived: Boolean!
   verified: Boolean!
 }

@@ -1955,6 +1955,15 @@ def submit_checkin_recap(
                 "url", flat=True
             )
         )
+        existing_bucket_shas: set[tuple[int | None, str]] = {
+            (cat_id, normalize_content_sha256(sha))
+            for cat_id, sha in rmodels.CustomRecapFile.objects.filter(
+                custom_recap=recap
+            )
+            .exclude(content_sha256="")
+            .values_list("file_recap_category_id", "content_sha256")
+            if normalize_content_sha256(sha)
+        }
         default_file_type = None
         # Resolve each distinct category once, not once per photo — a BA files
         # 20 shots across 4 buckets and the resolver hits the DB every call.
@@ -2022,6 +2031,23 @@ def submit_checkin_recap(
                     )
                 category_cache[raw_category] = resolved
             file_recap_category = category_cache[raw_category]
+            content_sha = normalize_content_sha256(
+                file_input.get("sha256") or file_input.get("contentSha256") or ""
+            )
+            bucket_sha_key = (
+                getattr(file_recap_category, "id", None),
+                content_sha,
+            )
+            if content_sha and bucket_sha_key in existing_bucket_shas:
+                logger.info(
+                    "checkin recap: skipped duplicate sha256 photo %s in bucket %s on recap %s",
+                    content_sha[:12],
+                    bucket_sha_key[0],
+                    recap.id,
+                )
+                continue
+            if content_sha:
+                existing_bucket_shas.add(bucket_sha_key)
             rmodels.CustomRecapFile.objects.create(
                 name=f"Web check-in photo for {name}",
                 url=blob_name,
@@ -2029,9 +2055,7 @@ def submit_checkin_recap(
                 file_recap_category=file_recap_category,
                 custom_recap=recap,
                 approved=False,
-                content_sha256=normalize_content_sha256(
-                    file_input.get("sha256") or file_input.get("contentSha256") or ""
-                ),
+                content_sha256=content_sha,
                 created_by=actor,
             )
             if heic_conversion.is_heic_blob(blob_name):

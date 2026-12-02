@@ -200,3 +200,49 @@ class TestRecapDataHealth(AmbassadorsGraphQLTestCase):
         log3 = self._run("--email", "--force-email")
         assert "Flag digest emailed." in log3
         assert len(sent_calls) == 2
+
+    def test_program_aware_thresholds_and_unapproved_first_triage(self):
+        # 1. Festival / Event Activation with 2,400 consumers is valid (<= 10,000), not flagged.
+        fest_event = self.create_event(name="Breakaway Music Festival", tenant=self.tenant)
+        fest = recap_models.CustomRecap.objects.create(
+            name="Breakaway Music Festival",
+            event=fest_event,
+            tenant=self.tenant,
+            custom_recap_template=self.template,
+            created_by=self.system_user,
+            updated_by=self.system_user,
+        )
+        self._field(fest, "Consumers Sampled", "2400")
+
+        # 2. Costco roadshow with 1,800 consumers is valid (<= 3,500), not flagged.
+        club_event = self.create_event(name="Costco Roadshow #481", tenant=self.tenant)
+        club = recap_models.CustomRecap.objects.create(
+            name="Costco Roadshow #481",
+            event=club_event,
+            tenant=self.tenant,
+            custom_recap_template=self.template,
+            created_by=self.system_user,
+            updated_by=self.system_user,
+        )
+        self._field(club, "Consumers Sampled", "1800")
+
+        # 3. Approved historical retail recap with 1,800 consumers IS flagged as APPROVED.
+        hist = self._recap("Kroger #112 Retail Demo")
+        hist.approved = True
+        hist.save(update_fields=["approved"])
+        self._field(hist, "Consumers Sampled", "1800")
+
+        # 4. Unapproved retail recap with 1,950 consumers IS flagged first as NEEDS REVIEW.
+        unapproved = self._recap("Publix #404 Retail Demo")
+        self._field(unapproved, "Consumers Sampled", "1950")
+
+        log = self._run("--max-consumers", "1000")
+        assert "flagged    : 2" in log
+        assert "needs_review: 1" in log
+        assert "historical : 1" in log
+        assert log.index(f"#{unapproved.id} [NEEDS REVIEW") < log.index(f"#{hist.id} [APPROVED")
+
+        only_unapproved = self._run("--max-consumers", "1000", "--unapproved-only")
+        assert "flagged    : 1" in only_unapproved
+        assert f"#{unapproved.id}" in only_unapproved
+        assert f"#{hist.id}" not in only_unapproved
