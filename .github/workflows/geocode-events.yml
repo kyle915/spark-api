@@ -1,7 +1,7 @@
 name: Look up event map positions
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "12 */6 * * *"
   workflow_dispatch:
     inputs:
       dry_run:

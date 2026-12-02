@@ -210,6 +210,7 @@ jobs:
               "CLOUD_TASKS_LOCATION": os.environ["GCP_REGION"],
               "CLOUD_TASKS_HANDLER_BASE_URL": "https://spark-api-new-490085168610.us-central1.run.app",
               "PUBLIC_API_BASE_URL": "https://api.igniteproductions.co",
+              "DB_CONN_MAX_AGE": "60",
           }
           if "CLOUD_TASKS_SECRET" not in by_name:
               sec = secrets.token_hex(32)
@@ -257,6 +258,7 @@ jobs:
             --cpu 1 \
             --memory 2Gi \
             --min-instances 1 \
+            --max-instances 10 \
             --cpu-boost \
             --set-cloudsql-instances="spark-479222:us-central1:spark-db-new" \
             --revision-suffix="gha${RUN_ID}" \

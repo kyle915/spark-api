@@ -284,10 +284,10 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
     CronJobSpec(
         job_id="geocode-events",
         slug="geocode-events",
-        schedule="*/30 * * * *",
+        schedule="12 */6 * * *",
         query_params=(("dry_run", "false"), ("limit", "100")),
         attempt_deadline_s=300,
-        description="Every 30m event map coordinate lookup",
+        description="Every 6h event map coordinate lookup",
         workflow_file="geocode-events.yml",
     ),
     CronJobSpec(

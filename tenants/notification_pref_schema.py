@@ -1,7 +1,10 @@
 """GraphQL for a person's own email preferences (clients schema).
 
-Read and write only ever touch the CALLER's rows. See
-``utils.notification_prefs`` for the categories and how sending honours them.
+Read and write only ever touch the CALLER's rows. Brand clients only ever
+receive and toggle client-facing categories; Ignite staff receive internal
+ops categories by default and can pass ``audience="client"`` when previewing
+Client view. See ``utils.notification_prefs`` for the categories and how
+sending honours them.
 """
 
 from __future__ import annotations
@@ -12,8 +15,13 @@ import strawberry
 from asgiref.sync import sync_to_async
 
 from utils.graphql.inputs import SparkGraphQLInput
-from utils.graphql.permissions import StrictIsAuthenticated
-from utils.notification_prefs import CATEGORIES, CATEGORY_BY_KEY
+from utils.graphql.permissions import StrictIsAuthenticated, user_grants_ignite_admin
+from utils.notification_prefs import (
+    AUDIENCE_CLIENT,
+    AUDIENCE_STAFF,
+    CATEGORY_BY_KEY,
+    categories_for_audience,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -49,40 +57,61 @@ def _request_user(info: strawberry.Info):
     return user
 
 
+def _effective_audience(*, is_staff: bool, requested: str | None) -> str:
+    """Non-staff callers are strictly clamped to client categories. Staff
+    default to staff categories unless explicitly previewing client view."""
+    if not is_staff:
+        return AUDIENCE_CLIENT
+    if (requested or "").strip().lower() == AUDIENCE_CLIENT:
+        return AUDIENCE_CLIENT
+    return AUDIENCE_STAFF
+
+
 @strawberry.type
 class NotificationPreferenceQueries:
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def my_notification_preferences(
-        self, info: strawberry.Info
+        self,
+        info: strawberry.Info,
+        audience: str | None = None,
     ) -> list[NotificationPreferenceItem]:
-        """Every optional email category with the caller's current choice.
-        Unset means on. Never raises; on a read failure everything shows on,
-        which matches what would actually be sent."""
+        """Optional email categories for the caller's role (or client preview)
+        with their current choice. Unset means on. Never raises; on a read
+        failure everything shows on, which matches what would actually be sent."""
         user = _request_user(info)
 
-        def _read() -> dict[str, bool]:
+        def _read() -> tuple[bool, dict[str, bool]]:
             from tenants.models import NotificationPreference
 
-            return dict(
+            staff = user_grants_ignite_admin(user)
+            prefs = dict(
                 NotificationPreference.objects.filter(user_id=user.pk).values_list(
                     "category", "email_enabled"
                 )
             )
+            return staff, prefs
 
+        is_staff = False
         chosen: dict[str, bool] = {}
         if user is not None:
             try:
-                chosen = await sync_to_async(_read, thread_sensitive=True)()
+                is_staff, chosen = await sync_to_async(
+                    _read, thread_sensitive=True
+                )()
             except Exception as exc:  # noqa: BLE001
                 logger.warning("myNotificationPreferences read failed: %s", exc)
+        resolved_audience = _effective_audience(
+            is_staff=is_staff, requested=audience
+        )
+        visible = categories_for_audience(resolved_audience)
         return [
             NotificationPreferenceItem(
                 category=c.key,
-                label=c.label,
-                description=c.description,
+                label=c.label_for(resolved_audience),
+                description=c.description_for(resolved_audience),
                 email_enabled=bool(chosen.get(c.key, True)),
             )
-            for c in CATEGORIES
+            for c in visible
         ]
 
 
@@ -114,9 +143,12 @@ class NotificationPreferenceMutations:
         if category is None:
             return _fail("Unknown email category.")
 
-        def _write() -> bool:
+        def _write() -> tuple[bool, bool | None]:
             from tenants.models import NotificationPreference
 
+            staff = user_grants_ignite_admin(user)
+            if not staff and AUDIENCE_CLIENT not in category.audiences:
+                return False, None
             pref, _created = NotificationPreference.objects.get_or_create(
                 user_id=user.pk,
                 category=key,
@@ -125,20 +157,32 @@ class NotificationPreferenceMutations:
             if pref.email_enabled != desired:
                 pref.email_enabled = desired
                 pref.save(update_fields=["email_enabled", "updated_at"])
-            return pref.email_enabled
+            return staff, pref.email_enabled
 
         try:
-            state = await sync_to_async(_write, thread_sensitive=True)()
+            is_staff, state = await sync_to_async(
+                _write, thread_sensitive=True
+            )()
         except Exception as exc:  # noqa: BLE001
             logger.exception("setMyNotificationPreference failed: %s", exc)
             return _fail("Could not update your email preferences.")
 
+        if state is None:
+            return _fail("Unknown email category.")
+
+        label_audience = (
+            AUDIENCE_STAFF
+            if is_staff and AUDIENCE_STAFF in category.audiences
+            else AUDIENCE_CLIENT
+        )
+        display_label = category.label_for(label_audience)
+
         return SetMyNotificationPreferenceResponse(
             success=True,
             message=(
-                f"{category.label}: emails on."
+                f"{display_label}: emails on."
                 if state
-                else f"{category.label}: emails off."
+                else f"{display_label}: emails off."
             ),
             category=key,
             email_enabled=state,

@@ -8744,7 +8744,7 @@ type Query {
   tenantStoreLinks(tenantId: ID!): [StoreLink!]!
   tenantSkuScorecard(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null, productIds: [ID!] = null, limit: Int = null): TenantSkuScorecard!
   monthHighlight(tenantId: ID!, month: String!): MonthHighlight
-  myNotificationPreferences: [NotificationPreferenceItem!]!
+  myNotificationPreferences(audience: String = null): [NotificationPreferenceItem!]!
   recapReviewerSummary(recapId: ID!, isCustom: Boolean! = false, generateIfMissing: Boolean! = false): RecapReviewerSummary
   tenantFeedbackThemes(tenantId: ID!, startDate: String = null, endDate: String = null): TenantFeedbackThemes!
   tenantCompetitorMentions(tenantId: ID!, startDate: String = null, endDate: String = null): TenantCompetitorMentions!
@@ -13695,12 +13695,12 @@ type UserType {
   isActive: Boolean!
   dateJoined: DateTime!
   status: UserStatusType!
+  lastName: String
+  firstName: String
   id: ID!
 
   """Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only."""
   username: String!
-  lastName: String
-  firstName: String
   email: String!
   archived: Boolean!
   verified: Boolean!

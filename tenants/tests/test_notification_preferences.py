@@ -1,5 +1,6 @@
-"""Per-person email preferences: opt-out, caller-only, and only for the
-optional categories. Account and shift mail must never be filtered."""
+"""Per-person email preferences: opt-out, caller-only, role-tailored (clients
+see only client-facing categories; Ignite staff keep internal ops categories
+and can preview client categories), and account/shift mail is never filtered."""
 
 from __future__ import annotations
 
@@ -12,6 +13,8 @@ from tenants.tests.base import BaseGraphQLTestCase
 from utils.mailer import Envelope
 from utils.notification_prefs import (
     CATEGORIES,
+    CLIENT_CATEGORIES,
+    STAFF_CATEGORIES,
     category_for_template,
     drop_muted_recipients,
 )
@@ -24,9 +27,14 @@ mutation Set($input: SetMyNotificationPreferenceInput!) {
 }
 """
 GET_Q = """
-query Mine { myNotificationPreferences { category label emailEnabled } }
+query Mine($audience: String) {
+  myNotificationPreferences(audience: $audience) {
+    category label description emailEnabled
+  }
+}
 """
 MENTION = "events.templates.emails.note_mention"
+APPROVED_RECAP = "recaps.templates.emails.custom_recap_approved_notification"
 
 
 @pytest.mark.django_db(transaction=True)
@@ -40,16 +48,37 @@ class TestNotificationPreferences(BaseGraphQLTestCase):
 
     def _user(self, email):
         user = self.create_user(
-            username=email, email=email, role=self.roles["client"],
+            username=email,
+            email=email,
+            role=self.roles["client"],
             password="password123",
         )
         self.create_tenanted_user(user=user, tenant=self.tenant)
         return user
 
+    def _staff_user(self, email="ops@igniteproductions.co"):
+        return self.create_user(
+            username=email,
+            email=email,
+            role=self.roles["spark_admin"],
+            password="password123",
+        )
+
     def test_templates_map_to_one_category_each(self):
         seen = [t for c in CATEGORIES for t in c.templates]
         assert len(seen) == len(set(seen))
         assert category_for_template(MENTION) == "mentions"
+        assert category_for_template(APPROVED_RECAP) == "approved_recaps"
+        assert (
+            category_for_template(
+                "events.templates.emails.request_approved_requestor_v2"
+            )
+            == "request_updates"
+        )
+        assert (
+            category_for_template("recaps.templates.emails.weekly_client_summary")
+            == "digests"
+        )
 
     def test_account_and_shift_mail_is_never_a_category(self):
         for template in (
@@ -74,10 +103,10 @@ class TestNotificationPreferences(BaseGraphQLTestCase):
         a = self._user("a@brand.com")
         self._user("b@brand.com")
         NotificationPreference.objects.create(
-            user=a, category="mentions", email_enabled=False
+            user=a, category="approved_recaps", email_enabled=False
         )
         env = Envelope(
-            template=MENTION,
+            template=APPROVED_RECAP,
             to_emails=["A@Brand.com", "b@brand.com"],
             cc_emails=["outside@other.com"],
         )
@@ -131,16 +160,38 @@ class TestNotificationPreferences(BaseGraphQLTestCase):
         assert env.to_emails == ["x@y.com"]
 
     @pytest.mark.asyncio
-    async def test_graphql_defaults_on_then_mutes_caller_only(self):
+    async def test_client_only_sees_and_toggles_client_facing_categories(self):
         me = await sync_to_async(self._user)("me@brand.com")
         other = await sync_to_async(self._user)("other@brand.com")
 
         got = await self._execute_mutation(GET_Q, {}, self.endpoint_path, user=me)
         assert got.errors is None, got.errors
         items = got.data["myNotificationPreferences"]
-        assert [i["category"] for i in items] == [c.key for c in CATEGORIES]
+        assert [i["category"] for i in items] == [c.key for c in CLIENT_CATEGORIES]
+        assert [i["category"] for i in items] == [
+            "request_updates",
+            "approved_recaps",
+            "digests",
+        ]
         assert all(i["emailEnabled"] for i in items)
+        # Client copy never leaks internal ambassador / daily retail roll-up terms.
+        by_cat = {i["category"]: i for i in items}
+        assert by_cat["approved_recaps"]["label"] == "Approved recaps"
+        assert by_cat["digests"]["label"] == "Weekly digests and reports"
+        assert "daily retail roll-up" not in by_cat["digests"]["description"].lower()
+        assert "ambassador" not in " ".join(i["description"].lower() for i in items)
 
+        # Even if a client explicitly passes audience="staff", server clamps to client.
+        forced = await self._execute_mutation(
+            GET_Q, {"audience": "staff"}, self.endpoint_path, user=me
+        )
+        assert [i["category"] for i in forced.data["myNotificationPreferences"]] == [
+            "request_updates",
+            "approved_recaps",
+            "digests",
+        ]
+
+        # Client can mute client categories (including approved_recaps & digests).
         res = await self._execute_mutation(
             SET_M,
             {"input": {"category": "digests", "emailEnabled": False}},
@@ -150,6 +201,20 @@ class TestNotificationPreferences(BaseGraphQLTestCase):
         assert res.errors is None, res.errors
         assert res.data["setMyNotificationPreference"]["success"] is True
         assert res.data["setMyNotificationPreference"]["emailEnabled"] is False
+        assert (
+            res.data["setMyNotificationPreference"]["message"]
+            == "Weekly digests and reports: emails off."
+        )
+
+        # Client cannot toggle internal staff-only categories.
+        blocked = await self._execute_mutation(
+            SET_M,
+            {"input": {"category": "staffing", "emailEnabled": False}},
+            self.endpoint_path,
+            user=me,
+        )
+        assert blocked.errors is None, blocked.errors
+        assert blocked.data["setMyNotificationPreference"]["success"] is False
 
         rows = await sync_to_async(
             lambda: list(
@@ -165,7 +230,7 @@ class TestNotificationPreferences(BaseGraphQLTestCase):
             i["category"]: i["emailEnabled"]
             for i in mine.data["myNotificationPreferences"]
         }
-        assert state["digests"] is False and state["mentions"] is True
+        assert state["digests"] is False and state["approved_recaps"] is True
 
         theirs = await self._execute_mutation(
             GET_Q, {}, self.endpoint_path, user=other
@@ -173,6 +238,47 @@ class TestNotificationPreferences(BaseGraphQLTestCase):
         assert all(
             i["emailEnabled"] for i in theirs.data["myNotificationPreferences"]
         )
+
+    @pytest.mark.asyncio
+    async def test_staff_sees_internal_ops_categories_and_can_preview_client_view(self):
+        staff = await sync_to_async(self._staff_user)("ops@igniteproductions.co")
+
+        got = await self._execute_mutation(GET_Q, {}, self.endpoint_path, user=staff)
+        assert got.errors is None, got.errors
+        items = got.data["myNotificationPreferences"]
+        assert [i["category"] for i in items] == [c.key for c in STAFF_CATEGORIES]
+        assert [i["category"] for i in items] == [
+            "request_updates",
+            "recap_review",
+            "digests",
+            "mentions",
+            "staffing",
+        ]
+
+        # Staff can toggle internal ops categories.
+        res = await self._execute_mutation(
+            SET_M,
+            {"input": {"category": "staffing", "emailEnabled": False}},
+            self.endpoint_path,
+            user=staff,
+        )
+        assert res.errors is None, res.errors
+        assert res.data["setMyNotificationPreference"]["success"] is True
+        assert (
+            res.data["setMyNotificationPreference"]["message"]
+            == "Ambassador applications: emails off."
+        )
+
+        # When previewing Client view (audience="client"), staff see client options.
+        preview = await self._execute_mutation(
+            GET_Q, {"audience": "client"}, self.endpoint_path, user=staff
+        )
+        assert preview.errors is None, preview.errors
+        assert [i["category"] for i in preview.data["myNotificationPreferences"]] == [
+            "request_updates",
+            "approved_recaps",
+            "digests",
+        ]
 
     @pytest.mark.asyncio
     async def test_unknown_category_is_rejected_without_a_row(self):
