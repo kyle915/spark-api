@@ -84,4 +84,94 @@ class Command(BaseCommand):
                     "        ^ NO MEMBERS — exists, but no user is attached."
                 ))
 
+        if opts["verbose"]:
+            self._write_multi_brand_clients()
+
         self.stdout.write(f'\nJSON_RESULT:{{"matched": {len(rows)}, "total": {total}}}')
+
+    def _write_multi_brand_clients(self) -> None:
+        from collections import defaultdict
+
+        from pilot.models import WorkspaceMembership
+        from tenants.models import Role, Tenant, TenantedUser
+        from utils.graphql.permissions import email_grants_ignite_admin
+
+        active_tenant_ids = set(Tenant.active().values_list("id", flat=True))
+        brand_names = dict(Tenant.objects.values_list("id", "name"))
+
+        # Map lowercased email -> {user_meta, active_brands: set[int], archived_brands: set[int]}
+        by_email: dict[str, dict] = {}
+
+        def _record(user, tenant_id: int, source: str) -> None:
+            if not user or not getattr(user, "is_active", False):
+                return
+            email_raw = (getattr(user, "email", None) or "").strip()
+            email_key = email_raw.lower()
+            if not email_key:
+                return
+            role_slug = (getattr(getattr(user, "role", None), "slug", "") or "").lower()
+            if (
+                getattr(user, "is_staff", False)
+                or getattr(user, "is_superuser", False)
+                or role_slug == Role.SPARK_ADMIN_SLUG
+                or email_grants_ignite_admin(email_raw)
+            ):
+                return
+            if role_slug == Role.AMBASSADOR_SLUG and source == "TenantedUser":
+                return
+            entry = by_email.setdefault(
+                email_key,
+                {
+                    "email": email_raw,
+                    "name": f"{getattr(user, 'first_name', '') or ''} {getattr(user, 'last_name', '') or ''}".strip(),
+                    "role": role_slug or "unknown",
+                    "last_login": (
+                        user.last_login.date().isoformat()
+                        if getattr(user, "last_login", None)
+                        else "never"
+                    ),
+                    "active_brands": set(),
+                    "archived_brands": set(),
+                    "sources": set(),
+                },
+            )
+            entry["sources"].add(source)
+            if tenant_id in active_tenant_ids:
+                entry["active_brands"].add(tenant_id)
+            else:
+                entry["archived_brands"].add(tenant_id)
+
+        for tu in TenantedUser.objects.filter(is_active=True).select_related(
+            "user", "user__role"
+        ):
+            _record(tu.user, tu.tenant_id, "TenantedUser")
+
+        for wm in WorkspaceMembership.objects.filter(
+            status=WorkspaceMembership.STATUS_ACTIVE
+        ).select_related("user", "user__role", "provider"):
+            if wm.provider_id and not wm.provider.is_active:
+                continue
+            _record(wm.user, wm.tenant_id, f"WorkspaceMembership:{wm.workspace_role}")
+
+        active_clients = [e for e in by_email.values() if e["active_brands"]]
+        multi_active = sorted(
+            [e for e in active_clients if len(e["active_brands"]) > 1],
+            key=lambda e: (-len(e["active_brands"]), e["email"]),
+        )
+        self.stdout.write(
+            f"\n=== EXTERNAL CLIENT ACCOUNTS ({len(active_clients)} total across {len(active_tenant_ids)} active brands; "
+            f"{len(multi_active)} with >1 active brand) ==="
+        )
+        if not multi_active:
+            self.stdout.write("  (None — every external client account is scoped to a single active brand.)")
+            return
+        for e in multi_active:
+            brands_str = ", ".join(
+                f"[{tid}] {brand_names.get(tid, '?')}"
+                for tid in sorted(e["active_brands"], key=lambda i: (brand_names.get(i) or "").lower())
+            )
+            self.stdout.write(
+                f"  - {e['email']} ({e['name'] or 'unnamed'}, role={e['role']}, "
+                f"last_login={e['last_login']}, via={'+'.join(sorted(e['sources']))}): "
+                f"{len(e['active_brands'])} brands -> {brands_str}"
+            )

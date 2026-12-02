@@ -253,6 +253,10 @@ DATABASES = {
 # connect-per-request immediately (no code change / redeploy of logic
 # needed), and/or put a pooler (e.g. PgBouncer) in front. The value is read
 # from env precisely so this lever exists.
+# Note: Cloud Run deploys stamp `DB_CONN_MAX_AGE=0` via `deploy-cloud-run.yml`
+# because under Hypercorn ASGI (`sync_to_async` pool threads), Django's
+# request signals fire on the event-loop thread rather than worker pool threads
+# (see `utils/db.py`).
 DATABASES["default"]["CONN_MAX_AGE"] = env.int("DB_CONN_MAX_AGE", default=60)
 
 # Recycle stale persistent connections (Django 4.1+). With CONN_MAX_AGE > 0 a
