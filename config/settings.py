@@ -272,18 +272,18 @@ DATABASES["default"]["CONN_MAX_AGE"] = env.int("DB_CONN_MAX_AGE", default=60)
 # Django ignores — health_check_enabled stayed False in production.
 DATABASES["default"]["CONN_HEALTH_CHECKS"] = True
 
-# Bounded in-process psycopg3 ConnectionPool (Django 5.1+ + psycopg[pool]).
-# Unlike CONN_MAX_AGE (which pins 1 connection per thread and leaks across
-# asgiref's ASGI worker pool threads), psycopg_pool checks out a connection per
-# query and returns it immediately to a strictly bounded per-worker pool
-# (`max_size=4` -> `2 workers × 4 = 8` max connections per container, well under
-# Cloud SQL's 100-connection ceiling) while eliminating per-query socket/auth
-# handshakes. Requires `CONN_MAX_AGE == 0`.
+# Optional bounded in-process psycopg3 ConnectionPool (Django 5.1+ + psycopg[pool]).
+# Disabled by default on Cloud Run (`DB_POOL_ENABLED=false`, `DB_CONN_MAX_AGE=0`):
+# Cloud Run connects over the local `/cloudsql/...` Unix socket, whereas
+# `psycopg_pool` requires explicit `putconn()` on every thread and can deplete
+# under cancelled ASGI streams or background daemon threads (`BaseConnection.__del__`
+# skips cleanup when `_pool` is set). If opted in explicitly, size `max_size=12`
+# so concurrent HTTP/2 Relay query bursts from a single tab do not hit PoolTimeout.
 if env.bool("DB_POOL_ENABLED", default=False):
     DATABASES["default"]["CONN_MAX_AGE"] = 0
     DATABASES["default"].setdefault("OPTIONS", {})["pool"] = {
         "min_size": env.int("DB_POOL_MIN_SIZE", default=1),
-        "max_size": env.int("DB_POOL_MAX_SIZE", default=4),
+        "max_size": env.int("DB_POOL_MAX_SIZE", default=12),
         "max_lifetime": env.int("DB_POOL_MAX_LIFETIME", default=300),
         "max_idle": env.int("DB_POOL_MAX_IDLE", default=60),
         "timeout": float(env.int("DB_POOL_TIMEOUT", default=10)),

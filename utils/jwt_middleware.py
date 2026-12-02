@@ -55,11 +55,50 @@ def _ensure_usable_connection() -> None:
                 pass
 
 
+def _is_pool_timeout(exc: BaseException) -> bool:
+    """Return True when ``exc`` is an in-process connection pool checkout timeout.
+
+    Retrying immediately on ``PoolTimeout`` only doubles request tail latency
+    without freeing any checked-out connection.
+    """
+    for candidate in (exc, getattr(exc, "__cause__", None), getattr(exc, "__context__", None)):
+        if candidate is None:
+            continue
+        if type(candidate).__name__ == "PoolTimeout":
+            return True
+        if "couldn't get a connection after" in str(candidate):
+            return True
+    return False
+
+
+def _release_ephemeral_connections() -> None:
+    """Close non-persistent (``CONN_MAX_AGE == 0``) connections right after JWT load.
+
+    Under Django's ``ASGIHandler``, ``jwt_middleware`` runs on the per-request
+    ``ThreadSensitiveContext`` thread at the very start of every HTTP request.
+    Without releasing when ``CONN_MAX_AGE == 0``, that connection stays open and
+    idle for the entire async request lifetime (e.g. during GCS fetches or PDF
+    rendering) until ``response.close()`` runs. When ``CONN_MAX_AGE > 0``, this
+    is a no-op so persistent connections remain open for reuse.
+    """
+    for conn in connections.all(initialized_only=True):
+        try:
+            if (
+                conn.settings_dict.get("CONN_MAX_AGE", 0) == 0
+                and not conn.in_atomic_block
+            ):
+                conn.close()
+        except Exception:
+            pass
+
+
 def _get_user_or_error_resilient(request: HttpRequest) -> UserOrError:
     _ensure_usable_connection()
     try:
         return get_user_or_error(request)
-    except (OperationalError, InterfaceError):
+    except (OperationalError, InterfaceError) as exc:
+        if _is_pool_timeout(exc):
+            raise
         # Connection died between the health check and the query (race with proxy).
         # Close and retry once.
         connection.close()
@@ -72,7 +111,10 @@ def django_jwt_middleware(get_response: Callable):
 
     def logic(request: HttpRequest) -> None:
         if not hasattr(request, USER_OR_ERROR_KEY):
-            user_or_error = _get_user_or_error_resilient(request)
+            try:
+                user_or_error = _get_user_or_error_resilient(request)
+            finally:
+                _release_ephemeral_connections()
             setattr(request, USER_OR_ERROR_KEY, user_or_error)
 
     if asyncio.iscoroutinefunction(get_response):

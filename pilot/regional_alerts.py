@@ -590,42 +590,50 @@ def dispatch_regional_shelf_alerts(
         return 0
 
     def _run_all() -> None:
-        for sub, match in matches:
-            sent_any = False
-            if sub.notify_email:
-                d = _deliver_alert_email(
-                    sub,
-                    trigger_kind=match["trigger_kind"],
-                    store_name=store_name,
-                    state_code=state_code,
-                    event_date=event_date,
-                    reasons=match["reasons"],
-                    summary=match["summary"],
-                    observed_price=match["observed_price"],
-                    target_msrp=match["target_msrp"],
-                    drift_pct=match["drift_pct"],
-                    photo_url=photo_url,
-                )
-                sent_any = sent_any or (d.status == RegionalAlertDelivery.STATUS_SENT)
-            if sub.notify_webhook and sub.webhook_url:
-                d = _deliver_alert_webhook(
-                    sub,
-                    trigger_kind=match["trigger_kind"],
-                    store_name=store_name,
-                    state_code=state_code,
-                    event_date=event_date,
-                    reasons=match["reasons"],
-                    summary=match["summary"],
-                    observed_price=match["observed_price"],
-                    target_msrp=match["target_msrp"],
-                    drift_pct=match["drift_pct"],
-                    photo_url=photo_url,
-                )
-                sent_any = sent_any or (d.status == RegionalAlertDelivery.STATUS_SENT)
-            if sent_any:
-                sub.last_triggered_at = timezone.now()
-                sub.trigger_count = int(sub.trigger_count or 0) + 1
-                sub.save(update_fields=["last_triggered_at", "trigger_count", "updated_at"])
+        from utils.db import close_thread_connections
+
+        if not sync:
+            close_thread_connections()
+        try:
+            for sub, match in matches:
+                sent_any = False
+                if sub.notify_email:
+                    d = _deliver_alert_email(
+                        sub,
+                        trigger_kind=match["trigger_kind"],
+                        store_name=store_name,
+                        state_code=state_code,
+                        event_date=event_date,
+                        reasons=match["reasons"],
+                        summary=match["summary"],
+                        observed_price=match["observed_price"],
+                        target_msrp=match["target_msrp"],
+                        drift_pct=match["drift_pct"],
+                        photo_url=photo_url,
+                    )
+                    sent_any = sent_any or (d.status == RegionalAlertDelivery.STATUS_SENT)
+                if sub.notify_webhook and sub.webhook_url:
+                    d = _deliver_alert_webhook(
+                        sub,
+                        trigger_kind=match["trigger_kind"],
+                        store_name=store_name,
+                        state_code=state_code,
+                        event_date=event_date,
+                        reasons=match["reasons"],
+                        summary=match["summary"],
+                        observed_price=match["observed_price"],
+                        target_msrp=match["target_msrp"],
+                        drift_pct=match["drift_pct"],
+                        photo_url=photo_url,
+                    )
+                    sent_any = sent_any or (d.status == RegionalAlertDelivery.STATUS_SENT)
+                if sent_any:
+                    sub.last_triggered_at = timezone.now()
+                    sub.trigger_count = int(sub.trigger_count or 0) + 1
+                    sub.save(update_fields=["last_triggered_at", "trigger_count", "updated_at"])
+        finally:
+            if not sync:
+                close_thread_connections()
 
     if sync:
         _run_all()

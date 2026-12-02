@@ -211,7 +211,7 @@ jobs:
               "CLOUD_TASKS_HANDLER_BASE_URL": "https://spark-api-new-490085168610.us-central1.run.app",
               "PUBLIC_API_BASE_URL": "https://api.igniteproductions.co",
               "DB_CONN_MAX_AGE": "0",
-              "DB_POOL_ENABLED": "true",
+              "DB_POOL_ENABLED": "false",
           }
           if "CLOUD_TASKS_SECRET" not in by_name:
               sec = secrets.token_hex(32)

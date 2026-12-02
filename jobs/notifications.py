@@ -102,10 +102,11 @@ def notify_nearby_bas_of_new_gig(job) -> None:
             return
 
         import threading
+        from utils.db import fresh_db_connection
 
         try:
             threading.Thread(
-                target=_run_notify_nearby_bas_task,
+                target=fresh_db_connection(_run_notify_nearby_bas_task),
                 args=(job_id,),
                 daemon=True,
             ).start()

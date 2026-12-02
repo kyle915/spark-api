@@ -481,17 +481,21 @@ def dispatch_webhook_event(
         return 0
 
     def _run_all() -> None:
-        from django.db import close_old_connections
+        from utils.db import close_thread_connections
 
-        close_old_connections()
-        for ep in matching:
-            try:
-                _deliver_once(ep, event_type=event_type, data=data)
-            except Exception:  # noqa: BLE001
-                logger.exception(
-                    "webhook delivery failed endpoint=%s event=%s", ep.uuid, event_type
-                )
-        close_old_connections()
+        if not sync:
+            close_thread_connections()
+        try:
+            for ep in matching:
+                try:
+                    _deliver_once(ep, event_type=event_type, data=data)
+                except Exception:  # noqa: BLE001
+                    logger.exception(
+                        "webhook delivery failed endpoint=%s event=%s", ep.uuid, event_type
+                    )
+        finally:
+            if not sync:
+                close_thread_connections()
 
     if sync:
         _run_all()

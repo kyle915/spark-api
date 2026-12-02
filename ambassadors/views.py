@@ -206,6 +206,9 @@ class ExtensionApprovalView(View):
             from ambassadors.push import _send_push_to_user_sync
 
             def _fire() -> None:
+                from utils.db import close_thread_connections
+
+                close_thread_connections()
                 try:
                     _send_push_to_user_sync(
                         push["user_id"], title=push["title"],
@@ -213,6 +216,8 @@ class ExtensionApprovalView(View):
                     )
                 except Exception:  # noqa: BLE001
                     logger.warning("extension public-page push failed")
+                finally:
+                    close_thread_connections()
 
             threading.Thread(target=_fire, daemon=True).start()
 

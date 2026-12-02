@@ -253,10 +253,15 @@ def _enqueue_or_run(path: str, payload: dict, fallback) -> None:
         return
 
     def _safe():
+        from utils.db import close_thread_connections
+
+        close_thread_connections()
         try:
             fallback()
         except Exception:
             logger.exception("HEIC convert fallback failed payload=%s", payload)
+        finally:
+            close_thread_connections()
 
     threading.Thread(target=_safe, daemon=True).start()
 

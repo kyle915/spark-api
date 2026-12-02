@@ -119,6 +119,91 @@ class JwtMiddlewareStaleConnectionTests(SimpleTestCase):
         self.assertIs(getattr(async_request, USER_OR_ERROR_KEY), ok)
         self.assertEqual(async_response.status_code, 200)
 
+    def test_does_not_retry_on_pool_timeout(self):
+        import psycopg_pool
+
+        request = self.factory.get("/api/v615204/graphql/clients")
+        pool_err = OperationalError("couldn't get a connection after 10.00 sec")
+        pool_err.__cause__ = psycopg_pool.PoolTimeout(
+            "couldn't get a connection after 10.00 sec"
+        )
+        with (
+            patch("utils.jwt_middleware._ensure_usable_connection"),
+            patch(
+                "utils.jwt_middleware.get_user_or_error",
+                side_effect=pool_err,
+            ) as get_user,
+            patch("utils.jwt_middleware.connection") as conn,
+        ):
+            with self.assertRaises(OperationalError):
+                _get_user_or_error_resilient(request)
+
+        get_user.assert_called_once_with(request)
+        conn.close.assert_not_called()
+
+    def test_releases_ephemeral_conn_max_age_zero_after_jwt_load(self):
+        request = self.factory.get("/api/v615204/graphql/clients")
+        ok = UserOrError()
+        ephemeral_conn = MagicMock(
+            settings_dict={"CONN_MAX_AGE": 0},
+            in_atomic_block=False,
+        )
+        persistent_conn = MagicMock(
+            settings_dict={"CONN_MAX_AGE": 60},
+            in_atomic_block=False,
+        )
+        atomic_conn = MagicMock(
+            settings_dict={"CONN_MAX_AGE": 0},
+            in_atomic_block=True,
+        )
+
+        def get_response(_request):
+            return MagicMock(status_code=200)
+
+        middleware = django_jwt_middleware(get_response)
+        with (
+            patch(
+                "utils.jwt_middleware._get_user_or_error_resilient",
+                return_value=ok,
+            ),
+            patch("utils.jwt_middleware.connections") as mock_connections,
+        ):
+            mock_connections.all.return_value = [
+                ephemeral_conn,
+                persistent_conn,
+                atomic_conn,
+            ]
+            middleware(request)
+
+        ephemeral_conn.close.assert_called_once_with()
+        persistent_conn.close.assert_not_called()
+        atomic_conn.close.assert_not_called()
+
+    def test_resilient_asgi_handler_closes_thread_connections_on_cancellation(self):
+        from django.core.handlers.asgi import ASGIHandler
+        from config.asgi import ResilientASGIHandler
+
+        handler = ResilientASGIHandler()
+        closed_threads: list[int] = []
+
+        def record_close():
+            import threading
+
+            closed_threads.append(threading.get_ident())
+
+        async def cancelled_super_handle(_self, _scope, _receive, _send):
+            raise asyncio.CancelledError()
+
+        scope = {"type": "http", "method": "POST", "path": "/api/v615204/graphql/clients"}
+        with (
+            patch.object(ASGIHandler, "handle", cancelled_super_handle),
+            patch("config.asgi.close_thread_connections", side_effect=record_close),
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(handler(scope, MagicMock(), MagicMock()))
+
+        self.assertEqual(len(closed_threads), 1)
+
 
 class ConnHealthChecksSettingTests(SimpleTestCase):
     def test_conn_health_checks_and_max_age_live_on_databases_dict(self):

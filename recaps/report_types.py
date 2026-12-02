@@ -5445,10 +5445,15 @@ class ScheduledReportMutations:
             from django.utils import timezone as _tz
 
             from tenants.models import Tenant
+            from utils.db import close_thread_connections
             from utils.gcs import public_url, upload_bytes
 
-            tenant = Tenant.objects.filter(id=target_tenant_id).first()
-            tenant_name = tenant.name if tenant else "Brand"
+            close_thread_connections()
+            try:
+                tenant = Tenant.objects.filter(id=target_tenant_id).first()
+                tenant_name = tenant.name if tenant else "Brand"
+            finally:
+                close_thread_connections()
             images = _fetch_images()
             pdf = build_receipts_bundle_pdf(
                 tenant_name=tenant_name,
