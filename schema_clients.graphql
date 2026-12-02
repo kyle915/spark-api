@@ -323,6 +323,15 @@ type AdminAttendanceResponse {
   clientMutationId: ID
 }
 
+type AdminClientDirectoryPayload {
+  totalBrands: Int!
+  totalStakeholders: Int!
+  multiBrandCount: Int!
+  awaitingSignInCount: Int!
+  brandCounts: [ClientDirectoryBrandCount!]!
+  stakeholders: [ClientDirectoryStakeholder!]!
+}
+
 input AdminClockPunchInput {
   eventUuid: ID!
   ambassadorUuid: ID!
@@ -2295,6 +2304,36 @@ type ClientDetailResponse {
   message: String!
   clientMutationId: ID
   client: Client
+}
+
+type ClientDirectoryBrandCount {
+  tenantId: ID!
+  tenantRelayId: ID!
+  tenantUuid: String!
+  tenantName: String!
+  stakeholderCount: Int!
+  awaitingSignInCount: Int!
+  activeCount: Int!
+}
+
+type ClientDirectoryBrandMembership {
+  tenantId: ID!
+  tenantRelayId: ID!
+  tenantUuid: String!
+  tenantName: String!
+  tenantSlug: String!
+  workspaceRole: String!
+}
+
+type ClientDirectoryStakeholder {
+  userId: ID!
+  userUuid: String!
+  email: String!
+  firstName: String!
+  lastName: String!
+  passwordSet: Boolean!
+  lastLogin: String
+  brands: [ClientDirectoryBrandMembership!]!
 }
 
 input ClientFiltersInput {
@@ -8835,6 +8874,7 @@ type Query {
   tenantSupportTickets(tenantId: ID!): [SupportTicketType!]!
   tenantLaunchDonors: [DonorTemplateOption!]!
   systemHealth: SystemHealthType
+  adminClientDirectory: AdminClientDirectoryPayload!
   healthcheck: String!
   serverInfo: ServerInfoType!
   tenantPublic(requestUrlName: String!): TenantType
@@ -13695,13 +13735,13 @@ type UserType {
   isActive: Boolean!
   dateJoined: DateTime!
   status: UserStatusType!
-  lastName: String
-  firstName: String
   id: ID!
 
   """Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only."""
   username: String!
+  firstName: String
   email: String!
+  lastName: String
   archived: Boolean!
   verified: Boolean!
 }

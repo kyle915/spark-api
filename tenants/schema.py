@@ -36,6 +36,7 @@ from .preferences import MyPreferencesQueries, MyPreferencesMutations
 from .forms import TenantFormsQueries, TenantFormsMutations
 from .launch_graphql import TenantLaunchMutations, TenantLaunchQueries
 from .support import SupportTicketMutations, SupportTicketQueries
+from .client_directory_schema import AdminClientDirectoryQueries
 from utils.graphql.relay import (
     CountableConnection,
     connection_from_queryset_async,
@@ -517,7 +518,11 @@ async def _scoped_single_tenant_queryset(user):
 # Spark Schema
 @strawberry.type()
 class QuerySpark(
-    GoogleCalendarQueries, TenantThemingQuery, TenantLaunchQueries, SystemHealthQueries
+    GoogleCalendarQueries,
+    TenantThemingQuery,
+    TenantLaunchQueries,
+    SystemHealthQueries,
+    AdminClientDirectoryQueries,
 ):
     @strawberry.field
     def healthcheck(self) -> str:
@@ -791,6 +796,8 @@ class QueryClients(
     TenantLaunchQueries,
     # Ignite-admin System Health page (admin-gated inside the resolver).
     SystemHealthQueries,
+    # Cross-brand Client Stakeholders & Access directory (admin-gated).
+    AdminClientDirectoryQueries,
 ):
     @strawberry.field
     def healthcheck(self) -> str:
