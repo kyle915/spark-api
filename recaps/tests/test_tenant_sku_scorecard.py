@@ -887,3 +887,61 @@ class TestTenantSkuScorecard(AmbassadorsGraphQLTestCase):
         assert sc2["totalDemos"] == 2
         assert sc2["totalSamples"] == 50
         assert sc2["totalUnitsSold"] == 12
+
+    @pytest.mark.asyncio
+    async def test_excludes_nonactive_placeholder_skus_and_prevents_over_100pct_conversion(self):
+        def _seed():
+            wf = self._retailer("Whole Foods")
+            nonactive = event_models.Product.objects.create(
+                name="Nonactive",
+                product_type=self.ptype,
+                tenant=self.tenant,
+                created_by=self.sys,
+            )
+            # Recap on Nonactive tombstone SKU -> must be excluded from scorecard.
+            _e_dead, r_dead = self._make_event_and_custom_recap(
+                retailer=wf, state=self.tx_state, day_offset=1
+            )
+            recap_models.CustomRecapProductSample.objects.create(
+                custom_recap=r_dead, product=nonactive, quantity=3, created_by=self.sys
+            )
+            self._add_cfv(r_dead, self.f_sold_total, "25")
+
+            # Single-SKU recap on Tropical Punch where BA entered 3 shelf cans in
+            # ProductSamples, 60 consumers sampled, and 15 units sold -> 15/60 = 25.0%.
+            _e_real, r_real = self._make_event_and_custom_recap(
+                retailer=wf, state=self.tx_state, day_offset=2
+            )
+            recap_models.CustomRecapProductSample.objects.create(
+                custom_recap=r_real, product=self.tropical, quantity=3, created_by=self.sys
+            )
+            self._add_cfv(r_real, self.f_sampled, "60")
+            self._add_cfv(r_real, self.f_sold_total, "15")
+
+            # Single-SKU recap on Classic Lime with 2 shelf cans, 0 consumer base,
+            # and 5 units sold -> conversionPct must be None (never >100%).
+            _e_over, r_over = self._make_event_and_custom_recap(
+                retailer=wf, state=self.tx_state, day_offset=3
+            )
+            recap_models.CustomRecapProductSample.objects.create(
+                custom_recap=r_over, product=self.lime, quantity=2, created_by=self.sys
+            )
+            self._add_cfv(r_over, self.f_sold_total, "5")
+
+        await sync_to_async(_seed)()
+
+        res = await self._execute_query_authenticated(
+            SKU_SCORECARD_QUERY,
+            {"tenantId": str(self.tenant.id), "startDate": self.start, "endDate": self.end},
+            self.client_user,
+            self.endpoint,
+        )
+        assert res.errors is None, res.errors
+        sc = res.data["tenantSkuScorecard"]
+        names = [item["productName"] for item in sc["items"]]
+        assert "Nonactive" not in names
+        assert set(names) == {"Tropical Punch", "Classic Lime"}
+
+        by_name = {item["productName"]: item for item in sc["items"]}
+        assert by_name["Tropical Punch"]["conversionPct"] == 25.0
+        assert by_name["Classic Lime"]["conversionPct"] is None

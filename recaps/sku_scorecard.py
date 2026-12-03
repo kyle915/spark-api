@@ -151,6 +151,20 @@ _PAYMENT_OR_INTERNAL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Retired / tombstone Product catalog entries (e.g. "Nonactive", "Inactive", "Do Not Use")
+# that admins rename when retiring old SKUs because `events_product` has no `is_active` flag.
+_NON_SKU_PLACEHOLDER_RE = re.compile(
+    r"^\s*(?:non[-\s]*active|in[-\s]*active|not\s+active|deactivated|archived|"
+    r"do\s+not\s+use|dnu|n/?a|none|null|unknown|placeholder|retired|discontinued)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _is_placeholder_sku_name(name: str | None) -> bool:
+    if not name or not name.strip():
+        return True
+    return bool(_NON_SKU_PLACEHOLDER_RE.match(name))
+
 _SKU_THEMES_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
@@ -517,7 +531,11 @@ def _compute_scorecard_sync(
     target_product_ids = (
         {pid for pid in product_ids if pid in product_by_id}
         if product_ids is not None
-        else set(product_by_id.keys())
+        else {
+            pid
+            for pid, p in product_by_id.items()
+            if not _is_placeholder_sku_name(p.name)
+        }
     )
     if not target_product_ids:
         return TenantSkuScorecard(
@@ -934,11 +952,15 @@ def _compute_scorecard_sync(
                 sold_qty = 0
             st["sold"] += sold_qty
 
-            # Conversion denominator: SKU sample qty, or recap sample base on single-SKU demos.
-            if samples_qty > 0:
+            # Conversion denominator: on single-SKU demos, BAs often log shelf cans
+            # opened in `ProductSamples.quantity` (e.g. 2–3 cans poured into 60 cups)
+            # while logging actual shoppers sampled in `recap_sample_base`. Take the
+            # larger of the two on single-SKU demos so shelf-stock counts never inflate
+            # conversion above 100%.
+            if single_sku:
+                st["conv_base"] += max(samples_qty, recap_sample_base.get(rkey, 0))
+            elif samples_qty > 0:
                 st["conv_base"] += samples_qty
-            elif single_sku:
-                st["conv_base"] += recap_sample_base.get(rkey, 0)
 
             if rkey in recap_first_time:
                 ft_num, ft_den = recap_first_time[rkey]
@@ -1083,7 +1105,11 @@ def _compute_scorecard_sync(
         units_per_demo = (
             round(units_sold / demos_count, 1) if demos_count > 0 else None
         )
-        conversion_pct = _conversion_pct(units_sold, st["conv_base"])
+        conversion_pct = (
+            _conversion_pct(units_sold, st["conv_base"])
+            if units_sold <= st["conv_base"]
+            else None
+        )
         first_time_pct = (
             round((st["ft_num"] / st["ft_den"]) * 100, 1)
             if st["ft_den"] > 0
