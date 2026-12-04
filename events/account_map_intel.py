@@ -61,6 +61,7 @@ from utils.ai_text import (
     _completion_cap,
     _extract_message_text,
     _post_json,
+    _supports_reasoning_effort,
     _with_model_fallback,
     generate_summary,
 )
@@ -1341,6 +1342,8 @@ def parse_account_map_query_sync(query: str) -> AccountMapAiFilterType:
                     },
                 },
             }
+            if _supports_reasoning_effort(model_name):
+                payload["reasoning_effort"] = "low"
             body = _post_json(OPENAI_CHAT_COMPLETIONS_URL, payload, headers, timeout=12.0)
             parsed = json.loads(_extract_message_text(body))
             states = [
@@ -1636,6 +1639,8 @@ def clean_account_list_upload_sync(rows: list) -> CleanAccountListResultType:
                         },
                     },
                 }
+                if _supports_reasoning_effort(model_name):
+                    payload["reasoning_effort"] = "low"
                 body = _post_json(OPENAI_CHAT_COMPLETIONS_URL, payload, headers, timeout=14.0)
                 return (json.loads(_extract_message_text(body)) or {}).get("items") or []
 

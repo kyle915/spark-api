@@ -69,7 +69,7 @@ def _completion_cap(max_tokens: int) -> int:
 def _supports_reasoning_effort(model_name: str) -> bool:
     """True when the target OpenAI model accepts ``reasoning_effort``."""
     m = (model_name or "").strip().lower()
-    return m.startswith(("gpt-5", "o1", "o3", "o4"))
+    return m.startswith(("gpt-6", "gpt-5", "o1", "o3", "o4"))
 
 
 class AiUnavailable(Exception):
@@ -141,7 +141,12 @@ def _chat_messages(system: str, user: str) -> list[dict]:
 
 
 def generate_summary(
-    system: str, user: str, *, max_tokens: int = 500, small: bool = False
+    system: str,
+    user: str,
+    *,
+    max_tokens: int = 500,
+    small: bool = False,
+    reasoning_effort: str | None = None,
 ) -> str:
     """Generate a short piece of text from a system + user prompt.
 
@@ -159,17 +164,20 @@ def generate_summary(
             safe to show a user — it never contains the API key.
     """
     headers = _auth_headers()
+    effective_effort = reasoning_effort or ("low" if small else None)
 
     def _ask(model_name: str) -> str:
         # Use ``max_completion_tokens`` (not the deprecated ``max_tokens``)
         # and omit ``temperature`` so the SAME call works for both standard
-        # chat models (gpt-4o-mini) and the newer GPT-5 / reasoning family,
+        # chat models (gpt-4o-mini) and the newer GPT-5 / GPT-6 reasoning family,
         # which reject ``max_tokens`` and any non-default temperature.
         payload = {
             "model": model_name,
             "messages": _chat_messages(system, user),
             "max_completion_tokens": _completion_cap(max_tokens),
         }
+        if effective_effort and _supports_reasoning_effort(model_name):
+            payload["reasoning_effort"] = effective_effort
         body = _post_json(
             OPENAI_CHAT_COMPLETIONS_URL,
             payload,
@@ -416,6 +424,7 @@ def generate_vision_json(
     timeout: float | None = None,
     deadline: float | None = None,
     meta: dict | None = None,
+    reasoning_effort: str | None = None,
 ) -> dict | None:
     """Classify one image with a strict JSON schema.
 
@@ -438,6 +447,7 @@ def generate_vision_json(
     headers = _auth_headers()
     mime = content_type if content_type.startswith("image/") else "image/jpeg"
     data_url = "data:" + mime + ";base64," + base64.b64encode(image_bytes).decode("ascii")
+    effective_effort = reasoning_effort or ("low" if small else None)
 
     def _ask(model_name: str) -> dict:
         attempt_timeout = timeout or DEFAULT_TIMEOUT_SECONDS
@@ -468,6 +478,8 @@ def generate_vision_json(
                 },
             },
         }
+        if effective_effort and _supports_reasoning_effort(model_name):
+            payload["reasoning_effort"] = effective_effort
         body = _post_json(
             OPENAI_CHAT_COMPLETIONS_URL,
             payload,

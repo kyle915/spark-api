@@ -751,9 +751,9 @@ GOOGLE_OAUTH_AUDIENCES = list(
 OPENAI_API_KEY = env("OPENAI_API_KEY", default="")
 OPENAI_MODEL = env("OPENAI_MODEL", default="gpt-6.1-terra")
 # Short sorting jobs (store suggestions, photo and receipt reading, recap
-# checks) run many times and need no long reasoning, so they use a smaller
-# model. Set to "" to run everything on OPENAI_MODEL.
-OPENAI_MODEL_SMALL = env("OPENAI_MODEL_SMALL", default="gpt-5-mini")
+# checks, SKU Scorecard / Shelf & Voice theme clustering) also run on
+# gpt-6.1-terra with reasoning_effort="low" via small=True in utils/ai_text.py.
+OPENAI_MODEL_SMALL = env("OPENAI_MODEL_SMALL", default="gpt-6.1-terra")
 # Flagship model override for recap store-name/address normalization
 # (events/recap_store_geocoder.py); empty falls through OPENAI_MODEL ->
 # gpt-5.4 -> gpt-4.1 -> gpt-4o.

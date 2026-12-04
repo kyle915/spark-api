@@ -98,3 +98,47 @@ def test_generate_json_reasoning_effort_sent_only_to_reasoning_models():
     assert seen[0]["reasoning_effort"] == "low"
     assert seen[1]["model"] == "gpt-4o-mini"
     assert "reasoning_effort" not in seen[1]
+
+
+@override_settings(
+    OPENAI_API_KEY="test-key",
+    OPENAI_MODEL="gpt-6.1-terra",
+    OPENAI_MODEL_SMALL="gpt-6.1-terra",
+)
+def test_gpt_6_1_terra_uses_low_effort_for_small_jobs_and_default_medium_for_main():
+    from django.conf import settings
+
+    assert settings.OPENAI_MODEL == "gpt-6.1-terra"
+    assert settings.OPENAI_MODEL_SMALL == "gpt-6.1-terra"
+
+    seen: list[dict] = []
+
+    def fake_post(url, payload, headers, timeout=30.0):
+        seen.append(payload)
+        return _reply('{"ok": true}')
+
+    with patch("utils.ai_text._post_json", side_effect=fake_post):
+        # Small/fast JSON, vision, and summary jobs send reasoning_effort="low"
+        ai_text.generate_json("s", "u", schema={"type": "object"}, small=True)
+        ai_text.generate_vision_json(
+            "s",
+            "u",
+            image_bytes=b"\xff\xd8\xff",
+            content_type="image/jpeg",
+            schema={"type": "object"},
+            small=True,
+        )
+        ai_text.generate_summary("s", "u", small=True)
+        # Main writing / summary jobs omit reasoning_effort so gpt-6.1-terra uses default medium effort
+        ai_text.generate_summary("s", "u", small=False)
+
+    assert [p["model"] for p in seen] == [
+        "gpt-6.1-terra",
+        "gpt-6.1-terra",
+        "gpt-6.1-terra",
+        "gpt-6.1-terra",
+    ]
+    assert seen[0]["reasoning_effort"] == "low"
+    assert seen[1]["reasoning_effort"] == "low"
+    assert seen[2]["reasoning_effort"] == "low"
+    assert "reasoning_effort" not in seen[3]
