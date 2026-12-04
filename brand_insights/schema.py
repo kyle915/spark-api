@@ -648,8 +648,26 @@ class BrandInsightPacingQueries:
                 # Provider-scoped members still see their own visits' pacing.
                 if not access.is_provider_scoped:
                     return None
-            return _pacing_payload(
-                access, month_raw=month, group_by=group_by, sort_by=sort_by
+            from recaps.report_cache import cached_tenant_report
+
+            scope_key = (
+                f"prov:{access.provider.id}"
+                if access.is_provider_scoped and access.provider
+                else ("prov:none" if access.is_provider_scoped else "brand")
+            )
+            return cached_tenant_report(
+                "demoBudgetPacingAndLeaderboard",
+                access.tenant.id,
+                {
+                    "scope": scope_key,
+                    "m": month,
+                    "gb": group_by,
+                    "sb": sort_by,
+                },
+                lambda: _pacing_payload(
+                    access, month_raw=month, group_by=group_by, sort_by=sort_by
+                ),
+                deepcopy_result=False,
             )
 
         try:

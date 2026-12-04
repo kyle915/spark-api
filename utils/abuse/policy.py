@@ -104,6 +104,7 @@ class Limits:
     login_ip_per_15m: int
     login_identifier_per_15m: int
     client_page_cap: int
+    account_map_client_page_cap: int
     max_depth: int
     max_aliases: int
     max_tokens: int
@@ -133,6 +134,7 @@ def limits() -> Limits:
         login_ip_per_15m=_s("ABUSE_LOGIN_IP_PER_15M", 50),
         login_identifier_per_15m=_s("ABUSE_LOGIN_IDENTIFIER_PER_15M", 10),
         client_page_cap=_s("ABUSE_CLIENT_PAGE_CAP", 200),
+        account_map_client_page_cap=_s("ABUSE_ACCOUNT_MAP_CLIENT_PAGE_CAP", 1000),
         max_depth=_s("ABUSE_GQL_MAX_DEPTH", 12),
         max_aliases=_s("ABUSE_GQL_MAX_ALIASES", 20),
         max_tokens=_s("ABUSE_GQL_MAX_TOKENS", 4000),

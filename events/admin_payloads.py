@@ -252,8 +252,9 @@ def planned_retailer_ids(tenant_id: int | None = None, *, now=None) -> set[int]:
     return out
 
 
-def compute_account_map_coverage(tenant_id: int | None = None) -> AccountMapCoverageData:
-    """Roster-wide coverage counts for one tenant (all tenants when None)."""
+def _compute_account_map_coverage_uncached(
+    tenant_id: int | None = None,
+) -> AccountMapCoverageData:
     roster = Retailer.objects.all()
     if tenant_id is not None:
         roster = roster.filter(tenant_id=tenant_id)
@@ -275,6 +276,21 @@ def compute_account_map_coverage(tenant_id: int | None = None) -> AccountMapCove
         repeat=repeat,
         never_visited=never,
         planned=sum(1 for rid in roster_ids if int(rid) in planned),
+    )
+
+
+def compute_account_map_coverage(tenant_id: int | None = None) -> AccountMapCoverageData:
+    """Roster-wide coverage counts for one tenant (all tenants when None)."""
+    if tenant_id is None:
+        return _compute_account_map_coverage_uncached(None)
+    from recaps.report_cache import cached_tenant_report
+
+    return cached_tenant_report(
+        "accountMapCoverage",
+        int(tenant_id),
+        {"day": timezone.localdate().isoformat()},
+        lambda: _compute_account_map_coverage_uncached(int(tenant_id)),
+        deepcopy_result=False,
     )
 
 

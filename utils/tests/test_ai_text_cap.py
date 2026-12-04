@@ -142,3 +142,32 @@ def test_gpt_6_1_terra_uses_low_effort_for_small_jobs_and_default_medium_for_mai
     assert seen[1]["reasoning_effort"] == "low"
     assert seen[2]["reasoning_effort"] == "low"
     assert "reasoning_effort" not in seen[3]
+
+
+@override_settings(OPENAI_API_KEY="test-key", OPENAI_MODEL="gpt-6.1-terra")
+def test_prompt_cache_key_attached_for_gpt_6_and_omitted_for_legacy_fallback():
+    seen: list[dict] = []
+
+    def fake_post(url, payload, headers, timeout=30.0):
+        seen.append(payload)
+        return _reply('{"answer": "ok", "used_tools": []}')
+
+    with patch("utils.ai_text._post_json", side_effect=fake_post):
+        ai_text.chat_with_tools(
+            [{"role": "system", "content": "static rules"}, {"role": "user", "content": "hi"}],
+            [],
+            lambda _n, _a: ("{}", True),
+            prompt_cache_key="spark:chat:t42:usr",
+        )
+        ai_text.generate_json(
+            "static system",
+            "user",
+            schema={"type": "object"},
+            models=("gpt-4o-mini",),
+            prompt_cache_key="spark:json:test",
+        )
+
+    assert seen[0]["model"] == "gpt-6.1-terra"
+    assert seen[0]["prompt_cache_key"] == "spark:chat:t42:usr"
+    assert seen[1]["model"] == "gpt-4o-mini"
+    assert "prompt_cache_key" not in seen[1]

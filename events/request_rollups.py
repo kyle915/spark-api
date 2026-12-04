@@ -73,23 +73,15 @@ def _resolve_header_tenant_id(info: strawberry.Info) -> int | None:
     )
 
 
-def compute_tenant_requests_rollup(
+def _compute_tenant_requests_rollup_uncached(
     *,
     tenant_id: int,
     start_date: date | None = None,
     end_date: date | None = None,
-    date_field: str = DATE_FIELD_SCHEDULED,
+    col: str = DATE_FIELD_SCHEDULED,
     states: list[str] | None = None,
     chains: list[str] | None = None,
 ) -> TenantRequestsRollup:
-    """Aggregate live requests for one tenant in SQL without hydrating rows."""
-    use_created = (date_field or "").strip().lower() in {
-        "created_at",
-        "createdat",
-        "created",
-    }
-    col = "created_at" if use_created else "date"
-
     qs = Request.objects.filter(
         tenant_id=tenant_id,
         deleted_at__isnull=True,
@@ -165,6 +157,48 @@ def compute_tenant_requests_rollup(
         by_day=by_day,
         by_request_type=by_request_type,
         top_retailers=top_retailers,
+    )
+
+
+def compute_tenant_requests_rollup(
+    *,
+    tenant_id: int,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    date_field: str = DATE_FIELD_SCHEDULED,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+) -> TenantRequestsRollup:
+    """Aggregate live requests for one tenant in SQL without hydrating rows."""
+    use_created = (date_field or "").strip().lower() in {
+        "created_at",
+        "createdat",
+        "created",
+    }
+    col = "created_at" if use_created else "date"
+    from recaps.report_cache import cached_tenant_report
+
+    norm_states = sorted({(s or "").strip().upper() for s in (states or []) if (s or "").strip()})
+    norm_chains = sorted({(c or "").strip().casefold() for c in (chains or []) if (c or "").strip()})
+    return cached_tenant_report(
+        "tenantRequestsRollup",
+        int(tenant_id),
+        {
+            "s": start_date.isoformat() if start_date else None,
+            "e": end_date.isoformat() if end_date else None,
+            "df": col,
+            "st": norm_states,
+            "ch": norm_chains,
+        },
+        lambda: _compute_tenant_requests_rollup_uncached(
+            tenant_id=int(tenant_id),
+            start_date=start_date,
+            end_date=end_date,
+            col=col,
+            states=states,
+            chains=chains,
+        ),
+        deepcopy_result=False,
     )
 
 

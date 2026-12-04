@@ -457,6 +457,7 @@ def ask(user, tenant, question: str, conversation=None, *, current_path: str | N
         {"role": "user", "content": user_message(question, today, current_path=clean_path or None)},
     ]
     tool_defs = chat_tools.openai_tools()
+    chat_cache_key = f"spark:chat:t{tenant.id}:{'adm' if caller_is_admin else 'usr'}"
     prompt_tokens = completion_tokens = 0
     model = ""
     answer, used = "", []
@@ -470,6 +471,7 @@ def ask(user, tenant, question: str, conversation=None, *, current_path: str | N
             timeout=conf.request_timeout_seconds(),
             deadline_seconds=conf.turn_deadline_seconds(),
             response_schema=ANSWER_SCHEMA,
+            prompt_cache_key=chat_cache_key,
         )
         prompt_tokens, completion_tokens, model = (
             result.prompt_tokens,
@@ -498,6 +500,7 @@ def ask(user, tenant, question: str, conversation=None, *, current_path: str | N
                     deadline_seconds=conf.turn_deadline_seconds(),
                     response_schema=ANSWER_SCHEMA,
                     allow_tools=False,
+                    prompt_cache_key=chat_cache_key,
                 )
                 prompt_tokens += again.prompt_tokens
                 completion_tokens += again.completion_tokens

@@ -434,10 +434,9 @@ def summary_draft(name: str, totals: dict, top_product: str | None):
     return Draft(key="summary", template=" ".join(sentences), facts="\n".join(facts))
 
 
-def build_store_profile(
-    tenant_id: int, raw_key, *, staff: bool, today: date | None = None
+def _build_store_profile_uncached(
+    tenant_id: int, raw_key, *, staff: bool, today: date
 ) -> StoreProfile | None:
-    from events.live_board import _ops_today
     from recaps import explain_text
     from recaps.explain_facts import recap_facts
     from recaps.feedback_themes import gather_comments
@@ -492,7 +491,6 @@ def build_store_profile(
     places = tenant_places(tenant_id)
     if not places.has(key):
         return None
-    today = today or _ops_today()
     header = store_header(tenant_id, places, key)
     events = _store_events(tenant_id, places, key)
     recaps = _store_recaps(events)
@@ -639,6 +637,29 @@ def build_store_profile(
         staff=_staff_view(events, recaps) if staff else None,
         logistics_notes=logistics_notes,
         logistics_notes_updated_at=logistics_notes_updated_at,
+    )
+
+
+def build_store_profile(
+    tenant_id: int, raw_key, *, staff: bool, today: date | None = None
+) -> StoreProfile | None:
+    from events.live_board import _ops_today
+    from recaps.report_cache import cached_tenant_report
+
+    eff_today = today or _ops_today()
+    clean_key = str(raw_key or "").strip()
+    return cached_tenant_report(
+        "storeProfile",
+        int(tenant_id),
+        {
+            "key": clean_key,
+            "staff": bool(staff),
+            "today": eff_today.isoformat(),
+        },
+        lambda: _build_store_profile_uncached(
+            int(tenant_id), clean_key, staff=bool(staff), today=eff_today
+        ),
+        deepcopy_result=False,
     )
 
 

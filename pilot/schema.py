@@ -1521,58 +1521,82 @@ class PilotQueries:
         provider_uuid: str | None = None,
     ) -> BrandCostDashboard:
         def _run():
+            from recaps.report_cache import cached_tenant_report
+
             access = _access_for_info(info)
-            try:
-                rollups = build_brand_cost_rollups(
-                    access,
-                    group_by=group_by,
-                    period_start=_opt_date(period_start),
-                    period_end=_opt_date(period_end),
-                    provider_uuid=provider_uuid,
-                )
-            except PlanEntitlementError as exc:
+            scope_key = (
+                f"prov:{access.provider.id}"
+                if access.is_provider_scoped and access.provider
+                else ("prov:none" if access.is_provider_scoped else "brand")
+            )
+
+            def _compute() -> BrandCostDashboard:
+                try:
+                    rollups = build_brand_cost_rollups(
+                        access,
+                        group_by=group_by,
+                        period_start=_opt_date(period_start),
+                        period_end=_opt_date(period_end),
+                        provider_uuid=provider_uuid,
+                    )
+                except PlanEntitlementError as exc:
+                    return BrandCostDashboard(
+                        group_by=group_by,
+                        agreements=[],
+                        rollups=[],
+                        plan_gated=True,
+                        plan_upgrade_message=str(exc),
+                        required_plan=exc.required_plan,
+                    )
+                agreements = [
+                    ProviderAgreementItem(
+                        uuid=str(ag.uuid),
+                        provider_uuid=str(ag.provider.uuid),
+                        provider_name=ag.provider.name,
+                        name=ag.name,
+                        contracted_demo_fee=(
+                            str(ag.contracted_demo_fee)
+                            if ag.contracted_demo_fee is not None
+                            else None
+                        ),
+                        included_hours=str(ag.included_hours),
+                        extra_hour_rate=(
+                            str(ag.extra_hour_rate)
+                            if ag.extra_hour_rate is not None
+                            else None
+                        ),
+                        mileage_rate=(
+                            str(ag.mileage_rate)
+                            if ag.mileage_rate is not None
+                            else None
+                        ),
+                        admin_fee_percent=str(ag.admin_fee_percent),
+                        admin_fee_bases=list(ag.admin_fee_bases or []),
+                        tax_percent=str(ag.tax_percent),
+                    )
+                    for ag in ProviderAgreement.objects.select_related(
+                        "provider"
+                    ).filter(tenant=access.tenant, is_active=True)
+                ]
                 return BrandCostDashboard(
                     group_by=group_by,
-                    agreements=[],
-                    rollups=[],
-                    plan_gated=True,
-                    plan_upgrade_message=str(exc),
-                    required_plan=exc.required_plan,
+                    agreements=agreements,
+                    rollups=[BrandCostRollupRow(**r) for r in rollups],
                 )
-            agreements = [
-                ProviderAgreementItem(
-                    uuid=str(ag.uuid),
-                    provider_uuid=str(ag.provider.uuid),
-                    provider_name=ag.provider.name,
-                    name=ag.name,
-                    contracted_demo_fee=(
-                        str(ag.contracted_demo_fee)
-                        if ag.contracted_demo_fee is not None
-                        else None
-                    ),
-                    included_hours=str(ag.included_hours),
-                    extra_hour_rate=(
-                        str(ag.extra_hour_rate)
-                        if ag.extra_hour_rate is not None
-                        else None
-                    ),
-                    mileage_rate=(
-                        str(ag.mileage_rate)
-                        if ag.mileage_rate is not None
-                        else None
-                    ),
-                    admin_fee_percent=str(ag.admin_fee_percent),
-                    admin_fee_bases=list(ag.admin_fee_bases or []),
-                    tax_percent=str(ag.tax_percent),
-                )
-                for ag in ProviderAgreement.objects.select_related(
-                    "provider"
-                ).filter(tenant=access.tenant, is_active=True)
-            ]
-            return BrandCostDashboard(
-                group_by=group_by,
-                agreements=agreements,
-                rollups=[BrandCostRollupRow(**r) for r in rollups],
+
+            return cached_tenant_report(
+                "brandCostDashboard",
+                access.tenant.id,
+                {
+                    "scope": scope_key,
+                    "gb": group_by,
+                    "s": period_start,
+                    "e": period_end,
+                    "p": provider_uuid,
+                    "bl": is_client_billing_launched(),
+                },
+                _compute,
+                deepcopy_result=False,
             )
 
         return await sync_to_async(_run, thread_sensitive=True)()
@@ -1755,132 +1779,156 @@ class PilotQueries:
         contribution_per_unit: str | None = None,
     ) -> RetailerPosDashboard:
         def _run():
+            from recaps.report_cache import cached_tenant_report
+
             access = _access_for_info(info)
-            try:
-                data = build_retailer_pos_measurement(
-                    access,
-                    period_start=_opt_date(period_start),
-                    period_end=_opt_date(period_end),
-                    store_key=store_key,
-                    contribution_per_unit=_opt_dec(contribution_per_unit),
-                )
-            except PlanEntitlementError as exc:
-                return RetailerPosDashboard(
-                    available=False,
-                    unavailable_message=str(exc),
-                    retailer_banners=[],
-                    matched_store_sku_weeks=0,
-                    eligible_store_sku_weeks=0,
-                    coverage_ratio=None,
-                    unmatched_row_count=0,
-                    missing_rows=[],
-                    rep_observed_units=0,
-                    register_units=None,
-                    crew_purchased_units=0,
-                    adjusted_register_units=None,
-                    observed_vs_baseline_diff=None,
-                    incremental_lift_units=None,
-                    incremental_contribution=None,
-                    eligible_brand_cost=None,
-                    roi=None,
-                    lift_withheld_reason=str(exc),
-                    roi_withheld_reason=str(exc),
-                    imports=[],
-                    unmatched_rows=[],
-                    store_weeks=[],
-                    plan_gated=True,
-                    plan_upgrade_message=str(exc),
-                    required_plan=exc.required_plan,
-                )
-            imports = [
-                PosImportHistoryItem(
-                    uuid=str(imp.uuid),
-                    retailer_banner=imp.retailer_banner,
-                    period_start=imp.period_start.isoformat(),
-                    period_end=imp.period_end.isoformat(),
-                    version=imp.version,
-                    is_active_version=imp.is_active_version,
-                    feed_completeness=imp.feed_completeness,
-                    filename=imp.filename,
-                    total_rows=imp.total_rows,
-                    matched_rows=imp.matched_rows,
-                    unmatched_rows=imp.unmatched_rows,
-                    created_at=imp.created_at.isoformat(),
-                )
-                for imp in RetailerSalesImport.objects.filter(
-                    tenant=access.tenant
-                ).order_by("-created_at")[:30]
-            ]
-            unmatched = [
-                UnmatchedPosRowItem(
-                    uuid=str(r.uuid),
-                    row_number=r.row_number,
-                    raw_retailer=r.raw_retailer,
-                    raw_store_id=r.raw_store_id,
-                    raw_store_name=r.raw_store_name,
-                    raw_sku=r.raw_sku,
-                    raw_week_start=r.raw_week_start,
-                    register_units=r.register_units,
-                    match_status=r.match_status,
-                    match_note=r.match_note,
-                )
-                for r in RetailerSalesRow.objects.filter(
-                    tenant=access.tenant,
-                    sales_import__is_active_version=True,
-                ).exclude(match_status=RetailerSalesRow.MATCH_MATCHED)[:100]
-            ]
-            cov = data["coverage"]
-            tot = data["totals"]
-            return RetailerPosDashboard(
-                available=data["available"],
-                unavailable_message=data["unavailable_message"],
-                retailer_banners=data["retailer_banners"],
-                matched_store_sku_weeks=cov["matched_store_sku_weeks"],
-                eligible_store_sku_weeks=cov["eligible_store_sku_weeks"],
-                coverage_ratio=cov["coverage_ratio"],
-                unmatched_row_count=cov["unmatched_row_count"],
-                missing_rows=[
-                    PosMissingCellItem(**mr) for mr in cov["missing_rows"]
-                ],
-                rep_observed_units=tot["rep_observed_units"],
-                register_units=tot["register_units"],
-                crew_purchased_units=tot["crew_purchased_units"],
-                adjusted_register_units=tot["adjusted_register_units"],
-                observed_vs_baseline_diff=tot["observed_vs_baseline_diff"],
-                incremental_lift_units=tot["incremental_lift_units"],
-                incremental_contribution=tot["incremental_contribution"],
-                eligible_brand_cost=tot["eligible_brand_cost"],
-                roi=tot["roi"],
-                lift_withheld_reason=tot["lift_withheld_reason"],
-                roi_withheld_reason=tot["roi_withheld_reason"],
-                imports=imports,
-                unmatched_rows=unmatched,
-                store_weeks=[
-                    PosStoreWeekItem(
-                        store_key=sw["store_key"],
-                        store_label=sw["store_label"],
-                        week_start=sw["week_start"],
-                        week_end=sw["week_end"],
-                        demo_count=sw["demo_count"],
-                        shared_store_week=sw["shared_store_week"],
-                        rep_observed_units=sw["rep_observed_units"],
-                        register_units=sw["register_units"],
-                        crew_purchased_units=sw["crew_purchased_units"],
-                        adjusted_register_units=sw["adjusted_register_units"],
-                        observed_vs_baseline_diff=sw[
-                            "observed_vs_baseline_diff"
-                        ],
-                        incremental_lift_units=sw["incremental_lift_units"],
-                        eligible_brand_cost=sw["eligible_brand_cost"],
-                        incremental_contribution=sw["incremental_contribution"],
-                        roi=sw["roi"],
-                        roi_withheld_reason=sw["roi_withheld_reason"],
-                        sku_cells_json=json.dumps(
-                            sw["sku_cells"], default=str
-                        ),
+            scope_key = (
+                f"prov:{access.provider.id}"
+                if access.is_provider_scoped and access.provider
+                else ("prov:none" if access.is_provider_scoped else "brand")
+            )
+
+            def _compute() -> RetailerPosDashboard:
+                try:
+                    data = build_retailer_pos_measurement(
+                        access,
+                        period_start=_opt_date(period_start),
+                        period_end=_opt_date(period_end),
+                        store_key=store_key,
+                        contribution_per_unit=_opt_dec(contribution_per_unit),
                     )
-                    for sw in data["store_weeks"]
-                ],
+                except PlanEntitlementError as exc:
+                    return RetailerPosDashboard(
+                        available=False,
+                        unavailable_message=str(exc),
+                        retailer_banners=[],
+                        matched_store_sku_weeks=0,
+                        eligible_store_sku_weeks=0,
+                        coverage_ratio=None,
+                        unmatched_row_count=0,
+                        missing_rows=[],
+                        rep_observed_units=0,
+                        register_units=None,
+                        crew_purchased_units=0,
+                        adjusted_register_units=None,
+                        observed_vs_baseline_diff=None,
+                        incremental_lift_units=None,
+                        incremental_contribution=None,
+                        eligible_brand_cost=None,
+                        roi=None,
+                        lift_withheld_reason=str(exc),
+                        roi_withheld_reason=str(exc),
+                        imports=[],
+                        unmatched_rows=[],
+                        store_weeks=[],
+                        plan_gated=True,
+                        plan_upgrade_message=str(exc),
+                        required_plan=exc.required_plan,
+                    )
+                imports = [
+                    PosImportHistoryItem(
+                        uuid=str(imp.uuid),
+                        retailer_banner=imp.retailer_banner,
+                        period_start=imp.period_start.isoformat(),
+                        period_end=imp.period_end.isoformat(),
+                        version=imp.version,
+                        is_active_version=imp.is_active_version,
+                        feed_completeness=imp.feed_completeness,
+                        filename=imp.filename,
+                        total_rows=imp.total_rows,
+                        matched_rows=imp.matched_rows,
+                        unmatched_rows=imp.unmatched_rows,
+                        created_at=imp.created_at.isoformat(),
+                    )
+                    for imp in RetailerSalesImport.objects.filter(
+                        tenant=access.tenant
+                    ).order_by("-created_at")[:30]
+                ]
+                unmatched = [
+                    UnmatchedPosRowItem(
+                        uuid=str(r.uuid),
+                        row_number=r.row_number,
+                        raw_retailer=r.raw_retailer,
+                        raw_store_id=r.raw_store_id,
+                        raw_store_name=r.raw_store_name,
+                        raw_sku=r.raw_sku,
+                        raw_week_start=r.raw_week_start,
+                        register_units=r.register_units,
+                        match_status=r.match_status,
+                        match_note=r.match_note,
+                    )
+                    for r in RetailerSalesRow.objects.filter(
+                        tenant=access.tenant,
+                        sales_import__is_active_version=True,
+                    ).exclude(match_status=RetailerSalesRow.MATCH_MATCHED)[:100]
+                ]
+                cov = data["coverage"]
+                tot = data["totals"]
+                return RetailerPosDashboard(
+                    available=data["available"],
+                    unavailable_message=data["unavailable_message"],
+                    retailer_banners=data["retailer_banners"],
+                    matched_store_sku_weeks=cov["matched_store_sku_weeks"],
+                    eligible_store_sku_weeks=cov["eligible_store_sku_weeks"],
+                    coverage_ratio=cov["coverage_ratio"],
+                    unmatched_row_count=cov["unmatched_row_count"],
+                    missing_rows=[
+                        PosMissingCellItem(**mr) for mr in cov["missing_rows"]
+                    ],
+                    rep_observed_units=tot["rep_observed_units"],
+                    register_units=tot["register_units"],
+                    crew_purchased_units=tot["crew_purchased_units"],
+                    adjusted_register_units=tot["adjusted_register_units"],
+                    observed_vs_baseline_diff=tot["observed_vs_baseline_diff"],
+                    incremental_lift_units=tot["incremental_lift_units"],
+                    incremental_contribution=tot["incremental_contribution"],
+                    eligible_brand_cost=tot["eligible_brand_cost"],
+                    roi=tot["roi"],
+                    lift_withheld_reason=tot["lift_withheld_reason"],
+                    roi_withheld_reason=tot["roi_withheld_reason"],
+                    imports=imports,
+                    unmatched_rows=unmatched,
+                    store_weeks=[
+                        PosStoreWeekItem(
+                            store_key=sw["store_key"],
+                            store_label=sw["store_label"],
+                            week_start=sw["week_start"],
+                            week_end=sw["week_end"],
+                            demo_count=sw["demo_count"],
+                            shared_store_week=sw["shared_store_week"],
+                            rep_observed_units=sw["rep_observed_units"],
+                            register_units=sw["register_units"],
+                            crew_purchased_units=sw["crew_purchased_units"],
+                            adjusted_register_units=sw["adjusted_register_units"],
+                            observed_vs_baseline_diff=sw[
+                                "observed_vs_baseline_diff"
+                            ],
+                            incremental_lift_units=sw["incremental_lift_units"],
+                            eligible_brand_cost=sw["eligible_brand_cost"],
+                            incremental_contribution=sw["incremental_contribution"],
+                            roi=sw["roi"],
+                            roi_withheld_reason=sw["roi_withheld_reason"],
+                            sku_cells_json=json.dumps(
+                                sw["sku_cells"], default=str
+                            ),
+                        )
+                        for sw in data["store_weeks"]
+                    ],
+                )
+
+            return cached_tenant_report(
+                "retailerPosDashboard",
+                access.tenant.id,
+                {
+                    "scope": scope_key,
+                    "s": period_start,
+                    "e": period_end,
+                    "sk": store_key,
+                    "cpu": contribution_per_unit,
+                    "bl": is_client_billing_launched(),
+                },
+                _compute,
+                deepcopy_result=False,
             )
 
         return await sync_to_async(_run, thread_sensitive=True)()
@@ -1990,40 +2038,65 @@ class PilotQueries:
         provider_uuid: str | None = None,
     ) -> WeeklyBuyerReport:
         def _run():
+            from recaps.report_cache import cached_tenant_report
+
             access = _access_for_info(info)
-            ent = resolve_brand_entitlements(access.tenant)
-            if (
-                is_client_billing_launched()
-                and not ent.allows_exports_and_weekly_reporting
-            ):
-                return WeeklyBuyerReport(
-                    period_start=period_start or "",
-                    period_end=period_end or "",
-                    pos_available=False,
-                    total_visits=0,
-                    total_supported_cost="0.00",
-                    rows=[],
-                    plan_gated=True,
-                    plan_upgrade_message=(
-                        "Weekly buyer reporting and exports require the Core plan ($299/mo) or higher."
-                    ),
-                    required_plan="core",
-                )
-            rep = build_weekly_buyer_store_report(
-                access,
-                period_start=_opt_date(period_start),
-                period_end=_opt_date(period_end),
-                retailer_filter=retailer_filter,
-                market_filter=market_filter,
-                provider_uuid=provider_uuid,
+            scope_key = (
+                f"prov:{access.provider.id}"
+                if access.is_provider_scoped and access.provider
+                else ("prov:none" if access.is_provider_scoped else "brand")
             )
-            return WeeklyBuyerReport(
-                period_start=rep["period_start"],
-                period_end=rep["period_end"],
-                pos_available=rep["pos_available"],
-                total_visits=rep["total_visits"],
-                total_supported_cost=rep["total_supported_cost"],
-                rows=[WeeklyBuyerStoreRow(**r) for r in rep["rows"]],
+
+            def _compute() -> WeeklyBuyerReport:
+                ent = resolve_brand_entitlements(access.tenant)
+                if (
+                    is_client_billing_launched()
+                    and not ent.allows_exports_and_weekly_reporting
+                ):
+                    return WeeklyBuyerReport(
+                        period_start=period_start or "",
+                        period_end=period_end or "",
+                        pos_available=False,
+                        total_visits=0,
+                        total_supported_cost="0.00",
+                        rows=[],
+                        plan_gated=True,
+                        plan_upgrade_message=(
+                            "Weekly buyer reporting and exports require the Core plan ($299/mo) or higher."
+                        ),
+                        required_plan="core",
+                    )
+                rep = build_weekly_buyer_store_report(
+                    access,
+                    period_start=_opt_date(period_start),
+                    period_end=_opt_date(period_end),
+                    retailer_filter=retailer_filter,
+                    market_filter=market_filter,
+                    provider_uuid=provider_uuid,
+                )
+                return WeeklyBuyerReport(
+                    period_start=rep["period_start"],
+                    period_end=rep["period_end"],
+                    pos_available=rep["pos_available"],
+                    total_visits=rep["total_visits"],
+                    total_supported_cost=rep["total_supported_cost"],
+                    rows=[WeeklyBuyerStoreRow(**r) for r in rep["rows"]],
+                )
+
+            return cached_tenant_report(
+                "weeklyBuyerStoreReport",
+                access.tenant.id,
+                {
+                    "scope": scope_key,
+                    "s": period_start,
+                    "e": period_end,
+                    "rf": retailer_filter,
+                    "mf": market_filter,
+                    "p": provider_uuid,
+                    "bl": is_client_billing_launched(),
+                },
+                _compute,
+                deepcopy_result=False,
             )
 
         return await sync_to_async(_run, thread_sensitive=True)()
@@ -2408,105 +2481,116 @@ class PilotQueries:
             )
 
             access = _access_for_info(info, tenant_id=tenant_id)
-            cfg = get_or_create_executive_snapshot_config(access.tenant)
-            data = build_executive_snapshot_data(
-                access.tenant,
-                year=year,
-                month=month,
-                target_msrp=cfg.target_msrp,
-                include_photos=cfg.include_photos,
-                allow_ai_themes=False,
-            )
-            effective_recipients = resolve_snapshot_recipients(access.tenant, cfg)
             can_manage = bool(
                 access.is_brand_admin or access.is_ignite_admin or access.can_manage_pos
             )
-            shelf = data["shelf"]
-            return ExecutiveSnapshotView(
-                tenant_name=data["tenant_name"],
-                can_manage=can_manage,
-                year=int(data["year"]),
-                month=int(data["month"]),
-                month_key=data["month_key"],
-                month_label=data["month_label"],
-                prior_month_label=data["prior_month_label"],
-                has_activity=bool(data["has_activity"]),
-                config=ExecutiveSnapshotConfigItem(
-                    enabled=bool(cfg.enabled),
-                    recipient_emails=cfg.recipient_emails or "",
-                    effective_recipients=effective_recipients,
-                    target_msrp=(
-                        f"{cfg.target_msrp:.2f}" if cfg.target_msrp is not None else None
+            from recaps.report_cache import cached_tenant_report
+
+            def _compute() -> ExecutiveSnapshotView:
+                cfg = get_or_create_executive_snapshot_config(access.tenant)
+                data = build_executive_snapshot_data(
+                    access.tenant,
+                    year=year,
+                    month=month,
+                    target_msrp=cfg.target_msrp,
+                    include_photos=cfg.include_photos,
+                    allow_ai_themes=False,
+                )
+                effective_recipients = resolve_snapshot_recipients(access.tenant, cfg)
+                shelf = data["shelf"]
+                return ExecutiveSnapshotView(
+                    tenant_name=data["tenant_name"],
+                    can_manage=can_manage,
+                    year=int(data["year"]),
+                    month=int(data["month"]),
+                    month_key=data["month_key"],
+                    month_label=data["month_label"],
+                    prior_month_label=data["prior_month_label"],
+                    has_activity=bool(data["has_activity"]),
+                    config=ExecutiveSnapshotConfigItem(
+                        enabled=bool(cfg.enabled),
+                        recipient_emails=cfg.recipient_emails or "",
+                        effective_recipients=effective_recipients,
+                        target_msrp=(
+                            f"{cfg.target_msrp:.2f}" if cfg.target_msrp is not None else None
+                        ),
+                        include_photos=bool(cfg.include_photos),
+                        last_sent_at=(
+                            cfg.last_sent_at.isoformat() if cfg.last_sent_at else None
+                        ),
+                        last_sent_month=cfg.last_sent_month or "",
+                        last_send_status=cfg.last_send_status or "",
+                        last_send_error=cfg.last_send_error or "",
                     ),
-                    include_photos=bool(cfg.include_photos),
-                    last_sent_at=(
-                        cfg.last_sent_at.isoformat() if cfg.last_sent_at else None
-                    ),
-                    last_sent_month=cfg.last_sent_month or "",
-                    last_send_status=cfg.last_send_status or "",
-                    last_send_error=cfg.last_send_error or "",
-                ),
-                kpis=[
-                    ExecutiveSnapshotKpiItem(
-                        key=str(k["key"]),
-                        label=str(k["label"]),
-                        formatted_value=str(k["formatted_value"]),
-                        delta_label=str(k["delta_label"]),
-                        direction=str(k["direction"]),
-                    )
-                    for k in data["kpis"]
-                ],
-                top_doors=[
-                    ExecutiveSnapshotDoorItem(
-                        store_name=str(d["store_name"]),
-                        market=str(d["market"]),
-                        state_code=str(d["state_code"]),
-                        recaps=int(d["recaps"]),
-                        consumers_sampled=int(d["consumers_sampled"]),
-                        units_sold=int(d["units_sold"]),
-                        conversion_label=str(d["conversion_label"]),
-                    )
-                    for d in data["top_doors"]
-                ],
-                shelf=ExecutiveSnapshotShelfSummary(
-                    audited_visits=int(shelf.get("audited_visits") or 0),
-                    osa_rate_pct=shelf.get("osa_rate_pct"),
-                    price_tag_rate_pct=shelf.get("price_tag_rate_pct"),
-                    oos_gaps_count=int(shelf.get("oos_gaps_count") or 0),
-                    missing_tag_count=int(shelf.get("missing_tag_count") or 0),
-                    median_price=shelf.get("median_price"),
-                    target_msrp=shelf.get("target_msrp"),
-                    callouts=[
-                        ExecutiveSnapshotShelfCallout(
-                            store_name=str(c["store_name"]),
-                            market=str(c["market"]),
-                            severity=str(c["severity"]),
-                            detail=str(c["detail"]),
+                    kpis=[
+                        ExecutiveSnapshotKpiItem(
+                            key=str(k["key"]),
+                            label=str(k["label"]),
+                            formatted_value=str(k["formatted_value"]),
+                            delta_label=str(k["delta_label"]),
+                            direction=str(k["direction"]),
                         )
-                        for c in shelf.get("callouts") or []
+                        for k in data["kpis"]
                     ],
-                ),
-                themes=[
-                    ExecutiveSnapshotThemeItem(
-                        title=str(t["title"]),
-                        mentions=int(t.get("mentions") or 0),
-                        sentiment=str(t.get("sentiment") or "neutral"),
-                        summary=str(t.get("summary") or ""),
-                    )
-                    for t in data["themes"]
-                ],
-                photos=[
-                    ExecutiveSnapshotPhotoItem(
-                        id=str(p["id"]),
-                        url=str(p["url"]),
-                        store=str(p["store"]),
-                        state=str(p["state"]),
-                        event_date=str(p["event_date"]),
-                        category=str(p["category"]),
-                        caption=str(p["caption"]),
-                    )
-                    for p in data["photos"]
-                ],
+                    top_doors=[
+                        ExecutiveSnapshotDoorItem(
+                            store_name=str(d["store_name"]),
+                            market=str(d["market"]),
+                            state_code=str(d["state_code"]),
+                            recaps=int(d["recaps"]),
+                            consumers_sampled=int(d["consumers_sampled"]),
+                            units_sold=int(d["units_sold"]),
+                            conversion_label=str(d["conversion_label"]),
+                        )
+                        for d in data["top_doors"]
+                    ],
+                    shelf=ExecutiveSnapshotShelfSummary(
+                        audited_visits=int(shelf.get("audited_visits") or 0),
+                        osa_rate_pct=shelf.get("osa_rate_pct"),
+                        price_tag_rate_pct=shelf.get("price_tag_rate_pct"),
+                        oos_gaps_count=int(shelf.get("oos_gaps_count") or 0),
+                        missing_tag_count=int(shelf.get("missing_tag_count") or 0),
+                        median_price=shelf.get("median_price"),
+                        target_msrp=shelf.get("target_msrp"),
+                        callouts=[
+                            ExecutiveSnapshotShelfCallout(
+                                store_name=str(c["store_name"]),
+                                market=str(c["market"]),
+                                severity=str(c["severity"]),
+                                detail=str(c["detail"]),
+                            )
+                            for c in shelf.get("callouts") or []
+                        ],
+                    ),
+                    themes=[
+                        ExecutiveSnapshotThemeItem(
+                            title=str(t["title"]),
+                            mentions=int(t.get("mentions") or 0),
+                            sentiment=str(t.get("sentiment") or "neutral"),
+                            summary=str(t.get("summary") or ""),
+                        )
+                        for t in data["themes"]
+                    ],
+                    photos=[
+                        ExecutiveSnapshotPhotoItem(
+                            id=str(p["id"]),
+                            url=str(p["url"]),
+                            store=str(p["store"]),
+                            state=str(p["state"]),
+                            event_date=str(p["event_date"]),
+                            category=str(p["category"]),
+                            caption=str(p["caption"]),
+                        )
+                        for p in data["photos"]
+                    ],
+                )
+
+            return cached_tenant_report(
+                "executiveSnapshot",
+                access.tenant.id,
+                {"y": year, "m": month, "cm": can_manage},
+                _compute,
+                deepcopy_result=False,
             )
 
         return await sync_to_async(_run, thread_sensitive=True)()

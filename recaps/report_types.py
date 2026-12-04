@@ -748,24 +748,38 @@ def _build_activation_breakdown(
     tenant_id: int, start: date | None, end: date | None
 ) -> TenantActivationBreakdown:
     """Map :func:`tenant_activation_breakdown` dicts onto GraphQL types."""
-    data = tenant_activation_breakdown(tenant_id, start=start, end=end)
-    return TenantActivationBreakdown(
-        buckets=[
-            TenantActivationBucket(
-                key=b["key"], label=b["label"], count=int(b["count"])
-            )
-            for b in data["buckets"]
-        ],
-        by_type=[
-            TenantActivationTypeCount(
-                request_type_id=row.get("request_type_id"),
-                name=row["name"],
-                count=int(row["count"]),
-            )
-            for row in data["by_type"]
-        ],
-        start_date=start.isoformat() if start else None,
-        end_date=end.isoformat() if end else None,
+    from recaps.report_cache import cached_tenant_report
+
+    def _compute() -> TenantActivationBreakdown:
+        data = tenant_activation_breakdown(tenant_id, start=start, end=end)
+        return TenantActivationBreakdown(
+            buckets=[
+                TenantActivationBucket(
+                    key=b["key"], label=b["label"], count=int(b["count"])
+                )
+                for b in data["buckets"]
+            ],
+            by_type=[
+                TenantActivationTypeCount(
+                    request_type_id=row.get("request_type_id"),
+                    name=row["name"],
+                    count=int(row["count"]),
+                )
+                for row in data["by_type"]
+            ],
+            start_date=start.isoformat() if start else None,
+            end_date=end.isoformat() if end else None,
+        )
+
+    return cached_tenant_report(
+        "tenantActivationBreakdown",
+        int(tenant_id),
+        {
+            "s": start.isoformat() if start else None,
+            "e": end.isoformat() if end else None,
+        },
+        _compute,
+        deepcopy_result=False,
     )
 
 
@@ -830,14 +844,28 @@ def _empty_program_health(
 def _build_program_health(
     tenant_id: int, start: date | None, end: date | None
 ) -> TenantProgramHealth:
-    data = tenant_program_health(tenant_id, start=start, end=end)
-    return TenantProgramHealth(
-        scheduled=int(data["scheduled"]),
-        filed=int(data["filed"]),
-        approved=int(data["approved"]),
-        missing=int(data["missing"]),
-        start_date=data.get("start_date"),
-        end_date=data.get("end_date"),
+    from recaps.report_cache import cached_tenant_report
+
+    def _compute() -> TenantProgramHealth:
+        data = tenant_program_health(tenant_id, start=start, end=end)
+        return TenantProgramHealth(
+            scheduled=int(data["scheduled"]),
+            filed=int(data["filed"]),
+            approved=int(data["approved"]),
+            missing=int(data["missing"]),
+            start_date=data.get("start_date"),
+            end_date=data.get("end_date"),
+        )
+
+    return cached_tenant_report(
+        "tenantProgramHealth",
+        int(tenant_id),
+        {
+            "s": start.isoformat() if start else None,
+            "e": end.isoformat() if end else None,
+        },
+        _compute,
+        deepcopy_result=False,
     )
 
 
@@ -1060,46 +1088,59 @@ def _build_tenant_kpis(tenant_id: int, year: int | None = None) -> TenantKpis:
     calendar year ``Y`` (and the trend to that year's months), passed
     straight through to the three shared helpers.
     """
-    event_count, recap_count = tenant_event_recap_counts(tenant_id, year)
-    from tenants.models import Tenant
+    from recaps.report_cache import cached_tenant_report
 
-    totals = tenant_kpi_totals(tenant_id, year)
-    program = tenant_trend_program(tenant_id)
-    sales = program == Tenant.TREND_SERIES_SALES
-    series, note = _trend_series_for(program)
-    trend = tenant_monthly_trend(tenant_id, year, sales=sales)
-    metrics = None
-    if sales:
-        if tenant_tracks_dry_demos(tenant_id):
-            note = f"{note} {_SALES_DRY_DEMO_NOTE}"
-        window = None if year is None else _year_bounds(year)
-        metrics = sales_program_metrics(tenant_id, *window_to_inclusive_dates(window))
-    return TenantKpis(
-        events=event_count,
-        recaps=recap_count,
-        consumers_reached=totals.consumers_reached,
-        samples_distributed=totals.samples_distributed,
-        products_sold=totals.products_sold,
-        cans_sold=totals.cans_sold,
-        packs_sold=totals.packs_sold,
-        total_engagements=totals.total_engagements,
-        first_time_consumers=totals.first_time_consumers,
-        brand_aware_consumers=totals.brand_aware_consumers,
-        willing_to_purchase=totals.willing_to_purchase,
-        monthly_trend=[
-            TenantKpiMonth(
-                month=m.month,
-                recaps=m.recaps,
-                engagements=m.engagements,
-                samples=m.samples,
-                consumers_sampled=m.consumers_sampled,
-                units_sold=m.units_sold,
+    def _compute() -> TenantKpis:
+        event_count, recap_count = tenant_event_recap_counts(tenant_id, year)
+        from tenants.models import Tenant
+
+        totals = tenant_kpi_totals(tenant_id, year)
+        program = tenant_trend_program(tenant_id)
+        sales = program == Tenant.TREND_SERIES_SALES
+        series, note = _trend_series_for(program)
+        trend = tenant_monthly_trend(tenant_id, year, sales=sales)
+        metrics = None
+        if sales:
+            if tenant_tracks_dry_demos(tenant_id):
+                note = f"{note} {_SALES_DRY_DEMO_NOTE}"
+            window = None if year is None else _year_bounds(year)
+            metrics = sales_program_metrics(
+                tenant_id, *window_to_inclusive_dates(window)
             )
-            for m in trend
-        ],
-        trend_series=list(series),
-        trend_note=note,
-        program=_program_metrics_from_dict(metrics),
+        return TenantKpis(
+            events=event_count,
+            recaps=recap_count,
+            consumers_reached=totals.consumers_reached,
+            samples_distributed=totals.samples_distributed,
+            products_sold=totals.products_sold,
+            cans_sold=totals.cans_sold,
+            packs_sold=totals.packs_sold,
+            total_engagements=totals.total_engagements,
+            first_time_consumers=totals.first_time_consumers,
+            brand_aware_consumers=totals.brand_aware_consumers,
+            willing_to_purchase=totals.willing_to_purchase,
+            monthly_trend=[
+                TenantKpiMonth(
+                    month=m.month,
+                    recaps=m.recaps,
+                    engagements=m.engagements,
+                    samples=m.samples,
+                    consumers_sampled=m.consumers_sampled,
+                    units_sold=m.units_sold,
+                )
+                for m in trend
+            ],
+            trend_series=list(series),
+            trend_note=note,
+            program=_program_metrics_from_dict(metrics),
+        )
+
+    return cached_tenant_report(
+        "tenantKpis",
+        int(tenant_id),
+        {"year": year},
+        _compute,
+        deepcopy_result=False,
     )
 
 
@@ -2691,7 +2732,12 @@ class CampaignReportQueries:
         try:
             answer, chart = await sync_to_async(
                 generate_structured_answer, thread_sensitive=True
-            )(system, user_prompt, max_tokens=8000)
+            )(
+                system,
+                user_prompt,
+                max_tokens=8000,
+                prompt_cache_key=f"spark:ans:{scope_kind}:t{target_tenant_id}",
+            )
         except AiUnavailable as exc:
             return TenantAiAnswer(ok=False, answer="", reason=str(exc))
         except Exception:

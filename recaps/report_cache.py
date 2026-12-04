@@ -16,15 +16,33 @@ import copy
 import hashlib
 import json
 import logging
-from typing import Callable, TypeVar
+import threading
+from typing import Any, Callable, TypeVar
 
 from django.core.cache import cache
 from django.db import connection
+from django.db.models.signals import post_delete, post_save
 
 logger = logging.getLogger(__name__)
 
 REPORT_CACHE_TTL_SECONDS = 300
 T = TypeVar("T")
+
+_LOCK = threading.Lock()
+_REPORT_MUTATION_EPOCH = 0
+_SIGNALS_CONNECTED = False
+
+_IGNORED_SIGNAL_MODELS = frozenset(
+    {
+        "CronRun",
+        "BackendErrorEvent",
+        "UsageBucket",
+        "AbuseAuditEvent",
+        "Session",
+        "AmbassadorReadLog",
+        "BrandChatTurn",
+    }
+)
 
 _STAMP_SQL = """
 SELECT
@@ -58,12 +76,39 @@ SELECT
       COALESCE((EXTRACT(EPOCH FROM MAX(date)) * 1000000)::bigint, 0),
       COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0)
    ) FROM events_event WHERE tenant_id = %s),
-  (SELECT COUNT(*) FROM events_request WHERE tenant_id = %s AND deleted_at IS NOT NULL),
+  (SELECT CONCAT_WS(':',
+      COUNT(*),
+      COALESCE(SUM(CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE 0 END), 0),
+      COALESCE(SUM(COALESCE(status_id, 0)), 0),
+      COALESCE(SUM(COALESCE(retailer_id, 0)), 0),
+      COALESCE(SUM(COALESCE(request_type_id, 0)), 0),
+      COALESCE(MAX(id), 0),
+      COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0)
+   ) FROM events_request WHERE tenant_id = %s),
+  (SELECT CONCAT_WS(':',
+      COUNT(*),
+      COALESCE(MAX(id), 0),
+      COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0)
+   ) FROM events_retailer WHERE tenant_id = %s),
   (SELECT CONCAT_WS(':',
       COUNT(*),
       COALESCE(MAX(id), 0),
       COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0)
    ) FROM events_retaileralias WHERE tenant_id = %s AND status = 'accepted'),
+  (SELECT CONCAT_WS(':',
+      COUNT(*),
+      COALESCE(MAX(rmp.id), 0),
+      COALESCE((EXTRACT(EPOCH FROM MAX(rmp.updated_at)) * 1000000)::bigint, 0)
+   ) FROM events_requestmappoint rmp
+     INNER JOIN events_request req ON req.id = rmp.request_id
+     WHERE req.tenant_id = %s),
+  (SELECT CONCAT_WS(':',
+      COUNT(*),
+      COALESCE(MAX(emp.id), 0),
+      COALESCE((EXTRACT(EPOCH FROM MAX(emp.updated_at)) * 1000000)::bigint, 0)
+   ) FROM events_eventmappoint emp
+     INNER JOIN events_event ev ON ev.id = emp.event_id
+     WHERE ev.tenant_id = %s),
   (SELECT CONCAT_WS(':',
       COUNT(*),
       COALESCE(MAX(sr.id), 0),
@@ -84,12 +129,76 @@ SELECT
       COUNT(*),
       COALESCE(MAX(id), 0),
       COALESCE((EXTRACT(EPOCH FROM MAX(generated_at)) * 1000000)::bigint, 0)
-   ) FROM tenants_tenantcommentinsight WHERE tenant_id = %s)
+   ) FROM tenants_tenantcommentinsight WHERE tenant_id = %s),
+  (SELECT CONCAT_WS(':',
+      COUNT(*),
+      COALESCE(MAX(id), 0),
+      COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0)
+   ) FROM store_logistics_storelogisticsnote WHERE tenant_id = %s),
+  (SELECT CONCAT_WS(':',
+      (SELECT CONCAT_WS(':', COUNT(*), COALESCE(MAX(id), 0), COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0))
+         FROM pilot_canonicalvisit WHERE tenant_id = %s),
+      (SELECT CONCAT_WS(':', COUNT(*), COALESCE(MAX(id), 0), COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0))
+         FROM pilot_brandcostline WHERE tenant_id = %s),
+      (SELECT CONCAT_WS(':', COUNT(*), COALESCE(MAX(id), 0), COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0))
+         FROM pilot_provideragreement WHERE tenant_id = %s),
+      (SELECT CONCAT_WS(':', COUNT(*), COALESCE(MAX(id), 0))
+         FROM pilot_retailersalesimport WHERE tenant_id = %s),
+      (SELECT COUNT(*) FROM pilot_retailersalesrow WHERE tenant_id = %s AND match_status = 'matched'),
+      (SELECT COUNT(*) FROM pilot_crewpurchaseadjustment WHERE tenant_id = %s),
+      (SELECT CONCAT_WS(':', COUNT(*), COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0))
+         FROM pilot_storerecommendationaction WHERE tenant_id = %s),
+      (SELECT COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0)
+         FROM pilot_workspaceprofile WHERE tenant_id = %s),
+      (SELECT COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0)
+         FROM pilot_executivesnapshotconfig WHERE tenant_id = %s),
+      (SELECT CONCAT_WS(':', COUNT(*), COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0))
+         FROM brand_insights_demobudgettarget WHERE tenant_id = %s)
+   ))
 """
+
+_STAMP_PARAM_COUNT = _STAMP_SQL.count("%s")
+
+
+def _on_any_model_mutation(*_args: Any, **kwargs: Any) -> None:
+    sender = kwargs.get("sender")
+    if sender is not None and getattr(sender, "__name__", "") in _IGNORED_SIGNAL_MODELS:
+        return
+    global _REPORT_MUTATION_EPOCH
+    with _LOCK:
+        _REPORT_MUTATION_EPOCH += 1
+    instance = kwargs.get("instance")
+    tid = getattr(instance, "tenant_id", None) if instance is not None else None
+    if tid:
+        bump_tenant_report_cache(int(tid))
+
+
+def _ensure_signals_connected() -> None:
+    global _SIGNALS_CONNECTED
+    if _SIGNALS_CONNECTED:
+        return
+    with _LOCK:
+        if _SIGNALS_CONNECTED:
+            return
+        post_save.connect(
+            _on_any_model_mutation,
+            dispatch_uid="report_cache_invalidate_any_save",
+        )
+        post_delete.connect(
+            _on_any_model_mutation,
+            dispatch_uid="report_cache_invalidate_any_delete",
+        )
+        _SIGNALS_CONNECTED = True
 
 
 def bump_tenant_report_cache(tenant_id: int | None) -> None:
     """Atomically advance the per-tenant report cache version counter."""
+    try:
+        from utils.sidebar_counts_cache import invalidate_sidebar_counts
+
+        invalidate_sidebar_counts()
+    except Exception:  # noqa: BLE001
+        pass
     if not tenant_id:
         return
     tid = int(tenant_id)
@@ -105,7 +214,7 @@ def _tenant_db_stamp(tenant_id: int) -> str:
     tid = int(tenant_id)
     try:
         with connection.cursor() as cur:
-            cur.execute(_STAMP_SQL, [tid] * 8)
+            cur.execute(_STAMP_SQL, [tid] * _STAMP_PARAM_COUNT)
             row = cur.fetchone()
         if not row:
             return "0"
@@ -119,12 +228,19 @@ def build_tenant_report_cache_key(
     tenant_id: int,
     params: dict,
 ) -> str:
+    _ensure_signals_connected()
     tid = int(tenant_id)
     dash_version = cache.get(f"dashboard:version:recap_dashboard:{tid}", 0)
     sig_version = cache.get(f"report_cache:version:{tid}", 0)
     stamp = _tenant_db_stamp(tid)
     payload = json.dumps(
-        {"dv": dash_version, "sv": sig_version, "s": stamp, "p": params},
+        {
+            "dv": dash_version,
+            "sv": sig_version,
+            "me": _REPORT_MUTATION_EPOCH,
+            "s": stamp,
+            "p": params,
+        },
         sort_keys=True,
         default=str,
     )

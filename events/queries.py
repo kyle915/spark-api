@@ -1908,17 +1908,42 @@ class RequestQueries:
             queryset, filters, skip_status=True, skip_state_code=True
         )
 
-        def _go():
-            data = admin_payloads.compute_tracker_status_counts(
-                counts_qs, market_qs=market_qs
+        filter_key = (
+            tuple(
+                sorted(
+                    (k, repr(v))
+                    for k, v in vars(filters).items()
+                    if k not in ("status", "status_slug", "status_slugs")
+                )
             )
-            return types.TrackerStatusCounts(
-                total=data.total,
-                buckets=[
-                    types.TrackerStatusBucket(slug=b.slug, count=b.count)
-                    for b in data.buckets
-                ],
-                market_codes=data.market_codes,
+            if filters is not None
+            else ()
+        )
+
+        def _go():
+            from utils.sidebar_counts_cache import cached_sidebar_value
+
+            def _compute():
+                data = admin_payloads.compute_tracker_status_counts(
+                    counts_qs, market_qs=market_qs
+                )
+                return types.TrackerStatusCounts(
+                    total=data.total,
+                    buckets=[
+                        types.TrackerStatusBucket(slug=b.slug, count=b.count)
+                        for b in data.buckets
+                    ],
+                    market_codes=data.market_codes,
+                )
+
+            return cached_sidebar_value(
+                (
+                    "tracker_status_counts",
+                    resolved_tenant_id,
+                    (q or "").strip(),
+                    filter_key,
+                ),
+                _compute,
             )
 
         return await sync_to_async(_go)()

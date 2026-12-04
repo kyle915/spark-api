@@ -30,6 +30,7 @@ than letting it bubble out of GraphQL.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import time
 from collections.abc import Sequence
@@ -70,6 +71,26 @@ def _supports_reasoning_effort(model_name: str) -> bool:
     """True when the target OpenAI model accepts ``reasoning_effort``."""
     m = (model_name or "").strip().lower()
     return m.startswith(("gpt-6", "gpt-5", "o1", "o3", "o4"))
+
+
+def _supports_prompt_cache_key(model_name: str) -> bool:
+    """True when the target OpenAI model supports ``prompt_cache_key`` routing."""
+    m = (model_name or "").strip().lower()
+    return m.startswith(("gpt-6", "gpt-5"))
+
+
+def _resolve_prompt_cache_key(
+    explicit_key: str | None,
+    *,
+    kind: str,
+    system_seed: str,
+) -> str:
+    """Build a bounded <=64-char ASCII ``prompt_cache_key`` for KV prefix reuse."""
+    clean = (explicit_key or "").strip()
+    if clean:
+        return clean[:64]
+    digest = hashlib.sha256((system_seed or "").encode("utf-8")).hexdigest()[:16]
+    return f"spark:{kind}:{digest}"[:64]
 
 
 class AiUnavailable(Exception):
@@ -147,6 +168,7 @@ def generate_summary(
     max_tokens: int = 500,
     small: bool = False,
     reasoning_effort: str | None = None,
+    prompt_cache_key: str | None = None,
 ) -> str:
     """Generate a short piece of text from a system + user prompt.
 
@@ -178,6 +200,10 @@ def generate_summary(
         }
         if effective_effort and _supports_reasoning_effort(model_name):
             payload["reasoning_effort"] = effective_effort
+        if _supports_prompt_cache_key(model_name):
+            payload["prompt_cache_key"] = _resolve_prompt_cache_key(
+                prompt_cache_key, kind="sum", system_seed=system
+            )
         body = _post_json(
             OPENAI_CHAT_COMPLETIONS_URL,
             payload,
@@ -231,7 +257,11 @@ _AI_ANSWER_JSON_SCHEMA = {
 
 
 def generate_structured_answer(
-    system: str, user: str, *, max_tokens: int = 8000
+    system: str,
+    user: str,
+    *,
+    max_tokens: int = 8000,
+    prompt_cache_key: str | None = None,
 ) -> tuple[str, dict | None]:
     """Generate a text answer plus an OPTIONAL structured chart spec.
 
@@ -279,6 +309,10 @@ def generate_structured_answer(
                 },
             },
         }
+        if _supports_prompt_cache_key(model_name):
+            payload["prompt_cache_key"] = _resolve_prompt_cache_key(
+                prompt_cache_key, kind="ans", system_seed=system
+            )
         body = _post_json(
             OPENAI_CHAT_COMPLETIONS_URL,
             payload,
@@ -304,7 +338,15 @@ def generate_structured_answer(
         # answer MUST always work. AiUnavailable from the *unconfigured*
         # guard already raised above, before we got here, so it still
         # propagates; only mid-flight failures land in this fallback.
-        return generate_summary(system, user, max_tokens=max_tokens), None
+        return (
+            generate_summary(
+                system,
+                user,
+                max_tokens=max_tokens,
+                prompt_cache_key=prompt_cache_key,
+            ),
+            None,
+        )
 
 
 def generate_json(
@@ -317,6 +359,7 @@ def generate_json(
     timeout: float | None = None,
     models: Sequence[str] | None = None,
     reasoning_effort: str | None = None,
+    prompt_cache_key: str | None = None,
 ) -> dict | None:
     """Generate a strict-JSON object matching ``schema`` (structured outputs).
 
@@ -376,6 +419,10 @@ def generate_json(
         }
         if effective_effort and _supports_reasoning_effort(model_name):
             payload["reasoning_effort"] = effective_effort
+        if _supports_prompt_cache_key(model_name):
+            payload["prompt_cache_key"] = _resolve_prompt_cache_key(
+                prompt_cache_key, kind="json", system_seed=system
+            )
         body = _post_json(
             OPENAI_CHAT_COMPLETIONS_URL,
             payload,
@@ -425,6 +472,7 @@ def generate_vision_json(
     deadline: float | None = None,
     meta: dict | None = None,
     reasoning_effort: str | None = None,
+    prompt_cache_key: str | None = None,
 ) -> dict | None:
     """Classify one image with a strict JSON schema.
 
@@ -480,6 +528,10 @@ def generate_vision_json(
         }
         if effective_effort and _supports_reasoning_effort(model_name):
             payload["reasoning_effort"] = effective_effort
+        if _supports_prompt_cache_key(model_name):
+            payload["prompt_cache_key"] = _resolve_prompt_cache_key(
+                prompt_cache_key, kind="vis", system_seed=system
+            )
         body = _post_json(
             OPENAI_CHAT_COMPLETIONS_URL,
             payload,
@@ -714,6 +766,7 @@ def chat_with_tools(
     deadline_seconds: float = 60.0,
     response_schema: dict | None = None,
     allow_tools: bool = True,
+    prompt_cache_key: str | None = None,
 ) -> ChatResult:
     """Run a Chat Completions conversation with function tools.
 
@@ -757,6 +810,11 @@ def chat_with_tools(
                 "type": "json_schema",
                 "json_schema": {"name": "chat_answer", "strict": True, "schema": response_schema},
             }
+        if _supports_prompt_cache_key(model):
+            sys_seed = str((convo[0].get("content") if convo else "") or "")
+            payload["prompt_cache_key"] = _resolve_prompt_cache_key(
+                prompt_cache_key, kind="chat", system_seed=sys_seed
+            )
         return payload
 
     def _send(model: str, *, allow_tools: bool) -> dict:

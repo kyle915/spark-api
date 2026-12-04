@@ -320,7 +320,13 @@ class GuardrailsExtension(SchemaExtension):
 
             # 4) brand page-size cap (clamp, never reject)
             if self.enforce_client_page_cap and identity.is_brand and lim.client_page_cap > 0:
-                self._clamp_page_sizes(op, fragments, variables, lim.client_page_cap)
+                self._clamp_page_sizes(
+                    op,
+                    fragments,
+                    variables,
+                    lim.client_page_cap,
+                    field_caps={"accountMapPins": lim.account_map_client_page_cap},
+                )
 
         try:
             await _preflight()
@@ -421,7 +427,14 @@ class GuardrailsExtension(SchemaExtension):
                      success=False, ip=ip, ua=ua)
 
     @staticmethod
-    def _clamp_page_sizes(op, fragments, variables: dict, cap: int) -> None:
+    def _clamp_page_sizes(
+        op,
+        fragments,
+        variables: dict,
+        cap: int,
+        *,
+        field_caps: dict[str, int] | None = None,
+    ) -> None:
         exempt = set(getattr(settings, "ABUSE_PAGE_CAP_EXEMPT_FIELDS", ()) or ())
         var_defs = {
             vd.variable.name.value: vd
@@ -430,30 +443,35 @@ class GuardrailsExtension(SchemaExtension):
         for field in _iter_fields(op.selection_set, fragments):
             if field.name.value in exempt:
                 continue
+            field_cap = (
+                field_caps.get(field.name.value, cap) if field_caps else cap
+            )
+            if field_cap <= 0:
+                continue
             for arg in field.arguments or ():
                 if arg.name.value not in policy.PAGE_ARG_NAMES:
                     continue
                 node = arg.value
                 if isinstance(node, IntValueNode):
                     try:
-                        if int(node.value) > cap:
-                            node.value = str(cap)
+                        if int(node.value) > field_cap:
+                            node.value = str(field_cap)
                     except ValueError:
                         pass
                 elif isinstance(node, VariableNode):
                     name = node.name.value
                     if name in variables:
                         val = variables.get(name)
-                        if isinstance(val, int) and not isinstance(val, bool) and val > cap:
-                            variables[name] = cap
+                        if isinstance(val, int) and not isinstance(val, bool) and val > field_cap:
+                            variables[name] = field_cap
                     else:
                         var_def = var_defs.get(name)
                         if var_def is not None and isinstance(
                             var_def.default_value, IntValueNode
                         ):
                             try:
-                                if int(var_def.default_value.value) > cap:
-                                    var_def.default_value.value = str(cap)
+                                if int(var_def.default_value.value) > field_cap:
+                                    var_def.default_value.value = str(field_cap)
                             except ValueError:
                                 pass
 

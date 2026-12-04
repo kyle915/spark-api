@@ -572,12 +572,7 @@ def build_store_identity_index(tenant_id: int | None = None) -> StoreIndex:
     return index
 
 
-def build_store_index(tenant_id: int | None = None, *, now=None) -> StoreIndex:
-    """Store identity and per-store tallies for one tenant (all when None).
-
-    Soft-deleted requests are not stores, and neither their filed recaps nor
-    their future events count towards any store.
-    """
+def _compute_store_index(tenant_id: int | None = None, *, now=None) -> StoreIndex:
     from events.admin_payloads import _status_q
     from events.models import Event, Request
     from recaps.filed import custom_filed_q, legacy_filed_q
@@ -671,3 +666,28 @@ def build_store_index(tenant_id: int | None = None, *, now=None) -> StoreIndex:
     for pk in future_requests.values_list("pk", flat=True).iterator():
         index.planned.add(index.store_for_request(int(pk)))
     return index
+
+
+def build_store_index(tenant_id: int | None = None, *, now=None) -> StoreIndex:
+    """Store identity and per-store tallies for one tenant (all when None).
+
+    Soft-deleted requests are not stores, and neither their filed recaps nor
+    their future events count towards any store.
+    """
+    if tenant_id is None:
+        return _compute_store_index(None, now=now)
+    from recaps.report_cache import cached_tenant_report
+
+    eff_now = now or timezone.now()
+    now_key = (
+        now.isoformat()
+        if now is not None
+        else eff_now.strftime("%Y-%m-%dT%H:%M")
+    )
+    return cached_tenant_report(
+        "buildStoreIndex",
+        int(tenant_id),
+        {"now": now_key},
+        lambda: _compute_store_index(int(tenant_id), now=eff_now),
+        deepcopy_result=False,
+    )
