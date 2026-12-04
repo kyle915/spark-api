@@ -42,6 +42,59 @@ _STATE_SUFFIX_RE = re.compile(r"(?:,\s*|\b)([A-Z]{2})(?:\s+\d{5}(?:-\d{4})?)?\s*
 MAX_FOOTPRINT_MARKETS = 12
 MAX_VOICE_THEMES = 6
 MAX_VOICE_QUOTES = 6
+MAX_WINNING_SKUS = 8
+
+
+def matches_retailer_banner(
+    candidate_store_or_banner: str | None,
+    target_filter: str | None,
+    aliases: dict[str, str] | None = None,
+) -> bool:
+    """Case-insensitive canonical banner match ('Total Wine & More' <-> 'Total Ofallon' / 'Total Wine #204')."""
+    tf = (target_filter or "").strip()
+    if not tf:
+        return True
+    raw = (candidate_store_or_banner or "").strip()
+    if not raw:
+        return False
+    tf_low = tf.casefold()
+    if tf_low in raw.casefold():
+        return True
+    from events.retailer_aliases import alias_key
+    from recaps.catalog_hygiene import clean_store_display_name
+
+    alias_map = aliases or {}
+    cand_banner = clean_store_display_name(raw, alias_map, strip_store_number=True)
+    target_banner = clean_store_display_name(tf, alias_map, strip_store_number=True)
+    if cand_banner and target_banner:
+        if cand_banner.casefold() == target_banner.casefold():
+            return True
+        if tf_low in cand_banner.casefold() or target_banner.casefold() in cand_banner.casefold():
+            return True
+        if alias_key(cand_banner) and alias_key(cand_banner) == alias_key(target_banner):
+            return True
+    return False
+
+
+def matches_market_scope(
+    *,
+    market_filter: str | None,
+    state_code: str | None = None,
+    city: str | None = None,
+    address: str | None = None,
+    market: str | None = None,
+) -> bool:
+    mf = (market_filter or "").strip()
+    if not mf:
+        return True
+    mf_low = mf.casefold()
+    resolved_st = extract_state_code(state_code, market, address)
+    if len(mf) == 2 and mf.upper() in _US_STATE_CODES:
+        return resolved_st == mf.upper()
+    haystack = " ".join(
+        part for part in (market, city, state_code, resolved_st, address) if part
+    ).casefold()
+    return mf_low in haystack
 
 
 def extract_state_code(*candidates: str | None) -> str:
@@ -661,23 +714,142 @@ def build_pitch_shopper_voice(
     *,
     period_start: date,
     period_end: date,
+    retailer_filter: str = "",
+    market_filter: str = "",
 ) -> dict[str, Any]:
     """Assemble AI-distilled shopper themes + PII-scrubbed verbatim shopper quotes.
 
-    Uses cached ``TenantFeedbackThemes`` when present, otherwise gathers
-    PII-scrubbed approved comments and stored ``RecapMentionTag`` themes so
-    minting a deck never stalls or fails when AI is unavailable.
+    Uses cached ``TenantFeedbackThemes`` when unscoped and present; when scoped
+    by ``retailer_filter`` or ``market_filter``, restricts strictly to approved
+    recaps matching that retailer/market so buyer readouts never leak quotes from
+    another chain.
     """
     from recaps.feedback_themes import (
         STATUS_READY,
+        _client_visible,
         _short_quote,
         gather_comments,
         source_hash,
     )
     from tenants.models import TenantFeedbackThemes
 
+    rf_clean = (retailer_filter or "").strip()
+    mf_clean = (market_filter or "").strip()
+    scoped = bool(rf_clean or mf_clean)
+
+    legacy_ids: list[int] | None = None
+    custom_ids: list[int] | None = None
+    if scoped:
+        from events.retailer_aliases import accepted_alias_map
+        from recaps.field_efficiency import _resolve_efficiency_store
+        from recaps.models import CustomRecap, Recap
+        from recaps.tenant_overview import _inclusive_dates_to_window
+
+        aliases = accepted_alias_map(tenant_id)
+        window = _inclusive_dates_to_window(period_start, period_end)
+        custom_qs = _client_visible(
+            CustomRecap.objects.filter(tenant_id=tenant_id),
+            "event__",
+            "",
+            window,
+        ).select_related(
+            "retailer",
+            "location",
+            "location__state",
+            "event",
+            "event__retailer",
+            "event__state",
+            "event__location",
+            "event__location__state",
+            "event__event_type",
+            "event__request",
+            "event__request__retailer",
+        )
+        legacy_qs = _client_visible(
+            Recap.objects.filter(event__tenant_id=tenant_id),
+            "event__",
+            "",
+            window,
+        ).select_related(
+            "event",
+            "event__retailer",
+            "event__state",
+            "event__location",
+            "event__location__state",
+            "event__event_type",
+            "event__request",
+            "event__request__retailer",
+        )
+        custom_ids = []
+        for cr in custom_qs:
+            store_disp = _resolve_efficiency_store(cr, aliases)
+            raw_candidates = " ".join(
+                filter(
+                    None,
+                    [
+                        store_disp,
+                        getattr(getattr(cr, "retailer", None), "name", None),
+                        getattr(cr, "typed_store_name", None),
+                        getattr(getattr(cr.event, "retailer", None), "name", None)
+                        if cr.event
+                        else None,
+                    ],
+                )
+            )
+            if rf_clean and not (
+                matches_retailer_banner(store_disp, rf_clean, aliases)
+                or matches_retailer_banner(raw_candidates, rf_clean, aliases)
+            ):
+                continue
+            ev = cr.event
+            loc = getattr(ev, "location", None) if ev else getattr(cr, "location", None)
+            st_code = (
+                getattr(getattr(ev, "state", None), "code", None)
+                if ev and getattr(ev, "state", None)
+                else getattr(getattr(loc, "state", None), "code", None)
+                if loc and getattr(loc, "state", None)
+                else None
+            )
+            if mf_clean and not matches_market_scope(
+                market_filter=mf_clean,
+                state_code=st_code,
+                city=getattr(loc, "name", None) if loc else None,
+                address=getattr(ev, "address", None) if ev else None,
+            ):
+                continue
+            custom_ids.append(cr.id)
+
+        legacy_ids = []
+        for lr in legacy_qs:
+            store_disp = _resolve_efficiency_store(lr, aliases)
+            if rf_clean and not matches_retailer_banner(store_disp, rf_clean, aliases):
+                continue
+            ev = lr.event
+            loc = getattr(ev, "location", None) if ev else None
+            st_code = (
+                getattr(getattr(ev, "state", None), "code", None)
+                if ev and getattr(ev, "state", None)
+                else getattr(getattr(loc, "state", None), "code", None)
+                if loc and getattr(loc, "state", None)
+                else None
+            )
+            if mf_clean and not matches_market_scope(
+                market_filter=mf_clean,
+                state_code=st_code,
+                city=getattr(loc, "name", None) if loc else None,
+                address=getattr(ev, "address", None) if ev else None,
+            ):
+                continue
+            legacy_ids.append(lr.id)
+
     try:
-        comments, _truncated = gather_comments(tenant_id, period_start, period_end)
+        comments, _truncated = gather_comments(
+            tenant_id,
+            period_start,
+            period_end,
+            legacy_ids=legacy_ids,
+            custom_ids=custom_ids,
+        )
     except Exception:  # noqa: BLE001
         logger.exception("pitch_qbr_data: gather_comments failed tenant=%s", tenant_id)
         return {
@@ -830,4 +1002,488 @@ def build_pitch_shopper_voice(
         "highlights": [],
         "themes": themes_out,
         "quotes": quotes_out,
+    }
+
+
+def build_pitch_winning_skus(
+    tenant_id: int,
+    tenant_name: str,
+    *,
+    period_start: date,
+    period_end: date,
+    retailer_filter: str = "",
+    market_filter: str = "",
+    limit: int = MAX_WINNING_SKUS,
+) -> list[dict[str, Any]]:
+    """Compute top-performing SKUs from SKU Scorecard scoped to retailer/market."""
+    from recaps.sku_scorecard import _compute_scorecard_sync
+
+    rf_clean = (retailer_filter or "").strip()
+    mf_clean = (market_filter or "").strip()
+    chains = [rf_clean] if rf_clean else None
+    states: list[str] | None = None
+    if mf_clean:
+        st_code = extract_state_code(mf_clean)
+        if st_code and (len(mf_clean) == 2 or mf_clean.upper().endswith(st_code)):
+            states = [st_code]
+
+    try:
+        scorecard = _compute_scorecard_sync(
+            tenant_id=tenant_id,
+            tenant_name=tenant_name or "",
+            start_d=period_start,
+            end_d=period_end,
+            states=states,
+            chains=chains,
+            product_ids=None,
+            limit=limit,
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("pitch_qbr_data: build_pitch_winning_skus failed tenant=%s", tenant_id)
+        return []
+
+    total_sold = int(scorecard.total_units_sold or 0)
+    total_samples = int(scorecard.total_samples or 0)
+    out: list[dict[str, Any]] = []
+    for item in scorecard.items or []:
+        sold = int(item.units_sold or 0)
+        samples = int(item.samples_count or 0)
+        demos = int(item.demos_count or 0)
+        share_pct: float | None = None
+        if total_sold > 0 and sold > 0:
+            share_pct = _round1((sold / total_sold) * 100.0)
+        elif total_sold == 0 and total_samples > 0 and samples > 0:
+            share_pct = _round1((samples / total_samples) * 100.0)
+        top_quote = (
+            item.sample_quotes[0].text
+            if getattr(item, "sample_quotes", None)
+            else None
+        )
+        out.append(
+            {
+                "skuName": item.product_name,
+                "category": item.category or "",
+                "imageUrl": item.image_url,
+                "demosCount": demos,
+                "samplesCount": samples,
+                "unitsSold": sold,
+                "unitsPerDemo": item.units_per_demo,
+                "conversionPct": item.conversion_pct,
+                "firstTimePct": item.first_time_pct,
+                "sharePct": share_pct,
+                "topQuote": top_quote,
+            }
+        )
+    return out
+
+
+def build_native_recap_buyer_rollup(
+    tenant_id: int,
+    *,
+    period_start: date,
+    period_end: date,
+    retailer_filter: str = "",
+    market_filter: str = "",
+    max_top_stores: int = 8,
+) -> dict[str, Any]:
+    """Synthesize buyer-safe KPIs, store wins, banner breakdown, and footprint
+    directly from approved native CustomRecap + Recap rows when CanonicalVisit
+    has no rows in scope."""
+    from events.retailer_aliases import accepted_alias_map
+    from recaps.catalog_hygiene import clean_store_display_name
+    from recaps.feedback_themes import _client_visible
+    from recaps.field_efficiency import _resolve_efficiency_store
+    from recaps.models import (
+        ConsumerEngagements,
+        CustomFieldValue,
+        CustomRecap,
+        CustomRecapProductSample,
+        ProductSamples,
+        Recap,
+    )
+    from recaps.tenant_overview import (
+        _conversion_pct,
+        _conversion_sample_base_from_fields,
+        _inclusive_dates_to_window,
+        _sold_units_from_fields,
+        kpi_field_map_for_templates,
+    )
+    from recaps.types import _consumers_sampled_from_fields
+
+    aliases = accepted_alias_map(tenant_id)
+    window = _inclusive_dates_to_window(period_start, period_end)
+    rf_clean = (retailer_filter or "").strip()
+    mf_clean = (market_filter or "").strip()
+
+    custom_recaps = list(
+        _client_visible(
+            CustomRecap.objects.filter(tenant_id=tenant_id),
+            "event__",
+            "",
+            window,
+        ).select_related(
+            "retailer",
+            "state",
+            "location",
+            "location__state",
+            "event",
+            "event__retailer",
+            "event__state",
+            "event__location",
+            "event__location__state",
+            "event__event_type",
+            "event__request",
+            "event__request__retailer",
+        )
+    )
+    legacy_recaps = list(
+        _client_visible(
+            Recap.objects.filter(event__tenant_id=tenant_id),
+            "event__",
+            "",
+            window,
+        ).select_related(
+            "retailer",
+            "state",
+            "location",
+            "location__state",
+            "event",
+            "event__retailer",
+            "event__state",
+            "event__location",
+            "event__location__state",
+            "event__event_type",
+            "event__request",
+            "event__request__retailer",
+        )
+    )
+
+    pairs: dict[int, list[tuple[str | None, str | None]]] = {}
+    custom_sample_sums: dict[int, int] = {}
+    template_ids = {
+        int(r.custom_recap_template_id)
+        for r in custom_recaps
+        if getattr(r, "custom_recap_template_id", None)
+    }
+    if custom_recaps:
+        custom_recap_ids = [r.id for r in custom_recaps]
+        for rid, qty in CustomRecapProductSample.objects.filter(
+            custom_recap_id__in=custom_recap_ids, quantity__gt=0
+        ).values_list("custom_recap_id", "quantity"):
+            custom_sample_sums[int(rid)] = custom_sample_sums.get(int(rid), 0) + int(qty)
+        if template_ids:
+            kpi_by_fid = kpi_field_map_for_templates(tenant_id, template_ids)
+            if kpi_by_fid:
+                vals = (
+                    CustomFieldValue.objects.filter(
+                        custom_recap_id__in=custom_recap_ids,
+                        custom_field_id__in=list(kpi_by_fid),
+                    )
+                    .values_list("custom_recap_id", "custom_field_id", "value")
+                    .order_by("custom_recap_id", "id")
+                )
+                for rid, fid, val in vals.iterator(chunk_size=5000):
+                    pairs.setdefault(rid, []).append((kpi_by_fid[int(fid)], val))
+
+    legacy_eng_by_recap: dict[int, int] = {}
+    legacy_sample_sums: dict[int, int] = {}
+    if legacy_recaps:
+        legacy_recap_ids = [r.id for r in legacy_recaps]
+        for rid, total_c in ConsumerEngagements.objects.filter(
+            recap_id__in=legacy_recap_ids
+        ).values_list("recap_id", "total_consumer"):
+            legacy_eng_by_recap[int(rid)] = legacy_eng_by_recap.get(int(rid), 0) + max(
+                0, int(total_c or 0)
+            )
+        for rid, qty in ProductSamples.objects.filter(
+            recap_id__in=legacy_recap_ids, quantity__gt=0
+        ).values_list("recap_id", "quantity"):
+            legacy_sample_sums[int(rid)] = legacy_sample_sums.get(int(rid), 0) + int(qty)
+
+    visit_records: list[dict[str, Any]] = []
+
+    def _collect(rec_obj, *, sampled: int, conv_base: int, sold: int, key_prefix: str) -> None:
+        if getattr(rec_obj, "exclude_from_aggregates", False):
+            return
+        store_label = _resolve_efficiency_store(rec_obj, aliases)
+        ev = getattr(rec_obj, "event", None)
+        raw_ret = " ".join(
+            filter(
+                None,
+                [
+                    store_label,
+                    getattr(getattr(rec_obj, "retailer", None), "name", None),
+                    getattr(rec_obj, "typed_store_name", None),
+                    getattr(getattr(ev, "retailer", None), "name", None) if ev else None,
+                ],
+            )
+        )
+        if rf_clean and not (
+            matches_retailer_banner(store_label, rf_clean, aliases)
+            or matches_retailer_banner(raw_ret, rf_clean, aliases)
+        ):
+            return
+        loc = getattr(ev, "location", None) if ev else getattr(rec_obj, "location", None)
+        city = getattr(loc, "name", None) if loc else ""
+        st_raw = (
+            getattr(getattr(ev, "state", None), "code", None)
+            if ev and getattr(ev, "state", None)
+            else getattr(getattr(loc, "state", None), "code", None)
+            if loc and getattr(loc, "state", None)
+            else ""
+        )
+        address = getattr(ev, "address", None) if ev else ""
+        if mf_clean and not matches_market_scope(
+            market_filter=mf_clean,
+            state_code=st_raw,
+            city=city,
+            address=address,
+        ):
+            return
+
+        banner = (
+            clean_store_display_name(store_label, aliases, strip_store_number=True)
+            or store_label
+            or "Retail Store"
+        )
+        st_code = extract_state_code(st_raw, address)
+        market_disp = ", ".join(p for p in (city, st_code) if p) or st_code or city or ""
+        store_key = (
+            f"{store_label.casefold()}|{st_code}"
+            if store_label
+            else f"{key_prefix}:{rec_obj.id}"
+        )
+        visit_records.append(
+            {
+                "event_key": f"ev:{ev.id}" if ev else f"{key_prefix}:{rec_obj.id}",
+                "store_key": store_key,
+                "store_label": store_label or banner,
+                "banner": banner,
+                "market": market_disp,
+                "state": st_code,
+                "sampled": max(0, int(sampled or 0)),
+                "conv_base": max(0, int(conv_base or 0)),
+                "sold": max(0, int(sold or 0)),
+            }
+        )
+
+    for cr in custom_recaps:
+        flds = pairs.get(cr.id, [])
+        sampled_val = (
+            _consumers_sampled_from_fields(flds)
+            or int(getattr(cr, "total_engagements", 0) or 0)
+            or custom_sample_sums.get(cr.id, 0)
+        )
+        conv_base_val = _conversion_sample_base_from_fields(flds) or sampled_val
+        sold_val = _sold_units_from_fields(flds) or 0
+        _collect(
+            cr,
+            sampled=sampled_val,
+            conv_base=conv_base_val,
+            sold=sold_val,
+            key_prefix="cr",
+        )
+
+    for lr in legacy_recaps:
+        s_val = (
+            legacy_eng_by_recap.get(lr.id, 0)
+            or int(getattr(lr, "total_engagements", 0) or 0)
+            or legacy_sample_sums.get(lr.id, 0)
+        )
+        u_val = max(0, int(getattr(lr, "products_sold", 0) or 0))
+        _collect(
+            lr,
+            sampled=s_val,
+            conv_base=s_val,
+            sold=u_val,
+            key_prefix="lr",
+        )
+
+    if not visit_records:
+        return {
+            "totalVisits": 0,
+            "storesActivated": 0,
+            "totalSamplesDistributed": 0,
+            "repObservedUnits": 0,
+            "unitsPerDemo": None,
+            "conversionPct": None,
+            "retailerBreakdown": [],
+            "topStoreWins": [],
+            "footprint": {"statesCount": 0, "marketsCount": 0, "states": [], "topMarkets": []},
+        }
+
+    distinct_events = {v["event_key"] for v in visit_records}
+    distinct_stores = {v["store_key"] for v in visit_records}
+    total_visits = len(distinct_events)
+    total_samples = sum(v["sampled"] for v in visit_records)
+    total_conv_base = sum(v["conv_base"] for v in visit_records)
+    total_sold = sum(v["sold"] for v in visit_records)
+    units_per_demo = _round1(total_sold / total_visits) if total_visits > 0 else None
+    conversion_pct = (
+        _conversion_pct(total_sold, total_conv_base)
+        if total_conv_base > 0 and total_sold <= total_conv_base
+        else None
+    )
+
+    banner_buckets: dict[str, dict[str, Any]] = {}
+    store_buckets: dict[str, dict[str, Any]] = {}
+    state_buckets: dict[str, dict[str, Any]] = {}
+    market_buckets: dict[tuple[str, str], dict[str, Any]] = {}
+
+    for v in visit_records:
+        bkey = v["banner"].casefold()
+        bb = banner_buckets.setdefault(
+            bkey,
+            {
+                "retailerBanner": v["banner"],
+                "stores": set(),
+                "events": set(),
+                "samplesDistributed": 0,
+                "repObservedUnits": 0,
+            },
+        )
+        bb["stores"].add(v["store_key"])
+        bb["events"].add(v["event_key"])
+        bb["samplesDistributed"] += v["sampled"]
+        bb["repObservedUnits"] += v["sold"]
+
+        sb = store_buckets.setdefault(
+            v["store_key"],
+            {
+                "storeLabel": v["store_label"],
+                "retailerBanner": v["banner"],
+                "market": v["market"],
+                "events": set(),
+                "samplesDistributed": 0,
+                "repObservedUnits": 0,
+            },
+        )
+        sb["events"].add(v["event_key"])
+        sb["samplesDistributed"] += v["sampled"]
+        sb["repObservedUnits"] += v["sold"]
+
+        if v["state"]:
+            stb = state_buckets.setdefault(
+                v["state"],
+                {
+                    "state": v["state"],
+                    "stores": set(),
+                    "events": set(),
+                    "samples": 0,
+                    "repUnits": 0,
+                },
+            )
+            stb["stores"].add(v["store_key"])
+            stb["events"].add(v["event_key"])
+            stb["samples"] += v["sampled"]
+            stb["repUnits"] += v["sold"]
+
+        if v["market"]:
+            mkey = (v["market"].casefold(), v["state"])
+            mkb = market_buckets.setdefault(
+                mkey,
+                {
+                    "market": v["market"],
+                    "state": v["state"],
+                    "stores": set(),
+                    "events": set(),
+                    "samples": 0,
+                    "repUnits": 0,
+                },
+            )
+            mkb["stores"].add(v["store_key"])
+            mkb["events"].add(v["event_key"])
+            mkb["samples"] += v["sampled"]
+            mkb["repUnits"] += v["sold"]
+
+    retailer_breakdown = [
+        {
+            "retailerBanner": b["retailerBanner"],
+            "storesCount": len(b["stores"]),
+            "visits": len(b["events"]),
+            "samplesDistributed": b["samplesDistributed"],
+            "repObservedUnits": b["repObservedUnits"],
+            "adjustedRegisterUnits": None,
+        }
+        for b in sorted(
+            banner_buckets.values(),
+            key=lambda x: (
+                -len(x["events"]),
+                -x["repObservedUnits"],
+                x["retailerBanner"].casefold(),
+            ),
+        )
+    ]
+
+    top_store_wins = [
+        {
+            "storeLabel": s["storeLabel"],
+            "retailerBanner": s["retailerBanner"],
+            "market": s["market"],
+            "visits": len(s["events"]),
+            "samplesDistributed": s["samplesDistributed"],
+            "repObservedUnits": s["repObservedUnits"],
+            "adjustedRegisterUnits": None,
+            "posCoverageLabel": "",
+            "highlight": (
+                f"{_round1(s['repObservedUnits'] / len(s['events']))} units / demo"
+                if s["events"] and s["repObservedUnits"] > 0
+                else None
+            ),
+        }
+        for s in sorted(
+            store_buckets.values(),
+            key=lambda x: (
+                -x["repObservedUnits"],
+                -x["samplesDistributed"],
+                -len(x["events"]),
+                x["storeLabel"].casefold(),
+            ),
+        )[:max_top_stores]
+    ]
+
+    states_out = [
+        {
+            "state": stb["state"],
+            "stores": len(stb["stores"]),
+            "visits": len(stb["events"]),
+            "samples": stb["samples"],
+            "repUnits": stb["repUnits"],
+            "registerUnits": None,
+        }
+        for stb in sorted(
+            state_buckets.values(),
+            key=lambda x: (-len(x["events"]), -x["samples"], x["state"]),
+        )
+    ]
+    markets_out = [
+        {
+            "market": mkb["market"],
+            "state": mkb["state"],
+            "stores": len(mkb["stores"]),
+            "visits": len(mkb["events"]),
+            "samples": mkb["samples"],
+            "repUnits": mkb["repUnits"],
+        }
+        for mkb in sorted(
+            market_buckets.values(),
+            key=lambda x: (-len(x["events"]), -x["samples"], x["market"].casefold()),
+        )[:MAX_FOOTPRINT_MARKETS]
+    ]
+
+    return {
+        "totalVisits": total_visits,
+        "storesActivated": len(distinct_stores),
+        "totalSamplesDistributed": total_samples,
+        "repObservedUnits": total_sold,
+        "unitsPerDemo": units_per_demo,
+        "conversionPct": conversion_pct,
+        "retailerBreakdown": retailer_breakdown,
+        "topStoreWins": top_store_wins,
+        "footprint": {
+            "statesCount": len(states_out),
+            "marketsCount": len(market_buckets),
+            "states": states_out,
+            "topMarkets": markets_out,
+        },
     }

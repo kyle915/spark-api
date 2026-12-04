@@ -389,25 +389,75 @@ def toggle_photo_wall_pin(
     }
 
 
+def _photo_matches_scope(
+    meta: dict[str, Any],
+    *,
+    retailer_filter: str,
+    market_filter: str,
+    aliases: dict[str, str],
+) -> bool:
+    from brand_insights.pitch_qbr_data import (
+        matches_market_scope,
+        matches_retailer_banner,
+    )
+
+    if retailer_filter:
+        ret = str(meta.get("retailer") or "")
+        store = str(meta.get("store") or "")
+        if not (
+            matches_retailer_banner(ret, retailer_filter, aliases)
+            or matches_retailer_banner(store, retailer_filter, aliases)
+        ):
+            return False
+    if market_filter and not matches_market_scope(
+        market_filter=market_filter,
+        state_code=str(meta.get("state") or ""),
+        market=str(meta.get("market") or ""),
+    ):
+        return False
+    return True
+
+
+def _photo_category_priority(category: str | None) -> int:
+    cat = (category or "").strip().lower()
+    if "shelf" in cat or "display" in cat:
+        return 0
+    if "setup" in cat or "booth" in cat or "table" in cat:
+        return 1
+    if "consumer" in cat or "action" in cat or "sampling" in cat:
+        return 2
+    return 3
+
+
 def resolve_deck_photos(
     tenant_id: int,
     *,
     requested_photo_ids: list[str | int] | None = None,
+    retailer_filter: str = "",
+    market_filter: str = "",
+    period_start: date | None = None,
+    period_end: date | None = None,
 ) -> tuple[list[int], list[dict[str, Any]]]:
     """Validate and resolve the buyer-safe photo list for a BuyerPitchDeck.
 
     When ``requested_photo_ids`` is provided, every ID is strictly validated to
     belong to ``tenant_id`` (approved, non-archived, non-paperwork); any cross-
     tenant or unapproved ID raises ``PermissionError``.
-    When ``requested_photo_ids`` is ``None``, uses the brand's currently pinned
-    ``PhotoWallPin`` photos (newest pins first, up to MAX_PINNED_PHOTOS_PER_DECK).
+    When ``requested_photo_ids`` is ``None``, uses matching pinned ``PhotoWallPin``
+    photos first and auto-curates approved booth/shelf field photos when fewer
+    than 6 matching pinned photos exist for the requested scope.
     """
+    from events.retailer_aliases import accepted_alias_map
+
     pins = list(
         PhotoWallPin.objects.filter(tenant_id=tenant_id).order_by(
             "display_order", "-created_at"
         )
     )
     pin_map = {p.custom_recap_file_id: p for p in pins}
+    rf_clean = (retailer_filter or "").strip()
+    mf_clean = (market_filter or "").strip()
+    scoped = bool(rf_clean or mf_clean)
 
     if requested_photo_ids is not None:
         parsed_ids: list[int] = []
@@ -433,16 +483,84 @@ def resolve_deck_photos(
             )
         ordered_rows = [by_id[pid] for pid in parsed_ids]
     else:
+        aliases = accepted_alias_map(tenant_id) if scoped else {}
         pin_ids = [p.custom_recap_file_id for p in pins[:MAX_PINNED_PHOTOS_PER_DECK]]
-        if not pin_ids:
-            return [], []
-        eligible_rows = list(
-            _hydrated_queryset(
-                _base_photo_wall_queryset(tenant_id).filter(id__in=pin_ids)
+        ordered_rows = []
+        if pin_ids:
+            eligible_rows = list(
+                _hydrated_queryset(
+                    _base_photo_wall_queryset(tenant_id).filter(id__in=pin_ids)
+                )
             )
-        )
-        by_id = {r.id: r for r in eligible_rows}
-        ordered_rows = [by_id[pid] for pid in pin_ids if pid in by_id]
+            by_id = {r.id: r for r in eligible_rows}
+            ordered_rows = [by_id[pid] for pid in pin_ids if pid in by_id]
+            if scoped:
+                ordered_rows = [
+                    r
+                    for r in ordered_rows
+                    if (meta := _extract_photo_metadata(r, pin_map)) is not None
+                    and _photo_matches_scope(
+                        meta,
+                        retailer_filter=rf_clean,
+                        market_filter=mf_clean,
+                        aliases=aliases,
+                    )
+                ]
+
+        # Auto-curate top booth/shelf photos when no pins exist (or scoped filter
+        # has fewer than 6 pinned photos) so 1-click Buyer Readouts always include
+        # authentic visual field proof without manual pre-pinning.
+        target_auto_count = 8
+        need_auto = (not ordered_rows) or (scoped and len(ordered_rows) < 6)
+        if need_auto:
+            chosen_ids = {r.id for r in ordered_rows}
+            windows: list[tuple[date | None, date | None]] = []
+            if period_start is not None or period_end is not None:
+                windows.append((period_start, period_end))
+            windows.append((None, None))
+            if not aliases and (rf_clean or mf_clean):
+                aliases = accepted_alias_map(tenant_id)
+
+            for w_start, w_end in windows:
+                if len(ordered_rows) >= target_auto_count:
+                    break
+                candidates_qs = (
+                    _hydrated_queryset(
+                        _base_photo_wall_queryset(
+                            tenant_id, start_date=w_start, end_date=w_end
+                        )
+                    )
+                    .exclude(id__in=chosen_ids)
+                    .order_by("-custom_recap__event__date", "-id")[:120]
+                )
+                scored_primary: list[tuple[int, int, CustomRecapFile]] = []
+                scored_extra: list[tuple[int, int, CustomRecapFile]] = []
+                seen_recaps = {r.custom_recap_id for r in ordered_rows}
+                for idx, cand in enumerate(candidates_qs):
+                    meta = _extract_photo_metadata(cand, pin_map)
+                    if meta is None:
+                        continue
+                    if scoped and not _photo_matches_scope(
+                        meta,
+                        retailer_filter=rf_clean,
+                        market_filter=mf_clean,
+                        aliases=aliases,
+                    ):
+                        continue
+                    prio = _photo_category_priority(meta.get("category"))
+                    if cand.custom_recap_id not in seen_recaps:
+                        seen_recaps.add(cand.custom_recap_id)
+                        scored_primary.append((prio, idx, cand))
+                    else:
+                        scored_extra.append((prio, idx, cand))
+                scored_primary.sort(key=lambda t: (t[0], t[1]))
+                scored_extra.sort(key=lambda t: (t[0], t[1]))
+                for _p, _i, cand in scored_primary + scored_extra:
+                    if len(ordered_rows) >= target_auto_count:
+                        break
+                    if cand.id not in chosen_ids:
+                        chosen_ids.add(cand.id)
+                        ordered_rows.append(cand)
 
     validated_ids: list[int] = []
     photos_out: list[dict[str, Any]] = []

@@ -33,10 +33,12 @@ from brand_insights.deck_captions import enrich_deck_photos, overlay_snapshot_ca
 from brand_insights.models import BuyerPitchDeck
 from brand_insights.photo_wall import resolve_deck_photos
 from brand_insights.pitch_qbr_data import (
+    build_native_recap_buyer_rollup,
     build_pitch_footprint,
     build_pitch_pos_halo,
     build_pitch_shelf_compliance,
     build_pitch_shopper_voice,
+    build_pitch_winning_skus,
     scoped_canonical_visits,
     synthesize_fallback_footprint,
 )
@@ -308,11 +310,35 @@ def _build_deck_snapshot(
             pct_cov = int(round(float(cov_ratio) * 100))
             pos_cov_label = f"{pct_cov}% store-SKU-week POS coverage"
 
+    units_per_demo: float | None = (
+        float(
+            (Decimal(total_rep_units) / Decimal(total_visits)).quantize(
+                Decimal("0.1"), rounding=ROUND_HALF_UP
+            )
+        )
+        if total_visits > 0
+        else None
+    )
+    conversion_pct: float | None = (
+        float(
+            min(
+                Decimal("100.0"),
+                ((Decimal(total_rep_units) / Decimal(total_samples)) * Decimal("100")).quantize(
+                    Decimal("0.1"), rounding=ROUND_HALF_UP
+                ),
+            )
+        )
+        if total_samples > 0 and total_rep_units > 0
+        else None
+    )
+
     kpis: dict[str, Any] = {
         "totalVisits": total_visits,
         "storesActivated": stores_activated,
         "totalSamplesDistributed": total_samples,
         "repObservedUnits": total_rep_units,
+        "unitsPerDemo": units_per_demo,
+        "conversionPct": conversion_pct,
         "adjustedRegisterUnits": total_adj_units,
         "incrementalLiftUnits": (
             str(quantize_money(total_lift)) if has_lift else None
@@ -344,6 +370,31 @@ def _build_deck_snapshot(
         if r.get("adjusted_register_units") is not None
     }
     footprint = build_pitch_footprint(scoped_visits, adj_units_by_store=adj_by_store)
+
+    # Native Spark recaps fallback: Ignite-managed brands log activations via
+    # CustomRecap / Recap rather than multi-provider CanonicalVisit CSV imports.
+    # Hydrate KPIs, store wins, banner breakdown, and footprint directly from
+    # approved recaps when CanonicalVisit has 0 rows in scope.
+    if total_visits == 0 and not provider_uuid:
+        native = build_native_recap_buyer_rollup(
+            access.tenant.id,
+            period_start=eff_start,
+            period_end=eff_end,
+            retailer_filter=retailer_filter,
+            market_filter=market_filter,
+            max_top_stores=MAX_TOP_STORE_WINS,
+        )
+        if native["totalVisits"] > 0:
+            kpis["totalVisits"] = native["totalVisits"]
+            kpis["storesActivated"] = native["storesActivated"]
+            kpis["totalSamplesDistributed"] = native["totalSamplesDistributed"]
+            kpis["repObservedUnits"] = native["repObservedUnits"]
+            kpis["unitsPerDemo"] = native["unitsPerDemo"]
+            kpis["conversionPct"] = native["conversionPct"]
+            retailer_breakdown = native["retailerBreakdown"]
+            top_store_wins = native["topStoreWins"]
+            footprint = native["footprint"]
+
     pos_halo = build_pitch_pos_halo(
         access.tenant,
         visits=scoped_visits,
@@ -362,6 +413,16 @@ def _build_deck_snapshot(
         access.tenant.id,
         period_start=eff_start,
         period_end=eff_end,
+        retailer_filter=retailer_filter,
+        market_filter=market_filter,
+    )
+    winning_skus = build_pitch_winning_skus(
+        access.tenant.id,
+        access.tenant.name or "",
+        period_start=eff_start,
+        period_end=eff_end,
+        retailer_filter=retailer_filter,
+        market_filter=market_filter,
     )
 
     snapshot = {
@@ -372,6 +433,7 @@ def _build_deck_snapshot(
         "marketFilter": market_filter,
         "providerUuid": (provider_uuid or "").strip(),
         "kpis": kpis,
+        "winningSkus": winning_skus,
         "retailerBreakdown": retailer_breakdown,
         "topStoreWins": top_store_wins,
         "footprint": footprint,
@@ -432,6 +494,10 @@ def create_buyer_pitch_deck(
     validated_photo_ids, photos = resolve_deck_photos(
         access.tenant.id,
         requested_photo_ids=pinned_photo_ids,
+        retailer_filter=clean_retailer,
+        market_filter=clean_market,
+        period_start=period_start,
+        period_end=period_end,
     )
     # When using default pinned photos for a retailer/market-scoped QBR deck,
     # float matching retailer/market photos to the front so the buyer sees
@@ -674,6 +740,12 @@ def _sanitize_public_deck_payload(deck: BuyerPitchDeck) -> dict[str, Any]:
             "quotes": [],
         }
 
+    winning_skus = [
+        dict(s)
+        for s in (snap.get("winningSkus") or [])
+        if isinstance(s, dict)
+    ]
+
     return {
         "title": deck.title,
         "subtitle": deck.subtitle,
@@ -692,6 +764,7 @@ def _sanitize_public_deck_payload(deck: BuyerPitchDeck) -> dict[str, Any]:
         "createdAt": deck.created_at.isoformat(),
         "brand": brand,
         "kpis": kpis,
+        "winningSkus": winning_skus,
         "retailerBreakdown": retailer_breakdown,
         "topStoreWins": top_store_wins,
         "footprint": footprint,

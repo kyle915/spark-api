@@ -528,3 +528,243 @@ class PitchDeckPhotoWallTests(TransactionTestCase):
             payload["photos"][0]["url"],
             "https://example.com/fresh-interactive.jpg",
         )
+
+    def test_chain_scoped_buyer_proof_pack_hydrates_native_recaps_skus_voice_and_photos(
+        self,
+    ):
+        tw_retailer = event_models.Retailer.objects.create(
+            name="Total Wine & More #204",
+            tenant=self.brand_a,
+            created_by=self.admin,
+        )
+        heb_retailer = event_models.Retailer.objects.create(
+            name="H-E-B #725",
+            tenant=self.brand_a,
+            created_by=self.admin,
+        )
+        ptype = event_models.ProductType.objects.create(
+            name="Sparkling Water",
+            tenant=self.brand_a,
+            created_by=self.admin,
+        )
+        sku_lime = event_models.Product.objects.create(
+            name="Severed Lime",
+            product_type=ptype,
+            tenant=self.brand_a,
+            created_by=self.admin,
+        )
+        sku_retired = event_models.Product.objects.create(
+            name="Nonactive",
+            product_type=ptype,
+            tenant=self.brand_a,
+            created_by=self.admin,
+        )
+
+        ft_number = recap_models.CustomRecapFieldType.objects.create(
+            name="number",
+            created_by=self.admin,
+        )
+        ft_textarea = recap_models.CustomRecapFieldType.objects.create(
+            name="textarea",
+            created_by=self.admin,
+        )
+        sec_kpis = recap_models.RecapSection.objects.create(
+            name="KPIs & Feedback",
+            tenant=self.brand_a,
+            created_by=self.admin,
+        )
+        f_sampled = recap_models.CustomField.objects.create(
+            name="Consumers Sampled",
+            custom_field_type=ft_number,
+            recap_section=sec_kpis,
+            custom_recap_template=self.template,
+            created_by=self.admin,
+        )
+        f_sold_total = recap_models.CustomField.objects.create(
+            name="Units Sold",
+            custom_field_type=ft_number,
+            recap_section=sec_kpis,
+            custom_recap_template=self.template,
+            created_by=self.admin,
+        )
+        f_sold_lime = recap_models.CustomField.objects.create(
+            name="Units sold: Severed Lime",
+            custom_field_type=ft_number,
+            recap_section=sec_kpis,
+            custom_recap_template=self.template,
+            created_by=self.admin,
+        )
+        f_feedback = recap_models.CustomField.objects.create(
+            name="Consumer Feedback",
+            custom_field_type=ft_textarea,
+            recap_section=sec_kpis,
+            custom_recap_template=self.template,
+            created_by=self.admin,
+        )
+
+        when_oct = timezone.make_aware(datetime(2026, 10, 18, 16))
+        ev_tw = event_models.Event.objects.create(
+            name="Total Wine demo",
+            tenant=self.brand_a,
+            retailer=tw_retailer,
+            address="500 Lamar Blvd, Austin, TX 78703",
+            date=when_oct,
+            event_type=self.et,
+            created_by=self.admin,
+            updated_by=self.admin,
+        )
+        cr_tw = recap_models.CustomRecap.objects.create(
+            name="Total Wine #204 recap",
+            tenant=self.brand_a,
+            event=ev_tw,
+            retailer=tw_retailer,
+            custom_recap_template=self.template,
+            approved=True,
+            submitted_at=when_oct,
+            created_by=self.admin,
+        )
+        recap_models.CustomRecapProductSample.objects.create(
+            custom_recap=cr_tw,
+            product=sku_lime,
+            quantity=80,
+            created_by=self.admin,
+        )
+        recap_models.CustomRecapProductSample.objects.create(
+            custom_recap=cr_tw,
+            product=sku_retired,
+            quantity=10,
+            created_by=self.admin,
+        )
+        recap_models.CustomFieldValue.objects.bulk_create(
+            [
+                recap_models.CustomFieldValue(
+                    custom_recap=cr_tw,
+                    custom_field=f_sampled,
+                    value="80",
+                    created_by=self.admin,
+                ),
+                recap_models.CustomFieldValue(
+                    custom_recap=cr_tw,
+                    custom_field=f_sold_total,
+                    value="28",
+                    created_by=self.admin,
+                ),
+                recap_models.CustomFieldValue(
+                    custom_recap=cr_tw,
+                    custom_field=f_sold_lime,
+                    value="28",
+                    created_by=self.admin,
+                ),
+                recap_models.CustomFieldValue(
+                    custom_recap=cr_tw,
+                    custom_field=f_feedback,
+                    value="Total Wine shoppers loved the crisp lime bite and bought 12-packs immediately.",
+                    created_by=self.admin,
+                ),
+            ]
+        )
+        shelf_cat = recap_models.FileRecapCategory.objects.create(
+            name="Shelf display",
+            tenant=self.brand_a,
+            created_by=self.admin,
+        )
+        tw_photo = recap_models.CustomRecapFile.objects.create(
+            name="tw_shelf.jpg",
+            url="recap_files/pitch-demo/tw-shelf.jpg",
+            custom_recap=cr_tw,
+            file_type=self.file_type,
+            file_recap_category=shelf_cat,
+            created_by=self.admin,
+        )
+
+        # Competing retailer in same date window — must NOT leak into Total Wine readout
+        ev_heb = event_models.Event.objects.create(
+            name="HEB demo",
+            tenant=self.brand_a,
+            retailer=heb_retailer,
+            address="100 Congress Ave, Houston, TX 77002",
+            date=when_oct,
+            event_type=self.et,
+            created_by=self.admin,
+            updated_by=self.admin,
+        )
+        cr_heb = recap_models.CustomRecap.objects.create(
+            name="HEB #725 recap",
+            tenant=self.brand_a,
+            event=ev_heb,
+            retailer=heb_retailer,
+            custom_recap_template=self.template,
+            approved=True,
+            submitted_at=when_oct,
+            created_by=self.admin,
+        )
+        recap_models.CustomRecapProductSample.objects.create(
+            custom_recap=cr_heb,
+            product=sku_lime,
+            quantity=120,
+            created_by=self.admin,
+        )
+        recap_models.CustomFieldValue.objects.bulk_create(
+            [
+                recap_models.CustomFieldValue(
+                    custom_recap=cr_heb,
+                    custom_field=f_sampled,
+                    value="120",
+                    created_by=self.admin,
+                ),
+                recap_models.CustomFieldValue(
+                    custom_recap=cr_heb,
+                    custom_field=f_sold_total,
+                    value="50",
+                    created_by=self.admin,
+                ),
+                recap_models.CustomFieldValue(
+                    custom_recap=cr_heb,
+                    custom_field=f_feedback,
+                    value="HEB shoppers asked for berry multipacks in aisle four.",
+                    created_by=self.admin,
+                ),
+            ]
+        )
+        recap_models.CustomRecapFile.objects.create(
+            name="heb_shelf.jpg",
+            url="recap_files/pitch-demo/heb-shelf.jpg",
+            custom_recap=cr_heb,
+            file_type=self.file_type,
+            file_recap_category=shelf_cat,
+            created_by=self.admin,
+        )
+
+        with patch(
+            "brand_insights.photo_wall._image_url",
+            side_effect=lambda rf: f"https://cdn.example/{rf.name}",
+        ):
+            deck = create_buyer_pitch_deck(
+                self.access_a,
+                title="Total Wine Buyer Proof Pack",
+                retailer_filter="Total Wine & More",
+                period_start=date(2026, 10, 1),
+                period_end=date(2026, 10, 31),
+            )
+            payload = unlocked_pitch_deck_payload(deck)
+
+        self.assertEqual(payload["kpis"]["storesActivated"], 1)
+        self.assertEqual(payload["kpis"]["totalVisits"], 1)
+        self.assertEqual(payload["kpis"]["totalSamplesDistributed"], 80)
+        self.assertEqual(payload["kpis"]["repObservedUnits"], 28)
+        self.assertEqual(payload["kpis"]["unitsPerDemo"], 28.0)
+        self.assertEqual(payload["kpis"]["conversionPct"], 35.0)
+
+        sku_names = [s["skuName"] for s in payload["winningSkus"]]
+        self.assertEqual(sku_names, ["Severed Lime"])
+        self.assertEqual(payload["winningSkus"][0]["unitsSold"], 28)
+        self.assertEqual(payload["winningSkus"][0]["unitsPerDemo"], 28.0)
+        self.assertEqual(payload["winningSkus"][0]["sharePct"], 100.0)
+
+        quotes_joined = " ".join(q["quote"] for q in payload["shopperVoice"]["quotes"])
+        self.assertIn("crisp lime bite", quotes_joined)
+        self.assertNotIn("HEB shoppers", quotes_joined)
+
+        self.assertEqual(len(payload["photos"]), 1)
+        self.assertEqual(payload["photos"][0]["id"], str(tw_photo.id))
+        self.assertIn("tw_shelf.jpg", payload["photos"][0]["url"])
