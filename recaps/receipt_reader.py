@@ -963,7 +963,9 @@ def brand_hint_for_tenant(tenant_id: int | None) -> tuple[str, set[str]]:
 
     name = Tenant.objects.filter(id=tenant_id).values_list("name", flat=True).first() or ""
     products = list(
-        Product.objects.filter(tenant_id=tenant_id).order_by("name").values_list("name", flat=True)[:40]
+        Product.objects.filter(tenant_id=tenant_id, is_archived=False)
+        .order_by("name")
+        .values_list("name", flat=True)[:40]
     )
     hint = name
     if products:

@@ -122,7 +122,7 @@ def build_material(tenant, question: str = "") -> dict:
 
     lines = []
     products = (
-        Product.objects.filter(tenant_id=tenant.id)
+        Product.objects.filter(tenant_id=tenant.id, is_archived=False)
         .select_related("product_type")
         .order_by("product_type__name", "name")[:_PRODUCTS_MAX]
     )

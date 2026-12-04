@@ -175,6 +175,8 @@ class ProductTypeFiltersInput(BaseTenantInput):
 class ProductFiltersInput(BaseTenantInput):
     tenant_uuid: strawberry.ID | None = None
     product_type_id: strawberry.ID | None = None
+    is_archived: bool | None = None
+    include_archived: bool = False
 
 
 @strawberry.input
@@ -360,6 +362,12 @@ class UpdateProductInput(CreateProductInput):
 @strawberry.input
 class DeleteProductInput(SparkGraphQLInput):
     id: strawberry.ID
+
+
+@strawberry.input
+class SetProductArchivedInput(SparkGraphQLInput):
+    id: strawberry.ID
+    archived: bool
 
 
 @strawberry.input

@@ -228,6 +228,8 @@ class Product(models.Model):
     name = models.CharField(max_length=50)
     description = models.TextField(null=True, blank=True)
     image = models.ImageField(upload_to="products/", null=True)
+    is_archived = models.BooleanField(default=False, db_default=False, db_index=True)
+    archived_at = models.DateTimeField(null=True, blank=True)
 
     product_type = models.ForeignKey(ProductType, on_delete=models.RESTRICT)
     tenant = models.ForeignKey(

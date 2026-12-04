@@ -3215,7 +3215,9 @@ class ProductQueries:
                 before=before,
             )
 
-        queryset = service.get_ordered_queryset(tenant_id=tenant.id, q=q)
+        queryset = service.get_ordered_queryset(tenant_id=tenant.id, q=q).filter(
+            is_archived=False
+        )
         if filters and filters.product_type_id:
             product_type_id = _resolve_filter_id(
                 filters.product_type_id, "product type"
@@ -3257,6 +3259,11 @@ class ProductQueries:
             tenant_id=resolved_tenant_id,
             q=q,
         )
+
+        if filters and filters.is_archived is not None:
+            queryset = queryset.filter(is_archived=bool(filters.is_archived))
+        elif not (filters and filters.include_archived):
+            queryset = queryset.filter(is_archived=False)
 
         if filters and filters.product_type_id:
             product_type_id = _resolve_filter_id(

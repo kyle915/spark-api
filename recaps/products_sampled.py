@@ -95,7 +95,27 @@ def resolve_products_sampled_options(
     if tenant is None:
         return fallback
     live = products_sampled_options_for_tenant(tenant, product_types=product_types)
-    return live if live else fallback
+    if live:
+        return live
+    pk = getattr(tenant, "pk", None) or getattr(tenant, "id", None)
+    if pk:
+        from events.models import Product
+        from recaps.product_choice_fields import (
+            catalog_keys_for_products,
+            option_in_catalog,
+        )
+
+        archived_rows = list(
+            Product.objects.filter(tenant_id=pk, is_archived=True).select_related(
+                "product_type"
+            )
+        )
+        if archived_rows:
+            if not Product.objects.filter(tenant_id=pk, is_archived=False).exists():
+                return []
+            archived_keys = catalog_keys_for_products(archived_rows)
+            return [o for o in fallback if not option_in_catalog(o, archived_keys)]
+    return fallback
 
 
 def tenant_id_for_custom_field(field) -> int | None:

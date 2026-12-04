@@ -533,7 +533,9 @@ def parse_details(tenant_id: int, text: str | None, *, today: date | None = None
 
     catalog = [
         (str(uuid), name)
-        for uuid, name in Product.objects.filter(tenant_id=tenant_id)
+        for uuid, name in Product.objects.filter(
+            tenant_id=tenant_id, is_archived=False
+        )
         .order_by("id")
         .values_list("uuid", "name")
     ]

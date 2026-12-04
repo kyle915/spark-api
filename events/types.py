@@ -276,10 +276,23 @@ class Product(Node):
     uuid: str
     name: str
     description: str | None = None
+    is_archived: bool = False
     product_type: ProductType | None = None
     tenant_id: strawberry.ID
     created_at: str
     updated_at: str
+
+    @strawberry.field(name="archivedAt")
+    def archived_at_iso(self) -> str | None:
+        val = self.__dict__.get("archived_at")
+        if val is None:
+            try:
+                val = getattr(self, "archived_at", None)
+            except Exception:
+                return None
+        if not val:
+            return None
+        return val.isoformat() if hasattr(val, "isoformat") else str(val)
 
     @strawberry.field(name="image")
     def image_url(self) -> str | None:

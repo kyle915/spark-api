@@ -155,7 +155,7 @@ def _event_products(event):
     if request is not None:
         rp_qs = (
             RequestProduct.objects.select_related("product", "product__product_type")
-            .filter(request=request)
+            .filter(request=request, product__is_archived=False)
             .order_by("id")
         )
         for rp in rp_qs:
@@ -173,7 +173,7 @@ def _event_products(event):
         return []
     for product in (
         Product.objects.select_related("product_type")
-        .filter(tenant_id=tenant.id)
+        .filter(tenant_id=tenant.id, is_archived=False)
         .order_by("product_type__name", "name", "id")
     ):
         row = _product_payload(product)
@@ -233,13 +233,36 @@ def serialize_template(event) -> dict | None:
 
 def _template_sections(tpl) -> tuple[list[dict], bool]:
     """``(sections, wants_product_counts)`` for one template, in form order."""
+    from events.models import Product
     from recaps.models import CustomField
+    from recaps.product_choice_fields import (
+        catalog_keys_for_products,
+        is_product_choice_field,
+        option_in_catalog,
+    )
+    from recaps.products_sampled import (
+        is_products_sampled_field,
+        resolve_field_options,
+    )
 
     fields = list(
         CustomField.objects.filter(custom_recap_template_id=tpl.id)
-        .select_related("custom_field_type", "recap_section")
+        .select_related("custom_field_type", "recap_section", "custom_recap_template")
         .order_by("recap_section__order", "recap_section__id", "order", "id")
     )
+    archived_keys: set[str] = set()
+    all_catalog_keys: set[str] = set()
+    if getattr(tpl, "tenant_id", None):
+        all_prods = list(
+            Product.objects.filter(tenant_id=tpl.tenant_id).select_related(
+                "product_type"
+            )
+        )
+        archived_prods = [p for p in all_prods if getattr(p, "is_archived", False)]
+        if archived_prods:
+            archived_keys = catalog_keys_for_products(archived_prods)
+            all_catalog_keys = catalog_keys_for_products(all_prods)
+
     # Group into sections preserving the queryset's (section-ordered) order.
     sections: list[dict] = []
     by_section: dict[int, dict] = {}
@@ -254,13 +277,28 @@ def _template_sections(tpl) -> tuple[list[dict], bool]:
             }
             by_section[sec_id] = entry
             sections.append(entry)
+        ftype = (getattr(f.custom_field_type, "name", "") or "text").lower()
+        raw_opts = list(f.options or [])
+        if is_products_sampled_field(f.name):
+            resolved_opts = resolve_field_options(f, raw_opts)
+        elif archived_keys and is_product_choice_field(
+            name=f.name,
+            type_name=ftype,
+            options=raw_opts,
+            catalog_keys=all_catalog_keys,
+        ):
+            resolved_opts = [
+                o for o in raw_opts if not option_in_catalog(o, archived_keys)
+            ]
+        else:
+            resolved_opts = raw_opts
         by_section[sec_id]["fields"].append(
             {
                 "id": str(f.id),
                 "name": f.name,
                 "required": bool(f.required),
-                "type": (getattr(f.custom_field_type, "name", "") or "text").lower(),
-                "options": list(f.options or []),
+                "type": ftype,
+                "options": resolved_opts,
                 "placeholder": (getattr(f, "placeholder", None) or "") or "",
             }
         )
@@ -268,7 +306,7 @@ def _template_sections(tpl) -> tuple[list[dict], bool]:
     apply_conditions(tpl, [f for section in sections for f in section["fields"]])
 
     has_products_sampled_pills = any(
-        (f.name or "").strip().lower() == "products sampled"
+        is_products_sampled_field(f.name)
         and "multi" in (getattr(f.custom_field_type, "name", "") or "").lower()
         for f in fields
     )
@@ -301,7 +339,7 @@ def serialize_co_brand_options(event) -> dict | None:
             for row in (
                 _product_payload(p)
                 for p in Product.objects.select_related("product_type")
-                .filter(tenant_id=sibling.id)
+                .filter(tenant_id=sibling.id, is_archived=False)
                 .order_by("product_type__name", "name", "id")
             )
             if row is not None

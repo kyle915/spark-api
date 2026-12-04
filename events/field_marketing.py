@@ -263,7 +263,7 @@ def sku_catalog(tenant) -> list[str]:
     """Field-marketing SKUs that exist on this brand's Product catalog."""
     present = set(
         models.Product.objects.filter(
-            tenant=tenant, name__in=FIELD_MARKETING_SKU_NAMES
+            tenant=tenant, is_archived=False, name__in=FIELD_MARKETING_SKU_NAMES
         ).values_list("name", flat=True)
     )
     return [name for name in FIELD_MARKETING_SKU_NAMES if name in present]

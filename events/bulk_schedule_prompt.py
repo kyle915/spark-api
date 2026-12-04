@@ -502,7 +502,9 @@ def _load_tenant_bulk_context(
 
     catalog = [
         (str(uuid), name)
-        for uuid, name in Product.objects.filter(tenant_id=tenant_id)
+        for uuid, name in Product.objects.filter(
+            tenant_id=tenant_id, is_archived=False
+        )
         .order_by("id")
         .values_list("uuid", "name")
     ]

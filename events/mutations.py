@@ -2295,6 +2295,95 @@ class ProductMutations:
         )
 
     @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    async def set_product_archived(
+        self,
+        info: strawberry.Info,
+        input: inputs.SetProductArchivedInput,
+    ) -> types.ProductDetailResponse:
+        """Archive or restore a SKU without breaking historical recap attribution."""
+        from django.utils import timezone
+        from utils.graphql.permissions import (
+            _is_admin_access,
+            resolve_request_user_access,
+        )
+
+        service = ProductMutationService()
+        try:
+            user: User = await service.get_user(info)
+            role_slug, is_staff, is_super, email = await resolve_request_user_access(
+                user
+            )
+            is_admin = _is_admin_access(role_slug, is_staff, is_super, email)
+            try:
+                product_id = resolve_id_to_int(input.id)
+            except (TypeError, ValueError, GraphQLError):
+                raise GraphQLError("Invalid product ID.")
+
+            @sync_to_async
+            def _toggle() -> models.Product:
+                try:
+                    product = models.Product.objects.select_related(
+                        "product_type"
+                    ).get(id=product_id)
+                except models.Product.DoesNotExist:
+                    raise GraphQLError("Product not found.")
+
+                if not is_admin:
+                    try:
+                        user.get_tenant(tenant_id=product.tenant_id)
+                    except Exception:
+                        raise GraphQLError("Product not found.")
+
+                target = bool(input.archived)
+                now = timezone.now()
+                product.is_archived = target
+                product.archived_at = now if target else None
+                product.updated_by = user
+                product.save(
+                    update_fields=[
+                        "is_archived",
+                        "archived_at",
+                        "updated_by",
+                        "updated_at",
+                    ]
+                )
+                try:
+                    from recaps.report_cache import bump_tenant_report_cache
+
+                    bump_tenant_report_cache(product.tenant_id)
+                except Exception:
+                    pass
+                return product
+
+            product = await _toggle()
+            msg = (
+                "SKU archived — hidden from new request and check-in pickers."
+                if product.is_archived
+                else "SKU restored to active request and check-in pickers."
+            )
+            return build_mutation_response(
+                types.ProductDetailResponse,
+                success=True,
+                message=msg,
+                input_obj=input,
+                product=product,
+            )
+        except GraphQLError as e:
+            return build_mutation_response(
+                types.ProductDetailResponse,
+                success=False,
+                message=str(e),
+                input_obj=input,
+            )
+        except Exception as e:
+            return build_mutation_response(
+                types.ProductDetailResponse,
+                success=False,
+                message=str(e),
+                input_obj=input,
+            )
+
+    @relay.mutation(permission_classes=[StrictIsAuthenticated])
     async def delete_product(
         self,
         info: strawberry.Info,
@@ -2348,7 +2437,7 @@ class ProductMutations:
             return build_mutation_response(
                 types.ProductDetailResponse,
                 success=False,
-                message="Cannot delete this product because it is in use.",
+                message="Cannot delete this SKU because historical requests or recaps reference it — archive it instead to hide it from new pickers.",
                 input_obj=input,
             )
         except Exception as e:

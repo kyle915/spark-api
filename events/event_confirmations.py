@@ -116,7 +116,7 @@ def catalog_product_options(tenant) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
     rows = (
-        Product.objects.filter(tenant_id=pk)
+        Product.objects.filter(tenant_id=pk, is_archived=False)
         .select_related("product_type")
         .order_by("product_type__name", "name")
     )
