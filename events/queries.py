@@ -66,7 +66,7 @@ def _is_bounded_event_date_window(
     """True when ``filters`` restricts events to a single day or a <= ``max_days`` window."""
     if not filters:
         return False
-    if getattr(filters, "event_date", None):
+    if getattr(filters, "date", None) or getattr(filters, "event_date", None):
         return True
     raw_start = getattr(filters, "start_date", None)
     raw_end = getattr(filters, "end_date", None)
