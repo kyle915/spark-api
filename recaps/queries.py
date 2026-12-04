@@ -6,12 +6,15 @@ from graphql import GraphQLError
 
 from django.db.models import (
     CharField,
-    QuerySet,
+    Count,
+    IntegerField,
+    Max,
     Model,
+    OuterRef,
     Prefetch,
     Q,
-    Max,
-    Count,
+    QuerySet,
+    Subquery,
     Value,
 )
 from django.db.models.functions import Coalesce, Concat
@@ -56,6 +59,23 @@ from utils.graphql.relay import (
 # 50-row page is enough — the old 2000 pull existed only because the
 # web list filtered in the browser (Liquid Death blew a 50-row cap).
 RECAPS_LIST_MAX_LIMIT = 50
+
+
+def _selection_requests_node_field(info: strawberry.Info, target_name: str) -> bool:
+    """Return True when the GraphQL selection on a Relay connection asks for ``target_name`` on ``edges.node``."""
+    def _walk(selections, depth: int = 0) -> bool:
+        if not selections or depth > 5:
+            return False
+        for sel in selections:
+            name = getattr(sel, "name", "")
+            if name == target_name:
+                return True
+            sub = getattr(sel, "selections", None)
+            if sub and _walk(sub, depth + 1):
+                return True
+        return False
+
+    return _walk(getattr(info, "selected_fields", None))
 
 
 def _activation_bucket_name_q(field: str, bucket: str) -> Q | None:
@@ -1546,14 +1566,27 @@ class RecapQueries:
             queryset, getattr(filters, "recap_type", None) if filters else None
         )
         # List cards only need hero + count + flat event labels.
-        # Drop the fat default prefetches (engagements/samples/sales).
+        # Use a correlated scalar Subquery for `_recap_files_count` instead of a
+        # full-table `LEFT OUTER JOIN + GROUP BY` so `queryset.count()` stays an
+        # index scan and file counts only run on the <= 50 returned page rows.
+        recap_files_count_sq = (
+            models.RecapFile.objects.filter(recap_id=OuterRef("pk"))
+            .order_by()
+            .values("recap_id")
+            .annotate(_cnt=Count("id"))
+            .values("_cnt")[:1]
+        )
         queryset = (
             queryset.prefetch_related(None)
             .select_related(
+                "approved_by",
                 "event",
+                "event__timezone",
                 "event__retailer",
                 "event__retailer__location",
                 "event__retailer__location__state",
+                "event__location",
+                "event__location__state",
                 "event__state",
                 "event__request",
                 "event__request__retailer",
@@ -1563,7 +1596,12 @@ class RecapQueries:
                 "retailer",
                 "state",
             )
-            .annotate(_recap_files_count=Count("recap_files", distinct=True))
+            .annotate(
+                _recap_files_count=Coalesce(
+                    Subquery(recap_files_count_sq, output_field=IntegerField()),
+                    Value(0),
+                )
+            )
             .prefetch_related(
                 Prefetch(
                     "recap_files",
@@ -1745,45 +1783,114 @@ class RecapQueries:
         queryset = with_recap_type(
             queryset, getattr(filters, "recap_type", None) if filters else None
         )
+        needs_full_fields = _selection_requests_node_field(info, "customField")
+        needs_samples = _selection_requests_node_field(
+            info, "customRecapProductSample"
+        )
+        needs_sales = _selection_requests_node_field(
+            info, "customRecapSalePerformance"
+        )
+        custom_files_count_sq = (
+            models.CustomRecapFile.objects.filter(custom_recap_id=OuterRef("pk"))
+            .order_by()
+            .values("custom_recap_id")
+            .annotate(_cnt=Count("id"))
+            .values("_cnt")[:1]
+        )
+        cfv_qs = (
+            models.CustomFieldValue.objects.select_related(
+                "custom_field",
+                "custom_field__custom_field_type",
+                "custom_field__recap_section",
+            )
+            if needs_full_fields
+            else models.CustomFieldValue.objects.select_related("custom_field").only(
+                "id",
+                "custom_recap_id",
+                "custom_field_id",
+                "value",
+                "custom_field__id",
+                "custom_field__name",
+            )
+        )
+        list_prefetches: list[object] = [
+            Prefetch("custom_field_value", queryset=cfv_qs),
+            Prefetch(
+                "custom_recap_files",
+                queryset=models.CustomRecapFile.objects.filter(
+                    Q(url__iendswith=".jpg")
+                    | Q(url__iendswith=".jpeg")
+                    | Q(url__iendswith=".png")
+                    | Q(url__iendswith=".webp")
+                    | Q(url__iendswith=".gif")
+                    | Q(url__iendswith=".heic")
+                    | Q(url__iendswith=".heif")
+                )
+                .select_related("file_type", "file_recap_category")
+                .order_by("id"),
+            ),
+        ]
+        if needs_full_fields:
+            list_prefetches.append(
+                Prefetch(
+                    "custom_recap_template__custom_field",
+                    queryset=models.CustomField.objects.select_related(
+                        "custom_field_type",
+                        "recap_section",
+                    ).order_by(
+                        "recap_section__order", "recap_section_id", "order", "id"
+                    ),
+                )
+            )
+        if needs_samples:
+            list_prefetches.append(
+                Prefetch(
+                    "custom_recap_product_sample",
+                    queryset=models.CustomRecapProductSample.objects.select_related(
+                        "product"
+                    ),
+                )
+            )
+        if needs_sales:
+            list_prefetches.append(
+                Prefetch(
+                    "custom_recap_sale_performance",
+                    queryset=models.CustomRecapSalePerformance.objects.select_related(
+                        "product",
+                        "type_of_good",
+                    ),
+                )
+            )
+
         queryset = (
             queryset.prefetch_related(None)
             .select_related(
+                "approved_by",
                 "event",
+                "event__event_type",
+                "event__timezone",
                 "event__retailer",
+                "event__retailer__location",
+                "event__retailer__location__state",
+                "event__location",
+                "event__location__state",
                 "event__state",
+                "event__request",
+                "event__request__retailer",
                 "ambassador",
                 "ambassador__user",
                 "retailer",
                 "state",
                 "custom_recap_template",
+                "custom_recap_template__event_type",
             )
             .annotate(
-                _custom_recap_files_count=Count("custom_recap_files", distinct=True)
+                _custom_recap_files_count=Coalesce(
+                    Subquery(custom_files_count_sq, output_field=IntegerField()),
+                    Value(0),
+                )
             )
-            .prefetch_related(
-                Prefetch(
-                    "custom_field_value",
-                    queryset=models.CustomFieldValue.objects.select_related(
-                        "custom_field",
-                        "custom_field__custom_field_type",
-                        "custom_field__recap_section",
-                    ),
-                ),
-                Prefetch(
-                    "custom_recap_files",
-                    queryset=models.CustomRecapFile.objects.filter(
-                        Q(url__iendswith=".jpg")
-                        | Q(url__iendswith=".jpeg")
-                        | Q(url__iendswith=".png")
-                        | Q(url__iendswith=".webp")
-                        | Q(url__iendswith=".gif")
-                        | Q(url__iendswith=".heic")
-                        | Q(url__iendswith=".heif")
-                    )
-                    .select_related("file_type", "file_recap_category")
-                    .order_by("id"),
-                ),
-            )
+            .prefetch_related(*list_prefetches)
         )
         return await service.get_connection(
             first=first,

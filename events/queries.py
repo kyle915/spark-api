@@ -60,6 +60,26 @@ from utils.graphql.relay import (
 logger = logging.getLogger(__name__)
 
 
+def _is_bounded_event_date_window(
+    filters: EventFiltersInput | None, max_days: int = 62
+) -> bool:
+    """True when ``filters`` restricts events to a single day or a <= ``max_days`` window."""
+    if not filters:
+        return False
+    if getattr(filters, "event_date", None):
+        return True
+    raw_start = getattr(filters, "start_date", None)
+    raw_end = getattr(filters, "end_date", None)
+    if not raw_start or not raw_end:
+        return False
+    try:
+        s = datetime.date.fromisoformat(str(raw_start).strip()[:10])
+        e = datetime.date.fromisoformat(str(raw_end).strip()[:10])
+    except ValueError:
+        return False
+    return 0 <= (e - s).days <= max_days
+
+
 def _resolve_filter_id(value: strawberry.ID | None, label: str) -> int | None:
     """Resolve relay/global IDs used in filters to database IDs."""
     if value in (None, ""):
@@ -765,6 +785,7 @@ class EventQueries:
         else:
             queryset = queryset.order_by("-date")
 
+        page_max_limit = 500 if _is_bounded_event_date_window(filters) else 100
         return await service.get_connection(
             tenant_id=resolved_tenant_id,
             q=q,
@@ -772,6 +793,7 @@ class EventQueries:
             after=after,
             last=last,
             before=before,
+            max_limit=page_max_limit,
             queryset=queryset,
         )
 
@@ -883,6 +905,7 @@ class EventQueries:
             "start_time"
         )
 
+        page_max_limit = 500 if _is_bounded_event_date_window(filters) else 100
         return await service.get_connection(
             tenant_id=resolved_tenant_id,
             q=q,
@@ -890,6 +913,7 @@ class EventQueries:
             after=after,
             last=last,
             before=before,
+            max_limit=page_max_limit,
             queryset=queryset,
         )
 
@@ -1223,7 +1247,6 @@ class EventQueries:
         """
         from ambassadors.models import LocationPing as LocationPingModel
         from ambassadors.types import LocationPingType
-        from django.db.models import Max
         from utils.graphql.permissions import (
             _is_admin_access,
             resolve_request_user_access,
@@ -1261,19 +1284,17 @@ class EventQueries:
                 qs = qs.filter(event__tenant_id=resolved_tenant_id)
             if only_user is not None:
                 qs = qs.filter(ambassador__user=only_user)
-            qs = qs.select_related(
-                "ambassador",
-                "ambassador__user",
-                "event",
-            ).order_by("ambassador_id", "-recorded_at")
-            # Collapse to latest-per-ambassador in Python rather than
-            # PostgreSQL's DISTINCT ON, so the query plan stays portable.
-            latest_per_ba: dict[int, LocationPingModel] = {}
-            for p in qs:
-                if p.ambassador_id not in latest_per_ba:
-                    latest_per_ba[p.ambassador_id] = p
+            qs = (
+                qs.select_related(
+                    "ambassador",
+                    "ambassador__user",
+                    "event",
+                )
+                .order_by("ambassador_id", "-recorded_at")
+                .distinct("ambassador_id")
+            )
             out: List = []
-            for p in latest_per_ba.values():
+            for p in qs:
                 name = (
                     f"{(p.ambassador.user.first_name or '').strip()} "
                     f"{(p.ambassador.user.last_name or '').strip()}"
