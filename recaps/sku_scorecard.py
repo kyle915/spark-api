@@ -16,10 +16,11 @@ and optional R10 territory filters (``states``, ``chains``):
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import date
 import hashlib
 import logging
+import os
 import re
 
 from asgiref.sync import sync_to_async
@@ -44,7 +45,12 @@ from recaps.catalog_hygiene import (
     format_sku_name_map,
     is_placeholder_sku_name as _is_placeholder_sku_name,
 )
-from recaps.comment_insights import _SOLD_SKU_IREGEX, _SOLD_SKU_LINE_RE, names_product, normalise
+from recaps.comment_insights import (
+    _SOLD_SKU_IREGEX,
+    _SOLD_SKU_LINE_RE,
+    normalise,
+    product_words,
+)
 from recaps.feedback_themes import (
     _EMAIL_RE,
     _EMPTY_ANSWERS,
@@ -66,9 +72,10 @@ from recaps.models import (
     ProductSamples,
     Recap,
 )
-from recaps.report_cache import cached_tenant_report
+from recaps.report_cache import REPORT_CACHE_TTL_SECONDS, cached_tenant_report
 from recaps.scoped_ai import _BA_NAME_FIELD_RE, _hide_names
 from recaps.consumer_breakdown import place_from_walkin_title
+from tenants.models import TenantCommentInsight
 from recaps.tenant_overview import (
     _CUSTOM_KPI_NAME_RE,
     _add_audience_from_pairs,
@@ -81,7 +88,7 @@ from recaps.tenant_overview import (
     _sold_units_from_fields,
 )
 from recaps.types import _sold_unit_lines
-from utils.ai_text import AiUnavailable, generate_json
+from utils.ai_text import AiUnavailable, _small_model, generate_json
 from utils.gcs import extract_blob_name_from_url, public_url
 from utils.graphql.mixins import SparkGraphQLMixin, resolve_id_to_int
 from utils.graphql.permissions import IsClientOrSparkAdmin
@@ -95,7 +102,12 @@ MAX_LIMIT = 50
 MAX_TOP_RETAILERS = 5
 MAX_SAMPLE_QUOTES = 5
 MAX_AI_SKUS_PER_CALL = 6
+MAX_AI_COMMENTS_PER_SKU = 40
+AI_CALL_TIMEOUT_SECONDS = 2.8
+AI_WALL_DEADLINE_SECONDS = 3.0
+KIND_SKU_THEMES = "sku_themes"
 THEMES_CACHE_TTL_SECONDS = 900
+DEGRADED_REPORT_CACHE_TTL_SECONDS = 60
 MAX_QUOTE_CHARS = 180
 MAX_THEME_QUOTE_CHARS = 160
 MAX_THEME_LABEL_CHARS = 60
@@ -297,7 +309,19 @@ def _resolve_chain_name(
     return clean_store_display_name(label, aliases, strip_store_number=True)
 
 
-def _scrub_quote(raw, full_names: list[str], ba_tokens: set[str]) -> str | None:
+_TRAILING_BA_SIGNOFF_RE = re.compile(
+    r"\s*[-–—]\s*"
+    r"([A-Za-z][A-Za-z'\u2019.-]{0,30})"
+    r"(?:\s+[A-Za-z]\.?)?"
+    r"(?:\s*(?:,\s*BA|\(\s*BA\s*\)))?"
+    r"\s*[.!?]*$",
+    flags=re.IGNORECASE,
+)
+
+
+def _scrub_quote(
+    raw, full_names: list[str], ba_tokens: set[str] | frozenset[str]
+) -> str | None:
     text = _flatten(raw)
     if not text or not _HAS_LETTERS_RE.search(text):
         return None
@@ -314,18 +338,12 @@ def _scrub_quote(raw, full_names: list[str], ba_tokens: set[str]) -> str | None:
     # Strip trailing BA sign-offs like "- Sarah", "— Jordan.", "— O’Connor.",
     # "— Jordan?", "— Jordan R.", "— Jordan, BA.", or "— Jordan (BA)".
     if ba_tokens:
-        normalized_tokens = {
-            tok.replace("\u2019", "'").casefold() for tok in ba_tokens
-        }
-        m = re.search(
-            r"\s*[-–—]\s*"
-            r"([A-Za-z][A-Za-z'\u2019.-]{0,30})"
-            r"(?:\s+[A-Za-z]\.?)?"
-            r"(?:\s*(?:,\s*BA|\(\s*BA\s*\)))?"
-            r"\s*[.!?]*$",
-            text,
-            flags=re.IGNORECASE,
+        normalized_tokens = (
+            ba_tokens
+            if isinstance(ba_tokens, frozenset)
+            else {tok.replace("\u2019", "'").casefold() for tok in ba_tokens}
         )
+        m = _TRAILING_BA_SIGNOFF_RE.search(text)
         if m:
             candidate = (
                 m.group(1).rstrip(".!?").replace("\u2019", "'").casefold()
@@ -378,11 +396,78 @@ def _deterministic_themes(comments: list[dict]) -> tuple[str, list[SkuFeedbackTh
     return ("deterministic" if out else "none"), out
 
 
+def _persist_ai_themes_enabled() -> bool:
+    """Persist AI SKU themes in Postgres across Cloud Run instances by default.
+
+    Under pytest, defaults to False unless ``settings.SKU_SCORECARD_PERSIST_AI_THEMES``
+    is explicitly enabled so tests calling ``cache.clear()`` stay isolated.
+    """
+    explicit = getattr(settings, "SKU_SCORECARD_PERSIST_AI_THEMES", None)
+    if explicit is not None:
+        return bool(explicit)
+    return "PYTEST_CURRENT_TEST" not in os.environ
+
+
+def _serialize_ai_themes(themes: list[SkuFeedbackTheme]) -> dict:
+    return {
+        "themes": [
+            {
+                "category": t.category,
+                "label": t.label,
+                "sentiment": t.sentiment,
+                "mention_count": int(t.mention_count),
+                "quote": t.quote,
+            }
+            for t in themes
+        ]
+    }
+
+
+def _deserialize_ai_themes(payload: object) -> tuple[str, list[SkuFeedbackTheme]] | None:
+    if not isinstance(payload, dict):
+        return None
+    raw_list = payload.get("themes")
+    if not isinstance(raw_list, list) or not raw_list:
+        return None
+    out: list[SkuFeedbackTheme] = []
+    for entry in raw_list:
+        if not isinstance(entry, dict):
+            continue
+        cat = str(entry.get("category") or "").strip().lower()
+        if cat not in THEME_CATEGORIES:
+            continue
+        sentiment = str(entry.get("sentiment") or "").strip().lower()
+        if sentiment not in THEME_SENTIMENTS:
+            sentiment = "neutral"
+        label = " ".join(str(entry.get("label") or "").split())[:MAX_THEME_LABEL_CHARS] or THEME_LABELS[cat]
+        try:
+            count = int(entry.get("mention_count") or 0)
+        except (TypeError, ValueError):
+            continue
+        if count <= 0:
+            continue
+        raw_quote = entry.get("quote")
+        quote = str(raw_quote)[:MAX_THEME_QUOTE_CHARS] if isinstance(raw_quote, str) and raw_quote else None
+        out.append(
+            SkuFeedbackTheme(
+                category=cat,
+                label=label,
+                sentiment=sentiment,
+                mention_count=count,
+                quote=quote,
+            )
+        )
+    if not out:
+        return None
+    return "ai", out
+
+
 def _ai_themes_for_sku(
     product_name: str, comments: list[dict]
 ) -> tuple[str, list[SkuFeedbackTheme]] | None:
+    capped = comments[:MAX_AI_COMMENTS_PER_SKU]
     numbered = "\n".join(
-        f"{idx}. {row['text']}" for idx, row in enumerate(comments[:80], start=1)
+        f"{idx}. {row['text']}" for idx, row in enumerate(capped, start=1)
     )
     user_prompt = f"SKU: {product_name}\n\nCOMMENTS:\n{numbered}"
     try:
@@ -391,8 +476,9 @@ def _ai_themes_for_sku(
             user_prompt,
             schema=_SKU_THEMES_SCHEMA,
             max_tokens=600,
-            small=True,
-            timeout=6.0,
+            timeout=AI_CALL_TIMEOUT_SECONDS,
+            models=(_small_model(),),
+            reasoning_effort="low",
         )
     except AiUnavailable:
         return None
@@ -405,7 +491,6 @@ def _ai_themes_for_sku(
     if not isinstance(raw_themes, list):
         return None
 
-    capped = comments[:80]
     by_cat: dict[str, SkuFeedbackTheme] = {}
     for entry in raw_themes:
         if not isinstance(entry, dict):
@@ -530,7 +615,11 @@ def _compute_scorecard_sync(
             cache_state=cache_state,
         ),
         deepcopy_result=False,
-        should_cache=lambda _: not cache_state["ai_failed"],
+        ttl=lambda _: (
+            DEGRADED_REPORT_CACHE_TTL_SECONDS
+            if cache_state["ai_failed"]
+            else REPORT_CACHE_TTL_SECONDS
+        ),
     )
 
 
@@ -762,36 +851,6 @@ def _compute_scorecard_uncached(
             end_date=end_d.isoformat() if end_d else None,
         )
 
-    # Collect BA names from both filed recaps and booked AmbassadorEvents.
-    booked_by_event: dict[int, list[str]] = {}
-    for eid, first, last in AmbassadorEvent.objects.filter(
-        event_id__in=event_ids
-    ).values_list(
-        "event_id", "ambassador__user__first_name", "ambassador__user__last_name"
-    ):
-        name = _full_name(first, last)
-        if name:
-            booked_by_event.setdefault(int(eid), []).append(name)
-
-    recap_ba_names: dict[str, tuple[list[str], set[str]]] = {}
-    for key, rmeta in recaps.items():
-        first, last, external = recap_ba_raw.get(key, ("", "", ""))
-        names_set: set[str] = set()
-        for nm in (
-            _full_name(first, last),
-            external.strip(),
-            *booked_by_event.get(rmeta["event_id"], []),
-        ):
-            if nm:
-                names_set.add(nm)
-        tokens: set[str] = set()
-        for nm in names_set:
-            for part in nm.split():
-                if len(part) >= 2:
-                    tokens.add(part.casefold())
-        ordered = sorted(names_set, key=len, reverse=True)
-        recap_ba_names[key] = (ordered, tokens)
-
     # Structured product samples per (recap_key, product_id).
     recap_sku_samples: dict[str, dict[int, int]] = {}
     if custom_ids:
@@ -821,7 +880,8 @@ def _compute_scorecard_uncached(
     recap_sold_total: dict[str, int] = {}
     recap_sample_base: dict[str, int] = {}
     recap_first_time: dict[str, tuple[int, int]] = {}  # (first_time, base)
-    raw_comments: list[tuple[str, str, str]] = []  # (recap_key, event_date, text)
+    staged_custom_comments: list[tuple[int, str]] = []
+    staged_legacy_comments: list[tuple[int, tuple[str | None, ...]]] = []
 
     if custom_ids:
         confirmed = _confirmed_metrics_for(tenant_id)
@@ -852,18 +912,18 @@ def _compute_scorecard_uncached(
         wanted_fids = set(kpi_tagged_by_fid) | set(sold_sku_name_by_fid) | comment_fids
         kpi_pairs_by_recap: dict[int, list[tuple[str | None, str | None]]] = {}
         sold_pairs_by_recap: dict[int, list[tuple[str | None, str | None]]] = {}
-        staged_comment_rows: list[tuple[int, str | None]] = []
 
         if wanted_fids:
-            for rid, fid, val in (
+            # Avoid SQL `.order_by("id")` so PostgreSQL always uses B-tree index
+            # scans on `custom_recap_id` instead of scanning `recaps_customfieldvalue_pkey`.
+            cfv_rows = list(
                 CustomFieldValue.objects.filter(
                     custom_recap_id__in=custom_ids,
                     custom_field_id__in=list(wanted_fids),
-                )
-                .order_by("id")
-                .values_list("custom_recap_id", "custom_field_id", "value")
-                .iterator()
-            ):
+                ).values_list("id", "custom_recap_id", "custom_field_id", "value")
+            )
+            cfv_rows.sort(key=lambda r: r[0])
+            for _cfv_id, rid, fid, val in cfv_rows:
                 rid_int = int(rid)
                 fid_int = int(fid)
                 if fid_int in kpi_tagged_by_fid:
@@ -874,8 +934,8 @@ def _compute_scorecard_uncached(
                     sold_pairs_by_recap.setdefault(rid_int, []).append(
                         (sold_sku_name_by_fid[fid_int], val)
                     )
-                if fid_int in comment_fids:
-                    staged_comment_rows.append((rid_int, val))
+                if fid_int in comment_fids and val and val.strip():
+                    staged_custom_comments.append((rid_int, val))
 
         for rid in custom_ids:
             rkey = f"C{rid}"
@@ -918,14 +978,6 @@ def _compute_scorecard_uncached(
                         ft_base,
                     )
 
-        # Custom recap comments (newest id first, matching .order_by("-id")).
-        for rid_int, val in reversed(staged_comment_rows):
-            rkey = f"C{rid_int}"
-            full_names, tokens = recap_ba_names[rkey]
-            cleaned = _scrub_quote(val, full_names, tokens)
-            if cleaned:
-                raw_comments.append((rkey, recaps[rkey]["event_date"] or "", cleaned))
-
     if legacy_ids:
         eng_by_recap: dict[int, tuple[int, int]] = {}
         for rid, total_c, ft_c in ConsumerEngagements.objects.filter(
@@ -948,24 +1000,7 @@ def _compute_scorecard_uncached(
             if rid in eng_by_recap and base > 0:
                 recap_first_time[rkey] = (ft_c, base)
 
-        for rid, quotes, stories, feedback, decline in (
-            ConsumerFeedback.objects.filter(recap_id__in=legacy_ids)
-            .order_by("-id")
-            .values_list(
-                "recap_id", "quotes", "positive_stories", "feedback", "reasons_to_decline"
-            )
-            .iterator()
-        ):
-            rkey = f"L{rid}"
-            full_names, tokens = recap_ba_names[rkey]
-            for val in (quotes, stories, feedback, decline):
-                cleaned = _scrub_quote(val, full_names, tokens)
-                if cleaned:
-                    raw_comments.append(
-                        (rkey, recaps[rkey]["event_date"] or "", cleaned)
-                    )
-
-    # Determine SKUs featured per recap and compute per-SKU metrics.
+    # Determine SKUs featured per recap BEFORE querying AmbassadorEvent / scrubbing quotes.
     recap_skus: dict[str, set[int]] = {}
     for rkey, smap in recap_sku_samples.items():
         for pid in smap:
@@ -973,6 +1008,89 @@ def _compute_scorecard_uncached(
     for rkey, smap in recap_sku_sold.items():
         for pid in smap:
             recap_skus.setdefault(rkey, set()).add(pid)
+
+    legacy_ids_with_skus = [rid for rid in legacy_ids if f"L{rid}" in recap_skus]
+    if legacy_ids_with_skus:
+        fb_rows = list(
+            ConsumerFeedback.objects.filter(recap_id__in=legacy_ids_with_skus).values_list(
+                "id",
+                "recap_id",
+                "quotes",
+                "positive_stories",
+                "feedback",
+                "reasons_to_decline",
+            )
+        )
+        fb_rows.sort(key=lambda r: r[0], reverse=True)
+        for _fb_id, rid, quotes, stories, feedback, decline in fb_rows:
+            if quotes or stories or feedback or decline:
+                staged_legacy_comments.append(
+                    (int(rid), (quotes, stories, feedback, decline))
+                )
+
+    staged_custom_comments = [
+        (rid_int, val)
+        for rid_int, val in staged_custom_comments
+        if f"C{rid_int}" in recap_skus
+    ]
+
+    # Only load AmbassadorEvent BA names for events that actually carry comments on SKU recaps.
+    comment_recap_keys: set[str] = {f"C{rid}" for rid, _ in staged_custom_comments} | {
+        f"L{rid}" for rid, _ in staged_legacy_comments
+    }
+    raw_comments: list[tuple[str, str, str]] = []  # (recap_key, event_date, text)
+
+    if comment_recap_keys:
+        comment_event_ids = {recaps[rkey]["event_id"] for rkey in comment_recap_keys}
+        booked_by_event: dict[int, list[str]] = {}
+        for eid, first, last in AmbassadorEvent.objects.filter(
+            event_id__in=comment_event_ids
+        ).values_list(
+            "event_id", "ambassador__user__first_name", "ambassador__user__last_name"
+        ):
+            name = _full_name(first, last)
+            if name:
+                booked_by_event.setdefault(int(eid), []).append(name)
+
+        recap_ba_names: dict[str, tuple[list[str], frozenset[str]]] = {}
+        for rkey in comment_recap_keys:
+            rmeta = recaps[rkey]
+            first, last, external = recap_ba_raw.get(rkey, ("", "", ""))
+            names_set: set[str] = set()
+            for nm in (
+                _full_name(first, last),
+                external.strip(),
+                *booked_by_event.get(rmeta["event_id"], []),
+            ):
+                if nm:
+                    names_set.add(nm)
+            tokens_set: set[str] = set()
+            for nm in names_set:
+                for part in nm.split():
+                    if len(part) >= 2:
+                        tokens_set.add(part.replace("\u2019", "'").casefold())
+            ordered = sorted(names_set, key=len, reverse=True)
+            recap_ba_names[rkey] = (ordered, frozenset(tokens_set))
+
+        # Custom recap comments (newest id first).
+        for rid_int, val in reversed(staged_custom_comments):
+            rkey = f"C{rid_int}"
+            full_names, tokens = recap_ba_names[rkey]
+            cleaned = _scrub_quote(val, full_names, tokens)
+            if cleaned:
+                raw_comments.append((rkey, recaps[rkey]["event_date"] or "", cleaned))
+
+        for rid_int, vals in staged_legacy_comments:
+            rkey = f"L{rid_int}"
+            full_names, tokens = recap_ba_names[rkey]
+            for val in vals:
+                if not val:
+                    continue
+                cleaned = _scrub_quote(val, full_names, tokens)
+                if cleaned:
+                    raw_comments.append(
+                        (rkey, recaps[rkey]["event_date"] or "", cleaned)
+                    )
 
     sku_stats: dict[int, dict] = {}
     for pid in target_product_ids:
@@ -1041,6 +1159,25 @@ def _compute_scorecard_uncached(
                 ret["samples"] += samples_qty
                 ret["sold"] += sold_qty
 
+    # Precompile product name matchers once (exact parity with comment_insights.names_product
+    # without repeating NFKD unicode normalization + 6 regexes per comment x product pair).
+    compiled_products: list[tuple[int, str, str, frozenset[str]]] = []
+    if raw_comments:
+        for p in all_products:
+            if not p.name:
+                continue
+            p_norm = normalise(p.name)
+            if not p_norm:
+                continue
+            compiled_products.append(
+                (
+                    p.id,
+                    f" {p_norm} ",
+                    p_norm.replace(" ", ""),
+                    frozenset(product_words(p.name, tenant_name)),
+                )
+            )
+
     # Attribute comments to SKUs (newest event first).
     raw_comments.sort(key=lambda item: item[1], reverse=True)
     seen_sku_comment: set[tuple[int, str]] = set()
@@ -1050,11 +1187,18 @@ def _compute_scorecard_uncached(
             continue
         norm_text = normalise(text)
         rmeta = recaps[rkey]
-        named_all = [
-            p.id
-            for p in all_products
-            if p.name and names_product(norm_text, p.name, tenant_name)
-        ]
+        if norm_text:
+            padded_comment = f" {norm_text} "
+            comment_words = set(norm_text.split())
+            named_all = [
+                pid
+                for pid, p_spaced, p_nospace, p_words in compiled_products
+                if p_spaced in padded_comment
+                or p_nospace in comment_words
+                or (p_words and p_words <= comment_words)
+            ]
+        else:
+            named_all = []
         if named_all:
             assigned = [pid for pid in named_all if pid in sku_stats]
             explicit_match = True
@@ -1134,11 +1278,13 @@ def _compute_scorecard_uncached(
 
     shown_pids = active_pids[:limit]
 
-    # Resolve feedbackThemes (cache -> bounded OPENAI_MODEL_SMALL -> deterministic fallback).
+    # Resolve feedbackThemes: LocMemCache -> durable Postgres TenantCommentInsight
+    # -> single-wave bounded OPENAI_MODEL_SMALL (reasoning_effort="low") -> instant deterministic fallback.
     api_key = (getattr(settings, "OPENAI_API_KEY", "") or "").strip()
     ai_flag = "1" if api_key else "0"
+    persist_db = bool(api_key) and _persist_ai_themes_enabled()
     theme_results: dict[int, tuple[str, list[SkuFeedbackTheme]]] = {}
-    ai_pending: list[tuple[int, str, list[dict], str]] = []
+    db_candidates: list[tuple[int, list[dict], str, str]] = []
 
     for pid in shown_pids:
         comments = sku_stats[pid]["comments"]
@@ -1146,42 +1292,108 @@ def _compute_scorecard_uncached(
             theme_results[pid] = ("none", [])
             continue
         digest = hashlib.sha256(
-            "\n".join(c["text"] for c in comments[:80]).encode("utf-8")
-        ).hexdigest()[:24]
-        cache_key = f"sku_scorecard_themes:v1:{ai_flag}:{tenant_id}:{pid}:{digest}"
+            "\n".join(c["text"] for c in comments[:MAX_AI_COMMENTS_PER_SKU]).encode(
+                "utf-8"
+            )
+        ).hexdigest()[:28]
+        cache_key = f"sku_scorecard_themes:v2:{ai_flag}:{tenant_id}:{pid}:{digest}"
         cached = cache.get(cache_key)
         if cached is not None:
             theme_results[pid] = cached
             continue
-        if api_key and len(comments) >= 3 and len(ai_pending) < MAX_AI_SKUS_PER_CALL:
-            ai_pending.append((pid, product_by_id[pid].name or "", comments, cache_key))
+        if api_key and len(comments) >= 3:
+            source_hash = f"v2:{pid}:{digest}"
+            db_candidates.append((pid, comments, cache_key, source_hash))
+        else:
+            det = _deterministic_themes(comments)
+            cache.set(cache_key, det, THEMES_CACHE_TTL_SECONDS)
+            theme_results[pid] = det
+
+    stored_by_hash: dict[str, object] = {}
+    if persist_db and db_candidates:
+        try:
+            stored_by_hash = dict(
+                TenantCommentInsight.objects.filter(
+                    tenant_id=tenant_id,
+                    kind=KIND_SKU_THEMES,
+                    source_hash__in=[sh for _, _, _, sh in db_candidates],
+                ).values_list("source_hash", "payload")
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("SKU scorecard DB theme lookup skipped tenant=%s", tenant_id)
+
+    ai_pending: list[tuple[int, str, list[dict], str, str]] = []
+    for pid, comments, cache_key, source_hash in db_candidates:
+        if source_hash in stored_by_hash:
+            deserialized = _deserialize_ai_themes(stored_by_hash[source_hash])
+            if deserialized is not None:
+                cache.set(cache_key, deserialized, THEMES_CACHE_TTL_SECONDS)
+                theme_results[pid] = deserialized
+                continue
+        if len(ai_pending) < MAX_AI_SKUS_PER_CALL:
+            ai_pending.append(
+                (pid, product_by_id[pid].name or "", comments, cache_key, source_hash)
+            )
         else:
             det = _deterministic_themes(comments)
             cache.set(cache_key, det, THEMES_CACHE_TTL_SECONDS)
             theme_results[pid] = det
 
     if ai_pending:
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            futures = [
-                (
+        to_persist: list[tuple[str, list[SkuFeedbackTheme]]] = []
+        pool = ThreadPoolExecutor(max_workers=max(1, len(ai_pending)))
+        try:
+            fut_map = {
+                pool.submit(_ai_themes_for_sku, pname, comments): (
                     pid,
                     comments,
                     cache_key,
-                    pool.submit(_ai_themes_for_sku, pname, comments),
+                    source_hash,
                 )
-                for pid, pname, comments, cache_key in ai_pending
-            ]
-            for pid, comments, cache_key, fut in futures:
+                for pid, pname, comments, cache_key, source_hash in ai_pending
+            }
+            done, _not_done = wait(
+                list(fut_map.keys()), timeout=AI_WALL_DEADLINE_SECONDS
+            )
+            for fut, (pid, comments, cache_key, source_hash) in fut_map.items():
                 ai_res = None
-                try:
-                    ai_res = fut.result(timeout=7.0)
-                except Exception:  # noqa: BLE001
-                    ai_res = None
+                if fut in done:
+                    try:
+                        ai_res = fut.result(timeout=0)
+                    except Exception:  # noqa: BLE001
+                        ai_res = None
                 if ai_res is None:
                     cache_state["ai_failed"] = True
-                res = ai_res if ai_res is not None else _deterministic_themes(comments)
-                cache.set(cache_key, res, THEMES_CACHE_TTL_SECONDS)
+                    res = _deterministic_themes(comments)
+                    cache.set(cache_key, res, DEGRADED_REPORT_CACHE_TTL_SECONDS)
+                else:
+                    res = ai_res
+                    cache.set(cache_key, res, THEMES_CACHE_TTL_SECONDS)
+                    if persist_db and res[0] == "ai" and res[1]:
+                        to_persist.append((source_hash, res[1]))
                 theme_results[pid] = res
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+        if persist_db and to_persist:
+            for source_hash, ai_themes in to_persist:
+                try:
+                    TenantCommentInsight.objects.update_or_create(
+                        tenant_id=tenant_id,
+                        kind=KIND_SKU_THEMES,
+                        source_hash=source_hash,
+                        defaults={
+                            "start_date": start_d,
+                            "end_date": end_d,
+                            "payload": _serialize_ai_themes(ai_themes),
+                        },
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.debug(
+                        "SKU scorecard DB theme store skipped tenant=%s hash=%s",
+                        tenant_id,
+                        source_hash,
+                    )
 
     items: list[SkuScorecardItem] = []
     for pid in shown_pids:

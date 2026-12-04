@@ -66,6 +66,12 @@ def _completion_cap(max_tokens: int) -> int:
     return max(int(max_tokens), _MIN_COMPLETION_TOKENS)
 
 
+def _supports_reasoning_effort(model_name: str) -> bool:
+    """True when the target OpenAI model accepts ``reasoning_effort``."""
+    m = (model_name or "").strip().lower()
+    return m.startswith(("gpt-5", "o1", "o3", "o4"))
+
+
 class AiUnavailable(Exception):
     """Raised when the AI text service is unconfigured or the call fails.
 
@@ -302,6 +308,7 @@ def generate_json(
     small: bool = False,
     timeout: float | None = None,
     models: Sequence[str] | None = None,
+    reasoning_effort: str | None = None,
 ) -> dict | None:
     """Generate a strict-JSON object matching ``schema`` (structured outputs).
 
@@ -358,6 +365,8 @@ def generate_json(
                 },
             },
         }
+        if reasoning_effort and _supports_reasoning_effort(model_name):
+            payload["reasoning_effort"] = reasoning_effort
         body = _post_json(
             OPENAI_CHAT_COMPLETIONS_URL,
             payload,

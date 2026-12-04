@@ -489,6 +489,20 @@ RQ_QUEUES = {
     },
 }
 
+# Size per-worker LocMemCache generously (default Django MAX_ENTRIES is 300,
+# which culls 100 entries on key 301 and evicts hot tenant report / theme
+# entries under multi-tab traffic).
+CACHES = {
+    "default": {
+        "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+        "LOCATION": "spark-default-cache",
+        "OPTIONS": {
+            "MAX_ENTRIES": env.int("CACHE_MAX_ENTRIES", default=4096),
+            "CULL_FREQUENCY": 4,
+        },
+    }
+}
+
 EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
 EMAIL_HOST = "localhost"
 EMAIL_PORT = 1025

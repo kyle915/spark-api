@@ -116,7 +116,7 @@ def cached_tenant_report(
     params: dict,
     compute_fn: Callable[[], T],
     *,
-    ttl: int = REPORT_CACHE_TTL_SECONDS,
+    ttl: int | Callable[[T], int] = REPORT_CACHE_TTL_SECONDS,
     deepcopy_result: bool = True,
     should_cache: Callable[[T], bool] | None = None,
 ) -> T:
@@ -131,9 +131,11 @@ def cached_tenant_report(
 
     result = compute_fn()
     if should_cache is None or should_cache(result):
-        try:
-            stored = copy.deepcopy(result) if deepcopy_result else result
-            cache.set(key, stored, ttl)
-        except Exception:  # noqa: BLE001
-            logger.debug("report_cache write skipped key=%s", key)
+        resolved_ttl = int(ttl(result) if callable(ttl) else ttl)
+        if resolved_ttl > 0:
+            try:
+                stored = copy.deepcopy(result) if deepcopy_result else result
+                cache.set(key, stored, resolved_ttl)
+            except Exception:  # noqa: BLE001
+                logger.debug("report_cache write skipped key=%s", key)
     return result

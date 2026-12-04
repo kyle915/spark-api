@@ -68,3 +68,33 @@ def test_generate_json_with_explicit_models_walks_flagship_chain_without_mini():
     assert calls == ["gpt-6.1-terra", "gpt-5.4", "gpt-4.1"]
     assert "gpt-5-mini" not in calls
     assert "gpt-4o-mini" not in calls
+
+
+@override_settings(OPENAI_API_KEY="test-key")
+def test_generate_json_reasoning_effort_sent_only_to_reasoning_models():
+    seen: list[dict] = []
+
+    def fake_post(url, payload, headers, timeout=30.0):
+        seen.append(payload)
+        return _reply('{"ok": true}')
+
+    with patch("utils.ai_text._post_json", side_effect=fake_post):
+        ai_text.generate_json(
+            "s",
+            "u",
+            schema={"type": "object"},
+            models=("gpt-5-mini",),
+            reasoning_effort="low",
+        )
+        ai_text.generate_json(
+            "s",
+            "u",
+            schema={"type": "object"},
+            models=("gpt-4o-mini",),
+            reasoning_effort="low",
+        )
+
+    assert seen[0]["model"] == "gpt-5-mini"
+    assert seen[0]["reasoning_effort"] == "low"
+    assert seen[1]["model"] == "gpt-4o-mini"
+    assert "reasoning_effort" not in seen[1]

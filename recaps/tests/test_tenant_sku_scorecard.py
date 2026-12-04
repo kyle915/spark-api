@@ -1013,3 +1013,81 @@ class TestTenantSkuScorecard(AmbassadorsGraphQLTestCase):
         assert items["Watermelon 10mg 4-Pack"]["topRetailers"][0]["retailerName"] == "Lol Liquor"
         # "Total Ofallon" canonicalizes to "Total Wine & More"
         assert items["Tropical Punch"]["topRetailers"][0]["retailerName"] == "Total Wine & More"
+
+    @pytest.mark.asyncio
+    async def test_persists_ai_themes_in_postgres_across_cold_containers(
+        self, settings, monkeypatch
+    ):
+        def _seed_comments():
+            wf = self._retailer("Whole Foods")
+            _ev, rec = self._make_event_and_custom_recap(
+                retailer=wf, state=self.tx_state, day_offset=1
+            )
+            recap_models.CustomRecapProductSample.objects.create(
+                custom_recap=rec, product=self.tropical, quantity=40, created_by=self.sys
+            )
+            self._add_cfv(rec, self.f_sold_tropical, "12")
+            for quote in (
+                "Tropical Punch flavor is crisp and super refreshing!",
+                "Loved the Tropical Punch can artwork on shelf.",
+                "Great value on Tropical Punch 4-pack, bought two.",
+            ):
+                self._add_cfv(rec, self.f_feedback, quote)
+
+        await sync_to_async(_seed_comments)()
+
+        settings.OPENAI_API_KEY = "test-key"
+        settings.SKU_SCORECARD_PERSIST_AI_THEMES = True
+        calls: list[dict] = []
+
+        def fake_post(url, payload, headers, timeout):
+            calls.append(payload)
+            return _completion(
+                {
+                    "themes": [
+                        {
+                            "category": "taste",
+                            "label": "Crisp tropical flavor",
+                            "sentiment": "positive",
+                            "comments": [1, 2],
+                            "quote": 1,
+                        },
+                        {
+                            "category": "appeal",
+                            "label": "Strong repeat purchase",
+                            "sentiment": "positive",
+                            "comments": [3],
+                            "quote": 3,
+                        },
+                    ]
+                }
+            )
+
+        monkeypatch.setattr("utils.ai_text._post_json", fake_post)
+
+        res1 = await self._execute_query_authenticated(
+            SKU_SCORECARD_QUERY,
+            {"tenantId": str(self.tenant.id), "startDate": self.start, "endDate": self.end},
+            self.client_user,
+            self.endpoint,
+        )
+        assert res1.errors is None, res1.errors
+        assert len(calls) == 1
+        assert calls[0]["model"] == "gpt-5-mini"
+        assert calls[0]["reasoning_effort"] == "low"
+        assert res1.data["tenantSkuScorecard"]["items"][0]["themesSource"] == "ai"
+
+        # Simulate a brand-new Cloud Run container instance with an empty LocMemCache.
+        cache.clear()
+
+        res2 = await self._execute_query_authenticated(
+            SKU_SCORECARD_QUERY,
+            {"tenantId": str(self.tenant.id), "startDate": self.start, "endDate": self.end},
+            self.client_user,
+            self.endpoint,
+        )
+        assert res2.errors is None, res2.errors
+        assert len(calls) == 1  # Zero additional OpenAI calls on cold container!
+        item2 = res2.data["tenantSkuScorecard"]["items"][0]
+        assert item2["themesSource"] == "ai"
+        assert item2["feedbackThemes"][0]["label"] == "Crisp tropical flavor"
