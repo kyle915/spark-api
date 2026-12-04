@@ -33,29 +33,35 @@ SELECT
       COALESCE(SUM(CASE WHEN approved THEN 1 ELSE 0 END), 0),
       COALESCE(SUM(CASE WHEN archived_at IS NULL THEN 1 ELSE 0 END), 0),
       COALESCE(SUM(CASE WHEN exclude_from_aggregates THEN 1 ELSE 0 END), 0),
+      COALESCE(SUM(COALESCE(retailer_id, 0)), 0),
+      COALESCE(SUM(COALESCE(state_id, 0)), 0),
+      COALESCE(SUM(COALESCE(location_id, 0)), 0),
+      COALESCE(SUM(LENGTH(store_number)), 0),
       COALESCE(MAX(id), 0),
-      COALESCE(EXTRACT(EPOCH FROM MAX(updated_at))::bigint, 0)
+      COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0)
    ) FROM recaps_customrecap WHERE tenant_id = %s),
   (SELECT CONCAT_WS(':',
       COUNT(*),
       COALESCE(SUM(CASE WHEN r.approved THEN 1 ELSE 0 END), 0),
       COALESCE(SUM(CASE WHEN r.archived_at IS NULL THEN 1 ELSE 0 END), 0),
+      COALESCE(SUM(COALESCE(r.retailer_id, 0)), 0),
+      COALESCE(SUM(COALESCE(r.state_id, 0)), 0),
       COALESCE(MAX(r.id), 0),
-      COALESCE(EXTRACT(EPOCH FROM MAX(r.updated_at))::bigint, 0)
+      COALESCE((EXTRACT(EPOCH FROM MAX(r.updated_at)) * 1000000)::bigint, 0)
    ) FROM recaps_recap r
      INNER JOIN events_event e ON e.id = r.event_id
      WHERE e.tenant_id = %s),
   (SELECT CONCAT_WS(':',
       COUNT(*),
       COALESCE(SUM(CASE WHEN exclude_from_dashboard THEN 1 ELSE 0 END), 0),
-      COALESCE(EXTRACT(EPOCH FROM MAX(date))::bigint, 0),
-      COALESCE(EXTRACT(EPOCH FROM MAX(updated_at))::bigint, 0)
+      COALESCE((EXTRACT(EPOCH FROM MAX(date)) * 1000000)::bigint, 0),
+      COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0)
    ) FROM events_event WHERE tenant_id = %s),
   (SELECT COUNT(*) FROM events_request WHERE tenant_id = %s AND deleted_at IS NOT NULL),
   (SELECT CONCAT_WS(':',
       COUNT(*),
       COALESCE(MAX(id), 0),
-      COALESCE(EXTRACT(EPOCH FROM MAX(updated_at))::bigint, 0)
+      COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0)
    ) FROM events_retaileralias WHERE tenant_id = %s AND status = 'accepted')
 """
 

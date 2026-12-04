@@ -1747,6 +1747,10 @@ def run(
     partial = bool(more)
 
     with_changes = sum(1 for r in rows if r["changes"])
+    if written:
+        from recaps.report_cache import bump_tenant_report_cache
+
+        bump_tenant_report_cache(tenant.id)
     return {
         "ok": True,
         "tenant": {"id": tenant.id, "slug": getattr(tenant, "slug", "")},
