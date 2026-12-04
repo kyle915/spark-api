@@ -848,27 +848,38 @@ def _short_date(iso: str) -> str:
 
 
 def _embed_photos(photos: list[dict]) -> list[tuple[dict, str]]:
-    """Download, downscale and inline each photo. One that cannot be fetched
-    is left out rather than failing the PDF."""
+    """Download, downscale and inline each photo concurrently via worker pool.
+    One that cannot be fetched is left out rather than failing the PDF."""
+    import concurrent.futures as _cf
     from recaps.heic_conversion import display_blob_name, is_heic_blob
     from recaps.pdf import bytes_to_data_uri, downscale_image_bytes
     from recaps.photo_picks import _stored_path
     from utils.gcs import download_blob_bytes, extract_blob_name_from_url
 
-    out: list[tuple[dict, str]] = []
-    for photo in photos[:MAX_PHOTOS]:
+    sliced = list(photos[:MAX_PHOTOS])
+    if not sliced:
+        return []
+
+    def _fetch_one(photo: dict) -> tuple[dict, str] | None:
         blob = extract_blob_name_from_url(_stored_path(photo["_file"])) or ""
         if not blob:
-            continue
+            return None
         try:
             data = download_blob_bytes(display_blob_name(blob) if is_heic_blob(blob) else blob)
         except Exception:  # noqa: BLE001
             data = None
         if not data:
-            continue
-        uri = bytes_to_data_uri(downscale_image_bytes(data, max_dim=PDF_PHOTO_MAX_DIM, quality=78))
-        if uri:
-            out.append((photo, uri))
+            return None
+        uri = bytes_to_data_uri(
+            downscale_image_bytes(data, max_dim=PDF_PHOTO_MAX_DIM, quality=76)
+        )
+        return (photo, uri) if uri else None
+
+    out: list[tuple[dict, str]] = []
+    with _cf.ThreadPoolExecutor(max_workers=min(12, len(sliced))) as pool:
+        for item in pool.map(_fetch_one, sliced):
+            if item is not None:
+                out.append(item)
     return out
 
 
@@ -991,8 +1002,10 @@ def render_draft_pdf(draft: ClientRecapDraft) -> bytes:
     except Exception as exc:  # native deps missing / import-time failure
         raise ClientRecapDraftError("PDF renderer is unavailable on this server.") from exc
     try:
+        from recaps.pdf import _write_pdf_bytes
+
         css = CSS(string=_deck_css())
-        return HTML(string=document).write_pdf(stylesheets=[css])
+        return _write_pdf_bytes(HTML(string=document), [css])
     except Exception as exc:  # noqa: BLE001
         raise ClientRecapDraftError("The PDF could not be made.") from exc
 

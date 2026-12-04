@@ -57,11 +57,12 @@ from utils.gcs import (
 from utils.onesignal import OneSignalError, one_signal_client
 from utils.cloud_tasks import enqueue, enqueue_or_background
 from recaps.pdf import (
+    _PAPERWORK_IMAGE_RE,
     build_recap_pdf,
     build_campaign_report_pdf,
+    prepare_pdf_photo,
     should_embed_recap_file,
     is_image_bytes,
-    downscale_image_bytes,
     IMAGE_EXTENSIONS,
 )
 from recaps.excel import build_recaps_xlsx
@@ -5034,20 +5035,20 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 data = download_blob_bytes(blob_name)
             except Exception:
                 return None
-            if not data:
+            if not data or not is_image_bytes(data):
                 return None
-            # Last-resort content sniff for files where the extension
-            # lies (BAs renaming a .heic to .jpg etc).
-            if not is_image_bytes(data):
+            cat_name = (
+                recap_file.file_recap_category.name
+                if recap_file.file_recap_category
+                else "Uncategorized"
+            )
+            prepared = prepare_pdf_photo(data, crop_for_gallery=False)
+            if not prepared:
                 return None
             return {
+                **prepared,
                 "name": recap_file.name,
-                "bytes": data,
-                "category": (
-                    recap_file.file_recap_category.name
-                    if recap_file.file_recap_category
-                    else "Uncategorized"
-                ),
+                "category": cat_name,
             }
 
         image_entries = []
@@ -5119,6 +5120,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         recap_ids: list,
         title: str | None,
         subtitle: str | None,
+        include_internal_notes: bool = False,
     ) -> tuple:
         """Shared core for both `generate_campaign_report_pdf` (which
         uploads to GCS and returns a URL) and `email_campaign_report`
@@ -5178,14 +5180,20 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                         "event",
                         "event__tenant",
                         "event__event_type",
+                        "event__request",
+                        "event__request__retailer",
+                        "event__location__state",
                         "event__retailer",
+                        "event__retailer__location__state",
                         "event__state",
                         "job",
                         "retailer",
+                        "retailer__location__state",
                         "ambassador",
                         "ambassador__user",
                     )
                     .prefetch_related(
+                        "event__tenant__themes",
                         Prefetch(
                             "recap_files",
                             queryset=models.RecapFile.objects.select_related(
@@ -5215,20 +5223,51 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
 
             custom_by_id: dict[int, object] = {}
             if custom_pks:
-                custom_by_id = {
-                    r.id: r
-                    for r in models.CustomRecap.objects.select_related(
+                custom_rows = list(
+                    models.CustomRecap.objects.select_related(
                         "event",
                         "event__tenant",
+                        "event__event_type",
+                        "event__request",
+                        "event__request__retailer",
+                        "event__location__state",
                         "event__retailer",
+                        "event__retailer__location__state",
                         "event__state",
+                        "job",
+                        "retailer",
+                        "retailer__location__state",
+                        "location",
+                        "state",
+                        "tenant",
+                        "ambassador",
+                        "ambassador__user",
+                        "custom_recap_template",
+                        "co_activation_parent",
+                        "co_activation_parent__retailer",
+                        "co_activation_parent__location",
                     )
                     .prefetch_related(
+                        "event__tenant__themes",
+                        "custom_recap_template__custom_field",
                         Prefetch(
                             "custom_recap_files",
                             queryset=models.CustomRecapFile.objects.select_related(
                                 "file_type",
                                 "file_recap_category",
+                            ),
+                        ),
+                        Prefetch(
+                            "custom_recap_product_sample",
+                            queryset=models.CustomRecapProductSample.objects.select_related(
+                                "product"
+                            ),
+                        ),
+                        Prefetch(
+                            "custom_recap_sale_performance",
+                            queryset=models.CustomRecapSalePerformance.objects.select_related(
+                                "product",
+                                "type_of_good",
                             ),
                         ),
                         Prefetch(
@@ -5240,7 +5279,28 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                         ),
                     )
                     .filter(id__in=custom_pks)
+                )
+                # Batch-preload confirmed metric mappings across all custom recaps
+                # in a single SQL query (eliminates 1 query per recap in _metric_pairs).
+                from recaps import metric_mapping
+
+                all_field_ids = {
+                    cfv.custom_field_id
+                    for r in custom_rows
+                    for cfv in r.custom_field_value.all()
+                    if getattr(cfv, "custom_field_id", None) is not None
                 }
+                confirmed_map = (
+                    metric_mapping.confirmed_metrics(field_ids=all_field_ids)
+                    if all_field_ids
+                    else {}
+                )
+                for r in custom_rows:
+                    vals = list(r.custom_field_value.all())
+                    r._spark_metric_pairs = (
+                        metric_mapping.tagged_pairs(vals, confirmed_map) if vals else []
+                    )
+                custom_by_id = {r.id: r for r in custom_rows}
 
             ordered: list[tuple[str, object]] = []
             for (k, pk) in decoded:
@@ -5281,6 +5341,10 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         if not ordered:
             raise GraphQLError("None of the supplied recap ids were found.")
 
+        effective_include_internal = (
+            bool(include_internal_notes) if scope == EXPORT_SCOPE_ADMIN else False
+        )
+
         # Everything below reads recap relations (files, file_type,
         # consumer_engagements, event__tenant) and renders the PDF. ALL of
         # it must run in a sync thread: a single missed prefetch (e.g.
@@ -5292,14 +5356,14 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         def render_campaign_pdf():
             recaps = [obj for (_k, obj) in ordered]
 
-            # Campaign reports bundle N recaps × M files each. Build one flat
-            # candidate list (recap_idx, file, blob), fetch them all in
-            # parallel, then re-bucket. Branch the file relation by recap
-            # type: legacy uses recap_files/.file, custom uses
-            # custom_recap_files/.url.
+            # Campaign reports bundle N recaps × M files each. Deduplicate
+            # unique (blob_name, crop_mode) downloads so identical GCS objects
+            # shared across recaps are fetched & JPEG-encoded once, in parallel.
             import concurrent.futures as _cf
 
-            candidates: list[tuple[int, object, str]] = []
+            refs: list[tuple[int, str | None, str, tuple[str, bool]]] = []
+            unique_jobs: list[tuple[str, bool]] = []
+            seen_jobs: set[tuple[str, bool]] = set()
             for idx, (kind, recap) in enumerate(ordered):
                 files = (
                     recap.custom_recap_files.all()
@@ -5313,41 +5377,51 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                     blob_name = extract_blob_name_from_url(str(raw_url))
                     if not blob_name:
                         continue
-                    candidates.append((idx, rf, blob_name))
+                    cat = getattr(rf, "file_recap_category", None)
+                    cat_name = cat.name if cat else "Uncategorized"
+                    is_paperwork = bool(_PAPERWORK_IMAGE_RE.search(cat_name))
+                    if not effective_include_internal and is_paperwork:
+                        continue
+                    crop_mode = bool(kind == "CustomRecap" and not is_paperwork)
+                    job_key = (blob_name, crop_mode)
+                    refs.append((idx, getattr(rf, "name", None), cat_name, job_key))
+                    if job_key not in seen_jobs:
+                        seen_jobs.add(job_key)
+                        unique_jobs.append(job_key)
 
-            def _fetch(item):
-                idx, rf, blob_name = item
+            def _fetch_job(job_key: tuple[str, bool]):
+                blob_name, crop_mode = job_key
                 try:
                     data = download_blob_bytes(blob_name)
                 except Exception:
-                    return None
+                    return (job_key, None)
                 if not data or not is_image_bytes(data):
-                    return None
-                # Shrink full-res phone photos before they're base64-embedded
-                # into the WeasyPrint doc — a campaign report bundles many
-                # recaps × photos, and full-res bytes OOM/timeout the render
-                # (the "Failed to fetch" client saw). Best-effort: keeps the
-                # original on failure.
-                data = downscale_image_bytes(data)
-                cat = getattr(rf, "file_recap_category", None)
+                    return (job_key, None)
                 return (
-                    idx,
-                    {
-                        "name": getattr(rf, "name", None),
-                        "bytes": data,
-                        "category": cat.name if cat else "Uncategorized",
-                    },
+                    job_key,
+                    prepare_pdf_photo(data, crop_for_gallery=crop_mode),
                 )
+
+            prepared_by_job: dict[tuple[str, bool], dict] = {}
+            if unique_jobs:
+                with _cf.ThreadPoolExecutor(max_workers=16) as pool:
+                    for job_key, prep in pool.map(_fetch_job, unique_jobs):
+                        if prep is not None:
+                            prepared_by_job[job_key] = prep
 
             per_recap: dict[int, list[dict]] = {
                 i: [] for i in range(len(ordered))
             }
-            if candidates:
-                with _cf.ThreadPoolExecutor(max_workers=16) as pool:
-                    for result in pool.map(_fetch, candidates):
-                        if result is not None:
-                            idx, entry = result
-                            per_recap[idx].append(entry)
+            for idx, rf_name, cat_name, job_key in refs:
+                prep = prepared_by_job.get(job_key)
+                if prep is not None:
+                    per_recap[idx].append(
+                        {
+                            **prep,
+                            "name": rf_name,
+                            "category": cat_name,
+                        }
+                    )
 
             recaps_with_images: list = []
             total_consumers = 0
@@ -5367,15 +5441,25 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                             any_consumer_data = True
                         break  # only the first row
 
-            # Title / subtitle defaults
-            resolved_title = (title or "").strip() or "Campaign Report"
+            # Title / subtitle defaults — compute after event_meta if caller left
+            # title blank so single-brand reports read "<Brand> — Campaign Report"
+            # instead of a generic "Campaign Report" h1.
             first_event = getattr(recaps[0], "event", None)
             tenant = (
-                getattr(first_event, "tenant", None) if first_event else None
+                getattr(first_event, "tenant", None)
+                if first_event
+                else getattr(recaps[0], "tenant", None)
             )
-            tenant_name = getattr(tenant, "name", None) or ""
-            resolved_subtitle = (subtitle or "").strip() or (
-                tenant_name or "Sampling Campaign"
+            tenant_name = (getattr(tenant, "name", None) or "").strip()
+            caller_title = (title or "").strip()
+            caller_subtitle = (subtitle or "").strip()
+            resolved_title = caller_title or (
+                f"{tenant_name} — Campaign Report" if tenant_name else "Campaign Report"
+            )
+            resolved_subtitle = caller_subtitle or (
+                f"{tenant_name} · Field Activation Report"
+                if tenant_name and not caller_title
+                else (tenant_name or "Campaign Report")
             )
 
             # ─── Event metadata block for the email body ─────────────────
@@ -5508,6 +5592,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 title=resolved_title,
                 subtitle=resolved_subtitle,
                 recaps_with_images=recaps_with_images,
+                include_internal_notes=effective_include_internal,
             )
 
             return (
@@ -5550,6 +5635,9 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             recap_ids=self.input.recap_ids or [],
             title=self.input.title,
             subtitle=self.input.subtitle,
+            include_internal_notes=bool(
+                getattr(self.input, "include_internal_notes", False)
+            ),
         )
 
         # The object is served from a public URL, so the name must not be
@@ -5687,14 +5775,21 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                     return None
                 if not data or not is_image_bytes(data):
                     return None
+                cat_name = (
+                    crf.file_recap_category.name
+                    if crf.file_recap_category
+                    else "Uncategorized"
+                )
+                is_paperwork = bool(_PAPERWORK_IMAGE_RE.search(cat_name))
+                prepared = prepare_pdf_photo(
+                    data, crop_for_gallery=not is_paperwork
+                )
+                if not prepared:
+                    return None
                 return {
+                    **prepared,
                     "name": crf.name,
-                    "bytes": data,
-                    "category": (
-                        crf.file_recap_category.name
-                        if crf.file_recap_category
-                        else "Uncategorized"
-                    ),
+                    "category": cat_name,
                 }
 
             image_entries: list[dict] = []
@@ -7283,6 +7378,9 @@ class RecapMutations:
                 recap_ids=input.recap_ids,
                 title=input.title,
                 subtitle=input.subtitle,
+                include_internal_notes=bool(
+                    getattr(input, "include_internal_notes", False)
+                ),
             )
 
             from django.utils import timezone as django_timezone

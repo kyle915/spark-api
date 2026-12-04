@@ -293,10 +293,25 @@ def _event_retailer(recap):
 
 def _recap_city(recap):
     location = getattr(recap, "location", None)
+    if location is not None:
+        return location
     host = _co_activation_host(recap)
-    if location is None and host is not None:
-        return getattr(host, "location", None)
-    return location
+    if host is not None:
+        host_loc = getattr(host, "location", None)
+        if host_loc is not None:
+            return host_loc
+    event = getattr(recap, "event", None)
+    if event is not None:
+        ev_loc = getattr(event, "location", None)
+        if ev_loc is not None:
+            return ev_loc
+        ev_ret = getattr(event, "retailer", None)
+        if ev_ret is not None and getattr(ev_ret, "location", None) is not None:
+            return ev_ret.location
+    ret = getattr(recap, "retailer", None)
+    if ret is not None and getattr(ret, "location", None) is not None:
+        return ret.location
+    return None
 
 
 def _co_activation_label(recap) -> str:
@@ -400,12 +415,47 @@ def _drop_off_value(field_name: str | None, raw) -> list[DropOffLocation] | None
     ]
 
 
-def _custom_field_sections(recap) -> dict[str, list[tuple[str, object]]]:
+_INTERNAL_OPS_FIELD_RE = re.compile(
+    r"(?:anything\s+you(?:'d|\u2019d|\s+would)?\s+(?:improve|change|do\s+differently)|"
+    r"what\s+would\s+you\s+(?:improve|change|do\s+differently)|"
+    r"\bdo\s+differently\b|"
+    r"areas?\s+for\s+improvement|"
+    r"internal\s+(?:notes?|feedback|comments?|only)|"
+    r"ops\s+(?:notes?|feedback)|"
+    r"was\s+corp(?:orate|o)?\s+card\s+used|"
+    r"\bcorpo(?:rate)?\s+card\b)",
+    re.IGNORECASE,
+)
+_REDUNDANT_EVENT_NAME_FIELD_RE = re.compile(
+    r"^\s*(?:event|brand|client|program)\s+name\s*$",
+    re.IGNORECASE,
+)
+_BARE_ENGAGEMENT_ECHO_FIELD_RE = re.compile(
+    r"^\s*how\s+many\s+(?:total\s+)?(?:consumers?|people|attendees?|guests?)\s+"
+    r"(?:did\s+you\s+(?:interact|engage|speak|talk)\s+with|were\s+(?:sampled|engaged))\??\s*$",
+    re.IGNORECASE,
+)
+
+
+def is_internal_ops_field(field_name: str | None) -> bool:
+    return bool(_INTERNAL_OPS_FIELD_RE.search(field_name or ""))
+
+
+def _custom_field_sections(
+    recap,
+    *,
+    client_safe: bool = False,
+    headline_numbers: set[int] | None = None,
+    redundant_names: set[str] | None = None,
+) -> dict[str, list[tuple[str, object]]]:
     """Answered custom fields by section; a section with no answers is absent.
 
     Drop-off Locations answers stay structured (a list of stops) so the
-    renderer can print one row per stop."""
+    renderer can print one row per stop. When ``client_safe=True``, internal
+    ops/retro prompts and exact header/metric echoes are omitted."""
     sections: dict[str, list[tuple[str, object]]] = {}
+    known_names = {n.strip().lower() for n in (redundant_names or set()) if n and n.strip()}
+    known_counts = headline_numbers or set()
     for custom_field_value in _related_items(recap, "custom_field_value"):
         if _is_blank_answer(custom_field_value.value):
             continue
@@ -413,12 +463,24 @@ def _custom_field_sections(recap) -> dict[str, list[tuple[str, object]]]:
         recap_section = getattr(custom_field, "recap_section", None)
         section_name = getattr(recap_section, "name", None) or "Custom Fields"
         field_name = getattr(custom_field, "name", None) or "Custom field"
+        if client_safe and is_internal_ops_field(field_name):
+            continue
         stops = _drop_off_value(field_name, custom_field_value.value)
         if stops is not None:
             if stops:
                 sections.setdefault(section_name, []).append((field_name, stops))
             continue
         raw = custom_field_value.value
+        if client_safe:
+            raw_str = str(raw).strip()
+            if _REDUNDANT_EVENT_NAME_FIELD_RE.match(field_name) and raw_str.lower() in known_names:
+                continue
+            if known_counts and _BARE_ENGAGEMENT_ECHO_FIELD_RE.match(field_name):
+                m_num = _PLAIN_NUMBER_RE.match(raw_str)
+                if m_num and not m_num.group(2):
+                    val_int = int(m_num.group(1).replace(",", ""))
+                    if val_int in known_counts:
+                        continue
         if is_products_sampled_field(field_name):
             raw = _sku_names_only(raw)
         elif is_ba_name_field(field_name):
@@ -533,18 +595,37 @@ def _convert_heic_to_jpeg_bytes(image_bytes: bytes) -> bytes | None:
         return None
 
 
+def _compute_dhash(im: Image.Image) -> int | None:
+    """Fast 64-bit horizontal gradient hash for real photos (skips tiny test fixtures)."""
+    w, h = im.size
+    if w < 16 or h < 16:
+        return None
+    small = im.convert("L").resize((9, 8), Image.BILINEAR)
+    pixels = list(small.getdata())
+    bits = 0
+    for row in range(8):
+        offset = row * 9
+        for col in range(8):
+            bits = (bits << 1) | (1 if pixels[offset + col] > pixels[offset + col + 1] else 0)
+    return bits
+
+
+def _dhash_distance(a: int | None, b: int | None) -> int:
+    if a is None or b is None:
+        return 64
+    return (a ^ b).bit_count()
+
+
 def downscale_image_bytes(
-    data: bytes, *, max_dim: int = 1400, quality: int = 80
+    data: bytes, *, max_dim: int = 960, quality: int = 75
 ) -> bytes:
     """Shrink a photo for PDF embedding: cap the longest side to ``max_dim``
-    and re-encode JPEG.
+    and re-encode progressive JPEG.
 
     Full-res phone photos are multi-MB / ~3000-4000px; embedded at that size a
     multi-recap campaign report (up to 50 recaps × several photos each) balloons
-    the WeasyPrint document past the container's memory + request timeout — the
-    request dies mid-render and the client sees a bare "Failed to fetch". A
-    report page shows each photo at a few hundred px, so 1400px @ q80 is
-    visually identical while ~10-20× smaller.
+    the WeasyPrint document past email attachment limits and container memory.
+    960px @ q75 progressive JPEG is print-sharp at 200% zoom while ~15-25× smaller.
 
     Best-effort: returns the ORIGINAL bytes on ANY failure (or if re-encoding
     wouldn't shrink it), so a quirky image never drops out of the report.
@@ -552,9 +633,7 @@ def downscale_image_bytes(
     try:
         register_heif_opener()
         with Image.open(BytesIO(data)) as im:
-            # JPEG can decode straight at a reduced scale — avoids holding the
-            # full-res bitmap (a 48 MP photo is ~150 MB decoded).
-            im.draft("RGB", (max_dim, max_dim))
+            im.draft("RGB", (max_dim * 2, max_dim * 2))
             im = ImageOps.exif_transpose(im)  # honor rotation before resize
             longest = max(im.size)
             if longest > max_dim:
@@ -568,12 +647,123 @@ def downscale_image_bytes(
                 )
             out = BytesIO()
             im.convert("RGB").save(
-                out, format="JPEG", quality=quality, optimize=True
+                out,
+                format="JPEG",
+                quality=quality,
+                optimize=True,
+                progressive=True,
             )
             result = out.getvalue()
             return result if result and len(result) < len(data) else data
     except Exception:
         return data
+
+
+def prepare_pdf_photo(
+    data: bytes,
+    *,
+    crop_for_gallery: bool = False,
+    max_dim: int = 960,
+    quality: int = 75,
+) -> dict | None:
+    """Single-pass photo decode, perceptual hash, optional aspect-aware crop,
+    and progressive JPEG encode so worker pools never re-encode twice."""
+    import hashlib
+
+    if not data:
+        return None
+    raw_sha = hashlib.sha256(data).hexdigest()
+    try:
+        register_heif_opener()
+        with Image.open(BytesIO(data)) as im:
+            im.draft("RGB", (max_dim * 2, max_dim * 2))
+            im = ImageOps.exif_transpose(im)
+            w, h = im.size
+            dhash = _compute_dhash(im)
+            is_real_photo = w >= 32 and h >= 32
+            orientation = "portrait" if (is_real_photo and h > w * 1.06) else "landscape"
+
+            work = im
+            if crop_for_gallery and is_real_photo:
+                if orientation == "portrait":
+                    # Native 3:4 portrait frame; slight upward bias preserves faces.
+                    target_w = min(w, 540)
+                    target_h = max(1, int(round(target_w * 4.0 / 3.0)))
+                    if target_h > h:
+                        target_h = min(h, 720)
+                        target_w = max(1, int(round(target_h * 3.0 / 4.0)))
+                    work = ImageOps.fit(
+                        im,
+                        (target_w, target_h),
+                        method=Image.LANCZOS,
+                        centering=(0.5, 0.44),
+                    )
+                else:
+                    # Native 4:3 landscape frame; eliminates gray letterboxing bars.
+                    target_w = min(w, 900)
+                    target_h = max(1, int(round(target_w * 3.0 / 4.0)))
+                    if target_h > h:
+                        target_h = min(h, 675)
+                        target_w = max(1, int(round(target_h * 4.0 / 3.0)))
+                    work = ImageOps.fit(
+                        im,
+                        (target_w, target_h),
+                        method=Image.LANCZOS,
+                        centering=(0.5, 0.48),
+                    )
+            else:
+                longest = max(w, h)
+                if longest > max_dim:
+                    scale = max_dim / float(longest)
+                    work = im.resize(
+                        (max(1, int(w * scale)), max(1, int(h * scale))),
+                        Image.LANCZOS,
+                    )
+
+            out = BytesIO()
+            work.convert("RGB").save(
+                out,
+                format="JPEG",
+                quality=quality,
+                optimize=True,
+                progressive=True,
+            )
+            encoded = out.getvalue()
+            # Keep tiny lossless PNG/JPEG fixtures untouched when not cropping and JPEG grew.
+            if not crop_for_gallery and len(encoded) >= len(data) and detect_image_type(data) != "heic":
+                encoded = data
+            uri = bytes_to_data_uri(encoded)
+            if not uri:
+                return None
+            return {
+                "bytes": encoded,
+                "data_uri": uri,
+                "orientation": orientation,
+                "dhash": dhash,
+                "sha256": raw_sha,
+                "prepared": True,
+            }
+    except Exception:
+        uri = bytes_to_data_uri(data)
+        if not uri:
+            return None
+        return {
+            "bytes": data,
+            "data_uri": uri,
+            "orientation": "landscape",
+            "dhash": None,
+            "sha256": raw_sha,
+            "prepared": True,
+        }
+
+
+def _write_pdf_bytes(html_obj, stylesheets: list) -> bytes:
+    """Invoke WeasyPrint with image-stream deduplication/compression when supported,
+    falling back gracefully for test doubles with minimal ``write_pdf`` signatures."""
+    try:
+        return html_obj.write_pdf(stylesheets=stylesheets, optimize_images=True)
+    except TypeError:
+        return html_obj.write_pdf(stylesheets=stylesheets)
 
 
 def bytes_to_data_uri(image_bytes: bytes) -> str | None:
@@ -789,11 +979,38 @@ def format_answer_number(label: str | None, value):
     return value
 
 
-def _pdf_title(recap) -> str:
-    """Store (and city) when known, otherwise the recap name without the
-    leading date the auto-namer adds — the date is printed underneath."""
+_VERBOSE_STATE_ZIP_TAIL_RE = re.compile(
+    r",\s*[A-Za-z][A-Za-z\s.]{2,28}\s+\d{5}(?:-\d{4})?\s*$"
+)
+_VENUE_FIELD_RE = re.compile(
+    r"^\s*(?:venue|venue\s+name|location\s+name)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _venue_from_custom_fields(recap) -> str:
+    for cfv in _related_items(recap, "custom_field_value"):
+        if _is_blank_answer(cfv.value):
+            continue
+        cf = getattr(cfv, "custom_field", None)
+        fname = getattr(cf, "name", None) or ""
+        if _VENUE_FIELD_RE.match(fname):
+            val = str(cfv.value).strip()
+            if val and not re.match(r"^\d+\s", val):
+                return val
+    return ""
+
+
+def _pdf_title(recap, *, venue_hint: str | None = None) -> str:
+    """Store / venue (and city) when known, otherwise the recap name without
+    the leading date or verbose geocoded state+ZIP suffix."""
     retailer = _event_retailer(recap)
-    retailer_name = (getattr(retailer, "name", None) or "").strip()
+    retailer_name = (
+        (getattr(retailer, "name", None) if not isinstance(retailer, str) else retailer)
+        or ""
+    ).strip()
+    if not retailer_name:
+        retailer_name = (venue_hint or "").strip() or _venue_from_custom_fields(recap)
     city = _recap_city(recap)
     city_name = (getattr(city, "name", None) or "").strip()
     if retailer_name:
@@ -802,6 +1019,10 @@ def _pdf_title(recap) -> str:
         return retailer_name
     name = (getattr(recap, "name", None) or "").strip()
     stripped = _LEADING_DATE_RE.sub("", name).strip()
+    if len(stripped) > 42:
+        trimmed = _VERBOSE_STATE_ZIP_TAIL_RE.sub("", stripped).strip()
+        if trimmed:
+            stripped = trimmed
     return stripped or name or "Field recap"
 
 
@@ -847,15 +1068,42 @@ def _metric_pairs(recap) -> list[tuple[str | None, str | None]]:
     return pairs
 
 
+_SAMPLING_SIGNAL_RE = re.compile(
+    r"sampl|tast|tried|flavor|cans?\b|packs?\b|bottles?\b|cups?\b",
+    re.IGNORECASE,
+)
+
+
+def _recap_is_sampling_context(recap, pairs: list[tuple[str | None, str | None]], sold: int | None) -> bool:
+    """True when the recap tracks physical product sampling rather than pure
+    conference / booth / event attendee interactions."""
+    if sold:
+        return True
+    if _related_items(recap, "product_samples") or _related_items(
+        recap, "custom_recap_product_sample"
+    ):
+        return True
+    template = getattr(recap, "custom_recap_template", None)
+    if template is not None and bool(getattr(template, "product_samples", False)):
+        return True
+    return any(_SAMPLING_SIGNAL_RE.search(str(k or "")) for k, _ in pairs)
+
+
 def _headline_metrics(recap) -> list[tuple[str, str]]:
-    """Sampled / sold / conversion for the strip under the title. Uses the
-    same field matchers as the recap cards so the numbers agree."""
+    """Sampled (or Engaged) / sold / conversion for the strip under the title.
+    Uses the same field matchers as the recap cards so the numbers agree, while
+    labeling non-sampling conference/event activations as 'Engaged'."""
     pairs = _metric_pairs(recap)
     sampled = _consumers_sampled_from_fields(pairs) if pairs else None
     sold = _sold_units_from_fields(pairs) if pairs else None
     out: list[tuple[str, str]] = []
     if sampled:
-        out.append(("Sampled", f"{sampled:,}"))
+        primary_label = (
+            "Sampled"
+            if _recap_is_sampling_context(recap, pairs, sold)
+            else "Engaged"
+        )
+        out.append((primary_label, f"{sampled:,}"))
     else:
         try:
             engaged = int(getattr(recap, "total_engagements", None) or 0)
@@ -875,34 +1123,92 @@ _PAPERWORK_IMAGE_RE = re.compile(
     r"receipt|spend|expense|invoice|mileage|odometer|paperwork|signature",
     re.IGNORECASE,
 )
+_GENERIC_PHOTO_CATEGORY_RE = re.compile(
+    r"^\s*(?:uncategorized|photos?|pictures?|images?|"
+    r"(?:consumer\s+)?sampling\s+(?:photos?|pictures?)|"
+    r"event\s+(?:photos?|pictures?)|"
+    r"recap\s+(?:photos?|pictures?)|"
+    r"activation\s+(?:photos?|pictures?)|"
+    r"field\s+(?:photos?|pictures?))\s*$",
+    re.IGNORECASE,
+)
 
 
-def _gallery_html(items: list[dict[str, str]]) -> str:
-    return (
-        '<div class="gallery">'
-        + "".join(
-            f'<figure><img src="{item["data_uri"]}" />'
-            f'<figcaption>{safe(item["caption"])}</figcaption></figure>'
-            for item in items
+def _deduplicate_photo_items(
+    items: list[dict],
+    *,
+    seen_hashes: list[tuple[str | None, int | None]] | None = None,
+    dhash_threshold: int = 4,
+) -> list[dict]:
+    """Drop exact or near-identical camera-roll uploads while keeping 1x1 test
+    fixtures intact (dhash is None on images < 16x16)."""
+    tracker = seen_hashes if seen_hashes is not None else []
+    unique: list[dict] = []
+    for item in items:
+        sha = item.get("sha256")
+        dh = item.get("dhash")
+        is_dup = False
+        for prev_sha, prev_dh in tracker:
+            if dh is not None and prev_sha and sha == prev_sha:
+                is_dup = True
+                break
+            if dh is not None and prev_dh is not None and _dhash_distance(dh, prev_dh) <= dhash_threshold:
+                is_dup = True
+                break
+        if is_dup:
+            continue
+        tracker.append((sha, dh))
+        unique.append(item)
+    return unique
+
+
+def _figure_html(item: dict) -> str:
+    caption = (item.get("caption") or "").strip()
+    cap_html = f"<figcaption>{safe(caption)}</figcaption>" if caption else ""
+    return f'<figure><img src="{item["data_uri"]}" />{cap_html}</figure>'
+
+
+def _gallery_html(items: list[dict], *, orientation_split: bool = True) -> str:
+    if not items:
+        return ""
+    if not orientation_split:
+        return f'<div class="gallery">{"".join(_figure_html(i) for i in items)}</div>'
+    landscapes = [i for i in items if i.get("orientation") != "portrait"]
+    portraits = [i for i in items if i.get("orientation") == "portrait"]
+    blocks: list[str] = []
+    if landscapes:
+        cls = "gallery gallery-landscape"
+        if len(landscapes) == 1 and not portraits:
+            cls += " gallery-single"
+        blocks.append(f'<div class="{cls}">{"".join(_figure_html(i) for i in landscapes)}</div>')
+    if portraits:
+        blocks.append(
+            f'<div class="gallery gallery-portrait">{"".join(_figure_html(i) for i in portraits)}</div>'
         )
-        + "</div>"
-    )
+    return "".join(blocks)
 
 
 def _split_image_groups(
-    image_groups: dict[str, list[dict[str, str]]],
-) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
-    """(field photos, paperwork images), each captioned by its category."""
-    photos: list[dict[str, str]] = []
-    paperwork: list[dict[str, str]] = []
+    image_groups: dict[str, list[dict]],
+) -> tuple[list[dict], list[dict]]:
+    """(field photos, paperwork images). Suppresses generic catch-all upload
+    bucket names ('Consumer sampling pictures', 'Uncategorized') so captions
+    only print when they carry specific meaning ('Full booth setup')."""
+    photos: list[dict] = []
+    paperwork: list[dict] = []
     for category, items in image_groups.items():
-        label = _display_field_label(category)
-        if label.strip().lower() == "uncategorized":
-            label = "Photo"
-        target = paperwork if _PAPERWORK_IMAGE_RE.search(category or "") else photos
+        is_paperwork = bool(_PAPERWORK_IMAGE_RE.search(category or ""))
+        raw_cat = (category or "").strip()
+        if not is_paperwork and _GENERIC_PHOTO_CATEGORY_RE.match(raw_cat):
+            label = ""
+        else:
+            label = _display_field_label(raw_cat)
+            if label.strip().lower() == "uncategorized":
+                label = ""
+        target = paperwork if is_paperwork else photos
         for item in items:
-            target.append({"data_uri": item["data_uri"], "caption": label})
-    return photos, paperwork
+            target.append({**item, "caption": label})
+    return _deduplicate_photo_items(photos), _deduplicate_photo_items(paperwork)
 
 
 def build_recap_pdf_html(
@@ -912,6 +1218,9 @@ def build_recap_pdf_html(
     *,
     public_share: bool = False,
     invert_spark_mark: bool = False,
+    client_safe: bool = False,
+    venue_hint: str | None = None,
+    seen_campaign_hashes: list[tuple[str | None, int | None]] | None = None,
 ) -> str:
     # Image-type custom fields (e.g. "Product Purchase Receipt (Image)")
     # store a GCS blob path as their value. The resolver pre-fetches those
@@ -920,6 +1229,7 @@ def build_recap_pdf_html(
     # printing the raw path. Legacy / campaign callers don't pass this, so
     # default to an empty map (those flows have no image custom fields).
     custom_field_images = custom_field_images or {}
+    effective_client_safe = bool(client_safe or public_share)
     ambassador_user = None
     if getattr(recap, "ambassador", None) and getattr(recap.ambassador, "user", None):
         ambassador_user = recap.ambassador.user
@@ -967,7 +1277,30 @@ def build_recap_pdf_html(
 
     account_feedback = _related_items(recap, "account_feedback")
     account_entry = account_feedback[0] if account_feedback else None
-    custom_field_sections = _custom_field_sections(recap)
+
+    is_custom_recap = hasattr(recap, "custom_recap_template") or bool(
+        _related_items(recap, "custom_field_value")
+    )
+    metrics = _headline_metrics(recap) if is_custom_recap else []
+    headline_numbers: set[int] = set()
+    for _lbl, val_txt in metrics:
+        clean_num = val_txt.replace(",", "").strip()
+        if clean_num.isdigit():
+            headline_numbers.add(int(clean_num))
+    resolved_title_for_recap = (
+        _pdf_title(recap, venue_hint=venue_hint) if is_custom_recap else safe(recap.name)
+    )
+    redundant_names = {
+        _recap_brand_name(recap),
+        getattr(getattr(recap, "event", None), "name", "") or "",
+        resolved_title_for_recap,
+    }
+    custom_field_sections = _custom_field_sections(
+        recap,
+        client_safe=effective_client_safe,
+        headline_numbers=headline_numbers,
+        redundant_names=redundant_names,
+    )
 
     def _render_custom_field(field_name: str, value) -> str:
         if isinstance(value, list):
@@ -1024,23 +1357,27 @@ def build_recap_pdf_html(
             for section_name, fields in custom_field_sections.items()
         )
 
-    image_groups: dict[str, list[dict[str, str]]] = {}
+    image_groups: dict[str, list[dict]] = {}
     for image in images:
-        image_bytes = image.get("bytes") or b""
-        # Shrink full-res phone photos before base64-embedding them into the
-        # WeasyPrint doc. A single-recap PDF used to inline every photo at
-        # 3000-4000px / multi-MB, so a photo-heavy recap produced a 50MB+
-        # download (and a slow, timeout-prone render). 1400px @ q80 is visually
-        # identical on the page but ~10-20x smaller. Mirrors the campaign
-        # report path; best-effort (keeps the original if it can't shrink it).
-        data_uri = bytes_to_data_uri(downscale_image_bytes(image_bytes))
-        if not data_uri:
-            continue
         category = image.get("category") or "Uncategorized"
+        is_paperwork_cat = bool(_PAPERWORK_IMAGE_RE.search(category))
+        if image.get("prepared") and image.get("data_uri"):
+            prepared = image
+        else:
+            image_bytes = image.get("bytes") or b""
+            prepared = prepare_pdf_photo(
+                image_bytes,
+                crop_for_gallery=bool(is_custom_recap and not is_paperwork_cat),
+            )
+        if not prepared or not prepared.get("data_uri"):
+            continue
         image_groups.setdefault(category, []).append(
             {
                 "name": image.get("name") or "Image",
-                "data_uri": data_uri,
+                "data_uri": prepared["data_uri"],
+                "orientation": prepared.get("orientation", "landscape"),
+                "dhash": prepared.get("dhash"),
+                "sha256": prepared.get("sha256"),
             }
         )
 
@@ -1049,9 +1386,6 @@ def build_recap_pdf_html(
         and getattr(recap.event.tenant, "slug", None)
     ) or ""
     tenant_slug = tenant_slug.strip().lower()
-    is_custom_recap = hasattr(recap, "custom_recap_template") or bool(
-        _related_items(recap, "custom_field_value")
-    )
 
     if is_custom_recap:
         def _cell(label: str, value: str) -> str:
@@ -1067,19 +1401,27 @@ def build_recap_pdf_html(
         ]
         location = ", ".join(b for b in location_bits if b)
         address = (getattr(event_obj, "address", None) or "").strip()
-        if address and address.lower() == _pdf_title(recap).lower():
+        if address and address.lower() == resolved_title_for_recap.lower():
             address = ""  # already the page title
+        retailer_obj = _event_retailer(recap)
+        retailer_label = (
+            format_object_name(retailer_obj)
+            if retailer_obj is not None
+            else ((venue_hint or "").strip() or _venue_from_custom_fields(recap))
+        )
+        engagements_cell_val = _engagements_text(recap)
+        if client_safe and engagements_cell_val and engagements_cell_val in {v for _, v in metrics}:
+            engagements_cell_val = ""
         summary_cells = "".join(
             [
                 _cell("Event date", format_date_only(_event_date(recap))),
-                _cell("Retailer", format_object_name(_event_retailer(recap))),
+                _cell("Venue / Retailer" if not retailer_obj and retailer_label else "Retailer", retailer_label),
                 _cell("City", location),
                 _cell("Address", address),
                 _cell("Ambassador", ambassador_name),
-                _cell("Total Engagements", _engagements_text(recap)),
+                _cell("Total Engagements", engagements_cell_val),
             ]
         )
-        metrics = _headline_metrics(recap)
         headline_html = (
             '<section class="headline">'
             + "".join(
@@ -1100,6 +1442,18 @@ def build_recap_pdf_html(
     </section>
 """
     elif tenant_slug == "total-wireless":
+        tw_account_html = (
+            ""
+            if effective_client_safe
+            else f"""
+    <section class="card">
+      <h2>Account Feedback</h2>
+      <div class="stack">
+        <div><span>Do Differently</span><p>{safe(getattr(account_entry, "do_differently_feedback", None))}</p></div>
+        <div><span>Was Corporate Card Used?</span><p>{format_bool(getattr(account_entry, "was_corpo_card_used", None) if account_entry else None)}</p></div>
+      </div>
+    </section>"""
+        )
         summary_html = f"""
     <section class="card">
       <h2>Summary</h2>
@@ -1120,16 +1474,31 @@ def build_recap_pdf_html(
         <div><span>Quotes</span><p>{safe(getattr(feedback_entry, "quotes", None))}</p></div>
       </div>
     </section>
-
-    <section class="card">
-      <h2>Account Feedback</h2>
-      <div class="stack">
-        <div><span>Do Differently</span><p>{safe(getattr(account_entry, "do_differently_feedback", None))}</p></div>
-        <div><span>Was Corporate Card Used?</span><p>{format_bool(getattr(account_entry, "was_corpo_card_used", None) if account_entry else None)}</p></div>
-      </div>
-    </section>
+{tw_account_html}
 """
     else:
+        earnings_row = (
+            ""
+            if effective_client_safe
+            else f"""        <div><span>Total Earnings</span><strong>{
+        safe(getattr(recap, "total_earnings", None))
+    }</strong></div>"""
+        )
+        account_rows = (
+            f"""        <div><span>Feedback</span><p>{
+        safe(getattr(account_entry, "feedback", None))
+    }</p></div>"""
+            if effective_client_safe
+            else f"""        <div><span>Do Differently</span><p>{
+        safe(getattr(account_entry, "do_differently_feedback", None))
+    }</p></div>
+        <div><span>Feedback</span><p>{
+        safe(getattr(account_entry, "feedback", None))
+    }</p></div>
+        <div><span>Corpo Card</span><p>{
+        safe(getattr(account_entry, "corpo_card", None))
+    }</p></div>"""
+        )
         summary_html = f"""
     <section class="card">
       <h2>Summary</h2>
@@ -1162,9 +1531,7 @@ def build_recap_pdf_html(
         <div><span>Total Packs Sold</span><strong>{
         safe(getattr(recap, "total_packs_sold", None))
     }</strong></div>
-        <div><span>Total Earnings</span><strong>{
-        safe(getattr(recap, "total_earnings", None))
-    }</strong></div>
+{earnings_row}
       </div>
     </section>
 
@@ -1227,15 +1594,7 @@ def build_recap_pdf_html(
     <section class="card">
       <h2>Account Feedback</h2>
       <div class="stack">
-        <div><span>Do Differently</span><p>{
-        safe(getattr(account_entry, "do_differently_feedback", None))
-    }</p></div>
-        <div><span>Feedback</span><p>{
-        safe(getattr(account_entry, "feedback", None))
-    }</p></div>
-        <div><span>Corpo Card</span><p>{
-        safe(getattr(account_entry, "corpo_card", None))
-    }</p></div>
+{account_rows}
       </div>
     </section>
 """
@@ -1340,6 +1699,14 @@ def build_recap_pdf_html(
             )
         else:
             badge_html = ""
+    elif client_safe:
+        eyebrow_html = ""
+        subtitle = "Field recap"
+        badge_html = (
+            '<div class="badge badge-lime"><span>APPROVED</span></div>'
+            if recap.approved
+            else ""
+        )
     else:
         eyebrow_html = ""
         subtitle = "Field recap"
@@ -1359,7 +1726,7 @@ def build_recap_pdf_html(
         f'<p class="co-activation">{escape(co_activation)}</p>' if co_activation else ""
     )
     mark_src = _spark_mark_src(invert=invert_spark_mark)
-    title = _pdf_title(recap) if is_custom_recap else safe(recap.name)
+    title = resolved_title_for_recap
     long_date = _long_date(_event_date(recap)) if is_custom_recap else ""
     if long_date and not subtitle.startswith("Demo"):
         subtitle = f"{subtitle} · {long_date}"
@@ -1368,26 +1735,48 @@ def build_recap_pdf_html(
         if brand and brand != "Spark":
             eyebrow_html = f'<p class="eyebrow">{escape(brand)}</p>'
     photos, paperwork = _split_image_groups(image_groups)
+    if seen_campaign_hashes is not None and photos:
+        filtered_photos: list[dict] = []
+        for p in photos:
+            sha = p.get("sha256")
+            dh = p.get("dhash")
+            is_repeat = any(
+                (dh is not None and p_sha and sha == p_sha)
+                or (dh is not None and p_dh is not None and _dhash_distance(dh, p_dh) <= 2)
+                for p_sha, p_dh in seen_campaign_hashes
+            )
+            if not is_repeat:
+                filtered_photos.append(p)
+        if len(filtered_photos) >= min(2, len(photos)):
+            photos = filtered_photos
+        else:
+            photos = photos[: min(2, len(photos))]
+        for p in photos:
+            seen_campaign_hashes.append((p.get("sha256"), p.get("dhash")))
+    if client_safe:
+        paperwork = []
     if is_custom_recap:
-        # Photos lead: the activation first, the paperwork last.
+        # Summary + structured highlights lead on the opening half-page so
+        # short text blocks never strand on 85%-blank orphan pages after a
+        # long photo gallery; field photos flow below, receipts trail last.
         photos_html = (
             f'<section class="card photos"><h2>Photos</h2>{_gallery_html(photos)}</section>'
             if photos
             else ""
         )
         paperwork_html = (
-            f'<section class="card photos"><h2>Receipts</h2>{_gallery_html(paperwork)}</section>'
+            f'<section class="card photos"><h2>Receipts</h2>{_gallery_html(paperwork, orientation_split=False)}</section>'
             if paperwork
             else ""
         )
         if not photos and not paperwork:
-            paperwork_html = (
+            photos_html = (
                 '<section class="card"><h2>Photos</h2>'
                 '<p class="empty">No photos were attached.</p></section>'
             )
         body_html = (
-            f"{summary_html}{photos_html}{samples_sales_html}"
-            f"{custom_fields_html}{paperwork_html}"
+            f"{summary_html}{samples_sales_html}"
+            f"{custom_fields_html}{photos_html}{paperwork_html}"
         )
     else:
         body_html = f"""{summary_html}
@@ -1430,16 +1819,19 @@ def build_recap_pdf_html(
 _PDF_BASE_CSS = """
         @page {
             size: Letter;
-            margin: 0.7in;
+            margin: 0.55in 0.6in;
+            background: #ffffff;
         }
         body {
             font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
-            color: #1f2933;
-            background: #f5f6f8;
+            color: #14160f;
+            background: #ffffff;
             font-size: 11px;
+            line-height: 1.45;
+            margin: 0;
         }
         .spark-mark {
-            height: 22px;
+            height: 20px;
             width: auto;
             display: block;
             margin: 0 0 8px 0;
@@ -1449,7 +1841,7 @@ _RECAP_REFRESH_CSS = """
         .headline {
             display: flex;
             gap: 28px;
-            padding: 4px 2px 16px 2px;
+            padding: 2px 2px 14px 2px;
             break-inside: avoid;
         }
         .headline div { min-width: 90px; }
@@ -1474,11 +1866,42 @@ _RECAP_REFRESH_CSS = """
         .card.compact { break-inside: avoid; }
         h2 { break-after: avoid; }
         .stack div, .grid div, .list li, figure { break-inside: avoid; }
-        .photos .gallery img { max-height: 200px; }
+        .stack div:last-child { border-bottom: none; padding-bottom: 2px; }
+        .photos .gallery { margin-bottom: 10px; }
+        .photos .gallery:last-child { margin-bottom: 0; }
+        .photos .gallery-landscape {
+            display: grid;
+            grid-template-columns: repeat(2, 1fr);
+            gap: 10px;
+        }
+        .photos .gallery-landscape.gallery-single {
+            grid-template-columns: minmax(0, 62%);
+        }
+        .photos .gallery-portrait {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 10px;
+        }
+        .photos .gallery figure {
+            margin: 0;
+            padding: 0;
+            background: transparent;
+            border: none;
+            text-align: left;
+        }
+        .photos .gallery img {
+            width: 100%;
+            height: auto;
+            max-height: none;
+            display: block;
+            border-radius: 8px;
+            border: 1px solid #e2e4d8;
+        }
         .photos .gallery figcaption {
-            text-transform: uppercase;
-            letter-spacing: 0.1em;
-            font-size: 8px;
+            margin-top: 4px;
+            letter-spacing: 0.02em;
+            font-size: 8.5px;
+            color: #5c6154;
         }
         .stack p { font-variant-numeric: tabular-nums; }
         @page {
@@ -1536,50 +1959,34 @@ _CO_ACTIVATION_CSS = """
         }"""
 
 
-def build_recap_pdf(
-    recap,
-    images: Iterable[dict[str, bytes]],
-    custom_field_images: dict[str, bytes] | None = None,
-    *,
-    public_share: bool = False,
-) -> bytes:
-    from weasyprint import HTML, CSS
-
-    html = build_recap_pdf_html(
-        recap,
-        images,
-        custom_field_images=custom_field_images,
-        public_share=public_share,
-    )
-    accent = _recap_accent_color(recap) if public_share else _DEFAULT_PDF_ACCENT
-    theme_css = """
-        @page { background: #f6f6f2; margin: 0.65in; }
-        body { color: #14160f; background: #f6f6f2; }
+_EDITORIAL_THEME_CSS = """
+        @page { background: #ffffff; margin: 0.55in 0.6in; }
+        body { color: #14160f; background: #ffffff; }
         h1 {
-            font-size: 26px;
+            font-size: 24px;
             margin: 0 0 4px 0;
             letter-spacing: -0.03em;
             color: #14160f;
         }
         h2 {
-            font-size: 11px;
+            font-size: 10px;
             margin: 0 0 10px 0;
             text-transform: uppercase;
-            letter-spacing: 0.16em;
+            letter-spacing: 0.15em;
             color: #3f5c12;
         }
         .eyebrow {
-            margin: 0 0 6px 0;
+            margin: 0 0 5px 0;
             font-size: 11px;
-            letter-spacing: -0.02em;
+            letter-spacing: -0.01em;
             font-weight: 700;
             color: #14160f;
         }
         .eyebrow .lime { color: #3f5c12; }
         .subtitle {
             margin: 0;
-            font-size: 10px;
-            letter-spacing: 0.14em;
+            font-size: 9.5px;
+            letter-spacing: 0.13em;
             text-transform: uppercase;
             color: #5c6154;
         }
@@ -1587,15 +1994,15 @@ def build_recap_pdf(
             display: flex;
             justify-content: space-between;
             align-items: center;
-            margin-bottom: 18px;
-            padding-bottom: 14px;
+            margin-bottom: 14px;
+            padding-bottom: 12px;
             border-bottom: 1px solid #e2e4d8;
         }
         .badge {
-            padding: 6px 12px;
+            padding: 5px 11px;
             border-radius: 999px;
             font-weight: 700;
-            font-size: 9px;
+            font-size: 8.5px;
             text-transform: uppercase;
             letter-spacing: 0.12em;
             border: 1px solid #e2e4d8;
@@ -1615,25 +2022,27 @@ def build_recap_pdf(
         .card {
             background: #ffffff;
             border: 1px solid #e2e4d8;
-            border-radius: 16px;
-            padding: 14px 16px;
-            margin-bottom: 14px;
+            border-radius: 12px;
+            padding: 12px 14px;
+            margin-bottom: 11px;
         }
         .grid {
             display: grid;
-            grid-template-columns: repeat(2, 1fr);
-            gap: 10px 18px;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 8px 16px;
         }
         .grid div span {
             display: block;
             font-size: 8px;
+            text-transform: uppercase;
             color: #5c6154;
-            letter-spacing: 0.04em;
-            margin-bottom: 4px;
+            letter-spacing: 0.08em;
+            margin-bottom: 3px;
         }
         .grid div strong {
-            font-size: 13px;
+            font-size: 12px;
             color: #14160f;
+            font-variant-numeric: tabular-nums;
         }
         .list {
             margin: 0;
@@ -1649,14 +2058,14 @@ def build_recap_pdf(
             align-items: flex-start;
             flex-wrap: wrap;
             gap: 12px;
-            padding: 8px 0;
+            padding: 7px 0;
             margin-bottom: 0;
-            border-bottom: 1px solid #e2e4d8;
+            border-bottom: 1px solid #eeefe6;
         }
         .stack span {
             display: block;
             flex: 1;
-            min-width: 0;
+            min-width: 140px;
             font-size: 10px;
             color: #5c6154;
             letter-spacing: 0.01em;
@@ -1664,40 +2073,41 @@ def build_recap_pdf(
         }
         .stack p {
             margin: 0;
-            font-size: 11px;
+            font-size: 10.5px;
             color: #14160f;
-            font-weight: 600;
+            font-weight: 500;
             text-align: right;
-            max-width: 46%;
+            max-width: 56%;
+            line-height: 1.45;
         }
         .stack figure {
             margin: 4px 0 0 0;
-            background: #f3f4f6;
+            background: #fafaf7;
             border: 1px solid #e2e4d8;
-            border-radius: 10px;
-            padding: 8px;
+            border-radius: 8px;
+            padding: 6px;
             text-align: center;
-            max-width: 320px;
+            max-width: 280px;
             flex-basis: 100%;
         }
         .stack figure img {
             max-width: 100%;
-            max-height: 220px;
+            max-height: 200px;
             object-fit: contain;
             border-radius: 6px;
         }
         .stack figcaption {
-            margin-top: 6px;
-            font-size: 9px;
+            margin-top: 5px;
+            font-size: 8.5px;
             color: #5c6154;
         }
         .gallery {
             display: grid;
             grid-template-columns: repeat(2, 1fr);
-            gap: 12px;
+            gap: 10px;
         }
         .image-group {
-            margin-bottom: 14px;
+            margin-bottom: 12px;
         }
         .image-group h3 {
             margin: 0 0 8px 0;
@@ -1708,21 +2118,21 @@ def build_recap_pdf(
         }
         .gallery figure {
             margin: 0;
-            background: #f3f4f6;
+            background: #fafaf7;
             border: 1px solid #e2e4d8;
-            border-radius: 10px;
-            padding: 8px;
+            border-radius: 8px;
+            padding: 6px;
             text-align: center;
         }
         .gallery img {
             max-width: 100%;
-            max-height: 220px;
+            max-height: 210px;
             object-fit: contain;
             border-radius: 6px;
         }
         .gallery figcaption {
-            margin-top: 6px;
-            font-size: 9px;
+            margin-top: 5px;
+            font-size: 8.5px;
             color: #5c6154;
         }
         .empty {
@@ -1731,6 +2141,25 @@ def build_recap_pdf(
             font-style: italic;
         }
         """
+
+
+def build_recap_pdf(
+    recap,
+    images: Iterable[dict[str, bytes]],
+    custom_field_images: dict[str, bytes] | None = None,
+    *,
+    public_share: bool = False,
+) -> bytes:
+    from weasyprint import HTML, CSS
+
+    html = build_recap_pdf_html(
+        recap,
+        images,
+        custom_field_images=custom_field_images,
+        public_share=public_share,
+    )
+    accent = _recap_accent_color(recap) if public_share else _DEFAULT_PDF_ACCENT
+    theme_css = _EDITORIAL_THEME_CSS
     if accent != _DEFAULT_PDF_ACCENT:
         theme_css = theme_css.replace(_DEFAULT_PDF_ACCENT, accent)
     css = CSS(
@@ -1741,7 +2170,7 @@ def build_recap_pdf(
         + _RECAP_REFRESH_CSS
     )
 
-    return HTML(string=html).write_pdf(stylesheets=[css])
+    return _write_pdf_bytes(HTML(string=html), [css])
 
 
 # ─── Campaign report ────────────────────────────────────────────────
@@ -1878,23 +2307,98 @@ def _format_date_range(recaps: list) -> str:
     return f"{dates[0].strftime('%b %d, %Y')} – {dates[-1].strftime('%b %d, %Y')}"
 
 
+def _recap_primary_count(recap) -> int:
+    engagements = _related_items(recap, "consumer_engagements")
+    if engagements:
+        val = getattr(engagements[0], "total_consumer", None)
+        if isinstance(val, (int, float)) and val > 0:
+            return int(val)
+    custom_vals = _related_items(recap, "custom_field_value")
+    if custom_vals:
+        sampled = _consumers_sampled_from_fields(_metric_pairs(recap))
+        if sampled:
+            return int(sampled)
+    try:
+        return max(0, int(getattr(recap, "total_engagements", None) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _recap_sold_count(recap) -> int:
+    custom_values = _related_items(recap, "custom_field_value")
+    if custom_values:
+        sold = _sold_units_from_fields(_metric_pairs(recap))
+        return int(sold) if sold is not None else 0
+    return int(getattr(recap, "products_sold", 0) or 0)
+
+
+def _resolve_campaign_venue_hints(recap_objs: list) -> dict[int, str]:
+    """Propagate known retailer/venue names across sibling recaps that share
+    the exact same Event ID or normalized street address."""
+    by_event_id: dict[int, str] = {}
+    by_address: dict[str, str] = {}
+    for r in recap_objs:
+        ret = _event_retailer(r)
+        r_name = (
+            (getattr(ret, "name", None) if not isinstance(ret, str) else ret) or ""
+        ).strip() or _venue_from_custom_fields(r)
+        if not r_name:
+            continue
+        ev = getattr(r, "event", None)
+        ev_id = getattr(ev, "id", None) if ev is not None else None
+        if isinstance(ev_id, int):
+            by_event_id.setdefault(ev_id, r_name)
+        addr = (getattr(ev, "address", None) or "").strip().lower() if ev is not None else ""
+        if addr:
+            by_address.setdefault(addr, r_name)
+
+    hints: dict[int, str] = {}
+    for idx, r in enumerate(recap_objs):
+        ev = getattr(r, "event", None)
+        ev_id = getattr(ev, "id", None) if ev is not None else None
+        addr = (getattr(ev, "address", None) or "").strip().lower() if ev is not None else ""
+        hint = (by_event_id.get(ev_id) if isinstance(ev_id, int) else None) or (
+            by_address.get(addr) if addr else None
+        )
+        if hint:
+            hints[idx] = hint
+    return hints
+
+
+def _market_short_label(recap) -> str:
+    city = (getattr(_recap_city(recap), "name", None) or "").strip()
+    st_obj = _event_state(recap)
+    st_code = (getattr(st_obj, "code", None) or getattr(st_obj, "abbreviation", None) or "").strip()
+    st_name = (getattr(st_obj, "name", None) or "").strip()
+    if not st_code and st_name:
+        if st_name.lower() == "district of columbia":
+            st_code = "DC"
+        elif len(st_name) <= 3:
+            st_code = st_name.upper()
+        else:
+            st_code = st_name
+    if city and st_code and st_code.lower() not in city.lower():
+        return f"{city}, {st_code}"
+    return city or st_code or "—"
+
+
 def build_campaign_report_pdf(
     *,
     title: str,
     subtitle: str,
     recaps_with_images: list,
+    include_internal_notes: bool = False,
 ) -> bytes:
     """Build a multi-recap campaign report PDF.
 
     `recaps_with_images` is a list of (recap, images) tuples — same
     shape `build_recap_pdf` takes per row.
 
-    Returns the rendered PDF bytes; callers upload to GCS via the
-    existing recap-file pattern.
+    When `include_internal_notes=False` (default), internal BA retro fields
+    ('Anything you'd improve or change?', 'Do differently', corporate card
+    flags, expense receipts) and redundant metric echoes are omitted for a
+    clean client-ready deliverable.
     """
-    # Validate before importing WeasyPrint: rejecting an empty selection is
-    # pure argument checking and shouldn't require the native Pango/cairo
-    # stack to be installed.
     if not recaps_with_images:
         raise ValueError("Campaign report requires at least one recap")
 
@@ -1905,44 +2409,223 @@ def build_campaign_report_pdf(
     units_sold = _aggregate_units_sold(recap_objs)
     date_range = _format_date_range(recap_objs)
     count = len(recap_objs)
+    venue_hints = _resolve_campaign_venue_hints(recap_objs)
 
-    # Cover page — campaign-level rollup so the client sees the
-    # headline before flipping to per-recap detail.
+    primary_total = totals["total_consumer"]
+    if primary_total <= 0:
+        primary_total = sum(_recap_primary_count(r) for r in recap_objs)
+
+    unique_markets: list[str] = []
+    seen_mkt: set[str] = set()
+    for r in recap_objs:
+        mkt = _market_short_label(r)
+        if mkt and mkt != "—" and mkt.lower() not in seen_mkt:
+            seen_mkt.add(mkt.lower())
+            unique_markets.append(mkt)
+
+    has_retail_metrics = bool(
+        units_sold > 0
+        or totals["first_time_consumers"] > 0
+        or totals["willing_to_purchase_consumers"] > 0
+    )
+    avg_per_recap = round(primary_total / max(count, 1)) if primary_total > 0 else 0
+    market_tile_val = (
+        f"{len(unique_markets):,}"
+        if len(unique_markets) > 1
+        else (unique_markets[0] if len(unique_markets) == 1 else f"{count:,}")
+    )
+    market_tile_lbl = (
+        "Markets"
+        if len(unique_markets) > 1
+        else ("Market" if len(unique_markets) == 1 else "Locations")
+    )
+
+    cover_tiles: list[tuple[str, str]] = []
+    if has_retail_metrics:
+        cover_tiles.append(("Total Consumers", f"{primary_total:,}"))
+        if totals["first_time_consumers"] > 0:
+            cover_tiles.append(("First-Time", f"{totals['first_time_consumers']:,}"))
+        if totals["willing_to_purchase_consumers"] > 0:
+            cover_tiles.append(("Willing To Buy", f"{totals['willing_to_purchase_consumers']:,}"))
+        if units_sold > 0:
+            cover_tiles.append(("Total Units Sold", f"{units_sold:,}"))
+        fallback_pool = [
+            ("Activations", f"{count:,}"),
+            ("Avg / Activation", f"{avg_per_recap:,}" if avg_per_recap > 0 else ""),
+            (market_tile_lbl, market_tile_val),
+        ]
+        for lbl, val in fallback_pool:
+            if len(cover_tiles) >= 4:
+                break
+            if val and lbl not in {k for k, _ in cover_tiles}:
+                cover_tiles.append((lbl, val))
+    else:
+        cover_tiles = [
+            ("Total Engagements", f"{primary_total:,}"),
+            ("Activations", f"{count:,}"),
+            ("Avg / Activation", f"{avg_per_recap:,}"),
+            (market_tile_lbl, market_tile_val),
+        ]
+
+    stats_html = "".join(
+        f"<div><span>{escape(lbl)}</span><strong>{escape(val)}</strong></div>"
+        for lbl, val in cover_tiles[:4]
+    )
+
+    # Collect up to 3 crisp, deduplicated field photos for the Cover Hero Strip.
+    hero_candidates: list[dict] = []
+    for r, imgs in recaps_with_images:
+        is_custom = hasattr(r, "custom_recap_template") or bool(
+            _related_items(r, "custom_field_value")
+        )
+        for img in imgs:
+            cat = img.get("category") or "Uncategorized"
+            if _PAPERWORK_IMAGE_RE.search(cat):
+                continue
+            if img.get("prepared") and img.get("data_uri"):
+                prep = img
+            else:
+                prep = prepare_pdf_photo(
+                    img.get("bytes") or b"", crop_for_gallery=is_custom
+                )
+            if prep and prep.get("data_uri") and prep.get("dhash") is not None:
+                hero_candidates.append(prep)
+            if len(hero_candidates) >= 12:
+                break
+        if len(hero_candidates) >= 12:
+            break
+
+    deduped_heroes = _deduplicate_photo_items(hero_candidates, dhash_threshold=5)
+    # Prefer landscape 4:3 frames on the horizontal cover strip, falling back to portrait.
+    landscape_heroes = [h for h in deduped_heroes if h.get("orientation") != "portrait"]
+    chosen_heroes = (landscape_heroes + [h for h in deduped_heroes if h not in landscape_heroes])[:3]
+    hero_strip_html = ""
+    if chosen_heroes:
+        cols_cls = f"cols-{len(chosen_heroes)}"
+        hero_imgs = "".join(
+            f'<div class="cover-photo-cell"><img src="{h["data_uri"]}" alt="" /></div>'
+            for h in chosen_heroes
+        )
+        hero_strip_html = f'<div class="cover-photos {cols_cls}">{hero_imgs}</div>'
+
+    # Cover Activation Index Table — capped so Page 1 never spills onto a 2nd cover page.
+    max_index_rows = 7 if chosen_heroes else 11
+    show_sold_col = units_sold > 0
+    primary_col_hdr = "Sampled" if has_retail_metrics else "Engaged"
+    index_rows_html: list[str] = []
+    for idx, recap in enumerate(recap_objs[:max_index_rows]):
+        is_custom = hasattr(recap, "custom_recap_template") or bool(
+            _related_items(recap, "custom_field_value")
+        )
+        loc_title = (
+            _pdf_title(recap, venue_hint=venue_hints.get(idx))
+            if is_custom
+            else (
+                format_object_name(getattr(recap, "retailer", None))
+                if getattr(recap, "retailer", None)
+                else safe(getattr(recap, "name", None))
+            )
+        )
+        # Keep location concise in the table when city is already in Market column.
+        mkt = _market_short_label(recap)
+        city_only = mkt.split(",", 1)[0].strip() if mkt != "—" else ""
+        if city_only and f" · {city_only}" in loc_title:
+            loc_title = loc_title.replace(f" · {city_only}", "")
+        amb_user = (
+            recap.ambassador.user
+            if getattr(recap, "ambassador", None) and getattr(recap.ambassador, "user", None)
+            else None
+        )
+        ba_label = _client_safe_user_name(amb_user) or _client_safe_free_name(
+            getattr(recap, "external_ba_name", None)
+        ) or "—"
+        p_cnt = _recap_primary_count(recap)
+        s_cnt = _recap_sold_count(recap)
+        sold_td = f'<td class="num">{s_cnt:,}</td>' if show_sold_col else ""
+        index_rows_html.append(
+            "<tr>"
+            f"<td>{escape(format_date_only(_event_date(recap)))}</td>"
+            f"<td><strong>{escape(loc_title)}</strong></td>"
+            f"<td>{escape(mkt)}</td>"
+            f"<td>{escape(ba_label)}</td>"
+            f'<td class="num"><strong>{p_cnt:,}</strong></td>'
+            f"{sold_td}"
+            "</tr>"
+        )
+    more_count = count - len(index_rows_html)
+    more_note = (
+        f'<p class="cover-more">+ {more_count:,} additional activation{"s" if more_count != 1 else ""} detailed in full below</p>'
+        if more_count > 0
+        else ""
+    )
+    sold_th = '<th class="num">Sold</th>' if show_sold_col else ""
+    index_table_html = f"""
+      <div class="cover-index">
+        <h2>Activation Summary</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Date</th>
+              <th>Location</th>
+              <th>Market</th>
+              <th>Ambassador</th>
+              <th class="num">{primary_col_hdr}</th>
+              {sold_th}
+            </tr>
+          </thead>
+          <tbody>
+            {"".join(index_rows_html)}
+          </tbody>
+        </table>
+        {more_note}
+      </div>
+    """
+
+    mark_src = _spark_mark_src(invert=False)
+    accent = _recap_accent_color(recap_objs[0])
+    market_meta = (
+        f" · {', '.join(unique_markets[:2])}"
+        + (f" +{len(unique_markets) - 2}" if len(unique_markets) > 2 else "")
+        if unique_markets
+        else ""
+    )
+
     cover_html = f"""
-    <section class="cover-card">
-      <p class="cover-eyebrow">{safe(subtitle)}</p>
-      <h1 class="cover-title">{safe(title)}</h1>
-      <p class="cover-date">{safe(date_range)} · {count} recap{'s' if count != 1 else ''}</p>
-      <div class="cover-accent"></div>
+    <section class="cover-sheet">
+      <div class="cover-topbar">
+        <img class="spark-mark" src="{mark_src}" alt="Spark by Ignite" />
+        <span class="cover-kicker">Prepared by Ignite Productions</span>
+      </div>
+
+      <div class="cover-hero">
+        <p class="cover-eyebrow">{safe(subtitle)}</p>
+        <h1 class="cover-title">{safe(title)}</h1>
+        <p class="cover-date">{safe(date_range)} · {count} recap{'s' if count != 1 else ''}{escape(market_meta)}</p>
+        <div class="cover-accent"></div>
+      </div>
 
       <div class="cover-stats">
-        <div>
-          <span>Total Consumers</span>
-          <strong>{totals['total_consumer']:,}</strong>
-        </div>
-        <div>
-          <span>First-Time</span>
-          <strong>{totals['first_time_consumers']:,}</strong>
-        </div>
-        <div>
-          <span>Willing To Buy</span>
-          <strong>{totals['willing_to_purchase_consumers']:,}</strong>
-        </div>
-        <div>
-          <span>Total Units Sold</span>
-          <strong>{units_sold:,}</strong>
-        </div>
+        {stats_html}
       </div>
+
+      {hero_strip_html}
+      {index_table_html}
     </section>
     """
 
     detail_pages: list[str] = []
+    seen_campaign_hashes: list[tuple[str | None, int | None]] = []
     for idx, (recap, images) in enumerate(recaps_with_images):
         body = _extract_body(
-            build_recap_pdf_html(recap, images, invert_spark_mark=False)
+            build_recap_pdf_html(
+                recap,
+                images,
+                invert_spark_mark=False,
+                client_safe=not include_internal_notes,
+                venue_hint=venue_hints.get(idx),
+                seen_campaign_hashes=seen_campaign_hashes,
+            )
         )
-        # Force each detail block to start on a fresh page (the cover
-        # owns the first page).
         detail_pages.append(
             f'<div class="recap-detail" style="page-break-before: always">{body}</div>'
         )
@@ -1961,180 +2644,167 @@ def build_campaign_report_pdf(
 </html>
 """
 
-    cover_css = """
-        .cover-card {
-            background: #ffffff;
-            border-radius: 16px;
-            padding: 56px 48px;
-            box-shadow: 0 12px 30px rgba(15, 23, 42, 0.12);
-            text-align: center;
-            margin-top: 40px;
-        }
-        .cover-eyebrow {
-            margin: 0 0 8px 0;
-            font-size: 11px;
-            color: #6b7280;
-            text-transform: uppercase;
-            letter-spacing: 0.18em;
-        }
-        .cover-title {
-            margin: 0 0 6px 0;
-            font-size: 36px;
-        }
-        .cover-date {
-            margin: 0 0 20px 0;
-            font-size: 13px;
-            color: #52606d;
-        }
-        .cover-accent {
-            width: 48px;
-            height: 4px;
-            background: #c5f546;
-            border-radius: 2px;
-            margin: 0 auto 32px auto;
-        }
-        .cover-stats {
-            display: grid;
-            grid-template-columns: repeat(4, 1fr);
-            gap: 16px;
-            margin-top: 18px;
-        }
-        .cover-stats div {
-            background: #f5f6f8;
-            border-radius: 12px;
-            border-top: 3px solid #c5f546;
-            padding: 18px 10px;
-        }
-        .cover-stats span {
-            display: block;
-            font-size: 9px;
-            color: #6b7280;
-            text-transform: uppercase;
-            letter-spacing: 0.10em;
-            margin-bottom: 8px;
-        }
-        .cover-stats strong {
-            font-size: 26px;
-            font-weight: 700;
-            color: #111827;
-        }
-        .recap-detail .header h1 {
-            font-size: 22px;
-        }
-    """
-
-    # Pull in the same base CSS the per-recap PDF uses so card / grid
-    # / gallery styling is identical between the standalone and rollup
-    # variants.
-    single_pdf_css = """
-        h1 {
-            font-size: 28px;
-            margin: 0 0 4px 0;
-        }
-        h2 {
-            font-size: 16px;
-            margin: 0 0 10px 0;
-        }
-        .subtitle { margin: 0; font-size: 12px; color: #52606d; }
-        .header {
+    cover_css = f"""
+        @page :first {{
+            @bottom-right {{ content: ""; }}
+            @bottom-left {{ content: ""; }}
+        }}
+        .cover-sheet {{
+            padding: 4px 0 0 0;
+        }}
+        .cover-topbar {{
             display: flex;
             justify-content: space-between;
             align-items: center;
-            margin-bottom: 18px;
-        }
-        .badge {
-            background: #111827;
-            color: #f9fafb;
-            padding: 8px 14px;
-            border-radius: 999px;
-            font-weight: 600;
-            font-size: 10px;
-            text-transform: uppercase;
-            letter-spacing: 0.08em;
-        }
-        .card {
-            background: #ffffff;
-            border-radius: 12px;
-            padding: 14px 16px;
-            box-shadow: 0 6px 16px rgba(15, 23, 42, 0.08);
-            margin-bottom: 16px;
-        }
-        .grid {
-            display: grid;
-            grid-template-columns: repeat(2, 1fr);
-            gap: 10px 18px;
-        }
-        .grid div span {
-            display: block;
-            font-size: 9px;
-            color: #6b7280;
-            text-transform: uppercase;
-            letter-spacing: 0.08em;
-            margin-bottom: 4px;
-        }
-        .grid div strong { font-size: 12px; color: #111827; }
-        .list { margin: 0; padding-left: 16px; }
-        .list li { margin-bottom: 4px; }
-        .stack div { margin-bottom: 10px; }
-        .stack span {
-            display: block;
-            font-size: 10px;
-            color: #6b7280;
-            letter-spacing: 0.01em;
-            margin-bottom: 4px;
-        }
-        .stack p { margin: 0; font-size: 11px; color: #111827; }
-        .stack figure {
-            margin: 4px 0 0 0;
-            background: #f3f4f6;
-            border-radius: 10px;
-            padding: 8px;
-            text-align: center;
-            max-width: 320px;
-        }
-        .stack figure img {
-            max-width: 100%;
-            max-height: 220px;
-            object-fit: contain;
-            border-radius: 6px;
-        }
-        .stack figcaption { margin-top: 6px; font-size: 9px; color: #6b7280; }
-        .gallery {
-            display: grid;
-            grid-template-columns: repeat(2, 1fr);
-            gap: 12px;
-        }
-        .image-group { margin-bottom: 14px; }
-        .image-group h3 {
-            margin: 0 0 8px 0;
-            font-size: 12px;
-            text-transform: uppercase;
-            letter-spacing: 0.08em;
-            color: #6b7280;
-        }
-        .gallery figure {
+            padding-bottom: 14px;
+            margin-bottom: 20px;
+            border-bottom: 1px solid #e2e4d8;
+        }}
+        .cover-topbar .spark-mark {{
             margin: 0;
-            background: #f3f4f6;
+            height: 20px;
+        }}
+        .cover-kicker {{
+            font-size: 8.5px;
+            text-transform: uppercase;
+            letter-spacing: 0.14em;
+            color: #7a7f70;
+            font-weight: 600;
+        }}
+        .cover-hero {{
+            margin-bottom: 18px;
+        }}
+        .cover-eyebrow {{
+            margin: 0 0 6px 0;
+            font-size: 10px;
+            color: #5c6154;
+            text-transform: uppercase;
+            letter-spacing: 0.16em;
+            font-weight: 700;
+        }}
+        .cover-title {{
+            margin: 0 0 6px 0;
+            font-size: 32px;
+            letter-spacing: -0.03em;
+            line-height: 1.12;
+            color: #14160f;
+        }}
+        .cover-date {{
+            margin: 0 0 14px 0;
+            font-size: 12px;
+            color: #5c6154;
+            font-variant-numeric: tabular-nums;
+        }}
+        .cover-accent {{
+            width: 56px;
+            height: 3px;
+            background: {accent};
+            border-radius: 2px;
+        }}
+        .cover-stats {{
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 10px;
+            margin: 0 0 18px 0;
+        }}
+        .cover-stats div {{
+            background: #fafaf7;
+            border: 1px solid #e2e4d8;
+            border-top: 3px solid {accent};
             border-radius: 10px;
-            padding: 8px;
-            text-align: center;
-        }
-        .gallery img {
-            max-width: 100%;
-            max-height: 220px;
-            object-fit: contain;
-            border-radius: 6px;
-        }
-        .gallery figcaption { margin-top: 6px; font-size: 9px; }
-        .empty { margin: 0; color: #9ca3af; font-style: italic; }
+            padding: 12px 12px;
+        }}
+        .cover-stats span {{
+            display: block;
+            font-size: 8.5px;
+            color: #5c6154;
+            text-transform: uppercase;
+            letter-spacing: 0.10em;
+            margin-bottom: 6px;
+        }}
+        .cover-stats strong {{
+            display: block;
+            font-size: 22px;
+            font-weight: 700;
+            color: #14160f;
+            letter-spacing: -0.02em;
+            font-variant-numeric: tabular-nums;
+        }}
+        .cover-photos {{
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 10px;
+            margin: 0 0 18px 0;
+        }}
+        .cover-photos.cols-1 {{ grid-template-columns: minmax(0, 56%); }}
+        .cover-photos.cols-2 {{ grid-template-columns: repeat(2, 1fr); }}
+        .cover-photo-cell img {{
+            width: 100%;
+            height: 138px;
+            object-fit: cover;
+            display: block;
+            border-radius: 8px;
+            border: 1px solid #e2e4d8;
+        }}
+        .cover-index {{
+            border: 1px solid #e2e4d8;
+            border-radius: 10px;
+            padding: 12px 14px;
+            background: #ffffff;
+        }}
+        .cover-index h2 {{
+            margin: 0 0 8px 0;
+            font-size: 9.5px;
+            text-transform: uppercase;
+            letter-spacing: 0.14em;
+            color: #5c6154;
+        }}
+        .cover-index table {{
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 10px;
+            font-variant-numeric: tabular-nums;
+        }}
+        .cover-index th {{
+            text-align: left;
+            font-size: 8px;
+            text-transform: uppercase;
+            letter-spacing: 0.08em;
+            color: #7a7f70;
+            padding: 5px 6px;
+            border-bottom: 1px solid #e2e4d8;
+        }}
+        .cover-index td {{
+            padding: 6px 6px;
+            border-bottom: 1px solid #f1f2ea;
+            color: #14160f;
+        }}
+        .cover-index tr:last-child td {{
+            border-bottom: none;
+        }}
+        .cover-index .num {{
+            text-align: right;
+        }}
+        .cover-more {{
+            margin: 8px 0 0 0;
+            font-size: 9px;
+            color: #7a7f70;
+        }}
+        .recap-detail .header h1 {{
+            font-size: 22px;
+        }}
     """
+
+    theme_css = _EDITORIAL_THEME_CSS
+    if accent != _DEFAULT_PDF_ACCENT:
+        theme_css = theme_css.replace(_DEFAULT_PDF_ACCENT, accent)
 
     css = CSS(
         string=_PDF_BASE_CSS
-        + single_pdf_css
+        + theme_css
         + cover_css
         + _DROP_OFF_CSS
         + _CO_ACTIVATION_CSS
         + _RECAP_REFRESH_CSS
     )
-    return HTML(string=html_doc).write_pdf(stylesheets=[css])
+    return _write_pdf_bytes(HTML(string=html_doc), [css])

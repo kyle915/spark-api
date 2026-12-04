@@ -4674,6 +4674,7 @@ input EmailCampaignReportInput {
   title: String = null
   subtitle: String = null
   message: String = null
+  includeInternalNotes: Boolean! = false
 }
 
 type EnqueueCreateGoalsForAllTenantsPayload {
@@ -5506,6 +5507,7 @@ input GenerateCampaignReportPdfInput {
   recapIds: [ID!]!
   title: String = null
   subtitle: String = null
+  includeInternalNotes: Boolean! = false
 }
 
 input GenerateCustomRecapPdfInput {
@@ -7139,6 +7141,7 @@ type Mutation {
   createProduct(input: CreateProductInput!): ProductDetailResponse!
   updateProduct(input: UpdateProductInput!): ProductDetailResponse!
   renameCatalogLabel(input: RenameCatalogLabelInput!): RenameCatalogLabelResponse!
+  setProductArchived(input: SetProductArchivedInput!): ProductDetailResponse!
   deleteProduct(input: DeleteProductInput!): ProductDetailResponse!
   createRequestType(input: CreateRequestTypeInput!): RequestTypeDetailResponse!
   updateRequestType(input: UpdateRequestTypeInput!): RequestTypeDetailResponse!
@@ -8355,7 +8358,7 @@ input PostJobInput {
 }
 
 """
-Product(id, uuid, name, description, image, product_type, tenant, created_by, updated_by, created_at, updated_at)
+Product(id, uuid, name, description, image, is_archived, archived_at, product_type, tenant, created_by, updated_by, created_at, updated_at)
 """
 type Product implements Node {
   """The Globally Unique ID of this object"""
@@ -8363,10 +8366,12 @@ type Product implements Node {
   uuid: String!
   name: String!
   description: String
+  isArchived: Boolean!
   productType: ProductType
   tenantId: ID!
   createdAt: String!
   updatedAt: String!
+  archivedAt: String
   image: String
 }
 
@@ -8396,6 +8401,8 @@ input ProductFiltersInput {
   tenantId: ID = null
   tenantUuid: ID = null
   productTypeId: ID = null
+  isArchived: Boolean = null
+  includeArchived: Boolean! = false
 }
 
 type ProductRegionState {
@@ -11055,6 +11062,12 @@ input SetMyReportSubscriptionInput {
   clientMutationId: ID = null
   tenantId: ID!
   subscribed: Boolean!
+}
+
+input SetProductArchivedInput {
+  clientMutationId: ID = null
+  id: ID!
+  archived: Boolean!
 }
 
 input SetProgramShareEnabledInput {
@@ -13736,13 +13749,13 @@ type UserType {
   isActive: Boolean!
   dateJoined: DateTime!
   status: UserStatusType!
-  id: ID!
 
   """Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only."""
   username: String!
+  lastName: String
   firstName: String
   email: String!
-  lastName: String
+  id: ID!
   archived: Boolean!
   verified: Boolean!
 }

@@ -11,11 +11,11 @@ from recaps import models
 
 logger = logging.getLogger("recaps.mutations")
 from recaps.pdf import (
+    _PAPERWORK_IMAGE_RE,
     build_recap_pdf,
+    prepare_pdf_photo,
     should_embed_recap_file,
     is_image_bytes,
-    downscale_image_bytes,
-    IMAGE_EXTENSIONS,
 )
 from utils.gcs import (
     public_url,
@@ -255,6 +255,8 @@ def _render_and_store_recap_pdf_sync(recap, user=None, *, force: bool = False):
             if blob_name:
                 candidates.append((recap_file, blob_name))
 
+    is_custom = isinstance(recap, models.CustomRecap)
+
     def _fetch_one(item):
         recap_file, blob_name = item
         try:
@@ -263,21 +265,27 @@ def _render_and_store_recap_pdf_sync(recap, user=None, *, force: bool = False):
             return None
         if not data or not is_image_bytes(data):
             return None
-        data = downscale_image_bytes(data) or data
+        cat_name = (
+            recap_file.file_recap_category.name
+            if recap_file.file_recap_category
+            else "Uncategorized"
+        )
+        is_paperwork = bool(_PAPERWORK_IMAGE_RE.search(cat_name))
+        prepared = prepare_pdf_photo(
+            data, crop_for_gallery=bool(is_custom and not is_paperwork)
+        )
+        if not prepared:
+            return None
         return {
+            **prepared,
             "name": recap_file.name,
-            "bytes": data,
-            "category": (
-                recap_file.file_recap_category.name
-                if recap_file.file_recap_category
-                else "Uncategorized"
-            ),
+            "category": cat_name,
         }
 
     if candidates:
-        # Each full-res phone photo decodes to ~70–150 MB before downscale;
-        # keep the in-flight count low enough to stay under the 2 GiB instance.
-        with _cf.ThreadPoolExecutor(max_workers=4) as pool:
+        # Prepare (downscale/crop + encode) inside the worker so only ~60 KB
+        # JPEGs are retained in memory instead of raw multi-MB bitmaps.
+        with _cf.ThreadPoolExecutor(max_workers=8) as pool:
             for entry in pool.map(_fetch_one, candidates):
                 if entry is not None:
                     image_entries.append(entry)

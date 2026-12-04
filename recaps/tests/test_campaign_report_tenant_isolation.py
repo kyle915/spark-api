@@ -400,3 +400,75 @@ class TestCampaignReportTenantIsolation(AmbassadorsGraphQLTestCase):
         )
         assert payload["success"] is True, payload
         assert mailer_cls.call_args.kwargs["recap_count"] == 2
+
+    @pytest.mark.asyncio
+    async def test_client_safe_default_and_client_cannot_enable_internal_notes(self):
+        field_type, _ = await sync_to_async(
+            recap_models.CustomRecapFieldType.objects.get_or_create
+        )(name="longtext", defaults={"created_by": self.system_user})
+        wrap_sec = await sync_to_async(recap_models.RecapSection.objects.create)(
+            tenant=self.tenant,
+            name="Wrap Up",
+            order=0,
+            created_by=self.system_user,
+        )
+        retro_field = await sync_to_async(recap_models.CustomField.objects.create)(
+            custom_recap_template=self.template,
+            recap_section=wrap_sec,
+            name="Anything you'd improve or change?",
+            custom_field_type=field_type,
+            order=0,
+            created_by=self.system_user,
+        )
+        await sync_to_async(recap_models.CustomFieldValue.objects.create)(
+            custom_recap=self.custom_a,
+            custom_field=retro_field,
+            value="Internal signage retro note for ops team",
+            created_by=self.system_user,
+        )
+
+        mut = """
+        mutation GenPdf($recapIds: [ID!]!, $includeInternal: Boolean!) {
+          generateCampaignReportPdf(
+            input: { recapIds: $recapIds, includeInternalNotes: $includeInternal }
+          ) {
+            success
+            fileUrl
+          }
+        }
+        """
+        cid = [_gid("CustomRecapType", self.custom_a.id)]
+
+        # 1. Admin default (Client-Safe): smart brand title + internal retro hidden.
+        with _capture_rendered_html() as r_admin_safe:
+            res1 = await self._execute_mutation_authenticated(
+                mut,
+                {"recapIds": cid, "includeInternal": False},
+                self.spark_admin,
+                self.endpoint_path,
+            )
+        assert res1.errors is None
+        assert "Girl Beer — Campaign Report" in r_admin_safe[0]
+        assert "Internal signage retro note for ops team" not in r_admin_safe[0]
+
+        # 2. Admin opt-in: internal retro included.
+        with _capture_rendered_html() as r_admin_internal:
+            res2 = await self._execute_mutation_authenticated(
+                mut,
+                {"recapIds": cid, "includeInternal": True},
+                self.spark_admin,
+                self.endpoint_path,
+            )
+        assert res2.errors is None
+        assert "Internal signage retro note for ops team" in r_admin_internal[0]
+
+        # 3. Client passing includeInternalNotes: true is strictly locked to Client-Safe.
+        with _capture_rendered_html() as r_client:
+            res3 = await self._execute_mutation_authenticated(
+                mut,
+                {"recapIds": cid, "includeInternal": True},
+                self.client_user,
+                self.endpoint_path,
+            )
+        assert res3.errors is None
+        assert "Internal signage retro note for ops team" not in r_client[0]

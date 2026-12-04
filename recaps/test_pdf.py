@@ -881,7 +881,7 @@ def test_custom_recap_pdf_is_client_facing_with_headline():
     assert "<strong>N/A</strong>" not in html
 
 
-def test_custom_recap_pdf_photos_lead_and_receipts_trail():
+def test_custom_recap_pdf_highlights_lead_photos_follow_and_receipts_trail():
     png = base64.b64decode(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
     )
@@ -891,14 +891,125 @@ def test_custom_recap_pdf_photos_lead_and_receipts_trail():
         [
             {"name": "Web check-in photo", "bytes": png, "category": "Expense Receipts"},
             {"name": "Web check-in photo", "bytes": png, "category": "Full booth setup"},
+            {"name": "Web check-in photo", "bytes": png, "category": "Consumer Sampling Pictures"},
         ],
     )
     assert "<h2>Photos</h2>" in html and "<h2>Receipts</h2>" in html
-    assert html.index("<h2>Photos</h2>") < html.index("<h2>Sampling</h2>")
-    assert html.index("<h2>Sampling</h2>") < html.index("<h2>Receipts</h2>")
-    # Captioned by category, not by the upload's file name.
+    # Structured highlights render ahead of the photo contact sheet so 4-line
+    # text sections never spill onto 85%-blank orphan pages after long galleries.
+    assert html.index("<h2>Sampling</h2>") < html.index("<h2>Photos</h2>")
+    assert html.index("<h2>Photos</h2>") < html.index("<h2>Receipts</h2>")
+    # Meaningful categories keep their caption; generic catch-all buckets omit it.
     assert "<figcaption>Full booth setup</figcaption>" in html
+    assert "Consumer sampling pictures" not in html
+    assert "CONSUMER SAMPLING PICTURES" not in html
     assert "Web check-in photo" not in html
+
+
+def test_event_activation_uses_engaged_headline_and_client_safe_filtering():
+    wrap_section = SimpleNamespace(name="Wrap Up")
+    details_section = SimpleNamespace(name="Event Details")
+    eng_section = SimpleNamespace(name="Consumer Engagement")
+    recap = SimpleNamespace(
+        name="12/02/2026 - 1309 5th Street Northeast, Washington, District of Columbia 20002",
+        approved=True,
+        ambassador=None,
+        external_ba_name="Maya Lin",
+        retailer=None,
+        location=SimpleNamespace(name="Washington"),
+        state=SimpleNamespace(name="District of Columbia"),
+        tenant=SimpleNamespace(name="Anthropic"),
+        timezone=None,
+        custom_recap_template=SimpleNamespace(name="Event Activation", product_samples=False),
+        total_engagements=100,
+        used_corpo_card=False,
+        source_label="",
+        event=SimpleNamespace(
+            id=77,
+            name="Anthropic",
+            date=datetime(2026, 12, 2, 9, 0),
+            address="1309 5th Street Northeast",
+            retailer=None,
+            location=SimpleNamespace(name="Washington"),
+            state=SimpleNamespace(name="District of Columbia", code="DC"),
+            tenant=SimpleNamespace(name="Anthropic", slug="anthropic"),
+        ),
+        custom_field_value=SimpleNamespace(
+            all=lambda: [
+                SimpleNamespace(
+                    value="Anthropic",
+                    custom_field=SimpleNamespace(name="Event Name", recap_section=details_section),
+                ),
+                SimpleNamespace(
+                    value="100",
+                    custom_field=SimpleNamespace(
+                        name="How many consumers did you interact with?",
+                        recap_section=eng_section,
+                    ),
+                ),
+                SimpleNamespace(
+                    value="Attendees loved live Claude demos.",
+                    custom_field=SimpleNamespace(
+                        name="Key consumer takeaways",
+                        recap_section=eng_section,
+                    ),
+                ),
+                SimpleNamespace(
+                    value="Signage - make sure directional arrows are clearer.",
+                    custom_field=SimpleNamespace(
+                        name="Anything you'd improve or change?",
+                        recap_section=wrap_section,
+                    ),
+                ),
+            ]
+        ),
+    )
+
+    client_html = build_recap_pdf_html(
+        recap, [], client_safe=True, venue_hint="Dock5"
+    )
+    assert "<strong>100</strong><span>Engaged</span>" in client_html
+    assert "Sampled" not in client_html
+    assert "<h1>Dock5 · Washington</h1>" in client_html
+    assert "Signage - make sure directional arrows" not in client_html
+    assert "Event Details" not in client_html  # redundant Event Name: Anthropic dropped
+    assert "How many consumers did you interact with?" not in client_html
+    assert "Attendees loved live Claude demos." in client_html
+
+    internal_html = build_recap_pdf_html(recap, [], client_safe=False)
+    assert "Signage - make sure directional arrows" in internal_html
+
+
+def test_perceptual_dedup_and_orientation_aware_gallery():
+    from PIL import Image as PILImage, ImageDraw
+
+    def _make_photo(w: int, h: int, variant: int = 0, quality: int = 90) -> bytes:
+        im = PILImage.new("RGB", (w, h), (240, 235, 225))
+        draw = ImageDraw.Draw(im)
+        for step in range(0, w, 24):
+            color = ((step * 3 + variant * 70) % 255, (step * 5) % 255, 110)
+            draw.rectangle([step, (step + variant * 30) % (h // 2), step + 16, h - 10], fill=color)
+        buf = BytesIO()
+        im.save(buf, format="JPEG", quality=quality)
+        return buf.getvalue()
+
+    portrait_orig = _make_photo(600, 900, variant=1, quality=92)
+    portrait_recompressed_dup = _make_photo(600, 900, variant=1, quality=72)
+    landscape_distinct = _make_photo(900, 600, variant=4, quality=88)
+
+    recap = _refresh_recap([("Total number of consumers sampled", "120")])
+    html = build_recap_pdf_html(
+        recap,
+        [
+            {"name": "p1.jpg", "bytes": portrait_orig, "category": "Sampling photos"},
+            {"name": "p1-copy.jpg", "bytes": portrait_recompressed_dup, "category": "Sampling photos"},
+            {"name": "l1.jpg", "bytes": landscape_distinct, "category": "Sampling photos"},
+        ],
+    )
+    assert 'class="gallery gallery-landscape"' in html
+    assert 'class="gallery gallery-portrait"' in html
+    # 3 inputs with 1 re-encoded duplicate → exactly 2 embedded photo <figure> blocks.
+    assert html.count("<figure><img src=") == 2
 
 
 def test_custom_recap_pdf_has_one_sales_performance_card():

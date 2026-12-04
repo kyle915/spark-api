@@ -22,10 +22,18 @@ be missing at import time on some workers); a render failure raises
 
 from __future__ import annotations
 
+import concurrent.futures as _cf
 import html as _html
 
 from recaps import report_service
-from recaps.pdf import _PDF_BASE_CSS, bytes_to_data_uri, safe
+from recaps.pdf import (
+    _GENERIC_PHOTO_CATEGORY_RE,
+    _PDF_BASE_CSS,
+    _deduplicate_photo_items,
+    _spark_mark_src,
+    _write_pdf_bytes,
+    prepare_pdf_photo,
+)
 from recaps.report_charts import kpi_bar_svg
 from utils.gcs import download_blob_bytes, extract_blob_name_from_url
 
@@ -50,19 +58,24 @@ def _esc(value) -> str:
 
 
 def _kpi_tiles(kpis: report_service.CampaignReportKpis) -> str:
-    tiles = [
+    # Always show core activation counts; include CPG retail/sampling tiles
+    # only when non-zero so conference/event activations never print 0/0/0/0.
+    always_tiles = [
         ("Events", kpis.events),
         ("Recaps", kpis.recaps),
         ("Consumers Reached", kpis.consumers_reached),
+        ("Total Engagements", kpis.total_engagements),
+    ]
+    optional_tiles = [
         ("Samples Distributed", kpis.samples_distributed),
         ("Products Sold", kpis.products_sold),
         ("Cans Sold", kpis.cans_sold),
         ("Packs Sold", kpis.packs_sold),
-        ("Total Engagements", kpis.total_engagements),
         ("First-Time", kpis.first_time_consumers),
         ("Brand Aware", kpis.brand_aware_consumers),
         ("Willing To Buy", kpis.willing_to_purchase),
     ]
+    tiles = list(always_tiles) + [(lbl, val) for lbl, val in optional_tiles if int(val or 0) > 0]
     cells = "".join(
         f"<div class='kpi'><span>{_esc(label)}</span>"
         f"<strong>{int(value):,}</strong></div>"
@@ -102,29 +115,44 @@ def _event_table(rows: list[report_service.CampaignReportEventRow]) -> str:
 
 
 def _photo_grid(photos: list[report_service.CampaignReportPhoto]) -> str:
-    """Embed photo blobs as data URIs. Downloads each blob from GCS and
-    base64-embeds it (same approach as the recap PDF) so the PDF is fully
-    self-contained — no remote <img> fetches at view time."""
-    figures: list[str] = []
-    for photo in photos[:MAX_PDF_PHOTOS]:
+    """Embed photo blobs as downscaled, orientation-cropped data URIs fetched
+    concurrently from GCS, deduplicated across perceptual hashes."""
+    sliced = list(photos[:MAX_PDF_PHOTOS])
+    if not sliced:
+        return "<p class='empty'>No photos.</p>"
+
+    def _fetch_one(photo: report_service.CampaignReportPhoto):
         blob_name = extract_blob_name_from_url(photo.url)
+        if not blob_name:
+            return None
         try:
             data = download_blob_bytes(blob_name)
         except Exception:
             data = None
         if not data:
-            continue
-        data_uri = bytes_to_data_uri(data)
-        if not data_uri:
-            continue
-        caption = (
-            f"<figcaption>{_esc(photo.caption)}</figcaption>"
-            if photo.caption
-            else ""
-        )
-        figures.append(f"<figure><img src='{data_uri}' />{caption}</figure>")
-    if not figures:
+            return None
+        prep = prepare_pdf_photo(data, crop_for_gallery=True, max_dim=840, quality=75)
+        if not prep or not prep.get("data_uri"):
+            return None
+        raw_cap = (photo.caption or "").strip()
+        clean_cap = "" if _GENERIC_PHOTO_CATEGORY_RE.match(raw_cap) else raw_cap
+        return {**prep, "caption": clean_cap}
+
+    items: list[dict] = []
+    with _cf.ThreadPoolExecutor(max_workers=min(12, len(sliced))) as pool:
+        for entry in pool.map(_fetch_one, sliced):
+            if entry is not None:
+                items.append(entry)
+
+    items = _deduplicate_photo_items(items)
+    if not items:
         return "<p class='empty'>No photos.</p>"
+    figures = [
+        f"<figure><img src='{item['data_uri']}' />"
+        + (f"<figcaption>{_esc(item['caption'])}</figcaption>" if item.get("caption") else "")
+        + "</figure>"
+        for item in items
+    ]
     return f"<div class='gallery'>{''.join(figures)}</div>"
 
 
@@ -152,6 +180,7 @@ def _highlights(rows: list[report_service.CampaignReportQuote]) -> str:
 
 
 def _build_report_html(data: report_service.CampaignReportData) -> str:
+    mark_src = _spark_mark_src(invert=False)
     return f"""
 <!doctype html>
 <html>
@@ -161,6 +190,7 @@ def _build_report_html(data: report_service.CampaignReportData) -> str:
   </head>
   <body>
     <header class="report-header">
+      <img class="spark-mark" src="{mark_src}" alt="Spark by Ignite" />
       <p class="eyebrow">{_esc(data.brand_name)} · Campaign Report</p>
       <h1>{_esc(data.title)}</h1>
       <p class="date-range">{_esc(data.date_range)}</p>
@@ -198,119 +228,126 @@ def _build_report_html(data: report_service.CampaignReportData) -> str:
 
 
 _REPORT_CSS = """
-        h1 { font-size: 30px; margin: 0 0 4px 0; }
+        h1 { font-size: 28px; margin: 0 0 4px 0; letter-spacing: -0.03em; color: #14160f; }
         h2 {
-            font-size: 16px;
-            margin: 0 0 12px 0;
+            font-size: 10.5px;
+            margin: 0 0 10px 0;
             text-transform: uppercase;
-            letter-spacing: 0.06em;
-            color: #374151;
+            letter-spacing: 0.14em;
+            color: #3f5c12;
         }
-        .report-header { margin-bottom: 22px; }
+        .report-header { margin-bottom: 18px; padding-bottom: 14px; border-bottom: 1px solid #e2e4d8; }
         .eyebrow {
             margin: 0 0 6px 0;
-            font-size: 11px;
-            color: #6b7280;
+            font-size: 10px;
+            color: #5c6154;
             text-transform: uppercase;
             letter-spacing: 0.16em;
+            font-weight: 700;
         }
-        .date-range { margin: 0 0 12px 0; font-size: 13px; color: #52606d; }
+        .date-range { margin: 0 0 12px 0; font-size: 12px; color: #5c6154; font-variant-numeric: tabular-nums; }
         .accent {
-            width: 48px; height: 4px; background: #c5f546;
+            width: 48px; height: 3px; background: #c5f546;
             border-radius: 2px;
         }
         .card {
             background: #ffffff;
+            border: 1px solid #e2e4d8;
             border-radius: 12px;
-            padding: 16px 18px;
-            box-shadow: 0 6px 16px rgba(15, 23, 42, 0.08);
-            margin-bottom: 16px;
+            padding: 14px 16px;
+            margin-bottom: 12px;
+            box-decoration-break: clone;
         }
         .kpi-grid {
             display: grid;
             grid-template-columns: repeat(4, 1fr);
-            gap: 12px;
+            gap: 10px;
         }
         .kpi {
-            background: #f5f6f8;
-            border-radius: 10px;
+            background: #fafaf7;
+            border: 1px solid #e2e4d8;
+            border-radius: 9px;
             border-top: 3px solid #c5f546;
-            padding: 12px 10px;
+            padding: 10px 10px;
         }
         .kpi span {
             display: block;
             font-size: 8px;
-            color: #6b7280;
+            color: #5c6154;
             text-transform: uppercase;
             letter-spacing: 0.08em;
-            margin-bottom: 6px;
+            margin-bottom: 5px;
         }
-        .kpi strong { font-size: 20px; font-weight: 700; color: #111827; }
-        .kpi-chart-wrap { margin-top: 16px; }
+        .kpi strong { font-size: 20px; font-weight: 700; color: #14160f; font-variant-numeric: tabular-nums; }
+        .kpi-chart-wrap { margin-top: 14px; }
         .kpi-chart { display: block; width: 100%; }
         table.evt {
             width: 100%;
             border-collapse: collapse;
             font-size: 10px;
+            font-variant-numeric: tabular-nums;
         }
         table.evt th {
             text-align: left;
             text-transform: uppercase;
-            letter-spacing: 0.06em;
+            letter-spacing: 0.08em;
             font-size: 8px;
-            color: #6b7280;
-            border-bottom: 1px solid #e5e7eb;
+            color: #5c6154;
+            border-bottom: 1px solid #e2e4d8;
             padding: 6px 8px;
         }
         table.evt td {
             padding: 6px 8px;
-            border-bottom: 1px solid #f3f4f6;
-            color: #111827;
+            border-bottom: 1px solid #f1f2ea;
+            color: #14160f;
         }
         table.evt .num { text-align: right; }
-        .roster { margin: 0; padding-left: 18px; font-size: 11px; }
-        .roster li { margin-bottom: 5px; color: #111827; }
-        .roster em { color: #6b7280; font-style: italic; }
+        .roster { margin: 0; padding-left: 18px; font-size: 10.5px; }
+        .roster li { margin-bottom: 4px; color: #14160f; }
+        .roster em { color: #5c6154; font-style: italic; }
         .quotes blockquote {
-            margin: 0 0 12px 0;
+            margin: 0 0 10px 0;
             padding: 10px 14px;
-            background: #f5f6f8;
+            background: #fafaf7;
+            border: 1px solid #e2e4d8;
             border-left: 3px solid #c5f546;
             border-radius: 0 8px 8px 0;
-            font-size: 11px;
-            color: #1f2933;
+            font-size: 10.5px;
+            color: #14160f;
+            break-inside: avoid;
         }
         .quotes cite {
             display: block;
-            margin-top: 6px;
-            font-size: 9px;
-            color: #6b7280;
+            margin-top: 5px;
+            font-size: 8.5px;
+            color: #5c6154;
             font-style: normal;
         }
         .gallery {
             display: grid;
             grid-template-columns: repeat(3, 1fr);
-            gap: 12px;
+            gap: 10px;
         }
         .gallery figure {
             margin: 0;
-            background: #f3f4f6;
-            border-radius: 10px;
-            padding: 8px;
-            text-align: center;
+            padding: 0;
+            background: transparent;
+            border: none;
+            break-inside: avoid;
         }
         .gallery img {
-            max-width: 100%;
-            max-height: 180px;
-            object-fit: contain;
-            border-radius: 6px;
+            width: 100%;
+            height: auto;
+            display: block;
+            border-radius: 8px;
+            border: 1px solid #e2e4d8;
         }
         .gallery figcaption {
-            margin-top: 6px;
+            margin-top: 4px;
             font-size: 8px;
-            color: #6b7280;
+            color: #5c6154;
         }
-        .empty { margin: 0; color: #9ca3af; font-style: italic; }
+        .empty { margin: 0; color: #7a7f70; font-style: italic; }
 """
 
 
@@ -345,6 +382,6 @@ def generate_campaign_report_pdf(request_id: int) -> bytes:
 
     try:
         css = CSS(string=_PDF_BASE_CSS + _REPORT_CSS)
-        return HTML(string=document_html).write_pdf(stylesheets=[css])
+        return _write_pdf_bytes(HTML(string=document_html), [css])
     except Exception as exc:
         raise CampaignReportPdfError("Failed to render campaign report PDF.") from exc

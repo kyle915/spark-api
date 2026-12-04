@@ -508,6 +508,7 @@ class EmailCampaignReportInput(SparkGraphQLInput):
     # Free-text cover letter rendered above the summary in the email
     # body. Optional — if omitted the email just says "Attached".
     message: str | None = None
+    include_internal_notes: bool = False
 
 
 @strawberry.input
@@ -527,6 +528,7 @@ class GenerateCampaignReportPdfInput(SparkGraphQLInput):
     recap_ids: list[strawberry.ID]
     title: str | None = None
     subtitle: str | None = None
+    include_internal_notes: bool = False
 
 
 @strawberry.input

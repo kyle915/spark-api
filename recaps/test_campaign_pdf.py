@@ -13,7 +13,7 @@ import sys
 from contextlib import contextmanager
 from datetime import datetime
 from types import ModuleType, SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -441,5 +441,103 @@ def test_build_campaign_report_pdf_singular_label_for_one_recap():
             recaps_with_images=[(_empty_engagement_recap("Solo"), [])],
         )
 
-    assert "1 recap " in captured["html"] or "1 recap<" in captured["html"]
+    assert "1 recap " in captured["html"] or "1 recap<" in captured["html"] or "1 recap ·" in captured["html"]
     assert "1 recaps" not in captured["html"]
+
+
+def test_campaign_cover_adapts_kpis_for_event_activations_and_hides_internal_notes():
+    wrap = SimpleNamespace(name="Wrap Up")
+    eng = SimpleNamespace(name="Consumer Engagement")
+
+    def _event_recap(pk: int, count: int, retailer_name: str | None):
+        return SimpleNamespace(
+            id=pk,
+            name="12/02/2026 - 1309 5th Street Northeast, Washington, District of Columbia 20002",
+            approved=True,
+            ambassador=None,
+            external_ba_name="Jordan R.",
+            retailer=SimpleNamespace(name=retailer_name) if retailer_name else None,
+            location=SimpleNamespace(name="Washington"),
+            state=SimpleNamespace(name="District of Columbia", code="DC"),
+            tenant=SimpleNamespace(name="Anthropic"),
+            custom_recap_template=SimpleNamespace(name="Event Activation", product_samples=False),
+            total_engagements=count,
+            source_label="",
+            event=SimpleNamespace(
+                id=501,
+                name="Anthropic",
+                date=datetime(2026, 12, 2),
+                address="1309 5th Street Northeast",
+                retailer=SimpleNamespace(name=retailer_name) if retailer_name else None,
+                location=SimpleNamespace(name="Washington"),
+                state=SimpleNamespace(name="District of Columbia", code="DC"),
+                tenant=SimpleNamespace(name="Anthropic", slug="anthropic"),
+            ),
+            custom_field_value=_RelatedList(
+                [
+                    SimpleNamespace(
+                        value=str(count),
+                        custom_field=SimpleNamespace(
+                            name="How many consumers did you interact with?",
+                            recap_section=eng,
+                        ),
+                    ),
+                    SimpleNamespace(
+                        value="Internal signage issue near hallway.",
+                        custom_field=SimpleNamespace(
+                            name="Anything you'd improve or change?",
+                            recap_section=wrap,
+                        ),
+                    ),
+                ]
+            ),
+        )
+
+    r1 = _event_recap(1, 180, None)
+    r2 = _event_recap(2, 120, "Dock5")
+    captured = {}
+
+    class FakeHTML:
+        def __init__(self, string):
+            captured["html"] = string
+
+        def write_pdf(self, stylesheets=None):  # noqa: ARG002
+            return b"%PDF-1.4 fake"
+
+    class FakeCSS:
+        def __init__(self, string):  # noqa: ARG002
+            pass
+
+    with _fake_weasyprint(FakeHTML, FakeCSS):
+        build_campaign_report_pdf(
+            title="Anthropic — Campaign Report",
+            subtitle="Anthropic · Field Activation Report",
+            recaps_with_images=[(r1, []), (r2, [])],
+            include_internal_notes=False,
+        )
+
+    html = captured["html"]
+    cover, details = html.split('class="recap-detail"', 1)
+    assert "Total Engagements" in cover
+    assert ">300<" in cover
+    assert "Avg / Activation" in cover
+    assert ">150<" in cover
+    # Zero uncollected retail CPG tiles on event activations.
+    assert "First-Time" not in cover
+    assert "Willing To Buy" not in cover
+    assert "Total Units Sold" not in cover
+    # Activation summary table + sibling venue propagation ("Dock5" onto r1).
+    assert "Activation Summary" in cover
+    assert "Dock5" in cover
+    assert "<h1>Dock5 · Washington</h1>" in details
+    # Client-safe default omits internal retro notes.
+    assert "Internal signage issue near hallway." not in html
+
+    with _fake_weasyprint(FakeHTML, FakeCSS):
+        build_campaign_report_pdf(
+            title="Anthropic — Campaign Report",
+            subtitle="Internal",
+            recaps_with_images=[(r1, []), (r2, [])],
+            include_internal_notes=True,
+        )
+    assert "Internal signage issue near hallway." in captured["html"]

@@ -856,14 +856,53 @@ def render_executive_snapshot_html(data: dict[str, Any]) -> str:
 </html>"""
 
 
+def _prefetch_snapshot_photos_for_pdf(photos: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Resolve featured snapshot photos into self-contained downscaled data URIs
+    from GCS in parallel so WeasyPrint never performs slow/blocked outbound HTTP
+    fetches inside Cloud Run. Falls back to original URL when not a GCS blob."""
+    if not photos:
+        return []
+    import concurrent.futures as _cf
+    from recaps.pdf import prepare_pdf_photo
+    from utils.gcs import download_blob_bytes, extract_blob_name_from_url
+
+    sliced = list(photos[:4])
+
+    def _resolve(p: dict[str, Any]) -> dict[str, Any]:
+        raw_url = str(p.get("url") or "")
+        if not raw_url or raw_url.startswith("data:"):
+            return p
+        blob_name = extract_blob_name_from_url(raw_url)
+        if not blob_name:
+            return p
+        try:
+            raw_bytes = download_blob_bytes(blob_name)
+        except Exception:  # noqa: BLE001
+            raw_bytes = None
+        if not raw_bytes:
+            return p
+        prep = prepare_pdf_photo(raw_bytes, crop_for_gallery=True, max_dim=640, quality=75)
+        if prep and prep.get("data_uri"):
+            return {**p, "url": prep["data_uri"]}
+        return p
+
+    with _cf.ThreadPoolExecutor(max_workers=min(4, len(sliced))) as pool:
+        return list(pool.map(_resolve, sliced))
+
+
 def render_executive_snapshot_pdf(data: dict[str, Any]) -> bytes:
     """Render Executive Snapshot HTML into PDF bytes via WeasyPrint (lazy import)."""
-    html_doc = render_executive_snapshot_html(data)
+    pdf_data = dict(data)
+    if pdf_data.get("photos"):
+        pdf_data["photos"] = _prefetch_snapshot_photos_for_pdf(pdf_data["photos"])
+    html_doc = render_executive_snapshot_html(pdf_data)
     try:
         from weasyprint import CSS, HTML
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError("PDF renderer is unavailable on this server.") from exc
-    return HTML(string=html_doc).write_pdf(stylesheets=[CSS(string=_SNAPSHOT_PDF_CSS)])
+    from recaps.pdf import _write_pdf_bytes
+
+    return _write_pdf_bytes(HTML(string=html_doc), [CSS(string=_SNAPSHOT_PDF_CSS)])
 
 
 def export_executive_snapshot_pdf_b64(
