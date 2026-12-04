@@ -94,8 +94,8 @@ def recap_facts(tenant_id: int, start: date | None, end: date | None) -> list[di
     (:func:`recaps.consumer_breakdown.place_from_walkin_title`)."""
     from events.map_points import is_lookup_worthy, normalise_address
     from events.market import parse_address_geo
-    from events.retailer_aliases import accepted_alias_map, resolve_store_name
-    from recaps.consumer_breakdown import consumer_rows, place_from_walkin_title
+    from events.retailer_aliases import accepted_alias_map
+    from recaps.consumer_breakdown import _store, consumer_rows, place_from_walkin_title
 
     window = _inclusive_dates_to_window(start, end)
     # Accepted store-name aliases, so a sentence names a store the way the
@@ -119,10 +119,14 @@ def recap_facts(tenant_id: int, start: date | None, end: date | None) -> list[di
             event_type,
         ) in _live(model, tenant_filter, window).values_list(*_PLACE_FIELDS).iterator():
             geo = parse_address_geo(address)
-            store = resolve_store_name(_first(retailer, req_retailer, req_name), aliases)
+            store = _store(retailer, req_retailer, req_name, aliases=aliases)
             title_place, title_kind = (
                 ("", "") if store else place_from_walkin_title(event_name, address, event_type)
             )
+            if title_place and title_kind != "venue":
+                title_place = _store(title_place, aliases=aliases)
+                if not title_place:
+                    title_kind = ""
             rows[(kind, recap_id)] = {
                 "kind": kind,
                 "id": recap_id,
@@ -199,22 +203,23 @@ def product_facts(tenant_id: int, start: date | None, end: date | None) -> list[
     ``sold`` is None: a per-product sales figure is never derived from a
     total.
     """
+    from recaps.catalog_hygiene import format_sku_name_map, is_placeholder_sku_name
+    from tenants.models import Tenant
+
     window = _inclusive_dates_to_window(start, end)
     products: dict[int, dict] = {}
 
     def add(rows, recap_field: str) -> None:
         for row in rows:
             qty = int(row["total"] or 0)
-            label = _sku_pulse_label(
-                row["product__name"], row["product__product_type__name"]
-            )
-            if qty <= 0 or not label:
+            raw_name = (row["product__name"] or "").strip()
+            if qty <= 0 or not raw_name or is_placeholder_sku_name(raw_name):
                 continue
             bucket = products.setdefault(
                 int(row["product_id"]),
                 {
-                    "label": label,
-                    "name": (row["product__name"] or "").strip(),
+                    "raw_name": raw_name,
+                    "type_name": row["product__product_type__name"],
                     "samples": 0,
                     "recap_ids": set(),
                     "sold": None,
@@ -264,10 +269,31 @@ def product_facts(tenant_id: int, start: date | None, end: date | None) -> list[
         "recap_id",
     )
 
-    # Per-product sold lines ("Units sold: Almond Oil"), matched by name.
-    by_name = {
-        p["name"].casefold(): p for p in products.values() if p["name"]
-    }
+    if products:
+        tenant_name = (
+            Tenant.objects.filter(id=tenant_id).values_list("name", flat=True).first()
+            or ""
+        )
+        ordered_pids = sorted(
+            products,
+            key=lambda pid: (-int(products[pid]["samples"]), pid),
+        )
+        clean_names = format_sku_name_map(
+            {pid: products[pid]["raw_name"] for pid in ordered_pids},
+            tenant_name,
+        )
+        for pid, p in products.items():
+            clean_name = clean_names.get(pid) or p["raw_name"]
+            p["clean_name"] = clean_name
+            p["label"] = _sku_pulse_label(clean_name, p["type_name"]) or clean_name
+
+    # Per-product sold lines ("Units sold: Almond Oil"), matched by raw or display name.
+    by_name: dict[str, dict] = {}
+    for p in products.values():
+        if p.get("clean_name"):
+            by_name.setdefault(p["clean_name"].casefold(), p)
+        if p.get("raw_name"):
+            by_name[p["raw_name"].casefold()] = p
     if by_name:
         lines = (
             _approved_only(

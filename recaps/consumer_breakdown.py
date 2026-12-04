@@ -237,14 +237,12 @@ def summarize_consumers(
 
 
 def _store(*names: str | None, aliases: dict[str, str] | None = None) -> str:
-    """The first name recorded, shown under its accepted alias if it has one."""
-    for name in names:
-        cleaned = (name or "").strip()
-        if cleaned:
-            if aliases:
-                from events.retailer_aliases import resolve_store_name
+    """The first valid store name recorded, cleaned and shown under its accepted alias."""
+    from recaps.catalog_hygiene import clean_store_display_name
 
-                return resolve_store_name(cleaned, aliases)
+    for name in names:
+        cleaned = clean_store_display_name(name, aliases)
+        if cleaned:
             return cleaned
     return ""
 

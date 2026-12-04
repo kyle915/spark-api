@@ -185,7 +185,8 @@ def _shelf_answers(recap_ids: list[int]) -> dict[int, dict]:
 def gather_visits(tenant_id: int, start: date, end: date) -> list[Visit]:
     """Every approved visit of one brand between ``start`` and ``end``
     (inclusive, by event date)."""
-    from events.retailer_aliases import accepted_alias_map, resolve_store_name
+    from events.retailer_aliases import accepted_alias_map
+    from recaps.catalog_hygiene import clean_store_display_name
     from recaps.consumer_breakdown import _numbered
     from recaps.explain_facts import recap_facts
     from recaps.models import CustomRecap
@@ -212,7 +213,11 @@ def gather_visits(tenant_id: int, start: date, end: date) -> list[Visit]:
         if r["kind"] == "custom":
             retailer, number, recap_state = own.get(r["id"], ("", "", ""))
             if retailer:
-                name = resolve_store_name(_numbered(retailer, number), aliases)
+                cleaned_own = clean_store_display_name(
+                    _numbered(retailer, number), aliases
+                )
+                if cleaned_own:
+                    name = cleaned_own
             state = state or recap_state.upper()
             if r["id"] in flags:
                 no_product = True

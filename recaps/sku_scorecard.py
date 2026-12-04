@@ -33,12 +33,16 @@ from events.models import Product
 from events.retailer_aliases import (
     accepted_alias_map,
     alias_key,
-    is_junk_name,
     resolve_store_name,
     split_store_number,
 )
 from events.routing import extract_state_code
 from recaps import metric_mapping
+from recaps.catalog_hygiene import (
+    clean_store_display_name,
+    format_sku_name_map,
+    is_placeholder_sku_name as _is_placeholder_sku_name,
+)
 from recaps.comment_insights import _SOLD_SKU_IREGEX, _SOLD_SKU_LINE_RE, names_product, normalise
 from recaps.feedback_themes import (
     _COMMENT_FIELD_IREGEX,
@@ -151,123 +155,16 @@ _PAYMENT_OR_INTERNAL_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Retired / tombstone Product catalog entries (e.g. "Nonactive", "Inactive", "Do Not Use")
-# that admins rename when retiring old SKUs because `events_product` has no `is_active` flag.
-_NON_SKU_PLACEHOLDER_RE = re.compile(
-    r"^\s*(?:non[-\s]*active|in[-\s]*active|not\s+active|deactivated|archived|"
-    r"do\s+not\s+use|dnu|n/?a|none|null|unknown|placeholder|retired|discontinued)\s*$",
-    re.IGNORECASE,
-)
-
-_UNIT_TOKEN_RE = re.compile(
-    r"^(\d+(?:\.\d+)?)(MG|MCG|G|KG|OZ|FLOZ|ML|L|PK|CT)$",
-    re.IGNORECASE,
-)
-_PACK_TOKEN_RE = re.compile(r"^(\d+)-(PACK|PK|CT)$", re.IGNORECASE)
-_KEEP_UPPER_ACRONYMS = frozenset(
-    {"THC", "CBD", "CBG", "CBN", "IPA", "RTD", "NA", "BBQ", "XO", "VSOP", "USA"}
-)
-_LOWER_CONNECTORS = frozenset({"and", "or", "with", "of", "in", "by", "for", "the"})
-_TOTAL_WINE_VARIANT_RE = re.compile(
-    r"^(?:total\s+wine(?:\s+(?:&|and)\s+more)?\b|total\s+o'?fallon\b)",
-    re.IGNORECASE,
-)
-
-
-def _is_placeholder_sku_name(name: str | None) -> bool:
-    if not name or not name.strip():
-        return True
-    return bool(_NON_SKU_PLACEHOLDER_RE.match(name))
-
-
-def _smart_case_shouting_sku(raw: str) -> tuple[str, bool]:
-    """Convert ALL-CAPS legacy SKU names ('TORCH WATERMELON 10MG') to clean Title Case.
-
-    Leaves already mixed-case names ('Strawberry Lemonade 10mg 4-Pack', 'iPhone')
-    completely untouched. Returns ``(formatted, was_shouting)``.
-    """
-    cleaned = " ".join((raw or "").split())
-    letters = [ch for ch in cleaned if ch.isalpha()]
-    if len(letters) < 3 or not all(ch.isupper() for ch in letters):
-        return cleaned, False
-
-    out_tokens: list[str] = []
-    for idx, tok in enumerate(cleaned.split(" ")):
-        m_unit = _UNIT_TOKEN_RE.match(tok)
-        if m_unit:
-            num, unit = m_unit.group(1), m_unit.group(2).lower()
-            if unit == "ml":
-                unit = "mL"
-            out_tokens.append(f"{num}{unit}")
-            continue
-        m_pack = _PACK_TOKEN_RE.match(tok)
-        if m_pack:
-            num, suffix = m_pack.group(1), m_pack.group(2).capitalize()
-            out_tokens.append(f"{num}-{suffix}")
-            continue
-        bare = tok.strip("()[]")
-        if bare.upper() in _KEEP_UPPER_ACRONYMS:
-            out_tokens.append(tok.upper())
-            continue
-        if idx > 0 and tok.lower() in _LOWER_CONNECTORS:
-            out_tokens.append(tok.lower())
-            continue
-        out_tokens.append(
-            "-".join(part.capitalize() for part in tok.split("-"))
-        )
-    return " ".join(out_tokens), True
-
-
 def _format_sku_display_names(
     pids: list[int],
     product_by_id: dict[int, Product],
     tenant_name: str,
 ) -> dict[int, str]:
     """Build clean, collision-free display names for active SKUs on a scorecard."""
-    brand_words = [
-        re.sub(r"[^A-Za-z0-9]", "", w)
-        for w in (tenant_name or "").split()
-    ]
-    brand_lead = brand_words[0] if brand_words and len(brand_words[0]) >= 3 else ""
-
-    staged: dict[int, tuple[str, bool]] = {}
-    non_shouting_total = 0
-    non_shouting_prefixed = 0
-    for pid in pids:
-        raw = (product_by_id[pid].name or "").strip()
-        formatted, was_shouting = _smart_case_shouting_sku(raw)
-        staged[pid] = (formatted, was_shouting)
-        if not was_shouting:
-            non_shouting_total += 1
-            if brand_lead and formatted.casefold().startswith(f"{brand_lead.casefold()} "):
-                non_shouting_prefixed += 1
-
-    # Strip redundant leading brand prefix on legacy ALL-CAPS imports when
-    # normal mixed-case SKUs omit the brand prefix and stripping stays unique.
-    majority_omits_brand = bool(brand_lead) and (
-        non_shouting_total == 0 or non_shouting_prefixed * 2 < non_shouting_total
+    return format_sku_name_map(
+        {pid: (product_by_id[pid].name or "") for pid in pids},
+        tenant_name,
     )
-    taken_keys = {
-        fmt.casefold()
-        for fmt, was_shouting in staged.values()
-        if not was_shouting
-    }
-
-    final_names: dict[int, str] = {}
-    for pid in pids:
-        fmt, was_shouting = staged[pid]
-        candidate = fmt
-        if (
-            was_shouting
-            and majority_omits_brand
-            and fmt.casefold().startswith(f"{brand_lead.casefold()} ")
-        ):
-            stripped = fmt[len(brand_lead) :].strip(" -–—:")
-            if len(stripped) >= 4 and stripped.casefold() not in taken_keys:
-                candidate = stripped
-        taken_keys.add(candidate.casefold())
-        final_names[pid] = candidate
-    return final_names
 
 _SKU_THEMES_SCHEMA = {
     "type": "object",
@@ -389,32 +286,12 @@ def _resolve_chain_name(
     event_type: str | None,
     candidates: tuple[str | None, ...],
 ) -> str:
-    raw = ""
     for cand in candidates:
-        cleaned = " ".join((cand or "").split())
+        cleaned = clean_store_display_name(cand, aliases, strip_store_number=True)
         if cleaned:
-            raw = cleaned
-            break
-    if not raw:
-        label, _kind = place_from_walkin_title(event_name, address, event_type)
-        raw = " ".join((label or "").split())
-    if not raw or is_junk_name(raw):
-        return ""
-    resolved = resolve_store_name(raw, aliases)
-    base, number, marked = split_store_number(resolved)
-    if number and not marked and len(number) < 3:
-        base = resolved
-    chain = resolve_store_name((base or resolved).strip(), aliases).strip()
-    if not chain or is_junk_name(chain):
-        return ""
-    if _TOTAL_WINE_VARIANT_RE.match(chain):
-        chain = resolve_store_name("Total Wine & More", aliases).strip() or "Total Wine & More"
-    elif any(ch.isalpha() for ch in chain) and chain == chain.lower():
-        chain = " ".join(
-            w if w in {"&", "and", "of"} and i > 0 else w.capitalize()
-            for i, w in enumerate(chain.split(" "))
-        )
-    return chain
+            return cleaned
+    label, _kind = place_from_walkin_title(event_name, address, event_type)
+    return clean_store_display_name(label, aliases, strip_store_number=True)
 
 
 def _scrub_quote(raw, full_names: list[str], ba_tokens: set[str]) -> str | None:

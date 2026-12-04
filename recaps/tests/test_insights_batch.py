@@ -166,6 +166,50 @@ def test_resolve_efficiency_store_cleans_walkin_titles():
     )
     assert _resolve_efficiency_store(numbered_recap, {}) == "H-E-B #614"
 
+    junk_only = SimpleNamespace(
+        retailer=SimpleNamespace(name="Liquors"),
+        store_number=None,
+        event=SimpleNamespace(
+            retailer=None,
+            request=None,
+            name="Liquor Store",
+            address="1 Main St",
+            event_type=SimpleNamespace(name="Retail Sampling"),
+        ),
+    )
+    assert _resolve_efficiency_store(junk_only, {}) == ""
+
+    junk_with_fallback = SimpleNamespace(
+        retailer=SimpleNamespace(name="Liquors"),
+        store_number=None,
+        event=SimpleNamespace(
+            retailer=SimpleNamespace(name="Total Ofallon"),
+            request=None,
+            name="Event",
+            address="1 Main St",
+            event_type=SimpleNamespace(name="Retail Sampling"),
+        ),
+    )
+    assert _resolve_efficiency_store(junk_with_fallback, {}) == "Total Wine & More"
+
+    lowercase_store = SimpleNamespace(
+        retailer=SimpleNamespace(name="lol liquor"),
+        store_number=None,
+        event=None,
+    )
+    assert _resolve_efficiency_store(lowercase_store, {}) == "Lol Liquor"
+
+    folded = summarize_efficiency(
+        [
+            _row(40, 10, 2.0, store="Total Wine & More"),
+            _row(30, 8, 2.0, store="total wine & more"),
+        ]
+    )
+    assert [(r["label"], r["sold"]) for r in folded["top_stores"]] == [
+        ("Total Wine & More", 18)
+    ]
+
+
 
 def test_cost_per_output_is_none_without_output():
     assert _per(100.0, 0) is None

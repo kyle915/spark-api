@@ -2833,10 +2833,14 @@ SKU_PULSE_LIMIT = 8
 
 def _sku_pulse_label(name: str | None, type_name: str | None) -> str | None:
     """Catalog-style ``Type — Name`` when a product type exists."""
+    from recaps.catalog_hygiene import is_placeholder_sku_name
+
     product = (name or "").strip()
-    if not product:
+    if not product or is_placeholder_sku_name(product):
         return None
     cat = (type_name or "").strip()
+    if cat and is_placeholder_sku_name(cat):
+        cat = ""
     return f"{cat} — {product}" if cat else product
 
 
@@ -2868,6 +2872,9 @@ def tenant_sku_pulse(
           "end_date": str | None,
         }
     """
+    from recaps.catalog_hygiene import format_sku_name_map, is_placeholder_sku_name
+    from tenants.models import Tenant
+
     if start is None or end is None:
         return {
             "mode": "none",
@@ -2888,15 +2895,17 @@ def tenant_sku_pulse(
             qty = int(row.get("total") or 0)
             if qty <= 0:
                 continue
-            label = _sku_pulse_label(
-                row.get("product__name"),
-                row.get("product__product_type__name"),
-            )
-            if not label:
+            raw_name = (row.get("product__name") or "").strip()
+            if not raw_name or is_placeholder_sku_name(raw_name):
                 continue
-            bucket = by_product.get(int(pid))
+            key = int(pid)
+            bucket = by_product.get(key)
             if bucket is None:
-                by_product[int(pid)] = {"product": label, "samples": qty}
+                by_product[key] = {
+                    "raw_name": raw_name,
+                    "type_name": row.get("product__product_type__name"),
+                    "samples": qty,
+                }
             else:
                 bucket["samples"] += qty
 
@@ -2930,8 +2939,42 @@ def tenant_sku_pulse(
     )
     _accumulate(legacy_rows)
 
+    if by_product:
+        tenant_name = (
+            Tenant.objects.filter(id=tenant_id).values_list("name", flat=True).first()
+            or ""
+        )
+        ordered_pids = sorted(
+            by_product,
+            key=lambda pid: (-int(by_product[pid]["samples"]), pid),
+        )
+        display_names = format_sku_name_map(
+            {pid: by_product[pid]["raw_name"] for pid in ordered_pids},
+            tenant_name,
+        )
+    else:
+        ordered_pids = []
+        display_names = {}
+
+    merged_by_label: dict[str, dict] = {}
+    for pid in ordered_pids:
+        entry = by_product[pid]
+        clean_name = display_names.get(pid) or entry["raw_name"]
+        label = _sku_pulse_label(clean_name, entry["type_name"])
+        if not label:
+            continue
+        fold_key = label.casefold()
+        existing = merged_by_label.get(fold_key)
+        if existing is None:
+            merged_by_label[fold_key] = {
+                "product": label,
+                "samples": int(entry["samples"]),
+            }
+        else:
+            existing["samples"] += int(entry["samples"])
+
     items = sorted(
-        by_product.values(),
+        merged_by_label.values(),
         key=lambda row: (-int(row["samples"]), str(row["product"])),
     )
     total_samples = sum(int(row["samples"]) for row in items)

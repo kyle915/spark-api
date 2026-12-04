@@ -224,21 +224,24 @@ def quote_for_names(text: str, names: list[str]) -> str:
 
 
 def tenant_names(tenant_id: int) -> tuple[str, list[tuple[int, str]]]:
-    """The tenant's brand name and its catalog as ``(product id, name)``."""
+    """The tenant's brand name and its active catalog as ``(product id, display_name)``."""
     from events.models import Product
+    from recaps.catalog_hygiene import format_sku_name_map, is_placeholder_sku_name
     from tenants.models import Tenant
 
     brand = (
         Tenant.objects.filter(id=tenant_id).values_list("name", flat=True).first() or ""
-    )
-    products = [
-        (pid, " ".join((name or "").split()))
+    ).strip()
+    raw_by_id = {
+        pid: " ".join((name or "").split())
         for pid, name in Product.objects.filter(tenant_id=tenant_id)
         .order_by("name", "id")
         .values_list("id", "name")
-        if (name or "").strip()
-    ]
-    return brand.strip(), products
+        if (name or "").strip() and not is_placeholder_sku_name(name)
+    }
+    formatted = format_sku_name_map(raw_by_id, brand)
+    products = [(pid, formatted.get(pid, raw)) for pid, raw in raw_by_id.items()]
+    return brand, products
 
 
 def is_own_name(name_norm: str, brand: str, product_names: list[str]) -> bool:
@@ -656,23 +659,34 @@ def product_lines(tenant_id: int, start: date | None, end: date | None) -> list[
     sold total has no per-product sold. Sampled is the recap's per-product
     sample rows: what was recorded as handed out.
     """
+    from events.models import Product
+    from recaps.catalog_hygiene import is_placeholder_sku_name, smart_case_shouting_sku
+
     window = _inclusive_dates_to_window(start, end)
     _brand, products = tenant_names(tenant_id)
+    display_by_pid = dict(products)
     catalog = {normalise(name): name for _pid, name in products}
+    for pid, raw_name in Product.objects.filter(tenant_id=tenant_id).values_list("id", "name"):
+        if pid in display_by_pid and raw_name:
+            catalog.setdefault(normalise(raw_name), display_by_pid[pid])
     lines: list[dict] = []
 
     def _add(recap: str, name: str, measure: str, units) -> None:
         name = " ".join((name or "").split())
         units = int(units or 0)
-        if name and units > 0:
-            lines.append(
-                {
-                    "recap": recap,
-                    "product": catalog.get(normalise(name), name),
-                    "measure": measure,
-                    "units": units,
-                }
-            )
+        if not name or units <= 0 or is_placeholder_sku_name(name):
+            return
+        resolved = catalog.get(normalise(name))
+        if not resolved:
+            resolved, _ = smart_case_shouting_sku(name)
+        lines.append(
+            {
+                "recap": recap,
+                "product": resolved,
+                "measure": measure,
+                "units": units,
+            }
+        )
 
     samples = (
         (

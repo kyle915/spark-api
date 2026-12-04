@@ -460,6 +460,47 @@ class TestConsumerBreakdownSchema(AmbassadorsGraphQLTestCase):
             ("Costco", 5),
         ]
 
+    @pytest.mark.django_db(transaction=True)
+    def test_store_cleanup_matches_sku_scorecard_and_preserves_total(self):
+        junk = event_models.Retailer.objects.create(
+            name="Liquors", tenant=self.tenant, created_by=self.sys
+        )
+        ofallon = event_models.Retailer.objects.create(
+            name="Total Ofallon", tenant=self.tenant, created_by=self.sys
+        )
+        twm = event_models.Retailer.objects.create(
+            name="Total Wine & More", tenant=self.tenant, created_by=self.sys
+        )
+        lol = event_models.Retailer.objects.create(
+            name="lol liquor", tenant=self.tenant, created_by=self.sys
+        )
+        # Bare "Liquors" with no fallback becomes missing ("") rather than a bar,
+        # while still counting toward total consumers.
+        self._custom(self._event(day=6, retailer=junk, state=self.ca), 40)
+        # Bare "Liquors" on recap falls back to real store on the event.
+        r_fallback = self._custom(
+            self._event(day=7, retailer=self.costco, state=self.ca), 55
+        )
+        r_fallback.retailer = junk
+        r_fallback.save(update_fields=["retailer"])
+        # "Total Ofallon" merges with "Total Wine & More".
+        self._custom(self._event(day=8, retailer=ofallon, state=self.ca), 80)
+        self._custom(self._event(day=9, retailer=twm, state=self.ca), 70)
+        # All-lowercase "lol liquor" smart-cases to "Lol Liquor".
+        self._custom(self._event(day=10, retailer=lol, state=self.ca), 25)
+
+        rows = consumer_rows(self.tenant.id, date(2026, 10, 1), date(2026, 10, 31))
+        out = summarize_consumers(rows)
+        assert out["total"] == 40 + 55 + 80 + 70 + 25
+        assert sum(r["consumers"] for r in out["by_store"]) == out["total"]
+        assert [(r["label"], r["kind"], r["consumers"]) for r in out["by_store"]] == [
+            ("Total Wine & More", "named", 150),
+            ("Costco", "named", 55),
+            ("Lol Liquor", "named", 25),
+            ("", "missing", 40),
+        ]
+
+
     @pytest.mark.asyncio
     async def test_splits_add_up_and_leave_out_what_kpis_leave_out(self):
         me = await sync_to_async(self._seed)()

@@ -166,3 +166,71 @@ class TestTenantSkuPulse(AmbassadorsGraphQLTestCase):
             "start_date": self.start.isoformat(),
             "end_date": self.end.isoformat(),
         }
+
+    def test_excludes_nonactive_placeholders_and_smart_cases_legacy_skus_across_reports(self):
+        from recaps.comment_insights import product_lines
+        from recaps.explain_facts import product_facts
+
+        retired_type = event_models.ProductType.objects.create(
+            name="Nonactive",
+            tenant=self.tenant,
+            created_by=self.sys,
+        )
+        nonactive = event_models.Product.objects.create(
+            name="Nonactive",
+            product_type=self.product_type,
+            tenant=self.tenant,
+            created_by=self.sys,
+        )
+        shouting = event_models.Product.objects.create(
+            name="TORCH STRAWBERRY LEMONADE 10G",
+            product_type=retired_type,
+            tenant=self.tenant,
+            created_by=self.sys,
+        )
+        shouting_typed = event_models.Product.objects.create(
+            name="TORCH WATERMELON 10MG",
+            product_type=self.product_type,
+            tenant=self.tenant,
+            created_by=self.sys,
+        )
+        r1 = self._custom_recap(approved=True)
+        for prod, qty in (
+            (nonactive, 300),
+            (shouting, 85),
+            (shouting_typed, 45),
+            (self.cola, 20),
+        ):
+            recap_models.CustomRecapProductSample.objects.create(
+                custom_recap=r1,
+                product=prod,
+                quantity=qty,
+                created_by=self.sys,
+            )
+
+        data = tenant_sku_pulse(self.tenant.id, start=self.start, end=self.end)
+        assert data["mode"] == "quantity"
+        # "Nonactive" (300) is excluded from both items and total_samples.
+        assert data["total_samples"] == 85 + 45 + 20
+        assert data["items"] == [
+            {"product": "Strawberry Lemonade 10g", "samples": 85},
+            {"product": "5MG — Watermelon 10mg", "samples": 45},
+            {"product": "5MG — Berry Blast", "samples": 20},
+        ]
+
+        facts = product_facts(self.tenant.id, self.start, self.end)
+        assert [f["label"] for f in facts] == [
+            "Strawberry Lemonade 10g",
+            "5MG — Watermelon 10mg",
+            "5MG — Berry Blast",
+        ]
+
+        lines = product_lines(self.tenant.id, self.start, self.end)
+        line_products = {row["product"] for row in lines}
+        assert "Nonactive" not in line_products
+        assert line_products == {
+            "Strawberry Lemonade 10g",
+            "Watermelon 10mg",
+            "Berry Blast",
+        }
+

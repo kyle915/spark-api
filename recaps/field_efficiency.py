@@ -128,9 +128,19 @@ def summarize_efficiency(rows: list[dict]) -> dict:
             add(by_part[daypart_for_hour(r["hour"])], r)
         name = (r.get("store") or "").strip()
         if name:
-            add(stores.setdefault(name, _bucket()), r)
+            key = name.casefold()
+            entry = stores.get(key)
+            if entry is None:
+                entry = {"label": name, "bucket": _bucket()}
+                stores[key] = entry
+            elif entry["label"] == entry["label"].lower() and name != name.lower():
+                entry["label"] = name
+            add(entry["bucket"], r)
 
-    top = sorted(stores.items(), key=lambda kv: (-kv[1]["sold"], -kv[1]["sampled"], kv[0]))
+    top = sorted(
+        ((entry["label"], entry["bucket"]) for entry in stores.values()),
+        key=lambda kv: (-kv[1]["sold"], -kv[1]["sampled"], kv[0].casefold()),
+    )
 
     def _rows(pairs) -> tuple[list[dict], int]:
         finished: list[dict] = []
@@ -260,7 +270,8 @@ def _with_headline(tenant_id: int, start: date | None, end: date | None, summary
 def _resolve_efficiency_store(recap, aliases: dict[str, str]) -> str:
     """Resolve a recap's display store in the same order as consumer_breakdown,
     falling back to a clean walk-in place/address without leading dates."""
-    from events.retailer_aliases import resolve_store_name
+    from events.retailer_aliases import is_junk_name
+    from recaps.catalog_hygiene import clean_store_display_name
     from recaps.consumer_breakdown import (
         KIND_VENUE,
         _PROGRAM_SEP,
@@ -281,9 +292,9 @@ def _resolve_efficiency_store(recap, aliases: dict[str, str]) -> str:
         getattr(getattr(req, "retailer", None), "name", None) if req is not None else None,
         getattr(req, "retailer_name", None) if req is not None else None,
     ):
-        cleaned = (candidate or "").strip()
+        cleaned = clean_store_display_name(candidate, aliases)
         if cleaned:
-            return resolve_store_name(cleaned, aliases) if aliases else cleaned
+            return cleaned
 
     if event is None:
         return ""
@@ -291,7 +302,7 @@ def _resolve_efficiency_store(recap, aliases: dict[str, str]) -> str:
     if not raw_name:
         return ""
     if not _WALKIN_DATE.match(raw_name):
-        return raw_name
+        return clean_store_display_name(raw_name, aliases)
 
     event_type_name = getattr(getattr(event, "event_type", None), "name", None)
     label, kind = place_from_walkin_title(
@@ -300,7 +311,9 @@ def _resolve_efficiency_store(recap, aliases: dict[str, str]) -> str:
     if label:
         if kind == KIND_VENUE:
             return label
-        return resolve_store_name(label, aliases) if aliases else label
+        cleaned_label = clean_store_display_name(label, aliases)
+        if cleaned_label:
+            return cleaned_label
 
     # Bare street-address walk-in: strip "M/D/YYYY - " and trailing " · <program>".
     stripped = _WALKIN_DATE.sub("", raw_name).strip()
@@ -310,7 +323,9 @@ def _resolve_efficiency_store(recap, aliases: dict[str, str]) -> str:
         if tail.count("(") != tail.count(")"):
             break
         stripped = stripped[:cut].rstrip()
-    return stripped or raw_name
+    if stripped and is_junk_name(stripped):
+        return ""
+    return stripped or ""
 
 
 def tenant_field_efficiency(tenant_id: int, start: date | None, end: date | None) -> dict:
