@@ -189,3 +189,147 @@ def test_shelf_voice_hub_runtime_imports_and_geo_extraction():
     ):
         sql, _params = qs.query.sql_with_params()
         assert "SELECT" in sql.upper()
+
+
+def test_shelf_voice_hub_bulk_headers_and_cache_invalidation(db, settings):
+    """Verify store_headers_bulk matches store_header and shelf_voice_hub caches + invalidates."""
+    import uuid
+    from datetime import date, datetime
+    from django.core.cache import cache
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+    from django.utils import timezone
+    from ambassadors.tests.base import AmbassadorsGraphQLTestCase
+    from events import models as event_models
+    from recaps import models as recap_models
+    from recaps.shelf_voice_hub import build_shelf_voice_hub
+    from recaps.store_places import store_header, store_headers_bulk, tenant_places
+
+    settings.GS_BUCKET_NAME = "spark-test-bkt"
+    cache.clear()
+    helper = AmbassadorsGraphQLTestCase()
+    helper.setup_default_roles()
+    sys_user = helper.get_system_user()
+    uid = str(uuid.uuid4())[:8]
+
+    tenant = helper.create_tenant(name="Shelf Fast Brand", slug=f"shelf-fast-{uid}")
+    loc = helper.create_location(name="Austin", code="ATX", zip_code="78701", tenant=tenant)
+    tx, _ = event_models.State.objects.get_or_create(
+        code="TX", defaults={"name": "Texas", "created_by": sys_user}
+    )
+    client_row = helper.create_client(
+        name="Client", email=f"c-{uid}@example.com", tenant=tenant
+    )
+    dist = helper.create_distributor(
+        name="Distro", email=f"d-{uid}@example.com", location=loc, tenant=tenant
+    )
+    rstatus = helper.create_request_status(
+        name="Scheduled", tenant=tenant, create_event=True
+    )
+    rtype = helper.create_request_type("Retail Sampling", tenant)
+    etype = event_models.EventType.objects.create(
+        name="Retail Sampling", slug=f"ret-ev-{uid}", tenant=tenant, created_by=sys_user
+    )
+    tpl = recap_models.CustomRecapTemplate.objects.create(
+        name="Retail Recap", event_type=etype, tenant=tenant, created_by=sys_user
+    )
+    ftype, _ = recap_models.FileType.objects.get_or_create(
+        name="image/jpeg", defaults={"created_by": sys_user}
+    )
+    shelf_cat = recap_models.FileRecapCategory.objects.create(
+        name="Shelf Photo", tenant=tenant, created_by=sys_user
+    )
+
+    created_files = []
+    for idx in range(1, 5):
+        ret = helper.create_retailer(
+            name=f"HEB #{100 + idx}",
+            address=f"{100 + idx} Congress Ave",
+            store_contact="mgr",
+            location=loc,
+            tenant=tenant,
+        )
+        when = timezone.make_aware(datetime(2026, 11, idx, 12, 0))
+        req = helper.create_request(
+            name=f"Demo {idx}",
+            date=when,
+            address=f"{100 + idx} Congress Ave, Austin, TX 78701",
+            client=client_row,
+            distributor=dist,
+            retailer=ret,
+            request_type=rtype,
+            tenant=tenant,
+            status=rstatus,
+            state=tx,
+        )
+        ev = req.event_set.first() or helper.create_event(
+            name=f"HEB #{100 + idx} Demo", tenant=tenant
+        )
+        event_models.Event.objects.filter(id=ev.id).update(
+            date=when,
+            state=tx,
+            retailer=ret,
+            request=req,
+            event_type=etype,
+            address=req.address,
+        )
+        cr = recap_models.CustomRecap.objects.create(
+            name=ev.name,
+            event=ev,
+            tenant=tenant,
+            custom_recap_template=tpl,
+            approved=True,
+            created_by=sys_user,
+        )
+        rf = recap_models.CustomRecapFile.objects.create(
+            name=f"shelf-{idx}.jpg",
+            url=f"recap_files/shelf-{idx}.jpg",
+            approved=True,
+            custom_recap=cr,
+            file_type=ftype,
+            file_recap_category=shelf_cat,
+            created_by=sys_user,
+        )
+        recap_models.ShelfReading.objects.create(
+            custom_recap_file=rf,
+            status=recap_models.ShelfReading.STATUS_READ,
+            product_on_shelf="yes",
+            facings=4,
+            price_tag_visible="yes",
+            price="3.99",
+            out_of_stock_gap="no",
+        )
+        created_files.append(rf)
+
+    places = tenant_places(tenant.id)
+    keys = sorted(places.keys())
+    assert len(keys) == 4
+
+    with CaptureQueriesContext(connection) as ctx_bulk:
+        bulk = store_headers_bulk(tenant.id, places, keys)
+    # Bulk lookup resolves all 4 stores in <= 3 queries (aliases + Request batch), never N+1.
+    assert len(ctx_bulk) <= 3
+    for k in keys:
+        assert bulk[k] == store_header(tenant.id, places, k)
+
+    hub1 = build_shelf_voice_hub(tenant.id, date(2026, 10, 1), date(2026, 11, 30))
+    assert hub1["audited_visits"] == 4
+    assert hub1["on_shelf_count"] == 4
+
+    # Second call hits cached_tenant_report (1 stamp SQL query only).
+    with CaptureQueriesContext(connection) as ctx_cached:
+        hub2 = build_shelf_voice_hub(tenant.id, date(2026, 10, 1), date(2026, 11, 30))
+    assert len(ctx_cached) <= 1
+    assert hub2["on_shelf_count"] == 4
+
+    # Staff shelf correction updates _STAMP_SQL immediately without manual cache clear.
+    recap_models.ShelfReadingCorrection.objects.create(
+        custom_recap_file=created_files[0],
+        product_on_shelf="no",
+        price_tag_visible="no",
+        out_of_stock_gap="yes",
+        corrected_by=sys_user,
+    )
+    hub3 = build_shelf_voice_hub(tenant.id, date(2026, 10, 1), date(2026, 11, 30))
+    assert hub3["on_shelf_count"] == 3
+    assert hub3["not_found_count"] == 1

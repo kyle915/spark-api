@@ -130,8 +130,18 @@ def live_events(tenant_id: int):
     )
 
 
-def store_header(tenant_id: int, places: Places, key: str) -> dict:
-    """Name, address, city and state of a store, from its requests or events."""
+def store_headers_bulk(
+    tenant_id: int,
+    places: Places,
+    keys,
+    *,
+    aliases: dict[str, str] | None = None,
+) -> dict[str, dict]:
+    """Batched ``{store_key: {name, address, city, state}}`` for many keys at once.
+
+    Eliminates per-store N+1 queries on Request / Event / CustomRecap / Recap /
+    RetailerAlias and O(Stores * AllRequests) scans over ``places.index``.
+    """
     from collections import Counter
 
     from events.map_points import _stored_point, is_lookup_worthy
@@ -142,20 +152,48 @@ def store_header(tenant_id: int, places: Places, key: str) -> dict:
     from recaps.filed import custom_filed_q, legacy_filed_q
     from recaps.models import CustomRecap, Recap
 
-    aliases = accepted_alias_map(tenant_id)
-    names: Counter[str] = Counter()
-    address = ""
-    city = ""
-    state = ""
+    wanted = {str(k) for k in keys if k}
+    if not wanted:
+        return {}
 
-    req_ids = places.requests_of(key)
-    if req_ids:
-        rows = (
-            Request.objects.filter(tenant_id=tenant_id, pk__in=req_ids)
+    aliases_map = aliases if aliases is not None else accepted_alias_map(tenant_id)
+
+    reqs_by_key: dict[str, list[int]] = {}
+    for pk, sk in places.index.by_request.items():
+        if sk in wanted:
+            reqs_by_key.setdefault(sk, []).append(int(pk))
+    for rlist in reqs_by_key.values():
+        rlist.sort()
+
+    evs_by_key: dict[str, list[int]] = {}
+    for pk, sk in places.index.by_event.items():
+        if sk in wanted:
+            evs_by_key.setdefault(sk, []).append(int(pk))
+    for elist in evs_by_key.values():
+        elist.sort()
+
+    all_req_ids = sorted({pk for rlist in reqs_by_key.values() for pk in rlist})
+    req_by_id: dict[int, object] = {}
+    if all_req_ids:
+        for req in (
+            Request.objects.filter(tenant_id=tenant_id, pk__in=all_req_ids)
             .select_related("retailer", "location", "state", "map_point")
             .order_by("pk")
-        )
-        for req in rows:
+        ):
+            req_by_id[int(req.pk)] = req
+
+    acc: dict[str, dict] = {}
+    fallback_keys: list[str] = []
+
+    for key in wanted:
+        names: Counter[str] = Counter()
+        address = ""
+        city = ""
+        state = ""
+        for rpk in reqs_by_key.get(key, ()):
+            req = req_by_id.get(rpk)
+            if req is None:
+                continue
             mp = getattr(req, "map_point", None)
             mp_ok = mp is not None and _stored_point(req, mp) is not None
             mp_name = (mp.resolved_name or "").strip() if mp_ok else ""
@@ -170,7 +208,7 @@ def store_header(tenant_id: int, places: Places, key: str) -> dict:
                 "",
             )
             if label:
-                names[resolve_store_name(label, aliases)] += 1
+                names[resolve_store_name(label, aliases_map)] += 1
             eff_addr = (
                 (req.address or "").strip()
                 if is_lookup_worthy(req.address)
@@ -188,10 +226,20 @@ def store_header(tenant_id: int, places: Places, key: str) -> dict:
             if not state and code:
                 state = code.upper()
 
-    ev_ids = places.events_of(key)
-    if ev_ids and (not names or not address or not state):
-        events = list(
-            Event.objects.filter(tenant_id=tenant_id, pk__in=ev_ids)
+        acc[key] = {
+            "names": names,
+            "address": address,
+            "city": city,
+            "state": state,
+        }
+        if evs_by_key.get(key) and (not names or not address or not state):
+            fallback_keys.append(key)
+
+    if fallback_keys:
+        all_ev_ids = sorted({pk for k in fallback_keys for pk in evs_by_key[k]})
+        ev_by_id = {
+            int(ev.pk): ev
+            for ev in Event.objects.filter(tenant_id=tenant_id, pk__in=all_ev_ids)
             .select_related(
                 "retailer",
                 "retailer__location",
@@ -202,11 +250,11 @@ def store_header(tenant_id: int, places: Places, key: str) -> dict:
                 "map_point",
             )
             .order_by("pk")
-        )
+        }
         recap_info: dict[int, tuple[str, str, str, str, str]] = {}
         for ev_id, r_name, t_name, t_addr, loc_n, st_c in (
             CustomRecap.objects.filter(
-                custom_filed_q(), event_id__in=ev_ids, archived_at__isnull=True
+                custom_filed_q(), event_id__in=all_ev_ids, archived_at__isnull=True
             )
             .values_list(
                 "event_id",
@@ -229,7 +277,7 @@ def store_header(tenant_id: int, places: Places, key: str) -> dict:
                 )
         for ev_id, r_name, loc_n, st_c in (
             Recap.objects.filter(
-                legacy_filed_q(), event_id__in=ev_ids, archived_at__isnull=True
+                legacy_filed_q(), event_id__in=all_ev_ids, archived_at__isnull=True
             )
             .values_list("event_id", "retailer__name", "location__name", "state__code")
             .order_by("event_id", "-approved", "-submited_at", "-id")
@@ -238,58 +286,90 @@ def store_header(tenant_id: int, places: Places, key: str) -> dict:
             if eid not in recap_info:
                 recap_info[eid] = (r_name or "", "", "", loc_n or "", st_c or "")
 
-        for ev in events:
-            r_name, t_name, t_addr, r_loc, r_st = recap_info.get(
-                int(ev.pk), ("", "", "", "", "")
-            )
-            try:
-                mp = ev.map_point
-            except Exception:  # noqa: BLE001
-                mp = None
-            mp_ok = mp is not None and _stored_point(ev, mp) is not None
-            mp_name = (mp.resolved_name or "").strip() if mp_ok else ""
-            mp_addr = (mp.resolved_address or "").strip() if mp_ok else ""
-            ev_ret_name = getattr(getattr(ev, "retailer", None), "name", None) or ""
-            ev_label = clean_store_label(ev.name)
-            if is_date_only(ev_label):
-                ev_label = ""
-            raw_label = next(
-                (
-                    s.strip()
-                    for s in (r_name, ev_ret_name, mp_name, t_name, ev_label)
-                    if s and s.strip()
-                ),
-                "",
-            )
-            if raw_label:
-                names[resolve_store_name(clean_store_label(raw_label), aliases)] += 1
-            eff_addr = (
-                (ev.address or "").strip()
-                if is_lookup_worthy(ev.address)
-                else (
-                    mp_addr
-                    or (t_addr.strip() if is_lookup_worthy(t_addr) else "")
-                    or (ev.address or "").strip()
+        for key in fallback_keys:
+            st = acc[key]
+            names = st["names"]
+            address = st["address"]
+            city = st["city"]
+            state = st["state"]
+            for epk in evs_by_key.get(key, ()):
+                ev = ev_by_id.get(epk)
+                if ev is None:
+                    continue
+                r_name, t_name, t_addr, r_loc, r_st = recap_info.get(
+                    int(ev.pk), ("", "", "", "", "")
                 )
-            )
-            loc = getattr(ev, "location", None) or getattr(
-                getattr(ev, "retailer", None), "location", None
-            )
-            st_obj = getattr(ev, "state", None) or getattr(loc, "state", None)
-            loc_name = (getattr(loc, "name", None) or r_loc or "").strip()
-            code = (getattr(st_obj, "code", None) or r_st or "").strip().upper()
-            if not address and eff_addr:
-                address = eff_addr
-                geo = parse_address_geo(address)
-                city = (loc_name or geo.city or "").strip()
-                state = (code or geo.state_code or "").upper()
-            if not city and loc_name:
-                city = loc_name
-            if not state and code:
-                state = code
+                try:
+                    mp = ev.map_point
+                except Exception:  # noqa: BLE001
+                    mp = None
+                mp_ok = mp is not None and _stored_point(ev, mp) is not None
+                mp_name = (mp.resolved_name or "").strip() if mp_ok else ""
+                mp_addr = (mp.resolved_address or "").strip() if mp_ok else ""
+                ev_ret_name = (
+                    getattr(getattr(ev, "retailer", None), "name", None) or ""
+                )
+                ev_label = clean_store_label(ev.name)
+                if is_date_only(ev_label):
+                    ev_label = ""
+                raw_label = next(
+                    (
+                        s.strip()
+                        for s in (r_name, ev_ret_name, mp_name, t_name, ev_label)
+                        if s and s.strip()
+                    ),
+                    "",
+                )
+                if raw_label:
+                    names[
+                        resolve_store_name(clean_store_label(raw_label), aliases_map)
+                    ] += 1
+                eff_addr = (
+                    (ev.address or "").strip()
+                    if is_lookup_worthy(ev.address)
+                    else (
+                        mp_addr
+                        or (t_addr.strip() if is_lookup_worthy(t_addr) else "")
+                        or (ev.address or "").strip()
+                    )
+                )
+                loc = getattr(ev, "location", None) or getattr(
+                    getattr(ev, "retailer", None), "location", None
+                )
+                st_obj = getattr(ev, "state", None) or getattr(loc, "state", None)
+                loc_name = (getattr(loc, "name", None) or r_loc or "").strip()
+                code = (getattr(st_obj, "code", None) or r_st or "").strip().upper()
+                if not address and eff_addr:
+                    address = eff_addr
+                    geo = parse_address_geo(address)
+                    city = (loc_name or geo.city or "").strip()
+                    state = (code or geo.state_code or "").upper()
+                if not city and loc_name:
+                    city = loc_name
+                if not state and code:
+                    state = code
+            st["address"] = address
+            st["city"] = city
+            st["state"] = state
 
-    name = names.most_common(1)[0][0] if names else ""
-    return {"name": name, "address": address, "city": city, "state": state}
+    return {
+        key: {
+            "name": st["names"].most_common(1)[0][0] if st["names"] else "",
+            "address": st["address"],
+            "city": st["city"],
+            "state": st["state"],
+        }
+        for key, st in acc.items()
+    }
+
+
+def store_header(tenant_id: int, places: Places, key: str) -> dict:
+    """Name, address, city and state of a store, from its requests or events."""
+    if not key:
+        return {"name": "", "address": "", "city": "", "state": ""}
+    return store_headers_bulk(tenant_id, places, (key,)).get(
+        key, {"name": "", "address": "", "city": "", "state": ""}
+    )
 
 
 def named_store_links(tenant_id: int) -> list[dict]:

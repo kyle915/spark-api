@@ -275,13 +275,38 @@ def _legacy_rows(tenant_id: int, window):
     )
 
 
-def _custom_rows(tenant_id: int, window):
+def _comment_field_names(tenant_id: int) -> dict[int, str]:
+    """Map ``{custom_field_id: name}`` for comment fields on this tenant's templates."""
+    from django.db.models import Q
+    from recaps.models import CustomField, CustomRecap
+
+    tpl_ids = list(
+        CustomRecap.objects.filter(tenant_id=tenant_id)
+        .values_list("custom_recap_template_id", flat=True)
+        .distinct()
+    )
+    q = Q(custom_recap_template__tenant_id=tenant_id)
+    if tpl_ids:
+        q |= Q(custom_recap_template_id__in=tpl_ids)
+    return {
+        int(fid): (fname or "")
+        for fid, fname in CustomField.objects.filter(
+            q, name__iregex=_COMMENT_FIELD_IREGEX
+        ).values_list("id", "name")
+        if not _BA_NAME_FIELD_RE.search(fname or "")
+    }
+
+
+def _custom_rows(tenant_id: int, window, *, field_ids: list[int] | None = None):
+    fids = field_ids if field_ids is not None else list(_comment_field_names(tenant_id))
+    if not fids:
+        return CustomFieldValue.objects.none()
     recap = "custom_recap__"
     return (
         _client_visible(
             CustomFieldValue.objects.filter(
                 custom_recap__tenant_id=tenant_id,
-                custom_field__name__iregex=_COMMENT_FIELD_IREGEX,
+                custom_field_id__in=fids,
             ),
             "custom_recap__event__",
             recap,
@@ -291,7 +316,7 @@ def _custom_rows(tenant_id: int, window):
         .order_by("-_day", "-id")
         .values_list(
             "custom_recap_id",
-            "custom_field__name",
+            "custom_field_id",
             "value",
             "custom_recap__ambassador__user__first_name",
             "custom_recap__ambassador__user__last_name",
@@ -319,8 +344,9 @@ def gather_comments(
     store's, for the store profile). Give both or neither.
     """
     window = _inclusive_dates_to_window(start, end)
+    fname_by_fid = _comment_field_names(tenant_id)
     legacy_rows = _legacy_rows(tenant_id, window)
-    custom_rows = _custom_rows(tenant_id, window)
+    custom_rows = _custom_rows(tenant_id, window, field_ids=list(fname_by_fid))
     if legacy_ids is not None or custom_ids is not None:
         legacy_rows = legacy_rows.filter(recap_id__in=list(legacy_ids or ()))
         custom_rows = custom_rows.filter(custom_recap_id__in=list(custom_ids or ()))
@@ -348,11 +374,10 @@ def gather_comments(
             raw.append((key, KIND_GENERAL, value))
         raw.append((key, KIND_DECLINE, decline))
 
-    for recap_id, field_name, value, first, last, external in custom_rows.iterator():
+    kind_by_fid = {fid: _field_kind(fname) for fid, fname in fname_by_fid.items()}
+    for recap_id, field_id, value, first, last, external in custom_rows.iterator():
         _note_names(first, last, external)
-        if _BA_NAME_FIELD_RE.search(field_name or ""):
-            continue
-        raw.append((f"C{recap_id}", _field_kind(field_name), value))
+        raw.append((f"C{recap_id}", kind_by_fid.get(int(field_id), KIND_GENERAL), value))
 
     # Longest first, so "Jordan Rivera Jr" is replaced before "Jordan Rivera".
     ordered_names = sorted(names, key=len, reverse=True)

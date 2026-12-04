@@ -686,14 +686,21 @@ class ShelfCheckMutations:
 
         def _run() -> RecapShelfReadings:
             from recaps.models import CustomRecap
+            from recaps.report_cache import bump_tenant_report_cache
 
-            if not CustomRecap.objects.filter(id=rid).exists():
+            rec_tid = (
+                CustomRecap.objects.filter(id=rid)
+                .values_list("tenant_id", flat=True)
+                .first()
+            )
+            if rec_tid is None:
                 return _not_allowed()
             try:
                 message = _read_message(shelf_check.read_recap_shelf_photos(rid))
             except Exception:  # noqa: BLE001
                 logger.exception("readRecapShelfPhotos failed recap=%s", rid)
                 message = "Photos could not be read. Try again later."
+            bump_tenant_report_cache(rec_tid)
             result = _load_recap_photos(rid)
             result.message = message
             return result
@@ -731,6 +738,11 @@ class ShelfCheckMutations:
                 )
             except ValueError as exc:
                 return CorrectShelfReadingPayload(success=False, message=str(exc))
+            from recaps.report_cache import bump_tenant_report_cache
+
+            rec_tid = getattr(getattr(recap_file, "custom_recap", None), "tenant_id", None)
+            if rec_tid:
+                bump_tenant_report_cache(rec_tid)
             rows = [
                 row
                 for row in shelf_check.recap_shelf_photos(recap_file.custom_recap_id)

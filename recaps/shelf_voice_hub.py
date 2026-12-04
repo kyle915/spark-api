@@ -174,11 +174,31 @@ def build_shelf_voice_hub(
     end: date | None,
 ) -> dict[str, Any]:
     """Assemble full Shelf Compliance, Pricing & Competitor Voice Hub payload."""
+    from recaps.report_cache import cached_tenant_report
+
+    cache_params = {
+        "start": start.isoformat() if start else None,
+        "end": end.isoformat() if end else None,
+    }
+    return cached_tenant_report(
+        "shelf_voice_hub",
+        tenant_id,
+        cache_params,
+        lambda: _build_shelf_voice_hub_uncached(tenant_id, start, end),
+        deepcopy_result=False,
+    )
+
+
+def _build_shelf_voice_hub_uncached(
+    tenant_id: int,
+    start: date | None,
+    end: date | None,
+) -> dict[str, Any]:
+    """Uncached builder for Shelf Compliance, Pricing & Competitor Voice Hub."""
     from events.retailer_aliases import accepted_alias_map
     from recaps.comment_insights import (
         brand_key,
         normalise,
-        written_in,
     )
     from recaps.feedback_themes import _short_quote, gather_comments
     from recaps.models import CustomRecap, CustomRecapFile, Recap
@@ -192,7 +212,7 @@ def build_shelf_voice_hub(
         retail_recap_q,
         visit_answer,
     )
-    from recaps.store_places import store_header, tenant_places
+    from recaps.store_places import store_headers_bulk, tenant_places
     from recaps.store_signals import normalize_store_signals
     from recaps.tenant_overview import (
         _approved_only,
@@ -251,17 +271,30 @@ def build_shelf_voice_hub(
 
     recap_meta: dict[int, dict[str, Any]] = {}
     legacy_meta: dict[int, dict[str, Any]] = {}
-    header_by_skey: dict[str, dict[str, Any]] = {}
+    header_by_skey: dict[str, dict[str, Any]] = (
+        store_headers_bulk(
+            tenant_id, places, set(event_store_map.values()), aliases=aliases
+        )
+        if event_store_map
+        else {}
+    )
     competitor_promos: list[dict[str, Any]] = []
     stockout_by_store: dict[str, str] = {}
     promo_by_store: dict[str, str] = {}
+
+    def _warm_headers(keys) -> None:
+        missing = [k for k in keys if k and k not in header_by_skey]
+        if missing:
+            header_by_skey.update(
+                store_headers_bulk(tenant_id, places, missing, aliases=aliases)
+            )
 
     def _cached_header(skey: str | None) -> dict[str, Any]:
         if not skey:
             return {}
         if skey not in header_by_skey:
-            header_by_skey[skey] = store_header(tenant_id, places, skey)
-        return header_by_skey[skey]
+            _warm_headers((skey,))
+        return header_by_skey.get(skey, {})
 
     for rec in recaps:
         ev = getattr(rec, "event", None)
@@ -652,6 +685,7 @@ def build_shelf_voice_hub(
                 )
                 extra_eids = {int(r.event_id) for r in extra_recs if r.event_id}
                 extra_smap = places.for_event_ids(extra_eids) if extra_eids else {}
+                _warm_headers(set(extra_smap.values()))
                 for rec in extra_recs:
                     ev = getattr(rec, "event", None)
                     skey = extra_smap.get(int(rec.event_id)) if rec.event_id else None
@@ -687,6 +721,7 @@ def build_shelf_voice_hub(
                 )
                 leg_eids = {int(r.event_id) for r in extra_legacy if r.event_id}
                 leg_smap = places.for_event_ids(leg_eids) if leg_eids else {}
+                _warm_headers(set(leg_smap.values()))
                 for rec in extra_legacy:
                     ev = getattr(rec, "event", None)
                     skey = leg_smap.get(int(rec.event_id)) if rec.event_id else None
@@ -704,13 +739,21 @@ def build_shelf_voice_hub(
                         "event_date": _event_day_iso(ev, rec),
                     }
 
-            brand_norms = [(b, normalise(b)) for b in known_brands if normalise(b)]
+            brand_matchers = [
+                (b, f" {bn} ", bn.replace(" ", ""))
+                for b in known_brands
+                if (bn := normalise(b))
+            ]
 
             def _tally_by_market(comments_list):
                 counts: dict[tuple[str, str], dict[str, Any]] = {}
                 seen_recap_brand: set[tuple[str, str]] = set()
                 for c in comments_list:
                     cnorm = normalise(c.text)
+                    if not cnorm:
+                        continue
+                    cpadded = f" {cnorm} "
+                    cwords = set(cnorm.split())
                     meta = None
                     if c.recap.startswith("C"):
                         try:
@@ -726,8 +769,8 @@ def build_shelf_voice_hub(
                         meta["market"] if meta else "General / Unmapped"
                     )
                     st_code = meta["state_code"] if meta else ""
-                    for bdisplay, bnorm in brand_norms:
-                        if not written_in(cnorm, bnorm):
+                    for bdisplay, bspaced, bnospace in brand_matchers:
+                        if bspaced not in cpadded and bnospace not in cwords:
                             continue
                         rk = (c.recap, bdisplay)
                         if rk in seen_recap_brand:

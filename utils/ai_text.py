@@ -350,6 +350,7 @@ def generate_json(
     # AiUnavailable here (the documented "no key" contract) rather than being
     # swallowed into the None return below.
     headers = _auth_headers()
+    effective_effort = reasoning_effort or ("low" if small else None)
 
     def _ask(model_name: str) -> dict:
         payload = {
@@ -365,8 +366,8 @@ def generate_json(
                 },
             },
         }
-        if reasoning_effort and _supports_reasoning_effort(model_name):
-            payload["reasoning_effort"] = reasoning_effort
+        if effective_effort and _supports_reasoning_effort(model_name):
+            payload["reasoning_effort"] = effective_effort
         body = _post_json(
             OPENAI_CHAT_COMPLETIONS_URL,
             payload,

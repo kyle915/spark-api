@@ -33,6 +33,7 @@ SELECT
       COALESCE(SUM(CASE WHEN approved THEN 1 ELSE 0 END), 0),
       COALESCE(SUM(CASE WHEN archived_at IS NULL THEN 1 ELSE 0 END), 0),
       COALESCE(SUM(CASE WHEN exclude_from_aggregates THEN 1 ELSE 0 END), 0),
+      COALESCE(SUM(CASE WHEN store_signals IS NOT NULL THEN 1 ELSE 0 END), 0),
       COALESCE(SUM(COALESCE(retailer_id, 0)), 0),
       COALESCE(SUM(COALESCE(state_id, 0)), 0),
       COALESCE(SUM(COALESCE(location_id, 0)), 0),
@@ -62,7 +63,28 @@ SELECT
       COUNT(*),
       COALESCE(MAX(id), 0),
       COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0)
-   ) FROM events_retaileralias WHERE tenant_id = %s AND status = 'accepted')
+   ) FROM events_retaileralias WHERE tenant_id = %s AND status = 'accepted'),
+  (SELECT CONCAT_WS(':',
+      COUNT(*),
+      COALESCE(MAX(sr.id), 0),
+      COALESCE((EXTRACT(EPOCH FROM MAX(sr.read_at)) * 1000000)::bigint, 0)
+   ) FROM recaps_shelfreading sr
+     INNER JOIN recaps_customrecapfile cf ON cf.id = sr.custom_recap_file_id
+     INNER JOIN recaps_customrecap cr ON cr.id = cf.custom_recap_id
+     WHERE cr.tenant_id = %s),
+  (SELECT CONCAT_WS(':',
+      COUNT(*),
+      COALESCE(MAX(sc.id), 0),
+      COALESCE((EXTRACT(EPOCH FROM MAX(sc.corrected_at)) * 1000000)::bigint, 0)
+   ) FROM recaps_shelfreadingcorrection sc
+     INNER JOIN recaps_customrecapfile cf ON cf.id = sc.custom_recap_file_id
+     INNER JOIN recaps_customrecap cr ON cr.id = cf.custom_recap_id
+     WHERE cr.tenant_id = %s),
+  (SELECT CONCAT_WS(':',
+      COUNT(*),
+      COALESCE(MAX(id), 0),
+      COALESCE((EXTRACT(EPOCH FROM MAX(generated_at)) * 1000000)::bigint, 0)
+   ) FROM tenants_tenantcommentinsight WHERE tenant_id = %s)
 """
 
 
@@ -83,7 +105,7 @@ def _tenant_db_stamp(tenant_id: int) -> str:
     tid = int(tenant_id)
     try:
         with connection.cursor() as cur:
-            cur.execute(_STAMP_SQL, [tid, tid, tid, tid, tid])
+            cur.execute(_STAMP_SQL, [tid] * 8)
             row = cur.fetchone()
         if not row:
             return "0"
