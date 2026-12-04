@@ -149,7 +149,13 @@ def is_junk_name(name: str | None) -> bool:
         return True
     if not re.search(r"[A-Za-z]", cleaned):
         return True
-    return _words(cleaned) in _NON_ANSWERS
+    norm = _words(cleaned)
+    if not norm or norm in _NON_ANSWERS:
+        return True
+    words = norm.split()
+    if all(w in _GENERIC_WORDS for w in words):
+        return True
+    return False
 
 
 def _city_of(address: str | None) -> str:

@@ -45,6 +45,7 @@ query TenantSkuScorecard(
     totalDemos
     totalSamples
     totalUnitsSold
+    unattributedUnitsSold
     startDate
     endDate
     items {
@@ -511,6 +512,7 @@ class TestTenantSkuScorecard(AmbassadorsGraphQLTestCase):
         assert sc["totalSkus"] == 2
         assert sc["totalSamples"] == 190  # Tropical: 50+20+30+40=140, Lime: 30+20=50
         assert sc["totalUnitsSold"] == 46  # Tropical: 20+0+10+10=40, Lime: 6+0=6
+        assert sc["unattributedUnitsSold"] == 10  # r2 multi-SKU recap logged 10 total sold without per-SKU split
 
         trop = sc["items"][0]
         assert trop["productName"] == "Tropical Punch"
@@ -945,3 +947,69 @@ class TestTenantSkuScorecard(AmbassadorsGraphQLTestCase):
         by_name = {item["productName"]: item for item in sc["items"]}
         assert by_name["Tropical Punch"]["conversionPct"] == 25.0
         assert by_name["Classic Lime"]["conversionPct"] is None
+
+    @pytest.mark.asyncio
+    async def test_smart_cases_shouting_skus_and_cleans_generic_or_lowercase_retailers(self):
+        def _seed():
+            self.tenant.name = "Torch THC"
+            self.tenant.save(update_fields=["name"])
+
+            shouting = event_models.Product.objects.create(
+                name="TORCH STRAWBERRY LEMONADE 10G",
+                product_type=self.ptype,
+                tenant=self.tenant,
+                created_by=self.sys,
+            )
+            shouting_pack = event_models.Product.objects.create(
+                name="TORCH WATERMELON 10MG 4-PACK",
+                product_type=self.ptype,
+                tenant=self.tenant,
+                created_by=self.sys,
+            )
+
+            r_junk = self._retailer("Liquors")
+            r_lower = self._retailer("lol liquor")
+            r_ofallon = self._retailer("Total Ofallon")
+
+            _e1, rec1 = self._make_event_and_custom_recap(
+                retailer=r_junk, state=self.tx_state, day_offset=1
+            )
+            recap_models.CustomRecapProductSample.objects.create(
+                custom_recap=rec1, product=shouting, quantity=20, created_by=self.sys
+            )
+            self._add_cfv(rec1, self.f_sold_total, "4")
+
+            _e2, rec2 = self._make_event_and_custom_recap(
+                retailer=r_lower, state=self.tx_state, day_offset=2
+            )
+            recap_models.CustomRecapProductSample.objects.create(
+                custom_recap=rec2, product=shouting_pack, quantity=30, created_by=self.sys
+            )
+            self._add_cfv(rec2, self.f_sold_total, "6")
+
+            _e3, rec3 = self._make_event_and_custom_recap(
+                retailer=r_ofallon, state=self.tx_state, day_offset=3
+            )
+            recap_models.CustomRecapProductSample.objects.create(
+                custom_recap=rec3, product=self.tropical, quantity=25, created_by=self.sys
+            )
+            self._add_cfv(rec3, self.f_sold_total, "5")
+
+        await sync_to_async(_seed)()
+
+        res = await self._execute_query_authenticated(
+            SKU_SCORECARD_QUERY,
+            {"tenantId": str(self.tenant.id), "startDate": self.start, "endDate": self.end},
+            self.client_user,
+            self.endpoint,
+        )
+        assert res.errors is None, res.errors
+        items = {i["productName"]: i for i in res.data["tenantSkuScorecard"]["items"]}
+        assert "Strawberry Lemonade 10g" in items
+        assert "Watermelon 10mg 4-Pack" in items
+        # Generic bare category "Liquors" is excluded from topRetailers
+        assert items["Strawberry Lemonade 10g"]["topRetailers"] == []
+        # Lowercase "lol liquor" is smart-cased
+        assert items["Watermelon 10mg 4-Pack"]["topRetailers"][0]["retailerName"] == "Lol Liquor"
+        # "Total Ofallon" canonicalizes to "Total Wine & More"
+        assert items["Tropical Punch"]["topRetailers"][0]["retailerName"] == "Total Wine & More"

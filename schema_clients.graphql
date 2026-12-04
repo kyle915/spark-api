@@ -12526,6 +12526,7 @@ type TenantSkuScorecard {
   totalDemos: Int!
   totalSamples: Int!
   totalUnitsSold: Int!
+  unattributedUnitsSold: Int!
   startDate: String
   endDate: String
 }

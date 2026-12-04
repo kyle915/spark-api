@@ -159,11 +159,115 @@ _NON_SKU_PLACEHOLDER_RE = re.compile(
     re.IGNORECASE,
 )
 
+_UNIT_TOKEN_RE = re.compile(
+    r"^(\d+(?:\.\d+)?)(MG|MCG|G|KG|OZ|FLOZ|ML|L|PK|CT)$",
+    re.IGNORECASE,
+)
+_PACK_TOKEN_RE = re.compile(r"^(\d+)-(PACK|PK|CT)$", re.IGNORECASE)
+_KEEP_UPPER_ACRONYMS = frozenset(
+    {"THC", "CBD", "CBG", "CBN", "IPA", "RTD", "NA", "BBQ", "XO", "VSOP", "USA"}
+)
+_LOWER_CONNECTORS = frozenset({"and", "or", "with", "of", "in", "by", "for", "the"})
+_TOTAL_WINE_VARIANT_RE = re.compile(
+    r"^(?:total\s+wine(?:\s+(?:&|and)\s+more)?\b|total\s+o'?fallon\b)",
+    re.IGNORECASE,
+)
+
 
 def _is_placeholder_sku_name(name: str | None) -> bool:
     if not name or not name.strip():
         return True
     return bool(_NON_SKU_PLACEHOLDER_RE.match(name))
+
+
+def _smart_case_shouting_sku(raw: str) -> tuple[str, bool]:
+    """Convert ALL-CAPS legacy SKU names ('TORCH WATERMELON 10MG') to clean Title Case.
+
+    Leaves already mixed-case names ('Strawberry Lemonade 10mg 4-Pack', 'iPhone')
+    completely untouched. Returns ``(formatted, was_shouting)``.
+    """
+    cleaned = " ".join((raw or "").split())
+    letters = [ch for ch in cleaned if ch.isalpha()]
+    if len(letters) < 3 or not all(ch.isupper() for ch in letters):
+        return cleaned, False
+
+    out_tokens: list[str] = []
+    for idx, tok in enumerate(cleaned.split(" ")):
+        m_unit = _UNIT_TOKEN_RE.match(tok)
+        if m_unit:
+            num, unit = m_unit.group(1), m_unit.group(2).lower()
+            if unit == "ml":
+                unit = "mL"
+            out_tokens.append(f"{num}{unit}")
+            continue
+        m_pack = _PACK_TOKEN_RE.match(tok)
+        if m_pack:
+            num, suffix = m_pack.group(1), m_pack.group(2).capitalize()
+            out_tokens.append(f"{num}-{suffix}")
+            continue
+        bare = tok.strip("()[]")
+        if bare.upper() in _KEEP_UPPER_ACRONYMS:
+            out_tokens.append(tok.upper())
+            continue
+        if idx > 0 and tok.lower() in _LOWER_CONNECTORS:
+            out_tokens.append(tok.lower())
+            continue
+        out_tokens.append(
+            "-".join(part.capitalize() for part in tok.split("-"))
+        )
+    return " ".join(out_tokens), True
+
+
+def _format_sku_display_names(
+    pids: list[int],
+    product_by_id: dict[int, Product],
+    tenant_name: str,
+) -> dict[int, str]:
+    """Build clean, collision-free display names for active SKUs on a scorecard."""
+    brand_words = [
+        re.sub(r"[^A-Za-z0-9]", "", w)
+        for w in (tenant_name or "").split()
+    ]
+    brand_lead = brand_words[0] if brand_words and len(brand_words[0]) >= 3 else ""
+
+    staged: dict[int, tuple[str, bool]] = {}
+    non_shouting_total = 0
+    non_shouting_prefixed = 0
+    for pid in pids:
+        raw = (product_by_id[pid].name or "").strip()
+        formatted, was_shouting = _smart_case_shouting_sku(raw)
+        staged[pid] = (formatted, was_shouting)
+        if not was_shouting:
+            non_shouting_total += 1
+            if brand_lead and formatted.casefold().startswith(f"{brand_lead.casefold()} "):
+                non_shouting_prefixed += 1
+
+    # Strip redundant leading brand prefix on legacy ALL-CAPS imports when
+    # normal mixed-case SKUs omit the brand prefix and stripping stays unique.
+    majority_omits_brand = bool(brand_lead) and (
+        non_shouting_total == 0 or non_shouting_prefixed * 2 < non_shouting_total
+    )
+    taken_keys = {
+        fmt.casefold()
+        for fmt, was_shouting in staged.values()
+        if not was_shouting
+    }
+
+    final_names: dict[int, str] = {}
+    for pid in pids:
+        fmt, was_shouting = staged[pid]
+        candidate = fmt
+        if (
+            was_shouting
+            and majority_omits_brand
+            and fmt.casefold().startswith(f"{brand_lead.casefold()} ")
+        ):
+            stripped = fmt[len(brand_lead) :].strip(" -–—:")
+            if len(stripped) >= 4 and stripped.casefold() not in taken_keys:
+                candidate = stripped
+        taken_keys.add(candidate.casefold())
+        final_names[pid] = candidate
+    return final_names
 
 _SKU_THEMES_SCHEMA = {
     "type": "object",
@@ -252,6 +356,7 @@ class TenantSkuScorecard:
     total_demos: int
     total_samples: int
     total_units_sold: int
+    unattributed_units_sold: int = 0
     start_date: str | None = None
     end_date: str | None = None
 
@@ -302,6 +407,13 @@ def _resolve_chain_name(
     chain = resolve_store_name((base or resolved).strip(), aliases).strip()
     if not chain or is_junk_name(chain):
         return ""
+    if _TOTAL_WINE_VARIANT_RE.match(chain):
+        chain = resolve_store_name("Total Wine & More", aliases).strip() or "Total Wine & More"
+    elif any(ch.isalpha() for ch in chain) and chain == chain.lower():
+        chain = " ".join(
+            w if w in {"&", "and", "of"} and i > 0 else w.capitalize()
+            for i, w in enumerate(chain.split(" "))
+        )
     return chain
 
 
@@ -1027,12 +1139,15 @@ def _compute_scorecard_sync(
         for pid, st in sku_stats.items()
         if st["event_ids"] or st["samples"] > 0 or st["sold"] > 0
     ]
+    display_name_by_pid = _format_sku_display_names(
+        active_pids, product_by_id, tenant_name
+    )
     active_pids.sort(
         key=lambda pid: (
             -sku_stats[pid]["sold"],
             -sku_stats[pid]["samples"],
             -len(sku_stats[pid]["event_ids"]),
-            (product_by_id[pid].name or "").casefold(),
+            display_name_by_pid.get(pid, product_by_id[pid].name or "").casefold(),
         )
     )
 
@@ -1045,6 +1160,29 @@ def _compute_scorecard_sync(
         all_demo_events.update(st["event_ids"])
         total_samples += st["samples"]
         total_units_sold += st["sold"]
+
+    # Units sold logged on approved recaps in this window that could not be
+    # attributed to an active SKU (e.g. multi-SKU demos with only an aggregate
+    # total or recaps without per-SKU rows), so the UI can reconcile against
+    # the Program report tab.
+    active_pid_set = set(active_pids)
+    total_window_sold = 0
+    for rkey in recaps:
+        explicit_map = recap_sku_sold.get(rkey)
+        if explicit_map:
+            total_window_sold += sum(
+                qty for pid, qty in explicit_map.items() if pid in active_pid_set
+            )
+        else:
+            pids_here = recap_skus.get(rkey, set())
+            if pids_here and not (pids_here & active_pid_set):
+                # Recap featured only retired placeholder SKUs (e.g. Nonactive) or
+                # out-of-filter productIds — omit from unattributed count.
+                continue
+            total_window_sold += recap_sold_total.get(rkey, 0)
+    unattributed_units_sold = (
+        max(0, total_window_sold - total_units_sold) if product_ids is None else 0
+    )
 
     shown_pids = active_pids[:limit]
 
@@ -1161,7 +1299,7 @@ def _compute_scorecard_sync(
         items.append(
             SkuScorecardItem(
                 product_id=strawberry.ID(str(product.id)),
-                product_name=product.name or "",
+                product_name=display_name_by_pid.get(pid, product.name or ""),
                 category=getattr(product.product_type, "name", "")
                 if product.product_type_id
                 else "",
@@ -1185,6 +1323,7 @@ def _compute_scorecard_sync(
         total_demos=len(all_demo_events),
         total_samples=total_samples,
         total_units_sold=total_units_sold,
+        unattributed_units_sold=unattributed_units_sold,
         start_date=start_d.isoformat() if start_d else None,
         end_date=end_d.isoformat() if end_d else None,
     )
