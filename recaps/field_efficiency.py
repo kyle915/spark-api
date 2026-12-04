@@ -39,6 +39,7 @@ from recaps.tenant_overview import (
     _approved_only,
     _filter_event_window,
     _inclusive_dates_to_window,
+    kpi_field_map_for_templates,
 )
 from recaps.types import _consumers_sampled_from_fields, _sold_units_from_fields
 
@@ -329,6 +330,25 @@ def _resolve_efficiency_store(recap, aliases: dict[str, str]) -> str:
 
 
 def tenant_field_efficiency(tenant_id: int, start: date | None, end: date | None) -> dict:
+    from django.conf import settings
+    from recaps.report_cache import cached_tenant_report
+
+    cache_params = {
+        "start": start.isoformat() if start else None,
+        "end": end.isoformat() if end else None,
+        "ai": bool(getattr(settings, "OPENAI_API_KEY", "")),
+    }
+    return cached_tenant_report(
+        "tenant_field_efficiency",
+        tenant_id,
+        cache_params,
+        lambda: _compute_tenant_field_efficiency(tenant_id, start, end),
+    )
+
+
+def _compute_tenant_field_efficiency(
+    tenant_id: int, start: date | None, end: date | None
+) -> dict:
     from events.pnl import event_pnl_rows
     from utils.tz import iana_for_us_state, resolve_zoneinfo, _try_zone
 
@@ -355,17 +375,25 @@ def tenant_field_efficiency(tenant_id: int, start: date | None, end: date | None
         return _with_headline(tenant_id, start, end, summarize_efficiency([]))
 
     pairs: dict[int, list[tuple[str | None, str | None]]] = {}
-    from recaps import metric_mapping
-
-    values = CustomFieldValue.objects.filter(
-        custom_recap_id__in=[r.id for r in recaps]
-    ).values_list("custom_recap_id", "custom_field_id", "custom_field__name", "value")
-    # Names carry staff's confirmed metric when there is one.
-    confirmed = metric_mapping.confirmed_metrics(tenant_id=tenant_id)
-    for recap_id, field_id, name, value in values.iterator(chunk_size=5000):
-        pairs.setdefault(recap_id, []).append(
-            (metric_mapping.tag_name(name, field_id, confirmed), value)
+    template_ids = {
+        int(r.custom_recap_template_id)
+        for r in recaps
+        if getattr(r, "custom_recap_template_id", None)
+    }
+    kpi_tagged_by_fid = kpi_field_map_for_templates(tenant_id, template_ids)
+    if kpi_tagged_by_fid:
+        values = (
+            CustomFieldValue.objects.filter(
+                custom_recap_id__in=[r.id for r in recaps],
+                custom_field_id__in=list(kpi_tagged_by_fid),
+            )
+            .values_list("custom_recap_id", "custom_field_id", "value")
+            .order_by("custom_recap_id", "id")
         )
+        for recap_id, field_id, value in values.iterator(chunk_size=5000):
+            pairs.setdefault(recap_id, []).append(
+                (kpi_tagged_by_fid[int(field_id)], value)
+            )
 
     # Clocked hours per event. Bound the P&L pull to the recaps' own dates so
     # an all-time report does not scan every event the brand ever had.

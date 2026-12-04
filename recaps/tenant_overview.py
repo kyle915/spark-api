@@ -506,6 +506,30 @@ def _kpi_gate(tenant_id: int | None = None):
     return metric_mapping.kpi_name_gate(_CUSTOM_KPI_NAME_RE.pattern, confirmed), confirmed
 
 
+def kpi_field_map_for_templates(
+    tenant_id: int,
+    template_ids: set[int] | list[int] | None = None,
+) -> dict[int, str]:
+    """Pre-classify a tenant's KPI-relevant ``CustomField`` rows in Python so
+    ``CustomFieldValue`` queries can run a zero-JOIN ``custom_field_id__in``
+    B-tree index scan instead of ``JOIN recaps_customfield WHERE name ~* ...``.
+    """
+    from recaps.models import CustomField
+
+    confirmed = _confirmed_metrics_for(tenant_id)
+    q = Q(custom_recap_template__tenant_id=tenant_id)
+    if template_ids:
+        q |= Q(custom_recap_template_id__in=list(template_ids))
+    if confirmed:
+        q |= Q(id__in=list(confirmed))
+
+    tagged_by_fid: dict[int, str] = {}
+    for fid, fname in CustomField.objects.filter(q).values_list("id", "name"):
+        if _CUSTOM_KPI_NAME_RE.search(fname or "") or fid in confirmed:
+            tagged_by_fid[int(fid)] = metric_mapping.tag_name(fname, fid, confirmed)
+    return tagged_by_fid
+
+
 def _all_confirmed_metrics() -> dict:
     try:
         return metric_mapping.confirmed_metrics()
@@ -2783,48 +2807,60 @@ def tenant_conversion_kpis(
             "end_date": None,
         }
 
-    days = (end - start).days + 1
-    prev_end = start - timedelta(days=1)
-    prev_start = prev_end - timedelta(days=days - 1)
+    from recaps.report_cache import cached_tenant_report
 
-    cur = conversion_window_totals(
-        tenant_id, start, end, states=states, chains=chains
-    )
-    prev = conversion_window_totals(
-        tenant_id, prev_start, prev_end, states=states, chains=chains
-    )
-    cur_sold, cur_sampled = cur["sold"], cur["base"]
-    prev_sold, prev_sampled = prev["sold"], prev["base"]
-
-    def _label(a: date, b: date) -> str:
-        if a.year == b.year and a.month == b.month and a.day == b.day:
-            return a.strftime("%b %-d, %Y")
-        if a.year == b.year:
-            return f"{a.strftime('%b %-d')} – {b.strftime('%b %-d, %Y')}"
-        return f"{a.strftime('%b %-d, %Y')} – {b.strftime('%b %-d, %Y')}"
-
-    cur_label, prev_label = _label(start, end), _label(prev_start, prev_end)
-    return {
-        "sold": int(cur_sold),
-        "engagements": int(cur_sampled),
-        "pct": _conversion_pct(cur_sold, cur_sampled),
-        "previous_sold": int(prev_sold),
-        "previous_engagements": int(prev_sampled),
-        "previous_pct": _conversion_pct(prev_sold, prev_sampled),
-        "recaps": int(cur["n"]),
-        "previous_recaps": int(prev["n"]),
-        "sparse_note": sparse_base_note(
-            (prev_label, int(prev["n"])), (cur_label, int(cur["n"]))
-        ),
-        "dry_sold": int(cur["dry_sold"]),
-        "dry_engagements": int(cur["dry_base"]),
-        "dry_recaps": int(cur["dry_n"]),
-        "unpaired_dry_recap_ids": cur["unpaired"],
-        "current_label": cur_label,
-        "previous_label": prev_label,
-        "start_date": start.isoformat(),
-        "end_date": end.isoformat(),
+    cache_params = {
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "states": sorted({(s or "").strip().upper() for s in (states or []) if (s or "").strip()}),
+        "chains": sorted({(c or "").strip().casefold() for c in (chains or []) if (c or "").strip()}),
     }
+
+    def _compute() -> dict:
+        days = (end - start).days + 1
+        prev_end = start - timedelta(days=1)
+        prev_start = prev_end - timedelta(days=days - 1)
+
+        cur = conversion_window_totals(
+            tenant_id, start, end, states=states, chains=chains
+        )
+        prev = conversion_window_totals(
+            tenant_id, prev_start, prev_end, states=states, chains=chains
+        )
+        cur_sold, cur_sampled = cur["sold"], cur["base"]
+        prev_sold, prev_sampled = prev["sold"], prev["base"]
+
+        def _label(a: date, b: date) -> str:
+            if a.year == b.year and a.month == b.month and a.day == b.day:
+                return a.strftime("%b %-d, %Y")
+            if a.year == b.year:
+                return f"{a.strftime('%b %-d')} – {b.strftime('%b %-d, %Y')}"
+            return f"{a.strftime('%b %-d, %Y')} – {b.strftime('%b %-d, %Y')}"
+
+        cur_label, prev_label = _label(start, end), _label(prev_start, prev_end)
+        return {
+            "sold": int(cur_sold),
+            "engagements": int(cur_sampled),
+            "pct": _conversion_pct(cur_sold, cur_sampled),
+            "previous_sold": int(prev_sold),
+            "previous_engagements": int(prev_sampled),
+            "previous_pct": _conversion_pct(prev_sold, prev_sampled),
+            "recaps": int(cur["n"]),
+            "previous_recaps": int(prev["n"]),
+            "sparse_note": sparse_base_note(
+                (prev_label, int(prev["n"])), (cur_label, int(cur["n"]))
+            ),
+            "dry_sold": int(cur["dry_sold"]),
+            "dry_engagements": int(cur["dry_base"]),
+            "dry_recaps": int(cur["dry_n"]),
+            "unpaired_dry_recap_ids": cur["unpaired"],
+            "current_label": cur_label,
+            "previous_label": prev_label,
+            "start_date": start.isoformat(),
+            "end_date": end.isoformat(),
+        }
+
+    return cached_tenant_report("tenant_conversion_kpis", tenant_id, cache_params, _compute)
 
 
 # Cap so Program pulse stays a short strip — never a full catalog dump.
@@ -2873,6 +2909,7 @@ def tenant_sku_pulse(
         }
     """
     from recaps.catalog_hygiene import format_sku_name_map, is_placeholder_sku_name
+    from recaps.report_cache import cached_tenant_report
     from tenants.models import Tenant
 
     if start is None or end is None:
@@ -2884,112 +2921,121 @@ def tenant_sku_pulse(
             "end_date": None,
         }
 
-    window = _inclusive_dates_to_window(start, end)
-    by_product: dict[int, dict] = {}
+    cache_params = {
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "limit": max(0, int(limit)),
+    }
 
-    def _accumulate(rows) -> None:
-        for row in rows:
-            pid = row.get("product_id")
-            if pid is None:
+    def _compute() -> dict:
+        window = _inclusive_dates_to_window(start, end)
+        by_product: dict[int, dict] = {}
+
+        def _accumulate(rows) -> None:
+            for row in rows:
+                pid = row.get("product_id")
+                if pid is None:
+                    continue
+                qty = int(row.get("total") or 0)
+                if qty <= 0:
+                    continue
+                raw_name = (row.get("product__name") or "").strip()
+                if not raw_name or is_placeholder_sku_name(raw_name):
+                    continue
+                key = int(pid)
+                bucket = by_product.get(key)
+                if bucket is None:
+                    by_product[key] = {
+                        "raw_name": raw_name,
+                        "type_name": row.get("product__product_type__name"),
+                        "samples": qty,
+                    }
+                else:
+                    bucket["samples"] += qty
+
+        custom_rows = (
+            _approved_only(
+                _filter_event_window(
+                    CustomRecapProductSample.objects.filter(
+                        custom_recap__tenant_id=tenant_id
+                    ),
+                    "custom_recap__event__",
+                    window,
+                ),
+                "custom_recap__",
+            )
+            .values("product_id", "product__name", "product__product_type__name")
+            .annotate(total=Coalesce(Sum("quantity"), 0))
+        )
+        _accumulate(custom_rows)
+
+        legacy_rows = (
+            _approved_only(
+                _filter_event_window(
+                    ProductSamples.objects.filter(recap__event__tenant_id=tenant_id),
+                    "recap__event__",
+                    window,
+                ),
+                "recap__",
+            )
+            .values("product_id", "product__name", "product__product_type__name")
+            .annotate(total=Coalesce(Sum("quantity"), 0))
+        )
+        _accumulate(legacy_rows)
+
+        if by_product:
+            tenant_name = (
+                Tenant.objects.filter(id=tenant_id).values_list("name", flat=True).first()
+                or ""
+            )
+            ordered_pids = sorted(
+                by_product,
+                key=lambda pid: (-int(by_product[pid]["samples"]), pid),
+            )
+            display_names = format_sku_name_map(
+                {pid: by_product[pid]["raw_name"] for pid in ordered_pids},
+                tenant_name,
+            )
+        else:
+            ordered_pids = []
+            display_names = {}
+
+        merged_by_label: dict[str, dict] = {}
+        for pid in ordered_pids:
+            entry = by_product[pid]
+            clean_name = display_names.get(pid) or entry["raw_name"]
+            label = _sku_pulse_label(clean_name, entry["type_name"])
+            if not label:
                 continue
-            qty = int(row.get("total") or 0)
-            if qty <= 0:
-                continue
-            raw_name = (row.get("product__name") or "").strip()
-            if not raw_name or is_placeholder_sku_name(raw_name):
-                continue
-            key = int(pid)
-            bucket = by_product.get(key)
-            if bucket is None:
-                by_product[key] = {
-                    "raw_name": raw_name,
-                    "type_name": row.get("product__product_type__name"),
-                    "samples": qty,
+            fold_key = label.casefold()
+            existing = merged_by_label.get(fold_key)
+            if existing is None:
+                merged_by_label[fold_key] = {
+                    "product": label,
+                    "samples": int(entry["samples"]),
                 }
             else:
-                bucket["samples"] += qty
+                existing["samples"] += int(entry["samples"])
 
-    custom_rows = (
-        _approved_only(
-            _filter_event_window(
-                CustomRecapProductSample.objects.filter(
-                    custom_recap__tenant_id=tenant_id
-                ),
-                "custom_recap__event__",
-                window,
-            ),
-            "custom_recap__",
+        items = sorted(
+            merged_by_label.values(),
+            key=lambda row: (-int(row["samples"]), str(row["product"])),
         )
-        .values("product_id", "product__name", "product__product_type__name")
-        .annotate(total=Coalesce(Sum("quantity"), 0))
-    )
-    _accumulate(custom_rows)
+        total_samples = sum(int(row["samples"]) for row in items)
+        top = items[: max(0, int(limit))]
 
-    legacy_rows = (
-        _approved_only(
-            _filter_event_window(
-                ProductSamples.objects.filter(recap__event__tenant_id=tenant_id),
-                "recap__event__",
-                window,
-            ),
-            "recap__",
-        )
-        .values("product_id", "product__name", "product__product_type__name")
-        .annotate(total=Coalesce(Sum("quantity"), 0))
-    )
-    _accumulate(legacy_rows)
+        return {
+            "mode": "quantity" if top else "none",
+            "items": [
+                {"product": row["product"], "samples": int(row["samples"])}
+                for row in top
+            ],
+            "total_samples": int(total_samples),
+            "start_date": start.isoformat(),
+            "end_date": end.isoformat(),
+        }
 
-    if by_product:
-        tenant_name = (
-            Tenant.objects.filter(id=tenant_id).values_list("name", flat=True).first()
-            or ""
-        )
-        ordered_pids = sorted(
-            by_product,
-            key=lambda pid: (-int(by_product[pid]["samples"]), pid),
-        )
-        display_names = format_sku_name_map(
-            {pid: by_product[pid]["raw_name"] for pid in ordered_pids},
-            tenant_name,
-        )
-    else:
-        ordered_pids = []
-        display_names = {}
-
-    merged_by_label: dict[str, dict] = {}
-    for pid in ordered_pids:
-        entry = by_product[pid]
-        clean_name = display_names.get(pid) or entry["raw_name"]
-        label = _sku_pulse_label(clean_name, entry["type_name"])
-        if not label:
-            continue
-        fold_key = label.casefold()
-        existing = merged_by_label.get(fold_key)
-        if existing is None:
-            merged_by_label[fold_key] = {
-                "product": label,
-                "samples": int(entry["samples"]),
-            }
-        else:
-            existing["samples"] += int(entry["samples"])
-
-    items = sorted(
-        merged_by_label.values(),
-        key=lambda row: (-int(row["samples"]), str(row["product"])),
-    )
-    total_samples = sum(int(row["samples"]) for row in items)
-    top = items[: max(0, int(limit))]
-
-    return {
-        "mode": "quantity" if top else "none",
-        "items": [
-            {"product": row["product"], "samples": int(row["samples"])}
-            for row in top
-        ],
-        "total_samples": int(total_samples),
-        "start_date": start.isoformat(),
-        "end_date": end.isoformat(),
-    }
+    return cached_tenant_report("tenant_sku_pulse", tenant_id, cache_params, _compute)
 
 
 def tenant_field_cadence(tenant_id: int) -> dict:

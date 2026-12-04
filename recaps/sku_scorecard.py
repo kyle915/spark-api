@@ -25,6 +25,7 @@ import re
 from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.core.cache import cache
+from django.db.models import Q
 from graphql import GraphQLError
 import strawberry
 
@@ -45,7 +46,6 @@ from recaps.catalog_hygiene import (
 )
 from recaps.comment_insights import _SOLD_SKU_IREGEX, _SOLD_SKU_LINE_RE, names_product, normalise
 from recaps.feedback_themes import (
-    _COMMENT_FIELD_IREGEX,
     _EMAIL_RE,
     _EMPTY_ANSWERS,
     _HAS_LETTERS_RE,
@@ -59,21 +59,24 @@ from recaps.feedback_themes import (
 from recaps.models import (
     ConsumerEngagements,
     ConsumerFeedback,
+    CustomField,
     CustomFieldValue,
     CustomRecap,
     CustomRecapProductSample,
     ProductSamples,
     Recap,
 )
+from recaps.report_cache import cached_tenant_report
 from recaps.scoped_ai import _BA_NAME_FIELD_RE, _hide_names
 from recaps.consumer_breakdown import place_from_walkin_title
 from recaps.tenant_overview import (
+    _CUSTOM_KPI_NAME_RE,
     _add_audience_from_pairs,
     _asks_first_time,
+    _confirmed_metrics_for,
     _conversion_pct,
     _conversion_sample_base_from_fields,
     _inclusive_dates_to_window,
-    _kpi_gate,
     _leading_int,
     _sold_units_from_fields,
 )
@@ -499,6 +502,50 @@ def _compute_scorecard_sync(
     product_ids: list[int] | None,
     limit: int,
 ) -> TenantSkuScorecard:
+    api_key = getattr(settings, "OPENAI_API_KEY", "") or ""
+    cache_params = {
+        "tenant_name": tenant_name,
+        "start": start_d.isoformat() if start_d else None,
+        "end": end_d.isoformat() if end_d else None,
+        "states": sorted({(s or "").strip().upper() for s in (states or []) if (s or "").strip()}),
+        "chains": sorted({(c or "").strip().casefold() for c in (chains or []) if (c or "").strip()}),
+        "product_ids": sorted(set(product_ids)) if product_ids is not None else None,
+        "limit": int(limit),
+        "ai": bool(api_key),
+    }
+    cache_state = {"ai_failed": False}
+    return cached_tenant_report(
+        "tenant_sku_scorecard",
+        tenant_id,
+        cache_params,
+        lambda: _compute_scorecard_uncached(
+            tenant_id=tenant_id,
+            tenant_name=tenant_name,
+            start_d=start_d,
+            end_d=end_d,
+            states=states,
+            chains=chains,
+            product_ids=product_ids,
+            limit=limit,
+            cache_state=cache_state,
+        ),
+        deepcopy_result=False,
+        should_cache=lambda _: not cache_state["ai_failed"],
+    )
+
+
+def _compute_scorecard_uncached(
+    *,
+    tenant_id: int,
+    tenant_name: str,
+    start_d: date | None,
+    end_d: date | None,
+    states: list[str] | None,
+    chains: list[str] | None,
+    product_ids: list[int] | None,
+    limit: int,
+    cache_state: dict[str, bool],
+) -> TenantSkuScorecard:
     all_products = list(
         Product.objects.filter(tenant_id=tenant_id)
         .select_related("product_type")
@@ -566,6 +613,7 @@ def _compute_scorecard_sync(
 
     recaps: dict[str, dict] = {}
     custom_ids: list[int] = []
+    custom_template_ids: set[int] = set()
     legacy_ids: list[int] = []
     event_ids: set[int] = set()
     recap_ba_raw: dict[str, tuple[str, str, str]] = {}
@@ -573,6 +621,7 @@ def _compute_scorecard_sync(
     for row in custom_qs.values(
         "id",
         "event_id",
+        "custom_recap_template_id",
         "event__date",
         "event__start_time",
         "event__request__date",
@@ -594,6 +643,9 @@ def _compute_scorecard_sync(
         rid = int(row["id"])
         key = f"C{rid}"
         eid = int(row["event_id"])
+        tpl_id = row.get("custom_recap_template_id")
+        if tpl_id:
+            custom_template_ids.add(int(tpl_id))
         custom_ids.append(rid)
         event_ids.add(eid)
         state = (
@@ -772,29 +824,58 @@ def _compute_scorecard_sync(
     raw_comments: list[tuple[str, str, str]] = []  # (recap_key, event_date, text)
 
     if custom_ids:
-        gate, confirmed = _kpi_gate(tenant_id)
-        kpi_pairs_by_recap: dict[int, list[tuple[str | None, str | None]]] = {}
-        for rid, fid, fname, val in (
-            CustomFieldValue.objects.filter(gate, custom_recap_id__in=custom_ids)
-            .values_list(
-                "custom_recap_id", "custom_field_id", "custom_field__name", "value"
-            )
-            .iterator()
-        ):
-            kpi_pairs_by_recap.setdefault(int(rid), []).append(
-                (metric_mapping.tag_name(fname, fid, confirmed), val)
-            )
+        confirmed = _confirmed_metrics_for(tenant_id)
+        field_q = Q(custom_recap_template__tenant_id=tenant_id)
+        if custom_template_ids:
+            field_q |= Q(custom_recap_template_id__in=list(custom_template_ids))
+        if confirmed:
+            field_q |= Q(id__in=list(confirmed))
 
+        sold_sku_field_re = re.compile(_SOLD_SKU_IREGEX, re.IGNORECASE)
+
+        kpi_tagged_by_fid: dict[int, str] = {}
+        sold_sku_name_by_fid: dict[int, str] = {}
+        comment_fids: set[int] = set()
+
+        for fid, fname in CustomField.objects.filter(field_q).values_list("id", "name"):
+            fid_int = int(fid)
+            fname_str = fname or ""
+            if _CUSTOM_KPI_NAME_RE.search(fname_str) or fid_int in confirmed:
+                kpi_tagged_by_fid[fid_int] = metric_mapping.tag_name(
+                    fname_str, fid_int, confirmed
+                )
+            if sold_sku_field_re.search(fname_str):
+                sold_sku_name_by_fid[fid_int] = fname_str
+            if not _BA_NAME_FIELD_RE.search(fname_str) and is_comment_field(fname_str):
+                comment_fids.add(fid_int)
+
+        wanted_fids = set(kpi_tagged_by_fid) | set(sold_sku_name_by_fid) | comment_fids
+        kpi_pairs_by_recap: dict[int, list[tuple[str | None, str | None]]] = {}
         sold_pairs_by_recap: dict[int, list[tuple[str | None, str | None]]] = {}
-        for rid, fname, val in (
-            CustomFieldValue.objects.filter(
-                custom_recap_id__in=custom_ids,
-                custom_field__name__iregex=_SOLD_SKU_IREGEX,
-            )
-            .values_list("custom_recap_id", "custom_field__name", "value")
-            .iterator()
-        ):
-            sold_pairs_by_recap.setdefault(int(rid), []).append((fname, val))
+        staged_comment_rows: list[tuple[int, str | None]] = []
+
+        if wanted_fids:
+            for rid, fid, val in (
+                CustomFieldValue.objects.filter(
+                    custom_recap_id__in=custom_ids,
+                    custom_field_id__in=list(wanted_fids),
+                )
+                .order_by("id")
+                .values_list("custom_recap_id", "custom_field_id", "value")
+                .iterator()
+            ):
+                rid_int = int(rid)
+                fid_int = int(fid)
+                if fid_int in kpi_tagged_by_fid:
+                    kpi_pairs_by_recap.setdefault(rid_int, []).append(
+                        (kpi_tagged_by_fid[fid_int], val)
+                    )
+                if fid_int in sold_sku_name_by_fid:
+                    sold_pairs_by_recap.setdefault(rid_int, []).append(
+                        (sold_sku_name_by_fid[fid_int], val)
+                    )
+                if fid_int in comment_fids:
+                    staged_comment_rows.append((rid_int, val))
 
         for rid in custom_ids:
             rkey = f"C{rid}"
@@ -837,19 +918,9 @@ def _compute_scorecard_sync(
                         ft_base,
                     )
 
-        # Custom recap comments.
-        for rid, fname, val in (
-            CustomFieldValue.objects.filter(
-                custom_recap_id__in=custom_ids,
-                custom_field__name__iregex=_COMMENT_FIELD_IREGEX,
-            )
-            .order_by("-id")
-            .values_list("custom_recap_id", "custom_field__name", "value")
-            .iterator()
-        ):
-            if _BA_NAME_FIELD_RE.search(fname or "") or not is_comment_field(fname):
-                continue
-            rkey = f"C{rid}"
+        # Custom recap comments (newest id first, matching .order_by("-id")).
+        for rid_int, val in reversed(staged_comment_rows):
+            rkey = f"C{rid_int}"
             full_names, tokens = recap_ba_names[rkey]
             cleaned = _scrub_quote(val, full_names, tokens)
             if cleaned:
@@ -1106,6 +1177,8 @@ def _compute_scorecard_sync(
                     ai_res = fut.result(timeout=7.0)
                 except Exception:  # noqa: BLE001
                     ai_res = None
+                if ai_res is None:
+                    cache_state["ai_failed"] = True
                 res = ai_res if ai_res is not None else _deterministic_themes(comments)
                 cache.set(cache_key, res, THEMES_CACHE_TTL_SECONDS)
                 theme_results[pid] = res

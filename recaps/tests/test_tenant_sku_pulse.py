@@ -234,3 +234,105 @@ class TestTenantSkuPulse(AmbassadorsGraphQLTestCase):
             "Berry Blast",
         }
 
+    def test_versioned_report_cache_hits_and_invalidates_on_recap_or_sample_change(self):
+        from django.core.cache import cache
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from recaps.sku_scorecard import _compute_scorecard_sync
+
+        cache.clear()
+        r1 = self._custom_recap(approved=True)
+        recap_models.CustomRecapProductSample.objects.create(
+            custom_recap=r1,
+            product=self.cola,
+            quantity=30,
+            created_by=self.sys,
+        )
+        num_ft = recap_models.CustomRecapFieldType.objects.create(
+            name="Number", created_by=self.sys
+        )
+        sec = recap_models.RecapSection.objects.create(
+            name="KPIs", tenant=self.tenant, created_by=self.sys
+        )
+        cf_sampled = recap_models.CustomField.objects.create(
+            name="Total consumers sampled",
+            custom_recap_template=self.template,
+            custom_field_type=num_ft,
+            recap_section=sec,
+            created_by=self.sys,
+        )
+        cf_sold = recap_models.CustomField.objects.create(
+            name="Units sold: Berry Blast",
+            custom_recap_template=self.template,
+            custom_field_type=num_ft,
+            recap_section=sec,
+            created_by=self.sys,
+        )
+        recap_models.CustomFieldValue.objects.create(
+            custom_recap=r1, custom_field=cf_sampled, value="30", created_by=self.sys
+        )
+        recap_models.CustomFieldValue.objects.create(
+            custom_recap=r1, custom_field=cf_sold, value="9", created_by=self.sys
+        )
+
+        with CaptureQueriesContext(connection) as q_first:
+            first_sc = _compute_scorecard_sync(
+                tenant_id=self.tenant.id,
+                tenant_name=self.tenant.name,
+                start_d=self.start,
+                end_d=self.end,
+                states=None,
+                chains=None,
+                product_ids=None,
+                limit=24,
+            )
+        assert first_sc.total_samples == 30
+        assert first_sc.total_units_sold == 9
+
+        # Exactly 1 CustomFieldValue SELECT, and zero Postgres regex (~*) JOIN scans.
+        cfv_queries = [
+            q["sql"]
+            for q in q_first.captured_queries
+            if "recaps_customfieldvalue" in q["sql"].lower()
+        ]
+        assert len(cfv_queries) == 1
+        assert "~*" not in cfv_queries[0]
+
+        # Second identical call hits the versioned cache (1 stamp query, 0 CustomFieldValue queries).
+        with CaptureQueriesContext(connection) as q_cached:
+            cached_sc = _compute_scorecard_sync(
+                tenant_id=self.tenant.id,
+                tenant_name=self.tenant.name,
+                start_d=self.start,
+                end_d=self.end,
+                states=None,
+                chains=None,
+                product_ids=None,
+                limit=24,
+            )
+        assert cached_sc.total_samples == 30
+        assert not any(
+            "recaps_customfieldvalue" in q["sql"].lower()
+            for q in q_cached.captured_queries
+        )
+
+        # Adding a new sample row fires post_save invalidation so both SKU Pulse
+        # and SKU Scorecard reflect the updated 55 samples immediately.
+        pulse_before = tenant_sku_pulse(self.tenant.id, start=self.start, end=self.end)
+        assert pulse_before["total_samples"] == 30
+
+        recap_models.CustomRecapProductSample.objects.create(
+            custom_recap=r1,
+            product=self.lemon,
+            quantity=25,
+            created_by=self.sys,
+        )
+        pulse_after = tenant_sku_pulse(self.tenant.id, start=self.start, end=self.end)
+        assert pulse_after["total_samples"] == 55
+
+        # Bulk .update(approved=False) (bypassing post_save) also invalidates via DB stamp.
+        recap_models.CustomRecap.objects.filter(id=r1.id).update(approved=False)
+        pulse_unapproved = tenant_sku_pulse(self.tenant.id, start=self.start, end=self.end)
+        assert pulse_unapproved["total_samples"] == 0
+
+

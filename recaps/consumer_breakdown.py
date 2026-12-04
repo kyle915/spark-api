@@ -49,14 +49,13 @@ import re
 from datetime import date, timedelta
 from types import SimpleNamespace
 
-from recaps import metric_mapping
 from recaps.models import ConsumerEngagements, CustomFieldValue, CustomRecap
 from recaps.tenant_overview import (
     _approved_only,
     _event_date_expr,
     _filter_event_window,
     _inclusive_dates_to_window,
-    _kpi_gate,
+    kpi_field_map_for_templates,
 )
 from recaps.types import _consumers_sampled_from_fields
 
@@ -307,6 +306,7 @@ def consumer_rows(
 
     # Custom recaps: where and when each one happened…
     placed: dict[int, dict] = {}
+    template_ids: set[int] = set()
     custom = (
         _approved_only(
             _filter_event_window(
@@ -321,6 +321,7 @@ def consumer_rows(
         .values_list(
             "id",
             "event_id",
+            "custom_recap_template_id",
             "_day",
             "retailer__name",
             "store_number",
@@ -337,6 +338,7 @@ def consumer_rows(
     for (
         recap_id,
         event_id,
+        template_id,
         day,
         recap_retailer,
         store_number,
@@ -349,6 +351,8 @@ def consumer_rows(
         event_name,
         event_type,
     ) in custom.iterator():
+        if template_id:
+            template_ids.add(int(template_id))
         placed[recap_id] = {
             "event": event_id,
             "kind": "custom",
@@ -371,38 +375,32 @@ def consumer_rows(
             "state": state or recap_state or extract_state_code(address) or "",
         }
 
-    # …and how many consumers it sampled, by the same field matcher (and the
-    # same SQL gate on field names) the KPI totals use.
-    pairs: dict[int, list[tuple[str | None, str | None]]] = {}
-    gate, confirmed = _kpi_gate(tenant_id)
-    values = (
-        _approved_only(
-            _filter_event_window(
+    # …and how many consumers it sampled, via a single zero-JOIN B-tree index
+    # scan over pre-classified KPI field IDs for the tenant's templates.
+    if placed:
+        kpi_tagged_by_fid = kpi_field_map_for_templates(tenant_id, template_ids)
+        if kpi_tagged_by_fid:
+            pairs: dict[int, list[tuple[str | None, str | None]]] = {}
+            values = (
                 CustomFieldValue.objects.filter(
-                    gate,
-                    custom_recap__tenant_id=tenant_id,
-                    **{f"custom_recap__{k}": v for k, v in live.items()},
-                ),
-                "custom_recap__event__",
-                window,
-            ),
-            "custom_recap__",
-        )
-        .values_list("custom_recap_id", "custom_field_id", "custom_field__name", "value")
-        .order_by("custom_recap_id")
-    )
-    for recap_id, field_id, name, value in values.iterator():
-        pairs.setdefault(recap_id, []).append(
-            (metric_mapping.tag_name(name, field_id, confirmed), value)
-        )
-    for recap_id, fields in pairs.items():
-        where = placed.get(recap_id)
-        if where is None:
-            continue
-        consumers = _consumers_sampled_from_fields(fields)
-        if consumers is None:
-            continue
-        rows.append({**where, "consumers": int(consumers)})
+                    custom_recap_id__in=list(placed),
+                    custom_field_id__in=list(kpi_tagged_by_fid),
+                )
+                .values_list("custom_recap_id", "custom_field_id", "value")
+                .order_by("custom_recap_id", "id")
+            )
+            for recap_id, field_id, value in values.iterator():
+                pairs.setdefault(recap_id, []).append(
+                    (kpi_tagged_by_fid[int(field_id)], value)
+                )
+            for recap_id, fields in pairs.items():
+                where = placed.get(recap_id)
+                if where is None:
+                    continue
+                consumers = _consumers_sampled_from_fields(fields)
+                if consumers is None:
+                    continue
+                rows.append({**where, "consumers": int(consumers)})
 
     # Legacy recaps: one row per recap, summing its engagement rows.
     legacy: dict[int, dict] = {}
@@ -494,4 +492,15 @@ def consumers_sampled_total(
 def tenant_consumer_breakdown(
     tenant_id: int, start: date | None, end: date | None
 ) -> dict:
-    return summarize_consumers(consumer_rows(tenant_id, start, end), start, end)
+    from recaps.report_cache import cached_tenant_report
+
+    params = {
+        "start": start.isoformat() if start else None,
+        "end": end.isoformat() if end else None,
+    }
+    return cached_tenant_report(
+        "tenant_consumer_breakdown",
+        tenant_id,
+        params,
+        lambda: summarize_consumers(consumer_rows(tenant_id, start, end), start, end),
+    )
