@@ -240,14 +240,11 @@ def _template_sections(tpl) -> tuple[list[dict], bool]:
         is_product_choice_field,
         option_in_catalog,
     )
-    from recaps.products_sampled import (
-        is_products_sampled_field,
-        resolve_field_options,
-    )
+    from recaps.products_sampled import is_products_sampled_field
 
     fields = list(
         CustomField.objects.filter(custom_recap_template_id=tpl.id)
-        .select_related("custom_field_type", "recap_section", "custom_recap_template")
+        .select_related("custom_field_type", "recap_section")
         .order_by("recap_section__order", "recap_section__id", "order", "id")
     )
     archived_keys: set[str] = set()
@@ -279,9 +276,7 @@ def _template_sections(tpl) -> tuple[list[dict], bool]:
             sections.append(entry)
         ftype = (getattr(f.custom_field_type, "name", "") or "text").lower()
         raw_opts = list(f.options or [])
-        if is_products_sampled_field(f.name):
-            resolved_opts = resolve_field_options(f, raw_opts)
-        elif archived_keys and is_product_choice_field(
+        if archived_keys and is_product_choice_field(
             name=f.name,
             type_name=ftype,
             options=raw_opts,
