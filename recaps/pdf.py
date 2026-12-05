@@ -839,33 +839,16 @@ def _build_images_html(image_groups: dict[str, list[dict[str, str]]]) -> str:
     )
 
 
-_HEX_COLOR = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 _DEFAULT_PDF_ACCENT = "#c5f546"
 
 
 def _recap_accent_color(recap) -> str:
-    """Tenant primary from theme CSS, else Spark lime. Hex only."""
+    """Tenant primary from theme CSS, else Spark lime. Non-white 6-digit hex only."""
+    from utils.brand_color import tenant_brand_hex
+
     event = getattr(recap, "event", None)
     tenant = getattr(event, "tenant", None) or getattr(recap, "tenant", None)
-    if tenant is None:
-        return _DEFAULT_PDF_ACCENT
-    try:
-        manager = getattr(tenant, "themes", None)
-        theme = manager.first() if manager is not None else None
-        cssv = getattr(theme, "css_variables", None) or {}
-        if not isinstance(cssv, dict):
-            return _DEFAULT_PDF_ACCENT
-        raw = (
-            cssv.get("--color-primary")
-            or cssv.get("--p")
-            or cssv.get("primary")
-            or cssv.get("--recap-brand")
-        )
-        if isinstance(raw, str) and _HEX_COLOR.match(raw.strip()):
-            return raw.strip()
-    except Exception:
-        return _DEFAULT_PDF_ACCENT
-    return _DEFAULT_PDF_ACCENT
+    return tenant_brand_hex(tenant, default=_DEFAULT_PDF_ACCENT) or _DEFAULT_PDF_ACCENT
 
 
 def _recap_brand_name(recap) -> str:

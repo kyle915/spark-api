@@ -1,29 +1,16 @@
 import datetime
-import re
 
 from django.conf import settings
 
+from utils.brand_color import tenant_brand_hex
 from utils.mailer import Envelope, Mailer
 from events import models
 from events.co_brands import co_brand_lines
 
-_HEX_COLOR = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
-
 
 def brand_accent(tenant) -> str | None:
-    """Tenant primary from its theme, hex only (email clients can't do oklch)."""
-    try:
-        theme = tenant.themes.first()
-    except Exception:
-        return None
-    css = getattr(theme, "css_variables", None) or {}
-    if not isinstance(css, dict):
-        return None
-    for key in ("--color-primary", "--p", "primary", "--recap-brand"):
-        raw = css.get(key)
-        if isinstance(raw, str) and _HEX_COLOR.match(raw.strip()):
-            return raw.strip()
-    return None
+    """Tenant primary from its theme, normalized to non-white 6-digit hex for email clients."""
+    return tenant_brand_hex(tenant)
 
 
 def ink_on(hex_color: str) -> str:

@@ -73,19 +73,13 @@ def _build(tenant_id: int) -> dict:
     if not tenant:
         return {"error": "invalid", "message": "Unknown campaign."}
 
-    # Brand: name + best-effort primary color from the tenant theme.
-    primary = None
-    try:
-        theme = tenant.themes.first()
-        cssv = getattr(theme, "css_variables", None) or {}
-        if isinstance(cssv, dict):
-            primary = (
-                cssv.get("--p")
-                or cssv.get("primary")
-                or cssv.get("--color-primary")
-            )
-    except Exception:  # noqa: BLE001
-        primary = None
+    # Brand: name + normalized non-white 6-digit hex primary color from the tenant theme.
+    from utils.brand_color import tenant_brand_hex
+
+    primary = tenant_brand_hex(
+        tenant,
+        keys=("--p", "primary", "--color-primary", "--recap-brand"),
+    )
 
     now = timezone.now()
     # NOT timezone.localdate() — settings.TIME_ZONE is UTC, so that rolls over

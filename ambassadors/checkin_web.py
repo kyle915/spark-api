@@ -2192,14 +2192,12 @@ def _finalize_recap_offthread(recap_id: int) -> None:
 # Public context payload
 # --------------------------------------------------------------------------
 def _brand_primary_color(tenant) -> str | None:
-    try:
-        theme = tenant.themes.first()
-        cssv = getattr(theme, "css_variables", None) or {}
-        if isinstance(cssv, dict):
-            return cssv.get("--p") or cssv.get("primary") or cssv.get("--color-primary")
-    except Exception:  # noqa: BLE001
-        return None
-    return None
+    from utils.brand_color import tenant_brand_hex
+
+    return tenant_brand_hex(
+        tenant,
+        keys=("--p", "primary", "--color-primary", "--recap-brand"),
+    )
 
 
 def _brand_image_url(tenant) -> str | None:

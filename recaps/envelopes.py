@@ -1053,10 +1053,12 @@ class DailyRetailRollupMailer(Mailer):
             if norm and norm.lower() not in seen:
                 seen.add(norm.lower())
                 clean.append(norm)
+        from utils.brand_color import normalize_brand_hex
+
         self.recipients = clean
         self.tenant_name = (tenant_name or "").strip() or "Your brand"
         self.rollup = rollup
-        self.brand_color = (brand_color or "").strip() or "#c5f546"
+        self.brand_color = normalize_brand_hex(brand_color) or "#c5f546"
         self.preview = preview
         self.reply_to_email = (
             (reply_to_email or "").strip() or "events@igniteproductions.co"
