@@ -4922,7 +4922,7 @@ class RequestMutations:
 
                 try:
                     await sync_to_async(models.RequestActivityLog.objects.create)(
-                        tenant=request.tenant,
+                        tenant=tenant,
                         request=request,
                         kind=models.RequestActivityLog.KIND_STATUS_CHANGED,
                         actor_user=user if getattr(user, "id", None) else None,
@@ -4952,7 +4952,7 @@ class RequestMutations:
             # Audit log: capture the status transition for the timeline.
             try:
                 await sync_to_async(models.RequestActivityLog.objects.create)(
-                    tenant=request.tenant,
+                    tenant=tenant,
                     request=request,
                     kind=models.RequestActivityLog.KIND_STATUS_CHANGED,
                     actor_user=user if getattr(user, "id", None) else None,
@@ -5082,7 +5082,7 @@ class RequestMutations:
 
                 try:
                     await sync_to_async(models.RequestActivityLog.objects.create)(
-                        tenant=request.tenant,
+                        tenant=tenant,
                         request=request,
                         kind=models.RequestActivityLog.KIND_STATUS_CHANGED,
                         actor_user=user if getattr(user, "id", None) else None,
@@ -5112,7 +5112,7 @@ class RequestMutations:
             # Audit log: capture the decline transition + reason.
             try:
                 await sync_to_async(models.RequestActivityLog.objects.create)(
-                    tenant=request.tenant,
+                    tenant=tenant,
                     request=request,
                     kind=models.RequestActivityLog.KIND_STATUS_CHANGED,
                     actor_user=user if getattr(user, "id", None) else None,
