@@ -2382,6 +2382,155 @@ def _market_short_label(recap) -> str:
     return city or st_code or "—"
 
 
+_COVER_HIGHLIGHT_FIELD_RE = re.compile(
+    r"\b(?:quotes?|consumer\s+feedback|shopper\s+(?:feedback|reaction|quotes?|comments?)|"
+    r"attendee\s+(?:feedback|reaction|quotes?)|guest\s+(?:feedback|reaction|quotes?)|"
+    r"positive\s+stor(?:y|ies)|key\s+takeaways?|highlights?|consumer\s+reaction|"
+    r"what\s+did\s+(?:consumers?|shoppers?|people|guests?|attendees?)\s+(?:say|think|love)|"
+    r"standout\s+moment|memorable\s+(?:quote|interaction|feedback))\b",
+    re.IGNORECASE,
+)
+_COVER_HIGHLIGHT_EXCLUDE_FIELD_RE = re.compile(
+    r"\b(?:decline|objection|issue|problem|out\s+of\s+stock|oos|shortage|"
+    r"broken|damaged|late|parking|wifi|badge|spend|receipt|reimburse|"
+    r"hours?\s+worked|check[\s-]*in|check[\s-]*out|demographics?)\b",
+    re.IGNORECASE,
+)
+_TRIVIAL_HIGHLIGHT_RE = re.compile(
+    r"^(?:n/?a|none|nothing|nil|no\s+(?:quotes?|comments?|feedback)|"
+    r"yes|no|ok|okay|good|great|awesome|tbd|-+)$",
+    re.IGNORECASE,
+)
+
+
+def _clean_highlight_snippet(raw: object, *, ba_full_names: list[tuple[str, str]]) -> str:
+    if raw is None or not isinstance(raw, str):
+        return ""
+    text = raw.strip()
+    if not text or signature_data_url(text):
+        return ""
+    if text.startswith(("[", "{")) or "http://" in text.lower() or "https://" in text.lower() or "@" in text:
+        return ""
+    # Collapse whitespace and strip outer quote marks so we format consistently.
+    text = re.sub(r"\s+", " ", text).strip().strip('"“”\'‘’').strip()
+    if len(text) < 18 or _TRIVIAL_HIGHLIGHT_RE.match(text) or _PLAIN_NUMBER_RE.match(text):
+        return ""
+    text = _display_answer(text)
+    for full_name, masked in ba_full_names:
+        if full_name and masked:
+            text = re.sub(re.escape(full_name), masked, text, flags=re.IGNORECASE)
+    if len(text) > 160:
+        cut = text[:157]
+        dot = max(cut.rfind(". "), cut.rfind("! "))
+        if dot >= 65:
+            text = cut[: dot + 1].strip()
+        else:
+            space = cut.rfind(" ")
+            text = (cut[:space] if space >= 80 else cut).rstrip(" ,;:-") + "…"
+    return text
+
+
+def _extract_campaign_cover_highlights(
+    recap_objs: list,
+    venue_hints: dict[int, str],
+    *,
+    max_items: int = 3,
+) -> list[tuple[str, str, bool]]:
+    """Extract up to ``max_items`` concise, client-safe qualitative highlights
+    across the campaign's recaps as ``(snippet, attribution, is_quote)``.
+    Prioritizes diversity across activations before taking a second item from one recap.
+    """
+    per_recap_candidates: list[list[tuple[int, str, str, bool]]] = []
+
+    for idx, recap in enumerate(recap_objs):
+        ba_names: list[tuple[str, str]] = []
+        amb_user = (
+            recap.ambassador.user
+            if getattr(recap, "ambassador", None) and getattr(recap.ambassador, "user", None)
+            else None
+        )
+        if amb_user is not None:
+            fn = (getattr(amb_user, "first_name", None) or "").strip()
+            ln = (getattr(amb_user, "last_name", None) or "").strip()
+            if fn and len(ln) >= 2:
+                ba_names.append((f"{fn} {ln}", client_safe_ba_name(fn, ln)))
+        ext_ba = (getattr(recap, "external_ba_name", None) or "").strip()
+        if len(ext_ba.split()) >= 2:
+            ba_names.append((ext_ba, _client_safe_free_name(ext_ba)))
+
+        is_custom = hasattr(recap, "custom_recap_template") or bool(
+            _related_items(recap, "custom_field_value")
+        )
+        loc_label = (
+            _pdf_title(recap, venue_hint=venue_hints.get(idx))
+            if is_custom
+            else (
+                format_object_name(getattr(recap, "retailer", None))
+                if getattr(recap, "retailer", None)
+                else (getattr(recap, "name", None) or "").strip()
+            )
+        )
+        date_str = format_date_only(_event_date(recap))
+        attr_parts = [p for p in (loc_label, date_str if date_str != "N/A" else "") if p and p != "N/A"]
+        attribution = " · ".join(attr_parts[:2])
+
+        bucket: list[tuple[int, str, str, bool]] = []
+        for fb in _related_items(recap, "consumer_feedback"):
+            for priority, attr_name, is_q in (
+                (0, "quotes", True),
+                (1, "positive_stories", False),
+                (2, "feedback", False),
+            ):
+                cleaned = _clean_highlight_snippet(getattr(fb, attr_name, None), ba_full_names=ba_names)
+                if cleaned:
+                    bucket.append((priority, cleaned, attribution, is_q))
+
+        for cfv in _related_items(recap, "custom_field_value"):
+            cf = getattr(cfv, "custom_field", None)
+            fname = getattr(cf, "name", None) or ""
+            if (
+                not fname
+                or is_internal_ops_field(fname)
+                or is_products_sampled_field(fname)
+                or is_ba_name_field(fname)
+                or is_drop_off_locations_field(fname)
+                or _COVER_HIGHLIGHT_EXCLUDE_FIELD_RE.search(fname)
+                or not _COVER_HIGHLIGHT_FIELD_RE.search(fname)
+            ):
+                continue
+            is_q = "quote" in fname.lower() or "say" in fname.lower()
+            priority = 0 if is_q else 1
+            cleaned = _clean_highlight_snippet(getattr(cfv, "value", None), ba_full_names=ba_names)
+            if cleaned:
+                bucket.append((priority, cleaned, attribution, is_q))
+
+        bucket.sort(key=lambda item: item[0])
+        if bucket:
+            per_recap_candidates.append(bucket)
+
+    chosen: list[tuple[str, str, bool]] = []
+    seen_norm: set[str] = set()
+
+    # Pass 1: at most 1 top highlight per recap for cross-market variety.
+    # Pass 2: allow a 2nd highlight if fewer than max_items recaps had quotes.
+    for round_idx in (0, 1):
+        for bucket in per_recap_candidates:
+            if len(chosen) >= max_items:
+                break
+            if round_idx >= len(bucket):
+                continue
+            _, snippet, attribution, is_q = bucket[round_idx]
+            norm = re.sub(r"[^a-z0-9]+", "", snippet.lower())[:64]
+            if not norm or norm in seen_norm:
+                continue
+            seen_norm.add(norm)
+            chosen.append((snippet, attribution, is_q))
+        if len(chosen) >= max_items:
+            break
+
+    return chosen
+
+
 def build_campaign_report_pdf(
     *,
     title: str,
@@ -2508,8 +2657,32 @@ def build_campaign_report_pdf(
         )
         hero_strip_html = f'<div class="cover-photos {cols_cls}">{hero_imgs}</div>'
 
+    cover_highlights = _extract_campaign_cover_highlights(
+        recap_objs, venue_hints, max_items=3
+    )
+    highlights_html = ""
+    if cover_highlights:
+        hl_items = "".join(
+            '<div class="cover-hl-item">'
+            f'<p class="cover-hl-text">{("“" + escape(txt) + "”") if is_q else escape(txt)}</p>'
+            + (f'<span class="cover-hl-attr">{escape(attr)}</span>' if attr else "")
+            + "</div>"
+            for txt, attr, is_q in cover_highlights
+        )
+        highlights_html = (
+            '<div class="cover-highlights">'
+            "<h2>Field Highlights</h2>"
+            f'<div class="cover-hl-grid">{hl_items}</div>'
+            "</div>"
+        )
+
     # Cover Activation Index Table — capped so Page 1 never spills onto a 2nd cover page.
-    max_index_rows = 7 if chosen_heroes else 11
+    if chosen_heroes and cover_highlights:
+        max_index_rows = 4
+    elif chosen_heroes or cover_highlights:
+        max_index_rows = 7
+    else:
+        max_index_rows = 11
     show_sold_col = units_sold > 0
     primary_col_hdr = "Sampled" if has_retail_metrics else "Engaged"
     index_rows_html: list[str] = []
@@ -2609,6 +2782,7 @@ def build_campaign_report_pdf(
       </div>
 
       {hero_strip_html}
+      {highlights_html}
       {index_table_html}
     </section>
     """
@@ -2740,11 +2914,46 @@ def build_campaign_report_pdf(
         .cover-photos.cols-2 {{ grid-template-columns: repeat(2, 1fr); }}
         .cover-photo-cell img {{
             width: 100%;
-            height: 138px;
+            height: 132px;
             object-fit: cover;
             display: block;
             border-radius: 8px;
             border: 1px solid #e2e4d8;
+        }}
+        .cover-highlights {{
+            border: 1px solid #e2e4d8;
+            border-radius: 10px;
+            padding: 10px 14px;
+            margin: 0 0 14px 0;
+            background: #fafaf7;
+        }}
+        .cover-highlights h2 {{
+            margin: 0 0 7px 0;
+            font-size: 9px;
+            text-transform: uppercase;
+            letter-spacing: 0.14em;
+            color: #5c6154;
+        }}
+        .cover-hl-grid {{
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }}
+        .cover-hl-item {{
+            border-left: 2.5px solid {accent};
+            padding-left: 9px;
+        }}
+        .cover-hl-text {{
+            margin: 0;
+            font-size: 10px;
+            line-height: 1.38;
+            color: #14160f;
+        }}
+        .cover-hl-attr {{
+            display: block;
+            margin-top: 1px;
+            font-size: 8.5px;
+            color: #7a7f70;
         }}
         .cover-index {{
             border: 1px solid #e2e4d8;

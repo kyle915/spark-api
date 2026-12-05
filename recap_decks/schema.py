@@ -22,8 +22,11 @@ from asgiref.sync import sync_to_async
 
 from recaps.client_deck_schema import (
     NOT_AVAILABLE,
+    ClientRecapBar,
     ClientRecapDraftPdf,
+    ClientRecapDraftPhoto,
     ClientRecapDraftResult,
+    ClientRecapNumber,
     _draft_type,
     _load_draft,
     _no_draft,
@@ -41,6 +44,34 @@ class ClientRecapDeckSummary:
     title: str
     period: str
     ready_at: str
+
+
+@strawberry.type
+class ClientRecapDeckPayload:
+    """Client-safe published deck content for editable .pptx export.
+    Excludes staff-only triage notes, left-out visit diagnostics, and hidden quotes."""
+
+    uuid: str
+    tenant_name: str
+    period: str
+    title: str
+    summary: str
+    takeaways: list[str]
+    deck_numbers: list[ClientRecapNumber]
+    no_product_note: str
+    weeks: list[ClientRecapBar]
+    stores: list[ClientRecapBar]
+    states: list[ClientRecapBar]
+    quotes: list[str]
+    photos: list[ClientRecapDraftPhoto]
+    next_steps: list[str]
+
+
+@strawberry.type
+class ClientRecapDeckPayloadResult:
+    ok: bool
+    reason: str
+    deck: ClientRecapDeckPayload | None
 
 
 async def _brand_tenant_id(info: strawberry.Info, requested) -> int | None:
@@ -152,6 +183,65 @@ class ClientRecapDeckQueries:
         except Exception as exc:  # noqa: BLE001
             logger.exception("clientRecapDeckPdf failed: %s", exc)
             return _pdf_denied("The PDF could not be made.")
+
+    @strawberry.field(permission_classes=[StrictIsAuthenticated])
+    async def client_recap_deck_payload(
+        self, info: strawberry.Info, uuid: str
+    ) -> ClientRecapDeckPayloadResult:
+        """Client-safe structured deck content for editable .pptx export.
+        Brand users may only read ready decks belonging to their own brand."""
+        denied = ClientRecapDeckPayloadResult(ok=False, reason=NOT_AVAILABLE, deck=None)
+        is_staff = await _Staff().staff_user(info) is not None
+
+        def _load():
+            draft = _load_draft(uuid)
+            if draft is None:
+                return None, None
+            from recap_decks.builder import deck_for
+
+            return draft, deck_for(draft).status
+
+        draft, status = await sync_to_async(_load, thread_sensitive=True)()
+        if draft is None:
+            return denied
+        if not is_staff:
+            from recap_decks.models import ClientRecapDeck
+
+            if status != ClientRecapDeck.STATUS_READY:
+                return denied
+            if await _brand_tenant_id(info, str(draft.tenant_id)) != draft.tenant_id:
+                return denied
+
+        def _serialize() -> ClientRecapDeckPayloadResult:
+            full = _draft_type(draft)
+            return ClientRecapDeckPayloadResult(
+                ok=True,
+                reason="",
+                deck=ClientRecapDeckPayload(
+                    uuid=full.uuid,
+                    tenant_name=full.tenant_name,
+                    period=full.period,
+                    title=full.title,
+                    summary=full.summary,
+                    takeaways=full.takeaways,
+                    deck_numbers=full.deck_numbers,
+                    no_product_note=full.no_product_note,
+                    weeks=full.weeks,
+                    stores=full.stores,
+                    states=full.states,
+                    quotes=full.quotes,
+                    photos=full.photos,
+                    next_steps=full.next_steps,
+                ),
+            )
+
+        try:
+            return await sync_to_async(_serialize, thread_sensitive=True)()
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("clientRecapDeckPayload failed: %s", exc)
+            return ClientRecapDeckPayloadResult(
+                ok=False, reason="The deck could not be loaded.", deck=None
+            )
 
 
 @strawberry.type

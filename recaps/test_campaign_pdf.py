@@ -541,3 +541,79 @@ def test_campaign_cover_adapts_kpis_for_event_activations_and_hides_internal_not
             include_internal_notes=True,
         )
     assert "Internal signage issue near hallway." in captured["html"]
+
+
+def test_campaign_cover_renders_client_safe_field_highlights_and_scrubs_ba_surname():
+    eng = SimpleNamespace(name="Consumer Engagement")
+    wrap = SimpleNamespace(name="Wrap Up")
+    recap_custom = SimpleNamespace(
+        id=10,
+        name="Whole Foods Austin",
+        approved=True,
+        ambassador=SimpleNamespace(
+            user=SimpleNamespace(first_name="Adaiah", last_name="Dotson")
+        ),
+        external_ba_name="",
+        retailer=SimpleNamespace(name="Whole Foods Lamar"),
+        location=SimpleNamespace(name="Austin"),
+        state=SimpleNamespace(name="Texas", code="TX"),
+        tenant=SimpleNamespace(name="Girl Beer"),
+        custom_recap_template=SimpleNamespace(name="Retail Sampling", product_samples=True),
+        total_engagements=85,
+        source_label="",
+        event=SimpleNamespace(
+            id=88,
+            name="Girl Beer Austin",
+            date=datetime(2026, 12, 3),
+            address="525 N Lamar Blvd",
+            retailer=SimpleNamespace(name="Whole Foods Lamar"),
+            location=SimpleNamespace(name="Austin"),
+            state=SimpleNamespace(name="Texas", code="TX"),
+            tenant=SimpleNamespace(name="Girl Beer", slug="girl-beer"),
+        ),
+        custom_field_value=_RelatedList(
+            [
+                SimpleNamespace(
+                    value="Shoppers told Adaiah Dotson this was the crispest lager they tasted all month!",
+                    custom_field=SimpleNamespace(
+                        name="Consumer Quotes",
+                        recap_section=eng,
+                    ),
+                ),
+                SimpleNamespace(
+                    value="Backroom cooler was disorganized when I arrived.",
+                    custom_field=SimpleNamespace(
+                        name="Anything you'd improve or change?",
+                        recap_section=wrap,
+                    ),
+                ),
+            ]
+        ),
+    )
+
+    captured = {}
+
+    class FakeHTML:
+        def __init__(self, string):
+            captured["html"] = string
+
+        def write_pdf(self, stylesheets=None):  # noqa: ARG002
+            return b"%PDF-1.4 fake"
+
+    class FakeCSS:
+        def __init__(self, string):  # noqa: ARG002
+            pass
+
+    with _fake_weasyprint(FakeHTML, FakeCSS):
+        build_campaign_report_pdf(
+            title="Girl Beer — Campaign Report",
+            subtitle="Campaign Report",
+            recaps_with_images=[(recap_custom, [])],
+        )
+
+    cover = captured["html"].split('class="recap-detail"', 1)[0]
+    assert "Field Highlights" in cover
+    assert "crispest lager they tasted all month" in cover
+    assert "Adaiah D." in cover
+    assert "Dotson" not in cover
+    assert "Backroom cooler" not in cover

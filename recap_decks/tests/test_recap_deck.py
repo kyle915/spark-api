@@ -623,3 +623,55 @@ class TestRecapDeck(AmbassadorsGraphQLTestCase):
         denied, prompts = await self._create(user=self.client_user)
         assert denied == {"ok": False, "reason": "Not available.", "draft": None}
         assert prompts == []
+
+    @pytest.mark.asyncio
+    async def test_client_recap_deck_payload_gates_on_ready_and_tenant(self):
+        deck_payload_q = """
+        query DeckPayload($uuid: String!) {
+          clientRecapDeckPayload(uuid: $uuid) {
+            ok
+            reason
+            deck {
+              uuid
+              tenantName
+              title
+              summary
+              takeaways
+              quotes
+              nextSteps
+              deckNumbers { label value }
+            }
+          }
+        }
+        """
+        payload, _ = await self._create()
+        uuid = payload["draft"]["uuid"]
+
+        # While still a staff draft, brand client is refused.
+        pre = (await self._query(deck_payload_q, {"uuid": uuid}, self.client_user))[
+            "clientRecapDeckPayload"
+        ]
+        assert pre["ok"] is False and pre["deck"] is None
+
+        # Hide one quote, mark ready, and verify client gets only ready, non-hidden content.
+        quotes_before = payload["draft"]["quotes"]
+        if quotes_before:
+            await self._run(
+                UPDATE, {"uuid": uuid, "hiddenQuotes": [quotes_before[0]]}, self.admin
+            )
+        await self._run(STATUS, {"uuid": uuid, "status": "ready"}, self.admin)
+
+        ready_res = (await self._query(deck_payload_q, {"uuid": uuid}, self.client_user))[
+            "clientRecapDeckPayload"
+        ]
+        assert ready_res["ok"] is True
+        assert ready_res["deck"]["uuid"] == uuid
+        if quotes_before:
+            assert quotes_before[0] not in ready_res["deck"]["quotes"]
+
+        # Foreign brand user and ambassador remain refused even when ready.
+        for outsider in (self.other_client, self.ba_user):
+            out_res = (await self._query(deck_payload_q, {"uuid": uuid}, outsider))[
+                "clientRecapDeckPayload"
+            ]
+            assert out_res["ok"] is False and out_res["deck"] is None

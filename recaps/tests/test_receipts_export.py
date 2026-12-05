@@ -333,3 +333,25 @@ def test_recorded_total_ignores_adjustments():
     rows = [_row(1012, 67.00), _row(1018, 102.80)]
     apply_amount_overrides(rows, {"1012": 66.14})
     assert _recorded_total(rows) == pytest.approx(169.80)
+
+
+def test_receipt_image_downscales_tall_strip_without_cropping():
+    from io import BytesIO
+    from PIL import Image
+    from recaps.receipts_export import _img_data_uri, prepare_receipt_image_bytes
+
+    # Simulate a tall 1200x3600 thermal receipt strip — must preserve 1:3 aspect!
+    im = Image.new("RGB", (1200, 3600), color=(250, 250, 245))
+    buf = BytesIO()
+    im.save(buf, format="PNG")
+    raw = buf.getvalue()
+
+    prepared = prepare_receipt_image_bytes(raw)
+    assert prepared is not None
+    with Image.open(BytesIO(prepared)) as out_im:
+        w, h = out_im.size
+        assert h == 1200
+        assert 395 <= w <= 405  # 1:3 aspect preserved without 4:3 gallery crop!
+
+    uri = _img_data_uri("IMG_4019.HEIC", prepared)
+    assert uri.startswith("data:image/jpeg;base64,")

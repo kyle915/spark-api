@@ -196,6 +196,7 @@ class Command(BaseCommand):
             images_by_blob=images,
         )
 
+        from uuid import uuid4 as _uuid4
         from django.utils import timezone as _tz
 
         from utils.gcs import public_url, upload_bytes
@@ -203,7 +204,7 @@ class Command(BaseCommand):
         ts = _tz.now().strftime("%Y%m%d%H%M%S")
         blob = (
             f"exports/receipts/{tenant.id}/"
-            f"{start.isoformat()}_{end.isoformat()}_{ts}.pdf"
+            f"{start.isoformat()}_{end.isoformat()}_{ts}-{_uuid4().hex}.pdf"
         )
         upload_bytes(blob, pdf, content_type="application/pdf")
         url = public_url(blob, durable=True)
@@ -222,12 +223,11 @@ class Command(BaseCommand):
     # ------------------------------------------------------------------
 
     def _fetch_images(self, rows: list[dict]) -> dict[str, bytes]:
-        """Download every receipt blob. Same 16-worker fan-out the mutation
-        uses; a blob that fails is skipped rather than failing the export, so
-        one dead file doesn't cost the whole bundle."""
+        """Download every receipt blob and normalize HEIC/oversize photos in parallel."""
+        from recaps.receipts_export import prepare_receipt_image_bytes
         from utils.gcs import download_blob_bytes
 
-        blobs = [f["blob"] for r in rows for f in (r.get("files") or [])]
+        blobs = list(dict.fromkeys(f["blob"] for r in rows for f in (r.get("files") or [])))
         out: dict[str, bytes] = {}
         if not blobs:
             return out
@@ -239,7 +239,10 @@ class Command(BaseCommand):
                 return None
             if not data or len(data) > 25 * 1024 * 1024:
                 return None
-            return (blob, data)
+            prepared = prepare_receipt_image_bytes(data)
+            if not prepared:
+                return None
+            return (blob, prepared)
 
         with cf.ThreadPoolExecutor(max_workers=16) as pool:
             for entry in pool.map(_one, blobs):

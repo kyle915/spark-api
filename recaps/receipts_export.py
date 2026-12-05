@@ -347,7 +347,43 @@ def build_expense_rows_csv(rows: list[dict]) -> str:
     return out.getvalue()
 
 
+def prepare_receipt_image_bytes(data: bytes) -> bytes | None:
+    """Decode (including iPhone .heic), honor EXIF rotation, and downscale
+    without cropping so thermal receipt headers and totals stay intact."""
+    from recaps.pdf import prepare_pdf_photo
+
+    if not data:
+        return None
+    prepared = prepare_pdf_photo(
+        data,
+        crop_for_gallery=False,
+        max_dim=1200,
+        quality=78,
+    )
+    if prepared and prepared.get("bytes"):
+        return prepared["bytes"]
+    return None
+
+
 def _img_data_uri(name: str, data: bytes) -> str:
+    from recaps.pdf import bytes_to_data_uri, detect_image_type, prepare_pdf_photo
+
+    if not data:
+        return ""
+    # Always transcode HEIC or oversize images without cropping thermal strips.
+    img_type = detect_image_type(data)
+    if img_type == "heic" or len(data) > 350 * 1024:
+        prepared = prepare_pdf_photo(
+            data,
+            crop_for_gallery=False,
+            max_dim=1200,
+            quality=78,
+        )
+        if prepared and prepared.get("data_uri"):
+            return prepared["data_uri"]
+    uri = bytes_to_data_uri(data)
+    if uri:
+        return uri
     ext = (name.rsplit(".", 1)[-1] if "." in name else "").lower()
     mime = {
         "png": "image/png",
@@ -370,6 +406,8 @@ def build_receipts_bundle_pdf(
     DB connection (mirrors build_campaign_report_pdf's posture)."""
     from weasyprint import CSS, HTML
 
+    from recaps.pdf import _spark_mark_src, _write_pdf_bytes
+
     def safe(s) -> str:
         return (
             str(s or "")
@@ -380,6 +418,7 @@ def build_receipts_bundle_pdf(
 
     total = sum(r["amount"] for r in rows if r["amount"] is not None)
     receipt_count = sum(len(r["files"]) for r in rows)
+    mark_src = _spark_mark_src(invert=False)
 
     # Reconciliation banner: only rendered when something was actually
     # adjusted, so an ordinary export looks exactly as it always has.
@@ -390,6 +429,7 @@ def build_receipts_bundle_pdf(
     )
 
     sections: list[str] = []
+    ledger_rows: list[str] = []
     for r in rows:
         amount = (
             f"${r['amount']:,.2f}" if r["amount"] is not None else "—"
@@ -405,20 +445,38 @@ def build_receipts_bundle_pdf(
             if r["corpo_card"]
             else ""
         )
-        imgs = "".join(
-            f'<img src="{_img_data_uri(f["name"], images_by_blob[f["blob"]])}" />'
-            for f in r["files"]
-            if f["blob"] in images_by_blob
-        ) or '<p class="noimg">No receipt image attached.</p>'
+        rendered_imgs: list[str] = []
+        for f in r["files"]:
+            blob_key = f["blob"]
+            if blob_key not in images_by_blob:
+                continue
+            uri = _img_data_uri(f["name"], images_by_blob[blob_key])
+            if uri:
+                rendered_imgs.append(f'<img src="{uri}" alt="{safe(f["name"])}" />')
+        imgs = "".join(rendered_imgs) or '<p class="noimg">No receipt image attached.</p>'
         sections.append(
             f"""
       <section class="receipt">
-        <h2>{safe(r['ba_name'])} — {amount}{was}{corpo}</h2>
-        <p class="meta">{safe(r['event_name'])} · {safe(r['event_date'])}
-          {('· ' + safe(r['address'])) if r['address'] else ''}</p>
-        {imgs}
+        <div class="receipt-head">
+          <div>
+            <h2>{safe(r['ba_name'])}{was}{corpo}</h2>
+            <p class="meta">{safe(r['event_name'])} · {safe(r['event_date'])}{(' · ' + safe(r['address'])) if r['address'] else ''}</p>
+          </div>
+          <strong class="amount-pill">{amount}</strong>
+        </div>
+        <div class="receipt-imgs">{imgs}</div>
       </section>"""
         )
+        if len(ledger_rows) < 14:
+            ledger_rows.append(
+                "<tr>"
+                f"<td>{safe(r['event_date'])}</td>"
+                f"<td><strong>{safe(r['event_name'])}</strong></td>"
+                f"<td>{safe(r['ba_name'])}</td>"
+                f'<td class="num">{len(r["files"])}</td>'
+                f'<td class="num"><strong>{amount}</strong></td>'
+                "</tr>"
+            )
 
     recon_html = ""
     if adjusted:
@@ -432,47 +490,102 @@ def build_receipts_bundle_pdf(
             + "</p>"
         )
 
+    more_ledger = (
+        f'<p class="ledger-more">+ {len(rows) - len(ledger_rows)} additional line items detailed on following pages</p>'
+        if len(rows) > len(ledger_rows)
+        else ""
+    )
+    ledger_html = (
+        f"""
+    <div class="ledger">
+      <h3>Expense Line Summary</h3>
+      <table>
+        <thead>
+          <tr>
+            <th>Date</th>
+            <th>Activation</th>
+            <th>Ambassador</th>
+            <th class="num">Receipts</th>
+            <th class="num">Amount</th>
+          </tr>
+        </thead>
+        <tbody>{''.join(ledger_rows)}</tbody>
+      </table>
+      {more_ledger}
+    </div>"""
+        if ledger_rows
+        else ""
+    )
+
     html_doc = f"""
 <!doctype html>
 <html><head><meta charset="utf-8"><title>Expense receipts</title></head>
 <body>
   <section class="cover">
-    <p class="eyebrow">EXPENSE RECEIPTS</p>
+    <div class="topbar">
+      <img class="spark-mark" src="{mark_src}" alt="Spark by Ignite" />
+      <span class="kicker">Prepared by Ignite Productions</span>
+    </div>
+    <p class="eyebrow">EXPENSE RECEIPTS PACKET</p>
     <h1>{safe(tenant_name)}</h1>
     <p class="range">{start.isoformat()} → {end.isoformat()}</p>
+    <div class="accent-bar"></div>
     <div class="stats">
       <div><span>Recaps</span><strong>{len(rows)}</strong></div>
       <div><span>Receipts</span><strong>{receipt_count}</strong></div>
-      <div><span>Total spend</span><strong>${total:,.2f}</strong></div>
+      <div><span>Total Spend</span><strong>${total:,.2f}</strong></div>
     </div>
     {recon_html}
+    {ledger_html}
   </section>
   {''.join(sections)}
 </body></html>
 """
     css = CSS(
         string="""
-      @page { size: Letter; margin: 14mm; }
-      body { font-family: Helvetica, Arial, sans-serif; color: #111; }
-      .cover { text-align: center; padding-top: 60mm; }
-      .eyebrow { letter-spacing: 0.3em; font-size: 10px; color: #7a8a2a; }
-      .cover h1 { font-size: 30px; margin: 6px 0; }
-      .range { color: #666; font-size: 12px; }
-      .stats { display: flex; justify-content: center; gap: 28px;
-               margin-top: 18px; }
-      .stats span { display: block; font-size: 9px; color: #888;
-                    letter-spacing: 0.14em; }
-      .stats strong { font-size: 18px; }
+      @page {
+        size: Letter;
+        margin: 14mm;
+        @bottom-right {
+          content: "Page " counter(page) " of " counter(pages);
+          font-family: Helvetica, Arial, sans-serif;
+          font-size: 8.5px;
+          color: #7a7f70;
+        }
+      }
+      @page :first {
+        @bottom-right { content: ""; }
+      }
+      body { font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Helvetica, Arial, sans-serif; color: #14160f; margin: 0; }
+      .topbar { display: flex; justify-content: space-between; align-items: center; padding-bottom: 12px; margin-bottom: 20px; border-bottom: 1px solid #e2e4d8; }
+      .spark-mark { height: 20px; }
+      .kicker { font-size: 8.5px; text-transform: uppercase; letter-spacing: 0.14em; color: #7a7f70; font-weight: 600; }
+      .eyebrow { margin: 0 0 6px; letter-spacing: 0.16em; font-size: 10px; font-weight: 700; color: #5c6154; text-transform: uppercase; }
+      .cover h1 { font-size: 30px; letter-spacing: -0.025em; margin: 0 0 6px; color: #14160f; }
+      .range { color: #5c6154; font-size: 12px; margin: 0 0 12px; font-variant-numeric: tabular-nums; }
+      .accent-bar { width: 52px; height: 3px; background: #2b4c08; border-radius: 2px; margin-bottom: 18px; }
+      .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 0 0 18px; }
+      .stats div { background: #fafaf7; border: 1px solid #e2e4d8; border-top: 3px solid #2b4c08; border-radius: 10px; padding: 12px 14px; }
+      .stats span { display: block; font-size: 8.5px; color: #5c6154; text-transform: uppercase; letter-spacing: 0.10em; margin-bottom: 6px; }
+      .stats strong { font-size: 22px; font-variant-numeric: tabular-nums; color: #14160f; }
+      .recon { margin: 0 0 16px; padding: 10px 12px; background: #fbf8ec; border: 1px solid #e6dbb8; border-radius: 8px; font-size: 10px; line-height: 1.5; color: #5c4b12; }
+      .ledger { border: 1px solid #e2e4d8; border-radius: 10px; padding: 12px 14px; background: #ffffff; }
+      .ledger h3 { margin: 0 0 8px; font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.14em; color: #5c6154; }
+      .ledger table { width: 100%; border-collapse: collapse; font-size: 10px; font-variant-numeric: tabular-nums; }
+      .ledger th { text-align: left; font-size: 8px; text-transform: uppercase; letter-spacing: 0.08em; color: #7a7f70; padding: 5px 6px; border-bottom: 1px solid #e2e4d8; }
+      .ledger td { padding: 6px; border-bottom: 1px solid #f1f2ea; color: #14160f; }
+      .ledger tr:last-child td { border-bottom: none; }
+      .ledger .num { text-align: right; }
+      .ledger-more { margin: 8px 0 0; font-size: 9px; color: #7a7f70; }
       .receipt { page-break-before: always; }
-      .receipt h2 { font-size: 15px; margin-bottom: 2px; }
-      .receipt .meta { color: #666; font-size: 11px; margin: 0 0 8px; }
-      .receipt img { max-width: 100%; max-height: 200mm; display: block;
-                     margin: 0 0 8px; border: 1px solid #ddd; }
-      .corpo { color: #7a8a2a; font-size: 10px; letter-spacing: 0.1em; }
-      .noimg { color: #999; font-size: 11px; }
-      .recon { margin: 14px auto 0; max-width: 118mm; font-size: 10px;
-               line-height: 1.5; color: #555; }
-      .was { color: #8a6d1a; font-size: 10px; letter-spacing: 0.02em; }
+      .receipt-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding-bottom: 10px; margin-bottom: 12px; border-bottom: 1px solid #e2e4d8; }
+      .receipt h2 { font-size: 16px; margin: 0 0 3px; color: #14160f; }
+      .receipt .meta { color: #5c6154; font-size: 11px; margin: 0; }
+      .amount-pill { background: #fafaf7; border: 1px solid #e2e4d8; border-radius: 8px; padding: 6px 10px; font-size: 14px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+      .receipt img { max-width: 100%; max-height: 205mm; width: auto; height: auto; display: block; margin: 0 0 10px; border: 1px solid #e2e4d8; border-radius: 6px; }
+      .corpo { color: #2b4c08; font-size: 9.5px; font-weight: 700; letter-spacing: 0.1em; }
+      .noimg { color: #7a7f70; font-size: 11px; padding: 14px; background: #fafaf7; border: 1px dashed #d8dad0; border-radius: 8px; }
+      .was { color: #8a6d1a; font-size: 10px; font-weight: 500; letter-spacing: 0.02em; }
     """
     )
-    return HTML(string=html_doc).write_pdf(stylesheets=[css])
+    return _write_pdf_bytes(HTML(string=html_doc), [css])

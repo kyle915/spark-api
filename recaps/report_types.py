@@ -5461,13 +5461,14 @@ class ScheduledReportMutations:
 
         csv_text = build_expense_rows_csv(rows)
 
-        # Fan out the image downloads, then render + upload.
+        # Fan out the image downloads + HEIC/JPEG downscaling, then render + upload.
         def _fetch_images() -> dict[str, bytes]:
             import concurrent.futures as _cf
 
+            from recaps.receipts_export import prepare_receipt_image_bytes
             from utils.gcs import download_blob_bytes
 
-            blobs = [f["blob"] for r in rows for f in r["files"]]
+            blobs = list(dict.fromkeys(f["blob"] for r in rows for f in r["files"]))
 
             def _one(blob: str):
                 try:
@@ -5476,7 +5477,10 @@ class ScheduledReportMutations:
                     return None
                 if not data or len(data) > 25 * 1024 * 1024:
                     return None
-                return (blob, data)
+                prepared = prepare_receipt_image_bytes(data)
+                if not prepared:
+                    return None
+                return (blob, prepared)
 
             out: dict[str, bytes] = {}
             if blobs:
@@ -5488,6 +5492,7 @@ class ScheduledReportMutations:
 
         @sync_to_async(thread_sensitive=False)
         def _build_and_upload() -> str | None:
+            from uuid import uuid4 as _uuid4
             from django.utils import timezone as _tz
 
             from tenants.models import Tenant
@@ -5511,7 +5516,7 @@ class ScheduledReportMutations:
             ts = _tz.now().strftime("%Y%m%d%H%M%S")
             blob = (
                 f"exports/receipts/{target_tenant_id}/"
-                f"{start.isoformat()}_{end.isoformat()}_{ts}.pdf"
+                f"{start.isoformat()}_{end.isoformat()}_{ts}-{_uuid4().hex}.pdf"
             )
             upload_bytes(blob, pdf, content_type="application/pdf")
             return public_url(blob)

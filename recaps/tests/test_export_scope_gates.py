@@ -489,3 +489,173 @@ class TestExportScopeGates(AmbassadorsGraphQLTestCase):
     async def test_file_url_admin_gets_draft_file(self):
         payload = await self._file_url(self.draft_file, self.admin)
         assert payload["success"] is True, payload
+
+    @pytest.mark.asyncio
+    async def test_client_xlsx_masks_ba_strips_internal_fields_and_adds_uuid_entropy(self):
+        from io import BytesIO
+        from openpyxl import load_workbook
+
+        @sync_to_async
+        def enrich_custom_recap():
+            self.ba_user.first_name = "Adaiah"
+            self.ba_user.last_name = "Dotson"
+            self.ba_user.save()
+
+            ft_text = recap_models.CustomRecapFieldType.objects.create(
+                name="Text", created_by=self.sys
+            )
+            ft_num = recap_models.CustomRecapFieldType.objects.create(
+                name="number", created_by=self.sys
+            )
+            sec_notes = recap_models.RecapSection.objects.create(
+                name="Field Notes", tenant=self.tenant, created_by=self.sys
+            )
+            sec_receipts = recap_models.RecapSection.objects.create(
+                name="Receipts", tenant=self.tenant, created_by=self.sys
+            )
+            f_public = recap_models.CustomField.objects.create(
+                name="Shopper reaction",
+                custom_recap_template=self.template,
+                custom_field_type=ft_text,
+                recap_section=sec_notes,
+                created_by=self.sys,
+            )
+            f_internal = recap_models.CustomField.objects.create(
+                name="Anything you'd improve or change?",
+                custom_recap_template=self.template,
+                custom_field_type=ft_text,
+                recap_section=sec_notes,
+                created_by=self.sys,
+            )
+            f_spend = recap_models.CustomField.objects.create(
+                name="Account Spend Amount",
+                custom_recap_template=self.template,
+                custom_field_type=ft_num,
+                recap_section=sec_receipts,
+                created_by=self.sys,
+            )
+            f_sampled = recap_models.CustomField.objects.create(
+                name="Products Sampled",
+                custom_recap_template=self.template,
+                custom_field_type=ft_text,
+                recap_section=sec_notes,
+                created_by=self.sys,
+            )
+            recap_models.CustomFieldValue.objects.bulk_create(
+                [
+                    recap_models.CustomFieldValue(
+                        custom_recap=self.custom_approved,
+                        custom_field=f_public,
+                        value="Shoppers loved Peach Mango",
+                        created_by=self.sys,
+                    ),
+                    recap_models.CustomFieldValue(
+                        custom_recap=self.custom_approved,
+                        custom_field=f_internal,
+                        value="Store manager arrived late",
+                        created_by=self.sys,
+                    ),
+                    recap_models.CustomFieldValue(
+                        custom_recap=self.custom_approved,
+                        custom_field=f_spend,
+                        value="48.50",
+                        created_by=self.sys,
+                    ),
+                    recap_models.CustomFieldValue(
+                        custom_recap=self.custom_approved,
+                        custom_field=f_sampled,
+                        value='["Energy Drink — Peach Mango 16oz"]',
+                        created_by=self.sys,
+                    ),
+                ]
+            )
+            receipt_cat = recap_models.FileRecapCategory.objects.create(
+                name="Receipts", tenant=self.tenant, created_by=self.sys
+            )
+            photo_cat = recap_models.FileRecapCategory.objects.create(
+                name="Table Setup", tenant=self.tenant, created_by=self.sys
+            )
+            ft = recap_models.FileType.objects.get(name="Image")
+            recap_models.CustomRecapFile.objects.bulk_create(
+                [
+                    recap_models.CustomRecapFile(
+                        name="receipt.jpg",
+                        url="recap_files/receipt.jpg",
+                        custom_recap=self.custom_approved,
+                        file_recap_category=receipt_cat,
+                        file_type=ft,
+                        created_by=self.sys,
+                    ),
+                    recap_models.CustomRecapFile(
+                        name="display.jpg",
+                        url="recap_files/display.jpg",
+                        custom_recap=self.custom_approved,
+                        file_recap_category=photo_cat,
+                        file_type=ft,
+                        created_by=self.sys,
+                    ),
+                ]
+            )
+
+        await enrich_custom_recap()
+        uploaded: list[tuple[str, bytes]] = []
+        with (
+            patch(
+                "recaps.mutation_parts.exports.upload_bytes",
+                side_effect=lambda name, data, **_kw: uploaded.append((name, data)),
+            ),
+            patch(
+                "recaps.mutation_parts.exports.public_url",
+                side_effect=lambda name: f"https://cdn.test/{name}",
+            ),
+        ):
+            client_payload = await self._run(
+                EXPORT_CUSTOM_RECAPS,
+                {"input": {"tenantId": str(self.tenant.id)}},
+                self.client_user,
+            )
+            admin_payload = await self._run(
+                EXPORT_CUSTOM_RECAPS,
+                {"input": {"tenantId": str(self.tenant.id)}},
+                self.admin,
+            )
+
+        assert client_payload["success"] is True
+        assert admin_payload["success"] is True
+        client_blob, client_bytes = uploaded[0]
+        _, admin_bytes = uploaded[1]
+        # Blob carries 32-hex UUID entropy so public URLs are un-guessable.
+        stem = client_blob.rsplit("/", 1)[-1].removesuffix(".xlsx")
+        assert len(stem.rsplit("-", 1)[-1]) == 32
+
+        wb_client = load_workbook(BytesIO(client_bytes))
+        recap_headers = [c.value for c in wb_client["Recaps"][1]]
+        assert "total_earnings" not in recap_headers
+        assert "account_spend_amount" not in recap_headers
+        amb_idx = recap_headers.index("ambassador")
+        recap_row = [c.value for c in wb_client["Recaps"][2]]
+        assert recap_row[amb_idx] == "Adaiah D."
+        assert "Dotson" not in str(recap_row)
+
+        assert "Receipts" not in wb_client.sheetnames
+        notes_headers = [c.value for c in wb_client["Field Notes"][1]]
+        assert "Shopper reaction" in notes_headers
+        assert "Anything you'd improve or change?" not in notes_headers
+        sampled_idx = notes_headers.index("Products Sampled")
+        notes_row = [c.value for c in wb_client["Field Notes"][2]]
+        assert notes_row[sampled_idx] == "Peach Mango 16oz"
+
+        file_names = [
+            r[2] for r in wb_client["RecapFiles"].iter_rows(min_row=2, values_only=True)
+        ]
+        assert file_names == ["display.jpg"]
+        assert "Overview" in wb_client.sheetnames
+        assert wb_client["Recaps"].freeze_panes == "A2"
+
+        # Admin export still includes full BA surname, internal retro prompt, and receipts.
+        wb_admin = load_workbook(BytesIO(admin_bytes))
+        admin_recap_headers = [c.value for c in wb_admin["Recaps"][1]]
+        assert "total_earnings" in admin_recap_headers
+        assert "Receipts" in wb_admin.sheetnames
+        admin_notes_headers = [c.value for c in wb_admin["Field Notes"][1]]
+        assert "Anything you'd improve or change?" in admin_notes_headers

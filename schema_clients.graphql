@@ -2391,6 +2391,29 @@ type ClientRecapBar {
   value: Int!
 }
 
+type ClientRecapDeckPayload {
+  uuid: String!
+  tenantName: String!
+  period: String!
+  title: String!
+  summary: String!
+  takeaways: [String!]!
+  deckNumbers: [ClientRecapNumber!]!
+  noProductNote: String!
+  weeks: [ClientRecapBar!]!
+  stores: [ClientRecapBar!]!
+  states: [ClientRecapBar!]!
+  quotes: [String!]!
+  photos: [ClientRecapDraftPhoto!]!
+  nextSteps: [String!]!
+}
+
+type ClientRecapDeckPayloadResult {
+  ok: Boolean!
+  reason: String!
+  deck: ClientRecapDeckPayload
+}
+
 type ClientRecapDeckSummary {
   uuid: String!
   tenantName: String!
@@ -8784,6 +8807,7 @@ type Query {
   clientRecapDraftPdf(uuid: String!): ClientRecapDraftPdf!
   clientRecapDecks(tenantId: ID!, first: Int! = 20): [ClientRecapDeckSummary!]!
   clientRecapDeckPdf(uuid: String!): ClientRecapDraftPdf!
+  clientRecapDeckPayload(uuid: String!): ClientRecapDeckPayloadResult!
   listSearch(tenantId: ID!, list: String!, question: String = null, filter: ListSearchFilterInput = null): ListSearchResult
   storeProfile(tenantId: ID!, storeKey: String!): StoreProfile
   recapStoreKey(tenantId: ID!, recapId: ID!): String
@@ -13749,13 +13773,13 @@ type UserType {
   isActive: Boolean!
   dateJoined: DateTime!
   status: UserStatusType!
+  id: ID!
 
   """Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only."""
   username: String!
   lastName: String
   firstName: String
   email: String!
-  id: ID!
   archived: Boolean!
   verified: Boolean!
 }

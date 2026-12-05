@@ -1,4 +1,6 @@
 """XLSX export + signed download helpers for recap mutations."""
+from uuid import uuid4
+
 from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.utils import timezone as django_timezone
@@ -13,11 +15,67 @@ from utils.gcs import (
     public_url,
     extract_blob_name_from_url,
     upload_bytes,
-    generate_download_url,
-    get_gcs_client,
+    generate_download_url,  # noqa: F401
+    get_gcs_client,  # noqa: F401
 )
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import _is_admin_access, resolve_request_user_access
+
+_XLSX_CONTENT_TYPE = (
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+)
+
+_RECAP_XLSX_SELECT_RELATED = (
+    "event",
+    "event__tenant",
+    "event__distributor__location__state",
+    "event__request__retailer__location__state",
+    "event__request__distributor__location__state",
+    "retailer__location__state",
+    "ambassador",
+    "ambassador__user",
+    "job",
+)
+_RECAP_XLSX_PREFETCH_RELATED = (
+    "consumer_engagements",
+    "product_samples__product",
+    "sales_performance__product",
+    "sales_performance__type_of_good",
+    "consumer_feedback",
+    "account_feedback",
+    "recap_files__file_type",
+    "recap_files__file_recap_category",
+)
+
+_CUSTOM_RECAP_XLSX_SELECT_RELATED = (
+    "tenant",
+    "event",
+    "event__tenant",
+    "event__distributor__location__state",
+    "event__request__retailer__location__state",
+    "event__request__distributor__location__state",
+    "retailer__location__state",
+    "ambassador",
+    "ambassador__user",
+    "custom_recap_template",
+)
+_CUSTOM_RECAP_XLSX_PREFETCH_RELATED = (
+    "custom_recap_template__custom_field__recap_section",
+    "custom_recap_template__custom_field__custom_field_type",
+    "custom_recap_product_sample__product",
+    "custom_recap_sale_performance__product",
+    "custom_recap_sale_performance__type_of_good",
+    "custom_field_value__custom_field__recap_section",
+    "custom_field_value__custom_field__custom_field_type",
+    "custom_recap_files__file_type",
+    "custom_recap_files__file_recap_category",
+)
+
+
+def _export_frontend_url(*, client_only: bool) -> str | None:
+    if client_only:
+        return getattr(settings, "CLIENT_FRONTEND_URL", None) or settings.ADMIN_FRONTEND_URL
+    return settings.ADMIN_FRONTEND_URL
 
 # Who may export what (recap exports, file downloads, campaign report):
 #   - Ignite admins (DB-backed ``_is_admin_access``): any recap, any tenant.
@@ -126,8 +184,7 @@ class RecapExportMixin:
         tenant, client_only = await self._resolve_export_tenant(resolved_tenant_id)
         start_date = self.input.start_date
         end_date = self.input.end_date
-
-        frontend_base_url = settings.ADMIN_FRONTEND_URL
+        frontend_base_url = _export_frontend_url(client_only=client_only)
 
         @sync_to_async
         def build_xlsx_for_tenant():
@@ -141,38 +198,22 @@ class RecapExportMixin:
             if client_only:
                 queryset = queryset.filter(archived_at__isnull=True)
             recaps = list(
-                queryset.select_related(
-                    "event__request__retailer",
-                    "event__request__distributor",
-                    "ambassador",
-                    "ambassador__user",
+                queryset.select_related(*_RECAP_XLSX_SELECT_RELATED).prefetch_related(
+                    *_RECAP_XLSX_PREFETCH_RELATED
                 )
             )
-            return build_recaps_xlsx(recaps, frontend_base_url=frontend_base_url)
+            return build_recaps_xlsx(
+                recaps,
+                frontend_base_url=frontend_base_url,
+                client_safe=client_only,
+            )
 
         xlsx_bytes = await build_xlsx_for_tenant()
 
         timestamp = django_timezone.now().strftime("%Y%m%d%H%M%S")
         tenant_slug = slugify(getattr(tenant, "name", "") or "tenant")
-        export_prefix = f"recaps/exports/{tenant_slug}-"
-        blob_name = f"{export_prefix}{timestamp}.xlsx"
-
-        @sync_to_async
-        def delete_previous_exports():
-            client = get_gcs_client()
-            bucket = client.bucket(settings.GS_BUCKET_NAME)
-            for blob in bucket.list_blobs(prefix=export_prefix):
-                if blob.name != blob_name:
-                    blob.delete()
-
-        await delete_previous_exports()
-        upload_bytes(
-            blob_name,
-            xlsx_bytes,
-            content_type=(
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-            ),
-        )
+        blob_name = f"recaps/exports/{tenant_slug}-{timestamp}-{uuid4().hex}.xlsx"
+        upload_bytes(blob_name, xlsx_bytes, content_type=_XLSX_CONTENT_TYPE)
         return public_url(blob_name)
 
     async def export_recap_xlsx(self) -> str:
@@ -184,8 +225,6 @@ class RecapExportMixin:
             recap_id = resolve_id_to_int(self.input.id)
         except (TypeError, ValueError, GraphQLError):
             raise GraphQLError("Invalid recap ID.")
-
-        frontend_base_url = settings.ADMIN_FRONTEND_URL
 
         # Cross-tenant READ gate (follow-up to #708) — resolve the recap's
         # owning tenant up front and authorize BEFORE building/uploading the
@@ -208,6 +247,9 @@ class RecapExportMixin:
             approved=row["approved"],
             archived_at=row["archived_at"],
         )
+        scope = await self._export_scope()
+        client_only = scope == EXPORT_SCOPE_CLIENT
+        frontend_base_url = _export_frontend_url(client_only=client_only)
 
         @sync_to_async
         def build_xlsx_for_recap():
@@ -215,20 +257,19 @@ class RecapExportMixin:
                 recap = (
                     RecapQueriesService()
                     .get_queryset()
-                    .select_related(
-                        "event__request__retailer",
-                        "event__request__distributor",
-                        "event__tenant",
-                        "ambassador",
-                        "ambassador__user",
-                    )
+                    .select_related(*_RECAP_XLSX_SELECT_RELATED)
+                    .prefetch_related(*_RECAP_XLSX_PREFETCH_RELATED)
                     .get(id=recap_id)
                 )
             except models.Recap.DoesNotExist:
                 return None, None, None
             tenant_name = getattr(getattr(recap, "event", None), "tenant", None)
             return (
-                build_recaps_xlsx([recap], frontend_base_url=frontend_base_url),
+                build_recaps_xlsx(
+                    [recap],
+                    frontend_base_url=frontend_base_url,
+                    client_safe=client_only,
+                ),
                 recap.uuid,
                 getattr(tenant_name, "name", None),
             )
@@ -239,25 +280,10 @@ class RecapExportMixin:
 
         timestamp = django_timezone.now().strftime("%Y%m%d%H%M%S")
         tenant_slug = slugify(tenant_name or "tenant")
-        export_prefix = f"recaps/exports/{tenant_slug}-{recap_uuid}-"
-        blob_name = f"{export_prefix}{timestamp}.xlsx"
-
-        @sync_to_async
-        def delete_previous_exports():
-            client = get_gcs_client()
-            bucket = client.bucket(settings.GS_BUCKET_NAME)
-            for blob in bucket.list_blobs(prefix=export_prefix):
-                if blob.name != blob_name:
-                    blob.delete()
-
-        await delete_previous_exports()
-        upload_bytes(
-            blob_name,
-            xlsx_bytes,
-            content_type=(
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-            ),
+        blob_name = (
+            f"recaps/exports/{tenant_slug}-{recap_uuid}-{timestamp}-{uuid4().hex}.xlsx"
         )
+        upload_bytes(blob_name, xlsx_bytes, content_type=_XLSX_CONTENT_TYPE)
         return public_url(blob_name)
 
     async def export_custom_recaps_xlsx(self) -> str:
@@ -285,7 +311,7 @@ class RecapExportMixin:
 
         start_date = self.input.start_date
         end_date = self.input.end_date
-        frontend_base_url = settings.ADMIN_FRONTEND_URL
+        frontend_base_url = _export_frontend_url(client_only=client_only)
 
         @sync_to_async
         def build_xlsx_for_tenant():
@@ -299,35 +325,25 @@ class RecapExportMixin:
             )
             if client_only:
                 queryset = queryset.filter(archived_at__isnull=True)
-            custom_recaps = list(queryset)
+            custom_recaps = list(
+                queryset.select_related(
+                    *_CUSTOM_RECAP_XLSX_SELECT_RELATED
+                ).prefetch_related(*_CUSTOM_RECAP_XLSX_PREFETCH_RELATED)
+            )
             return build_recaps_xlsx(
                 custom_recaps,
                 frontend_base_url=frontend_base_url,
+                client_safe=client_only,
             )
 
         xlsx_bytes = await build_xlsx_for_tenant()
 
         timestamp = django_timezone.now().strftime("%Y%m%d%H%M%S")
         tenant_slug = slugify(getattr(tenant, "name", "") or "tenant")
-        export_prefix = f"custom-recaps/exports/{tenant_slug}-"
-        blob_name = f"{export_prefix}{timestamp}.xlsx"
-
-        @sync_to_async
-        def delete_previous_exports():
-            client = get_gcs_client()
-            bucket = client.bucket(settings.GS_BUCKET_NAME)
-            for blob in bucket.list_blobs(prefix=export_prefix):
-                if blob.name != blob_name:
-                    blob.delete()
-
-        await delete_previous_exports()
-        upload_bytes(
-            blob_name,
-            xlsx_bytes,
-            content_type=(
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-            ),
+        blob_name = (
+            f"custom-recaps/exports/{tenant_slug}-{timestamp}-{uuid4().hex}.xlsx"
         )
+        upload_bytes(blob_name, xlsx_bytes, content_type=_XLSX_CONTENT_TYPE)
         return public_url(blob_name)
 
     async def export_custom_recap_xlsx(self) -> str:
@@ -339,8 +355,6 @@ class RecapExportMixin:
             custom_recap_id = resolve_id_to_int(self.input.id)
         except (TypeError, ValueError, GraphQLError):
             raise GraphQLError("Invalid custom recap ID.")
-
-        frontend_base_url = settings.ADMIN_FRONTEND_URL
 
         # Cross-tenant READ gate (follow-up to #708) — resolve the custom
         # recap's owning tenant up front and authorize BEFORE building the
@@ -363,12 +377,19 @@ class RecapExportMixin:
             archived_at=row["archived_at"],
             record_label="Custom recap",
         )
+        scope = await self._export_scope()
+        client_only = scope == EXPORT_SCOPE_CLIENT
+        frontend_base_url = _export_frontend_url(client_only=client_only)
 
         @sync_to_async
         def build_xlsx_for_custom_recap():
             try:
-                custom_recap = CustomRecapQueriesService().get_queryset().get(
-                    id=custom_recap_id
+                custom_recap = (
+                    CustomRecapQueriesService()
+                    .get_queryset()
+                    .select_related(*_CUSTOM_RECAP_XLSX_SELECT_RELATED)
+                    .prefetch_related(*_CUSTOM_RECAP_XLSX_PREFETCH_RELATED)
+                    .get(id=custom_recap_id)
                 )
             except models.CustomRecap.DoesNotExist:
                 return None, None, None
@@ -377,7 +398,11 @@ class RecapExportMixin:
                 getattr(custom_recap, "event", None), "tenant", None
             )
             return (
-                build_recaps_xlsx([custom_recap], frontend_base_url=frontend_base_url),
+                build_recaps_xlsx(
+                    [custom_recap],
+                    frontend_base_url=frontend_base_url,
+                    client_safe=client_only,
+                ),
                 custom_recap.uuid,
                 getattr(tenant_name, "name", None)
                 if not isinstance(tenant_name, str)
@@ -390,25 +415,8 @@ class RecapExportMixin:
 
         timestamp = django_timezone.now().strftime("%Y%m%d%H%M%S")
         tenant_slug = slugify(tenant_name or "tenant")
-        export_prefix = f"custom-recaps/exports/{tenant_slug}-{custom_recap_uuid}-"
-        blob_name = f"{export_prefix}{timestamp}.xlsx"
-
-        @sync_to_async
-        def delete_previous_exports():
-            client = get_gcs_client()
-            bucket = client.bucket(settings.GS_BUCKET_NAME)
-            for blob in bucket.list_blobs(prefix=export_prefix):
-                if blob.name != blob_name:
-                    blob.delete()
-
-        await delete_previous_exports()
-        upload_bytes(
-            blob_name,
-            xlsx_bytes,
-            content_type=(
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-            ),
-        )
+        blob_name = f"custom-recaps/exports/{tenant_slug}-{custom_recap_uuid}-{timestamp}-{uuid4().hex}.xlsx"
+        upload_bytes(blob_name, xlsx_bytes, content_type=_XLSX_CONTENT_TYPE)
         return public_url(blob_name)
 
     async def get_recap_file_download_url(self) -> str:
