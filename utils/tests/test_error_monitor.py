@@ -103,12 +103,18 @@ class TestErrorMonitor:
 
     def test_django_request_500s_scope_by_route_and_cron_command_error_stays_quiet(self):
         from django.core.management.base import CommandError
+        from django.http import HttpResponseServerError
+        from django.utils.log import log_response
 
-        logging.getLogger("django.request").error(
-            "Internal Server Error: /internal/cron/route-a?foo=1"
+        log_response(
+            "Internal Server Error: %s",
+            "/internal/cron/route-a?foo=1",
+            response=HttpResponseServerError(),
         )
-        logging.getLogger("django.request").error(
-            "Internal Server Error: /internal/cron/route-b"
+        log_response(
+            "Internal Server Error: %s",
+            "/internal/cron/route-b",
+            response=HttpResponseServerError(),
         )
         assert BackendErrorEvent.objects.filter(
             signature="django.request:log_response:/internal/cron/route-a"
