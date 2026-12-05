@@ -100,3 +100,26 @@ class TestErrorMonitor:
         assert BackendErrorEvent.objects.filter(
             signature__startswith="spark.test.monitor:"
         ).exists()
+
+    def test_django_request_500s_scope_by_route_and_cron_command_error_stays_quiet(self):
+        from django.core.management.base import CommandError
+
+        logging.getLogger("django.request").error(
+            "Internal Server Error: /internal/cron/route-a?foo=1"
+        )
+        logging.getLogger("django.request").error(
+            "Internal Server Error: /internal/cron/route-b"
+        )
+        assert BackendErrorEvent.objects.filter(
+            signature="django.request:log_response:/internal/cron/route-a"
+        ).exists()
+        assert BackendErrorEvent.objects.filter(
+            signature="django.request:log_response:/internal/cron/route-b"
+        ).exists()
+
+        before = BackendErrorEvent.objects.count()
+        try:
+            raise CommandError("Tenant not found: 'typo-slug'")
+        except CommandError:
+            logging.getLogger("digest.cron_views").exception("audit cron rejected")
+        assert BackendErrorEvent.objects.count() == before

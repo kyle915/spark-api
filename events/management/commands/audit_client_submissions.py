@@ -61,7 +61,11 @@ class Command(BaseCommand):
 
     def handle(self, *args, **opts):
         slug = (opts["tenant_slug"] or "").strip()
-        tenant = Tenant.objects.filter(slug__iexact=slug).first()
+        tenant = Tenant.objects.filter(pk=int(slug)).first() if slug.isdigit() else None
+        if not tenant:
+            tenant = Tenant.objects.filter(slug__iexact=slug).first()
+        if not tenant:
+            tenant = Tenant.objects.filter(request_url_name__iexact=slug).first()
         if not tenant:
             tenant = Tenant.objects.filter(name__iexact=slug).first()
         if not tenant:

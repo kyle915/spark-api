@@ -5133,6 +5133,17 @@ class AuditClientSubmissionsView(View):
                 if line.startswith("JSON_RESULT: "):
                     summary = json.loads(line[len("JSON_RESULT: ") :])
                     break
+        except CommandError as exc:
+            logger.info("audit_client_submissions cron rejected: %s", exc)
+            return JsonResponse(
+                {
+                    "ok": False,
+                    "error": "bad-input",
+                    "detail": str(exc),
+                    "report": out.getvalue(),
+                },
+                status=400,
+            )
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("audit_client_submissions cron failed")
             return JsonResponse(
@@ -5195,6 +5206,17 @@ class DumpFieldSamplingView(View):
                 "FFDUMP_JSON_END", 1
             )[0]
             data = json.loads(blob)
+        except CommandError as exc:
+            logger.info("dump_field_sampling cron rejected: %s", exc)
+            return JsonResponse(
+                {
+                    "ok": False,
+                    "error": "bad-input",
+                    "detail": str(exc),
+                    "report": out.getvalue(),
+                },
+                status=400,
+            )
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("dump_field_sampling cron failed")
             return JsonResponse(
@@ -6288,6 +6310,13 @@ class AuditLdTrackerSyncView(View):
         out = io.StringIO()
         try:
             call_command("audit_ld_tracker_sync", stdout=out, **kwargs)
+        except CommandError as exc:
+            logger.info("audit-ld-tracker-sync cron rejected: %s", exc)
+            return JsonResponse(
+                {"ok": False, "error": "bad-input", "detail": str(exc),
+                 "log": out.getvalue()},
+                status=400,
+            )
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("audit-ld-tracker-sync cron failed")
             return JsonResponse(
@@ -8974,6 +9003,13 @@ class ListTenantRequestsView(View):
         out = io.StringIO()
         try:
             call_command("list_tenant_requests", stdout=out, **kwargs)
+        except CommandError as exc:
+            logger.info("list-tenant-requests cron rejected: %s", exc)
+            return JsonResponse(
+                {"ok": False, "error": "bad-input", "detail": str(exc),
+                 "log": out.getvalue()},
+                status=400,
+            )
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("list-tenant-requests cron failed")
             return JsonResponse(
@@ -9040,6 +9076,13 @@ class CountUserEventsView(View):
         out = io.StringIO()
         try:
             call_command("count_user_events", stdout=out, **kwargs)
+        except CommandError as exc:
+            logger.info("count-user-events cron rejected: %s", exc)
+            return JsonResponse(
+                {"ok": False, "error": "bad-input", "detail": str(exc),
+                 "log": out.getvalue()},
+                status=400,
+            )
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("count-user-events cron failed")
             return JsonResponse(
@@ -12332,6 +12375,13 @@ class SetRequestAutoApproveView(View):
         out = io.StringIO()
         try:
             call_command("set_request_auto_approve", stdout=out, **kwargs)
+        except CommandError as exc:
+            logger.info("set-request-auto-approve cron rejected: %s", exc)
+            return JsonResponse(
+                {"ok": False, "error": "bad-input", "detail": str(exc),
+                 "log": out.getvalue()},
+                status=400,
+            )
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("set-request-auto-approve cron failed")
             return JsonResponse(

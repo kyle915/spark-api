@@ -153,11 +153,25 @@ class ErrorEventLogHandler(logging.Handler):
             signature = f"{record.name}:{record.funcName}"
             tb = ""
             if record.exc_info and record.exc_info[0] is not None:
+                from django.core.management.base import CommandError
+
+                if record.name.startswith("digest.") and issubclass(
+                    record.exc_info[0], CommandError
+                ):
+                    # Caller input errors (unknown tenant slug, invalid date)
+                    # are not backend outages — don't page Spark alerts.
+                    return
                 signature = f"{record.exc_info[0].__name__}:{signature}"
                 tb = "".join(tb_module.format_exception(*record.exc_info))
+            elif record.name == "django.request" and ": /" in message:
+                # Scope handled 500s (`Internal Server Error: /path`) per route
+                # so unrelated endpoints never lump into one generic counter.
+                raw_path = "/" + message.split(": /", 1)[1].strip()
+                clean_path = raw_path.split("?", 1)[0].split()[0][:180]
+                signature = f"{signature}:{clean_path}"
             report_backend_error(
                 signature=signature,
-                message=record.getMessage(),
+                message=message,
                 location=f"{record.pathname}:{record.lineno}",
                 tb=tb,
             )
