@@ -1,0 +1,61 @@
+name: Approve pending requests (silent)
+
+# Manual only: silently marks all pending/queued activation requests Approved
+# for a single tenant (events/management/commands/approve_pending_requests.py).
+# Preserves updated_at (no 48h unread inbox flood), sends ZERO emails/pushes,
+# writes RequestActivityLog audit entries, and clears sidebar/dashboard caches.
+# Defaults to dry-run (apply=false).
+
+on:
+  workflow_dispatch:
+    inputs:
+      tenant:
+        description: "Tenant slug, request_url_name, or ID (required)"
+        required: true
+        default: "liquid-death"
+      apply:
+        description: "Actually write (true) or dry-run (false)"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+jobs:
+  approve-pending-requests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fire approve-pending-requests cron endpoint
+        env:
+          CRON_URL: https://spark-api-new-490085168610.us-central1.run.app/internal/cron/approve-pending-requests
+          CRON_SECRET: ${{ secrets.INTERNAL_CRON_SECRET }}
+          TENANT: ${{ github.event.inputs.tenant }}
+          APPLY: ${{ github.event.inputs.apply || 'false' }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$CRON_SECRET" ]; then
+            echo "::error::INTERNAL_CRON_SECRET is not set in repo secrets."
+            exit 1
+          fi
+
+          STATUS=$(curl -sS -o /tmp/cron-response.json -w '%{http_code}' \
+            --max-time 300 \
+            -X POST "$CRON_URL" \
+            --data-urlencode "tenant=$TENANT" \
+            --data-urlencode "apply=$APPLY" \
+            -H "X-Cron-Secret: $CRON_SECRET")
+
+          echo "HTTP $STATUS"
+          python3 -c '
+          import json, sys
+          d = json.load(open("/tmp/cron-response.json"))
+          print(d.get("log") or d)
+          if d.get("detail"):
+              print("DETAIL:", d["detail"], file=sys.stderr)
+          '
+          if [ "$STATUS" != "200" ]; then
+            echo "::error::Cron endpoint returned $STATUS — see body above."
+            exit 1
+          fi
