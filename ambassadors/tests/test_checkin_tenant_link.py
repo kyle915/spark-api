@@ -124,10 +124,17 @@ class TestTenantCheckinLink(AmbassadorsGraphQLTestCase):
 
         bookings = AmbassadorEvent.objects.filter(event=first)
         assert bookings.count() == 2, "each BA gets their own booking"
-        assert all(not b.is_approved for b in bookings), (
-            "web check-ins stay pending until an admin confirms them, so "
-            "nothing counts in KPI/payroll before review"
+        assert all(b.is_approved for b in bookings), (
+            "web walk-up check-ins auto-approve so hours count immediately"
         )
+        from tenants.models import TenantedUser
+
+        assert TenantedUser.objects.filter(
+            user=amb_a.user, tenant=self.tenant
+        ).exists()
+        assert TenantedUser.objects.filter(
+            user=amb_b.user, tenant=self.tenant
+        ).exists()
 
     def test_different_store_same_day_makes_a_second_event(self):
         import datetime

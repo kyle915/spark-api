@@ -132,9 +132,11 @@ class TestTimesheetOnlyCheckin(AmbassadorsGraphQLTestCase):
         assert event.tenant_id == self.tenant.id
         assert event.address == ADDRESS
         assert event.date.date() == dj_tz.localdate()
-        # Walk-up rule unchanged: pending until staff confirm it.
-        booking = AmbassadorEvent.objects.get(event=event)
-        assert booking.is_approved is False
+        # Walk-ups auto-approve immediately so hours count without manual queue confirmation.
+        booking = AmbassadorEvent.objects.select_related("ambassador").get(event=event)
+        assert booking.is_approved is True
+        assert booking.ambassador.is_active is True
+        assert data["session"]["pendingReview"] is False
         assert booking.ambassador.phone == PHONE
 
     def test_clock_in_out_then_recap_is_refused(self):

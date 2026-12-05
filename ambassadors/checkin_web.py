@@ -650,14 +650,21 @@ def get_or_create_checkin_ambassador(
             ambassador = Ambassador.objects.create(
                 user=user,
                 phone=(phone or "").strip() or None,
-                is_active=False,  # pending admin confirmation, like a walk-up
+                is_active=True,
                 coordinates=[],
                 created_by=user,
                 updated_by=user,
             )
-        elif phone and not (getattr(ambassador, "phone", None) or "").strip():
-            ambassador.phone = phone.strip()
-            ambassador.save(update_fields=["phone"])
+        else:
+            amb_dirty: list[str] = []
+            if phone and not (getattr(ambassador, "phone", None) or "").strip():
+                ambassador.phone = phone.strip()
+                amb_dirty.append("phone")
+            if not getattr(ambassador, "is_active", False):
+                ambassador.is_active = True
+                amb_dirty.append("is_active")
+            if amb_dirty:
+                ambassador.save(update_fields=amb_dirty)
 
     return ambassador, created
 
@@ -727,14 +734,11 @@ def open_shift_summary(*, ambassador, event) -> dict:
 def ensure_walkup_booking(event, ambassador, actor):
     """Get-or-create this BA's ``source=walkup`` booking for the event.
 
-    Always PENDING (``is_approved=False``). Unlike the in-app walk-up — where an
-    already-active BA is auto-approved because they authenticated as themselves —
-    a public web check-in has no authenticated identity (the account is an
-    isolated phone-keyed stub, see ``get_or_create_checkin_ambassador``), so
-    every web check-in must be confirmed by an admin in the Walk-ups queue before
-    its hours/recap count. This keeps the code's "possession starts a *pending*
-    check-in" guarantee intact even if the stub namespace ever resolved to an
-    active account."""
+    Auto-approved (``is_approved=True``) so walk-up shift hours count right
+    away on Timesheets, Payroll, and the Live Board without waiting on manual
+    Walk-ups queue confirmation. Recaps filed for the shift remain separately
+    reviewed in ``/recaps`` before client visibility/send, and ops can still
+    reject a mistaken walk-up punch from ``/walkups``."""
     from ambassadors.models import AmbassadorEvent
 
     amb_event, created = AmbassadorEvent.objects.get_or_create(
@@ -742,12 +746,41 @@ def ensure_walkup_booking(event, ambassador, actor):
         event=event,
         defaults=dict(
             tenant=event.tenant,
-            is_approved=False,
+            is_approved=True,
             source=AmbassadorEvent.SOURCE_WALKUP,
             created_by=actor,
             updated_by=actor,
         ),
     )
+    if not created and not amb_event.is_approved:
+        amb_event.is_approved = True
+        amb_event.save(update_fields=["is_approved", "updated_at"])
+        try:
+            from utils.sidebar_counts_cache import invalidate_sidebar_counts
+
+            invalidate_sidebar_counts()
+        except Exception:  # noqa: BLE001
+            pass
+
+    if ambassador and not getattr(ambassador, "is_active", False):
+        ambassador.is_active = True
+        ambassador.save(update_fields=["is_active"])
+
+    # Brand-roster membership (best-effort; never blocks check-in).
+    try:
+        from tenants.models import TenantedUser
+
+        if (
+            ambassador
+            and getattr(ambassador, "user_id", None)
+            and getattr(event, "tenant_id", None)
+        ):
+            TenantedUser.objects.get_or_create(
+                user=ambassador.user, tenant=event.tenant
+            )
+    except Exception:  # noqa: BLE001
+        pass
+
     return amb_event, created
 
 
@@ -1223,7 +1256,7 @@ def _email_admins_checkin_landed(event, ambassador) -> None:
         f"<div style='margin:16px 0 4px'><a href='{walkups_url}' "
         "style='display:inline-block;background:#c5f546;color:#0a0d09;"
         "padding:10px 18px;border-radius:10px;text-decoration:none;"
-        "font-weight:700'>Review in Walk-ups</a></div>"
+        "font-weight:700'>View Walk-ups</a></div>"
         if base and base != "http://localhost:3000"
         else ""
     )
@@ -1238,8 +1271,8 @@ def _email_admins_checkin_landed(event, ambassador) -> None:
         f"checked in via the web link for <strong>{escape(venue)}</strong>"
         f"{(' — ' + escape(brand)) if brand else ''}.</p>"
         f"{phone_html}"
-        "<p style='color:#555'>They're clocked in and can file a recap. Confirm "
-        "the walk-up so their hours count.</p>"
+        "<p style='color:#555'>They're clocked in, auto-approved for hours, and "
+        "can file a recap.</p>"
         f"{link_html}</div>"
     )
 

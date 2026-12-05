@@ -106,7 +106,7 @@ class TestWalkupFlow(AmbassadorsGraphQLTestCase):
         assert r["event"]["eventUuid"] == str(self.event.uuid)
         assert r["event"]["brandName"] == self.tenant.name
 
-        # New BA starts the walk-up → pending review.
+        # New BA starts the walk-up → auto-approved immediately.
         start_m = """
             mutation Start($input: StartWalkupShiftInput!) {
                 startWalkupShift(input: $input) {
@@ -123,37 +123,52 @@ class TestWalkupFlow(AmbassadorsGraphQLTestCase):
         assert res.errors is None, res.errors
         s = res.data["startWalkupShift"]
         assert s["success"] is True
-        assert s["pendingReview"] is True
+        assert s["pendingReview"] is False
         ae_uuid = s["ambassadorEventUuid"]
         assert ae_uuid
 
-        # DB: walk-up row created, pending.
+        # DB: walk-up row created approved, BA activated, and added to brand roster.
         ae = await sync_to_async(
             lambda: AmbassadorEvent.objects.get(uuid=ae_uuid)
         )()
         assert ae.source == AmbassadorEvent.SOURCE_WALKUP
-        assert ae.is_approved is False
+        assert ae.is_approved is True
+        amb = await sync_to_async(lambda: Ambassador.objects.get(id=self.new_amb.id))()
+        assert amb.is_active is True
+        from tenants.models import TenantedUser
 
-        # Admin sees it in the pending queue (clients schema).
+        rostered = await sync_to_async(
+            TenantedUser.objects.filter(
+                user=self.new_user, tenant=self.tenant
+            ).exists
+        )()
+        assert rostered is True
+
+        # Admin sees it confirmed and pendingWalkupCount is 0 (clients schema).
         self.schema = schema_clients
         list_q = """
             query List($status: String) {
+                pendingWalkupCount
                 walkupShifts(status: $status) {
                     ambassadorEventUuid isApproved isNewAccount eventName
                 }
             }
         """
         res = await self._execute_query_authenticated(
-            list_q, {"status": "pending"}, self.client_user, self.endpoint_clients
+            list_q, {"status": "confirmed"}, self.client_user, self.endpoint_clients
         )
         assert res.errors is None, res.errors
+        assert res.data["pendingWalkupCount"] == 0
         rows = res.data["walkupShifts"]
         assert any(row["ambassadorEventUuid"] == ae_uuid for row in rows)
         row = next(r for r in rows if r["ambassadorEventUuid"] == ae_uuid)
-        assert row["isNewAccount"] is True
-        assert row["isApproved"] is False
+        assert row["isNewAccount"] is False
+        assert row["isApproved"] is True
 
-        # Admin confirms → approved + BA activated.
+        # Manual confirmWalkupShift still works if an unapproved row exists.
+        await sync_to_async(
+            AmbassadorEvent.objects.filter(uuid=ae_uuid).update
+        )(is_approved=False)
         confirm_m = """
             mutation Confirm($input: ConfirmWalkupShiftInput!) {
                 confirmWalkupShift(input: $input) { success message }
@@ -172,8 +187,25 @@ class TestWalkupFlow(AmbassadorsGraphQLTestCase):
             lambda: AmbassadorEvent.objects.get(uuid=ae_uuid)
         )()
         assert ae.is_approved is True
-        amb = await sync_to_async(lambda: Ambassador.objects.get(id=self.new_amb.id))()
-        assert amb.is_active is True
+
+        # Ops can still reject an auto-approved walk-up punch if mistaken.
+        reject_m = """
+            mutation Reject($input: RejectWalkupShiftInput!) {
+                rejectWalkupShift(input: $input) { success message }
+            }
+        """
+        res = await self._execute_mutation_authenticated(
+            reject_m,
+            {"input": {"ambassadorEventUuid": ae_uuid}},
+            self.client_user,
+            self.endpoint_clients,
+        )
+        assert res.errors is None, res.errors
+        assert res.data["rejectWalkupShift"]["success"] is True
+        exists_after = await sync_to_async(
+            AmbassadorEvent.objects.filter(uuid=ae_uuid).exists
+        )()
+        assert exists_after is False
 
     @pytest.mark.asyncio
     async def test_active_ba_auto_books(self):

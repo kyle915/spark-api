@@ -208,7 +208,7 @@ class WalkupMobileMutations:
         from ambassadors.services import PublicAmbassadorCreationService
 
         resp = await PublicAmbassadorCreationService.create(
-            input, info, ambassador_is_active=False
+            input, info, ambassador_is_active=True
         )
         if not resp.success or not resp.ambassador:
             return WalkupSignUpResponse(
@@ -265,18 +265,35 @@ class WalkupMobileMutations:
             except Ambassador.DoesNotExist:
                 return None, "Finish setting up your profile first.", None
 
-            auto = bool(getattr(amb, "is_active", False))
             amb_event, created = AmbassadorEvent.objects.get_or_create(
                 ambassador=amb,
                 event=event,
                 defaults=dict(
                     tenant=event.tenant,
-                    is_approved=auto,
+                    is_approved=True,
                     source=AmbassadorEvent.SOURCE_WALKUP,
                     created_by=user,
                     updated_by=user,
                 ),
             )
+            if not created and not amb_event.is_approved:
+                amb_event.is_approved = True
+                amb_event.updated_by = user
+                amb_event.save(
+                    update_fields=["is_approved", "updated_by", "updated_at"]
+                )
+            if not getattr(amb, "is_active", False):
+                amb.is_active = True
+                amb.save(update_fields=["is_active"])
+            try:
+                from tenants.models import TenantedUser
+
+                if getattr(amb, "user_id", None) and getattr(event, "tenant_id", None):
+                    TenantedUser.objects.get_or_create(
+                        user=amb.user, tenant=event.tenant
+                    )
+            except Exception:  # noqa: BLE001
+                pass
             return amb_event, "ok", event
 
         amb_event, msg, event = await sync_to_async(_go)()
@@ -735,6 +752,12 @@ class WalkupAdminMutations:
                     )
             except Exception:  # noqa: BLE001
                 pass
+            try:
+                from utils.sidebar_counts_cache import invalidate_sidebar_counts
+
+                invalidate_sidebar_counts()
+            except Exception:  # noqa: BLE001
+                pass
             return "ok"
 
         status = await sync_to_async(_go)()
@@ -777,6 +800,12 @@ class WalkupAdminMutations:
                 ambassador=amb_event.ambassador, event=amb_event.event
             ).delete()
             amb_event.delete()
+            try:
+                from utils.sidebar_counts_cache import invalidate_sidebar_counts
+
+                invalidate_sidebar_counts()
+            except Exception:  # noqa: BLE001
+                pass
             return "ok"
 
         status = await sync_to_async(_go)()
@@ -833,6 +862,13 @@ class WalkupAdminMutations:
                 except Exception:  # noqa: BLE001
                     pass
                 confirmed += 1
+            if confirmed:
+                try:
+                    from utils.sidebar_counts_cache import invalidate_sidebar_counts
+
+                    invalidate_sidebar_counts()
+                except Exception:  # noqa: BLE001
+                    pass
             return confirmed
 
         count = await sync_to_async(_go)()
@@ -868,6 +904,13 @@ class WalkupAdminMutations:
                 ).delete()
                 amb_event.delete()
                 rejected += 1
+            if rejected:
+                try:
+                    from utils.sidebar_counts_cache import invalidate_sidebar_counts
+
+                    invalidate_sidebar_counts()
+                except Exception:  # noqa: BLE001
+                    pass
             return rejected
 
         count = await sync_to_async(_go)()
