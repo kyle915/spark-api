@@ -11454,6 +11454,64 @@ class AuditRequestStatusesView(View):
 
 
 @method_decorator(csrf_exempt, name="dispatch")
+class ApprovePendingRequestsView(View):
+    """POST `/internal/cron/approve-pending-requests` — silently mark all
+    pending/queued activation requests Approved for a single tenant
+    (`approve_pending_requests`).
+
+    Params: tenant (required: slug, request_url_name, name, or id), apply
+    (default dry-run). Sends zero emails, preserves updated_at, and clears
+    sidebar + dashboard caches. Secret-gated.
+    """
+
+    def post(self, request: HttpRequest) -> HttpResponse:
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+
+        def _get(n: str) -> str:
+            return (request.GET.get(n) or request.POST.get(n) or "").strip()
+
+        tenant = _get("tenant")
+        if not tenant:
+            return JsonResponse(
+                {"ok": False, "error": "missing-tenant", "detail": "Pass tenant."},
+                status=400,
+            )
+        apply = _get("apply").lower() in ("1", "true", "yes", "on")
+        cmd_args: list[str] = ["--tenant", tenant]
+        if apply:
+            cmd_args.append("--apply")
+        out = io.StringIO()
+        try:
+            call_command("approve_pending_requests", *cmd_args, stdout=out)
+        except CommandError as exc:
+            return JsonResponse(
+                {
+                    "ok": False,
+                    "error": "bad-input",
+                    "detail": str(exc),
+                    "log": out.getvalue(),
+                },
+                status=400,
+            )
+        except Exception as exc:  # noqa: BLE001 — surface to caller
+            logger.exception("approve_pending_requests cron failed")
+            return JsonResponse(
+                {
+                    "ok": False,
+                    "error": "command-failed",
+                    "detail": str(exc),
+                    "log": out.getvalue(),
+                },
+                status=500,
+            )
+        return JsonResponse(
+            {"ok": True, "tenant": tenant, "apply": apply, "log": out.getvalue()}
+        )
+
+
+@method_decorator(csrf_exempt, name="dispatch")
 class AuditRoutingStateView(View):
     """POST `/internal/cron/audit-routing-state` — read-only old vs new
     routed state for recent Torch / LD routings (`audit_routing_state`).
@@ -12665,6 +12723,7 @@ def _registered_views() -> dict[str, Any]:
         "fix-neutonic-geo": FixNeutonicGeoView,
         "fix-tracker-markets": FixTrackerMarketsView,
         "audit-request-statuses": AuditRequestStatusesView,
+        "approve-pending-requests": ApprovePendingRequestsView,
         "audit-routing-state": AuditRoutingStateView,
         "audit-torch-plan-buckets": AuditTorchPlanBucketsView,
         "set-plan-setup-day": SetPlanSetupDayView,
