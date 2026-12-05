@@ -209,6 +209,22 @@ class TestPhase2PerfCaches(EventsGraphQLTestCase):
             == 2
         )
 
+        # Direct QuerySet.update() on Tenant settings (bypassing post_save & updated_at)
+        # immediately busts _build_tenant_kpis via the tenants_tenant DB stamp.
+        from tenants.models import Tenant
+
+        assert [s.key for s in _build_tenant_kpis(self.tenant.id).trend_series] == [
+            "engagements",
+            "samples",
+        ]
+        Tenant.objects.filter(id=self.tenant.id).update(
+            insights_trend_series=Tenant.TREND_SERIES_SALES
+        )
+        assert [s.key for s in _build_tenant_kpis(self.tenant.id).trend_series] == [
+            "consumersSampled",
+            "unitsSold",
+        ]
+
     @override_settings(SIDEBAR_COUNTS_CACHE_TTL_SECONDS=15.0)
     def test_tracker_status_counts_micro_cache_invalidates_on_request_save(self):
         invalidate_sidebar_counts()

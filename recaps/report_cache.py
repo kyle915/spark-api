@@ -47,6 +47,30 @@ _IGNORED_SIGNAL_MODELS = frozenset(
 _STAMP_SQL = """
 SELECT
   (SELECT CONCAT_WS(':',
+      insights_trend_series,
+      activation_mix_includes_walkups,
+      count_one_recap_per_booth_day,
+      checkin_recap_excludes_aggregates,
+      COALESCE(target_msrp::text, ''),
+      COALESCE(brand_group_id, 0),
+      name,
+      COALESCE((EXTRACT(EPOCH FROM updated_at) * 1000000)::bigint, 0)
+   ) FROM tenants_tenant WHERE id = %s),
+  (SELECT CONCAT_WS(':',
+      COUNT(*),
+      COALESCE(MAX(id), 0),
+      COALESCE(SUM(CASE WHEN is_archived THEN 1 ELSE 0 END), 0),
+      COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0)
+   ) FROM events_product WHERE tenant_id = %s),
+  (SELECT CONCAT_WS(':',
+      COUNT(*),
+      COALESCE(SUM(COALESCE(m.pack_size, 0)), 0),
+      COALESCE((EXTRACT(EPOCH FROM MAX(m.confirmed_at)) * 1000000)::bigint, 0)
+   ) FROM recaps_recapfieldmetricmapping m
+     INNER JOIN recaps_customfield cf ON cf.id = m.custom_field_id
+     INNER JOIN recaps_customrecaptemplate crt ON crt.id = cf.custom_recap_template_id
+     WHERE crt.tenant_id = %s),
+  (SELECT CONCAT_WS(':',
       COUNT(*),
       COALESCE(SUM(CASE WHEN approved THEN 1 ELSE 0 END), 0),
       COALESCE(SUM(CASE WHEN archived_at IS NULL THEN 1 ELSE 0 END), 0),
@@ -168,7 +192,12 @@ def _on_any_model_mutation(*_args: Any, **kwargs: Any) -> None:
     with _LOCK:
         _REPORT_MUTATION_EPOCH += 1
     instance = kwargs.get("instance")
-    tid = getattr(instance, "tenant_id", None) if instance is not None else None
+    tid = None
+    if instance is not None:
+        if sender is not None and getattr(sender, "__name__", "") == "Tenant":
+            tid = getattr(instance, "pk", None)
+        else:
+            tid = getattr(instance, "tenant_id", None)
     if tid:
         bump_tenant_report_cache(int(tid))
 
