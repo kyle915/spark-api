@@ -216,6 +216,8 @@ class LiveBoardBA:
     registered_at: str | None = None
     # "admin" (booked by staff) or "walkup" (self-registered from a link).
     booking_source: str | None = None
+    # BA cell phone for 1-click SMS / Call on the admin Live Board (never sent to clients).
+    phone: str | None = None
 
 
 @strawberry.type
@@ -254,6 +256,8 @@ class LiveBoardShift:
     lat: float | None = None
     lng: float | None = None
     location_source: str | None = None
+    # Event walk-up or standing tenant check-in code so ops can copy `/checkin/<code>` in 1 click.
+    checkin_code: str | None = None
 
 
 @strawberry.type
@@ -543,6 +547,7 @@ class LiveBoardQueries:
                         pending += 1
 
                     loc = locs.get((ev.id, amb.id)) or {}
+                    raw_phone = (getattr(amb, "phone", None) or "").strip()
                     assigned.append(
                         LiveBoardBA(
                             ambassador_uuid=str(amb.uuid),
@@ -559,6 +564,7 @@ class LiveBoardQueries:
                             pending_approval=not ae.is_approved,
                             registered_at=_iso(getattr(ae, "created_at", None)),
                             booking_source=getattr(ae, "source", None) or None,
+                            phone=raw_phone or None,
                         )
                     )
 
@@ -573,6 +579,15 @@ class LiveBoardQueries:
                     continue
 
                 point = points.get(ev.id)
+                shift_checkin_code = (
+                    (getattr(ev, "walkup_code", None) or "").strip()
+                    or (
+                        (getattr(ev.tenant, "checkin_code", None) or "").strip()
+                        if ev.tenant_id and getattr(ev, "tenant", None)
+                        else ""
+                    )
+                    or None
+                )
 
                 shifts.append(
                     LiveBoardShift(
@@ -602,6 +617,7 @@ class LiveBoardQueries:
                         lat=point[0] if point else None,
                         lng=point[1] if point else None,
                         location_source=point[2] if point else None,
+                        checkin_code=shift_checkin_code,
                     )
                 )
             return shifts

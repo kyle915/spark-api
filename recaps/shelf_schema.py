@@ -184,6 +184,7 @@ class ShelfVoiceStoreRow:
     stockout_signal: str
     competitor_promo: str
     has_before_after: bool
+    skus: list[str] = strawberry.field(default_factory=list)
 
 
 @strawberry.type

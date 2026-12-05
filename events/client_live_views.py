@@ -97,6 +97,9 @@ def _build(tenant_id: int) -> dict:
         .order_by("start_time", "name")[:200]
     )
     facts = clock_facts([e.id for e in events])
+    from events.map_points import event_map_points
+
+    points = event_map_points(events)
     grace = timedelta(minutes=NO_SHOW_GRACE_MIN)
 
     shifts = []
@@ -149,11 +152,14 @@ def _build(tenant_id: int) -> dict:
             store = ev.retailer.name
         elif ev.request_id and getattr(ev, "request", None):
             store = getattr(ev.request, "retailer_name", None)
+        point = points.get(ev.id)
         shifts.append(
             {
                 "venue": store or ev.name,
                 "startTime": _iso(start),
                 "endTime": _iso(end),
+                "lat": point[0] if point else None,
+                "lng": point[1] if point else None,
                 "assigned": assigned,
             }
         )

@@ -343,6 +343,24 @@ def _build_shelf_voice_hub_uncached(
 
     # ── Shelf readings + audited photos ─────────────────────────────────
     recap_ids = list(recap_meta.keys())
+    skus_by_recap: dict[int, list[str]] = {}
+    if recap_ids:
+        from recaps.models import CustomRecapProductSample
+
+        for rec_id_s, prod_name in (
+            CustomRecapProductSample.objects.filter(
+                custom_recap_id__in=recap_ids,
+                product__name__isnull=False,
+            )
+            .values_list("custom_recap_id", "product__name")
+            .order_by("id")
+        ):
+            clean_sku = (prod_name or "").strip()
+            if not clean_sku:
+                continue
+            bucket = skus_by_recap.setdefault(int(rec_id_s), [])
+            if clean_sku not in bucket and len(bucket) < 6:
+                bucket.append(clean_sku)
     by_recap_answers: dict[int, list[dict[str, Any] | None]] = {}
     shelf_photos_out: list[dict[str, Any]] = []
     pending_shelf_photos: list[dict[str, Any]] = []
@@ -526,8 +544,12 @@ def _build_shelf_voice_hub_uncached(
                 "latest_facings": None,
                 "prices_list": [],
                 "latest_price": None,
+                "skus": [],
             },
         )
+        for sku_name in skus_by_recap.get(rec_id, ()):
+            if sku_name not in sb["skus"] and len(sb["skus"]) < 6:
+                sb["skus"].append(sku_name)
         sb["visit_count"] += 1
         if is_on_shelf:
             sb["on_shelf_visits"] += 1
@@ -589,6 +611,7 @@ def _build_shelf_voice_hub_uncached(
                 "stockout_signal": stockout_by_store.get(nkey, ""),
                 "competitor_promo": promo_by_store.get(nkey, ""),
                 "has_before_after": photo_count_by_store.get(photo_lookup_key, 0) >= 2,
+                "skus": list(sb["skus"]),
             }
         )
 

@@ -6773,6 +6773,7 @@ type LiveBoardBA {
   pendingApproval: Boolean!
   registeredAt: String
   bookingSource: String
+  phone: String
 }
 
 type LiveBoardShift {
@@ -6796,6 +6797,7 @@ type LiveBoardShift {
   lat: Float
   lng: Float
   locationSource: String
+  checkinCode: String
 }
 
 """
@@ -11327,6 +11329,7 @@ type ShelfVoiceStoreRow {
   stockoutSignal: String!
   competitorPromo: String!
   hasBeforeAfter: Boolean!
+  skus: [String!]!
 }
 
 type ShiftContext {
@@ -13773,12 +13776,12 @@ type UserType {
   isActive: Boolean!
   dateJoined: DateTime!
   status: UserStatusType!
+  firstName: String
   id: ID!
+  lastName: String
 
   """Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only."""
   username: String!
-  lastName: String
-  firstName: String
   email: String!
   archived: Boolean!
   verified: Boolean!
