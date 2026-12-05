@@ -125,18 +125,29 @@ def _serialize_request_for_public(req: models.Request) -> dict[str, Any]:
         retailer_name = getattr(req.retailer, "name", "") or ""
 
     tenant_name = ""
+    tenant_slug = ""
+    brand_payload = None
     if getattr(req, "tenant_id", None):
         try:
-            tenant_name = Tenant.objects.values_list("name", flat=True).get(
-                id=req.tenant_id
-            )
-        except Tenant.DoesNotExist:
+            tenant = Tenant.objects.filter(id=req.tenant_id).first()
+            if tenant is not None:
+                tenant_name = tenant.name or ""
+                tenant_slug = tenant.slug or ""
+                try:
+                    from ambassadors.checkin_web import _brand_payload
+
+                    brand_payload = _brand_payload(tenant)
+                except Exception:
+                    brand_payload = None
+        except Exception:
             pass
 
     return {
         "id": req.id,
         "displayId": f"REQ-{req.id}",
         "tenantName": tenant_name,
+        "tenantSlug": tenant_slug,
+        "brand": brand_payload,
         "accountName": retailer_name or getattr(req, "name", "") or "",
         "address": getattr(req, "address", "") or "",
         "date": str(getattr(req, "date", "")) if getattr(req, "date", None) else "",

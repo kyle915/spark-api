@@ -1096,6 +1096,7 @@ input ApproveRecapInput {
 input ApproveRequestInput {
   clientMutationId: ID = null
   id: ID!
+  silent: Boolean = false
 }
 
 type ApproveRequestResponse {
@@ -4273,6 +4274,7 @@ input DeclineRequestInput {
   clientMutationId: ID = null
   id: ID!
   declineReason: String = null
+  silent: Boolean = false
 }
 
 type DeclineRequestResponse {

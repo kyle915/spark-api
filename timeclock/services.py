@@ -333,6 +333,66 @@ def clock_out(link: ClockLink, data: dict, *, session: ClockSession | None = Non
     return closed
 
 
+def attach_clock_in_gps(
+    link: ClockLink,
+    data: dict,
+    *,
+    session: ClockSession | None = None,
+) -> ClockSession:
+    """Attach verified GPS coordinates to an active open clock-in punch."""
+    if not link.is_active:
+        raise ClockError("This clock link is turned off.", code="inactive", status=410)
+    if session is None:
+        if not (isinstance(data.get("email"), str) and data.get("email", "").strip()):
+            raise ClockError(
+                "We lost track of your clock-in on this phone. Enter your email to attach GPS.",
+                code="no_session",
+                status=401,
+            )
+        email = normalize_email(data.get("email"))
+        session = open_session_for(link, email)
+        if session is None:
+            raise ClockError(
+                "No open clock-in found for this shift.",
+                code="not_clocked_in",
+                status=404,
+            )
+    if not session.is_open:
+        raise ClockError(
+            "This shift is already clocked out.",
+            code="already_clocked_out",
+            status=409,
+            extra={"session": session_payload(session)},
+        )
+    fix = parse_gps(data)
+    if fix.status != ClockSession.GPS_OK or fix.lat is None or fix.lng is None:
+        raise ClockError(
+            "Location is still blocked or unavailable. Allow location in your browser settings and try again.",
+            code="gps_not_ok",
+            status=400,
+        )
+    updated = ClockSession.objects.filter(
+        pk=session.pk, clock_out_at__isnull=True
+    ).update(
+        clock_in_lat=fix.lat,
+        clock_in_lng=fix.lng,
+        clock_in_accuracy_m=fix.accuracy_m,
+        clock_in_gps=ClockSession.GPS_OK,
+        sheet_dirty=True,
+        updated_at=dj_tz.now(),
+    )
+    session.refresh_from_db()
+    if not updated:
+        raise ClockError(
+            "This shift is already clocked out.",
+            code="already_clocked_out",
+            status=409,
+            extra={"session": session_payload(session)},
+        )
+    queue_sheet_sync(session)
+    return session
+
+
 def session_payload(session: ClockSession) -> dict:
     return {
         "id": str(session.uuid),

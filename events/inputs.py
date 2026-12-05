@@ -413,12 +413,14 @@ class UpdateBillingEntityInput(CreateBillingEntityInput):
 @strawberry.input
 class ApproveRequestInput(SparkGraphQLInput):
     id: strawberry.ID
+    silent: bool = False
 
 
 @strawberry.input
 class DeclineRequestInput(SparkGraphQLInput):
     id: strawberry.ID
     decline_reason: str | None = None
+    silent: bool = False
 
 
 @strawberry.input

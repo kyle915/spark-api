@@ -119,6 +119,30 @@ def public_clock_out(request: HttpRequest, token: str) -> HttpResponse:
 
 @csrf_exempt
 @require_http_methods(["POST"])
+def public_clock_attach_gps(request: HttpRequest, token: str) -> HttpResponse:
+    if _throttled(request, "gps", token, ip_limit=30):
+        return _rate_limited()
+    link = services.resolve_link(token)
+    if link is None:
+        return _not_found()
+    data = _body(request)
+    session_token = (
+        data.get("sessionToken")
+        if isinstance(data.get("sessionToken"), str)
+        else request.headers.get(SESSION_HEADER, "")
+    )
+    session = (
+        services.read_session_token(session_token, link) if session_token else None
+    )
+    try:
+        session = services.attach_clock_in_gps(link, data, session=session)
+    except services.ClockError as exc:
+        return _clock_error(exc)
+    return JsonResponse({"session": services.session_payload(session)})
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
 def clock_sheet_sync_task(request: HttpRequest) -> HttpResponse:
     """Cloud Tasks handler: mirror one session. 500 lets the queue retry."""
     if not _secret_ok(request):

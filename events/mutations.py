@@ -4867,6 +4867,9 @@ class RequestMutations:
 
             # Verify user is a member of the request's tenant (unless user is SparkAdmin)
             is_spark_admin = await user.role.is_spark_admin
+            silent = bool(getattr(input, "silent", False))
+            if silent and not is_spark_admin:
+                raise GraphQLError("Quiet mode is restricted to Spark admins.")
             if not is_spark_admin:
                 try:
                     await sync_to_async(user.get_tenant)(tenant_id=tenant.id)
@@ -4896,6 +4899,51 @@ class RequestMutations:
                     )
             except Exception:
                 prev_status_slug = ""
+
+            if silent:
+                from tenants.dashboard.signals import _invalidate_dashboard_cache
+                from utils.outbound import suppress_outbound
+                from utils.sidebar_counts_cache import invalidate_sidebar_counts
+
+                def _silent_approve():
+                    with suppress_outbound():
+                        models.Request.objects.filter(pk=request.pk).update(
+                            status_id=approval_status.pk,
+                            approved_by_id=user.id,
+                        )
+                    invalidate_sidebar_counts()
+                    _invalidate_dashboard_cache(
+                        tenant.id, ["request_stats", "request_time_series"]
+                    )
+
+                await sync_to_async(_silent_approve)()
+                request.status = approval_status
+                request.approved_by = user
+
+                try:
+                    await sync_to_async(models.RequestActivityLog.objects.create)(
+                        tenant=request.tenant,
+                        request=request,
+                        kind=models.RequestActivityLog.KIND_STATUS_CHANGED,
+                        actor_user=user if getattr(user, "id", None) else None,
+                        summary=f"Status: {prev_status_slug or '—'} → approved (quiet)",
+                        metadata={
+                            "from": prev_status_slug,
+                            "to": "approved",
+                            "silent": True,
+                        },
+                    )
+                except Exception:
+                    pass
+
+                return build_mutation_response(
+                    types.ApproveRequestResponse,
+                    success=True,
+                    message="Request approved quietly (no emails sent).",
+                    input_obj=input,
+                    request=request,
+                    event=None,
+                )
 
             request.status = approval_status
             request.approved_by = user
@@ -4979,6 +5027,9 @@ class RequestMutations:
 
             # Verify user is a member of the request's tenant (unless user is SparkAdmin)
             is_spark_admin = await user.role.is_spark_admin
+            silent = bool(getattr(input, "silent", False))
+            if silent and not is_spark_admin:
+                raise GraphQLError("Quiet mode is restricted to Spark admins.")
             if not is_spark_admin:
                 try:
                     await sync_to_async(user.get_tenant)(tenant_id=tenant.id)
@@ -5008,6 +5059,51 @@ class RequestMutations:
                     )
             except Exception:
                 prev_status_slug = ""
+
+            if silent:
+                from tenants.dashboard.signals import _invalidate_dashboard_cache
+                from utils.outbound import suppress_outbound
+                from utils.sidebar_counts_cache import invalidate_sidebar_counts
+
+                def _silent_decline():
+                    with suppress_outbound():
+                        models.Request.objects.filter(pk=request.pk).update(
+                            status_id=decline_status.pk,
+                            decline_reason=input.decline_reason,
+                        )
+                    invalidate_sidebar_counts()
+                    _invalidate_dashboard_cache(
+                        tenant.id, ["request_stats", "request_time_series"]
+                    )
+
+                await sync_to_async(_silent_decline)()
+                request.status = decline_status
+                request.decline_reason = input.decline_reason
+
+                try:
+                    await sync_to_async(models.RequestActivityLog.objects.create)(
+                        tenant=request.tenant,
+                        request=request,
+                        kind=models.RequestActivityLog.KIND_STATUS_CHANGED,
+                        actor_user=user if getattr(user, "id", None) else None,
+                        summary=f"Status: {prev_status_slug or '—'} → declined (quiet)",
+                        metadata={
+                            "from": prev_status_slug,
+                            "to": "declined",
+                            "decline_reason": (input.decline_reason or "")[:500],
+                            "silent": True,
+                        },
+                    )
+                except Exception:
+                    pass
+
+                return build_mutation_response(
+                    types.DeclineRequestResponse,
+                    success=True,
+                    message="Request declined quietly (no emails sent).",
+                    input_obj=input,
+                    request=request,
+                )
 
             request.status = decline_status
             request.decline_reason = input.decline_reason
