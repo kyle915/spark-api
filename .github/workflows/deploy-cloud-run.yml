@@ -240,7 +240,7 @@ jobs:
       # from the previous deploy would otherwise leave the new
       # revision at 0%.
       #
-      # Right-sized to 1 vCPU / 2 GiB while keeping --min-instances 1
+      # Right-sized to 1 vCPU / 2 GiB with --min-instances 0
       # and --cpu-boost: 1 vCPU captures ~90% of the compute savings while
       # 2 GiB (~$6/mo incremental) gives the 2 Hypercorn workers + Pillow /
       # WeasyPrint / photo-tagging crons headroom so concurrent jobs never
@@ -260,7 +260,7 @@ jobs:
             --project "$GCP_PROJECT_ID" \
             --cpu 1 \
             --memory 2Gi \
-            --min-instances 1 \
+            --min-instances 0 \
             --max-instances 10 \
             --cpu-boost \
             --set-cloudsql-instances="spark-479222:us-central1:spark-db-new" \
