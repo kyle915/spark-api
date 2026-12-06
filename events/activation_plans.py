@@ -69,6 +69,141 @@ PLAN_STAGES: frozenset[str] = frozenset(
 
 _LEADING_INT_RE = re.compile(r"(\d+)")
 _MONEY_RE = re.compile(r"(-?\d+(?:\.\d+)?)")
+_TRACKING_LINE_RE = re.compile(r"(?im)^\s*\[tracking:[^\]]*\]\s*$\n?")
+
+_FULFILLMENT_STATUS_MAP: dict[str, str] = {
+    "pending": "pending",
+    "approved": "approved",
+    "shipped": "scheduled",
+    "scheduled": "scheduled",
+    "delivered": "done",
+    "done": "done",
+}
+
+
+def _is_drop_only_stop(channel: str, ba_count: int | None) -> bool:
+    """Return True for unstaffed Product Seeding / Case Drop stops (no BA shift)."""
+    return channel == "product_seeding" and (ba_count is None or ba_count <= 0)
+
+
+def _is_drop_only_request(req) -> bool:
+    rt_name = getattr(getattr(req, "request_type", None), "name", None)
+    ch = classify_request_channel(
+        rt_name, getattr(req, "cases_to_be_shipped", None)
+    )
+    return _is_drop_only_stop(ch, getattr(req, "ba_count", None))
+
+
+def _merge_tracking_note(
+    existing_notes: str | None, tracking_note: str | None
+) -> str | None:
+    """Upsert or remove a `[Tracking: ...]` line inside Request.notes."""
+    if tracking_note is None:
+        return existing_notes
+    base = _TRACKING_LINE_RE.sub("", existing_notes or "").strip()
+    clean_tracking = tracking_note.strip()
+    if not clean_tracking:
+        return base or None
+    tag = f"[Tracking: {clean_tracking[:160]}]"
+    return f"{base}\n{tag}" if base else tag
+
+
+def _valid_lat_lng(lat: float | None, lng: float | None) -> list[float]:
+    if lat is None or lng is None:
+        return []
+    try:
+        la = float(lat)
+        ln = float(lng)
+    except (TypeError, ValueError):
+        return []
+    if not (-90.0 <= la <= 90.0 and -180.0 <= ln <= 180.0):
+        return []
+    if la == 0.0 and ln == 0.0:
+        return []
+    return [la, ln]
+
+
+def _resolve_stop_coordinates(
+    tenant_id: int,
+    address: str,
+    venue_name: str,
+    lat: float | None = None,
+    lng: float | None = None,
+) -> list[float]:
+    """Use caller-supplied lat/lng or auto-lookup known coordinates for the account."""
+    direct = _valid_lat_lng(lat, lng)
+    if direct:
+        return direct
+
+    addr = (address or "").strip()
+    venue = (venue_name or "").strip()
+    if not addr and not venue:
+        return []
+
+    lookup_q = Q()
+    if addr:
+        lookup_q |= Q(address__iexact=addr) | Q(retailer_address__iexact=addr)
+    if venue:
+        lookup_q |= Q(retailer_name__iexact=venue)
+
+    prior_reqs = (
+        models.Request.objects.filter(
+            tenant_id=tenant_id, deleted_at__isnull=True
+        )
+        .filter(lookup_q)
+        .exclude(coordinates=[])
+        .order_by("-id")
+        .values_list("coordinates", flat=True)[:5]
+    )
+    for coords in prior_reqs:
+        if isinstance(coords, (list, tuple)) and len(coords) >= 2:
+            valid = _valid_lat_lng(coords[0], coords[1])
+            if valid:
+                return valid
+
+    rmp_q = Q()
+    if addr:
+        rmp_q |= Q(request__address__iexact=addr)
+    if venue:
+        rmp_q |= Q(request__retailer_name__iexact=venue)
+    rmp = (
+        models.RequestMapPoint.objects.filter(
+            request__tenant_id=tenant_id,
+            status=models.RequestMapPoint.STATUS_OK,
+            lat__isnull=False,
+            lng__isnull=False,
+        )
+        .filter(rmp_q)
+        .order_by("-id")
+        .first()
+    )
+    if rmp is not None:
+        valid = _valid_lat_lng(rmp.lat, rmp.lng)
+        if valid:
+            return valid
+
+    emp_q = Q()
+    if addr:
+        emp_q |= Q(event__address__iexact=addr)
+    if venue:
+        emp_q |= Q(event__name__iexact=venue)
+    emp = (
+        models.EventMapPoint.objects.filter(
+            event__tenant_id=tenant_id,
+            status=models.EventMapPoint.STATUS_OK,
+            lat__isnull=False,
+            lng__isnull=False,
+        )
+        .filter(emp_q)
+        .order_by("-id")
+        .first()
+    )
+    if emp is not None:
+        valid = _valid_lat_lng(emp.lat, emp.lng)
+        if valid:
+            return valid
+
+    return []
 
 
 def _parse_date(value: str | None) -> datetime.date | None:
@@ -445,6 +580,28 @@ class ApprovePlanPendingRequestsResponse:
     activation_plan: ActivationPlanType | None = None
 
 
+@strawberry.type
+class BulkAddPlanActivationsResponse:
+    success: bool
+    message: str
+    client_mutation_id: strawberry.ID | None = None
+    created_count: int = 0
+    failed_count: int = 0
+    request_uuids: List[str] = strawberry.field(default_factory=list)
+    errors: List[str] = strawberry.field(default_factory=list)
+    activation_plan: ActivationPlanType | None = None
+
+
+@strawberry.type
+class UpdatePlanStopResponse:
+    success: bool
+    message: str
+    client_mutation_id: strawberry.ID | None = None
+    request_uuid: str | None = None
+    status_slug: str | None = None
+    activation_plan: ActivationPlanType | None = None
+
+
 @strawberry.input
 class CreateActivationPlanInput(BaseTenantInput):
     name: str
@@ -522,6 +679,43 @@ class AddPlanActivationInput(SparkGraphQLInput):
     onsite_poc: str | None = None
     product_ids: list[strawberry.ID] | None = None
     notes: str | None = None
+    lat: float | None = None
+    lng: float | None = None
+
+
+@strawberry.input
+class PlanStopDraftInput(SparkGraphQLInput):
+    channel: str
+    venue_name: str
+    address: str
+    city: str | None = None
+    state_code: str | None = None
+    date: str
+    start_time: str | None = "12:00"
+    end_time: str | None = "16:00"
+    cases_to_drop: int | None = None
+    ba_count: int | None = None
+    onsite_poc: str | None = None
+    product_ids: list[strawberry.ID] | None = None
+    notes: str | None = None
+    lat: float | None = None
+    lng: float | None = None
+
+
+@strawberry.input
+class BulkAddPlanActivationsInput(SparkGraphQLInput):
+    activation_plan_id: strawberry.ID
+    stops: list[PlanStopDraftInput]
+
+
+@strawberry.input
+class UpdatePlanStopInput(SparkGraphQLInput):
+    request_id: strawberry.ID
+    fulfillment_status: str | None = None
+    date: str | None = None
+    cases_to_drop: int | None = None
+    onsite_poc: str | None = None
+    tracking_note: str | None = None
 
 
 @strawberry.input
@@ -530,18 +724,34 @@ class ApprovePlanPendingRequestsInput(SparkGraphQLInput):
 
 
 def _pipeline_for_plan(plan_id: int) -> ActivationPlanPipeline:
-    """Aggregate pipeline counts for live (non-deleted) requests on a plan."""
+    """Aggregate pipeline counts for live (non-deleted) requests on a plan.
+
+    Unstaffed Product Seeding / Case Drop stops (drop-only) do not require BA
+    staffing or field recaps: once approved they count as ready/staffed, and
+    once marked delivered (status__slug='done') they count as executed &
+    verified.
+    """
     from recaps import models as rm
     from recaps.filed import custom_filed_q, legacy_filed_q
 
     qs = models.Request.objects.filter(
         activation_plan_id=plan_id, deleted_at__isnull=True
     )
+    drop_only_q = (
+        Q(request_type__name__icontains="seed")
+        | Q(request_type__name__icontains="case drop")
+        | Q(request_type__name__icontains="case_drop")
+        | Q(request_type__name__icontains="drop")
+    ) & (Q(ba_count__isnull=True) | Q(ba_count__lte=0))
+
     planned = qs.count()
     approved = qs.filter(
         status__slug__in=["approved", "scheduled", "done"]
     ).count()
-    staffed = qs.filter(status__slug__in=["scheduled", "done"]).count()
+    staffed = qs.filter(
+        Q(status__slug__in=["scheduled", "done"])
+        | (drop_only_q & Q(status__slug="approved"))
+    ).count()
 
     filed_legacy = rm.Recap.objects.filter(
         legacy_filed_q(),
@@ -555,7 +765,7 @@ def _pipeline_for_plan(plan_id: int) -> ActivationPlanPipeline:
     )
     executed = (
         qs.annotate(has_filed=Exists(filed_legacy) | Exists(filed_custom))
-        .filter(has_filed=True)
+        .filter(Q(has_filed=True) | (drop_only_q & Q(status__slug="done")))
         .count()
     )
 
@@ -575,7 +785,7 @@ def _pipeline_for_plan(plan_id: int) -> ActivationPlanPipeline:
         qs.annotate(
             has_verified=Exists(verified_legacy) | Exists(verified_custom)
         )
-        .filter(has_verified=True)
+        .filter(Q(has_verified=True) | (drop_only_q & Q(status__slug="done")))
         .count()
     )
 
@@ -915,8 +1125,17 @@ def _build_plan_results(
                     entry = sku_map.setdefault(pname, {"samples": 0, "visits": 0})
                     entry["visits"] += 1
 
-        has_verified = any(getattr(r, "approved", False) for r in legacy) or any(
-            getattr(cr, "approved", False) for cr in custom
+        req_status_slug = (
+            getattr(getattr(req, "status", None), "slug", None) or ""
+        ).lower()
+        drop_delivered = (
+            _is_drop_only_stop(ch, getattr(req, "ba_count", None))
+            and req_status_slug == "done"
+        )
+        has_verified = (
+            drop_delivered
+            or any(getattr(r, "approved", False) for r in legacy)
+            or any(getattr(cr, "approved", False) for cr in custom)
         )
         req_sampled = int(req_kpis.consumers_reached or req_kpis.samples_distributed or 0)
         req_samples = int(req_kpis.samples_distributed or req_sampled)
@@ -1521,6 +1740,229 @@ class ActivationPlanQueries:
         return await sync_to_async(_compute, thread_sensitive=True)()
 
 
+def _create_plan_stop_record(
+    *,
+    plan: models.ActivationPlan,
+    user,
+    is_admin: bool,
+    channel_raw: str,
+    venue_name_raw: str,
+    address_raw: str,
+    city_raw: str | None,
+    state_code_raw: str | None,
+    date_raw: str,
+    start_time_raw: str | None,
+    end_time_raw: str | None,
+    cases_to_drop: int | None,
+    ba_count: int | None,
+    onsite_poc_raw: str | None,
+    product_ids_raw: list[strawberry.ID] | None,
+    notes_raw: str | None,
+    lat: float | None = None,
+    lng: float | None = None,
+) -> tuple[models.Request, str]:
+    """Validate and persist one multi-channel stop / case drop onto a plan."""
+    from events.wave_requests import (
+        _ensure_retailer_account,
+        _resolve_event_type_id,
+    )
+
+    channels = _clean_channels([channel_raw])
+    if not channels:
+        raise GraphQLError(
+            "Invalid channel; use retail, event_activation, field_sampling, or product_seeding."
+        )
+    channel = channels[0]
+
+    venue_name = (venue_name_raw or "").strip()[:200]
+    if not venue_name:
+        raise GraphQLError("Venue or recipient name is required.")
+    address = (address_raw or "").strip()
+    if not address:
+        raise GraphQLError("Street address is required.")
+
+    event_date = _parse_date(date_raw)
+    if event_date is None:
+        raise GraphQLError("Activation date is required.")
+
+    drop_only = _is_drop_only_stop(channel, ba_count)
+    default_start = datetime.time(10, 0) if drop_only else datetime.time(12, 0)
+    default_end = datetime.time(11, 0) if drop_only else datetime.time(16, 0)
+    start_t = _parse_hhmm(start_time_raw, default_start)
+    end_t = _parse_hhmm(end_time_raw, default_end)
+
+    if cases_to_drop is not None and cases_to_drop < 0:
+        raise GraphQLError("casesToDrop must be non-negative.")
+    if ba_count is not None and ba_count < 0:
+        raise GraphQLError("baCount must be non-negative.")
+
+    prod_ids = [
+        resolve_id_to_int(pid) for pid in (product_ids_raw or []) if pid
+    ]
+
+    tenant = plan.tenant
+    request_type = _ensure_channel_request_type(tenant, channel, user)
+
+    state_code = (state_code_raw or "").strip().upper()
+    state_obj = (
+        models.State.objects.filter(
+            Q(code__iexact=state_code) | Q(name__iexact=state_code)
+        ).first()
+        if state_code
+        else None
+    )
+    location_obj = None
+    city_clean = (city_raw or "").strip()
+    if city_clean:
+        loc_qs = models.Location.objects.filter(name__iexact=city_clean)
+        if state_obj is not None:
+            loc_qs = loc_qs.filter(state_id=state_obj.id)
+        location_obj = loc_qs.first()
+        if location_obj is None and state_obj is not None:
+            location_obj = models.Location.objects.create(
+                name=city_clean[:50],
+                code=city_clean.upper().replace(" ", "_")[:50],
+                zip="",
+                state=state_obj,
+                created_by=user,
+            )
+
+    tz_row = _resolve_plan_timezone(state_code)
+    utc_start = _local_to_utc(
+        event_date, start_t, tz_row, state_code=state_code
+    )
+    end_date_val = (
+        event_date + datetime.timedelta(days=1)
+        if end_t <= start_t
+        else event_date
+    )
+    utc_end = _local_to_utc(
+        end_date_val, end_t, tz_row, state_code=state_code
+    )
+
+    auto_approve = is_admin or bool(
+        getattr(tenant, "auto_approve_requests", False)
+    )
+    status_slug = "approved" if auto_approve else "pending"
+    req_status = (
+        models.RequestStatus.objects.filter(
+            tenant_id=tenant.id, slug=status_slug
+        ).first()
+        or models.RequestStatus.objects.filter(slug=status_slug).first()
+        or models.RequestStatus.objects.filter(tenant_id=tenant.id).first()
+    )
+
+    req_name = (
+        f"{PLAN_CHANNEL_REQUEST_TYPE_NAMES[channel]} · "
+        f"{venue_name} · {event_date.strftime('%m/%d/%Y')}"
+    )[:200]
+
+    retailer_id = _ensure_retailer_account(
+        tenant.id,
+        venue_name,
+        location_obj.id if location_obj else None,
+        user,
+    )
+
+    coords = _resolve_stop_coordinates(
+        tenant.id, address, venue_name, lat=lat, lng=lng
+    )
+    scheduling_status = (
+        models.SchedulingStatus.ALREADY_SCHEDULED
+        if drop_only
+        else models.SchedulingStatus.NEEDS_SCHEDULING
+    )
+    stored_ba_count = 0 if drop_only else ba_count
+
+    req_obj = models.Request.objects.create(
+        tenant=tenant,
+        activation_plan=plan,
+        created_by=user,
+        approved_by=user if auto_approve else None,
+        reviewed=auto_approve,
+        status=req_status,
+        name=req_name,
+        date=utc_start,
+        start_time=utc_start,
+        end_time=utc_end,
+        address=address,
+        scheduling_status=scheduling_status,
+        cases_to_be_shipped=(
+            str(cases_to_drop)
+            if cases_to_drop is not None and cases_to_drop > 0
+            else None
+        ),
+        ba_count=stored_ba_count,
+        onsite_poc=(onsite_poc_raw or "").strip()[:254] or None,
+        notes=(notes_raw or "").strip() or None,
+        coordinates=coords,
+        requestor_email=(getattr(user, "email", None) or "").strip() or None,
+        retailer_name=venue_name[:50],
+        retailer_address=address,
+        retailer_id=retailer_id,
+        timezone=tz_row,
+        request_type=request_type,
+        location=location_obj,
+        state=state_obj,
+    )
+
+    if prod_ids:
+        valid_pks = list(
+            models.Product.objects.filter(
+                id__in=prod_ids, tenant_id=tenant.id
+            ).values_list("id", flat=True)
+        )
+        for pid in valid_pks:
+            models.RequestProduct.objects.create(
+                request=req_obj,
+                product_id=pid,
+                tenant=tenant,
+                created_by=user,
+            )
+
+    if auto_approve and not drop_only:
+        ev_type_id = _resolve_event_type_id(
+            tenant_id=tenant.id,
+            request_type=request_type,
+            explicit_event_type_id=None,
+        )
+        ev_status = (
+            models.EventStatus.objects.filter(
+                tenant_id=tenant.id, slug="approved"
+            ).first()
+            or models.EventStatus.objects.filter(slug="approved").first()
+        )
+        if ev_type_id is not None and ev_status is not None:
+            models.Event.objects.create(
+                tenant=tenant,
+                request=req_obj,
+                event_type_id=ev_type_id,
+                status=ev_status,
+                timezone=tz_row,
+                name=req_name,
+                date=utc_start,
+                start_time=utc_start,
+                end_time=utc_end,
+                address=address,
+                notes=req_obj.notes or "",
+                coordinates=coords or None,
+                retailer_id=retailer_id,
+                location=location_obj,
+                state=state_obj,
+                created_by=user,
+            )
+
+    existing_types = list(plan.activation_types or [])
+    if existing_types and channel not in existing_types:
+        plan.activation_types = _clean_channels([*existing_types, channel])
+        plan.updated_by = user
+        plan.save(
+            update_fields=["activation_types", "updated_by", "updated_at"]
+        )
+
+    return req_obj, channel
+
+
 @strawberry.type
 class ActivationPlanMutations:
     @relay.mutation(permission_classes=[StrictIsAuthenticated])
@@ -1857,203 +2299,33 @@ class ActivationPlanMutations:
             plan_pk = resolve_id_to_int(input.activation_plan_id)
             is_admin = await service.is_admin_request(info, user=user)
 
-            channels = _clean_channels([input.channel])
-            if not channels:
-                raise GraphQLError(
-                    "Invalid channel; use retail, event_activation, field_sampling, or product_seeding."
-                )
-            channel = channels[0]
-
-            venue_name = (input.venue_name or "").strip()[:200]
-            if not venue_name:
-                raise GraphQLError("Venue or recipient name is required.")
-            address = (input.address or "").strip()
-            if not address:
-                raise GraphQLError("Street address is required.")
-
-            event_date = _parse_date(input.date)
-            if event_date is None:
-                raise GraphQLError("Activation date is required.")
-            start_t = _parse_hhmm(input.start_time, datetime.time(12, 0))
-            end_t = _parse_hhmm(input.end_time, datetime.time(16, 0))
-            if input.cases_to_drop is not None and input.cases_to_drop < 0:
-                raise GraphQLError("casesToDrop must be non-negative.")
-            if input.ba_count is not None and input.ba_count < 0:
-                raise GraphQLError("baCount must be non-negative.")
-
-            prod_ids = [
-                resolve_id_to_int(pid) for pid in (input.product_ids or []) if pid
-            ]
-
-            def _create_stop() -> tuple[models.ActivationPlan, str]:
-                from events.wave_requests import (
-                    _ensure_retailer_account,
-                    _resolve_event_type_id,
-                )
-
+            def _create_stop() -> tuple[models.ActivationPlan, str, str]:
                 plan = _writable_plan(plan_pk, user.id, is_admin)
-                tenant = plan.tenant
-                request_type = _ensure_channel_request_type(tenant, channel, user)
-
-                state_code = (input.state_code or "").strip().upper()
-                state_obj = (
-                    models.State.objects.filter(
-                        Q(code__iexact=state_code) | Q(name__iexact=state_code)
-                    ).first()
-                    if state_code
-                    else None
-                )
-                location_obj = None
-                city_clean = (input.city or "").strip()
-                if city_clean:
-                    loc_qs = models.Location.objects.filter(
-                        name__iexact=city_clean
-                    )
-                    if state_obj is not None:
-                        loc_qs = loc_qs.filter(state_id=state_obj.id)
-                    location_obj = loc_qs.first()
-                    if location_obj is None and state_obj is not None:
-                        location_obj = models.Location.objects.create(
-                            name=city_clean[:50],
-                            code=city_clean.upper().replace(" ", "_")[:50],
-                            zip="",
-                            state=state_obj,
-                            created_by=user,
-                        )
-
-                tz_row = _resolve_plan_timezone(state_code)
-                utc_start = _local_to_utc(
-                    event_date, start_t, tz_row, state_code=state_code
-                )
-                end_date_val = (
-                    event_date + datetime.timedelta(days=1)
-                    if end_t <= start_t
-                    else event_date
-                )
-                utc_end = _local_to_utc(
-                    end_date_val, end_t, tz_row, state_code=state_code
-                )
-
-                auto_approve = is_admin or bool(
-                    getattr(tenant, "auto_approve_requests", False)
-                )
-                status_slug = "approved" if auto_approve else "pending"
-                req_status = (
-                    models.RequestStatus.objects.filter(
-                        tenant_id=tenant.id, slug=status_slug
-                    ).first()
-                    or models.RequestStatus.objects.filter(
-                        slug=status_slug
-                    ).first()
-                    or models.RequestStatus.objects.filter(
-                        tenant_id=tenant.id
-                    ).first()
-                )
-
-                req_name = (
-                    f"{PLAN_CHANNEL_REQUEST_TYPE_NAMES[channel]} · "
-                    f"{venue_name} · {event_date.strftime('%m/%d/%Y')}"
-                )[:200]
-
-                retailer_id = _ensure_retailer_account(
-                    tenant.id,
-                    venue_name,
-                    location_obj.id if location_obj else None,
-                    user,
-                )
-
-                req_obj = models.Request.objects.create(
-                    tenant=tenant,
-                    activation_plan=plan,
-                    created_by=user,
-                    approved_by=user if auto_approve else None,
-                    reviewed=auto_approve,
-                    status=req_status,
-                    name=req_name,
-                    date=utc_start,
-                    start_time=utc_start,
-                    end_time=utc_end,
-                    address=address,
-                    scheduling_status=models.SchedulingStatus.NEEDS_SCHEDULING,
-                    cases_to_be_shipped=(
-                        str(input.cases_to_drop)
-                        if input.cases_to_drop is not None and input.cases_to_drop > 0
-                        else None
-                    ),
+                req_obj, channel = _create_plan_stop_record(
+                    plan=plan,
+                    user=user,
+                    is_admin=is_admin,
+                    channel_raw=input.channel,
+                    venue_name_raw=input.venue_name,
+                    address_raw=input.address,
+                    city_raw=input.city,
+                    state_code_raw=input.state_code,
+                    date_raw=input.date,
+                    start_time_raw=input.start_time,
+                    end_time_raw=input.end_time,
+                    cases_to_drop=input.cases_to_drop,
                     ba_count=input.ba_count,
-                    onsite_poc=(input.onsite_poc or "").strip()[:254] or None,
-                    notes=(input.notes or "").strip() or None,
-                    coordinates=[],
-                    requestor_email=(getattr(user, "email", None) or "").strip() or None,
-                    retailer_name=venue_name[:50],
-                    retailer_address=address,
-                    retailer_id=retailer_id,
-                    timezone=tz_row,
-                    request_type=request_type,
-                    location=location_obj,
-                    state=state_obj,
+                    onsite_poc_raw=input.onsite_poc,
+                    product_ids_raw=input.product_ids,
+                    notes_raw=input.notes,
+                    lat=input.lat,
+                    lng=input.lng,
                 )
+                return plan, str(req_obj.uuid), channel
 
-                if prod_ids:
-                    valid_pks = list(
-                        models.Product.objects.filter(
-                            id__in=prod_ids, tenant_id=tenant.id
-                        ).values_list("id", flat=True)
-                    )
-                    for pid in valid_pks:
-                        models.RequestProduct.objects.create(
-                            request=req_obj,
-                            product_id=pid,
-                            tenant=tenant,
-                            created_by=user,
-                        )
-
-                if auto_approve:
-                    ev_type_id = _resolve_event_type_id(
-                        tenant_id=tenant.id,
-                        request_type=request_type,
-                        explicit_event_type_id=None,
-                    )
-                    ev_status = (
-                        models.EventStatus.objects.filter(
-                            tenant_id=tenant.id, slug="approved"
-                        ).first()
-                        or models.EventStatus.objects.filter(
-                            slug="approved"
-                        ).first()
-                    )
-                    if ev_type_id is not None and ev_status is not None:
-                        models.Event.objects.create(
-                            tenant=tenant,
-                            request=req_obj,
-                            event_type_id=ev_type_id,
-                            status=ev_status,
-                            timezone=tz_row,
-                            name=req_name,
-                            date=utc_start,
-                            start_time=utc_start,
-                            end_time=utc_end,
-                            address=address,
-                            notes=req_obj.notes or "",
-                            retailer_id=retailer_id,
-                            location=location_obj,
-                            state=state_obj,
-                            created_by=user,
-                        )
-
-                existing_types = list(plan.activation_types or [])
-                if existing_types and channel not in existing_types:
-                    plan.activation_types = _clean_channels(
-                        [*existing_types, channel]
-                    )
-                    plan.updated_by = user
-                    plan.save(
-                        update_fields=["activation_types", "updated_by", "updated_at"]
-                    )
-
-                return plan, str(req_obj.uuid)
-
-            plan, req_uuid = await sync_to_async(_create_stop, thread_sensitive=True)()
+            plan, req_uuid, channel = await sync_to_async(
+                _create_stop, thread_sensitive=True
+            )()
             serialized = await sync_to_async(_serialize_plan)(
                 plan, approved_only=not is_admin
             )
@@ -2075,6 +2347,346 @@ class ActivationPlanMutations:
         except Exception as exc:  # noqa: BLE001
             return build_mutation_response(
                 AddPlanActivationResponse,
+                success=False,
+                message=str(exc),
+                input_obj=input,
+            )
+
+    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    async def bulk_add_plan_activations(
+        self,
+        info: strawberry.Info,
+        input: BulkAddPlanActivationsInput,
+    ) -> BulkAddPlanActivationsResponse:
+        """Batch-create 1..100 stops or case drops directly onto a plan."""
+        service = ActivationPlanService()
+        try:
+            user = await service.get_user(info)
+            plan_pk = resolve_id_to_int(input.activation_plan_id)
+            is_admin = await service.is_admin_request(info, user=user)
+            stops = list(input.stops or [])
+            if not stops:
+                raise GraphQLError("Provide at least one stop to add.")
+            if len(stops) > 100:
+                raise GraphQLError("Add up to 100 stops per batch.")
+
+            def _create_batch() -> tuple[
+                models.ActivationPlan, list[str], list[str]
+            ]:
+                plan = _writable_plan(plan_pk, user.id, is_admin)
+                uuids: list[str] = []
+                errs: list[str] = []
+                for idx, stop in enumerate(stops, start=1):
+                    try:
+                        req_obj, _ch = _create_plan_stop_record(
+                            plan=plan,
+                            user=user,
+                            is_admin=is_admin,
+                            channel_raw=stop.channel,
+                            venue_name_raw=stop.venue_name,
+                            address_raw=stop.address,
+                            city_raw=stop.city,
+                            state_code_raw=stop.state_code,
+                            date_raw=stop.date,
+                            start_time_raw=stop.start_time,
+                            end_time_raw=stop.end_time,
+                            cases_to_drop=stop.cases_to_drop,
+                            ba_count=stop.ba_count,
+                            onsite_poc_raw=stop.onsite_poc,
+                            product_ids_raw=stop.product_ids,
+                            notes_raw=stop.notes,
+                            lat=stop.lat,
+                            lng=stop.lng,
+                        )
+                        uuids.append(str(req_obj.uuid))
+                    except GraphQLError as row_exc:
+                        label = (stop.venue_name or f"Row {idx}").strip()
+                        errs.append(f"{label}: {row_exc}")
+                return plan, uuids, errs
+
+            plan, uuids, errs = await sync_to_async(
+                _create_batch, thread_sensitive=True
+            )()
+            serialized = await sync_to_async(_serialize_plan)(
+                plan, approved_only=not is_admin
+            )
+            created_count = len(uuids)
+            failed_count = len(errs)
+            if created_count == 0:
+                return build_mutation_response(
+                    BulkAddPlanActivationsResponse,
+                    success=False,
+                    message=errs[0] if errs else "No stops could be created.",
+                    input_obj=input,
+                    created_count=0,
+                    failed_count=failed_count,
+                    request_uuids=[],
+                    errors=errs,
+                    activation_plan=serialized,
+                )
+            msg = (
+                f"Added {created_count} stop{'s' if created_count != 1 else ''} to plan"
+                + (f" ({failed_count} skipped)." if failed_count else ".")
+            )
+            return build_mutation_response(
+                BulkAddPlanActivationsResponse,
+                success=True,
+                message=msg,
+                input_obj=input,
+                created_count=created_count,
+                failed_count=failed_count,
+                request_uuids=uuids,
+                errors=errs,
+                activation_plan=serialized,
+            )
+        except GraphQLError as exc:
+            return build_mutation_response(
+                BulkAddPlanActivationsResponse,
+                success=False,
+                message=str(exc),
+                input_obj=input,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return build_mutation_response(
+                BulkAddPlanActivationsResponse,
+                success=False,
+                message=str(exc),
+                input_obj=input,
+            )
+
+    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    async def update_plan_stop(
+        self,
+        info: strawberry.Info,
+        input: UpdatePlanStopInput,
+    ) -> UpdatePlanStopResponse:
+        """Update inline stop fulfillment status, tracking note, date, cases, or POC."""
+        service = ActivationPlanService()
+        try:
+            user = await service.get_user(info)
+            from tenants.models import Role
+
+            role_slug = await sync_to_async(
+                lambda: getattr(getattr(user, "role", None), "slug", "") or ""
+            )()
+            if role_slug == Role.AMBASSADOR_SLUG:
+                raise GraphQLError("Ambassadors cannot update plan stops.")
+
+            req_pk = resolve_id_to_int(input.request_id)
+            is_admin = await service.is_admin_request(info, user=user)
+
+            target_slug: str | None = None
+            if input.fulfillment_status is not None:
+                norm_status = input.fulfillment_status.strip().lower()
+                if norm_status not in _FULFILLMENT_STATUS_MAP:
+                    raise GraphQLError(
+                        "Invalid fulfillmentStatus; use pending, approved, shipped, or delivered."
+                    )
+                target_slug = _FULFILLMENT_STATUS_MAP[norm_status]
+
+            parsed_date = (
+                _parse_date(input.date) if input.date is not None else None
+            )
+            if input.cases_to_drop is not None and input.cases_to_drop < 0:
+                raise GraphQLError("casesToDrop must be non-negative.")
+
+            def _update_stop() -> tuple[
+                models.ActivationPlan | None, str, str | None
+            ]:
+                from events.wave_requests import _resolve_event_type_id
+
+                req = (
+                    models.Request.objects.filter(
+                        id=req_pk, deleted_at__isnull=True
+                    )
+                    .select_related(
+                        "status",
+                        "request_type",
+                        "timezone",
+                        "location",
+                        "state",
+                        "activation_plan",
+                    )
+                    .first()
+                )
+                if req is None:
+                    raise GraphQLError("Activation stop not found.")
+                if not is_admin and req.tenant_id not in _member_tenant_ids(
+                    user.id
+                ):
+                    raise GraphQLError(
+                        "Not authorized to update this activation stop."
+                    )
+                if req.activation_plan_id is not None:
+                    _writable_plan(req.activation_plan_id, user.id, is_admin)
+
+                drop_only = _is_drop_only_request(req)
+                update_fields: set[str] = {"updated_at"}
+
+                if target_slug is not None:
+                    next_status = (
+                        models.RequestStatus.objects.filter(
+                            tenant_id=req.tenant_id, slug=target_slug
+                        ).first()
+                        or models.RequestStatus.objects.filter(
+                            slug=target_slug
+                        ).first()
+                    )
+                    if next_status is None:
+                        raise GraphQLError(
+                            f"Request status {target_slug!r} is not configured."
+                        )
+                    req.status = next_status
+                    update_fields.add("status")
+                    if target_slug in ("approved", "scheduled", "done"):
+                        if req.approved_by_id is None:
+                            req.approved_by = user
+                            update_fields.add("approved_by")
+                        if not req.reviewed:
+                            req.reviewed = True
+                            update_fields.add("reviewed")
+                    if drop_only and target_slug in (
+                        "approved",
+                        "scheduled",
+                        "done",
+                    ):
+                        req.scheduling_status = (
+                            models.SchedulingStatus.ALREADY_SCHEDULED
+                        )
+                        update_fields.add("scheduling_status")
+
+                if parsed_date is not None:
+                    state_code = (
+                        getattr(getattr(req, "state", None), "code", None) or ""
+                    ).upper()
+                    tz_row = req.timezone or _resolve_plan_timezone(state_code)
+                    default_start = (
+                        datetime.time(10, 0)
+                        if drop_only
+                        else datetime.time(12, 0)
+                    )
+                    default_end = (
+                        datetime.time(11, 0)
+                        if drop_only
+                        else datetime.time(16, 0)
+                    )
+                    utc_start = _local_to_utc(
+                        parsed_date,
+                        default_start,
+                        tz_row,
+                        state_code=state_code,
+                    )
+                    utc_end = _local_to_utc(
+                        parsed_date,
+                        default_end,
+                        tz_row,
+                        state_code=state_code,
+                    )
+                    req.date = utc_start
+                    req.start_time = utc_start
+                    req.end_time = utc_end
+                    update_fields.update({"date", "start_time", "end_time"})
+                    models.Event.objects.filter(
+                        request_id=req.id, deleted_at__isnull=True
+                    ).update(
+                        date=utc_start,
+                        start_time=utc_start,
+                        end_time=utc_end,
+                    )
+
+                if input.cases_to_drop is not None:
+                    req.cases_to_be_shipped = (
+                        str(input.cases_to_drop)
+                        if input.cases_to_drop > 0
+                        else None
+                    )
+                    update_fields.add("cases_to_be_shipped")
+
+                if input.onsite_poc is not None:
+                    req.onsite_poc = input.onsite_poc.strip()[:254] or None
+                    update_fields.add("onsite_poc")
+
+                if input.tracking_note is not None:
+                    req.notes = _merge_tracking_note(
+                        req.notes, input.tracking_note
+                    )
+                    update_fields.add("notes")
+
+                req.save(update_fields=sorted(update_fields))
+
+                if (
+                    target_slug == "approved"
+                    and not drop_only
+                    and not models.Event.objects.filter(
+                        request_id=req.id
+                    ).exists()
+                ):
+                    approved_ev_status = (
+                        models.EventStatus.objects.filter(
+                            tenant_id=req.tenant_id, slug="approved"
+                        ).first()
+                        or models.EventStatus.objects.filter(
+                            slug="approved"
+                        ).first()
+                    )
+                    ev_type_id = _resolve_event_type_id(
+                        tenant_id=req.tenant_id,
+                        request_type=req.request_type,
+                        explicit_event_type_id=None,
+                    )
+                    if approved_ev_status is not None and ev_type_id is not None:
+                        models.Event.objects.create(
+                            tenant_id=req.tenant_id,
+                            request=req,
+                            event_type_id=ev_type_id,
+                            status=approved_ev_status,
+                            timezone_id=req.timezone_id,
+                            name=req.name,
+                            date=req.date or req.start_time or dj_tz.now(),
+                            start_time=req.start_time or req.date,
+                            end_time=req.end_time,
+                            address=req.address,
+                            notes=req.notes or "",
+                            coordinates=req.coordinates or None,
+                            retailer_id=req.retailer_id,
+                            location_id=req.location_id,
+                            state_id=req.state_id,
+                            created_by=user,
+                        )
+
+                plan = req.activation_plan
+                final_slug = getattr(getattr(req, "status", None), "slug", None)
+                return plan, str(req.uuid), final_slug
+
+            plan, req_uuid, final_slug = await sync_to_async(
+                _update_stop, thread_sensitive=True
+            )()
+            serialized = (
+                await sync_to_async(_serialize_plan)(
+                    plan, approved_only=not is_admin
+                )
+                if plan is not None
+                else None
+            )
+            return build_mutation_response(
+                UpdatePlanStopResponse,
+                success=True,
+                message="Updated activation stop.",
+                input_obj=input,
+                request_uuid=req_uuid,
+                status_slug=final_slug,
+                activation_plan=serialized,
+            )
+        except GraphQLError as exc:
+            return build_mutation_response(
+                UpdatePlanStopResponse,
+                success=False,
+                message=str(exc),
+                input_obj=input,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return build_mutation_response(
+                UpdatePlanStopResponse,
                 success=False,
                 message=str(exc),
                 input_obj=input,
@@ -2137,19 +2749,25 @@ class ActivationPlanMutations:
 
                 approved_count = 0
                 for req in pending_qs:
+                    drop_only = _is_drop_only_request(req)
                     req.status = approved_req_status
                     req.approved_by = user
                     req.reviewed = True
-                    req.save(
-                        update_fields=[
-                            "status",
-                            "approved_by",
-                            "reviewed",
-                            "updated_at",
-                        ]
-                    )
+                    update_fields = [
+                        "status",
+                        "approved_by",
+                        "reviewed",
+                        "updated_at",
+                    ]
+                    if drop_only:
+                        req.scheduling_status = (
+                            models.SchedulingStatus.ALREADY_SCHEDULED
+                        )
+                        update_fields.append("scheduling_status")
+                    req.save(update_fields=update_fields)
                     if (
-                        approved_ev_status is not None
+                        not drop_only
+                        and approved_ev_status is not None
                         and not models.Event.objects.filter(request_id=req.id).exists()
                     ):
                         ev_type_id = _resolve_event_type_id(

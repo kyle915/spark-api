@@ -16,11 +16,14 @@ from events.activation_plans import (
     _clean_channels,
     _clean_stage,
     _clean_tags,
+    _is_drop_only_stop,
     _local_to_utc,
+    _merge_tracking_note,
     _parse_budget,
     _parse_hhmm,
     _parse_int_cases,
     _parse_money_float,
+    _valid_lat_lng,
     _week_monday_iso,
     classify_request_channel,
 )
@@ -134,11 +137,20 @@ def test_strawberry_schema_exposes_campaign_hub_fields_and_matches_sdl_file():
         "type ActivationPlanChannelBreakdown",
         "input AddPlanActivationInput",
         "type AddPlanActivationResponse",
+        "input PlanStopDraftInput",
+        "input BulkAddPlanActivationsInput",
+        "type BulkAddPlanActivationsResponse",
+        "input UpdatePlanStopInput",
+        "type UpdatePlanStopResponse",
         "input ApprovePlanPendingRequestsInput",
         "type ApprovePlanPendingRequestsResponse",
         "activationPlanResults(id: ID = null, uuid: String = null): ActivationPlanResultsType",
         "addPlanActivation(input: AddPlanActivationInput!): AddPlanActivationResponse!",
+        "bulkAddPlanActivations(input: BulkAddPlanActivationsInput!): BulkAddPlanActivationsResponse!",
+        "updatePlanStop(input: UpdatePlanStopInput!): UpdatePlanStopResponse!",
         "approvePlanPendingRequests(input: ApprovePlanPendingRequestsInput!): ApprovePlanPendingRequestsResponse!",
+        "lat: Float = null",
+        "lng: Float = null",
         "activationTypes: [String!]!",
         "targetCases: Int",
         "budgetDollars: Float",
@@ -154,9 +166,13 @@ def test_strawberry_schema_exposes_campaign_hub_fields_and_matches_sdl_file():
         "type ActivationPlanOutcomeSummary",
         "type ActivationPlanResultsType",
         "input AddPlanActivationInput",
+        "input BulkAddPlanActivationsInput",
+        "input UpdatePlanStopInput",
         "input ApprovePlanPendingRequestsInput",
         "activationPlanResults(id: ID = null, uuid: String = null): ActivationPlanResultsType",
         "addPlanActivation(input: AddPlanActivationInput!): AddPlanActivationResponse!",
+        "bulkAddPlanActivations(input: BulkAddPlanActivationsInput!): BulkAddPlanActivationsResponse!",
+        "updatePlanStop(input: UpdatePlanStopInput!): UpdatePlanStopResponse!",
         "approvePlanPendingRequests(input: ApprovePlanPendingRequestsInput!): ApprovePlanPendingRequestsResponse!",
         "activationTypes: [String!]!",
         "targetCases: Int",
@@ -214,3 +230,34 @@ def test_plan_results_reverse_relation_accessors_match_django_models():
         }
         missing = expected - accessors
         assert not missing, f"{model_cls.__name__} missing reverse relations: {missing}"
+
+
+def test_drop_only_detection_tracking_notes_and_lat_lng_validation():
+    assert _is_drop_only_stop("product_seeding", None) is True
+    assert _is_drop_only_stop("product_seeding", 0) is True
+    assert _is_drop_only_stop("product_seeding", 1) is False
+    assert _is_drop_only_stop("retail", None) is False
+    assert _is_drop_only_stop("retail", 0) is False
+    assert _is_drop_only_stop("event_activation", None) is False
+
+    assert _merge_tracking_note(None, "1Z999AA1") == "[Tracking: 1Z999AA1]"
+    assert (
+        _merge_tracking_note("Leave at receiving dock", "UPS 1Z999")
+        == "Leave at receiving dock\n[Tracking: UPS 1Z999]"
+    )
+    assert (
+        _merge_tracking_note(
+            "Leave at receiving dock\n[Tracking: OLD-1]", "NEW-2"
+        )
+        == "Leave at receiving dock\n[Tracking: NEW-2]"
+    )
+    assert (
+        _merge_tracking_note("Leave at receiving dock\n[Tracking: NEW-2]", "")
+        == "Leave at receiving dock"
+    )
+    assert _merge_tracking_note("[Tracking: ONLY]", "") is None
+
+    assert _valid_lat_lng(30.2672, -97.7431) == [30.2672, -97.7431]
+    assert _valid_lat_lng(0.0, 0.0) == []
+    assert _valid_lat_lng(95.0, -97.0) == []
+    assert _valid_lat_lng(30.0, None) == []

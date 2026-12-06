@@ -240,13 +240,6 @@ input AccountMapRouteStopInput {
   lng: Float!
 }
 
-type ActivationPlanDetailResponse {
-  success: Boolean!
-  message: String!
-  clientMutationId: ID
-  activationPlan: ActivationPlanType
-}
-
 type ActivationPlanChannelBreakdown {
   channel: String!
   label: String!
@@ -261,6 +254,13 @@ type ActivationPlanChannelCount {
   channel: String!
   label: String!
   count: Int!
+}
+
+type ActivationPlanDetailResponse {
+  success: Boolean!
+  message: String!
+  clientMutationId: ID
+  activationPlan: ActivationPlanType
 }
 
 type ActivationPlanMarketRow {
@@ -386,45 +386,6 @@ type ActivationPlanWeekRow {
   unitsSold: Int!
 }
 
-input AddPlanActivationInput {
-  clientMutationId: ID = null
-  activationPlanId: ID!
-  channel: String!
-  venueName: String!
-  address: String!
-  city: String = null
-  stateCode: String = null
-  date: String!
-  startTime: String = "12:00"
-  endTime: String = "16:00"
-  casesToDrop: Int = null
-  baCount: Int = null
-  onsitePoc: String = null
-  productIds: [ID!] = null
-  notes: String = null
-}
-
-type AddPlanActivationResponse {
-  success: Boolean!
-  message: String!
-  clientMutationId: ID
-  requestUuid: String
-  activationPlan: ActivationPlanType
-}
-
-input ApprovePlanPendingRequestsInput {
-  clientMutationId: ID = null
-  activationPlanId: ID!
-}
-
-type ApprovePlanPendingRequestsResponse {
-  success: Boolean!
-  message: String!
-  clientMutationId: ID
-  approvedCount: Int!
-  activationPlan: ActivationPlanType
-}
-
 input ActiveAmbassadorFiltersInput {
   email: String = null
   name: String = null
@@ -458,6 +419,34 @@ input AddFavoriteAmbassadorInput {
   tenantId: ID = null
   ambassadorId: ID!
   note: String = null
+}
+
+input AddPlanActivationInput {
+  clientMutationId: ID = null
+  activationPlanId: ID!
+  channel: String!
+  venueName: String!
+  address: String!
+  city: String = null
+  stateCode: String = null
+  date: String!
+  startTime: String = "12:00"
+  endTime: String = "16:00"
+  casesToDrop: Int = null
+  baCount: Int = null
+  onsitePoc: String = null
+  productIds: [ID!] = null
+  notes: String = null
+  lat: Float = null
+  lng: Float = null
+}
+
+type AddPlanActivationResponse {
+  success: Boolean!
+  message: String!
+  clientMutationId: ID
+  requestUuid: String
+  activationPlan: ActivationPlanType
 }
 
 input AddRecapFileInput {
@@ -1240,6 +1229,19 @@ input ApprovePayrollInput {
   clientMutationId: ID = null
 }
 
+input ApprovePlanPendingRequestsInput {
+  clientMutationId: ID = null
+  activationPlanId: ID!
+}
+
+type ApprovePlanPendingRequestsResponse {
+  success: Boolean!
+  message: String!
+  clientMutationId: ID
+  approvedCount: Int!
+  activationPlan: ActivationPlanType
+}
+
 input ApproveRecapInput {
   clientMutationId: ID = null
   id: ID!
@@ -1250,7 +1252,7 @@ input ApproveRecapInput {
 input ApproveRequestInput {
   clientMutationId: ID = null
   id: ID!
-  silent: Boolean = false
+  silent: Boolean! = false
 }
 
 type ApproveRequestResponse {
@@ -1938,6 +1940,23 @@ type BroadcastChatMessageResult {
   message: String!
   recipientCount: Int!
   threadUuids: [String!]!
+}
+
+input BulkAddPlanActivationsInput {
+  clientMutationId: ID = null
+  activationPlanId: ID!
+  stops: [PlanStopDraftInput!]!
+}
+
+type BulkAddPlanActivationsResponse {
+  success: Boolean!
+  message: String!
+  clientMutationId: ID
+  createdCount: Int!
+  failedCount: Int!
+  requestUuids: [String!]!
+  errors: [String!]!
+  activationPlan: ActivationPlanType
 }
 
 input BulkApproveRecapsInput {
@@ -4437,7 +4456,7 @@ input DeclineRequestInput {
   clientMutationId: ID = null
   id: ID!
   declineReason: String = null
-  silent: Boolean = false
+  silent: Boolean! = false
 }
 
 type DeclineRequestResponse {
@@ -7360,6 +7379,8 @@ type Mutation {
   attachRequestsToPlan(input: AttachRequestsToPlanInput!): AttachRequestsToPlanResponse!
   detachRequestsFromPlan(input: DetachRequestsFromPlanInput!): AttachRequestsToPlanResponse!
   addPlanActivation(input: AddPlanActivationInput!): AddPlanActivationResponse!
+  bulkAddPlanActivations(input: BulkAddPlanActivationsInput!): BulkAddPlanActivationsResponse!
+  updatePlanStop(input: UpdatePlanStopInput!): UpdatePlanStopResponse!
   approvePlanPendingRequests(input: ApprovePlanPendingRequestsInput!): ApprovePlanPendingRequestsResponse!
   planFieldMarketing(input: PlanFieldMarketingInput!): FieldMarketingEventResponse!
   submitFieldMarketing(input: SubmitFieldMarketingInput!): FieldMarketingEventResponse!
@@ -8357,6 +8378,25 @@ type PlanResults {
   pending: Int!
   rows: [PlanResultRow!]!
   recaps: [PlanResultRecap!]!
+}
+
+input PlanStopDraftInput {
+  clientMutationId: ID = null
+  channel: String!
+  venueName: String!
+  address: String!
+  city: String = null
+  stateCode: String = null
+  date: String!
+  startTime: String = "12:00"
+  endTime: String = "16:00"
+  casesToDrop: Int = null
+  baCount: Int = null
+  onsitePoc: String = null
+  productIds: [ID!] = null
+  notes: String = null
+  lat: Float = null
+  lng: Float = null
 }
 
 type PlanSummary {
@@ -13584,6 +13624,25 @@ input UpdatePayTimingInput {
   id: ID!
 }
 
+input UpdatePlanStopInput {
+  clientMutationId: ID = null
+  requestId: ID!
+  fulfillmentStatus: String = null
+  date: String = null
+  casesToDrop: Int = null
+  onsitePoc: String = null
+  trackingNote: String = null
+}
+
+type UpdatePlanStopResponse {
+  success: Boolean!
+  message: String!
+  clientMutationId: ID
+  requestUuid: String
+  statusSlug: String
+  activationPlan: ActivationPlanType
+}
+
 input UpdateProductInput {
   clientMutationId: ID = null
   tenantId: ID = null
@@ -13956,9 +14015,9 @@ type UserType {
   isActive: Boolean!
   dateJoined: DateTime!
   status: UserStatusType!
-  firstName: String
   id: ID!
   lastName: String
+  firstName: String
 
   """Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only."""
   username: String!
