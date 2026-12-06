@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from recaps.shelf_schema import _kit_type
 from recaps.store_playbook import (
+    _candidate_prior_events_queryset,
     _top_skus_summary,
     addresses_match_physical_store,
     extract_playbook_tips,
@@ -145,3 +146,79 @@ def test_kit_type_and_sdl_expose_store_playbook():
     end = sdl.index("}", idx)
     block = sdl[idx:end]
     assert "storePlaybook: StorePlaybook" in block
+
+
+def test_store_playbook_orm_querysets_compile_valid_sql():
+    """Compile every ORM query shape in store_playbook.py to catch FieldErrors locally."""
+    from django.db.models import Sum
+    from django.db.models.functions import Coalesce
+
+    from recaps.models import (
+        AccountFeedback,
+        ConsumerEngagements,
+        CustomFieldValue,
+        CustomRecap,
+        CustomRecapProductSample,
+        ProductSamples,
+        Recap,
+    )
+
+    querysets = [
+        _candidate_prior_events_queryset(tenant_id=1, exclude_event_id=7700),
+        CustomRecap.objects.filter(
+            tenant_id=1,
+            event_id__in=[10, 11],
+            approved=True,
+            archived_at__isnull=True,
+        )
+        .exclude(typed_store_address="")
+        .values_list("event_id", "typed_store_address")
+        .order_by("event_id", "-id"),
+        CustomRecap.objects.filter(
+            tenant_id=1,
+            event_id__in=[10, 11],
+            approved=True,
+            archived_at__isnull=True,
+        )
+        .select_related("event", "ambassador__user")
+        .order_by("-event__date", "-id"),
+        Recap.objects.filter(
+            event__tenant_id=1,
+            event_id__in=[10, 11],
+            approved=True,
+            archived_at__isnull=True,
+        )
+        .select_related("event", "ambassador__user")
+        .order_by("-event__date", "-id"),
+        CustomFieldValue.objects.filter(custom_recap_id__in=[1, 2])
+        .select_related("custom_field", "custom_field__custom_field_type")
+        .values_list(
+            "custom_recap_id",
+            "custom_field__name",
+            "custom_field__custom_field_type__name",
+            "value",
+        )
+        .order_by("id"),
+        CustomRecapProductSample.objects.filter(custom_recap_id__in=[1, 2])
+        .values("product_id", "product__name", "product__product_type__name")
+        .annotate(total=Coalesce(Sum("quantity"), 0)),
+        ProductSamples.objects.filter(recap_id__in=[1, 2])
+        .values("product_id", "product__name", "product__product_type__name")
+        .annotate(total=Coalesce(Sum("quantity"), 0)),
+        ConsumerEngagements.objects.filter(recap_id__in=[1, 2])
+        .values_list("recap_id", "total_consumer")
+        .order_by("id"),
+        AccountFeedback.objects.filter(recap_id__in=[1, 2]).values_list(
+            "recap_id", "do_differently_feedback", "feedback"
+        ),
+    ]
+
+    for qs in querysets:
+        sql, _params = qs.query.get_compiler("default").as_sql()
+        assert sql.startswith("SELECT ")
+
+    candidate_sql, _ = _candidate_prior_events_queryset(
+        tenant_id=1, exclude_event_id=7700
+    ).query.get_compiler("default").as_sql()
+    assert "EXISTS" in candidate_sql
+    assert "custom_recaps" not in candidate_sql

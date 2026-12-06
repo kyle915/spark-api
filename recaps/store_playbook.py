@@ -20,7 +20,7 @@ import logging
 import re
 from typing import Any, Iterable, Sequence
 
-from django.db.models import Q, Sum
+from django.db.models import Exists, OuterRef, Q, Sum
 from django.db.models.functions import Coalesce
 
 logger = logging.getLogger(__name__)
@@ -375,10 +375,44 @@ def extract_playbook_tips(
     return picked
 
 
+def _candidate_prior_events_queryset(
+    tenant_id: int, exclude_event_id: int | None = None
+):
+    from events.models import Event
+    from recaps.models import CustomRecap, Recap
+
+    has_approved_custom = CustomRecap.objects.filter(
+        event_id=OuterRef("pk"),
+        tenant_id=tenant_id,
+        approved=True,
+        archived_at__isnull=True,
+    )
+    has_approved_legacy = Recap.objects.filter(
+        event_id=OuterRef("pk"),
+        approved=True,
+        archived_at__isnull=True,
+    )
+    qs = (
+        Event.objects.filter(tenant_id=tenant_id)
+        .filter(Q(request__isnull=True) | Q(request__deleted_at__isnull=True))
+        .filter(Exists(has_approved_custom) | Exists(has_approved_legacy))
+        .order_by("-date", "-id")
+    )
+    if exclude_event_id is not None:
+        qs = qs.exclude(id=exclude_event_id)
+    return qs.values_list(
+        "id",
+        "address",
+        "coordinates",
+        "request__address",
+        "request__coordinates",
+        "retailer__address",
+    )
+
+
 def _matching_prior_event_ids(event) -> list[int]:
     """Find prior Event IDs at the exact same physical store within the tenant."""
     from events.account_stores import _point
-    from events.models import Event
     from recaps.models import CustomRecap
 
     tenant_id = getattr(event, "tenant_id", None)
@@ -397,27 +431,9 @@ def _matching_prior_event_ids(event) -> list[int]:
     if not target_sig and target_pt is None:
         return []
 
-    candidate_qs = (
-        Event.objects.filter(tenant_id=tenant_id)
-        .filter(Q(request__isnull=True) | Q(request__deleted_at__isnull=True))
-        .filter(
-            Q(custom_recaps__approved=True, custom_recaps__archived_at__isnull=True)
-            | Q(recaps__approved=True, recaps__archived_at__isnull=True)
-        )
-        .distinct()
-        .order_by("-date", "-id")
-    )
-    if event_id is not None:
-        candidate_qs = candidate_qs.exclude(id=event_id)
-
     rows = list(
-        candidate_qs.values_list(
-            "id",
-            "address",
-            "coordinates",
-            "request__address",
-            "request__coordinates",
-            "retailer__address",
+        _candidate_prior_events_queryset(
+            int(tenant_id), int(event_id) if event_id is not None else None
         )[:_MAX_CANDIDATE_EVENTS]
     )
     if not rows:
@@ -594,10 +610,10 @@ def build_store_playbook_for_event(
     for qs in (
         CustomRecapProductSample.objects.filter(custom_recap_id__in=custom_ids)
         if custom_ids
-        else (),
-        ProductSamples.objects.filter(recap_id__in=legacy_ids) if legacy_ids else (),
+        else None,
+        ProductSamples.objects.filter(recap_id__in=legacy_ids) if legacy_ids else None,
     ):
-        if not qs:
+        if qs is None:
             continue
         grouped = qs.values(
             "product_id", "product__name", "product__product_type__name"
