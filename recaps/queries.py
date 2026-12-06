@@ -1441,6 +1441,13 @@ async def _legacy_recaps_list_queryset(
         queryset = queryset.filter(archived_at__isnull=True)
     elif filters and filters.archived is not None:
         queryset = queryset.filter(archived_at__isnull=not filters.archived)
+    if filters and filters.has_client_feedback is not None:
+        if filters.has_client_feedback:
+            queryset = queryset.exclude(client_signoff_status="").order_by(
+                "-client_signoff_at", "-created_at"
+            )
+        else:
+            queryset = queryset.filter(client_signoff_status="")
     queryset = _apply_name_code_filters(
         queryset,
         retailer_name=filters.retailer_name if filters else None,
@@ -1531,6 +1538,13 @@ async def _custom_recaps_list_queryset(
         queryset = queryset.filter(
             is_third_party=True, store_mapping_status="unmatched"
         )
+    if filters and filters.has_client_feedback is not None:
+        if filters.has_client_feedback:
+            queryset = queryset.exclude(client_signoff_status="").order_by(
+                "-client_signoff_at", "-created_at"
+            )
+        else:
+            queryset = queryset.filter(client_signoff_status="")
     return queryset
 
 

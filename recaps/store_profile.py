@@ -159,6 +159,8 @@ class StoreProfile:
     staff: StoreStaffView | None
     logistics_notes: str = ""
     logistics_notes_updated_at: str | None = None
+    lat: float | None = None
+    lng: float | None = None
 
 
 @strawberry.type
@@ -434,6 +436,70 @@ def summary_draft(name: str, totals: dict, top_product: str | None):
     return Draft(key="summary", template=" ".join(sentences), facts="\n".join(facts))
 
 
+def _parse_valid_coordinates(raw) -> tuple[float, float] | None:
+    """Parse a stored ``[lat, lng]`` pair if finite and inside service area."""
+    if not isinstance(raw, (list, tuple)) or len(raw) < 2:
+        return None
+    try:
+        lat = float(raw[0])
+        lng = float(raw[1])
+    except (TypeError, ValueError):
+        return None
+    import math
+
+    if not (math.isfinite(lat) and math.isfinite(lng)):
+        return None
+    if lat == 0.0 and lng == 0.0:
+        return None
+    from events.map_points import in_service_area
+
+    if not in_service_area(lat, lng):
+        return None
+    return lat, lng
+
+
+def _store_coordinates(
+    tenant_id: int, places, key: str
+) -> tuple[float | None, float | None]:
+    """Return the freshest valid ``(lat, lng)`` for a store key, if known."""
+    from events.map_points import _stored_point
+    from events.models import Event, Request
+
+    req_ids = places.requests_of(key)
+    if req_ids:
+        for req in (
+            Request.objects.filter(tenant_id=tenant_id, pk__in=req_ids)
+            .select_related("map_point")
+            .order_by("-pk")
+        ):
+            pt = _stored_point(req, getattr(req, "map_point", None))
+            if pt is not None:
+                return pt
+            coords = _parse_valid_coordinates(getattr(req, "coordinates", None))
+            if coords is not None:
+                return coords
+
+    ev_ids = places.events_of(key)
+    if ev_ids:
+        for ev in (
+            Event.objects.filter(tenant_id=tenant_id, pk__in=ev_ids)
+            .select_related("map_point")
+            .order_by("-pk")
+        ):
+            try:
+                mp = ev.map_point
+            except Exception:  # noqa: BLE001
+                mp = None
+            pt = _stored_point(ev, mp)
+            if pt is not None:
+                return pt
+            coords = _parse_valid_coordinates(getattr(ev, "coordinates", None))
+            if coords is not None:
+                return coords
+
+    return None, None
+
+
 def _build_store_profile_uncached(
     tenant_id: int, raw_key, *, staff: bool, today: date
 ) -> StoreProfile | None:
@@ -459,6 +525,7 @@ def _build_store_profile_uncached(
             address=non_req["address"],
             coordinates=non_req["coordinates"],
         )
+        non_req_coords = _parse_valid_coordinates(non_req.get("coordinates"))
         return StoreProfile(
             store_key=non_req["key"],
             name=non_req["name"],
@@ -487,6 +554,8 @@ def _build_store_profile_uncached(
             staff=StoreStaff(in_review=0, missing_recap=0) if staff else None,
             logistics_notes=logistics_notes,
             logistics_notes_updated_at=logistics_notes_updated_at,
+            lat=non_req_coords[0] if non_req_coords else None,
+            lng=non_req_coords[1] if non_req_coords else None,
         )
     places = tenant_places(tenant_id)
     if not places.has(key):
@@ -611,6 +680,8 @@ def _build_store_profile_uncached(
         address=header["address"],
     )
 
+    store_lat, store_lng = _store_coordinates(tenant_id, places, key)
+
     return StoreProfile(
         store_key=key,
         name=header["name"],
@@ -637,6 +708,8 @@ def _build_store_profile_uncached(
         staff=_staff_view(events, recaps) if staff else None,
         logistics_notes=logistics_notes,
         logistics_notes_updated_at=logistics_notes_updated_at,
+        lat=store_lat,
+        lng=store_lng,
     )
 
 

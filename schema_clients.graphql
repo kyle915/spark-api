@@ -4304,6 +4304,7 @@ input CustomRecapFiltersInput {
   archived: Boolean = null
   activationBucket: String = null
   recapType: String = null
+  hasClientFeedback: Boolean = null
   customRecapTemplateId: ID = null
   needsStoreMap: Boolean = null
 }
@@ -9715,6 +9716,7 @@ input RecapFiltersInput {
   archived: Boolean = null
   activationBucket: String = null
   recapType: String = null
+  hasClientFeedback: Boolean = null
 }
 
 type RecapFlagExplanation {
@@ -12278,6 +12280,8 @@ type StoreProfile {
   staff: StoreStaffView
   logisticsNotes: String!
   logisticsNotesUpdatedAt: String
+  lat: Float
+  lng: Float
 }
 
 type StoreSignalItem {
@@ -14067,9 +14071,9 @@ type UserType {
   """Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only."""
   username: String!
   lastName: String
-  firstName: String
-  email: String!
   id: ID!
+  email: String!
+  firstName: String
   archived: Boolean!
   verified: Boolean!
 }

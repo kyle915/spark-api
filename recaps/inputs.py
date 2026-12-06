@@ -50,6 +50,9 @@ class RecapFiltersInput(SparkGraphQLInput):
     # (``recaps.recap_types``). Unlike ``activation_bucket``, Retail does
     # not fold in On-Premise and Guerilla is its own type.
     recap_type: str | None = None
+    # True = only recaps where a client recorded sign-off / feedback
+    # (looks_good, has_feedback, need_more_photos). False = no client sign-off yet.
+    has_client_feedback: bool | None = None
 
 
 @strawberry.input
