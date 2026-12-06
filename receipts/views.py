@@ -42,7 +42,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
 from events.models import Event
-from receipts import models
+from receipts import models, precheck
 from receipts.tokens import (
     BadSignature,
     SignatureExpired,
@@ -343,6 +343,15 @@ def public_receipt_submit_view(request: HttpRequest, token: str) -> HttpResponse
         )
 
     fields = _build_receipt_fields(request)
+    image_sha256 = hashlib.sha256(image_bytes).hexdigest()
+    precheck_fields = precheck.run_upload_precheck(
+        tenant_id=event.tenant_id,
+        campaign=None,
+        image_bytes=image_bytes,
+        content_type=content_type,
+        image_sha256=image_sha256,
+        fields=fields,
+    )
 
     try:
         models.ConsumerReceipt.objects.create(
@@ -350,6 +359,7 @@ def public_receipt_submit_view(request: HttpRequest, token: str) -> HttpResponse
             event=event,
             image=blob_name,
             status=models.ConsumerReceipt.STATUS_PENDING,
+            **precheck_fields,
             **fields,
         )
     except Exception:
@@ -465,29 +475,17 @@ def _campaign_budget_exhausted(campaign) -> bool:
 def _duplicate_flag(campaign, image_sha256: str, fields: dict) -> tuple[bool, str]:
     """Detect a likely duplicate submission within the campaign.
 
-    Flags (never auto-rejects) when the exact image was already submitted, or
-    when the same consumer email + amount + purchase date repeats. The admin
+    Flags (never auto-rejects) when the exact image was already submitted, when
+    OCR store + amount + date match an earlier submission, or when the same
+    consumer email/handle/phone + amount + purchase date repeats. The admin
     decides — this just surfaces a "possible duplicate" badge.
     """
-    if image_sha256:
-        dup = models.ConsumerReceipt.objects.filter(
-            campaign=campaign, image_sha256=image_sha256
-        ).first()
-        if dup is not None:
-            return True, f"Same receipt image as submission #{dup.id}."
-    email = (fields.get("consumer_email") or "").strip().lower()
-    amount = fields.get("amount")
-    pdate = fields.get("purchase_date")
-    if email and amount is not None and pdate is not None:
-        dup = models.ConsumerReceipt.objects.filter(
-            campaign=campaign,
-            consumer_email__iexact=email,
-            amount=amount,
-            purchase_date=pdate,
-        ).first()
-        if dup is not None:
-            return True, f"Same email + amount + date as submission #{dup.id}."
-    return False, ""
+    return precheck.detect_duplicate_receipt(
+        tenant_id=campaign.tenant_id,
+        campaign=campaign,
+        image_sha256=image_sha256,
+        fields=fields,
+    )
 
 
 @csrf_exempt
@@ -549,17 +547,22 @@ def public_campaign_submit_view(
         )
 
     fields = _build_receipt_fields(request)
-    flagged, flag_reason = _duplicate_flag(campaign, image_sha256, fields)
+    precheck_fields = precheck.run_upload_precheck(
+        tenant_id=campaign.tenant_id,
+        campaign=campaign,
+        image_bytes=image_bytes,
+        content_type=content_type,
+        image_sha256=image_sha256,
+        fields=fields,
+    )
 
     try:
         models.ConsumerReceipt.objects.create(
             tenant=campaign.tenant,
             campaign=campaign,
             image=blob_name,
-            image_sha256=image_sha256,
             status=models.ConsumerReceipt.STATUS_PENDING,
-            is_flagged=flagged,
-            flag_reason=flag_reason,
+            **precheck_fields,
             **fields,
         )
     except Exception:

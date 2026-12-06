@@ -3127,6 +3127,9 @@ type ConsumerReceiptType implements Node {
   ocrAmount: String
   publicUrl: String
   payoutLink: String
+  precheckStatus: String!
+  precheckSummary: String!
+  matchedProduct: String
 }
 
 type ConsumerReceiptTypeCountableConnection {
@@ -14015,13 +14018,13 @@ type UserType {
   isActive: Boolean!
   dateJoined: DateTime!
   status: UserStatusType!
-  id: ID!
-  lastName: String
-  firstName: String
 
   """Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only."""
   username: String!
   email: String!
+  firstName: String
+  id: ID!
+  lastName: String
   archived: Boolean!
   verified: Boolean!
 }

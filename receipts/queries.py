@@ -17,9 +17,9 @@ from asgiref.sync import sync_to_async
 from graphql import GraphQLError
 
 from django.conf import settings
-from django.db.models import Count, Model, Q, QuerySet, Sum
+from django.db.models import Count, Model, Prefetch, Q, QuerySet, Sum
 
-from events.models import Event
+from events.models import Event, Product
 from receipts import models, types
 from receipts.inputs import (
     ConsumerReceiptFiltersInput,
@@ -101,11 +101,22 @@ class ConsumerReceiptQueriesService(SparkGraphQLMixin):
         `publicUrl` / `eventName` / `reviewedBy` field resolvers all read
         prefetched objects synchronously — no per-row `sync_to_async`.
         """
-        return models.ConsumerReceipt.objects.select_related(
-            "event",
-            "campaign",
-            "tenant",
-            "reviewed_by",
+        return (
+            models.ConsumerReceipt.objects.select_related(
+                "event",
+                "campaign",
+                "tenant",
+                "reviewed_by",
+            )
+            .prefetch_related(
+                Prefetch(
+                    "tenant__products",
+                    queryset=Product.objects.filter(is_archived=False).only(
+                        "id", "tenant_id", "name"
+                    ),
+                    to_attr="_active_products",
+                )
+            )
         )
 
     def get_ordered_queryset(

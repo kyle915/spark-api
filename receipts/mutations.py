@@ -17,7 +17,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from django.utils import timezone
 from django.utils.text import slugify
 
-from receipts import inputs, models, ocr, types
+from receipts import inputs, models, ocr, precheck, types
 from receipts.queries import (
     ConsumerReceiptQueriesService,
     _enforce_client_tenant,
@@ -516,21 +516,43 @@ class ReceiptMutations:
                 if not image_bytes:
                     return False, "Could not read the receipt image."
                 result = ocr.run_ocr(image_bytes)
+                update_fields = [
+                    "ocr_ran_at",
+                    "ocr_text",
+                    "ocr_store",
+                    "ocr_amount",
+                    "ocr_date",
+                    "updated_at",
+                ]
                 receipt.ocr_ran_at = timezone.now()
                 receipt.ocr_text = result.text or ""
                 receipt.ocr_store = result.store or ""
                 receipt.ocr_amount = result.amount
                 receipt.ocr_date = result.purchase_date
-                receipt.save(
-                    update_fields=[
-                        "ocr_ran_at",
-                        "ocr_text",
-                        "ocr_store",
-                        "ocr_amount",
-                        "ocr_date",
-                        "updated_at",
-                    ]
-                )
+                if result.ok:
+                    flagged, flag_reason = precheck.detect_duplicate_receipt(
+                        tenant_id=receipt.tenant_id,
+                        campaign=receipt.campaign,
+                        image_sha256=receipt.image_sha256,
+                        fields={
+                            "consumer_email": receipt.consumer_email,
+                            "consumer_phone": receipt.consumer_phone,
+                            "payout_handle": receipt.payout_handle,
+                            "amount": receipt.amount,
+                            "purchase_date": receipt.purchase_date,
+                        },
+                        ocr_store=receipt.ocr_store,
+                        ocr_amount=receipt.ocr_amount,
+                        ocr_date=receipt.ocr_date,
+                        exclude_id=receipt.id,
+                    )
+                    if flagged and (
+                        not receipt.is_flagged or not receipt.flag_reason
+                    ):
+                        receipt.is_flagged = True
+                        receipt.flag_reason = flag_reason
+                        update_fields.extend(["is_flagged", "flag_reason"])
+                receipt.save(update_fields=update_fields)
                 if not result.ok:
                     return False, result.reason or "OCR failed."
                 return True, "Receipt read."

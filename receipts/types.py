@@ -28,10 +28,11 @@ from asgiref.sync import sync_to_async
 from strawberry.relay import Node
 
 from events import types as event_types
+from events.models import Product
 from tenants import types as tenant_types
 from utils.gcs import extract_blob_name_from_url, public_url
 
-from . import models
+from . import models, precheck
 
 
 def _anno_int(instance, key: str) -> int:
@@ -303,6 +304,95 @@ class ConsumerReceiptType(Node):
         except (TypeError, ValueError):
             amt_str = str(amt)
         return f"https://paypal.me/{handle}/{amt_str}"
+
+    async def _get_precheck(self) -> precheck.PrecheckVerdict:
+        """Compute and cache pre-check verdict using prefetched relations."""
+        cached = self.__dict__.get("_precheck_cache")
+        if cached is not None:
+            return cached
+
+        tenant_loaded = "tenant" in self.__dict__
+        tenant_obj = self.__dict__.get("tenant")
+        products_loaded = (
+            tenant_loaded
+            and tenant_obj is not None
+            and hasattr(tenant_obj, "_active_products")
+        )
+        campaign_ready = (
+            not getattr(self, "campaign_id", None)
+            or "campaign" in self.__dict__
+        )
+        event_ready = (
+            not getattr(self, "event_id", None) or "event" in self.__dict__
+        )
+
+        if tenant_loaded and products_loaded and campaign_ready and event_ready:
+            active_names = [
+                p.name
+                for p in (getattr(tenant_obj, "_active_products", None) or ())
+                if getattr(p, "name", None)
+            ]
+            verdict = precheck.evaluate_receipt_precheck(
+                self, active_product_names=active_names
+            )
+            self.__dict__["_precheck_cache"] = verdict
+            return verdict
+
+        def _load_and_eval() -> precheck.PrecheckVerdict:
+            if getattr(self, "campaign_id", None) and "campaign" not in self.__dict__:
+                try:
+                    _ = self.campaign
+                except Exception:
+                    pass
+            if getattr(self, "event_id", None) and "event" not in self.__dict__:
+                try:
+                    _ = self.event
+                except Exception:
+                    pass
+            t = self.__dict__.get("tenant")
+            if t is None and getattr(self, "tenant_id", None):
+                try:
+                    t = self.tenant
+                except Exception:
+                    t = None
+            active_names: list[str] = []
+            if t is not None and hasattr(t, "_active_products"):
+                active_names = [
+                    p.name
+                    for p in (getattr(t, "_active_products", None) or ())
+                    if getattr(p, "name", None)
+                ]
+            elif getattr(self, "tenant_id", None):
+                try:
+                    active_names = list(
+                        Product.objects.filter(
+                            tenant_id=self.tenant_id, is_archived=False
+                        ).values_list("name", flat=True)
+                    )
+                except Exception:
+                    active_names = []
+            return precheck.evaluate_receipt_precheck(
+                self, active_product_names=active_names
+            )
+
+        verdict = await sync_to_async(_load_and_eval, thread_sensitive=True)()
+        self.__dict__["_precheck_cache"] = verdict
+        return verdict
+
+    @strawberry.field
+    async def precheck_status(self) -> str:
+        """Auto-OCR pre-check status: matched | duplicate | wrong_item | needs_review | pending_ocr."""
+        return (await self._get_precheck()).status
+
+    @strawberry.field
+    async def precheck_summary(self) -> str:
+        """One-line human-readable pre-check explanation for the review queue."""
+        return (await self._get_precheck()).summary
+
+    @strawberry.field
+    async def matched_product(self) -> str | None:
+        """Matched SKU or brand name found in OCR text, if any."""
+        return (await self._get_precheck()).matched_product
 
 
 @strawberry.type
