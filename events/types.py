@@ -503,6 +503,7 @@ class Request(Node):
         from events.activation_plans import (
             ActivationPlanPipeline,
             ActivationPlanType,
+            _empty_outcomes,
         )
 
         plan_id = getattr(self, "activation_plan_id", None)
@@ -515,6 +516,7 @@ class Request(Node):
         plan = await sync_to_async(_load)()
         if plan is None:
             return None
+        budget_val = getattr(plan, "budget_dollars", None)
         return ActivationPlanType(
             id=strawberry.ID(str(plan.id)),
             uuid=str(plan.uuid),
@@ -523,11 +525,20 @@ class Request(Node):
             start_date=plan.start_date.isoformat() if plan.start_date else None,
             end_date=plan.end_date.isoformat() if plan.end_date else None,
             markets=list(plan.markets or []),
+            activation_types=list(getattr(plan, "activation_types", None) or []),
+            stage=(getattr(plan, "stage", None) or "active").strip() or "active",
             target_count=plan.target_count,
+            target_samples=getattr(plan, "target_samples", None),
+            target_units_sold=getattr(plan, "target_units_sold", None),
+            target_cases=getattr(plan, "target_cases", None),
+            budget_dollars=float(budget_val) if budget_val is not None else None,
+            focus_retailers=list(getattr(plan, "focus_retailers", None) or []),
+            focus_skus=list(getattr(plan, "focus_skus", None) or []),
             request_count=0,
             pipeline=ActivationPlanPipeline(
                 planned=0, approved=0, staffed=0, executed=0, verified=0
             ),
+            outcomes=_empty_outcomes(),
         )
 
     @strawberry.field

@@ -249,6 +249,25 @@ class ActivationPlanOutcomeSummary:
     channel_counts: List[ActivationPlanChannelCount]
 
 
+def _empty_outcomes() -> ActivationPlanOutcomeSummary:
+    return ActivationPlanOutcomeSummary(
+        consumers_sampled=0,
+        samples_distributed=0,
+        units_sold=0,
+        cases_committed=0,
+        conversion_pct=None,
+        actual_spend=0.0,
+        pending_approval_count=0,
+        channel_counts=[],
+    )
+
+
+def _empty_pipeline() -> ActivationPlanPipeline:
+    return ActivationPlanPipeline(
+        planned=0, approved=0, staffed=0, executed=0, verified=0
+    )
+
+
 @strawberry.type
 class ActivationPlanType:
     id: strawberry.ID
@@ -258,11 +277,15 @@ class ActivationPlanType:
     start_date: str | None
     end_date: str | None
     markets: List[str]
-    activation_types: List[str]
-    stage: str
-    request_count: int
-    pipeline: ActivationPlanPipeline
-    outcomes: ActivationPlanOutcomeSummary
+    activation_types: List[str] = strawberry.field(default_factory=list)
+    stage: str = "active"
+    request_count: int = 0
+    pipeline: ActivationPlanPipeline = strawberry.field(
+        default_factory=_empty_pipeline
+    )
+    outcomes: ActivationPlanOutcomeSummary = strawberry.field(
+        default_factory=_empty_outcomes
+    )
     target_count: int | None = None
     target_samples: int | None = None
     target_units_sold: int | None = None
@@ -504,19 +527,6 @@ class AddPlanActivationInput(SparkGraphQLInput):
 @strawberry.input
 class ApprovePlanPendingRequestsInput(SparkGraphQLInput):
     activation_plan_id: strawberry.ID
-
-
-def _empty_outcomes() -> ActivationPlanOutcomeSummary:
-    return ActivationPlanOutcomeSummary(
-        consumers_sampled=0,
-        samples_distributed=0,
-        units_sold=0,
-        cases_committed=0,
-        conversion_pct=None,
-        actual_spend=0.0,
-        pending_approval_count=0,
-        channel_counts=[],
-    )
 
 
 def _pipeline_for_plan(plan_id: int) -> ActivationPlanPipeline:
@@ -781,7 +791,7 @@ def _build_plan_results(
         report_request_queryset()
         .filter(activation_plan_id=plan.id, deleted_at__isnull=True)
         .select_related("status", "request_type", "retailer", "location", "state")
-        .prefetch_related("requestproduct_set__product")
+        .prefetch_related("request_product__product")
     )
 
     confirmed = _confirmed_metrics_for(plan.tenant_id)
@@ -898,7 +908,7 @@ def _build_plan_results(
 
         # If no recap product_samples logged yet, still track planned SKUs by visit count.
         if not legacy and not custom:
-            for rp in _all(req, "requestproduct_set"):
+            for rp in _all(req, "request_product"):
                 prod = getattr(rp, "product", None)
                 pname = (getattr(prod, "name", None) or "").strip()
                 if pname:

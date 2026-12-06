@@ -163,3 +163,54 @@ def test_strawberry_schema_exposes_campaign_hub_fields_and_matches_sdl_file():
         "budgetDollars: Float",
     ):
         assert needle in committed_sdl, f"Missing from schema_clients.graphql: {needle}"
+
+
+def test_activation_plan_type_legacy_init_and_non_null_sdl():
+    import strawberry
+    from config.schema_client import schema_clients
+    from events.activation_plans import ActivationPlanType
+
+    minimal = ActivationPlanType(
+        id=strawberry.ID("1"),
+        uuid="u-1",
+        name="Minimal Plan",
+        concept_brief="",
+        start_date=None,
+        end_date=None,
+        markets=[],
+    )
+    assert minimal.activation_types == []
+    assert minimal.stage == "active"
+    assert minimal.request_count == 0
+    assert minimal.pipeline.planned == 0
+    assert minimal.outcomes.consumers_sampled == 0
+
+    live_sdl = schema_clients.as_str()
+    for line in (
+        "activationTypes: [String!]!",
+        "stage: String!",
+        "requestCount: Int!",
+        "pipeline: ActivationPlanPipeline!",
+        "outcomes: ActivationPlanOutcomeSummary!",
+    ):
+        assert line in live_sdl, f"Expected non-null field in live SDL: {line}"
+
+
+def test_plan_results_reverse_relation_accessors_match_django_models():
+    from events import models as em
+    from recaps import models as rm
+
+    checks = [
+        (em.Request, {"event_set", "request_product"}),
+        (em.Event, {"recaps", "custom_recap"}),
+        (rm.Recap, {"recap_files", "product_samples"}),
+        (rm.CustomRecap, {"custom_recap_files", "custom_recap_product_sample"}),
+    ]
+    for model_cls, expected in checks:
+        accessors = {
+            f.get_accessor_name()
+            for f in model_cls._meta.get_fields()
+            if hasattr(f, "get_accessor_name")
+        }
+        missing = expected - accessors
+        assert not missing, f"{model_cls.__name__} missing reverse relations: {missing}"
