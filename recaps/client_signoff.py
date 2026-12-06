@@ -20,6 +20,114 @@ HAS_FEEDBACK = "has_feedback"
 NEED_MORE_PHOTOS = "need_more_photos"
 ALLOWED = {LOOKS_GOOD, HAS_FEEDBACK, NEED_MORE_PHOTOS}
 
+# Sentinel author_email stored on RecapComment to persist Ops feedback
+# resolution status replies with zero schema migrations. Excluded from the
+# public Q&A comment thread (`recaps.recap_comments.comments_payload`).
+OPS_RESOLUTION_AUTHOR_EMAIL = "ops-signoff-resolution@ignite.internal"
+DEFAULT_RESOLUTION_NOTE = "Reviewed & resolved by Ignite Ops"
+
+
+def _recap_kind(recap, kind: str | None = None) -> str:
+    if kind in ("custom", "legacy"):
+        return kind
+    return "custom" if recap.__class__.__name__ == "CustomRecap" else "legacy"
+
+
+def _resolution_queryset(recap, *, kind: str | None = None):
+    pk = getattr(recap, "pk", None)
+    if pk is None:
+        return None
+    from recaps.models import RecapComment
+
+    resolved_kind = _recap_kind(recap, kind)
+    if resolved_kind == "custom":
+        return RecapComment.objects.filter(
+            custom_recap_id=pk,
+            recap_id__isnull=True,
+            author_email=OPS_RESOLUTION_AUTHOR_EMAIL,
+        )
+    return RecapComment.objects.filter(
+        recap_id=pk,
+        custom_recap_id__isnull=True,
+        author_email=OPS_RESOLUTION_AUTHOR_EMAIL,
+    )
+
+
+def _clear_signoff_resolution(recap, *, kind: str | None = None) -> None:
+    """Remove any prior Ops resolution reply (safe no-op on FakeRecap)."""
+    try:
+        qs = _resolution_queryset(recap, kind=kind)
+        if qs is not None:
+            qs.delete()
+    except Exception:
+        # Unit tests with FakeRecap objects or no DB table skip cleanly.
+        logger.debug("skipping signoff resolution clear", exc_info=True)
+
+
+def get_signoff_resolution(
+    recap, *, kind: str | None = None
+) -> dict[str, str | None] | None:
+    """Return the latest Ops resolution reply for a recap's client feedback."""
+    if not (getattr(recap, "client_signoff_status", None) or "").strip():
+        return None
+    try:
+        qs = _resolution_queryset(recap, kind=kind)
+        if qs is None:
+            return None
+        row = qs.order_by("-created_at", "-id").first()
+        if row is None:
+            return None
+        return {
+            "note": (row.body or "").strip(),
+            "at": row.created_at.isoformat() if row.created_at else None,
+            "by": (row.author_name or "").strip() or "Ignite Ops",
+        }
+    except Exception:
+        return None
+
+
+def resolve_client_signoff(
+    recap,
+    *,
+    kind: str,
+    note: str | None = None,
+    actor=None,
+    reopen: bool = False,
+) -> Any:
+    """Record (or clear, when reopen=True) Ops resolution of client recap feedback."""
+    status = (getattr(recap, "client_signoff_status", None) or "").strip()
+    if not status:
+        raise ValueError("This recap has no client feedback to resolve.")
+    _clear_signoff_resolution(recap, kind=kind)
+    if reopen:
+        return recap
+    clean_note = (note or "").strip()[:500] or DEFAULT_RESOLUTION_NOTE
+    author_name = ""
+    if actor is not None:
+        full_fn = getattr(actor, "get_full_name", None)
+        if callable(full_fn):
+            author_name = (full_fn() or "").strip()
+        if not author_name:
+            first = (getattr(actor, "first_name", None) or "").strip()
+            last = (getattr(actor, "last_name", None) or "").strip()
+            author_name = f"{first} {last}".strip()
+        if not author_name:
+            author_name = (getattr(actor, "email", None) or "").strip()
+    author_name = (author_name or "Ignite Ops")[:120]
+
+    from recaps.models import RecapComment
+
+    kwargs = {
+        "author_name": author_name,
+        "author_email": OPS_RESOLUTION_AUTHOR_EMAIL,
+        "body": clean_note,
+    }
+    if _recap_kind(recap, kind) == "custom":
+        RecapComment.objects.create(custom_recap=recap, **kwargs)
+    else:
+        RecapComment.objects.create(recap=recap, **kwargs)
+    return recap
+
 
 def _tenant_brand_name(recap) -> str:
     """Display name for the client brand (Tenant.name), same as recap emails."""
@@ -91,6 +199,8 @@ def apply_signoff(
             "updated_at",
         ]
     )
+    if status in (HAS_FEEDBACK, NEED_MORE_PHOTOS):
+        _clear_signoff_resolution(recap)
     return recap
 
 

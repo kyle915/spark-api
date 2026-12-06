@@ -437,6 +437,7 @@ input AddPlanActivationInput {
   onsitePoc: String = null
   productIds: [ID!] = null
   notes: String = null
+  trackingNote: String = null
   lat: Float = null
   lng: Float = null
 }
@@ -2260,6 +2261,13 @@ type CanonicalVisitItem {
   efficiencyWithheldReason: String
   submissions: [VisitSubmissionItem!]!
   costLines: [CostLineItem!]!
+}
+
+type CaseDropDeliveryProofType {
+  confirmedAt: String!
+  recipientName: String!
+  note: String!
+  photoUrl: String
 }
 
 input CatalogRowInput {
@@ -4161,6 +4169,9 @@ type CustomRecap implements Node {
   customRecapProductSample: [CustomRecapProductSample!]!
   customRecapSalePerformance: [CustomRecapSalePerformance!]!
   customRecapFiles: [CustomRecapFile!]!
+  clientSignoffResolutionNote: String!
+  clientSignoffResolvedAt: String
+  clientSignoffResolvedBy: String!
   customField: [CustomField!]!
   metricEdits: [RecapMetricEditType!]!
 
@@ -7435,6 +7446,7 @@ type Mutation {
   shareRecapByEmail(input: ShareRecapByEmailInput!): ShareRecapByEmailResponse!
   shareRecapsByEmail(input: ShareRecapsByEmailInput!): ShareRecapsByEmailResponse!
   submitRecapClientSignoff(input: RecapClientSignoffInput!): RecapClientSignoffResponse!
+  resolveRecapClientFeedback(input: ResolveRecapClientFeedbackInput!): RecapClientSignoffResponse!
   declineCustomRecap(input: DeclineCustomRecapInput!): CustomRecapDetailResponse!
   generateRecapPdf(input: GenerateRecapPdfInput!): RecapFileDetailResponse!
   emailCampaignReport(input: EmailCampaignReportInput!): RecapExportResponse!
@@ -7469,8 +7481,8 @@ type Mutation {
   deleteDemoBudgetTarget(uuid: String!, tenantId: ID = null): DemoBudgetTargetResult!
   discardTodayAttentionItems(items: [TodayAttentionDiscardItemInput!]!, tenantId: ID = null): TodayAttentionDiscardResult!
   togglePhotoWallPin(photoId: String!, pinned: Boolean = null, note: String = null): PhotoWallPinResult!
-  createBuyerPitchDeck(title: String!, subtitle: String = null, buyerName: String = null, introNote: String = null, periodStart: String = null, periodEnd: String = null, retailerFilter: String = null, marketFilter: String = null, providerUuid: String = null, includeCosts: Boolean! = false, passcode: String = null, expiresInDays: Int = null, pinnedPhotoIds: [String!] = null): BuyerPitchDeckCreateResult!
-  revokeBuyerPitchDeck(deckUuid: String!): BuyerPitchDeckRevokeResult!
+  createBuyerPitchDeck(title: String!, tenantId: ID = null, subtitle: String = null, buyerName: String = null, introNote: String = null, periodStart: String = null, periodEnd: String = null, retailerFilter: String = null, marketFilter: String = null, providerUuid: String = null, includeCosts: Boolean! = false, passcode: String = null, expiresInDays: Int = null, pinnedPhotoIds: [String!] = null): BuyerPitchDeckCreateResult!
+  revokeBuyerPitchDeck(deckUuid: String!, tenantId: ID = null): BuyerPitchDeckRevokeResult!
   askBrandChat(tenantId: ID!, question: String!, conversationId: ID = null, currentPath: String = null): BrandChatReply!
   clearBrandChat(tenantId: ID!, conversationId: ID = null): BrandChatClearResult!
   askSparkHelp(question: String!, currentPath: String = null, tenantId: ID = null, previewAsClient: Boolean! = false): SparkHelpAnswerResult!
@@ -8398,6 +8410,7 @@ input PlanStopDraftInput {
   onsitePoc: String = null
   productIds: [ID!] = null
   notes: String = null
+  trackingNote: String = null
   lat: Float = null
   lng: Float = null
 }
@@ -9044,7 +9057,7 @@ type Query {
   demoBudgetPacingAndLeaderboard(month: String = null, groupBy: String! = "retailer", sortBy: String! = "units_per_dollar", tenantId: ID = null): DemoBudgetPacingAndLeaderboard
   todayAttentionQueue(tenantId: ID = null): TodayAttentionQueue
   photoWall(startDate: String = null, endDate: String = null, retailer: String = null, market: String = null, sku: String = null, category: String = null, search: String = null, pinnedOnly: Boolean! = false, first: Int! = 60, offset: Int! = 0): PhotoWallResult!
-  buyerPitchDecks: [BuyerPitchDeckSummary!]!
+  buyerPitchDecks(tenantId: ID = null): [BuyerPitchDeckSummary!]!
   brandChat(tenantId: ID!, conversationId: ID = null): BrandChatView!
   sparkHelpKnowledge(audience: String = null, search: String = null, gapStatus: String = "open"): SparkHelpKnowledgePayload!
   recapFlagExplanation(recapId: ID!, isCustom: Boolean! = false): RecapFlagExplanation
@@ -9476,6 +9489,9 @@ type Recap implements Node {
   salesPerformance: [SalesPerformance!]!
   consumerFeedback: [ConsumerFeedback!]!
   accountFeedback: [AccountFeedback!]!
+  clientSignoffResolutionNote: String!
+  clientSignoffResolvedAt: String
+  clientSignoffResolvedBy: String!
   submittedAt: String
   metricEdits: [RecapMetricEditType!]!
   recapFile: RecapFile
@@ -10345,6 +10361,9 @@ type Request implements Node {
   endTime: String
   market: String
   marketStateCode: String
+  caseDropProofToken: String
+  carrierTrackingUrl: String
+  caseDropDeliveryProof: CaseDropDeliveryProofType
   activationPlan: ActivationPlanType
   storeManagers: [RequestStoreManager!]!
   products: [Product!]!
@@ -10710,6 +10729,14 @@ input ResetPasswordWithCodeInput {
   code: String!
   password1: String!
   password2: String!
+}
+
+input ResolveRecapClientFeedbackInput {
+  clientMutationId: ID = null
+  recapId: ID = null
+  customRecapId: ID = null
+  resolutionNote: String = null
+  reopen: Boolean! = false
 }
 
 input ResolveRecapFlagInput {
@@ -14039,10 +14066,10 @@ type UserType {
 
   """Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only."""
   username: String!
-  email: String!
-  firstName: String
-  id: ID!
   lastName: String
+  firstName: String
+  email: String!
+  id: ID!
   archived: Boolean!
   verified: Boolean!
 }

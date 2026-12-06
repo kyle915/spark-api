@@ -182,12 +182,14 @@ class PitchDeckQueries:
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def buyer_pitch_decks(
-        self, info: strawberry.Info
+        self,
+        info: strawberry.Info,
+        tenant_id: strawberry.ID | None = None,
     ) -> list[BuyerPitchDeckSummary]:
         def _run():
             from brand_insights.pitch_decks import list_buyer_pitch_decks
 
-            access = _access_for_info(info)
+            access = _access_for_info(info, tenant_id=tenant_id)
             return [_deck_summary(d) for d in list_buyer_pitch_decks(access)]
 
         return await sync_to_async(_run, thread_sensitive=True)()
@@ -233,6 +235,7 @@ class PitchDeckMutations:
         self,
         info: strawberry.Info,
         title: str,
+        tenant_id: strawberry.ID | None = None,
         subtitle: str | None = None,
         buyer_name: str | None = None,
         intro_note: str | None = None,
@@ -250,7 +253,7 @@ class PitchDeckMutations:
             from brand_insights.pitch_decks import create_buyer_pitch_deck
 
             try:
-                access = _access_for_info(info)
+                access = _access_for_info(info, tenant_id=tenant_id)
                 deck = create_buyer_pitch_deck(
                     access,
                     title=title,
@@ -279,13 +282,16 @@ class PitchDeckMutations:
 
     @strawberry.mutation(permission_classes=[StrictIsAuthenticated])
     async def revoke_buyer_pitch_deck(
-        self, info: strawberry.Info, deck_uuid: str
+        self,
+        info: strawberry.Info,
+        deck_uuid: str,
+        tenant_id: strawberry.ID | None = None,
     ) -> BuyerPitchDeckRevokeResult:
         def _run():
             from brand_insights.pitch_decks import revoke_buyer_pitch_deck
 
             try:
-                access = _access_for_info(info)
+                access = _access_for_info(info, tenant_id=tenant_id)
                 deck = revoke_buyer_pitch_deck(access, deck_uuid=deck_uuid)
                 return BuyerPitchDeckRevokeResult(ok=True, deck=_deck_summary(deck))
             except PermissionError as exc:

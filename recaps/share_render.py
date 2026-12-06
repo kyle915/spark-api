@@ -170,11 +170,22 @@ def _signoff_payload(recap) -> dict | None:
     if not status:
         return None
     at = getattr(recap, "client_signoff_at", None)
-    return {
+    payload: dict[str, Any] = {
         "status": status,
         "comment": getattr(recap, "client_signoff_comment", None) or "",
         "at": at.isoformat() if hasattr(at, "isoformat") else (str(at) if at else None),
     }
+    try:
+        from recaps.client_signoff import get_signoff_resolution
+
+        resolution = get_signoff_resolution(recap)
+        if resolution:
+            payload["resolutionNote"] = resolution["note"] or ""
+            payload["resolvedAt"] = resolution["at"]
+            payload["resolvedBy"] = resolution["by"] or ""
+    except Exception:
+        pass
+    return payload
 
 
 def recap_to_public_dict(kind: str, recap) -> dict[str, Any]:

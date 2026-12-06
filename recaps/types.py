@@ -1210,6 +1210,27 @@ class Recap(Node):
     # ``recap_files`` (images only) and annotate ``_recap_files_count``.
 
     @strawberry.field
+    async def client_signoff_resolution_note(self) -> str:
+        from recaps.client_signoff import get_signoff_resolution
+
+        res = await sync_to_async(get_signoff_resolution)(self, kind="legacy")
+        return (res or {}).get("note") or ""
+
+    @strawberry.field
+    async def client_signoff_resolved_at(self) -> str | None:
+        from recaps.client_signoff import get_signoff_resolution
+
+        res = await sync_to_async(get_signoff_resolution)(self, kind="legacy")
+        return (res or {}).get("at")
+
+    @strawberry.field
+    async def client_signoff_resolved_by(self) -> str:
+        from recaps.client_signoff import get_signoff_resolution
+
+        res = await sync_to_async(get_signoff_resolution)(self, kind="legacy")
+        return (res or {}).get("by") or ""
+
+    @strawberry.field
     def submitted_at(self) -> str | None:
         """GraphQL alias for the persisted ``submited_at`` typo column."""
         value = getattr(self, "submited_at", None)
@@ -1584,6 +1605,27 @@ class CustomRecap(Node):
     custom_recap_product_sample: List["CustomRecapProductSample"]
     custom_recap_sale_performance: List["CustomRecapSalePerformance"]
     custom_recap_files: List["CustomRecapFile"]
+
+    @strawberry.field
+    async def client_signoff_resolution_note(self) -> str:
+        from recaps.client_signoff import get_signoff_resolution
+
+        res = await sync_to_async(get_signoff_resolution)(self, kind="custom")
+        return (res or {}).get("note") or ""
+
+    @strawberry.field
+    async def client_signoff_resolved_at(self) -> str | None:
+        from recaps.client_signoff import get_signoff_resolution
+
+        res = await sync_to_async(get_signoff_resolution)(self, kind="custom")
+        return (res or {}).get("at")
+
+    @strawberry.field
+    async def client_signoff_resolved_by(self) -> str:
+        from recaps.client_signoff import get_signoff_resolution
+
+        res = await sync_to_async(get_signoff_resolution)(self, kind="custom")
+        return (res or {}).get("by") or ""
 
     @strawberry.field
     def custom_field(self) -> List["CustomField"]:

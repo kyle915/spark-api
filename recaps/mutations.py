@@ -4891,6 +4891,61 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             return "custom", recap
         raise GraphQLError("Provide recapId or customRecapId.")
 
+    async def resolve_recap_client_feedback(self):
+        if not isinstance(self.input, inputs.ResolveRecapClientFeedbackInput):
+            raise GraphQLError("Invalid input type.")
+        if not await self._caller_is_admin():
+            raise GraphQLError(
+                "Only Ignite operations admins can resolve client recap feedback."
+            )
+        from recaps.client_signoff import resolve_client_signoff
+
+        if self.input.recap_id:
+            try:
+                pk = resolve_id_to_int(self.input.recap_id)
+                recap = await sync_to_async(
+                    models.Recap.objects.select_related(
+                        "event", "event__tenant"
+                    ).get
+                )(id=pk)
+            except Exception:
+                raise GraphQLError("Recap not found.")
+            try:
+                recap = await sync_to_async(resolve_client_signoff)(
+                    recap,
+                    kind="legacy",
+                    note=self.input.resolution_note,
+                    actor=self.user,
+                    reopen=bool(self.input.reopen),
+                )
+            except ValueError as e:
+                raise GraphQLError(str(e))
+            return "legacy", recap
+
+        if self.input.custom_recap_id:
+            try:
+                pk = resolve_id_to_int(self.input.custom_recap_id)
+                recap = await sync_to_async(
+                    models.CustomRecap.objects.select_related(
+                        "event", "event__tenant", "tenant"
+                    ).get
+                )(id=pk)
+            except Exception:
+                raise GraphQLError("Custom recap not found.")
+            try:
+                recap = await sync_to_async(resolve_client_signoff)(
+                    recap,
+                    kind="custom",
+                    note=self.input.resolution_note,
+                    actor=self.user,
+                    reopen=bool(self.input.reopen),
+                )
+            except ValueError as e:
+                raise GraphQLError(str(e))
+            return "custom", recap
+
+        raise GraphQLError("Provide recapId or customRecapId.")
+
     async def decline_custom_recap(self) -> models.CustomRecap:
         """Decline a custom recap."""
         if not isinstance(self.input, inputs.DeclineCustomRecapInput):
@@ -7271,6 +7326,36 @@ class RecapMutations:
                 types.RecapClientSignoffResponse,
                 success=True,
                 message="Sign-off saved.",
+                input_obj=input,
+                **kwargs,
+            )
+        except GraphQLError as e:
+            return build_mutation_response(
+                types.RecapClientSignoffResponse,
+                success=False,
+                message=str(e),
+                input_obj=input,
+            )
+
+    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    async def resolve_recap_client_feedback(
+        self,
+        info: strawberry.Info,
+        input: inputs.ResolveRecapClientFeedbackInput,
+    ) -> types.RecapClientSignoffResponse:
+        try:
+            service = RecapMutationService.with_input(input)
+            await service.set_user(info)
+            kind, recap = await service.resolve_recap_client_feedback()
+            kwargs = {"recap": recap} if kind == "legacy" else {"custom_recap": recap}
+            return build_mutation_response(
+                types.RecapClientSignoffResponse,
+                success=True,
+                message=(
+                    "Feedback reopened."
+                    if input.reopen
+                    else "Client feedback resolved."
+                ),
                 input_obj=input,
                 **kwargs,
             )

@@ -384,6 +384,15 @@ class RecapClientSignoffInput(SparkGraphQLInput):
 
 
 @strawberry.input
+class ResolveRecapClientFeedbackInput(SparkGraphQLInput):
+    # Admin/Ops-only resolution reply for client recap feedback.
+    recap_id: strawberry.ID | None = None
+    custom_recap_id: strawberry.ID | None = None
+    resolution_note: str | None = None
+    reopen: bool = False
+
+
+@strawberry.input
 class DeclineCustomRecapInput(SparkGraphQLInput):
     id: strawberry.ID
 

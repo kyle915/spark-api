@@ -20,10 +20,16 @@ _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 def comments_payload(kind: str, recap) -> list[dict]:
-    qs = RecapComment.objects.filter(
-        custom_recap_id=recap.pk if kind == "custom" else None,
-        recap_id=recap.pk if kind != "custom" else None,
-    ).order_by("created_at", "id")
+    from recaps.client_signoff import OPS_RESOLUTION_AUTHOR_EMAIL
+
+    qs = (
+        RecapComment.objects.filter(
+            custom_recap_id=recap.pk if kind == "custom" else None,
+            recap_id=recap.pk if kind != "custom" else None,
+        )
+        .exclude(author_email=OPS_RESOLUTION_AUTHOR_EMAIL)
+        .order_by("created_at", "id")
+    )
     return [
         {
             "id": str(c.uuid),

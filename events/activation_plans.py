@@ -679,6 +679,7 @@ class AddPlanActivationInput(SparkGraphQLInput):
     onsite_poc: str | None = None
     product_ids: list[strawberry.ID] | None = None
     notes: str | None = None
+    tracking_note: str | None = None
     lat: float | None = None
     lng: float | None = None
 
@@ -698,6 +699,7 @@ class PlanStopDraftInput(SparkGraphQLInput):
     onsite_poc: str | None = None
     product_ids: list[strawberry.ID] | None = None
     notes: str | None = None
+    tracking_note: str | None = None
     lat: float | None = None
     lng: float | None = None
 
@@ -1124,6 +1126,28 @@ def _build_plan_results(
                 if pname:
                     entry = sku_map.setdefault(pname, {"samples": 0, "visits": 0})
                     entry["visits"] += 1
+
+        # Include recipient-uploaded Case Drop QR proof photos in the plan gallery.
+        if ch == "product_seeding":
+            from events.case_drop_proof import extract_delivery_proof
+
+            drop_proof = extract_delivery_proof(getattr(req, "notes", None))
+            if drop_proof and drop_proof.get("photoUrl"):
+                proof_caption = (
+                    drop_proof.get("note")
+                    or (
+                        f"Delivered · {drop_proof['recipientName']}"
+                        if drop_proof.get("recipientName")
+                        else f"Delivery confirmed · {venue}"
+                    )
+                )
+                _add_photo(
+                    drop_proof["photoUrl"],
+                    proof_caption,
+                    venue,
+                    date_iso,
+                    None,
+                )
 
         req_status_slug = (
             getattr(getattr(req, "status", None), "slug", None) or ""
@@ -1758,6 +1782,7 @@ def _create_plan_stop_record(
     onsite_poc_raw: str | None,
     product_ids_raw: list[strawberry.ID] | None,
     notes_raw: str | None,
+    tracking_note_raw: str | None = None,
     lat: float | None = None,
     lng: float | None = None,
 ) -> tuple[models.Request, str]:
@@ -1894,7 +1919,9 @@ def _create_plan_stop_record(
         ),
         ba_count=stored_ba_count,
         onsite_poc=(onsite_poc_raw or "").strip()[:254] or None,
-        notes=(notes_raw or "").strip() or None,
+        notes=_merge_tracking_note(
+            (notes_raw or "").strip() or None, tracking_note_raw
+        ),
         coordinates=coords,
         requestor_email=(getattr(user, "email", None) or "").strip() or None,
         retailer_name=venue_name[:50],
@@ -2318,6 +2345,7 @@ class ActivationPlanMutations:
                     onsite_poc_raw=input.onsite_poc,
                     product_ids_raw=input.product_ids,
                     notes_raw=input.notes,
+                    tracking_note_raw=input.tracking_note,
                     lat=input.lat,
                     lng=input.lng,
                 )
@@ -2395,6 +2423,7 @@ class ActivationPlanMutations:
                             onsite_poc_raw=stop.onsite_poc,
                             product_ids_raw=stop.product_ids,
                             notes_raw=stop.notes,
+                            tracking_note_raw=stop.tracking_note,
                             lat=stop.lat,
                             lng=stop.lng,
                         )

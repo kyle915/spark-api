@@ -14,6 +14,7 @@ from django.urls import path
 from events import views
 from events import client_live_views
 from events import checkin_views
+from events import case_drop_proof
 
 urlpatterns = [
     # GET + POST. See events/views.py for the contract.
@@ -179,5 +180,17 @@ urlpatterns = [
         "checkin/<str:code>/recap-draft",
         checkin_views.public_checkin_recap_draft,
         name="events.public_checkin_recap_draft",
+    ),
+    # Public no-login 1-tap QR delivery proof ("Box Received + Photo") for
+    # Product Seeding / Case Drop stops. See events/case_drop_proof.py.
+    path(
+        "case-drop/<str:token>",
+        case_drop_proof.public_case_drop_view,
+        name="events.public_case_drop",
+    ),
+    path(
+        "case-drop/<str:token>/confirm",
+        case_drop_proof.public_case_drop_confirm_view,
+        name="events.public_case_drop_confirm",
     ),
 ]

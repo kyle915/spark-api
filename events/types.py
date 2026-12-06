@@ -419,6 +419,16 @@ class OpenShiftAdminType:
     status: str
 
 
+@strawberry.type
+class CaseDropDeliveryProofType:
+    """Recipient-confirmed delivery proof for an unstaffed Case Drop stop."""
+
+    confirmed_at: str
+    recipient_name: str
+    note: str
+    photo_url: str | None = None
+
+
 @strawberry_django.type(models.Request)
 class Request(Node):
     uuid: str
@@ -490,6 +500,50 @@ class Request(Node):
     @strawberry.field
     async def market_state_code(self) -> str | None:
         return (await sync_to_async(market_for)(self)).state_code
+
+    @strawberry.field
+    async def case_drop_proof_token(self) -> str | None:
+        """Signed public token for /drop/:token QR confirmation on Case Drops."""
+        from events.activation_plans import classify_request_channel
+        from events.case_drop_proof import make_case_drop_token
+
+        def _compute() -> str | None:
+            rt = getattr(self, "request_type", None)
+            rt_name = getattr(rt, "name", None)
+            ch = classify_request_channel(
+                rt_name, getattr(self, "cases_to_be_shipped", None)
+            )
+            if ch != "product_seeding":
+                return None
+            pk = getattr(self, "id", None)
+            if not pk:
+                return None
+            return make_case_drop_token(int(pk))
+
+        return await sync_to_async(_compute)()
+
+    @strawberry.field
+    def carrier_tracking_url(self) -> str | None:
+        """Direct UPS / FedEx / USPS / DHL tracking URL when tracking # is present."""
+        from events.case_drop_proof import parse_carrier_tracking
+
+        parsed = parse_carrier_tracking(getattr(self, "notes", None))
+        return parsed["trackingUrl"] if parsed else None
+
+    @strawberry.field
+    def case_drop_delivery_proof(self) -> CaseDropDeliveryProofType | None:
+        """Structured delivery confirmation metadata from /drop/:token QR scan."""
+        from events.case_drop_proof import extract_delivery_proof
+
+        proof = extract_delivery_proof(getattr(self, "notes", None))
+        if not proof:
+            return None
+        return CaseDropDeliveryProofType(
+            confirmed_at=proof["confirmedAt"],
+            recipient_name=proof["recipientName"],
+            note=proof["note"],
+            photo_url=proof["photoUrl"],
+        )
 
     @strawberry.field
     async def activation_plan(self) -> Annotated[
