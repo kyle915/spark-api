@@ -70,8 +70,8 @@ class TestClientSignoffResolution(AmbassadorsGraphQLTestCase):
             username="brand-vp-user",
             email="vp@torch.example",
             role=self.roles["client"],
-            tenant=self.tenant,
         )
+        self.create_tenanted_user(user=self.client_user, tenant=self.tenant)
         now = datetime.now(_tz.utc)
         self.event = self.create_event(
             name="Whole Foods Lamar",
@@ -124,7 +124,7 @@ class TestClientSignoffResolution(AmbassadorsGraphQLTestCase):
         recap_gid = to_base64("CustomRecap", self.recap.id)
 
         # Client user cannot resolve feedback.
-        client_res = await self.execute_graphql(
+        client_res = await self._execute_mutation(
             RESOLVE_FEEDBACK_MUTATION,
             variables={
                 "input": {
@@ -138,7 +138,7 @@ class TestClientSignoffResolution(AmbassadorsGraphQLTestCase):
         assert client_res.data["resolveRecapClientFeedback"]["success"] is False
 
         # Ops admin resolves feedback via GraphQL.
-        ops_res = await self.execute_graphql(
+        ops_res = await self._execute_mutation(
             RESOLVE_FEEDBACK_MUTATION,
             variables={
                 "input": {
@@ -175,7 +175,7 @@ class TestClientSignoffResolution(AmbassadorsGraphQLTestCase):
         assert sentinel_count == 1
 
         # Reopening clears resolution cleanly.
-        reopen_res = await self.execute_graphql(
+        reopen_res = await self._execute_mutation(
             RESOLVE_FEEDBACK_MUTATION,
             variables={"input": {"customRecapId": recap_gid, "reopen": True}},
             user=self.spark_admin,
