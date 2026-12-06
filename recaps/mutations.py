@@ -4837,7 +4837,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 pk = resolve_id_to_int(self.input.recap_id)
                 recap = await sync_to_async(
                     models.Recap.objects.select_related(
-                        "event", "event__rmm_asigned"
+                        "event", "event__tenant", "event__rmm_asigned"
                     ).get
                 )(id=pk)
             except Exception:
@@ -4856,14 +4856,16 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 )
             except ValueError as e:
                 raise GraphQLError(str(e))
-            await sync_to_async(notify_ops_signoff)(recap, kind="legacy")
+            await sync_to_async(notify_ops_signoff)(
+                recap, kind="legacy", actor=self.user
+            )
             return "legacy", recap
         if self.input.custom_recap_id:
             try:
                 pk = resolve_id_to_int(self.input.custom_recap_id)
                 recap = await sync_to_async(
                     models.CustomRecap.objects.select_related(
-                        "event", "event__rmm_asigned"
+                        "event", "event__tenant", "event__rmm_asigned", "tenant"
                     ).get
                 )(id=pk)
             except Exception:
@@ -4883,7 +4885,9 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 )
             except ValueError as e:
                 raise GraphQLError(str(e))
-            await sync_to_async(notify_ops_signoff)(recap, kind="custom")
+            await sync_to_async(notify_ops_signoff)(
+                recap, kind="custom", actor=self.user
+            )
             return "custom", recap
         raise GraphQLError("Provide recapId or customRecapId.")
 

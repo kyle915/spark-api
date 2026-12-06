@@ -221,6 +221,8 @@ class RecapApprovedNotificationMailer(Mailer):
             int(self.recap.id),
         )
         recap_link = f"{public_page_base()}/r/{share_token}"
+        recap_great_link = f"{recap_link}?signoff=great#public-recap-signoff"
+        recap_feedback_link = f"{recap_link}?signoff=feedback#public-recap-signoff"
         template = (
             "recaps.templates.emails.custom_recap_approved_notification"
             if is_custom_recap
@@ -260,6 +262,8 @@ class RecapApprovedNotificationMailer(Mailer):
                 "photos_count": photos_count,
                 "client_specific_metrics": client_specific_metrics,
                 "recap_link": recap_link,
+                "recap_great_link": recap_great_link,
+                "recap_feedback_link": recap_feedback_link,
             },
         )
 
@@ -379,6 +383,8 @@ class RecapShareLinkMailer(Mailer):
             if brand
             else ""
         )
+        great_url = f"{self.share_url}?signoff=great#public-recap-signoff"
+        feedback_url = f"{self.share_url}?signoff=feedback#public-recap-signoff"
         return (
             '<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;'
             'color:#111;line-height:1.5">'
@@ -392,6 +398,24 @@ class RecapShareLinkMailer(Mailer):
             'style="display:inline-block;background:#c5f546;color:#0a0d09;'
             'font-weight:bold;text-decoration:none;padding:12px 22px;'
             'border-radius:8px">View recap</a></p>'
+            '<div style="margin:18px 0;padding:16px 18px;background:#f8f8f4;'
+            'border:1px solid #e2e4d8;border-radius:12px">'
+            '<p style="margin:0 0 4px;font-size:11px;font-weight:700;'
+            'letter-spacing:0.14em;text-transform:uppercase;color:#4b6a17">'
+            "YOUR SIGN-OFF</p>"
+            '<p style="margin:0 0 12px;font-size:14px;color:#444">'
+            "How does this recap look? Let us know in one tap, or leave a comment "
+            "and it goes straight to our team.</p>"
+            '<p style="margin:0">'
+            f'<a href="{escape(great_url)}" '
+            'style="display:inline-block;background:#324b11;color:#ffffff;'
+            'font-weight:700;text-decoration:none;padding:10px 18px;'
+            'border-radius:999px;margin-right:8px">This is great</a>'
+            f'<a href="{escape(feedback_url)}" '
+            'style="display:inline-block;background:#ffffff;color:#14160f;'
+            'border:1px solid #cfd3c4;font-weight:700;text-decoration:none;'
+            'padding:10px 18px;border-radius:999px">Leave feedback</a></p>'
+            "</div>"
             f'<p style="color:#666;font-size:13px;word-break:break-all">'
             f"Or paste this link: {escape(self.share_url)}</p>"
             '<p style="color:#888;margin-top:16px">— Spark by Ignite Productions</p>'

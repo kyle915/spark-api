@@ -1,9 +1,14 @@
-"""Client recap sign-off (Looks good / Need more photos)."""
+"""Client recap sign-off (This is great / Client feedback / legacy Need more photos)."""
 
 from django.test import RequestFactory, override_settings
 from django.utils import timezone as dj_tz
 
-from recaps.client_signoff import LOOKS_GOOD, NEED_MORE_PHOTOS, apply_signoff
+from recaps.client_signoff import (
+    HAS_FEEDBACK,
+    LOOKS_GOOD,
+    NEED_MORE_PHOTOS,
+    apply_signoff,
+)
 from recaps.recap_tokens import make_recap_token
 from recaps import share_views
 
@@ -256,7 +261,7 @@ def test_ops_signoff_email_omits_brand_when_tenant_missing(monkeypatch):
 
     notify_ops_signoff(_Recap(), kind="legacy")
     assert len(envelopes) == 1
-    assert envelopes[0].subject == "Recap sign-off — Looks good — LD recap"
+    assert envelopes[0].subject == "Recap sign-off — This is great — LD recap"
     assert "Client sign-off on <strong>LD recap</strong> (legacy)." in envelopes[0].html
     assert "Open recap in Spark" not in envelopes[0].html
 
@@ -327,3 +332,176 @@ def test_ops_signoff_email_links_legacy_recap_admin_view(monkeypatch):
     )
     assert f'href="{href}"' in html
     assert "/view-custom/" not in html
+
+
+def test_apply_signoff_has_feedback_requires_comment():
+    recap = _Recap()
+    try:
+        apply_signoff(recap, status=HAS_FEEDBACK, comment="   ")
+        raise AssertionError("expected ValueError")
+    except ValueError as e:
+        assert "comment" in str(e).lower()
+    assert recap.saved is False
+
+    apply_signoff(recap, status=HAS_FEEDBACK, comment="  Sales count was 48 cans  ")
+    assert recap.client_signoff_status == HAS_FEEDBACK
+    assert recap.client_signoff_comment == "Sales count was 48 cans"
+    assert recap.saved is True
+
+
+@override_settings(ADMIN_FRONTEND_URL="https://admin.igniteproductions.co")
+def test_ops_has_feedback_emails_ops_with_reply_to_and_never_notifies_ba(monkeypatch):
+    from recaps.client_signoff import notify_ops_signoff
+
+    envelopes = []
+    ba_called = []
+
+    monkeypatch.setattr(
+        "utils.mailer.Mailer.send_now",
+        lambda self: envelopes.append(self.envelope()),
+    )
+    monkeypatch.setattr(
+        "events.mutations._get_spark_admin_emails",
+        lambda: ["ops@example.com"],
+    )
+    monkeypatch.setattr(
+        "recaps.client_signoff.notify_ambassador_need_photos",
+        lambda recap: ba_called.append(recap),
+    )
+
+    class _Actor:
+        email = "buyer@brand.com"
+
+        def get_full_name(self):
+            return "Alex Buyer"
+
+    class _Tenant:
+        name = "Liquid Death"
+
+    class _Rmm:
+        email = "rmm@igniteproductions.co"
+
+    class _Event:
+        tenant = _Tenant()
+        rmm_asigned = _Rmm()
+
+    class _Recap:
+        name = "Tom Thumb 1780"
+        uuid = "01900000-0000-7000-8000-00000000c009"
+        client_signoff_status = HAS_FEEDBACK
+        client_signoff_comment = "Count should be 48 cans, not 4."
+        event = _Event()
+
+    notify_ops_signoff(_Recap(), kind="custom", actor=_Actor())
+    assert ba_called == []
+    assert len(envelopes) == 1
+    assert envelopes[0].to_emails == ["ops@example.com", "rmm@igniteproductions.co"]
+    assert envelopes[0].subject == (
+        "Recap sign-off — Client feedback — Liquid Death — Tom Thumb 1780"
+    )
+    assert envelopes[0].headers == {"Reply-To": "buyer@brand.com"}
+    assert "Alex Buyer (buyer@brand.com)" in envelopes[0].html
+    assert "Count should be 48 cans, not 4." in envelopes[0].html
+    assert "Open recap in Spark" in envelopes[0].html
+
+
+def test_public_signoff_view_accepts_has_feedback_and_rejects_empty_comment(
+    monkeypatch,
+):
+    token = make_recap_token("custom", 77)
+    recap = _Recap()
+    notified = []
+
+    monkeypatch.setattr(
+        "recaps.share_views.load_shared_recap", lambda kind, rid: recap
+    )
+    monkeypatch.setattr(
+        "recaps.share_views.recap_to_public_dict",
+        lambda kind, r: {
+            "clientSignoff": {
+                "status": r.client_signoff_status,
+                "comment": r.client_signoff_comment,
+            }
+        },
+    )
+    monkeypatch.setattr(
+        "recaps.client_signoff.notify_ops_signoff",
+        lambda r, kind: notified.append((kind, r.client_signoff_status, r.client_signoff_comment)),
+    )
+
+    empty_req = RequestFactory().post(
+        f"/api/public/recap/{token}/signoff",
+        data=b'{"status":"has_feedback","comment":"   "}',
+        content_type="application/json",
+    )
+    empty_resp = share_views.public_recap_signoff_view(empty_req, token)
+    assert empty_resp.status_code == 400
+    assert notified == []
+
+    ok_req = RequestFactory().post(
+        f"/api/public/recap/{token}/signoff",
+        data=b'{"status":"has_feedback","comment":"Missing shelf photo"}',
+        content_type="application/json",
+    )
+    ok_resp = share_views.public_recap_signoff_view(ok_req, token)
+    assert ok_resp.status_code == 200
+    assert recap.client_signoff_status == HAS_FEEDBACK
+    assert recap.client_signoff_comment == "Missing shelf photo"
+    assert notified == [("custom", HAS_FEEDBACK, "Missing shelf photo")]
+
+
+def test_recap_approved_and_share_emails_include_great_and_feedback_buttons():
+    from types import SimpleNamespace
+    from django.template.loader import render_to_string
+    from recaps.envelopes import RecapShareLinkMailer
+
+    for tpl in (
+        "emails/custom_recap_approved_notification.html",
+        "emails/recap_approved_notification.html",
+    ):
+        html = render_to_string(
+            tpl,
+            {
+                "recipient_first_name": "Kyle",
+                "brand_name": "Liquid Death",
+                "campaign_name": "Retail Sampling",
+                "location_name": "Tom Thumb 1780",
+                "date_text": "12/05/2026",
+                "photos_count": 6,
+                "recap_link": "https://client.igniteproductions.co/r/tok123",
+                "recap_great_link": "https://client.igniteproductions.co/r/tok123?signoff=great#public-recap-signoff",
+                "recap_feedback_link": "https://client.igniteproductions.co/r/tok123?signoff=feedback#public-recap-signoff",
+            },
+        )
+        assert "This is great" in html
+        assert "Leave feedback" in html
+        assert (
+            "https://client.igniteproductions.co/r/tok123?signoff=great#public-recap-signoff"
+            in html
+        )
+        assert (
+            "https://client.igniteproductions.co/r/tok123?signoff=feedback#public-recap-signoff"
+            in html
+        )
+
+    fake_recap = SimpleNamespace(
+        name="Tom Thumb 1780",
+        event=SimpleNamespace(tenant=SimpleNamespace(name="Liquid Death")),
+    )
+    mailer = RecapShareLinkMailer(
+        recap=fake_recap,
+        recipients=["buyer@brand.com"],
+        share_url="https://client.igniteproductions.co/r/tok123",
+        sender_name="Kyle",
+    )
+    env = mailer.envelope()
+    assert "This is great" in env.html
+    assert "Leave feedback" in env.html
+    assert (
+        "https://client.igniteproductions.co/r/tok123?signoff=great#public-recap-signoff"
+        in env.html
+    )
+    assert (
+        "https://client.igniteproductions.co/r/tok123?signoff=feedback#public-recap-signoff"
+        in env.html
+    )

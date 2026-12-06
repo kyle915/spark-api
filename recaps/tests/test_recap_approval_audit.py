@@ -149,7 +149,8 @@ class TestRecapApprovalAudit(AmbassadorsGraphQLTestCase):
     @pytest.mark.asyncio
     async def test_client_signoff_on_draft_custom_recap_is_rejected(self, monkeypatch):
         monkeypatch.setattr(
-            "recaps.client_signoff.notify_ops_signoff", lambda recap, kind: None
+            "recaps.client_signoff.notify_ops_signoff",
+            lambda recap, kind, **kw: None,
         )
         recap = await sync_to_async(self._make_custom_recap)(approved=False)
         result = await self._execute_mutation_authenticated(
@@ -171,7 +172,8 @@ class TestRecapApprovalAudit(AmbassadorsGraphQLTestCase):
     @pytest.mark.asyncio
     async def test_client_signoff_on_approved_custom_recap_saves(self, monkeypatch):
         monkeypatch.setattr(
-            "recaps.client_signoff.notify_ops_signoff", lambda recap, kind: None
+            "recaps.client_signoff.notify_ops_signoff",
+            lambda recap, kind, **kw: None,
         )
         recap = await sync_to_async(self._make_custom_recap)(approved=True)
         result = await self._execute_mutation_authenticated(

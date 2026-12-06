@@ -1,4 +1,4 @@
-"""Client recap sign-off — Looks good / Need more photos.
+"""Client recap sign-off — This is great / Client feedback.
 
 Stores status + comment on Recap / CustomRecap and pings ops. Used by
 the public /r/:token POST and the logged-in GraphQL mutation.
@@ -16,8 +16,9 @@ from events.outbound_policy import apply_outbound_policy
 logger = logging.getLogger(__name__)
 
 LOOKS_GOOD = "looks_good"
+HAS_FEEDBACK = "has_feedback"
 NEED_MORE_PHOTOS = "need_more_photos"
-ALLOWED = {LOOKS_GOOD, NEED_MORE_PHOTOS}
+ALLOWED = {LOOKS_GOOD, HAS_FEEDBACK, NEED_MORE_PHOTOS}
 
 
 def _tenant_brand_name(recap) -> str:
@@ -66,14 +67,21 @@ def apply_signoff(
 ) -> Any:
     status = (status or "").strip()
     if status not in ALLOWED:
-        raise ValueError("status must be looks_good or need_more_photos")
+        raise ValueError(
+            "status must be looks_good, has_feedback, or need_more_photos"
+        )
+    clean_comment = (comment or "").strip()[:2000]
+    if status == HAS_FEEDBACK and not clean_comment:
+        raise ValueError(
+            "Please enter a comment so our team knows what to review."
+        )
     # Logged-in brand users never see drafts, so an in-app sign-off on one is
     # an admin in Client view who meant "approve" — recording it would leave
     # the recap hidden from the client while looking signed off.
     if require_approved and not getattr(recap, "approved", False):
         raise ValueError(NOT_APPROVED_MESSAGE)
     recap.client_signoff_status = status
-    recap.client_signoff_comment = (comment or "").strip()
+    recap.client_signoff_comment = clean_comment
     recap.client_signoff_at = dj_tz.now()
     recap.save(
         update_fields=[
@@ -86,7 +94,15 @@ def apply_signoff(
     return recap
 
 
-def notify_ops_signoff(recap, *, kind: str) -> None:
+def _status_label(status: str | None) -> str:
+    if status == LOOKS_GOOD:
+        return "This is great"
+    if status == HAS_FEEDBACK:
+        return "Client feedback"
+    return "Need more photos"
+
+
+def notify_ops_signoff(recap, *, kind: str, actor=None) -> None:
     """Best-effort email to Spark admins + mapped RMM. Never raises."""
     try:
         from html import escape as _esc
@@ -109,17 +125,37 @@ def notify_ops_signoff(recap, *, kind: str) -> None:
         name = getattr(recap, "name", None) or "Recap"
         brand = _tenant_brand_name(recap)
         status = recap.client_signoff_status
-        label = "Looks good" if status == LOOKS_GOOD else "Need more photos"
+        label = _status_label(status)
         comment = (recap.client_signoff_comment or "").strip()
+        actor_email = (
+            (getattr(actor, "email", None) or "").strip()
+            if actor is not None
+            else ""
+        )
+        actor_name = ""
+        if actor is not None:
+            full_fn = getattr(actor, "get_full_name", None)
+            actor_name = (full_fn() or "").strip() if callable(full_fn) else ""
+        actor_label = (
+            f"{actor_name} ({actor_email})"
+            if actor_name and actor_email
+            else (actor_name or actor_email)
+        )
+        from_suffix = (
+            f" from <strong>{_esc(actor_label)}</strong>" if actor_label else ""
+        )
         if admins:
             if brand:
                 lead = (
                     f"Client sign-off on <strong>{_esc(brand)}</strong> — "
-                    f"<strong>{_esc(name)}</strong> ({kind})."
+                    f"<strong>{_esc(name)}</strong> ({kind}){from_suffix}."
                 )
                 subject = f"Recap sign-off — {label} — {brand} — {name}"
             else:
-                lead = f"Client sign-off on <strong>{_esc(name)}</strong> ({kind})."
+                lead = (
+                    f"Client sign-off on <strong>{_esc(name)}</strong> "
+                    f"({kind}){from_suffix}."
+                )
                 subject = f"Recap sign-off — {label} — {name}"
             recap_url = _admin_recap_url(recap, kind=kind)
             link_html = (
@@ -127,22 +163,33 @@ def notify_ops_signoff(recap, *, kind: str) -> None:
                 if recap_url
                 else ""
             )
+            comment_html = (
+                "<blockquote style='margin:12px 0;padding:12px 14px;"
+                "background:#f8f8f4;border-left:3px solid #324b11;"
+                "border-radius:6px;color:#14160f'>"
+                f"“{_esc(comment[:2000])}”</blockquote>"
+                if comment
+                else ""
+            )
             html = (
                 f"<div style='font-family:sans-serif;font-size:14px'>"
                 f"<p>{lead}</p>"
                 f"<p><strong>{_esc(label)}</strong></p>"
-                + (f"<p>“{_esc(comment[:800])}”</p>" if comment else "")
+                + comment_html
                 + link_html
                 + "</div>"
             )
+            envelope_kwargs: dict[str, Any] = {
+                "subject": subject,
+                "html": html,
+                "to_emails": admins,
+            }
+            if "@" in actor_email:
+                envelope_kwargs["headers"] = {"Reply-To": actor_email}
 
             class _Mailer(Mailer):
                 def envelope(self) -> Envelope:
-                    return Envelope(
-                        subject=subject,
-                        html=html,
-                        to_emails=admins,
-                    )
+                    return Envelope(**envelope_kwargs)
 
             _Mailer().send_now()
     except Exception:

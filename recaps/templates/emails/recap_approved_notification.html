@@ -65,7 +65,7 @@
         <li style="margin: 0;"><strong>Client-Specific Metrics:</strong> <em>{{ client_specific_metrics|default:"Samples distributed, leads captured, survey responses" }}</em></li>
       </ul>
 
-      <table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%" style="margin: 24px 0;">
+      <table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%" style="margin: 24px 0 20px 0;">
         <tr>
           <td align="center" style="padding: 8px 0;">
             <a href="{{ recap_link }}" style="display:inline-block;background:#c5f546;color:#0a0d09;padding:12px 22px;border-radius:999px;font-family:Georgia,'Times New Roman',serif;font-weight:700;font-size:14px;text-decoration:none;letter-spacing:-0.01em;">
@@ -75,8 +75,38 @@
         </tr>
       </table>
 
-      <p style="margin: 24px 0 8px 0; color: #444444;">
-        We love hearing what worked and what we can improve. If you have feedback on this activation, just reply to this email — it goes directly to our ops team.
+      <table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%" style="background:#f8f8f4;border:1px solid #e2e4d8;border-radius:14px;margin:20px 0 24px 0;">
+        <tr>
+          <td style="padding:20px 22px;">
+            <p style="margin:0;font-size:11px;font-weight:700;letter-spacing:0.14em;text-transform:uppercase;color:#4b6a17;">
+              YOUR SIGN-OFF
+            </p>
+            <p style="margin:6px 0 6px 0;font-size:17px;font-weight:700;color:#14160f;">
+              How does this recap look?
+            </p>
+            <p style="margin:0 0 16px 0;font-size:14px;color:#55584d;line-height:1.5;">
+              If everything looks good, let us know in one tap. If something looks off or you have feedback, leave a comment and it automatically sends straight to our team.
+            </p>
+            <table role="presentation" cellspacing="0" cellpadding="0" border="0">
+              <tr>
+                <td style="padding:0 10px 8px 0;">
+                  <a href="{% if recap_great_link %}{{ recap_great_link }}{% else %}{{ recap_link }}?signoff=great#public-recap-signoff{% endif %}" style="display:inline-block;background:#324b11;color:#ffffff;padding:10px 20px;border-radius:999px;font-weight:700;font-size:14px;text-decoration:none;">
+                    This is great
+                  </a>
+                </td>
+                <td style="padding:0 0 8px 0;">
+                  <a href="{% if recap_feedback_link %}{{ recap_feedback_link }}{% else %}{{ recap_link }}?signoff=feedback#public-recap-signoff{% endif %}" style="display:inline-block;background:#ffffff;color:#14160f;border:1px solid #cfd3c4;padding:10px 20px;border-radius:999px;font-weight:700;font-size:14px;text-decoration:none;">
+                    Leave feedback
+                  </a>
+                </td>
+              </tr>
+            </table>
+          </td>
+        </tr>
+      </table>
+
+      <p style="margin: 0 0 8px 0; color: #444444;">
+        You can also reply directly to this email anytime — it goes straight to our ops team.
       </p>
       <p style="margin: 0 0 18px 0; color: #444444;">
         Thanks for letting us bring this one to life. Already looking forward to the next one.
