@@ -119,6 +119,7 @@ class CreateRequestsWaveInput:
     items: list[WaveRequestItemInput]
     tenant_id: strawberry.ID | None = None
     event_type_id: strawberry.ID | None = None
+    activation_plan_id: strawberry.ID | None = None
     default_timezone_id: strawberry.ID | None = None
     scheduling_status: str = "needs_scheduling"
     product_ids: list[strawberry.ID] | None = None
@@ -317,6 +318,7 @@ def create_requests_from_wave(
     product_ids: list[int],
     notes: str,
     items: list[dict[str, Any]],
+    activation_plan_id: int | None = None,
     dry_run: bool = False,
     rollback_on_error: bool = True,
 ) -> BatchRequestImportResult:
@@ -326,6 +328,14 @@ def create_requests_from_wave(
     tenant = models.Tenant.objects.filter(id=tenant_id).first()
     if not tenant:
         raise ValueError("Selected tenant does not exist.")
+
+    resolved_plan_id: int | None = None
+    if activation_plan_id is not None:
+        if not models.ActivationPlan.objects.filter(
+            id=activation_plan_id, tenant_id=tenant_id
+        ).exists():
+            raise ValueError("Selected activation plan does not exist for this brand.")
+        resolved_plan_id = activation_plan_id
 
     request_type = models.RequestType.objects.filter(
         id=request_type_id, tenant_id=tenant_id
@@ -541,6 +551,7 @@ def create_requests_from_wave(
                     created_by=created_by,
                     approved_by=created_by,
                     status=approved_status,
+                    activation_plan_id=resolved_plan_id,
                     name=request_name,
                     date=utc_date,
                     start_time=utc_start,
@@ -723,6 +734,11 @@ class WaveRequestMutations:
                 if input.event_type_id
                 else None
             )
+            plan_id = (
+                resolve_id_to_int(input.activation_plan_id)
+                if input.activation_plan_id
+                else None
+            )
             def_tz_id = (
                 resolve_id_to_int(input.default_timezone_id)
                 if input.default_timezone_id
@@ -763,6 +779,7 @@ class WaveRequestMutations:
                 created_by=user,
                 request_type_id=req_type_id,
                 event_type_id=ev_type_id,
+                activation_plan_id=plan_id,
                 default_timezone_id=def_tz_id,
                 scheduling_status_raw=input.scheduling_status,
                 product_ids=prod_ids,

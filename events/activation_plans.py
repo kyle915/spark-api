@@ -1,18 +1,27 @@
-"""Activation Plans — FMM forward slates that group Requests.
+"""Activation Plans — multi-channel campaign planning, co-approval & results hub.
 
-Read-heavy leadership surface + attach/detach mutations. Execution still
-flows Request → approve → staff → Today → Recap; a plan is only the
-named grouping + pipeline counts leadership reviews before/while ops runs.
+Supports four activation channels (single or multi-channel plans):
+- ``retail``            — Retail Sampling (in-store demos)
+- ``event_activation``  — Event Activations (festivals, sponsorships, run clubs)
+- ``field_sampling``    — Field Sampling (street teams, guerilla drops)
+- ``product_seeding``   — Product Seeding / Case Drops (account/office/buyer drops)
+
+Execution still flows Request → approve → staff → Today → Recap; Plans group
+those requests with targets, budget, focus retailers/SKUs, batch approval,
+Wave Builder auto-attach, and live plan-scoped outcome attribution.
 """
 
 from __future__ import annotations
 
 import datetime
-from typing import List
+import re
+from decimal import Decimal, InvalidOperation
+from typing import Any, List
 
 import strawberry
 from asgiref.sync import sync_to_async
 from django.db.models import Exists, OuterRef, Q
+from django.utils import timezone as dj_tz
 from graphql import GraphQLError
 from strawberry import relay
 
@@ -33,6 +42,34 @@ from utils.graphql.territory import (
 )
 from utils.utils import build_mutation_response
 
+PLAN_CHANNEL_ORDER: tuple[str, ...] = (
+    "retail",
+    "event_activation",
+    "field_sampling",
+    "product_seeding",
+)
+
+PLAN_CHANNELS: dict[str, str] = {
+    "retail": "Retail Sampling",
+    "event_activation": "Event Activations",
+    "field_sampling": "Field Sampling",
+    "product_seeding": "Product Seeding / Case Drops",
+}
+
+PLAN_CHANNEL_REQUEST_TYPE_NAMES: dict[str, str] = {
+    "retail": "Retail Sampling",
+    "event_activation": "Event Activation",
+    "field_sampling": "Field Sampling",
+    "product_seeding": "Product Seeding / Case Drop",
+}
+
+PLAN_STAGES: frozenset[str] = frozenset(
+    {"draft", "proposed", "active", "completed"}
+)
+
+_LEADING_INT_RE = re.compile(r"(\d+)")
+_MONEY_RE = re.compile(r"(-?\d+(?:\.\d+)?)")
+
 
 def _parse_date(value: str | None) -> datetime.date | None:
     if not value:
@@ -46,13 +83,26 @@ def _parse_date(value: str | None) -> datetime.date | None:
         raise GraphQLError(f"Invalid date {value!r}; use YYYY-MM-DD.") from exc
 
 
+def _parse_hhmm(value: str | None, default: datetime.time) -> datetime.time:
+    raw = (value or "").strip()
+    if not raw:
+        return default
+    m = re.match(r"^(\d{1,2}):(\d{2})$", raw)
+    if not m:
+        raise GraphQLError(f"Invalid time {value!r}; use HH:MM (24-hour).")
+    hour, minute = int(m.group(1)), int(m.group(2))
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise GraphQLError(f"Invalid time {value!r}; use HH:MM (24-hour).")
+    return datetime.time(hour, minute)
+
+
 def _clean_markets(markets: list[str] | None) -> list[str]:
     if not markets:
         return []
     out: list[str] = []
     seen: set[str] = set()
     for m in markets:
-        label = (m or "").strip()
+        label = (m or "").strip()[:64]
         if not label:
             continue
         key = label.upper()
@@ -61,6 +111,112 @@ def _clean_markets(markets: list[str] | None) -> list[str]:
         seen.add(key)
         out.append(label)
     return out
+
+
+def _clean_tags(values: list[str] | None, *, max_len: int = 120) -> list[str]:
+    if not values:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for v in values:
+        label = (v or "").strip()[:max_len]
+        if not label:
+            continue
+        key = label.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(label)
+    return out
+
+
+def _clean_channels(values: list[str] | None) -> list[str]:
+    if not values:
+        return []
+    picked: set[str] = set()
+    for raw in values:
+        norm = (raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+        if norm in ("case_drop", "case_drops", "seeding", "product_seeding_case_drops"):
+            norm = "product_seeding"
+        elif norm in ("event", "events", "event_activations"):
+            norm = "event_activation"
+        elif norm in ("field", "guerilla", "street_team"):
+            norm = "field_sampling"
+        elif norm in ("retail_sampling", "store_demo", "demos"):
+            norm = "retail"
+        if norm in PLAN_CHANNELS:
+            picked.add(norm)
+    return [c for c in PLAN_CHANNEL_ORDER if c in picked]
+
+
+def _clean_stage(value: str | None, *, default: str = "active") -> str:
+    raw = (value or "").strip().lower()
+    if not raw:
+        return default
+    if raw not in PLAN_STAGES:
+        raise GraphQLError(
+            f"Invalid stage {value!r}; use draft, proposed, active, or completed."
+        )
+    return raw
+
+
+def _parse_budget(value: float | None) -> Decimal | None:
+    if value is None:
+        return None
+    try:
+        dec = Decimal(str(value)).quantize(Decimal("0.01"))
+    except (InvalidOperation, ValueError) as exc:
+        raise GraphQLError("Invalid budgetDollars amount.") from exc
+    if dec < 0:
+        raise GraphQLError("budgetDollars must be non-negative.")
+    return dec
+
+
+def _parse_int_cases(raw: Any) -> int:
+    if raw is None:
+        return 0
+    if isinstance(raw, (int, float)):
+        return max(0, int(raw))
+    m = _LEADING_INT_RE.search(str(raw))
+    return int(m.group(1)) if m else 0
+
+
+def _parse_money_float(raw: Any) -> float:
+    if raw is None:
+        return 0.0
+    if isinstance(raw, (int, float, Decimal)):
+        val = float(raw)
+        return val if val > 0 else 0.0
+    cleaned = str(raw).replace(",", "").replace("$", "").strip()
+    m = _MONEY_RE.search(cleaned)
+    if not m:
+        return 0.0
+    try:
+        val = float(m.group(1))
+        return val if val > 0 else 0.0
+    except ValueError:
+        return 0.0
+
+
+def classify_request_channel(
+    request_type_name: str | None, cases_to_be_shipped: str | None = None
+) -> str:
+    """Map a Request's request_type.name onto one of the four plan channels."""
+    low = (request_type_name or "").strip().lower()
+    if any(tok in low for tok in ("seed", "case drop", "case_drop", "drop")):
+        return "product_seeding"
+    if any(tok in low for tok in ("field", "guerilla", "street")):
+        return "field_sampling"
+    if any(
+        tok in low
+        for tok in ("event", "festival", "sponsor", "on-premise", "on premise")
+    ):
+        return "event_activation"
+    if any(tok in low for tok in ("retail", "demo", "store")):
+        return "retail"
+    if _parse_int_cases(cases_to_be_shipped) > 0:
+        return "product_seeding"
+    return "retail"
 
 
 @strawberry.type
@@ -75,6 +231,25 @@ class ActivationPlanPipeline:
 
 
 @strawberry.type
+class ActivationPlanChannelCount:
+    channel: str
+    label: str
+    count: int
+
+
+@strawberry.type
+class ActivationPlanOutcomeSummary:
+    consumers_sampled: int
+    samples_distributed: int
+    units_sold: int
+    cases_committed: int
+    conversion_pct: float | None
+    actual_spend: float
+    pending_approval_count: int
+    channel_counts: List[ActivationPlanChannelCount]
+
+
+@strawberry.type
 class ActivationPlanType:
     id: strawberry.ID
     uuid: str
@@ -83,12 +258,119 @@ class ActivationPlanType:
     start_date: str | None
     end_date: str | None
     markets: List[str]
+    activation_types: List[str]
+    stage: str
     request_count: int
     pipeline: ActivationPlanPipeline
+    outcomes: ActivationPlanOutcomeSummary
     target_count: int | None = None
+    target_samples: int | None = None
+    target_units_sold: int | None = None
+    target_cases: int | None = None
+    budget_dollars: float | None = None
+    focus_retailers: List[str] = strawberry.field(default_factory=list)
+    focus_skus: List[str] = strawberry.field(default_factory=list)
     owner_id: strawberry.ID | None = None
     owner_name: str | None = None
     owner_email: str | None = None
+
+
+@strawberry.type
+class ActivationPlanResultsKpis:
+    planned_count: int
+    approved_count: int
+    staffed_count: int
+    executed_count: int
+    verified_count: int
+    consumers_sampled: int
+    samples_distributed: int
+    units_sold: int
+    cans_sold: int
+    packs_sold: int
+    cases_committed: int
+    conversion_pct: float | None
+    first_time_consumers: int
+    actual_spend: float
+    cost_per_sample: float | None
+    cost_per_unit: float | None
+
+
+@strawberry.type
+class ActivationPlanChannelBreakdown:
+    channel: str
+    label: str
+    planned: int
+    verified: int
+    samples: int
+    units_sold: int
+    cases_committed: int
+
+
+@strawberry.type
+class ActivationPlanWeekRow:
+    week_start: str
+    planned: int
+    completed: int
+    samples: int
+    units_sold: int
+
+
+@strawberry.type
+class ActivationPlanVenueRow:
+    venue: str
+    city: str | None
+    state: str | None
+    channel: str
+    visits: int
+    consumers_sampled: int
+    units_sold: int
+    conversion_pct: float | None
+    cases_committed: int
+
+
+@strawberry.type
+class ActivationPlanMarketRow:
+    market: str
+    planned: int
+    verified: int
+    samples: int
+    units_sold: int
+
+
+@strawberry.type
+class ActivationPlanSkuRow:
+    name: str
+    samples: int
+    visits: int
+
+
+@strawberry.type
+class ActivationPlanPhotoRow:
+    url: str
+    caption: str | None
+    venue: str | None
+    date: str | None
+    recap_uuid: str | None
+
+
+@strawberry.type
+class ActivationPlanQuoteRow:
+    text: str
+    source: str | None
+
+
+@strawberry.type
+class ActivationPlanResultsType:
+    plan_id: strawberry.ID
+    plan_uuid: str
+    kpis: ActivationPlanResultsKpis
+    by_channel: List[ActivationPlanChannelBreakdown]
+    weekly: List[ActivationPlanWeekRow]
+    top_venues: List[ActivationPlanVenueRow]
+    by_market: List[ActivationPlanMarketRow]
+    skus: List[ActivationPlanSkuRow]
+    photos: List[ActivationPlanPhotoRow]
+    quotes: List[ActivationPlanQuoteRow]
 
 
 @strawberry.type
@@ -122,6 +404,24 @@ class AttachRequestsToPlanResponse:
     activation_plan: ActivationPlanType | None = None
 
 
+@strawberry.type
+class AddPlanActivationResponse:
+    success: bool
+    message: str
+    client_mutation_id: strawberry.ID | None = None
+    request_uuid: str | None = None
+    activation_plan: ActivationPlanType | None = None
+
+
+@strawberry.type
+class ApprovePlanPendingRequestsResponse:
+    success: bool
+    message: str
+    client_mutation_id: strawberry.ID | None = None
+    approved_count: int = 0
+    activation_plan: ActivationPlanType | None = None
+
+
 @strawberry.input
 class CreateActivationPlanInput(BaseTenantInput):
     name: str
@@ -129,7 +429,15 @@ class CreateActivationPlanInput(BaseTenantInput):
     start_date: str | None = None
     end_date: str | None = None
     markets: list[str] | None = None
+    activation_types: list[str] | None = None
+    stage: str | None = None
     target_count: int | None = None
+    target_samples: int | None = None
+    target_units_sold: int | None = None
+    target_cases: int | None = None
+    budget_dollars: float | None = None
+    focus_retailers: list[str] | None = None
+    focus_skus: list[str] | None = None
     owner_id: strawberry.ID | None = None
 
 
@@ -141,8 +449,20 @@ class UpdateActivationPlanInput(SparkGraphQLInput):
     start_date: str | None = None
     end_date: str | None = None
     markets: list[str] | None = None
+    activation_types: list[str] | None = None
+    stage: str | None = None
     target_count: int | None = None
     clear_target_count: bool | None = None
+    target_samples: int | None = None
+    clear_target_samples: bool | None = None
+    target_units_sold: int | None = None
+    clear_target_units_sold: bool | None = None
+    target_cases: int | None = None
+    clear_target_cases: bool | None = None
+    budget_dollars: float | None = None
+    clear_budget_dollars: bool | None = None
+    focus_retailers: list[str] | None = None
+    focus_skus: list[str] | None = None
     owner_id: strawberry.ID | None = None
     clear_owner: bool | None = None
 
@@ -161,6 +481,42 @@ class AttachRequestsToPlanInput(SparkGraphQLInput):
 @strawberry.input
 class DetachRequestsFromPlanInput(SparkGraphQLInput):
     request_ids: list[strawberry.ID]
+
+
+@strawberry.input
+class AddPlanActivationInput(SparkGraphQLInput):
+    activation_plan_id: strawberry.ID
+    channel: str
+    venue_name: str
+    address: str
+    city: str | None = None
+    state_code: str | None = None
+    date: str
+    start_time: str | None = "12:00"
+    end_time: str | None = "16:00"
+    cases_to_drop: int | None = None
+    ba_count: int | None = None
+    onsite_poc: str | None = None
+    product_ids: list[strawberry.ID] | None = None
+    notes: str | None = None
+
+
+@strawberry.input
+class ApprovePlanPendingRequestsInput(SparkGraphQLInput):
+    activation_plan_id: strawberry.ID
+
+
+def _empty_outcomes() -> ActivationPlanOutcomeSummary:
+    return ActivationPlanOutcomeSummary(
+        consumers_sampled=0,
+        samples_distributed=0,
+        units_sold=0,
+        cases_committed=0,
+        conversion_pct=None,
+        actual_spend=0.0,
+        pending_approval_count=0,
+        channel_counts=[],
+    )
 
 
 def _pipeline_for_plan(plan_id: int) -> ActivationPlanPipeline:
@@ -222,8 +578,140 @@ def _pipeline_for_plan(plan_id: int) -> ActivationPlanPipeline:
     )
 
 
-def _serialize_plan(plan: models.ActivationPlan) -> ActivationPlanType:
+def _request_recaps_for_reporting(req, *, approved_only: bool) -> tuple[list, list]:
+    """Return (legacy_recaps, custom_recaps) for one prefetched Request."""
+    from recaps.report_service import _all, _client_visible
+
+    legacy: list = []
+    custom: list = []
+    for ev in _all(req, "event_set"):
+        for r in _all(ev, "recaps"):
+            if getattr(r, "archived_at", None) is not None:
+                continue
+            if approved_only and not _client_visible(r):
+                continue
+            legacy.append(r)
+        for cr in _all(ev, "custom_recap"):
+            if getattr(cr, "archived_at", None) is not None:
+                continue
+            if approved_only and not _client_visible(cr):
+                continue
+            custom.append(cr)
+    return legacy, custom
+
+
+def _outcomes_by_plan_ids(
+    plan_ids: list[int], *, approved_only: bool
+) -> dict[int, ActivationPlanOutcomeSummary]:
+    """Bulk-compute live outcomes + channel counts for a batch of plan IDs."""
+    if not plan_ids:
+        return {}
+    from recaps.report_service import (
+        CampaignReportKpis,
+        _accumulate_custom,
+        _accumulate_legacy,
+        _confirmed_metrics_for,
+        report_request_queryset,
+    )
+
+    requests = list(
+        report_request_queryset()
+        .filter(activation_plan_id__in=plan_ids, deleted_at__isnull=True)
+        .select_related("status", "request_type")
+    )
+
+    confirmed_by_tenant: dict[int | None, dict] = {}
+    buckets: dict[int, dict[str, Any]] = {}
+    for pid in plan_ids:
+        buckets[pid] = {
+            "kpis": CampaignReportKpis(),
+            "cases": 0,
+            "spend": 0.0,
+            "pending": 0,
+            "channels": {},
+        }
+
+    for req in requests:
+        pid = getattr(req, "activation_plan_id", None)
+        if pid not in buckets:
+            continue
+        b = buckets[pid]
+        slug = (getattr(getattr(req, "status", None), "slug", None) or "").lower()
+        if slug == "pending":
+            b["pending"] += 1
+
+        rt_name = getattr(getattr(req, "request_type", None), "name", None)
+        ch = classify_request_channel(
+            rt_name, getattr(req, "cases_to_be_shipped", None)
+        )
+        b["channels"][ch] = b["channels"].get(ch, 0) + 1
+        b["cases"] += _parse_int_cases(getattr(req, "cases_to_be_shipped", None))
+        b["spend"] += _parse_money_float(getattr(req, "account_spend_amount", None))
+
+        legacy, custom = _request_recaps_for_reporting(
+            req, approved_only=approved_only
+        )
+        tid = getattr(req, "tenant_id", None)
+        if tid not in confirmed_by_tenant:
+            confirmed_by_tenant[tid] = _confirmed_metrics_for(tid)
+        confirmed = confirmed_by_tenant[tid]
+
+        for r in legacy:
+            _accumulate_legacy(r, b["kpis"])
+            b["spend"] += _parse_money_float(
+                getattr(r, "account_spend_amount", None)
+            )
+            b["spend"] += _parse_money_float(getattr(r, "total_earnings", None))
+        for cr in custom:
+            if not getattr(cr, "exclude_from_aggregates", False):
+                _accumulate_custom(cr, b["kpis"], confirmed)
+
+    out: dict[int, ActivationPlanOutcomeSummary] = {}
+    for pid, b in buckets.items():
+        k = b["kpis"]
+        sampled = int(k.consumers_reached or k.samples_distributed or 0)
+        sold = int(k.products_sold or 0)
+        conv = (
+            round((sold / sampled) * 100.0, 1)
+            if sampled > 0 and sold > 0
+            else None
+        )
+        ch_counts = [
+            ActivationPlanChannelCount(
+                channel=ch,
+                label=PLAN_CHANNELS[ch],
+                count=b["channels"][ch],
+            )
+            for ch in PLAN_CHANNEL_ORDER
+            if b["channels"].get(ch, 0) > 0
+        ]
+        out[pid] = ActivationPlanOutcomeSummary(
+            consumers_sampled=sampled,
+            samples_distributed=int(k.samples_distributed or 0),
+            units_sold=sold,
+            cases_committed=int(b["cases"]),
+            conversion_pct=conv,
+            actual_spend=round(float(b["spend"]), 2),
+            pending_approval_count=int(b["pending"]),
+            channel_counts=ch_counts,
+        )
+    return out
+
+
+def _serialize_plan(
+    plan: models.ActivationPlan,
+    *,
+    approved_only: bool = False,
+    outcomes_override: ActivationPlanOutcomeSummary | None = None,
+) -> ActivationPlanType:
     pipe = _pipeline_for_plan(plan.id)
+    outcomes = (
+        outcomes_override
+        if outcomes_override is not None
+        else _outcomes_by_plan_ids([plan.id], approved_only=approved_only).get(
+            plan.id, _empty_outcomes()
+        )
+    )
     owner = getattr(plan, "owner", None)
     owner_name = None
     owner_email = None
@@ -234,6 +722,7 @@ def _serialize_plan(plan: models.ActivationPlan) -> ActivationPlanType:
         last = (getattr(owner, "last_name", None) or "").strip()
         owner_name = f"{first} {last}".strip() or None
         owner_email = getattr(owner, "email", None) or None
+    budget_val = getattr(plan, "budget_dollars", None)
     return ActivationPlanType(
         id=strawberry.ID(str(plan.id)),
         uuid=str(plan.uuid),
@@ -242,12 +731,380 @@ def _serialize_plan(plan: models.ActivationPlan) -> ActivationPlanType:
         start_date=plan.start_date.isoformat() if plan.start_date else None,
         end_date=plan.end_date.isoformat() if plan.end_date else None,
         markets=list(plan.markets or []),
+        activation_types=list(getattr(plan, "activation_types", None) or []),
+        stage=(getattr(plan, "stage", None) or "active").strip() or "active",
         target_count=plan.target_count,
+        target_samples=getattr(plan, "target_samples", None),
+        target_units_sold=getattr(plan, "target_units_sold", None),
+        target_cases=getattr(plan, "target_cases", None),
+        budget_dollars=float(budget_val) if budget_val is not None else None,
+        focus_retailers=list(getattr(plan, "focus_retailers", None) or []),
+        focus_skus=list(getattr(plan, "focus_skus", None) or []),
         request_count=pipe.planned,
         pipeline=pipe,
+        outcomes=outcomes,
         owner_id=owner_id,
         owner_name=owner_name,
         owner_email=owner_email,
+    )
+
+
+def _week_monday_iso(dt_val) -> str | None:
+    if dt_val is None:
+        return None
+    d = dt_val.date() if hasattr(dt_val, "date") else dt_val
+    if not isinstance(d, datetime.date):
+        return None
+    monday = d - datetime.timedelta(days=d.weekday())
+    return monday.isoformat()
+
+
+def _build_plan_results(
+    plan: models.ActivationPlan, *, approved_only: bool
+) -> ActivationPlanResultsType:
+    """Aggregate complete plan-scoped campaign outcomes, channels, photos & quotes."""
+    from recaps.report_service import (
+        CampaignReportKpis,
+        MAX_PHOTOS,
+        _accumulate_custom,
+        _accumulate_legacy,
+        _all,
+        _collect_highlights,
+        _confirmed_metrics_for,
+        _file_public_url,
+        _is_image_url,
+        report_request_queryset,
+    )
+
+    pipe = _pipeline_for_plan(plan.id)
+    requests = list(
+        report_request_queryset()
+        .filter(activation_plan_id=plan.id, deleted_at__isnull=True)
+        .select_related("status", "request_type", "retailer", "location", "state")
+        .prefetch_related("requestproduct_set__product")
+    )
+
+    confirmed = _confirmed_metrics_for(plan.tenant_id)
+    total_kpis = CampaignReportKpis()
+    total_cases = 0
+    total_spend = 0.0
+
+    channel_map: dict[str, dict[str, Any]] = {}
+    week_map: dict[str, dict[str, int]] = {}
+    venue_map: dict[str, dict[str, Any]] = {}
+    market_map: dict[str, dict[str, int]] = {}
+    sku_map: dict[str, dict[str, int]] = {}
+    all_legacy: list = []
+    all_custom: list = []
+    photos: list[ActivationPlanPhotoRow] = []
+    seen_photo_urls: set[str] = set()
+
+    def _add_photo(url: str | None, caption: str | None, venue: str | None, date_str: str | None, recap_uuid: str | None):
+        if len(photos) >= MAX_PHOTOS or not url or not _is_image_url(url):
+            return
+        if url in seen_photo_urls:
+            return
+        seen_photo_urls.add(url)
+        photos.append(
+            ActivationPlanPhotoRow(
+                url=url,
+                caption=caption,
+                venue=venue,
+                date=date_str,
+                recap_uuid=recap_uuid,
+            )
+        )
+
+    for req in requests:
+        rt_name = getattr(getattr(req, "request_type", None), "name", None)
+        ch = classify_request_channel(
+            rt_name, getattr(req, "cases_to_be_shipped", None)
+        )
+        req_cases = _parse_int_cases(getattr(req, "cases_to_be_shipped", None))
+        total_cases += req_cases
+        req_spend = _parse_money_float(getattr(req, "account_spend_amount", None))
+        total_spend += req_spend
+
+        venue = (
+            getattr(getattr(req, "retailer", None), "name", None)
+            or getattr(req, "retailer_name", None)
+            or getattr(req, "name", None)
+            or getattr(req, "address", None)
+            or "Activation stop"
+        ).strip()
+        city = getattr(getattr(req, "location", None), "name", None)
+        state = getattr(getattr(req, "state", None), "code", None)
+        market = (state or city or "Other").strip()
+
+        ev_list = _all(req, "event_set")
+        first_ev_date = getattr(ev_list[0], "date", None) if ev_list else None
+        effective_dt = first_ev_date or getattr(req, "date", None)
+        date_iso = (
+            effective_dt.date().isoformat()
+            if hasattr(effective_dt, "date")
+            else (effective_dt.isoformat() if isinstance(effective_dt, datetime.date) else None)
+        )
+        week_key = _week_monday_iso(effective_dt)
+
+        legacy, custom = _request_recaps_for_reporting(
+            req, approved_only=approved_only
+        )
+        all_legacy.extend(legacy)
+        all_custom.extend(custom)
+
+        req_kpis = CampaignReportKpis()
+        for r in legacy:
+            _accumulate_legacy(r, req_kpis)
+            _accumulate_legacy(r, total_kpis)
+            total_spend += _parse_money_float(getattr(r, "account_spend_amount", None))
+            total_spend += _parse_money_float(getattr(r, "total_earnings", None))
+            r_uuid = str(getattr(r, "uuid", "") or "") or None
+            for f in _all(r, "recap_files"):
+                _add_photo(
+                    _file_public_url(f, "file"),
+                    getattr(f, "name", None) or venue,
+                    venue,
+                    date_iso,
+                    r_uuid,
+                )
+            for ps in _all(r, "product_samples"):
+                pname = (getattr(ps, "name", None) or "").strip()
+                qty = int(getattr(ps, "quantity", 0) or 0)
+                if pname:
+                    entry = sku_map.setdefault(pname, {"samples": 0, "visits": 0})
+                    entry["samples"] += max(0, qty)
+                    entry["visits"] += 1
+
+        for cr in custom:
+            if not getattr(cr, "exclude_from_aggregates", False):
+                _accumulate_custom(cr, req_kpis, confirmed)
+                _accumulate_custom(cr, total_kpis, confirmed)
+            cr_uuid = str(getattr(cr, "uuid", "") or "") or None
+            for f in _all(cr, "custom_recap_files"):
+                _add_photo(
+                    _file_public_url(f, "url"),
+                    getattr(f, "name", None) or venue,
+                    venue,
+                    date_iso,
+                    cr_uuid,
+                )
+            for ps in _all(cr, "custom_recap_product_sample"):
+                pname = (getattr(ps, "name", None) or "").strip()
+                qty = int(getattr(ps, "quantity", 0) or 0)
+                if pname:
+                    entry = sku_map.setdefault(pname, {"samples": 0, "visits": 0})
+                    entry["samples"] += max(0, qty)
+                    entry["visits"] += 1
+
+        # If no recap product_samples logged yet, still track planned SKUs by visit count.
+        if not legacy and not custom:
+            for rp in _all(req, "requestproduct_set"):
+                prod = getattr(rp, "product", None)
+                pname = (getattr(prod, "name", None) or "").strip()
+                if pname:
+                    entry = sku_map.setdefault(pname, {"samples": 0, "visits": 0})
+                    entry["visits"] += 1
+
+        has_verified = any(getattr(r, "approved", False) for r in legacy) or any(
+            getattr(cr, "approved", False) for cr in custom
+        )
+        req_sampled = int(req_kpis.consumers_reached or req_kpis.samples_distributed or 0)
+        req_samples = int(req_kpis.samples_distributed or req_sampled)
+        req_sold = int(req_kpis.products_sold or 0)
+
+        ch_entry = channel_map.setdefault(
+            ch,
+            {
+                "planned": 0,
+                "verified": 0,
+                "samples": 0,
+                "units_sold": 0,
+                "cases_committed": 0,
+            },
+        )
+        ch_entry["planned"] += 1
+        if has_verified:
+            ch_entry["verified"] += 1
+        ch_entry["samples"] += req_samples
+        ch_entry["units_sold"] += req_sold
+        ch_entry["cases_committed"] += req_cases
+
+        if week_key:
+            w = week_map.setdefault(
+                week_key, {"planned": 0, "completed": 0, "samples": 0, "units_sold": 0}
+            )
+            w["planned"] += 1
+            if has_verified:
+                w["completed"] += 1
+            w["samples"] += req_samples
+            w["units_sold"] += req_sold
+
+        mk = market_map.setdefault(
+            market, {"planned": 0, "verified": 0, "samples": 0, "units_sold": 0}
+        )
+        mk["planned"] += 1
+        if has_verified:
+            mk["verified"] += 1
+        mk["samples"] += req_samples
+        mk["units_sold"] += req_sold
+
+        vkey = f"{venue.lower()}|{(state or '').upper()}|{ch}"
+        ve = venue_map.setdefault(
+            vkey,
+            {
+                "venue": venue,
+                "city": city,
+                "state": state,
+                "channel": ch,
+                "visits": 0,
+                "consumers_sampled": 0,
+                "units_sold": 0,
+                "cases_committed": 0,
+            },
+        )
+        ve["visits"] += 1
+        ve["consumers_sampled"] += req_sampled
+        ve["units_sold"] += req_sold
+        ve["cases_committed"] += req_cases
+
+    total_sampled = int(
+        total_kpis.consumers_reached or total_kpis.samples_distributed or 0
+    )
+    total_samples = int(total_kpis.samples_distributed or total_sampled)
+    total_sold = int(total_kpis.products_sold or 0)
+    conv_pct = (
+        round((total_sold / total_sampled) * 100.0, 1)
+        if total_sampled > 0 and total_sold > 0
+        else None
+    )
+    spend_basis = (
+        total_spend
+        if total_spend > 0
+        else (float(plan.budget_dollars) if plan.budget_dollars else 0.0)
+    )
+    cost_per_sample = (
+        round(spend_basis / total_samples, 2)
+        if spend_basis > 0 and total_samples > 0
+        else None
+    )
+    cost_per_unit = (
+        round(spend_basis / total_sold, 2)
+        if spend_basis > 0 and total_sold > 0
+        else None
+    )
+
+    by_channel = [
+        ActivationPlanChannelBreakdown(
+            channel=ch,
+            label=PLAN_CHANNELS[ch],
+            planned=channel_map[ch]["planned"],
+            verified=channel_map[ch]["verified"],
+            samples=channel_map[ch]["samples"],
+            units_sold=channel_map[ch]["units_sold"],
+            cases_committed=channel_map[ch]["cases_committed"],
+        )
+        for ch in PLAN_CHANNEL_ORDER
+        if ch in channel_map
+    ]
+
+    weekly = [
+        ActivationPlanWeekRow(
+            week_start=wk,
+            planned=vals["planned"],
+            completed=vals["completed"],
+            samples=vals["samples"],
+            units_sold=vals["units_sold"],
+        )
+        for wk, vals in sorted(week_map.items())
+    ]
+
+    venue_rows = sorted(
+        venue_map.values(),
+        key=lambda v: (
+            -v["units_sold"],
+            -v["consumers_sampled"],
+            -v["cases_committed"],
+            -v["visits"],
+            v["venue"].lower(),
+        ),
+    )[:20]
+    top_venues = [
+        ActivationPlanVenueRow(
+            venue=v["venue"],
+            city=v["city"],
+            state=v["state"],
+            channel=v["channel"],
+            visits=v["visits"],
+            consumers_sampled=v["consumers_sampled"],
+            units_sold=v["units_sold"],
+            conversion_pct=(
+                round((v["units_sold"] / v["consumers_sampled"]) * 100.0, 1)
+                if v["consumers_sampled"] > 0 and v["units_sold"] > 0
+                else None
+            ),
+            cases_committed=v["cases_committed"],
+        )
+        for v in venue_rows
+    ]
+
+    by_market = [
+        ActivationPlanMarketRow(
+            market=m,
+            planned=vals["planned"],
+            verified=vals["verified"],
+            samples=vals["samples"],
+            units_sold=vals["units_sold"],
+        )
+        for m, vals in sorted(
+            market_map.items(), key=lambda kv: (-kv[1]["planned"], kv[0])
+        )
+    ]
+
+    skus = [
+        ActivationPlanSkuRow(
+            name=name,
+            samples=vals["samples"],
+            visits=vals["visits"],
+        )
+        for name, vals in sorted(
+            sku_map.items(),
+            key=lambda kv: (-kv[1]["samples"], -kv[1]["visits"], kv[0].lower()),
+        )[:20]
+    ]
+
+    raw_quotes = _collect_highlights(all_legacy, all_custom)
+    quotes = [
+        ActivationPlanQuoteRow(text=q.text, source=q.source) for q in raw_quotes
+    ]
+
+    return ActivationPlanResultsType(
+        plan_id=strawberry.ID(str(plan.id)),
+        plan_uuid=str(plan.uuid),
+        kpis=ActivationPlanResultsKpis(
+            planned_count=pipe.planned,
+            approved_count=pipe.approved,
+            staffed_count=pipe.staffed,
+            executed_count=pipe.executed,
+            verified_count=pipe.verified,
+            consumers_sampled=total_sampled,
+            samples_distributed=total_samples,
+            units_sold=total_sold,
+            cans_sold=int(total_kpis.cans_sold or 0),
+            packs_sold=int(total_kpis.packs_sold or 0),
+            cases_committed=int(total_cases),
+            conversion_pct=conv_pct,
+            first_time_consumers=int(total_kpis.first_time_consumers or 0),
+            actual_spend=round(float(total_spend), 2),
+            cost_per_sample=cost_per_sample,
+            cost_per_unit=cost_per_unit,
+        ),
+        by_channel=by_channel,
+        weekly=weekly,
+        top_venues=top_venues,
+        by_market=by_market,
+        skus=skus,
+        photos=photos,
+        quotes=quotes,
     )
 
 
@@ -265,7 +1122,11 @@ def _writable_plan(plan_id: int, user_id, is_admin: bool) -> models.ActivationPl
     """The plan, if the caller may change it: admins any brand, everyone
     else only a brand they're an active member of. A plan in another brand
     answers "not found", so a probe can't confirm it exists."""
-    plan = models.ActivationPlan.objects.filter(id=plan_id).first()
+    plan = (
+        models.ActivationPlan.objects.select_related("tenant", "owner")
+        .filter(id=plan_id)
+        .first()
+    )
     if plan is None or (
         not is_admin and plan.tenant_id not in _member_tenant_ids(user_id)
     ):
@@ -274,9 +1135,7 @@ def _writable_plan(plan_id: int, user_id, is_admin: bool) -> models.ActivationPl
 
 
 def _check_owner(owner_id: int | None, tenant_id: int, is_admin: bool) -> None:
-    """A non-admin may only name an owner from the plan's own brand (the
-    owner's name and email are echoed back, so an arbitrary user id would
-    read out any account's contact details)."""
+    """A non-admin may only name an owner from the plan's own brand."""
     if owner_id is None or is_admin:
         return
     from tenants.models import TenantedUser
@@ -285,6 +1144,88 @@ def _check_owner(owner_id: int | None, tenant_id: int, is_admin: bool) -> None:
         user_id=owner_id, tenant_id=tenant_id, is_active=True
     ).exists():
         raise GraphQLError("Owner must be a member of this brand.")
+
+
+def _ensure_channel_request_type(
+    tenant: models.Tenant, channel: str, created_by
+) -> models.RequestType:
+    """Find or create a matching RequestType on the tenant for a plan channel."""
+    existing = list(
+        models.RequestType.objects.filter(tenant_id=tenant.id).order_by("id")
+    )
+    target_name = PLAN_CHANNEL_REQUEST_TYPE_NAMES[channel]
+    for rt in existing:
+        if (rt.name or "").strip().lower() == target_name.lower():
+            return rt
+    for rt in existing:
+        if classify_request_channel(rt.name) == channel:
+            return rt
+    return models.RequestType.objects.create(
+        name=target_name,
+        tenant=tenant,
+        created_by=created_by,
+        updated_by=created_by,
+    )
+
+
+def _preferred_utc_offset_hours(state_code: str | None) -> int:
+    st = (state_code or "").strip().upper()
+    if st in {"CA", "OR", "WA", "NV"}:
+        return -8
+    if st in {"AZ", "CO", "ID", "MT", "NM", "UT", "WY"}:
+        return -7
+    if st in {
+        "AL",
+        "AR",
+        "IA",
+        "IL",
+        "KS",
+        "LA",
+        "MN",
+        "MO",
+        "MS",
+        "ND",
+        "NE",
+        "OK",
+        "SD",
+        "TN",
+        "TX",
+        "WI",
+    }:
+        return -6
+    return -5
+
+
+def _resolve_plan_timezone(state_code: str | None) -> models.TimeZone | None:
+    """Pick a reasonable TimeZone row from state code or fallback."""
+    tzs = list(models.TimeZone.objects.all().order_by("id"))
+    if not tzs:
+        return None
+    preferred_offset = _preferred_utc_offset_hours(state_code)
+    for cand in tzs:
+        raw_off = int(cand.offset or 0)
+        cand_hours = raw_off // 60 if abs(raw_off) > 24 else raw_off
+        if cand_hours == preferred_offset:
+            return cand
+    return tzs[0]
+
+
+def _local_to_utc(
+    d: datetime.date,
+    t: datetime.time,
+    tz_row: models.TimeZone | None,
+    *,
+    state_code: str | None = None,
+) -> datetime.datetime:
+    if tz_row is not None:
+        raw_off = int(tz_row.offset or 0)
+        offset_minutes = raw_off if abs(raw_off) > 24 else raw_off * 60
+    else:
+        offset_minutes = _preferred_utc_offset_hours(state_code) * 60
+    fixed_tz = datetime.timezone(datetime.timedelta(minutes=offset_minutes))
+    return datetime.datetime.combine(d, t, tzinfo=fixed_tz).astimezone(
+        datetime.timezone.utc
+    )
 
 
 class ActivationPlanService(SparkGraphQLMixin):
@@ -309,15 +1250,29 @@ class ActivationPlanQueries:
         first: int | None = 50,
     ) -> List[ActivationPlanType]:
         service = ActivationPlanService()
+        user = await service.get_user(info)
+        is_admin = await service.is_admin_request(info, user=user)
         tenant = await service.resolve_tenant_for_user(info, tenant_id)
 
         def _list() -> list[ActivationPlanType]:
             rows = list(
                 models.ActivationPlan.objects.filter(tenant_id=tenant.id)
                 .select_related("owner")
-                .order_by("-start_date", "-created_at")[: max(1, min(first or 50, 200))]
+                .order_by("-start_date", "-created_at")[
+                    : max(1, min(first or 50, 200))
+                ]
             )
-            return [_serialize_plan(p) for p in rows]
+            outcomes_map = _outcomes_by_plan_ids(
+                [p.id for p in rows], approved_only=not is_admin
+            )
+            return [
+                _serialize_plan(
+                    p,
+                    approved_only=not is_admin,
+                    outcomes_override=outcomes_map.get(p.id, _empty_outcomes()),
+                )
+                for p in rows
+            ]
 
         return await sync_to_async(_list)()
 
@@ -330,9 +1285,6 @@ class ActivationPlanQueries:
     ) -> ActivationPlanType | None:
         service = ActivationPlanService()
         user = await service.get_user(info)
-        # DB-backed admin check, resolved before the sync block: the JWT
-        # user's role doesn't hydrate in async resolvers and the old sync
-        # read ignored IGNITE_ADMIN_EXCLUDE.
         is_admin = await service.is_admin_request(info, user=user)
 
         def _get() -> ActivationPlanType | None:
@@ -353,12 +1305,44 @@ class ActivationPlanQueries:
                     user_id=user.id, tenant_id=plan.tenant_id, is_active=True
                 ).exists()
                 if not ok:
-                    # Same answer as a missing plan, so a probe can't
-                    # confirm another brand's plan exists.
                     return None
-            return _serialize_plan(plan)
+            return _serialize_plan(plan, approved_only=not is_admin)
 
         return await sync_to_async(_get)()
+
+    @strawberry.field(permission_classes=[StrictIsAuthenticated])
+    async def activation_plan_results(
+        self,
+        info: strawberry.Info,
+        id: strawberry.ID | None = None,
+        uuid: str | None = None,
+    ) -> ActivationPlanResultsType | None:
+        service = ActivationPlanService()
+        user = await service.get_user(info)
+        is_admin = await service.is_admin_request(info, user=user)
+
+        def _get() -> ActivationPlanResultsType | None:
+            qs = models.ActivationPlan.objects.select_related("tenant")
+            if id:
+                pk = resolve_id_to_int(id)
+                plan = qs.filter(id=pk).first()
+            elif uuid:
+                plan = qs.filter(uuid=uuid).first()
+            else:
+                raise GraphQLError("Provide id or uuid.")
+            if plan is None:
+                return None
+            if not is_admin:
+                from tenants.models import TenantedUser
+
+                ok = TenantedUser.objects.filter(
+                    user_id=user.id, tenant_id=plan.tenant_id, is_active=True
+                ).exists()
+                if not ok:
+                    return None
+            return _build_plan_results(plan, approved_only=not is_admin)
+
+        return await sync_to_async(_get, thread_sensitive=True)()
 
     @strawberry.field(permission_classes=[IsClientOrSparkAdmin])
     async def program_pacing(
@@ -550,15 +1534,30 @@ class ActivationPlanMutations:
 
             def _create() -> models.ActivationPlan:
                 _check_owner(owner_id, tenant.id, is_admin)
-                if input.target_count is not None and input.target_count < 0:
-                    raise GraphQLError("targetCount must be non-negative.")
+                for fname, val in (
+                    ("targetCount", input.target_count),
+                    ("targetSamples", input.target_samples),
+                    ("targetUnitsSold", input.target_units_sold),
+                    ("targetCases", input.target_cases),
+                ):
+                    if val is not None and val < 0:
+                        raise GraphQLError(f"{fname} must be non-negative.")
+                default_stage = "active" if is_admin else "proposed"
                 return models.ActivationPlan.objects.create(
                     name=name,
                     concept_brief=(input.concept_brief or "").strip(),
                     start_date=_parse_date(input.start_date),
                     end_date=_parse_date(input.end_date),
                     markets=_clean_markets(input.markets),
+                    activation_types=_clean_channels(input.activation_types),
+                    stage=_clean_stage(input.stage, default=default_stage),
                     target_count=input.target_count,
+                    target_samples=input.target_samples,
+                    target_units_sold=input.target_units_sold,
+                    target_cases=input.target_cases,
+                    budget_dollars=_parse_budget(input.budget_dollars),
+                    focus_retailers=_clean_tags(input.focus_retailers),
+                    focus_skus=_clean_tags(input.focus_skus),
                     tenant=tenant,
                     owner_id=owner_id or user.id,
                     created_by=user,
@@ -566,7 +1565,9 @@ class ActivationPlanMutations:
                 )
 
             plan = await sync_to_async(_create)()
-            serialized = await sync_to_async(_serialize_plan)(plan)
+            serialized = await sync_to_async(_serialize_plan)(
+                plan, approved_only=not is_admin
+            )
             return build_mutation_response(
                 ActivationPlanDetailResponse,
                 success=True,
@@ -620,12 +1621,42 @@ class ActivationPlanMutations:
                     )
                 if input.markets is not None:
                     plan.markets = _clean_markets(input.markets)
+                if input.activation_types is not None:
+                    plan.activation_types = _clean_channels(input.activation_types)
+                if input.stage is not None:
+                    plan.stage = _clean_stage(input.stage, default=plan.stage or "active")
                 if input.clear_target_count:
                     plan.target_count = None
                 elif input.target_count is not None:
                     if input.target_count < 0:
                         raise GraphQLError("targetCount must be non-negative.")
                     plan.target_count = input.target_count
+                if input.clear_target_samples:
+                    plan.target_samples = None
+                elif input.target_samples is not None:
+                    if input.target_samples < 0:
+                        raise GraphQLError("targetSamples must be non-negative.")
+                    plan.target_samples = input.target_samples
+                if input.clear_target_units_sold:
+                    plan.target_units_sold = None
+                elif input.target_units_sold is not None:
+                    if input.target_units_sold < 0:
+                        raise GraphQLError("targetUnitsSold must be non-negative.")
+                    plan.target_units_sold = input.target_units_sold
+                if input.clear_target_cases:
+                    plan.target_cases = None
+                elif input.target_cases is not None:
+                    if input.target_cases < 0:
+                        raise GraphQLError("targetCases must be non-negative.")
+                    plan.target_cases = input.target_cases
+                if input.clear_budget_dollars:
+                    plan.budget_dollars = None
+                elif input.budget_dollars is not None:
+                    plan.budget_dollars = _parse_budget(input.budget_dollars)
+                if input.focus_retailers is not None:
+                    plan.focus_retailers = _clean_tags(input.focus_retailers)
+                if input.focus_skus is not None:
+                    plan.focus_skus = _clean_tags(input.focus_skus)
                 if input.clear_owner:
                     plan.owner_id = None
                 elif input.owner_id:
@@ -637,7 +1668,9 @@ class ActivationPlanMutations:
                 return plan
 
             plan = await sync_to_async(_update)()
-            serialized = await sync_to_async(_serialize_plan)(plan)
+            serialized = await sync_to_async(_serialize_plan)(
+                plan, approved_only=not is_admin
+            )
             return build_mutation_response(
                 ActivationPlanDetailResponse,
                 success=True,
@@ -730,7 +1763,9 @@ class ActivationPlanMutations:
                 return plan, updated
 
             plan, updated = await sync_to_async(_attach)()
-            serialized = await sync_to_async(_serialize_plan)(plan)
+            serialized = await sync_to_async(_serialize_plan)(
+                plan, approved_only=not is_admin
+            )
             return build_mutation_response(
                 AttachRequestsToPlanResponse,
                 success=True,
@@ -773,7 +1808,6 @@ class ActivationPlanMutations:
                     id__in=req_ids, deleted_at__isnull=True
                 )
                 if not is_admin:
-                    # Only requests in the caller's own brands.
                     qs = qs.filter(tenant_id__in=_member_tenant_ids(user.id))
                 return qs.update(activation_plan_id=None)
 
@@ -795,6 +1829,377 @@ class ActivationPlanMutations:
         except Exception as exc:  # noqa: BLE001
             return build_mutation_response(
                 AttachRequestsToPlanResponse,
+                success=False,
+                message=str(exc),
+                input_obj=input,
+            )
+
+    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    async def add_plan_activation(
+        self,
+        info: strawberry.Info,
+        input: AddPlanActivationInput,
+    ) -> AddPlanActivationResponse:
+        """Fast multi-channel stop / case-drop creator attached directly to a plan."""
+        service = ActivationPlanService()
+        try:
+            user = await service.get_user(info)
+            plan_pk = resolve_id_to_int(input.activation_plan_id)
+            is_admin = await service.is_admin_request(info, user=user)
+
+            channels = _clean_channels([input.channel])
+            if not channels:
+                raise GraphQLError(
+                    "Invalid channel; use retail, event_activation, field_sampling, or product_seeding."
+                )
+            channel = channels[0]
+
+            venue_name = (input.venue_name or "").strip()[:200]
+            if not venue_name:
+                raise GraphQLError("Venue or recipient name is required.")
+            address = (input.address or "").strip()
+            if not address:
+                raise GraphQLError("Street address is required.")
+
+            event_date = _parse_date(input.date)
+            if event_date is None:
+                raise GraphQLError("Activation date is required.")
+            start_t = _parse_hhmm(input.start_time, datetime.time(12, 0))
+            end_t = _parse_hhmm(input.end_time, datetime.time(16, 0))
+            if input.cases_to_drop is not None and input.cases_to_drop < 0:
+                raise GraphQLError("casesToDrop must be non-negative.")
+            if input.ba_count is not None and input.ba_count < 0:
+                raise GraphQLError("baCount must be non-negative.")
+
+            prod_ids = [
+                resolve_id_to_int(pid) for pid in (input.product_ids or []) if pid
+            ]
+
+            def _create_stop() -> tuple[models.ActivationPlan, str]:
+                from events.wave_requests import (
+                    _ensure_retailer_account,
+                    _resolve_event_type_id,
+                )
+
+                plan = _writable_plan(plan_pk, user.id, is_admin)
+                tenant = plan.tenant
+                request_type = _ensure_channel_request_type(tenant, channel, user)
+
+                state_code = (input.state_code or "").strip().upper()
+                state_obj = (
+                    models.State.objects.filter(
+                        Q(code__iexact=state_code) | Q(name__iexact=state_code)
+                    ).first()
+                    if state_code
+                    else None
+                )
+                location_obj = None
+                city_clean = (input.city or "").strip()
+                if city_clean:
+                    loc_qs = models.Location.objects.filter(
+                        name__iexact=city_clean
+                    )
+                    if state_obj is not None:
+                        loc_qs = loc_qs.filter(state_id=state_obj.id)
+                    location_obj = loc_qs.first()
+                    if location_obj is None and state_obj is not None:
+                        location_obj = models.Location.objects.create(
+                            name=city_clean[:50],
+                            code=city_clean.upper().replace(" ", "_")[:50],
+                            zip="",
+                            state=state_obj,
+                            created_by=user,
+                        )
+
+                tz_row = _resolve_plan_timezone(state_code)
+                utc_start = _local_to_utc(
+                    event_date, start_t, tz_row, state_code=state_code
+                )
+                end_date_val = (
+                    event_date + datetime.timedelta(days=1)
+                    if end_t <= start_t
+                    else event_date
+                )
+                utc_end = _local_to_utc(
+                    end_date_val, end_t, tz_row, state_code=state_code
+                )
+
+                auto_approve = is_admin or bool(
+                    getattr(tenant, "auto_approve_requests", False)
+                )
+                status_slug = "approved" if auto_approve else "pending"
+                req_status = (
+                    models.RequestStatus.objects.filter(
+                        tenant_id=tenant.id, slug=status_slug
+                    ).first()
+                    or models.RequestStatus.objects.filter(
+                        slug=status_slug
+                    ).first()
+                    or models.RequestStatus.objects.filter(
+                        tenant_id=tenant.id
+                    ).first()
+                )
+
+                req_name = (
+                    f"{PLAN_CHANNEL_REQUEST_TYPE_NAMES[channel]} · "
+                    f"{venue_name} · {event_date.strftime('%m/%d/%Y')}"
+                )[:200]
+
+                retailer_id = _ensure_retailer_account(
+                    tenant.id,
+                    venue_name,
+                    location_obj.id if location_obj else None,
+                    user,
+                )
+
+                req_obj = models.Request.objects.create(
+                    tenant=tenant,
+                    activation_plan=plan,
+                    created_by=user,
+                    approved_by=user if auto_approve else None,
+                    reviewed=auto_approve,
+                    status=req_status,
+                    name=req_name,
+                    date=utc_start,
+                    start_time=utc_start,
+                    end_time=utc_end,
+                    address=address,
+                    scheduling_status=models.SchedulingStatus.NEEDS_SCHEDULING,
+                    cases_to_be_shipped=(
+                        str(input.cases_to_drop)
+                        if input.cases_to_drop is not None and input.cases_to_drop > 0
+                        else None
+                    ),
+                    ba_count=input.ba_count,
+                    onsite_poc=(input.onsite_poc or "").strip()[:254] or None,
+                    notes=(input.notes or "").strip() or None,
+                    coordinates=[],
+                    requestor_email=(getattr(user, "email", None) or "").strip() or None,
+                    retailer_name=venue_name[:50],
+                    retailer_address=address,
+                    retailer_id=retailer_id,
+                    timezone=tz_row,
+                    request_type=request_type,
+                    location=location_obj,
+                    state=state_obj,
+                )
+
+                if prod_ids:
+                    valid_pks = list(
+                        models.Product.objects.filter(
+                            id__in=prod_ids, tenant_id=tenant.id
+                        ).values_list("id", flat=True)
+                    )
+                    for pid in valid_pks:
+                        models.RequestProduct.objects.create(
+                            request=req_obj,
+                            product_id=pid,
+                            tenant=tenant,
+                            created_by=user,
+                        )
+
+                if auto_approve:
+                    ev_type_id = _resolve_event_type_id(
+                        tenant_id=tenant.id,
+                        request_type=request_type,
+                        explicit_event_type_id=None,
+                    )
+                    ev_status = (
+                        models.EventStatus.objects.filter(
+                            tenant_id=tenant.id, slug="approved"
+                        ).first()
+                        or models.EventStatus.objects.filter(
+                            slug="approved"
+                        ).first()
+                    )
+                    if ev_type_id is not None and ev_status is not None:
+                        models.Event.objects.create(
+                            tenant=tenant,
+                            request=req_obj,
+                            event_type_id=ev_type_id,
+                            status=ev_status,
+                            timezone=tz_row,
+                            name=req_name,
+                            date=utc_start,
+                            start_time=utc_start,
+                            end_time=utc_end,
+                            address=address,
+                            notes=req_obj.notes or "",
+                            retailer_id=retailer_id,
+                            location=location_obj,
+                            state=state_obj,
+                            created_by=user,
+                        )
+
+                existing_types = list(plan.activation_types or [])
+                if existing_types and channel not in existing_types:
+                    plan.activation_types = _clean_channels(
+                        [*existing_types, channel]
+                    )
+                    plan.updated_by = user
+                    plan.save(
+                        update_fields=["activation_types", "updated_by", "updated_at"]
+                    )
+
+                return plan, str(req_obj.uuid)
+
+            plan, req_uuid = await sync_to_async(_create_stop, thread_sensitive=True)()
+            serialized = await sync_to_async(_serialize_plan)(
+                plan, approved_only=not is_admin
+            )
+            return build_mutation_response(
+                AddPlanActivationResponse,
+                success=True,
+                message=f"Added {PLAN_CHANNEL_REQUEST_TYPE_NAMES[channel]} to plan.",
+                input_obj=input,
+                request_uuid=req_uuid,
+                activation_plan=serialized,
+            )
+        except GraphQLError as exc:
+            return build_mutation_response(
+                AddPlanActivationResponse,
+                success=False,
+                message=str(exc),
+                input_obj=input,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return build_mutation_response(
+                AddPlanActivationResponse,
+                success=False,
+                message=str(exc),
+                input_obj=input,
+            )
+
+    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    async def approve_plan_pending_requests(
+        self,
+        info: strawberry.Info,
+        input: ApprovePlanPendingRequestsInput,
+    ) -> ApprovePlanPendingRequestsResponse:
+        """Batch-approve all pending requests on a plan (admin or brand client)."""
+        service = ActivationPlanService()
+        try:
+            user = await service.get_user(info)
+            from tenants.models import Role
+
+            role_slug = await sync_to_async(
+                lambda: getattr(getattr(user, "role", None), "slug", "") or ""
+            )()
+            if role_slug == Role.AMBASSADOR_SLUG:
+                raise GraphQLError("Ambassadors cannot approve plan requests.")
+
+            plan_pk = resolve_id_to_int(input.activation_plan_id)
+            is_admin = await service.is_admin_request(info, user=user)
+
+            def _approve_all() -> tuple[models.ActivationPlan, int]:
+                from events.wave_requests import _resolve_event_type_id
+
+                plan = _writable_plan(plan_pk, user.id, is_admin)
+                pending_qs = list(
+                    models.Request.objects.filter(
+                        activation_plan_id=plan.id,
+                        tenant_id=plan.tenant_id,
+                        deleted_at__isnull=True,
+                        status__slug="pending",
+                    ).select_related("request_type", "timezone", "location", "state")
+                )
+                if not pending_qs:
+                    return plan, 0
+
+                approved_req_status = (
+                    models.RequestStatus.objects.filter(
+                        tenant_id=plan.tenant_id, slug="approved"
+                    ).first()
+                    or models.RequestStatus.objects.filter(
+                        slug="approved"
+                    ).first()
+                )
+                if approved_req_status is None:
+                    raise GraphQLError("Approved request status is not configured.")
+                approved_ev_status = (
+                    models.EventStatus.objects.filter(
+                        tenant_id=plan.tenant_id, slug="approved"
+                    ).first()
+                    or models.EventStatus.objects.filter(
+                        slug="approved"
+                    ).first()
+                )
+
+                approved_count = 0
+                for req in pending_qs:
+                    req.status = approved_req_status
+                    req.approved_by = user
+                    req.reviewed = True
+                    req.save(
+                        update_fields=[
+                            "status",
+                            "approved_by",
+                            "reviewed",
+                            "updated_at",
+                        ]
+                    )
+                    if (
+                        approved_ev_status is not None
+                        and not models.Event.objects.filter(request_id=req.id).exists()
+                    ):
+                        ev_type_id = _resolve_event_type_id(
+                            tenant_id=plan.tenant_id,
+                            request_type=req.request_type,
+                            explicit_event_type_id=None,
+                        )
+                        if ev_type_id is not None:
+                            models.Event.objects.create(
+                                tenant_id=plan.tenant_id,
+                                request=req,
+                                event_type_id=ev_type_id,
+                                status=approved_ev_status,
+                                timezone_id=req.timezone_id,
+                                name=req.name,
+                                date=req.date or req.start_time or dj_tz.now(),
+                                start_time=req.start_time or req.date,
+                                end_time=req.end_time,
+                                address=req.address,
+                                notes=req.notes or "",
+                                coordinates=req.coordinates or None,
+                                retailer_id=req.retailer_id,
+                                location_id=req.location_id,
+                                state_id=req.state_id,
+                                created_by=user,
+                            )
+                    approved_count += 1
+
+                if plan.stage == "proposed":
+                    plan.stage = "active"
+                plan.updated_by = user
+                plan.save(update_fields=["stage", "updated_by", "updated_at"])
+                return plan, approved_count
+
+            plan, count = await sync_to_async(_approve_all, thread_sensitive=True)()
+            serialized = await sync_to_async(_serialize_plan)(
+                plan, approved_only=not is_admin
+            )
+            return build_mutation_response(
+                ApprovePlanPendingRequestsResponse,
+                success=True,
+                message=(
+                    f"Approved {count} pending activation{'s' if count != 1 else ''}."
+                    if count
+                    else "No pending activations on this plan."
+                ),
+                input_obj=input,
+                approved_count=count,
+                activation_plan=serialized,
+            )
+        except GraphQLError as exc:
+            return build_mutation_response(
+                ApprovePlanPendingRequestsResponse,
+                success=False,
+                message=str(exc),
+                input_obj=input,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return build_mutation_response(
+                ApprovePlanPendingRequestsResponse,
                 success=False,
                 message=str(exc),
                 input_obj=input,

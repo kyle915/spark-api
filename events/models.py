@@ -393,7 +393,32 @@ class ActivationPlan(models.Model):
         default=list,
         blank=True,
     )
+    # Multi-channel campaign profile: retail, event_activation, field_sampling,
+    # product_seeding (case drops).
+    activation_types = ArrayField(
+        models.CharField(max_length=32),
+        default=list,
+        blank=True,
+    )
+    # Co-planning lifecycle stage: draft -> proposed -> active -> completed.
+    stage = models.CharField(max_length=24, default="active", blank=True)
     target_count = models.PositiveIntegerField(null=True, blank=True)
+    target_samples = models.PositiveIntegerField(null=True, blank=True)
+    target_units_sold = models.PositiveIntegerField(null=True, blank=True)
+    target_cases = models.PositiveIntegerField(null=True, blank=True)
+    budget_dollars = models.DecimalField(
+        max_digits=12, decimal_places=2, null=True, blank=True
+    )
+    focus_retailers = ArrayField(
+        models.CharField(max_length=120),
+        default=list,
+        blank=True,
+    )
+    focus_skus = ArrayField(
+        models.CharField(max_length=120),
+        default=list,
+        blank=True,
+    )
     tenant = models.ForeignKey(
         Tenant,
         on_delete=models.CASCADE,

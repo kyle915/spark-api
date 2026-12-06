@@ -247,12 +247,98 @@ type ActivationPlanDetailResponse {
   activationPlan: ActivationPlanType
 }
 
+type ActivationPlanChannelBreakdown {
+  channel: String!
+  label: String!
+  planned: Int!
+  verified: Int!
+  samples: Int!
+  unitsSold: Int!
+  casesCommitted: Int!
+}
+
+type ActivationPlanChannelCount {
+  channel: String!
+  label: String!
+  count: Int!
+}
+
+type ActivationPlanMarketRow {
+  market: String!
+  planned: Int!
+  verified: Int!
+  samples: Int!
+  unitsSold: Int!
+}
+
+type ActivationPlanOutcomeSummary {
+  consumersSampled: Int!
+  samplesDistributed: Int!
+  unitsSold: Int!
+  casesCommitted: Int!
+  conversionPct: Float
+  actualSpend: Float!
+  pendingApprovalCount: Int!
+  channelCounts: [ActivationPlanChannelCount!]!
+}
+
+type ActivationPlanPhotoRow {
+  url: String!
+  caption: String
+  venue: String
+  date: String
+  recapUuid: String
+}
+
 type ActivationPlanPipeline {
   planned: Int!
   approved: Int!
   staffed: Int!
   executed: Int!
   verified: Int!
+}
+
+type ActivationPlanQuoteRow {
+  text: String!
+  source: String
+}
+
+type ActivationPlanResultsKpis {
+  plannedCount: Int!
+  approvedCount: Int!
+  staffedCount: Int!
+  executedCount: Int!
+  verifiedCount: Int!
+  consumersSampled: Int!
+  samplesDistributed: Int!
+  unitsSold: Int!
+  cansSold: Int!
+  packsSold: Int!
+  casesCommitted: Int!
+  conversionPct: Float
+  firstTimeConsumers: Int!
+  actualSpend: Float!
+  costPerSample: Float
+  costPerUnit: Float
+}
+
+type ActivationPlanResultsType {
+  planId: ID!
+  planUuid: String!
+  kpis: ActivationPlanResultsKpis!
+  byChannel: [ActivationPlanChannelBreakdown!]!
+  weekly: [ActivationPlanWeekRow!]!
+  topVenues: [ActivationPlanVenueRow!]!
+  byMarket: [ActivationPlanMarketRow!]!
+  skus: [ActivationPlanSkuRow!]!
+  photos: [ActivationPlanPhotoRow!]!
+  quotes: [ActivationPlanQuoteRow!]!
+}
+
+type ActivationPlanSkuRow {
+  name: String!
+  samples: Int!
+  visits: Int!
 }
 
 type ActivationPlanType {
@@ -263,12 +349,80 @@ type ActivationPlanType {
   startDate: String
   endDate: String
   markets: [String!]!
+  activationTypes: [String!]!
+  stage: String!
   requestCount: Int!
   pipeline: ActivationPlanPipeline!
+  outcomes: ActivationPlanOutcomeSummary!
   targetCount: Int
+  targetSamples: Int
+  targetUnitsSold: Int
+  targetCases: Int
+  budgetDollars: Float
+  focusRetailers: [String!]!
+  focusSkus: [String!]!
   ownerId: ID
   ownerName: String
   ownerEmail: String
+}
+
+type ActivationPlanVenueRow {
+  venue: String!
+  city: String
+  state: String
+  channel: String!
+  visits: Int!
+  consumersSampled: Int!
+  unitsSold: Int!
+  conversionPct: Float
+  casesCommitted: Int!
+}
+
+type ActivationPlanWeekRow {
+  weekStart: String!
+  planned: Int!
+  completed: Int!
+  samples: Int!
+  unitsSold: Int!
+}
+
+input AddPlanActivationInput {
+  clientMutationId: ID = null
+  activationPlanId: ID!
+  channel: String!
+  venueName: String!
+  address: String!
+  city: String = null
+  stateCode: String = null
+  date: String!
+  startTime: String = "12:00"
+  endTime: String = "16:00"
+  casesToDrop: Int = null
+  baCount: Int = null
+  onsitePoc: String = null
+  productIds: [ID!] = null
+  notes: String = null
+}
+
+type AddPlanActivationResponse {
+  success: Boolean!
+  message: String!
+  clientMutationId: ID
+  requestUuid: String
+  activationPlan: ActivationPlanType
+}
+
+input ApprovePlanPendingRequestsInput {
+  clientMutationId: ID = null
+  activationPlanId: ID!
+}
+
+type ApprovePlanPendingRequestsResponse {
+  success: Boolean!
+  message: String!
+  clientMutationId: ID
+  approvedCount: Int!
+  activationPlan: ActivationPlanType
 }
 
 input ActiveAmbassadorFiltersInput {
@@ -3047,7 +3201,15 @@ input CreateActivationPlanInput {
   startDate: String = null
   endDate: String = null
   markets: [String!] = null
+  activationTypes: [String!] = null
+  stage: String = null
   targetCount: Int = null
+  targetSamples: Int = null
+  targetUnitsSold: Int = null
+  targetCases: Int = null
+  budgetDollars: Float = null
+  focusRetailers: [String!] = null
+  focusSkus: [String!] = null
   ownerId: ID = null
 }
 
@@ -3755,6 +3917,7 @@ input CreateRequestsWaveInput {
   items: [WaveRequestItemInput!]!
   tenantId: ID = null
   eventTypeId: ID = null
+  activationPlanId: ID = null
   defaultTimezoneId: ID = null
   schedulingStatus: String! = "needs_scheduling"
   productIds: [ID!] = null
@@ -7196,6 +7359,8 @@ type Mutation {
   deleteActivationPlan(input: DeleteActivationPlanInput!): ActivationPlanDetailResponse!
   attachRequestsToPlan(input: AttachRequestsToPlanInput!): AttachRequestsToPlanResponse!
   detachRequestsFromPlan(input: DetachRequestsFromPlanInput!): AttachRequestsToPlanResponse!
+  addPlanActivation(input: AddPlanActivationInput!): AddPlanActivationResponse!
+  approvePlanPendingRequests(input: ApprovePlanPendingRequestsInput!): ApprovePlanPendingRequestsResponse!
   planFieldMarketing(input: PlanFieldMarketingInput!): FieldMarketingEventResponse!
   submitFieldMarketing(input: SubmitFieldMarketingInput!): FieldMarketingEventResponse!
   logFieldMarketing(input: LogFieldMarketingInput!): FieldMarketingEventResponse!
@@ -8684,6 +8849,7 @@ type Query {
   campaignCost(startDate: String!, endDate: String!, tenantId: ID = null): CampaignCostReport!
   activationPlans(tenantId: ID = null, first: Int = 50): [ActivationPlanType!]!
   activationPlan(id: ID = null, uuid: String = null): ActivationPlanType
+  activationPlanResults(id: ID = null, uuid: String = null): ActivationPlanResultsType
   programPacing(tenantId: ID!, startDate: String = null, endDate: String = null, activationPlanId: ID = null, states: [String!] = null, chains: [String!] = null): ProgramPacingType!
   fieldMarketing(month: String = null, tenantId: ID = null, market: String = null, quarter: String = null, activity: String = null, includeDeleted: Boolean! = false): FieldMarketingBoard!
   recapPlanPicker(recapId: ID!, kind: String!, query: String = null): RecapPlanPicker!
@@ -12888,8 +13054,20 @@ input UpdateActivationPlanInput {
   startDate: String = null
   endDate: String = null
   markets: [String!] = null
+  activationTypes: [String!] = null
+  stage: String = null
   targetCount: Int = null
   clearTargetCount: Boolean = null
+  targetSamples: Int = null
+  clearTargetSamples: Boolean = null
+  targetUnitsSold: Int = null
+  clearTargetUnitsSold: Boolean = null
+  targetCases: Int = null
+  clearTargetCases: Boolean = null
+  budgetDollars: Float = null
+  clearBudgetDollars: Boolean = null
+  focusRetailers: [String!] = null
+  focusSkus: [String!] = null
   ownerId: ID = null
   clearOwner: Boolean = null
 }
