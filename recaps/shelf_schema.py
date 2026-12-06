@@ -124,6 +124,27 @@ class StorePrepKitFaq:
 
 
 @strawberry.type
+class StorePlaybookTopSku:
+    name: str
+    samples: int
+    sold: int | None = None
+
+
+@strawberry.type
+class StorePlaybook:
+    """Compact Store Cheat Sheet mined from prior recaps at that exact door."""
+
+    prior_visits: int
+    last_visit_date: str = ""
+    avg_consumers: int | None = None
+    avg_units_sold: int | None = None
+    conversion_pct: float | None = None
+    top_sku_summary: str = ""
+    top_skus: list[StorePlaybookTopSku] = strawberry.field(default_factory=list)
+    tips: list[str] = strawberry.field(default_factory=list)
+
+
+@strawberry.type
 class StorePrepKit:
     """Pre-shift briefing for a BA shift card (logistics + last shelf + SKUs)."""
 
@@ -135,6 +156,7 @@ class StorePrepKit:
     talking_points: str = ""
     target_msrp: str | None = None
     shopper_faqs: list[StorePrepKitFaq] = strawberry.field(default_factory=list)
+    store_playbook: StorePlaybook | None = None
 
 
 @strawberry.type
@@ -619,6 +641,7 @@ class ShelfCheckQueries:
 def _kit_type(raw: dict) -> StorePrepKit:
     last = raw.get("lastShelfVisit")
     risk = raw.get("stockRisk")
+    pb = raw.get("storePlaybook")
     resources = [
         StorePrepKitResource(
             label=str(row.get("label") or ""),
@@ -629,6 +652,48 @@ def _kit_type(raw: dict) -> StorePrepKit:
         for row in (raw.get("resources") or [])
         if isinstance(row, dict) and (row.get("url") or "").strip()
     ]
+    playbook_obj = (
+        StorePlaybook(
+            prior_visits=int(pb.get("priorVisits") or 0),
+            last_visit_date=str(pb.get("lastVisitDate") or ""),
+            avg_consumers=(
+                int(pb["avgConsumers"])
+                if pb.get("avgConsumers") is not None
+                else None
+            ),
+            avg_units_sold=(
+                int(pb["avgUnitsSold"])
+                if pb.get("avgUnitsSold") is not None
+                else None
+            ),
+            conversion_pct=(
+                float(pb["conversionPct"])
+                if pb.get("conversionPct") is not None
+                else None
+            ),
+            top_sku_summary=str(pb.get("topSkuSummary") or ""),
+            top_skus=[
+                StorePlaybookTopSku(
+                    name=str(row.get("name") or ""),
+                    samples=int(row.get("samples") or 0),
+                    sold=(
+                        int(row["sold"])
+                        if row.get("sold") is not None
+                        else None
+                    ),
+                )
+                for row in (pb.get("topSkus") or [])
+                if isinstance(row, dict) and (row.get("name") or "").strip()
+            ],
+            tips=[
+                str(t).strip()
+                for t in (pb.get("tips") or [])
+                if str(t).strip()
+            ],
+        )
+        if isinstance(pb, dict)
+        else None
+    )
     return StorePrepKit(
         logistics_notes=str(raw.get("logisticsNotes") or ""),
         skus=[str(s) for s in (raw.get("skus") or []) if str(s).strip()],
@@ -667,6 +732,7 @@ def _kit_type(raw: dict) -> StorePrepKit:
             and (row.get("question") or "").strip()
             and (row.get("answer") or "").strip()
         ],
+        store_playbook=playbook_obj,
     )
 
 

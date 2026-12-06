@@ -156,6 +156,7 @@ def build_store_prep_kit(event) -> dict:
         "talkingPoints": "",
         "targetMsrp": None,
         "shopperFaqs": [],
+        "storePlaybook": None,
     }
     if event is None or not getattr(event, "tenant_id", None):
         return empty
@@ -192,6 +193,18 @@ def build_store_prep_kit(event) -> dict:
         target_msrp = _format_msrp(effective_target_msrp(tenant))
         shopper_faqs = normalize_shopper_faqs(getattr(tenant, "shopper_faqs", None))
 
+    store_playbook = None
+    try:
+        from recaps.store_playbook import build_store_playbook_for_event
+
+        store_playbook = build_store_playbook_for_event(
+            event, logistics_notes=logistics
+        )
+    except Exception:  # noqa: BLE001 — playbook is optional chrome
+        logger.exception(
+            "store prep kit playbook failed event=%s", getattr(event, "id", None)
+        )
+
     return {
         "logisticsNotes": logistics,
         "lastShelfVisit": last_shelf,
@@ -201,6 +214,7 @@ def build_store_prep_kit(event) -> dict:
         "talkingPoints": talking_points,
         "targetMsrp": target_msrp,
         "shopperFaqs": shopper_faqs,
+        "storePlaybook": store_playbook,
     }
 
 
@@ -220,6 +234,13 @@ def prep_kit_is_empty(kit: dict | None) -> bool:
     if kit.get("targetMsrp") is not None and str(kit.get("targetMsrp")).strip():
         return False
     if kit.get("shopperFaqs"):
+        return False
+    playbook = kit.get("storePlaybook")
+    if isinstance(playbook, dict) and (
+        (playbook.get("priorVisits") or 0) > 0
+        or bool(playbook.get("tips"))
+        or bool((playbook.get("topSkuSummary") or "").strip())
+    ):
         return False
     risk = kit.get("stockRisk")
     if isinstance(risk, dict) and risk.get("level") in ("high", "watch"):

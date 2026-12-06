@@ -12169,6 +12169,23 @@ type StorePhoto {
   eventDate: String!
 }
 
+type StorePlaybook {
+  priorVisits: Int!
+  lastVisitDate: String!
+  avgConsumers: Int
+  avgUnitsSold: Int
+  conversionPct: Float
+  topSkuSummary: String!
+  topSkus: [StorePlaybookTopSku!]!
+  tips: [String!]!
+}
+
+type StorePlaybookTopSku {
+  name: String!
+  samples: Int!
+  sold: Int
+}
+
 type StorePrepKit {
   logisticsNotes: String!
   skus: [String!]!
@@ -12178,6 +12195,7 @@ type StorePrepKit {
   talkingPoints: String!
   targetMsrp: String
   shopperFaqs: [StorePrepKitFaq!]!
+  storePlaybook: StorePlaybook
 }
 
 type StorePrepKitFaq {
