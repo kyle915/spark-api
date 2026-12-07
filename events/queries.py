@@ -1503,12 +1503,22 @@ class RequestQueriesService(_StaffOnlyCrossTenantMixin, BaseEventQueriesService)
         """Full queryset for /request/view — every prefetch the detail page
         needs, including the per-event recaps + custom recaps the Field
         Reports panel renders. Unchanged from the original behavior."""
+        from django.db.models import Prefetch
+
         return self._base_queryset().prefetch_related(
             "requests_stores_manager",
             "request_product__product",
-            "co_brands",
-            "co_brands__tenant",
-            "co_brands__products",
+            Prefetch(
+                "co_brands",
+                queryset=models.RequestCoBrand.objects.select_related("tenant")
+                .prefetch_related(
+                    Prefetch(
+                        "products",
+                        queryset=models.Product.objects.select_related("product_type"),
+                    )
+                )
+                .order_by("tenant__name", "id"),
+            ),
             "event_set",
             "event_set__tenant",
             "event_set__timezone",
@@ -1548,9 +1558,17 @@ class RequestQueriesService(_StaffOnlyCrossTenantMixin, BaseEventQueriesService)
 
         return self._base_queryset().prefetch_related(
             "request_product__product",
-            "co_brands",
-            "co_brands__tenant",
-            "co_brands__products",
+            Prefetch(
+                "co_brands",
+                queryset=models.RequestCoBrand.objects.select_related("tenant")
+                .prefetch_related(
+                    Prefetch(
+                        "products",
+                        queryset=models.Product.objects.select_related("product_type"),
+                    )
+                )
+                .order_by("tenant__name", "id"),
+            ),
             "event_set",
             "event_set__timezone",
             # Count-only filed rows: id + event_id is all recapsFiledCount /

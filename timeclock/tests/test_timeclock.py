@@ -59,9 +59,11 @@ def inline_sync():
 
 @pytest.fixture(autouse=True)
 def _clear_rate_limits():
-    cache.clear()
+    from events.checkin_views import reset_checkin_rate_limits
+
+    reset_checkin_rate_limits()
     yield
-    cache.clear()
+    reset_checkin_rate_limits()
 
 
 @pytest.mark.django_db(transaction=True)

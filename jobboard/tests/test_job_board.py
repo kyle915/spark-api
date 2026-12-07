@@ -69,7 +69,9 @@ def _of(sent, cls):
 class TestJobBoard(EventsGraphQLTestCase):
     @pytest.fixture(autouse=True)
     def setup(self, db):
-        cache.clear()
+        from events.checkin_views import reset_checkin_rate_limits
+
+        reset_checkin_rate_limits()
         self.roles = self.setup_default_roles()
         self.sys = self.get_system_user()
         self.tenant = self.create_tenant(
@@ -544,7 +546,9 @@ class TestJobBoard(EventsGraphQLTestCase):
         assert AmbassadorEvent.objects.filter(event=gig).exists()
 
         self._plan_gig(name="Second Miami gig", address="1 SE 1st Ave, Miami, FL 33131")
-        cache.clear()
+        from events.checkin_views import reset_checkin_rate_limits
+
+        reset_checkin_rate_limits()
         res = self._identify(
             firstName="Jordan Cruz",
             phone="(305) 555-0111",
@@ -840,7 +844,9 @@ class TestJobBoard(EventsGraphQLTestCase):
         assert shift["releaseUrl"] in booked_mail.render_template()
 
         # Partial phone/email collision ("already") must NOT leak shift address to a stranger.
-        cache.clear()
+        from events.checkin_views import reset_checkin_rate_limits
+
+        reset_checkin_rate_limits()
         collision = self._apply([gig.uuid], name="Stranger", phone="(305) 555-9999", email="jordan@gmail.com")
         assert collision.status_code == 200
         [collided] = collision.json()["results"]
@@ -916,7 +922,9 @@ class TestJobBoard(EventsGraphQLTestCase):
         assert again.status_code == 200
         assert again.json()["status"] == "already_released"
 
-        cache.clear()
+        from events.checkin_views import reset_checkin_rate_limits
+
+        reset_checkin_rate_limits()
         rebook = self._apply([gig.uuid], name="Maya Patel", phone="(305) 555-0188", email="maya@gmail.com")
         assert rebook.status_code == 200
         assert rebook.json()["results"][0]["status"] == "booked"

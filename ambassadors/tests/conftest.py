@@ -17,10 +17,10 @@ from tenants.tests.conftest import *
 def _reset_checkin_rate_limits():
     """Public check-in rate limits key on client IP.
 
-    Django's test client is always 127.0.0.1, and LocMemCache lives for
-    the whole pytest process. Identify is capped at 10 hits / 5 minutes,
-    so extra identify calls in the 3rd-party typed-store tests 429 a
-    later standing-link test that expects 400. Reset every ambassador
-    test so the suite can't trip itself.
+    Django's test client is always 127.0.0.1. Reset both cache and Postgres
+    RateLimitCounter rows before every ambassador test so the suite can't trip
+    itself across sequential tests.
     """
-    cache.clear()
+    from events.checkin_views import reset_checkin_rate_limits
+
+    reset_checkin_rate_limits()

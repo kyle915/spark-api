@@ -1754,6 +1754,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                             raise GraphQLError("Invalid product or type of good ID")
 
                 if self.input.files is not None:
+                    created_thumb_blobs: list[str] = []
                     for file_input in self.input.files:
                         file_url = file_input.file
                         blob_name = extract_blob_name_from_url(file_url)
@@ -1803,9 +1804,11 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                         if heic_conversion.is_heic_blob(blob_name):
                             heic_conversion.schedule_jpg_sibling_blob(blob_name)
                         else:
-                            from utils.thumb_views import schedule_photo_thumbs
+                            created_thumb_blobs.append(blob_name)
+                    if created_thumb_blobs:
+                        from utils.thumb_views import schedule_photo_thumbs
 
-                            schedule_photo_thumbs([blob_name])
+                        schedule_photo_thumbs(created_thumb_blobs)
                 if caller_ambassador is not None:
                     _assert_ba_recap_has_receipt(custom_recap, event)
                 return custom_recap
@@ -2364,6 +2367,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                                 id__in=[file.id for file in files_to_delete]
                             ).delete()
 
+                        mobile_thumb_blobs: list[str] = []
                         for file_input in files_to_add:
                             file_url = file_input.file
                             blob_name = extract_blob_name_from_url(file_url)
@@ -2410,9 +2414,11 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                             if heic_conversion.is_heic_blob(blob_name):
                                 heic_conversion.schedule_jpg_sibling_blob(blob_name)
                             else:
-                                from utils.thumb_views import schedule_photo_thumbs
+                                mobile_thumb_blobs.append(blob_name)
+                        if mobile_thumb_blobs:
+                            from utils.thumb_views import schedule_photo_thumbs
 
-                                schedule_photo_thumbs([blob_name])
+                            schedule_photo_thumbs(mobile_thumb_blobs)
                     else:
                         blob_to_file = {
                             extract_blob_name_from_url(str(file.url)): file
@@ -2421,6 +2427,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                         }
 
                         final_files: list[models.CustomRecapFile] = []
+                        updated_thumb_blobs: list[str] = []
                         for file_input in self.input.files:
                             file_url = file_input.file
                             blob_name = extract_blob_name_from_url(file_url)
@@ -2532,10 +2539,12 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                             if heic_conversion.is_heic_blob(blob_name):
                                 heic_conversion.schedule_jpg_sibling_blob(blob_name)
                             else:
-                                from utils.thumb_views import schedule_photo_thumbs
-
-                                schedule_photo_thumbs([blob_name])
+                                updated_thumb_blobs.append(blob_name)
                             final_files.append(custom_recap_file)
+                        if updated_thumb_blobs:
+                            from utils.thumb_views import schedule_photo_thumbs
+
+                            schedule_photo_thumbs(updated_thumb_blobs)
 
                         removed_files = list(blob_to_file.values())
                         if removed_files:

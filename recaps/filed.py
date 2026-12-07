@@ -48,18 +48,45 @@ def custom_filed_q() -> Q:
 
 
 def has_filed_recap(*, ambassador_id: int, event_id: int) -> bool:
+    uuid_str, _kind = latest_filed_recap_ref(
+        ambassador_id=ambassador_id, event_id=event_id
+    )
+    return uuid_str is not None
+
+
+def latest_filed_recap_ref(
+    *, ambassador_id: int, event_id: int
+) -> tuple[str | None, str | None]:
+    """Return ``(recap_uuid, kind)`` for the newest filed recap, or ``(None, None)``.
+
+    Checks CustomRecap first (current check-in flow) then legacy Recap, matching
+    ``has_filed_recap`` semantics while allowing walk-up queues to deep-link
+    directly to the filed recap.
+    """
     from recaps.models import CustomRecap, Recap
 
-    return (
+    custom_uuid = (
         CustomRecap.objects.filter(
             event_id=event_id, ambassador_id=ambassador_id
         )
         .filter(custom_filed_q())
-        .exists()
-        or Recap.objects.filter(event_id=event_id, ambassador_id=ambassador_id)
-        .filter(legacy_filed_q())
-        .exists()
+        .order_by("-id")
+        .values_list("uuid", flat=True)
+        .first()
     )
+    if custom_uuid is not None:
+        return str(custom_uuid), "custom"
+
+    legacy_uuid = (
+        Recap.objects.filter(event_id=event_id, ambassador_id=ambassador_id)
+        .filter(legacy_filed_q())
+        .order_by("-id")
+        .values_list("uuid", flat=True)
+        .first()
+    )
+    if legacy_uuid is not None:
+        return str(legacy_uuid), "legacy"
+    return None, None
 
 
 def events_missing_filed_recap(qs: QuerySet) -> QuerySet:

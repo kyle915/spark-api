@@ -413,3 +413,97 @@ async def refresh_weekly_summary_view(request: HttpRequest) -> HttpResponse:
             "refreshed": (res or {}).get("refreshed", 0),
         }
     )
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def sheets_mirror_request_view(request: HttpRequest) -> HttpResponse:
+    """POST `/api/tasks/sheets-mirror-request`.
+
+    Body JSON: ``{"request_id": int}``. Mirrors one Request row to its tenant's
+    linked Google Sheet off live Cloud Run request workers. Always returns HTTP
+    200 after attempting (``upsert_request_row`` already retries transient 429/5xx
+    errors 3x and records sync status on the tenant; misconfigured sheets should
+    not trigger Cloud Tasks retry storms).
+    """
+    if not _secret_ok(request):
+        return HttpResponseForbidden("Forbidden")
+
+    from utils.sheets_mirror import mirror_request_by_id
+
+    try:
+        body = json.loads((request.body or b"").decode("utf-8") or "{}")
+    except (ValueError, UnicodeDecodeError):
+        logger.warning("sheets-mirror-request: could not parse request body.")
+        return JsonResponse({"ok": False, "error": "bad-json"}, status=200)
+
+    request_id = body.get("request_id") if isinstance(body, dict) else None
+    if not isinstance(request_id, int) or isinstance(request_id, bool):
+        return JsonResponse({"ok": False, "error": "bad-payload"}, status=200)
+
+    try:
+        ok = mirror_request_by_id(request_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("sheets-mirror-request failed request_id=%s", request_id)
+        return JsonResponse({"ok": False}, status=200)
+
+    return JsonResponse({"ok": bool(ok), "request_id": request_id})
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def generate_thumbs_view(request: HttpRequest) -> HttpResponse:
+    """POST `/api/tasks/generate-thumbs`.
+
+    Body JSON: ``{"blobs": [str, ...], "widths"?: [400, 800], "prefer_webp"?: bool}``.
+    Runs Pillow EXIF-aware thumbnail generation off live HTTP workers. Always
+    returns HTTP 200 after attempting so a corrupt blob never retry-storms.
+    """
+    if not _secret_ok(request):
+        return HttpResponseForbidden("Forbidden")
+
+    from utils.thumb_views import ALLOWED_WIDTHS, ensure_photo_thumbs
+
+    try:
+        body = json.loads((request.body or b"").decode("utf-8") or "{}")
+    except (ValueError, UnicodeDecodeError):
+        logger.warning("generate-thumbs: could not parse request body.")
+        return JsonResponse({"ok": False, "error": "bad-json"}, status=200)
+
+    if not isinstance(body, dict):
+        return JsonResponse({"ok": False, "error": "bad-payload"}, status=200)
+
+    raw_blobs = body.get("blobs")
+    if isinstance(raw_blobs, str):
+        raw_blobs = [raw_blobs]
+    if not isinstance(raw_blobs, list):
+        single = body.get("blob")
+        raw_blobs = [single] if isinstance(single, str) else []
+
+    blobs = [
+        b.strip()
+        for b in raw_blobs
+        if isinstance(b, str) and b.strip()
+    ][:50]
+    if not blobs:
+        return JsonResponse({"ok": True, "generated": 0})
+
+    raw_widths = body.get("widths")
+    if isinstance(raw_widths, list):
+        widths = tuple(
+            w for w in raw_widths if isinstance(w, int) and w in ALLOWED_WIDTHS
+        ) or ALLOWED_WIDTHS
+    else:
+        widths = ALLOWED_WIDTHS
+
+    prefer_webp = bool(body.get("prefer_webp", True))
+
+    generated = 0
+    for blob in dict.fromkeys(blobs):
+        try:
+            written = ensure_photo_thumbs(blob, widths=widths, prefer_webp=prefer_webp)
+            generated += len(written)
+        except Exception:  # noqa: BLE001
+            logger.warning("generate-thumbs failed for blob=%r", blob, exc_info=True)
+
+    return JsonResponse({"ok": True, "blobs": len(blobs), "generated": generated})

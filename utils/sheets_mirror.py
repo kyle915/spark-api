@@ -1412,6 +1412,88 @@ def bulk_sync_requests(requests) -> tuple[int, str | None]:
     return written, error
 
 
+def mirror_request_by_id(request_id: int) -> bool:
+    """Reload one Request with mirror relations and upsert its Sheet row.
+
+    Used by the Cloud Tasks worker (`/api/tasks/sheets-mirror-request`) and
+    thread fallbacks so live HTTP/GraphQL workers never wait on the 120s
+    Google Sheets socket timeout.
+    """
+    from events.models import Request
+
+    req = (
+        Request.objects.select_related(
+            "tenant",
+            "timezone",
+            "status",
+            "request_type",
+            "retailer__location__state",
+            "distributor__location__state",
+            "state",
+            "rmm_asigned",
+        )
+        .prefetch_related("request_product__product")
+        .filter(id=request_id)
+        .first()
+    )
+    if req is None:
+        return False
+    return upsert_request_row(req)
+
+
+def schedule_request_sheet_mirror(request_or_id) -> bool:
+    """Offload a single Request sheet mirror onto Cloud Tasks after DB commit.
+
+    - In production (Cloud Tasks configured): registers a ``transaction.on_commit``
+      callback that posts ``{"request_id": id}`` to
+      ``/api/tasks/sheets-mirror-request``, falling back to a daemon thread if
+      the Cloud Tasks API itself fails. Keeps live request workers off Google
+      Sheets' 120s timeout completely.
+    - In dev/tests (Cloud Tasks unset): runs ``upsert_request_row`` inline so
+      local development and unit-test mocks retain synchronous semantics.
+    """
+    from django.db import transaction
+
+    from utils import cloud_tasks
+    from utils.outbound import block_if_suppressed
+
+    if isinstance(request_or_id, int):
+        request_id = request_or_id
+        req_obj = None
+    else:
+        request_id = getattr(request_or_id, "id", None)
+        req_obj = request_or_id
+
+    if not request_id:
+        return False
+    if block_if_suppressed("sheets mirror", request_id):
+        return False
+    if sheet_mirror_suppressed():
+        return False
+
+    # Fast-path skip before scheduling any Cloud Task when the tenant has no
+    # linked sheet configured.
+    if req_obj is not None:
+        tenant = getattr(req_obj, "tenant", None)
+        if tenant is not None and not getattr(tenant, "linked_sheet_url", None):
+            return False
+
+    if not cloud_tasks._is_enabled():
+        if req_obj is not None:
+            return upsert_request_row(req_obj)
+        return mirror_request_by_id(request_id)
+
+    def _dispatch() -> None:
+        cloud_tasks.enqueue_or_background(
+            "/api/tasks/sheets-mirror-request",
+            {"request_id": int(request_id)},
+            fallback=lambda: mirror_request_by_id(int(request_id)),
+        )
+
+    transaction.on_commit(_dispatch)
+    return True
+
+
 def upsert_many(requests: Iterable) -> int:
     """Per-row variant, kept for compatibility. Prefer bulk_sync_requests
     for backfills — it batches to respect the Sheets API quota."""

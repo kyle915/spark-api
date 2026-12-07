@@ -118,8 +118,8 @@ def public_program_inquiry_view(request: HttpRequest, token: str) -> JsonRespons
         return JsonResponse(_NOT_AVAILABLE, status=404)
 
     ip = client_ip(request)
-    ip_lim = hit(f"program_inquiry_ip:{ip}", limit=10, window_s=3600)
-    tok_lim = hit(f"program_inquiry_tok:{tenant.id}", limit=20, window_s=3600)
+    ip_lim = hit(f"program_inquiry_ip:{ip}", limit=10, window_seconds=3600)
+    tok_lim = hit(f"program_inquiry_tok:{tenant.id}", limit=20, window_seconds=3600)
     if not ip_lim.allowed or not tok_lim.allowed:
         return JsonResponse(
             {

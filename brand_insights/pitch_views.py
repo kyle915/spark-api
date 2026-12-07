@@ -280,8 +280,8 @@ def public_pitch_inquiry_view(request: HttpRequest, token: str) -> JsonResponse:
             status,
         )
     ip = client_ip(request)
-    ip_lim = hit(f"pitch_inquiry_ip:{ip}", limit=10, window_s=3600)
-    tok_lim = hit(f"pitch_inquiry_tok:{token[:24]}", limit=20, window_s=3600)
+    ip_lim = hit(f"pitch_inquiry_ip:{ip}", limit=10, window_seconds=3600)
+    tok_lim = hit(f"pitch_inquiry_tok:{token[:24]}", limit=20, window_seconds=3600)
     if not ip_lim.allowed or not tok_lim.allowed:
         return _json_error(
             "rate_limited",

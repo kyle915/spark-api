@@ -193,21 +193,29 @@ def _client_ip(request: HttpRequest) -> str:
 def _over_limit(scope: str, ident: str, *, limit: int, window: int) -> bool:
     """True if (scope, ident) has exceeded `limit` hits in the last `window`s.
 
-    Uses the default cache (LocMemCache in prod — per-instance), so this is a
-    speed bump against a single-source flood layered on top of the
-    pending-review gate + code expiry, not a hard global quota. Cache trouble
-    never blocks a legitimate check-in (fails open)."""
+    Backed by Postgres ``utils.abuse.limiter.hit`` so limits hold evenly across
+    every Cloud Run instance (shared by check-in, job board, and timeclock
+    public views). Fails open on DB errors so an infrastructure hiccup never
+    blocks a legitimate BA check-in."""
+    from utils.abuse.limiter import hit
+
     key = f"checkin:rl:{scope}:{ident}"
     try:
-        cache.add(key, 0, timeout=window)
-        count = cache.incr(key)
-    except ValueError:
-        # Key expired between add and incr — start a fresh window.
-        cache.set(key, 1, timeout=window)
-        count = 1
-    except Exception:  # noqa: BLE001 — never block on cache failure
+        res = hit(key, limit, window)
+    except Exception:  # noqa: BLE001 — never block on limiter failure
         return False
-    return count > limit
+    return not res.allowed
+
+
+def reset_checkin_rate_limits() -> None:
+    """Reset public check-in / jobboard / timeclock rate-limit state in tests."""
+    cache.clear()
+    try:
+        from utils.abuse.models import RateLimitCounter
+
+        RateLimitCounter.objects.filter(key__startswith="checkin:rl:").delete()
+    except Exception:  # noqa: BLE001 — non-DB unit test or rolled-back tx
+        pass
 
 
 def _rate_limited() -> JsonResponse:

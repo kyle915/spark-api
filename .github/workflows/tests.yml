@@ -46,6 +46,44 @@ jobs:
         run: uv run ruff check --select F601,F811,F821
       - name: Check for missing Django migrations
         run: uv run python manage.py makemigrations --check --dry-run
+      - name: Check GraphQL schema drift (schema_clients.graphql)
+        env:
+          DJANGO_SETTINGS_MODULE: config.settings
+        run: |
+          uv run python - <<'PY'
+          import difflib
+          import pathlib
+          import sys
+          import django
+
+          django.setup()
+          from config.schema_client import schema_clients
+
+          expected = schema_clients.as_str() + "\n"
+          committed = pathlib.Path("schema_clients.graphql").read_text(encoding="utf-8")
+          if expected != committed:
+              diff = list(
+                  difflib.unified_diff(
+                      committed.splitlines(keepends=True),
+                      expected.splitlines(keepends=True),
+                      fromfile="schema_clients.graphql (committed)",
+                      tofile="schema_clients.graphql (live schema)",
+                  )
+              )
+              sys.stderr.write("ERROR: schema_clients.graphql is out of sync with live GraphQL schema!\n")
+              sys.stderr.writelines(diff[:120])
+              if len(diff) > 120:
+                  sys.stderr.write(f"... ({len(diff) - 120} more diff lines)\n")
+              sys.stderr.write(
+                  "\nRe-export schema_clients.graphql and copy it to spark-front-client:\n"
+                  "  DJANGO_SETTINGS_MODULE=config.settings SECRET_KEY=test-secret DEBUG=True "
+                  "DATABASE_URL=sqlite:///:memory: ALLOWED_HOSTS=localhost uv run python -c "
+                  "\"import django; django.setup(); from config.schema_client import schema_clients; "
+                  "open('schema_clients.graphql', 'w').write(schema_clients.as_str() + '\\n')\"\n"
+              )
+              sys.exit(1)
+          print("schema_clients.graphql matches live schema.")
+          PY
       - name: Pyrefly static analysis (advisory summary)
         continue-on-error: true
         run: uv run pyrefly check

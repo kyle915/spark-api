@@ -55,4 +55,14 @@ urlpatterns = [
         views.refresh_weekly_summary_view,
         name="tasks.refresh_weekly_summary",
     ),
+    path(
+        "sheets-mirror-request",
+        views.sheets_mirror_request_view,
+        name="tasks.sheets_mirror_request",
+    ),
+    path(
+        "generate-thumbs",
+        views.generate_thumbs_view,
+        name="tasks.generate_thumbs",
+    ),
 ]

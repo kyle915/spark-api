@@ -405,8 +405,17 @@ def mirror_request_to_sheets(sender, instance: Request, created: bool, **kwargs)
     if block_if_suppressed("sheets mirror", instance.id):
         return
     try:
-        from utils.sheets_mirror import sheet_mirror_suppressed, upsert_request_row
+        from utils import cloud_tasks
+        from utils.sheets_mirror import (
+            schedule_request_sheet_mirror,
+            sheet_mirror_suppressed,
+            upsert_request_row,
+        )
+
         if sheet_mirror_suppressed():
+            return
+        if cloud_tasks._is_enabled():
+            schedule_request_sheet_mirror(instance)
             return
         try:
             queues.default.add(upsert_request_row, instance)

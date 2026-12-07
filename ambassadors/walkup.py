@@ -350,6 +350,8 @@ class WalkupShiftType:
     clock_out_at: str | None = None
     distance_from_venue_mi: float | None = None
     has_recap: bool = False
+    recap_uuid: str | None = None
+    recap_kind: str | None = None
     created_at: str | None = None
     # Set when the BA switched their program on the check-in page
     # ("Wrong program? Change it") — the latest switch only.
@@ -461,14 +463,19 @@ def _build_walkup_row(amb_event) -> WalkupShiftType:
         except (IndexError, TypeError):
             dist = None
     has_recap = False
+    recap_uuid: str | None = None
+    recap_kind: str | None = None
     try:
-        from recaps.filed import has_filed_recap
+        from recaps.filed import latest_filed_recap_ref
 
-        has_recap = has_filed_recap(
+        recap_uuid, recap_kind = latest_filed_recap_ref(
             ambassador_id=amb.id, event_id=event.id
         )
+        has_recap = recap_uuid is not None
     except Exception:  # noqa: BLE001 — recap presence is decorative
         has_recap = False
+        recap_uuid = None
+        recap_kind = None
     change = None
     try:
         from ambassadors.program_change import latest_program_change
@@ -518,6 +525,8 @@ def _build_walkup_row(amb_event) -> WalkupShiftType:
         clock_out_at=clock_out.clock_time.isoformat() if clock_out else None,
         distance_from_venue_mi=dist,
         has_recap=has_recap,
+        recap_uuid=recap_uuid,
+        recap_kind=recap_kind,
         created_at=amb_event.created_at.isoformat() if amb_event.created_at else None,
     )
 

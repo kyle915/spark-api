@@ -205,6 +205,40 @@ def _resolve_thumb_blob(blob: str, width: int, *, prefer_webp: bool = True):
         if blob_exists(thumb_blob):
             return thumb_blob
 
+        # In production (Cloud Tasks configured), never block a live Cloud Run
+        # GET worker downloading up to 40 MB + running Pillow resize inline.
+        # Enqueue one deduplicated background thumbnail task and immediately
+        # redirect to an existing legacy JPEG thumb (if any) or the original.
+        from utils import cloud_tasks
+
+        if cloud_tasks._is_enabled():
+            try:
+                from django.core.cache import cache
+
+                enq_key = f"thumb:enq:{int(prefer_webp)}:{blob}"
+                if cache.add(enq_key, 1, timeout=120):
+                    cloud_tasks.enqueue(
+                        "/api/tasks/generate-thumbs",
+                        {
+                            "blobs": [blob],
+                            "widths": list(ALLOWED_WIDTHS),
+                            "prefer_webp": prefer_webp,
+                        },
+                    )
+            except Exception:  # noqa: BLE001 — best-effort enqueue
+                logger.warning(
+                    "Thumb Cloud Task enqueue failed for blob=%r",
+                    blob,
+                    exc_info=True,
+                )
+            if prefer_webp:
+                try:
+                    if blob_exists(jpg_thumb):
+                        return jpg_thumb
+                except Exception:  # noqa: BLE001
+                    pass
+            return blob
+
         data = download_blob_bytes(blob)
         if data is None or len(data) > _MAX_ORIGINAL_BYTES:
             if prefer_webp and blob_exists(jpg_thumb):
@@ -269,8 +303,10 @@ def materialize_thumbs_from_bytes(
     blob: str,
     data: bytes,
     widths: tuple[int, ...] = ALLOWED_WIDTHS,
+    *,
+    prefer_webp: bool = True,
 ) -> list[str]:
-    """Decode ``data`` once and upload resized WebP thumbs for all ``widths``.
+    """Decode ``data`` once and upload resized WebP (or JPEG) thumbs for all ``widths``.
 
     Used both by background upload pre-warming and single-width thumb creation
     so both ``w400`` and ``w800`` exist in GCS before any gallery opens.
@@ -291,11 +327,16 @@ def materialize_thumbs_from_bytes(
         for width in widths:
             if img.width <= width:
                 continue
-            thumb_blob = _thumb_blob_name(blob, width, ext="webp")
             ratio = width / float(img.width)
             resized = img.resize((width, max(1, int(img.height * ratio))))
-            encoded = _encode_webp(resized)
-            _upload_thumb_bytes(thumb_blob, encoded, "image/webp")
+            if prefer_webp:
+                thumb_blob = _thumb_blob_name(blob, width, ext="webp")
+                encoded = _encode_webp(resized)
+                _upload_thumb_bytes(thumb_blob, encoded, "image/webp")
+            else:
+                thumb_blob = _jpg_thumb_blob_name(blob, width)
+                encoded = _encode_jpeg(resized)
+                _upload_thumb_bytes(thumb_blob, encoded, "image/jpeg")
             written.append(thumb_blob)
         return written
     except Exception:  # noqa: BLE001
@@ -306,35 +347,68 @@ def materialize_thumbs_from_bytes(
 def ensure_photo_thumbs(
     blob: str,
     widths: tuple[int, ...] = ALLOWED_WIDTHS,
+    *,
+    prefer_webp: bool = True,
 ) -> list[str]:
-    """Ensure ``thumbs/w{w}/{blob}.webp`` exist in GCS for a renderable image blob."""
+    """Ensure ``thumbs/w{w}/{blob}.{webp|jpg}`` exist in GCS for a renderable image blob."""
     clean = (blob or "").split("?", 1)[0].lstrip("/")
     if not clean or clean.startswith("thumbs/") or is_heic_blob(clean) or _is_non_image_blob(clean):
         return []
     try:
         missing = [
-            w for w in widths if not blob_exists(_thumb_blob_name(clean, w, ext="webp"))
+            w
+            for w in widths
+            if not blob_exists(
+                _thumb_blob_name(clean, w, ext="webp")
+                if prefer_webp
+                else _jpg_thumb_blob_name(clean, w)
+            )
         ]
         if not missing:
             return []
         data = download_blob_bytes(clean)
         if not data:
             return []
-        return materialize_thumbs_from_bytes(clean, data, tuple(missing))
+        return materialize_thumbs_from_bytes(
+            clean, data, tuple(missing), prefer_webp=prefer_webp
+        )
     except Exception:  # noqa: BLE001
         logger.warning("ensure_photo_thumbs failed for blob=%r", clean, exc_info=True)
         return []
 
 
+def _dispatch_photo_thumbs(candidates: list[str]) -> None:
+    """Enqueue thumbnail pre-warming via Cloud Tasks, falling back to a daemon thread."""
+    import threading
+
+    from utils import cloud_tasks
+
+    unique_blobs = list(dict.fromkeys(candidates))
+    if not unique_blobs:
+        return
+    if cloud_tasks.enqueue(
+        "/api/tasks/generate-thumbs",
+        {"blobs": unique_blobs, "widths": list(ALLOWED_WIDTHS), "prefer_webp": True},
+    ):
+        return
+
+    def _worker() -> None:
+        for item in unique_blobs:
+            ensure_photo_thumbs(item)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 def schedule_photo_thumbs(blobs: list[str] | tuple[str, ...]) -> None:
     """Pre-warm w400 + w800 GCS thumbnails after DB commit in production.
 
-    Pure GCS + Pillow work (no ORM touches), so a background daemon thread is
-    completely thread-safe and keeps recap submit latency at 0ms. Skips when no
-    GCS bucket is configured or under pytest so unit tests never spawn threads.
+    Enqueues a single batched Cloud Task (`/api/tasks/generate-thumbs`) on
+    commit when Cloud Tasks is configured (so Cloud Run request workers don't
+    run throttled daemon threads), falling back to a daemon thread in dev.
+    Skips when no GCS bucket is configured or under pytest so unit tests never
+    spawn background threads.
     """
     import sys
-    import threading
     from django.conf import settings
     from django.db import transaction
 
@@ -348,14 +422,7 @@ def schedule_photo_thumbs(blobs: list[str] | tuple[str, ...]) -> None:
     if not candidates:
         return
 
-    def _run() -> None:
-        def _worker() -> None:
-            for item in dict.fromkeys(candidates):
-                ensure_photo_thumbs(item)
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    transaction.on_commit(_run)
+    transaction.on_commit(lambda: _dispatch_photo_thumbs(candidates))
 
 
 def parse_width(raw) -> int:

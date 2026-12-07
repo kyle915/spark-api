@@ -1010,7 +1010,7 @@ class EventMutations:
             # Best-effort: a routing miss must never fail event creation.
             try:
                 from events.routing import route_request_sync
-                from utils.sheets_mirror import upsert_request_row
+                from utils.sheets_mirror import schedule_request_sheet_mirror
 
                 _assigned, _state_code, _routed = await sync_to_async(
                     route_request_sync
@@ -1030,7 +1030,7 @@ class EventMutations:
                         "rmm_asigned",
                     ).get
                 )(id=request.id)
-                await sync_to_async(upsert_request_row)(request)
+                await sync_to_async(schedule_request_sheet_mirror)(request)
             except Exception:
                 logger.warning(
                     "internal RMM routing failed for request=%s",
@@ -3124,9 +3124,9 @@ async def _stamp_external_request_state(
                 "state", "rmm_asigned",
             ).get
         )(id=request.id)
-        from utils.sheets_mirror import upsert_request_row
+        from utils.sheets_mirror import schedule_request_sheet_mirror
 
-        await sync_to_async(upsert_request_row)(request)
+        await sync_to_async(schedule_request_sheet_mirror)(request)
     except Exception:
         logger.warning(
             "external-form state stamp failed for request=%s",

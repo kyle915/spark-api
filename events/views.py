@@ -281,9 +281,14 @@ def _do_approve(request_obj: models.Request, recipient_email: str) -> None:
 
     # The post_save mirror swallows its own failures, and once an RMM hand-types
     # a missing row `reconcile_tracker_rows` treats it as a twin and never writes
-    # Spark's row — so retry here and log a miss.
+    # Spark's row — so schedule/retry here and log a miss.
     try:
-        if not upsert_request_row(request_obj):
+        from utils import cloud_tasks
+        from utils.sheets_mirror import schedule_request_sheet_mirror
+
+        if cloud_tasks._is_enabled():
+            schedule_request_sheet_mirror(request_obj)
+        elif not upsert_request_row(request_obj):
             logger.warning(
                 "public_approval: tracker mirror did not write request_id=%s "
                 "— reconcile_tracker_rows will retry",

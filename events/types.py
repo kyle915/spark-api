@@ -626,15 +626,7 @@ class Request(Node):
     async def product_names(self) -> List[str]:
         """Distinct product names for Master Tracker SKU cell (no nested products)."""
 
-        def _go() -> list[str]:
-            cached = getattr(self, "_prefetched_objects_cache", {}).get(
-                "request_product"
-            )
-            rows = (
-                list(cached)
-                if cached is not None
-                else list(self.request_product.select_related("product").all())
-            )
+        def _collect(rows) -> list[str]:
             names: list[str] = []
             seen: set[str] = set()
             for item in rows:
@@ -649,11 +641,24 @@ class Request(Node):
                     names.append(line)
             return names
 
+        prefetch = getattr(self, "_prefetched_objects_cache", {}) or {}
+        if "request_product" in prefetch and "co_brands" in prefetch:
+            return _collect(prefetch["request_product"])
+
+        def _go() -> list[str]:
+            cached = prefetch.get("request_product")
+            rows = (
+                list(cached)
+                if cached is not None
+                else list(self.request_product.select_related("product").all())
+            )
+            return _collect(rows)
+
         return await sync_to_async(_go)()
 
     @strawberry.field(description="Other brands sampled on a multi-brand activation.")
     async def co_brands(self) -> List["RequestCoBrandType"]:
-        def _go() -> list[RequestCoBrandType]:
+        def _collect() -> list[RequestCoBrandType]:
             return [
                 RequestCoBrandType(
                     tenant_pk=row.tenant_id,
@@ -663,7 +668,11 @@ class Request(Node):
                 for row in co_brand_rows(self)
             ]
 
-        return await sync_to_async(_go)()
+        prefetch = getattr(self, "_prefetched_objects_cache", {}) or {}
+        if "co_brands" in prefetch:
+            return _collect()
+
+        return await sync_to_async(_collect)()
 
     @staticmethod
     def _open_shift_rows(self_req) -> list:

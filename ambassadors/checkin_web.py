@@ -2149,6 +2149,7 @@ def submit_checkin_recap(
         # Resolve each distinct category once, not once per photo — a BA files
         # 20 shots across 4 buckets and the resolver hits the DB every call.
         category_cache: dict[str, object] = {}
+        thumb_blobs_to_prewarm: list[str] = []
         for file_input in files or []:
             raw = file_input.get("blobName") or file_input.get("blob_name") or file_input.get("file")
             blob_name = extract_blob_name_from_url(raw)
@@ -2245,9 +2246,12 @@ def submit_checkin_recap(
                 # would block File recap for the whole request.
                 heic_conversion.schedule_jpg_sibling_blob(blob_name)
             else:
-                from utils.thumb_views import schedule_photo_thumbs
+                thumb_blobs_to_prewarm.append(blob_name)
 
-                schedule_photo_thumbs([blob_name])
+        if thumb_blobs_to_prewarm:
+            from utils.thumb_views import schedule_photo_thumbs
+
+            schedule_photo_thumbs(thumb_blobs_to_prewarm)
 
         # A recap with no photo on it is not a filed shift, it's an empty row in
         # the client's report. The page has always refused to submit one; this

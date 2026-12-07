@@ -51,7 +51,9 @@ def test_non_media_is_rejected():
 class TestWalkupCheckinHardeningCompatibility(AmbassadorsGraphQLTestCase):
     @pytest.fixture(autouse=True)
     def setup(self, db, settings):
-        cache.clear()
+        from events.checkin_views import reset_checkin_rate_limits
+
+        reset_checkin_rate_limits()
         settings.ABUSE_GUARDRAILS_ENABLED = True
         settings.ABUSE_HTTP_RATE_LIMIT_ENABLED = True
         settings.ABUSE_TRUSTED_PROXY_COUNT = 1
@@ -76,7 +78,7 @@ class TestWalkupCheckinHardeningCompatibility(AmbassadorsGraphQLTestCase):
         self.token = make_checkin_session_token(self.event.id, self.ba.id)
         self.client = DjangoClient()
         yield
-        cache.clear()
+        reset_checkin_rate_limits()
 
     def test_upload_url_burst_over_120_rpm_and_photo_voice_unaffected_by_15mb_cap(self):
         upload_url = reverse("events.public_checkin_upload_url", kwargs={"code": self.event.walkup_code})
