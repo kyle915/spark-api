@@ -55,10 +55,38 @@ def history_turns() -> int:
     return int(_get("BRAND_CHAT_HISTORY_TURNS", 6))
 
 
-def input_price_per_million_usd() -> float:
-    """Estimate only: set to the configured model's input price."""
-    return float(_get("BRAND_CHAT_INPUT_PRICE_PER_M_USD", 1.25))
+def _model_default_prices(model: str = "") -> tuple[float, float, float]:
+    """(input, cached_input, output) USD per 1M tokens for known Spark models."""
+    m = (model or "").strip().lower()
+    if m.startswith("gpt-6.2"):
+        return (2.00, 0.20, 12.00)
+    if m.startswith("gpt-6.1") or m.startswith("gpt-5"):
+        return (1.25, 0.125, 10.00)
+    if m.startswith("gpt-4o-mini"):
+        return (0.15, 0.075, 0.60)
+    if m.startswith("gpt-4o"):
+        return (2.50, 1.25, 10.00)
+    return (1.25, 0.125, 10.00)
 
 
-def output_price_per_million_usd() -> float:
-    return float(_get("BRAND_CHAT_OUTPUT_PRICE_PER_M_USD", 10.0))
+def input_price_per_million_usd(model: str = "") -> float:
+    """Estimate only: env override if set, else model-aware default."""
+    override = getattr(settings, "BRAND_CHAT_INPUT_PRICE_PER_M_USD", None)
+    if override not in (None, ""):
+        return float(override)
+    return _model_default_prices(model)[0]
+
+
+def cached_input_price_per_million_usd(model: str = "") -> float:
+    """Discounted prompt-cache input price per 1M tokens."""
+    override = getattr(settings, "BRAND_CHAT_CACHED_INPUT_PRICE_PER_M_USD", None)
+    if override not in (None, ""):
+        return float(override)
+    return _model_default_prices(model)[1]
+
+
+def output_price_per_million_usd(model: str = "") -> float:
+    override = getattr(settings, "BRAND_CHAT_OUTPUT_PRICE_PER_M_USD", None)
+    if override not in (None, ""):
+        return float(override)
+    return _model_default_prices(model)[2]

@@ -695,8 +695,10 @@ def score_recap(recap, budget: RunBudget, counts: dict, state: dict) -> bool:
                     content_type="image/jpeg",
                     schema=shared_vision.schema_for(catalog),
                     max_tokens=500,
-                    # A fixed, short judgement: the smaller, cheaper model.
+                    # A fixed, short judgement: low detail + flex tier for bulk scoring.
                     small=True,
+                    detail="low",
+                    service_tier="flex",
                 )
             except AiUnavailable as exc:
                 raise _StopRun("ai_unavailable") from exc

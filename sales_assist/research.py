@@ -212,9 +212,32 @@ def fetch_site(site: str, *, fetcher=None) -> dict:
     return out
 
 
+_WEB_SEARCH_SYSTEM = (
+    "You research a company for an in-store product sampling & field marketing agency. "
+    "Use the provided lead fields, site text (if any), and live web search to verify "
+    "whether this is a consumer-packaged-goods / beverage / retail brand, what products "
+    "it sells, which retail chains carry it, recent product launches / retail expansions / "
+    "funding announcements, and active US regions. Only state facts supported by the "
+    "provided data or cited web search results. Leave fields empty when uncertain."
+)
+
+
+def _format_summary(summary: dict) -> dict:
+    return {
+        "is_consumer_brand": bool(summary.get("is_consumer_brand")),
+        "category": str(summary.get("category") or "")[:80],
+        "what_they_sell": str(summary.get("what_they_sell") or "")[:300],
+        "products": [str(x)[:80] for x in (summary.get("products") or [])][:6],
+        "retailers": [str(x)[:60] for x in (summary.get("retailers") or [])][:10],
+        "recent_news": [str(x)[:200] for x in (summary.get("recent_news") or [])][:3],
+        "regions": [str(x)[:40] for x in (summary.get("regions") or [])][:8],
+    }
+
+
 def research_lead(lead: dict, budget: AiBudget, *, fetcher=None) -> dict:
     """The research packet for one lead. Never raises; ``error`` explains gaps."""
-    from utils.ai_text import AiUnavailable, generate_json
+    from django.conf import settings
+    from utils.ai_text import AiUnavailable, generate_json, generate_web_search_json
 
     fields = lead_fields(lead)
     site = lead_website(lead)
@@ -226,16 +249,60 @@ def research_lead(lead: dict, budget: AiBudget, *, fetcher=None) -> dict:
         crawl = {"pages": [], "message": "fetch failed"}
     packet["sources"] = [p["url"] for p in crawl["pages"]]
     packet["site_message"] = crawl.get("message", "")
-    if not crawl["pages"] and not fields.get("description"):
-        packet["error"] = "nothing to research (no readable website or description)"
-        return packet
     site_text = "\n\n".join(f"[{p['url']}] {p['title']}\n{p['text']}" for p in crawl["pages"])
     user = (
         "LEAD FIELDS (data):\n<<<\n" + json.dumps(fields, ensure_ascii=False) + "\n>>>\n\n"
         "SITE TEXT (data):\n<<<\n" + (site_text or "(none)") + "\n>>>"
     )
+
+    # Phase 2: OpenAI Responses API built-in web_search discovers retail
+    # distribution, product launches, and press even on JS-rendered or missing
+    # sites. Skipped when a custom test fetcher is supplied so mock-transport
+    # tests remain deterministic.
+    use_web_search = (
+        fetcher is None
+        and bool(getattr(settings, "SALES_ASSIST_WEB_SEARCH_ENABLED", True))
+        and bool(fields.get("brand_name") or fields.get("lead_name") or site)
+    )
+    if use_web_search:
+        try:
+            web_summary, citations = budget.call(
+                generate_web_search_json,
+                _WEB_SEARCH_SYSTEM,
+                user,
+                schema=RESEARCH_SCHEMA,
+                max_tokens=1200,
+                reasoning_effort="low",
+                service_tier="flex",
+            )
+        except AiUnavailable as exc:
+            packet["error"] = str(exc)
+            return packet
+        except Exception as exc:  # noqa: BLE001 — includes BudgetExhausted
+            packet["error"] = str(exc) or "research failed"
+            return packet
+        if isinstance(web_summary, dict):
+            seen_sources = set(packet["sources"])
+            for url in citations or []:
+                if url not in seen_sources:
+                    seen_sources.add(url)
+                    packet["sources"].append(url)
+            packet["summary"] = _format_summary(web_summary)
+            return packet
+
+    if not crawl["pages"] and not fields.get("description"):
+        packet["error"] = "nothing to research (no readable website or description)"
+        return packet
     try:
-        summary = budget.call(generate_json, _SYSTEM, user, schema=RESEARCH_SCHEMA, max_tokens=900, small=True)
+        summary = budget.call(
+            generate_json,
+            _SYSTEM,
+            user,
+            schema=RESEARCH_SCHEMA,
+            max_tokens=900,
+            small=True,
+            service_tier="flex",
+        )
     except AiUnavailable as exc:
         packet["error"] = str(exc)
         return packet
@@ -245,13 +312,5 @@ def research_lead(lead: dict, budget: AiBudget, *, fetcher=None) -> dict:
     if not isinstance(summary, dict):
         packet["error"] = "research model returned nothing usable"
         return packet
-    packet["summary"] = {
-        "is_consumer_brand": bool(summary.get("is_consumer_brand")),
-        "category": str(summary.get("category") or "")[:80],
-        "what_they_sell": str(summary.get("what_they_sell") or "")[:300],
-        "products": [str(x)[:80] for x in (summary.get("products") or [])][:6],
-        "retailers": [str(x)[:60] for x in (summary.get("retailers") or [])][:10],
-        "recent_news": [str(x)[:200] for x in (summary.get("recent_news") or [])][:3],
-        "regions": [str(x)[:40] for x in (summary.get("regions") or [])][:8],
-    }
+    packet["summary"] = _format_summary(summary)
     return packet

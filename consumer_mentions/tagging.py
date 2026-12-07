@@ -296,6 +296,7 @@ def _ask(system: str, user: str) -> dict | None:
             schema=TAGS_JSON_SCHEMA,
             small=True,
             max_tokens=4000,
+            service_tier="flex",
             timeout=_MODEL_TIMEOUT_SECONDS,
         )
     except AiUnavailable:

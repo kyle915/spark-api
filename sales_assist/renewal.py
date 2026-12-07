@@ -183,7 +183,14 @@ def narrative(facts: dict, budget: AiBudget) -> tuple[str, str]:
     user = "FACTS:\n" + json.dumps(model_facts, indent=2, ensure_ascii=False)
     for _attempt in range(2):
         try:
-            text = budget.call(generate_summary, _SYSTEM, user, max_tokens=400)
+            text = budget.call(
+                generate_summary,
+                _SYSTEM,
+                user,
+                max_tokens=400,
+                reasoning=True,
+                service_tier="flex",
+            )
         except (AiUnavailable, BudgetExhausted) as exc:
             return "", f"none: {exc}"
         except Exception:  # noqa: BLE001

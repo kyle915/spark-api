@@ -767,6 +767,17 @@ OPENAI_MODEL = env("OPENAI_MODEL", default="gpt-6.1-terra")
 # checks, SKU Scorecard / Shelf & Voice theme clustering) also run on
 # gpt-6.1-terra with reasoning_effort="low" via small=True in utils/ai_text.py.
 OPENAI_MODEL_SMALL = env("OPENAI_MODEL_SMALL", default="gpt-6.1-terra")
+# Higher-reasoning model for multi-step synthesis workloads: Ask Spark,
+# campaign executive summaries / Q&A, and Sales Assist outreach drafts.
+# Falls back to OPENAI_MODEL -> gpt-4o-mini if unavailable on the account.
+OPENAI_MODEL_REASONING = env("OPENAI_MODEL_REASONING", default="gpt-6.2-sol")
+# OpenAI Flex service tier (~50% lower token cost) for non-interactive cron/bulk
+# jobs. Automatically retries without flex if rejected or capacity-constrained.
+OPENAI_FLEX_TIER_ENABLED = env.bool("OPENAI_FLEX_TIER_ENABLED", default=True)
+# OpenAI Responses API built-in web_search for Sales Assist lead research.
+SALES_ASSIST_WEB_SEARCH_ENABLED = env.bool("SALES_ASSIST_WEB_SEARCH_ENABLED", default=True)
+# Hybrid semantic embeddings fallback for BA Product Q&A (cached in Django cache).
+PRODUCT_KNOWLEDGE_HYBRID_EMBEDDINGS = env.bool("PRODUCT_KNOWLEDGE_HYBRID_EMBEDDINGS", default=True)
 # Flagship model override for recap store-name/address normalization
 # (events/recap_store_geocoder.py); empty falls through OPENAI_MODEL ->
 # gpt-5.4 -> gpt-4.1 -> gpt-4o.

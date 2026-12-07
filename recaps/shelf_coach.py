@@ -381,6 +381,7 @@ def coach_shelf_photo(
                 content_type=mime,
                 schema=schema,
                 max_tokens=COACH_MAX_TOKENS,
+                reasoning_effort="low",
                 timeout=COACH_TIMEOUT,
             )
         except AiUnavailable:

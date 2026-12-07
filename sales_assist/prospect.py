@@ -126,7 +126,15 @@ def compose(facts: dict, budget: AiBudget, *, forbidden_names: list[str],
     last = "no draft"
     for _attempt in range(2):
         try:
-            out = budget.call(generate_json, _SYSTEM, user, schema=DRAFT_SCHEMA, max_tokens=1500)
+            out = budget.call(
+                generate_json,
+                _SYSTEM,
+                user,
+                schema=DRAFT_SCHEMA,
+                max_tokens=1500,
+                reasoning=True,
+                service_tier="flex",
+            )
         except (AiUnavailable, BudgetExhausted) as exc:
             return None, str(exc)
         except Exception:  # noqa: BLE001

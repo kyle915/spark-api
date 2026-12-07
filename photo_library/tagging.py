@@ -399,6 +399,8 @@ def tag_photo(recap_file, *, budget: Budget, report: dict, state: dict, dry_run:
             schema=schema_for(catalog),
             max_tokens=500,
             small=True,
+            detail="low",
+            service_tier="flex",
         )
     except AiUnavailable as exc:
         raise _Stop("ai_unavailable") from exc

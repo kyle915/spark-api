@@ -233,12 +233,22 @@ def check_limits(user_id: int, tenant_id: int, now: datetime | None = None) -> s
     return None
 
 
-def cost_micro_usd(prompt_tokens: int, completion_tokens: int) -> int:
+def cost_micro_usd(
+    prompt_tokens: int,
+    completion_tokens: int,
+    *,
+    cached_tokens: int = 0,
+    model: str = "",
+) -> int:
     # price per million tokens × tokens = millionths of a dollar.
+    total_in = max(int(prompt_tokens or 0), 0)
+    cached = min(max(int(cached_tokens or 0), 0), total_in)
+    uncached = max(total_in - cached, 0)
     return int(
         round(
-            prompt_tokens * conf.input_price_per_million_usd()
-            + completion_tokens * conf.output_price_per_million_usd()
+            uncached * conf.input_price_per_million_usd(model)
+            + cached * conf.cached_input_price_per_million_usd(model)
+            + max(int(completion_tokens or 0), 0) * conf.output_price_per_million_usd(model)
         )
     )
 
@@ -458,7 +468,7 @@ def ask(user, tenant, question: str, conversation=None, *, current_path: str | N
     ]
     tool_defs = chat_tools.openai_tools()
     chat_cache_key = f"spark:chat:t{tenant.id}:{'adm' if caller_is_admin else 'usr'}"
-    prompt_tokens = completion_tokens = 0
+    prompt_tokens = completion_tokens = cached_tokens = reasoning_tokens = 0
     model = ""
     answer, used = "", []
     try:
@@ -471,11 +481,15 @@ def ask(user, tenant, question: str, conversation=None, *, current_path: str | N
             timeout=conf.request_timeout_seconds(),
             deadline_seconds=conf.turn_deadline_seconds(),
             response_schema=ANSWER_SCHEMA,
+            reasoning=True,
+            tool_reasoning_effort="low",
             prompt_cache_key=chat_cache_key,
         )
-        prompt_tokens, completion_tokens, model = (
+        prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens, model = (
             result.prompt_tokens,
             result.completion_tokens,
+            result.cached_tokens,
+            result.reasoning_tokens,
             result.model,
         )
         answer, used = _parse_answer(result.text)
@@ -500,10 +514,13 @@ def ask(user, tenant, question: str, conversation=None, *, current_path: str | N
                     deadline_seconds=conf.turn_deadline_seconds(),
                     response_schema=ANSWER_SCHEMA,
                     allow_tools=False,
+                    reasoning=True,
                     prompt_cache_key=chat_cache_key,
                 )
                 prompt_tokens += again.prompt_tokens
                 completion_tokens += again.completion_tokens
+                cached_tokens += again.cached_tokens
+                reasoning_tokens += again.reasoning_tokens
                 answer, used = _parse_answer(again.text)
                 bad = unsupported(answer, supplied) if answer else ["(empty)"]
             except AiUnavailable:
@@ -532,17 +549,22 @@ def ask(user, tenant, question: str, conversation=None, *, current_path: str | N
     turn.model = model[:80]
     turn.prompt_tokens = prompt_tokens
     turn.completion_tokens = completion_tokens
-    turn.cost_micro_usd = cost_micro_usd(prompt_tokens, completion_tokens)
+    turn.cost_micro_usd = cost_micro_usd(
+        prompt_tokens, completion_tokens, cached_tokens=cached_tokens, model=model
+    )
     turn.duration_ms = int((time.monotonic() - started) * 1000)
     turn.save()
     logger.info(
-        "brand chat turn tenant=%s user=%s status=%s tools=%s tokens=%s/%s cost_micro=%s",
+        "brand chat turn tenant=%s user=%s status=%s model=%s tools=%s tokens=%s/%s cached=%s reasoning=%s cost_micro=%s",
         tenant.id,
         user.pk,
         status,
+        model or "-",
         ",".join(r["name"] for r in runs) or "-",
         prompt_tokens,
         completion_tokens,
+        cached_tokens,
+        reasoning_tokens,
         turn.cost_micro_usd,
     )
     return turn
@@ -552,6 +574,323 @@ def _log_args(args: dict) -> dict:
     from spark_mcp.tools import summarize_args
 
     return summarize_args(args)
+
+
+def serialize_turn_dict(row) -> dict:
+    """Serialize a saved :class:`BrandChatTurn` into the exact camelCase shape
+    returned by ``BrandChatTurnType`` in GraphQL (used by SSE streaming)."""
+    return {
+        "id": str(row.uuid),
+        "conversationId": str(row.conversation),
+        "question": row.question,
+        "answer": row.answer,
+        "status": row.status,
+        "sources": [
+            {
+                "tool": str(s.get("tool") or ""),
+                "label": str(s.get("label") or ""),
+                "detail": str(s.get("detail") or ""),
+                "link": str(s.get("link") or ""),
+                "linkLabel": str(s.get("link_label") or ""),
+            }
+            for s in (row.sources or [])
+            if isinstance(s, dict)
+        ],
+        "links": [
+            {"label": str(link.get("label") or ""), "url": str(link.get("url") or "")}
+            for link in (row.links or [])
+            if isinstance(link, dict)
+        ],
+        "createdAt": row.created_at.isoformat() if row.created_at else "",
+    }
+
+
+def _questions_left(user_id: int, tenant_id: int) -> int:
+    return max(0, conf.questions_per_hour_per_user() - usage(user_id, tenant_id)["user_last_hour"])
+
+
+_STREAMING_SYSTEM_ADDENDUM = (
+    "\n\nRespond directly in clean, concise markdown text (do NOT wrap the reply in JSON). "
+    "Keep every number exact to the tool results."
+)
+
+
+def ask_stream(
+    user,
+    tenant,
+    question: str,
+    conversation=None,
+    *,
+    current_path: str | None = None,
+):
+    """Streaming variant of :func:`ask` backed by OpenAI's Responses API.
+
+    Yields ``(event_name, payload_dict)`` tuples:
+    - ``("status", {"stage": ..., "label": ..., "tool"?: ...})``
+    - ``("delta", {"text": ...})`` (scrubbed token deltas as they arrive)
+    - ``("done", {"ok": True, "reason": None, "conversationId": ...,
+                  "questionsLeftThisHour": ..., "turn": {...}})``
+
+    Falls back transparently to :func:`chat_with_tools` if the Responses API
+    stream errors before emitting any text, and always enforces the exact same
+    numeric grounding check, BA PII scrubber, and turn persistence as
+    :func:`ask`.
+    """
+    from spark_mcp.privacy import Scrubber
+    from spark_mcp.tools import ToolContext
+    from utils.ai_text import (
+        AiUnavailable,
+        chat_with_tools,
+        iter_responses_chat_with_tools,
+    )
+
+    from . import tools as chat_tools
+    from .help_knowledge import (
+        RESTRICTED_INTERNAL_REFUSAL,
+        is_ignite_admin_user,
+        is_restricted_internal_topic,
+        normalize_route,
+    )
+    from .models import BrandChatTurn
+
+    question = " ".join((question or "").split())[:MAX_QUESTION_CHARS]
+    clean_path = normalize_route(current_path)
+    caller_is_admin = is_ignite_admin_user(user)
+    convo_id = _new_conversation_id(conversation)
+    turn = BrandChatTurn(tenant=tenant, user=user, conversation=convo_id, question=question)
+
+    if is_restricted_internal_topic(question):
+        turn.status = BrandChatTurn.STATUS_ANSWERED
+        turn.answer = RESTRICTED_INTERNAL_REFUSAL
+        turn.save()
+        yield (
+            "done",
+            {
+                "ok": True,
+                "reason": None,
+                "conversationId": str(turn.conversation),
+                "questionsLeftThisHour": _questions_left(user.pk, tenant.id),
+                "turn": serialize_turn_dict(turn),
+            },
+        )
+        return
+
+    refused = check_limits(user.pk, tenant.id)
+    if refused:
+        turn.status, turn.answer = BrandChatTurn.STATUS_LIMITED, refused
+        turn.save()
+        yield (
+            "done",
+            {
+                "ok": True,
+                "reason": None,
+                "conversationId": str(turn.conversation),
+                "questionsLeftThisHour": _questions_left(user.pk, tenant.id),
+                "turn": serialize_turn_dict(turn),
+            },
+        )
+        return
+
+    yield ("status", {"stage": "thinking", "label": "Checking your program data…"})
+
+    started = time.monotonic()
+    scrubber = Scrubber(tenant.id)
+    ctx = ToolContext(tenant_id=tenant.id, tenant_name=tenant.name, user_id=user.pk, connection=None)
+    runs: list[dict] = []
+
+    history, earlier = _history_messages(user.pk, tenant.id, convo_id)
+    today = chat_tools.today_date()
+    earlier = grounding_history(earlier, today)
+
+    def run_tool(name: str, args: dict) -> tuple[str, bool]:
+        aligned = align_tool_args(args, question, today)
+        if aligned.refuse:
+            payload, rows, ok = {"error": aligned.note}, 0, False
+            logged = dict(args or {})
+        else:
+            payload, rows, ok = chat_tools.run(ctx, name, aligned.args)
+            if aligned.note and ok and isinstance(payload, dict):
+                payload = {**payload, "date_note": aligned.note}
+            logged = dict(aligned.args)
+        payload = scrubber.deep(payload)
+        text = json.dumps(payload, default=str, ensure_ascii=False)
+        runs.append(
+            {"name": name, "args": logged, "payload": payload, "text": text, "ok": ok, "rows": rows}
+        )
+        return text, ok
+
+    base_system = system_prompt(tenant.name, today, is_admin=caller_is_admin)
+    user_msg_content = user_message(question, today, current_path=clean_path or None)
+    input_items = [
+        *history,
+        {"role": "user", "content": user_msg_content},
+    ]
+    tool_defs = chat_tools.openai_tools()
+    chat_cache_key = f"spark:chat:t{tenant.id}:{'adm' if caller_is_admin else 'usr'}"
+    prompt_tokens = completion_tokens = cached_tokens = reasoning_tokens = 0
+    model = ""
+    answer, used = "", []
+    emitted_delta = False
+
+    try:
+        stream_result = None
+        try:
+            for kind, value in iter_responses_chat_with_tools(
+                base_system + _STREAMING_SYSTEM_ADDENDUM,
+                input_items,
+                tool_defs,
+                run_tool,
+                max_tool_calls=conf.max_tool_calls(),
+                max_rounds=conf.max_rounds(),
+                timeout=conf.request_timeout_seconds(),
+                deadline_seconds=conf.turn_deadline_seconds(),
+                reasoning=True,
+                tool_reasoning_effort="low",
+                prompt_cache_key=chat_cache_key,
+            ):
+                if kind == "tool_start" and isinstance(value, dict):
+                    t_name = str(value.get("name") or "")
+                    tool_spec = chat_tools.CHAT_TOOLS.get(t_name)
+                    label = tool_spec.label if tool_spec else t_name.replace("_", " ")
+                    yield (
+                        "status",
+                        {"stage": "tool", "tool": t_name, "label": f"Reading {label}…"},
+                    )
+                elif kind == "delta" and isinstance(value, str):
+                    emitted_delta = True
+                    yield ("delta", {"text": scrubber.text(value)})
+                elif kind == "result":
+                    stream_result = value
+        except AiUnavailable:
+            if emitted_delta:
+                raise
+            # Seamless fallback to Chat Completions when Responses API is unavailable.
+            fallback_messages = [
+                {"role": "system", "content": base_system},
+                *input_items,
+            ]
+            fallback_res = chat_with_tools(
+                fallback_messages,
+                tool_defs,
+                run_tool,
+                max_tool_calls=conf.max_tool_calls(),
+                max_rounds=conf.max_rounds(),
+                timeout=conf.request_timeout_seconds(),
+                deadline_seconds=conf.turn_deadline_seconds(),
+                response_schema=ANSWER_SCHEMA,
+                reasoning=True,
+                tool_reasoning_effort="low",
+                prompt_cache_key=chat_cache_key,
+            )
+            stream_result = fallback_res
+            answer, used = _parse_answer(fallback_res.text)
+        else:
+            if stream_result is not None:
+                answer = (stream_result.text or "").strip()
+                used = list(dict.fromkeys(r["name"] for r in runs if r["ok"]))
+
+        if stream_result is not None:
+            prompt_tokens = stream_result.prompt_tokens
+            completion_tokens = stream_result.completion_tokens
+            cached_tokens = stream_result.cached_tokens
+            reasoning_tokens = stream_result.reasoning_tokens
+            model = stream_result.model
+
+        status = BrandChatTurn.STATUS_ANSWERED if answer else BrandChatTurn.STATUS_FAILED
+
+        supplied = "\n".join(r["text"] for r in runs if r["ok"]) + f"\nTODAY {today.isoformat()}\n" + earlier
+        bad = unsupported(answer, supplied) if answer else []
+        if answer and bad:
+            yield (
+                "status",
+                {"stage": "verifying", "label": "Verifying figures against your data…"},
+            )
+            tool_summary_msgs = [
+                {"role": "system", "content": base_system},
+                *input_items,
+                {
+                    "role": "user",
+                    "content": "TOOL DATA:\n" + "\n".join(f"[{r['name']}] {r['text']}" for r in runs if r["ok"]),
+                },
+                {"role": "assistant", "content": answer},
+                {"role": "user", "content": _RETRY.format(bad=", ".join(bad[:10]))},
+            ]
+            try:
+                again = chat_with_tools(
+                    tool_summary_msgs,
+                    tool_defs,
+                    run_tool,
+                    max_tool_calls=0,
+                    max_rounds=1,
+                    timeout=conf.request_timeout_seconds(),
+                    deadline_seconds=conf.turn_deadline_seconds(),
+                    response_schema=ANSWER_SCHEMA,
+                    allow_tools=False,
+                    reasoning=True,
+                    prompt_cache_key=chat_cache_key,
+                )
+                prompt_tokens += again.prompt_tokens
+                completion_tokens += again.completion_tokens
+                cached_tokens += again.cached_tokens
+                reasoning_tokens += again.reasoning_tokens
+                answer, retry_used = _parse_answer(again.text)
+                if retry_used:
+                    used = retry_used
+                bad = unsupported(answer, supplied) if answer else ["(empty)"]
+            except AiUnavailable:
+                bad = ["(retry failed)"]
+            if bad:
+                status, answer = BrandChatTurn.STATUS_NOT_GROUNDED, NOT_GROUNDED
+    except AiUnavailable as exc:
+        logger.info("brand chat stream unavailable tenant=%s: %s", tenant.id, exc)
+        status, answer = BrandChatTurn.STATUS_FAILED, FAILED
+    except Exception:  # noqa: BLE001
+        logger.exception("brand chat stream failed tenant=%s", tenant.id)
+        status, answer = BrandChatTurn.STATUS_FAILED, FAILED
+
+    if status == BrandChatTurn.STATUS_FAILED and not answer:
+        answer = FAILED
+    answer = scrubber.text(strip_links(answer))[:MAX_ANSWER_CHARS]
+    if status == BrandChatTurn.STATUS_ANSWERED:
+        turn.sources = build_sources(runs, used)
+        turn.links = store_links(tenant.id, answer, runs)
+    turn.answer = answer
+    turn.status = status
+    turn.tools_used = [
+        {"name": r["name"], "args": _log_args(r["args"]), "ok": r["ok"], "rows": r["rows"]} for r in runs
+    ]
+    turn.tool_calls = len(runs)
+    turn.model = model[:80]
+    turn.prompt_tokens = prompt_tokens
+    turn.completion_tokens = completion_tokens
+    turn.cost_micro_usd = cost_micro_usd(
+        prompt_tokens, completion_tokens, cached_tokens=cached_tokens, model=model
+    )
+    turn.duration_ms = int((time.monotonic() - started) * 1000)
+    turn.save()
+    logger.info(
+        "brand chat stream turn tenant=%s user=%s status=%s model=%s tools=%s tokens=%s/%s cached=%s reasoning=%s cost_micro=%s",
+        tenant.id,
+        user.pk,
+        status,
+        model or "-",
+        ",".join(r["name"] for r in runs) or "-",
+        prompt_tokens,
+        completion_tokens,
+        cached_tokens,
+        reasoning_tokens,
+        turn.cost_micro_usd,
+    )
+    yield (
+        "done",
+        {
+            "ok": True,
+            "reason": None,
+            "conversationId": str(turn.conversation),
+            "questionsLeftThisHour": _questions_left(user.pk, tenant.id),
+            "turn": serialize_turn_dict(turn),
+        },
+    )
 
 
 # ─── History ───────────────────────────────────────────────────────

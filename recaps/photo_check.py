@@ -247,6 +247,8 @@ def classify_photo(
                 content_type=content_type,
                 schema=_PHOTO_SCHEMA,
                 small=True,
+                detail="low",
+                reasoning_effort="low",
             )
         except AiUnavailable:
             parsed = None

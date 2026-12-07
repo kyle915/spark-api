@@ -168,6 +168,7 @@ Ensure the JSON is valid and contains between 1 and 4 insights."""
                 prompt,
                 schema=_INSIGHTS_SCHEMA,
                 max_tokens=4000,
+                service_tier="flex",
             )
         except AiUnavailable as exc:
             raise ValueError(str(exc)) from exc

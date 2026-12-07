@@ -2512,7 +2512,7 @@ class CampaignReportQueries:
         user_prompt = _compose_ai_summary_prompt(data)
         try:
             summary = await sync_to_async(generate_summary, thread_sensitive=True)(
-                _AI_SUMMARY_SYSTEM_PROMPT, user_prompt
+                _AI_SUMMARY_SYSTEM_PROMPT, user_prompt, reasoning=True
             )
         except AiUnavailable as exc:
             return CampaignReportAiSummary(ok=False, summary="", reason=str(exc))
@@ -2598,7 +2598,7 @@ class CampaignReportQueries:
         try:
             answer, chart = await sync_to_async(
                 generate_structured_answer, thread_sensitive=True
-            )(_AI_ANSWER_SYSTEM_PROMPT, user_prompt, max_tokens=8000)
+            )(_AI_ANSWER_SYSTEM_PROMPT, user_prompt, max_tokens=8000, reasoning=True)
         except AiUnavailable as exc:
             return CampaignReportAiAnswer(ok=False, answer="", reason=str(exc))
         except Exception:
@@ -2736,6 +2736,7 @@ class CampaignReportQueries:
                 system,
                 user_prompt,
                 max_tokens=8000,
+                reasoning=True,
                 prompt_cache_key=f"spark:ans:{scope_kind}:t{target_tenant_id}",
             )
         except AiUnavailable as exc:

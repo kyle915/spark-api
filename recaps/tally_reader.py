@@ -254,8 +254,9 @@ def _ask_model(image_bytes: bytes, targets: list[dict]) -> dict | None:
         content_type="image/jpeg",
         schema=_schema([t["ref"] for t in targets]),
         max_tokens=_MODEL_MAX_TOKENS,
-        # Reading handwriting: the main model. A wrong digit is worse than
-        # a blank.
+        # Reading handwriting: high detail with low reasoning effort for crisp speed.
+        detail="high",
+        reasoning_effort="low",
         timeout=_MODEL_REQUEST_TIMEOUT,
     )
 

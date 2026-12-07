@@ -200,6 +200,8 @@ def read_shelf_image(image_bytes: bytes, *, brand: str, product_names: list[str]
             content_type="image/jpeg",
             schema=SHELF_SCHEMA,
             max_tokens=_MODEL_MAX_TOKENS,
+            detail="high",
+            service_tier="flex",
             timeout=_MODEL_REQUEST_TIMEOUT,
         )
     except AiUnavailable:

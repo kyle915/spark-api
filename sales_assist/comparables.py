@@ -122,7 +122,15 @@ def ensure_profile(tenant, budget: AiBudget | None, *, allow_ai: bool):
         + f"brand: {tenant.name}\nproducts: {', '.join(products)}\nsite: {site_text}\n>>>"
     )
     try:
-        out = budget.call(generate_json, _PROFILE_SYSTEM, user, schema=PROFILE_SCHEMA, max_tokens=300, small=True)
+        out = budget.call(
+            generate_json,
+            _PROFILE_SYSTEM,
+            user,
+            schema=PROFILE_SCHEMA,
+            max_tokens=300,
+            small=True,
+            service_tier="flex",
+        )
     except (AiUnavailable, BudgetExhausted):
         return profile
     except Exception:  # noqa: BLE001

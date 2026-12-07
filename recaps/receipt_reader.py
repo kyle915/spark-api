@@ -795,6 +795,8 @@ def read_receipt_image(
             max_tokens=1200,
             meta=meta,
             small=bool(getattr(settings, "RECEIPT_READER_USE_SMALL_MODEL", False)),
+            detail="high",
+            service_tier="flex",
         )
     except AiUnavailable:
         raise

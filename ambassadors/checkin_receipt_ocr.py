@@ -274,9 +274,12 @@ def _reading_from_ocr_fallback(ocr: OcrResult, tokens: set[str]) -> dict | None:
 
 def _run_ocr_with_timeout(image_bytes: bytes, *, timeout: float) -> OcrResult:
     try:
-        return run_ocr(image_bytes, timeout=timeout)
+        return run_ocr(image_bytes, timeout=timeout, prefer_openai=False)
     except TypeError:
-        return run_ocr(image_bytes)
+        try:
+            return run_ocr(image_bytes, timeout=timeout)
+        except TypeError:
+            return run_ocr(image_bytes)
 
 
 def _ask_vision_or_ocr(
@@ -306,6 +309,8 @@ def _ask_vision_or_ocr(
             schema=_RECEIPT_SCHEMA_V3,
             max_tokens=_MODEL_MAX_TOKENS,
             small=bool(getattr(settings, "RECEIPT_READER_USE_SMALL_MODEL", False)),
+            detail="high",
+            reasoning_effort="low",
             timeout=min(_MODEL_REQUEST_TIMEOUT, remaining),
             deadline=deadline,
         )

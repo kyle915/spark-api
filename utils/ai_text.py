@@ -32,13 +32,19 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
+import random
+import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import Callable, TypeVar
 
 from django.conf import settings
 
+logger = logging.getLogger(__name__)
+
 OPENAI_CHAT_COMPLETIONS_URL = "https://api.openai.com/v1/chat/completions"
+OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses"
 OPENAI_EMBEDDINGS_URL = "https://api.openai.com/v1/embeddings"
 DEFAULT_EMBEDDING_MODEL = "text-embedding-3-small"
 
@@ -51,6 +57,16 @@ DEFAULT_TIMEOUT_SECONDS = 30.0
 # support a requested feature (e.g. structured outputs).
 _FALLBACK_MODEL = "gpt-4o-mini"
 
+# Transient HTTP errors retried with exponential backoff on the SAME model
+# (instead of silently downgrading GPT-6 to gpt-4o-mini on transient blips).
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+_MAX_HTTP_RETRIES = 2
+_VALID_VISION_DETAILS = frozenset({"low", "high", "auto"})
+
+# Thread-safe connection-pooled requests.Session shared across OpenAI calls.
+_HTTP_SESSION_LOCK = threading.Lock()
+_HTTP_SESSION = None
+
 # Reasoning models (the GPT-5 and GPT-6 families) spend part of
 # ``max_completion_tokens`` thinking before they write. A small cap, sized
 # for the visible answer alone, can be used up before any text comes back,
@@ -60,6 +76,24 @@ _FALLBACK_MODEL = "gpt-4o-mini"
 _MIN_COMPLETION_TOKENS = 4000
 
 _T = TypeVar("_T")
+
+
+def _http_session():
+    """Return a shared connection-pooled ``requests.Session`` for OpenAI calls."""
+    global _HTTP_SESSION
+    if _HTTP_SESSION is not None:
+        return _HTTP_SESSION
+    import requests  # noqa: PLC0415 — present in uv.lock
+    from requests.adapters import HTTPAdapter  # noqa: PLC0415
+
+    with _HTTP_SESSION_LOCK:
+        if _HTTP_SESSION is None:
+            sess = requests.Session()
+            adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
+            _HTTP_SESSION = sess
+        return _HTTP_SESSION
 
 
 def _completion_cap(max_tokens: int) -> int:
@@ -79,6 +113,26 @@ def _supports_prompt_cache_key(model_name: str) -> bool:
     return m.startswith(("gpt-6", "gpt-5"))
 
 
+def _supports_service_tier(model_name: str) -> bool:
+    """True when the target OpenAI model supports ``service_tier='flex'``."""
+    m = (model_name or "").strip().lower()
+    return m.startswith(("gpt-6", "gpt-5", "o3", "o4"))
+
+
+def _resolve_service_tier(service_tier: str | None, model_name: str) -> str | None:
+    """Validate and gate ``service_tier`` for ``model_name``."""
+    clean = (service_tier or "").strip().lower()
+    if not clean:
+        return None
+    if clean == "flex":
+        if not bool(getattr(settings, "OPENAI_FLEX_TIER_ENABLED", True)):
+            return None
+        return "flex" if _supports_service_tier(model_name) else None
+    if clean in ("auto", "default", "priority"):
+        return clean
+    return None
+
+
 def _resolve_prompt_cache_key(
     explicit_key: str | None,
     *,
@@ -93,12 +147,93 @@ def _resolve_prompt_cache_key(
     return f"spark:{kind}:{digest}"[:64]
 
 
+def _extract_usage_details(body: dict | None) -> dict[str, int]:
+    """Extract normalized token telemetry (incl. cached & reasoning tokens)
+    from either Chat Completions or Responses API response payloads."""
+    usage = body.get("usage") if isinstance(body, dict) else None
+    if not isinstance(usage, dict):
+        return {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "reasoning_tokens": 0,
+        }
+    prompt_tokens = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+    completion_tokens = int(
+        usage.get("completion_tokens") or usage.get("output_tokens") or 0
+    )
+    prompt_details = (
+        usage.get("prompt_tokens_details")
+        or usage.get("input_tokens_details")
+        or {}
+    )
+    completion_details = (
+        usage.get("completion_tokens_details")
+        or usage.get("output_tokens_details")
+        or {}
+    )
+    cached_tokens = int(
+        (prompt_details.get("cached_tokens") if isinstance(prompt_details, dict) else 0)
+        or 0
+    )
+    reasoning_tokens = int(
+        (
+            completion_details.get("reasoning_tokens")
+            if isinstance(completion_details, dict)
+            else 0
+        )
+        or 0
+    )
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "cached_tokens": cached_tokens,
+        "reasoning_tokens": reasoning_tokens,
+    }
+
+
+def _log_usage(
+    kind: str,
+    model_name: str,
+    details: dict[str, int],
+    *,
+    service_tier: str | None = None,
+) -> None:
+    if details["prompt_tokens"] or details["completion_tokens"]:
+        logger.debug(
+            "openai usage kind=%s model=%s tier=%s in=%s cached=%s out=%s reasoning=%s",
+            kind,
+            model_name,
+            service_tier or "auto",
+            details["prompt_tokens"],
+            details["cached_tokens"],
+            details["completion_tokens"],
+            details["reasoning_tokens"],
+        )
+
+
 class AiUnavailable(Exception):
     """Raised when the AI text service is unconfigured or the call fails.
 
     Carries a short, user-safe message (no key, no stack trace) suitable
     for surfacing straight to the client as a degradation reason.
+    ``allow_fallback=False`` marks transient rate-limit / 5xx / timeout /
+    auth errors so :func:`_with_model_fallback` does not silently downgrade
+    a configured flagship model to ``gpt-4o-mini``.
     """
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        retryable: bool = False,
+        status_code: int | None = None,
+        allow_fallback: bool = True,
+    ):
+        super().__init__(message)
+        self.retryable = retryable
+        self.status_code = status_code
+        self.allow_fallback = allow_fallback
 
 
 def _auth_headers() -> dict:
@@ -110,7 +245,10 @@ def _auth_headers() -> dict:
     """
     api_key = (getattr(settings, "OPENAI_API_KEY", "") or "").strip()
     if not api_key:
-        raise AiUnavailable("OpenAI is not configured (set OPENAI_API_KEY).")
+        raise AiUnavailable(
+            "OpenAI is not configured (set OPENAI_API_KEY).",
+            allow_fallback=False,
+        )
     return {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -132,25 +270,85 @@ def _small_model() -> str:
     ).strip() or _configured_model()
 
 
-def _with_model_fallback(ask: Callable[[str], _T], *, small: bool = False) -> _T:
-    """Run ``ask(model)`` against the configured model, then the fallback.
+def _reasoning_model() -> str:
+    """Higher-reasoning model for Ask Spark, Executive Summaries, and Sales
+    Assist drafts. Falls back to :func:`_configured_model` when unset."""
+    return (
+        getattr(settings, "OPENAI_MODEL_REASONING", "") or ""
+    ).strip() or _configured_model()
 
-    ``ask`` takes a model id and returns its result (or raises
-    :class:`AiUnavailable`). If the configured model is unavailable on this
-    account — a not-yet-enabled id, or one that returned nothing usable —
-    we retry once against :data:`_FALLBACK_MODEL` so the feature degrades to
-    a working model instead of breaking entirely. When the configured model
-    *is* the fallback, the original error propagates unchanged.
 
-    ``small`` picks :func:`_small_model` instead of the main model.
+def _model_candidates(*, small: bool = False, reasoning: bool = False) -> list[str]:
+    """Ordered, deduplicated model chain for fallback resolution."""
+    if reasoning:
+        raw = [_reasoning_model(), _configured_model(), _FALLBACK_MODEL]
+    elif small:
+        raw = [_small_model(), _FALLBACK_MODEL]
+    else:
+        raw = [_configured_model(), _FALLBACK_MODEL]
+    seen: set[str] = set()
+    out: list[str] = []
+    for m in raw:
+        clean = (m or "").strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return out
+
+
+def _with_model_fallback(
+    ask: Callable[[str], _T],
+    *,
+    small: bool = False,
+    reasoning: bool = False,
+) -> _T:
+    """Run ``ask(model)`` down the candidate chain until one succeeds.
+
+    Transient HTTP errors (429/5xx/timeouts with ``allow_fallback=False``)
+    are retried inside :func:`_post_json` on the SAME model and propagated
+    immediately if retries are exhausted — they never silently downgrade a
+    configured GPT-6 model to :data:`_FALLBACK_MODEL`. Model-unavailability
+    errors (e.g. 404 model_not_found, 400 unsupported feature, empty
+    completion) walk the chain cleanly.
     """
-    configured = _small_model() if small else _configured_model()
+    candidates = _model_candidates(small=small, reasoning=reasoning)
+    last_exc: AiUnavailable | None = None
+    for idx, model_name in enumerate(candidates):
+        try:
+            return ask(model_name)
+        except AiUnavailable as exc:
+            last_exc = exc
+            if not getattr(exc, "allow_fallback", True) or idx == len(candidates) - 1:
+                raise
+    assert last_exc is not None
+    raise last_exc
+
+
+def _post_json_with_tier(
+    url: str,
+    payload: dict,
+    headers: dict,
+    *,
+    timeout: float,
+) -> dict:
+    """POST ``payload`` via :func:`_post_json`, transparently retrying once
+    without ``service_tier='flex'`` if OpenAI rejects or throttles flex."""
     try:
-        return ask(configured)
-    except AiUnavailable:
-        if configured == _FALLBACK_MODEL:
+        return _post_json(url, payload, headers, timeout=timeout)
+    except AiUnavailable as exc:
+        if payload.get("service_tier") != "flex":
             raise
-        return ask(_FALLBACK_MODEL)
+        msg = str(exc).lower()
+        status = getattr(exc, "status_code", None)
+        if status in (400, 404, 422, 429, 503) or "service_tier" in msg or "flex" in msg:
+            fallback_payload = dict(payload)
+            fallback_payload.pop("service_tier", None)
+            logger.info(
+                "openai flex tier rejected/throttled (status=%s); retrying auto tier",
+                status,
+            )
+            return _post_json(url, fallback_payload, headers, timeout=timeout)
+        raise
 
 
 def _chat_messages(system: str, user: str) -> list[dict]:
@@ -167,7 +365,9 @@ def generate_summary(
     *,
     max_tokens: int = 500,
     small: bool = False,
+    reasoning: bool = False,
     reasoning_effort: str | None = None,
+    service_tier: str | None = None,
     prompt_cache_key: str | None = None,
 ) -> str:
     """Generate a short piece of text from a system + user prompt.
@@ -204,15 +404,19 @@ def generate_summary(
             payload["prompt_cache_key"] = _resolve_prompt_cache_key(
                 prompt_cache_key, kind="sum", system_seed=system
             )
-        body = _post_json(
+        tier = _resolve_service_tier(service_tier, model_name)
+        if tier:
+            payload["service_tier"] = tier
+        body = _post_json_with_tier(
             OPENAI_CHAT_COMPLETIONS_URL,
             payload,
             headers,
             timeout=DEFAULT_TIMEOUT_SECONDS,
         )
+        _log_usage("summary", model_name, _extract_usage_details(body), service_tier=tier)
         return _extract_message_text(body)
 
-    return _with_model_fallback(_ask, small=small)
+    return _with_model_fallback(_ask, small=small, reasoning=reasoning)
 
 
 # JSON Schema for the structured Q&A response (OpenAI "structured outputs").
@@ -261,6 +465,8 @@ def generate_structured_answer(
     user: str,
     *,
     max_tokens: int = 8000,
+    reasoning: bool = False,
+    service_tier: str | None = None,
     prompt_cache_key: str | None = None,
 ) -> tuple[str, dict | None]:
     """Generate a text answer plus an OPTIONAL structured chart spec.
@@ -313,11 +519,20 @@ def generate_structured_answer(
             payload["prompt_cache_key"] = _resolve_prompt_cache_key(
                 prompt_cache_key, kind="ans", system_seed=system
             )
-        body = _post_json(
+        tier = _resolve_service_tier(service_tier, model_name)
+        if tier:
+            payload["service_tier"] = tier
+        body = _post_json_with_tier(
             OPENAI_CHAT_COMPLETIONS_URL,
             payload,
             headers,
             timeout=DEFAULT_TIMEOUT_SECONDS,
+        )
+        _log_usage(
+            "structured_answer",
+            model_name,
+            _extract_usage_details(body),
+            service_tier=tier,
         )
         content = _extract_message_text(body)
         parsed = json.loads(content)  # JSONDecodeError handled below
@@ -330,7 +545,7 @@ def generate_structured_answer(
         return answer.strip(), (chart if isinstance(chart, dict) else None)
 
     try:
-        return _with_model_fallback(_ask)
+        return _with_model_fallback(_ask, reasoning=reasoning)
     except Exception:
         # ANY structured-path failure (HTTP/model error incl. a model that
         # rejects json_schema, empty completion, bad/garbled JSON) degrades
@@ -343,6 +558,8 @@ def generate_structured_answer(
                 system,
                 user,
                 max_tokens=max_tokens,
+                reasoning=reasoning,
+                service_tier=service_tier,
                 prompt_cache_key=prompt_cache_key,
             ),
             None,
@@ -356,9 +573,11 @@ def generate_json(
     schema: dict,
     max_tokens: int = 2000,
     small: bool = False,
+    reasoning: bool = False,
     timeout: float | None = None,
     models: Sequence[str] | None = None,
     reasoning_effort: str | None = None,
+    service_tier: str | None = None,
     prompt_cache_key: str | None = None,
 ) -> dict | None:
     """Generate a strict-JSON object matching ``schema`` (structured outputs).
@@ -423,12 +642,16 @@ def generate_json(
             payload["prompt_cache_key"] = _resolve_prompt_cache_key(
                 prompt_cache_key, kind="json", system_seed=system
             )
-        body = _post_json(
+        tier = _resolve_service_tier(service_tier, model_name)
+        if tier:
+            payload["service_tier"] = tier
+        body = _post_json_with_tier(
             OPENAI_CHAT_COMPLETIONS_URL,
             payload,
             headers,
             timeout=timeout or DEFAULT_TIMEOUT_SECONDS,
         )
+        _log_usage("json", model_name, _extract_usage_details(body), service_tier=tier)
         content = _extract_message_text(body)
         parsed = json.loads(content)  # JSONDecodeError caught below
         if not isinstance(parsed, dict):
@@ -447,10 +670,14 @@ def generate_json(
             for candidate in candidates:
                 try:
                     return _ask(candidate)
+                except AiUnavailable as exc:
+                    if not getattr(exc, "allow_fallback", True):
+                        return None
+                    continue
                 except Exception:
                     continue
             return None
-        return _with_model_fallback(_ask, small=small)
+        return _with_model_fallback(_ask, small=small, reasoning=reasoning)
     except Exception:
         # ANY mid-flight failure (HTTP/model error incl. a model that rejects
         # json_schema, empty completion, bad/garbled JSON, non-object result)
@@ -471,7 +698,9 @@ def generate_vision_json(
     timeout: float | None = None,
     deadline: float | None = None,
     meta: dict | None = None,
+    detail: str | None = None,
     reasoning_effort: str | None = None,
+    service_tier: str | None = None,
     prompt_cache_key: str | None = None,
 ) -> dict | None:
     """Classify one image with a strict JSON schema.
@@ -483,8 +712,11 @@ def generate_vision_json(
     :data:`DEFAULT_TIMEOUT_SECONDS`), for a caller someone is waiting on.
     ``deadline``, when given as a ``time.monotonic()`` timestamp, bounds all
     model attempts combined so fallback retries stop once the budget expires.
+    ``detail`` sets OpenAI vision resolution (``"high"``, ``"low"``, or
+    ``"auto"``) on the ``image_url`` block.
     ``meta``, when given, is filled with the model that answered and its
-    token usage (``model``, ``input_tokens``, ``output_tokens``).
+    token usage (``model``, ``input_tokens``, ``output_tokens``,
+    ``cached_tokens``, ``reasoning_tokens``).
 
     Raises:
         AiUnavailable: Only when ``OPENAI_API_KEY`` is unset.
@@ -496,13 +728,17 @@ def generate_vision_json(
     mime = content_type if content_type.startswith("image/") else "image/jpeg"
     data_url = "data:" + mime + ";base64," + base64.b64encode(image_bytes).decode("ascii")
     effective_effort = reasoning_effort or ("low" if small else None)
+    clean_detail = (detail or "").strip().lower()
+    image_url_obj: dict = {"url": data_url}
+    if clean_detail in _VALID_VISION_DETAILS:
+        image_url_obj["detail"] = clean_detail
 
     def _ask(model_name: str) -> dict:
         attempt_timeout = timeout or DEFAULT_TIMEOUT_SECONDS
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0.05:
-                raise AiUnavailable("Vision deadline expired.")
+                raise AiUnavailable("Vision deadline expired.", allow_fallback=False)
             attempt_timeout = min(attempt_timeout, remaining)
         payload = {
             "model": model_name,
@@ -512,7 +748,7 @@ def generate_vision_json(
                     "role": "user",
                     "content": [
                         {"type": "text", "text": user},
-                        {"type": "image_url", "image_url": {"url": data_url}},
+                        {"type": "image_url", "image_url": image_url_obj},
                     ],
                 },
             ],
@@ -532,18 +768,25 @@ def generate_vision_json(
             payload["prompt_cache_key"] = _resolve_prompt_cache_key(
                 prompt_cache_key, kind="vis", system_seed=system
             )
-        body = _post_json(
+        tier = _resolve_service_tier(service_tier, model_name)
+        if tier:
+            payload["service_tier"] = tier
+        body = _post_json_with_tier(
             OPENAI_CHAT_COMPLETIONS_URL,
             payload,
             headers,
             timeout=attempt_timeout,
         )
+        details = _extract_usage_details(body)
+        _log_usage("vision", model_name, details, service_tier=tier)
         if meta is not None:
             usage = body.get("usage") if isinstance(body, dict) else None
             usage = usage if isinstance(usage, dict) else {}
             meta["model"] = str(body.get("model") or model_name)[:64]
             meta["input_tokens"] = usage.get("prompt_tokens")
             meta["output_tokens"] = usage.get("completion_tokens")
+            meta["cached_tokens"] = details["cached_tokens"]
+            meta["reasoning_tokens"] = details["reasoning_tokens"]
         content = _extract_message_text(body)
         parsed = json.loads(content)
         if not isinstance(parsed, dict):
@@ -643,8 +886,8 @@ def transcribe_audio(
     configured = _transcribe_model()
     try:
         return _ask(configured)
-    except AiUnavailable:
-        if configured == _TRANSCRIBE_FALLBACK_MODEL:
+    except AiUnavailable as exc:
+        if not getattr(exc, "allow_fallback", True) or configured == _TRANSCRIBE_FALLBACK_MODEL:
             raise
         return _ask(_TRANSCRIBE_FALLBACK_MODEL)
 
@@ -659,31 +902,75 @@ def _post_multipart(
 ) -> dict:
     """POST form fields plus one file as multipart; return the decoded JSON.
 
-    ``file`` is ``(form_name, filename, bytes, content_type)``. Errors are
-    re-raised as :class:`AiUnavailable` with a short reason, like
+    ``file`` is ``(form_name, filename, bytes, content_type)``. Uses the shared
+    connection-pooled session with exponential backoff on 429/5xx/timeouts.
+    Errors are re-raised as :class:`AiUnavailable` with a short reason, like
     :func:`_post_json`.
     """
     import requests  # noqa: PLC0415 — present in uv.lock
 
     name, filename, data, ctype = file
-    try:
-        response = requests.post(
-            url,
-            data=fields,
-            files={name: (filename, data, ctype)},
-            headers=headers,
-            timeout=timeout,
-        )
-    except requests.exceptions.Timeout as exc:
-        raise AiUnavailable("Speech service timed out.") from exc
-    except requests.exceptions.RequestException as exc:
-        raise AiUnavailable("Speech service request failed.") from exc
-    if response.status_code >= 400:
-        raise AiUnavailable(_http_error_reason(response.status_code, response.text))
-    try:
-        return response.json()
-    except ValueError as exc:
-        raise AiUnavailable("Speech service returned invalid JSON.") from exc
+    session = _http_session()
+    budget_end = time.monotonic() + max(float(timeout), 1.0)
+    last_exc: AiUnavailable | None = None
+    for attempt in range(_MAX_HTTP_RETRIES + 1):
+        remaining = budget_end - time.monotonic()
+        attempt_timeout = max(0.5, min(float(timeout), remaining)) if attempt > 0 else timeout
+        try:
+            response = session.post(
+                url,
+                data=fields,
+                files={name: (filename, data, ctype)},
+                headers=headers,
+                timeout=attempt_timeout,
+            )
+        except requests.exceptions.Timeout as exc:
+            last_exc = AiUnavailable(
+                "Speech service timed out.", retryable=True, allow_fallback=False
+            )
+            delay = _retry_delay(attempt, None, budget_end - time.monotonic())
+            if attempt < _MAX_HTTP_RETRIES and delay is not None:
+                time.sleep(delay)
+                continue
+            raise last_exc from exc
+        except requests.exceptions.ConnectionError as exc:
+            last_exc = AiUnavailable(
+                "Speech service request failed.", retryable=True, allow_fallback=False
+            )
+            delay = _retry_delay(attempt, None, budget_end - time.monotonic())
+            if attempt < _MAX_HTTP_RETRIES and delay is not None:
+                time.sleep(delay)
+                continue
+            raise last_exc from exc
+        except requests.exceptions.RequestException as exc:
+            raise AiUnavailable("Speech service request failed.", allow_fallback=False) from exc
+
+        if response.status_code in _RETRYABLE_STATUS_CODES:
+            last_exc = AiUnavailable(
+                _http_error_reason(response.status_code, response.text),
+                retryable=True,
+                status_code=response.status_code,
+                allow_fallback=False,
+            )
+            retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+            delay = _retry_delay(attempt, retry_after, budget_end - time.monotonic())
+            if attempt < _MAX_HTTP_RETRIES and delay is not None:
+                time.sleep(delay)
+                continue
+            raise last_exc
+
+        if response.status_code >= 400:
+            raise AiUnavailable(
+                _http_error_reason(response.status_code, response.text),
+                status_code=response.status_code,
+                allow_fallback=response.status_code not in (401, 403),
+            )
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise AiUnavailable("Speech service returned invalid JSON.") from exc
+    assert last_exc is not None
+    raise last_exc
 # ─── Tool calling (function tools) ───────────────────────────────────
 
 
@@ -713,6 +1000,8 @@ class ChatResult:
         self.runs: list[ToolRun] = []
         self.prompt_tokens = 0
         self.completion_tokens = 0
+        self.cached_tokens = 0
+        self.reasoning_tokens = 0
         self.model = ""
         self.stopped = "answered"
         self.requests = 0
@@ -766,6 +1055,10 @@ def chat_with_tools(
     deadline_seconds: float = 60.0,
     response_schema: dict | None = None,
     allow_tools: bool = True,
+    reasoning: bool = False,
+    reasoning_effort: str | None = None,
+    tool_reasoning_effort: str | None = None,
+    service_tier: str | None = None,
     prompt_cache_key: str | None = None,
 ) -> ChatResult:
     """Run a Chat Completions conversation with function tools.
@@ -780,9 +1073,11 @@ def chat_with_tools(
     ``response_schema`` (strict JSON schema) shapes the final message.
     ``allow_tools=False`` sends the tools but forbids calling them (a
     follow-up that must answer from results already in ``messages``).
+    ``tool_reasoning_effort`` (e.g. ``"low"``) lowers reasoning latency on the
+    initial tool-selection turn while preserving full reasoning on synthesis.
 
     Raises :class:`AiUnavailable` when the service is unconfigured or the
-    first request fails on both the configured and the fallback model.
+    first request fails across the candidate model chain.
     Later failures end the loop with whatever text there is (possibly
     none); the caller decides what to show.
     """
@@ -795,7 +1090,7 @@ def chat_with_tools(
     result.messages = convo
     per_request = timeout or DEFAULT_TIMEOUT_SECONDS
 
-    def _payload(model: str, *, allow_tools: bool) -> dict:
+    def _payload(model: str, *, allow_tools: bool, is_initial_tool_round: bool) -> dict:
         payload = {
             "model": model,
             "messages": convo,
@@ -810,17 +1105,30 @@ def chat_with_tools(
                 "type": "json_schema",
                 "json_schema": {"name": "chat_answer", "strict": True, "schema": response_schema},
             }
+        effort = (
+            tool_reasoning_effort
+            if (is_initial_tool_round and allow_tools and tool_reasoning_effort)
+            else reasoning_effort
+        )
+        if effort and _supports_reasoning_effort(model):
+            payload["reasoning_effort"] = effort
         if _supports_prompt_cache_key(model):
             sys_seed = str((convo[0].get("content") if convo else "") or "")
             payload["prompt_cache_key"] = _resolve_prompt_cache_key(
                 prompt_cache_key, kind="chat", system_seed=sys_seed
             )
+        tier = _resolve_service_tier(service_tier, model)
+        if tier:
+            payload["service_tier"] = tier
         return payload
 
-    def _send(model: str, *, allow_tools: bool) -> dict:
-        body = _post_json(
+    def _send(model: str, *, allow_tools: bool, is_initial_tool_round: bool) -> dict:
+        payload = _payload(
+            model, allow_tools=allow_tools, is_initial_tool_round=is_initial_tool_round
+        )
+        body = _post_json_with_tier(
             OPENAI_CHAT_COMPLETIONS_URL,
-            _payload(model, allow_tools=allow_tools),
+            payload,
             headers,
             timeout=per_request,
         )
@@ -834,20 +1142,32 @@ def chat_with_tools(
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise AiUnavailable("AI service returned no completion.")
         result.requests += 1
-        usage = body.get("usage") or {}
-        result.prompt_tokens += int(usage.get("prompt_tokens") or 0)
-        result.completion_tokens += int(usage.get("completion_tokens") or 0)
+        details = _extract_usage_details(body)
+        result.prompt_tokens += details["prompt_tokens"]
+        result.completion_tokens += details["completion_tokens"]
+        result.cached_tokens += details["cached_tokens"]
+        result.reasoning_tokens += details["reasoning_tokens"]
+        _log_usage("chat_tools", model, details, service_tier=payload.get("service_tier"))
         return choices[0].get("message") or {}
 
-    # First request picks the model: the configured one, else the fallback.
-    model = _configured_model()
-    try:
-        message = _send(model, allow_tools=allow_tools)
-    except AiUnavailable:
-        if model == _FALLBACK_MODEL:
-            raise
-        model = _FALLBACK_MODEL
-        message = _send(model, allow_tools=allow_tools)
+    # First request walks the candidate chain (reasoning -> configured -> fallback),
+    # stopping immediately if a transient error exhausted retries (allow_fallback=False).
+    candidates = _model_candidates(reasoning=reasoning)
+    model = candidates[0]
+    message = None
+    for idx, candidate in enumerate(candidates):
+        try:
+            model = candidate
+            message = _send(
+                model,
+                allow_tools=allow_tools,
+                is_initial_tool_round=bool(tools and allow_tools),
+            )
+            break
+        except AiUnavailable as exc:
+            if not getattr(exc, "allow_fallback", True) or idx == len(candidates) - 1:
+                raise
+    assert message is not None
     result.model = model
 
     used = 0
@@ -899,7 +1219,7 @@ def chat_with_tools(
         if last_round:
             result.stopped = "deadline" if out_of_time else "tool_cap"
         try:
-            message = _send(model, allow_tools=not last_round)
+            message = _send(model, allow_tools=not last_round, is_initial_tool_round=False)
         except AiUnavailable:
             result.text = ""
             result.stopped = "error"
@@ -908,6 +1228,476 @@ def chat_with_tools(
             content = message.get("content")
             result.text = content.strip() if isinstance(content, str) else ""
             return result
+
+
+# ─── Responses API (web_search + streaming function-tool chat) ───────
+
+
+def _extract_responses_output(body: dict) -> tuple[str, list[dict], list[str]]:
+    """Parse an OpenAI Responses API JSON body into
+    ``(output_text, function_calls, citation_urls)``."""
+    if not isinstance(body, dict):
+        raise AiUnavailable("AI service returned an unexpected response.")
+    err = body.get("error")
+    if err:
+        message = err.get("message") if isinstance(err, dict) else str(err)
+        raise AiUnavailable(f"AI service error: {message or 'unknown error'}")
+
+    text_parts: list[str] = []
+    function_calls: list[dict] = []
+    citations: list[str] = []
+    seen_urls: set[str] = set()
+
+    for item in body.get("output") or []:
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("type")
+        if item_type == "function_call":
+            function_calls.append(
+                {
+                    "call_id": str(item.get("call_id") or item.get("id") or ""),
+                    "name": str(item.get("name") or ""),
+                    "arguments": str(item.get("arguments") or "{}"),
+                }
+            )
+        elif item_type == "message":
+            for block in item.get("content") or []:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") in ("output_text", "text") and isinstance(
+                    block.get("text"), str
+                ):
+                    text_parts.append(block["text"])
+                for ann in block.get("annotations") or []:
+                    if not isinstance(ann, dict):
+                        continue
+                    url = str(ann.get("url") or "").strip()
+                    if url and url.startswith(("http://", "https://")) and url not in seen_urls:
+                        seen_urls.add(url)
+                        citations.append(url)
+
+    top_text = body.get("output_text")
+    if isinstance(top_text, str) and top_text.strip():
+        output_text = top_text.strip()
+    else:
+        output_text = "\n".join(p for p in text_parts if p).strip()
+    return output_text, function_calls, citations
+
+
+def generate_web_search_json(
+    system: str,
+    user: str,
+    *,
+    schema: dict,
+    max_tokens: int = 1500,
+    timeout: float = 45.0,
+    reasoning: bool = False,
+    reasoning_effort: str | None = None,
+    service_tier: str | None = None,
+    prompt_cache_key: str | None = None,
+) -> tuple[dict | None, list[str]]:
+    """Run OpenAI Responses API with built-in ``web_search`` + strict JSON
+    schema output.
+
+    Returns ``(parsed_dict, citation_urls)`` on success, or ``(None, [])`` on
+    any mid-flight failure. Raises :class:`AiUnavailable` ONLY when
+    ``OPENAI_API_KEY`` is unset.
+    """
+    headers = _auth_headers()
+
+    def _ask(model_name: str) -> tuple[dict, list[str]]:
+        payload: dict = {
+            "model": model_name,
+            "instructions": system,
+            "input": user,
+            "tools": [{"type": "web_search"}],
+            "max_output_tokens": _completion_cap(max_tokens),
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "web_search_json",
+                    "strict": True,
+                    "schema": schema,
+                }
+            },
+        }
+        if reasoning_effort and _supports_reasoning_effort(model_name):
+            payload["reasoning"] = {"effort": reasoning_effort}
+        if _supports_prompt_cache_key(model_name):
+            payload["prompt_cache_key"] = _resolve_prompt_cache_key(
+                prompt_cache_key, kind="web", system_seed=system
+            )
+        tier = _resolve_service_tier(service_tier, model_name)
+        if tier:
+            payload["service_tier"] = tier
+        body = _post_json_with_tier(
+            OPENAI_RESPONSES_URL,
+            payload,
+            headers,
+            timeout=timeout,
+        )
+        _log_usage(
+            "web_search", model_name, _extract_usage_details(body), service_tier=tier
+        )
+        output_text, _calls, citations = _extract_responses_output(body)
+        if not output_text:
+            raise AiUnavailable("AI web search returned an empty response.")
+        parsed = json.loads(output_text)
+        if not isinstance(parsed, dict):
+            raise ValueError("web search JSON was not an object")
+        return parsed, citations
+
+    try:
+        return _with_model_fallback(_ask, reasoning=reasoning)
+    except Exception:
+        return None, []
+
+
+def _responses_tools(chat_tools: list[dict]) -> list[dict]:
+    """Convert Chat Completions tool definitions to Responses API format."""
+    out: list[dict] = []
+    for tool in chat_tools:
+        if not isinstance(tool, dict):
+            continue
+        if tool.get("type") == "function" and isinstance(tool.get("function"), dict):
+            fn = tool["function"]
+            out.append(
+                {
+                    "type": "function",
+                    "name": fn["name"],
+                    "description": fn.get("description", ""),
+                    "strict": bool(fn.get("strict", True)),
+                    "parameters": fn.get("parameters", {}),
+                }
+            )
+        else:
+            out.append(tool)
+    return out
+
+
+def _post_sse_events(
+    url: str,
+    payload: dict,
+    headers: dict,
+    *,
+    timeout: float,
+) -> Iterator[tuple[str, dict]]:
+    """POST ``payload`` with ``stream: True`` and yield ``(event_name, json_data)``."""
+    import requests  # noqa: PLC0415
+
+    stream_headers = {**headers, "Accept": "text/event-stream"}
+    session = _http_session()
+    try:
+        response = session.post(
+            url,
+            json=payload,
+            headers=stream_headers,
+            timeout=timeout,
+            stream=True,
+        )
+    except requests.exceptions.Timeout as exc:
+        raise AiUnavailable(
+            "AI service timed out.", retryable=True, allow_fallback=False
+        ) from exc
+    except requests.exceptions.RequestException as exc:
+        raise AiUnavailable(
+            "AI service request failed.", retryable=True, allow_fallback=False
+        ) from exc
+
+    try:
+        if response.status_code >= 400:
+            body_text = ""
+            try:
+                body_text = response.text
+            except Exception:
+                body_text = ""
+            raise AiUnavailable(
+                _http_error_reason(response.status_code, body_text),
+                retryable=response.status_code in _RETRYABLE_STATUS_CODES,
+                status_code=response.status_code,
+                allow_fallback=response.status_code not in (*_RETRYABLE_STATUS_CODES, 401, 403),
+            )
+        event_name = ""
+        data_lines: list[str] = []
+        for raw_line in response.iter_lines(decode_unicode=True):
+            if raw_line is None:
+                continue
+            line = raw_line.strip("\r")
+            if not line:
+                if data_lines:
+                    raw_data = "\n".join(data_lines).strip()
+                    data_lines = []
+                    if raw_data and raw_data != "[DONE]":
+                        try:
+                            parsed = json.loads(raw_data)
+                            if isinstance(parsed, dict):
+                                yield (event_name or str(parsed.get("type") or "")), parsed
+                        except ValueError:
+                            pass
+                event_name = ""
+                continue
+            if line.startswith("event:"):
+                event_name = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].lstrip())
+        if data_lines:
+            raw_data = "\n".join(data_lines).strip()
+            if raw_data and raw_data != "[DONE]":
+                try:
+                    parsed = json.loads(raw_data)
+                    if isinstance(parsed, dict):
+                        yield (event_name or str(parsed.get("type") or "")), parsed
+                except ValueError:
+                    pass
+    finally:
+        response.close()
+
+
+def iter_responses_chat_with_tools(
+    instructions: str,
+    input_items: list[dict],
+    tools: list[dict],
+    run_tool: Callable[[str, dict], tuple[str, bool]],
+    *,
+    max_tool_calls: int = 6,
+    max_rounds: int = 4,
+    max_tokens: int = 1500,
+    timeout: float | None = None,
+    deadline_seconds: float = 60.0,
+    reasoning: bool = True,
+    reasoning_effort: str | None = None,
+    tool_reasoning_effort: str | None = "low",
+    prompt_cache_key: str | None = None,
+) -> Iterator[tuple[str, object]]:
+    """Same-thread streaming generator over OpenAI's Responses API with tools.
+
+    Yields ``("tool_start", {"name": str, "args": dict})``,
+    ``("delta", str)`` for each output text chunk, and finally
+    ``("result", ChatResult)``. Chains multi-round tool execution via
+    ``previous_response_id`` so reasoning context carries across rounds.
+    """
+    headers = _auth_headers()
+    result = ChatResult()
+    started = time.monotonic()
+    per_request = timeout or DEFAULT_TIMEOUT_SECONDS
+    resp_tools = _responses_tools(tools)
+
+    def _stream_round(
+        model_name: str,
+        round_input: list[dict],
+        *,
+        previous_response_id: str | None,
+        allow_tools: bool,
+        is_initial_tool_round: bool,
+    ) -> Iterator[tuple[str, object]]:
+        payload: dict = {
+            "model": model_name,
+            "instructions": instructions,
+            "input": round_input,
+            "max_output_tokens": _completion_cap(max_tokens),
+            "stream": True,
+        }
+        if resp_tools:
+            payload["tools"] = resp_tools
+            payload["tool_choice"] = "auto" if allow_tools else "none"
+            if allow_tools:
+                payload["parallel_tool_calls"] = True
+        if previous_response_id:
+            payload["previous_response_id"] = previous_response_id
+        effort = (
+            tool_reasoning_effort
+            if (is_initial_tool_round and allow_tools and tool_reasoning_effort)
+            else reasoning_effort
+        )
+        if effort and _supports_reasoning_effort(model_name):
+            payload["reasoning"] = {"effort": effort}
+        if _supports_prompt_cache_key(model_name):
+            payload["prompt_cache_key"] = _resolve_prompt_cache_key(
+                prompt_cache_key, kind="resp", system_seed=instructions
+            )
+
+        completed_resp: dict | None = None
+        streamed_chunks: list[str] = []
+        for event_name, data in _post_sse_events(
+            OPENAI_RESPONSES_URL, payload, headers, timeout=per_request
+        ):
+            ev = event_name or str(data.get("type") or "")
+            if ev == "response.output_text.delta":
+                delta = data.get("delta")
+                if isinstance(delta, str) and delta:
+                    streamed_chunks.append(delta)
+                    yield ("delta", delta)
+            elif ev == "response.completed":
+                resp_obj = data.get("response")
+                if isinstance(resp_obj, dict):
+                    completed_resp = resp_obj
+            elif ev in ("response.failed", "error"):
+                err = data.get("error") or (data.get("response") or {}).get("error")
+                msg = err.get("message") if isinstance(err, dict) else str(err or "stream error")
+                raise AiUnavailable(f"AI service error: {msg}")
+
+        if completed_resp is None:
+            raise AiUnavailable("AI stream ended without a completed response.")
+
+        result.requests += 1
+        details = _extract_usage_details(completed_resp)
+        result.prompt_tokens += details["prompt_tokens"]
+        result.completion_tokens += details["completion_tokens"]
+        result.cached_tokens += details["cached_tokens"]
+        result.reasoning_tokens += details["reasoning_tokens"]
+        _log_usage("responses_stream", model_name, details)
+        output_text, fn_calls, _cites = _extract_responses_output(completed_resp)
+        if not output_text and streamed_chunks:
+            output_text = "".join(streamed_chunks).strip()
+        resp_id = str(completed_resp.get("id") or "") or None
+        yield ("_round_done", (resp_id, output_text, fn_calls))
+
+    candidates = _model_candidates(reasoning=reasoning)
+    model = candidates[0]
+    resp_id: str | None = None
+    output_text = ""
+    fn_calls: list[dict] = []
+    for idx, candidate in enumerate(candidates):
+        emitted_delta = False
+        try:
+            model = candidate
+            for kind, value in _stream_round(
+                model,
+                list(input_items),
+                previous_response_id=None,
+                allow_tools=bool(resp_tools),
+                is_initial_tool_round=bool(resp_tools),
+            ):
+                if kind == "_round_done":
+                    resp_id, output_text, fn_calls = value  # type: ignore[misc]
+                else:
+                    if kind == "delta":
+                        emitted_delta = True
+                    yield (kind, value)
+            break
+        except AiUnavailable as exc:
+            if (
+                emitted_delta
+                or not getattr(exc, "allow_fallback", True)
+                or idx == len(candidates) - 1
+            ):
+                raise
+    result.model = model
+
+    used = 0
+    rounds = 0
+    while True:
+        if not fn_calls:
+            result.text = output_text.strip()
+            yield ("result", result)
+            return
+        rounds += 1
+        capped = False
+        tool_outputs: list[dict] = []
+        for call in fn_calls:
+            name = call.get("name") or ""
+            call_id = call.get("call_id") or ""
+            if used >= max_tool_calls:
+                capped = True
+                tool_outputs.append(
+                    {
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": json.dumps(
+                            {
+                                "error": "Tool call limit for this question reached. Answer from the results you have."
+                            }
+                        ),
+                    }
+                )
+                continue
+            used += 1
+            try:
+                args = json.loads(call.get("arguments") or "{}")
+                if not isinstance(args, dict):
+                    args = {}
+            except ValueError:
+                args = {}
+            yield ("tool_start", {"name": name, "args": args})
+            output, ok = run_tool(name, args)
+            result.runs.append(ToolRun(name, args, output, ok))
+            tool_outputs.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": output,
+                }
+            )
+
+        out_of_time = (time.monotonic() - started) >= deadline_seconds
+        last_round = capped or used >= max_tool_calls or rounds >= max_rounds or out_of_time
+        if last_round:
+            result.stopped = "deadline" if out_of_time else "tool_cap"
+        try:
+            for kind, value in _stream_round(
+                model,
+                tool_outputs,
+                previous_response_id=resp_id,
+                allow_tools=not last_round,
+                is_initial_tool_round=False,
+            ):
+                if kind == "_round_done":
+                    resp_id, output_text, fn_calls = value  # type: ignore[misc]
+                else:
+                    yield (kind, value)
+        except AiUnavailable:
+            result.text = ""
+            result.stopped = "error"
+            yield ("result", result)
+            return
+        if last_round:
+            result.text = output_text.strip()
+            yield ("result", result)
+            return
+
+
+def stream_responses_chat_with_tools(
+    instructions: str,
+    input_items: list[dict],
+    tools: list[dict],
+    run_tool: Callable[[str, dict], tuple[str, bool]],
+    *,
+    max_tool_calls: int = 6,
+    max_rounds: int = 4,
+    max_tokens: int = 1500,
+    timeout: float | None = None,
+    deadline_seconds: float = 60.0,
+    reasoning: bool = True,
+    reasoning_effort: str | None = None,
+    tool_reasoning_effort: str | None = "low",
+    prompt_cache_key: str | None = None,
+    on_tool_start: Callable[[str, dict], None] | None = None,
+    on_text_delta: Callable[[str], None] | None = None,
+) -> ChatResult:
+    """Callback convenience wrapper around :func:`iter_responses_chat_with_tools`."""
+    final_result = ChatResult()
+    for kind, value in iter_responses_chat_with_tools(
+        instructions,
+        input_items,
+        tools,
+        run_tool,
+        max_tool_calls=max_tool_calls,
+        max_rounds=max_rounds,
+        max_tokens=max_tokens,
+        timeout=timeout,
+        deadline_seconds=deadline_seconds,
+        reasoning=reasoning,
+        reasoning_effort=reasoning_effort,
+        tool_reasoning_effort=tool_reasoning_effort,
+        prompt_cache_key=prompt_cache_key,
+    ):
+        if kind == "tool_start" and on_tool_start is not None and isinstance(value, dict):
+            on_tool_start(str(value.get("name") or ""), dict(value.get("args") or {}))
+        elif kind == "delta" and on_text_delta is not None and isinstance(value, str):
+            on_text_delta(value)
+        elif kind == "result" and isinstance(value, ChatResult):
+            final_result = value
+    return final_result
 
 
 def _extract_message_text(body: dict) -> str:
@@ -938,38 +1728,110 @@ def _extract_message_text(body: dict) -> str:
     return content.strip()
 
 
+def _parse_retry_after(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    try:
+        secs = float(str(raw).strip())
+    except ValueError:
+        return None
+    if secs <= 0:
+        return None
+    return min(secs, 10.0)
+
+
+def _retry_delay(
+    attempt: int,
+    retry_after: float | None,
+    remaining_budget: float | None,
+) -> float | None:
+    """Compute bounded exponential backoff (with jitter) for retry ``attempt``."""
+    base = retry_after if retry_after is not None else (0.4 * (2**attempt) + random.uniform(0.0, 0.25))
+    if remaining_budget is not None:
+        if remaining_budget <= 0.75:
+            return None
+        return max(0.05, min(base, remaining_budget - 0.5))
+    return base
+
+
 def _post_json(url: str, payload: dict, headers: dict, *, timeout: float) -> dict:
     """POST ``payload`` as JSON and return the decoded JSON response.
 
-    Prefers ``requests`` (already an installed transitive dependency);
-    falls back to the stdlib ``urllib.request`` if it isn't importable so
-    we never add a hard dependency. Any transport / decode error is
-    re-raised as :class:`AiUnavailable` with a short reason — the raw
-    exception (which could embed request details) is never surfaced.
+    Uses a shared connection-pooled ``requests.Session`` and retries transient
+    429 / 5xx / timeout / connection errors with exponential backoff (respecting
+    ``Retry-After`` and the caller's ``timeout`` budget) on the SAME model.
+    Falls back to stdlib ``urllib.request`` if ``requests`` isn't importable.
+    Any transport / decode error is re-raised as :class:`AiUnavailable` with a
+    short reason — the raw exception (which could embed request details) is
+    never surfaced.
     """
     try:
         import requests  # noqa: PLC0415 — optional, prefer-if-present
     except ImportError:
         return _post_json_urllib(url, payload, headers, timeout=timeout)
 
-    try:
-        response = requests.post(
-            url, json=payload, headers=headers, timeout=timeout
-        )
-    except requests.exceptions.Timeout as exc:
-        raise AiUnavailable("AI service timed out.") from exc
-    except requests.exceptions.RequestException as exc:
-        raise AiUnavailable("AI service request failed.") from exc
+    session = _http_session()
+    budget_end = time.monotonic() + max(float(timeout), 1.0)
+    last_exc: AiUnavailable | None = None
 
-    if response.status_code >= 400:
-        raise AiUnavailable(
-            _http_error_reason(response.status_code, response.text)
-        )
+    for attempt in range(_MAX_HTTP_RETRIES + 1):
+        remaining = budget_end - time.monotonic()
+        attempt_timeout = max(0.5, min(float(timeout), remaining)) if attempt > 0 else timeout
+        try:
+            response = session.post(
+                url, json=payload, headers=headers, timeout=attempt_timeout
+            )
+        except requests.exceptions.Timeout as exc:
+            last_exc = AiUnavailable(
+                "AI service timed out.", retryable=True, allow_fallback=False
+            )
+            delay = _retry_delay(attempt, None, budget_end - time.monotonic())
+            if attempt < _MAX_HTTP_RETRIES and delay is not None:
+                time.sleep(delay)
+                continue
+            raise last_exc from exc
+        except requests.exceptions.ConnectionError as exc:
+            last_exc = AiUnavailable(
+                "AI service request failed.", retryable=True, allow_fallback=False
+            )
+            delay = _retry_delay(attempt, None, budget_end - time.monotonic())
+            if attempt < _MAX_HTTP_RETRIES and delay is not None:
+                time.sleep(delay)
+                continue
+            raise last_exc from exc
+        except requests.exceptions.RequestException as exc:
+            raise AiUnavailable(
+                "AI service request failed.", allow_fallback=False
+            ) from exc
 
-    try:
-        return response.json()
-    except ValueError as exc:
-        raise AiUnavailable("AI service returned invalid JSON.") from exc
+        if response.status_code in _RETRYABLE_STATUS_CODES:
+            last_exc = AiUnavailable(
+                _http_error_reason(response.status_code, response.text),
+                retryable=True,
+                status_code=response.status_code,
+                allow_fallback=False,
+            )
+            retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+            delay = _retry_delay(attempt, retry_after, budget_end - time.monotonic())
+            if attempt < _MAX_HTTP_RETRIES and delay is not None:
+                time.sleep(delay)
+                continue
+            raise last_exc
+
+        if response.status_code >= 400:
+            raise AiUnavailable(
+                _http_error_reason(response.status_code, response.text),
+                status_code=response.status_code,
+                allow_fallback=response.status_code not in (401, 403),
+            )
+
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise AiUnavailable("AI service returned invalid JSON.") from exc
+
+    assert last_exc is not None
+    raise last_exc
 
 
 def _post_json_urllib(

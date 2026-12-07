@@ -1,24 +1,28 @@
 """Pick the few chunks of a brand's website/document text that answer a question.
 
-Why BM25 and not embeddings: a brand's whole corpus is small (25 pages, a
-few product records and documents — a few hundred chunks at most), BA
-questions are short and name the product and the fact ("caffeine", "vegan",
-"OG Luxe"), and keyword scoring is exact on exactly those words. It runs in
-milliseconds in-process, needs no second paid API call per question, no
-vector storage or backfill, and it is deterministic — so a test can say
-which chunk wins. ``utils.ai_text`` has no embeddings helper today; if recall
-on paraphrased questions turns out weak, embeddings can be added behind
-``top_chunks`` without touching the prompt.
+Uses fast in-process BM25 lexical scoring first for exact product/fact lookups,
+paired with cached OpenAI semantic embeddings (``text-embedding-3-small`` stored
+in Django's cache — zero DB migrations) to recover recall on paraphrased or
+synonym questions where BM25 finds no lexical match (or full hybrid BM25 +
+cosine fusion when ``use_embeddings=True``). Degrades cleanly to BM25 whenever
+``OPENAI_API_KEY`` is unset or embeddings are unavailable.
 """
 
 from __future__ import annotations
 
+import hashlib
+import logging
 import math
 import re
 from collections import Counter
 from dataclasses import dataclass
 
+from django.conf import settings
+from django.core.cache import cache
+
 from .crawler import display_url
+
+logger = logging.getLogger(__name__)
 
 # ~800 tokens at ~4 chars/token.
 CHUNK_CHARS = 3200
@@ -27,6 +31,10 @@ TOP_K = 4
 MAX_PER_SOURCE = 2
 _K1 = 1.4
 _B = 0.75
+_EMBED_CACHE_TTL_SECONDS = 7 * 24 * 3600
+_MAX_EMBED_CHUNKS = 250
+_SEMANTIC_ONLY_MIN_COSINE = 0.25
+_HYBRID_MIN_SCORE = 0.22
 
 _STOP = set(
     """a an and are as at be but by can do does for from has have how i if in is it its
@@ -93,12 +101,110 @@ class Chunk:
     score: float = 0.0
 
 
-def top_chunks(sources, question: str, k: int = TOP_K) -> list[Chunk]:
-    """The best ``k`` chunks for ``question`` (BM25 over the brand's sources).
+def _embed_cache_key(model_name: str, text: str) -> str:
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
+    return f"pk:emb:v1:{model_name}:{digest}"
+
+
+def _semantic_scores(chunks: list[Chunk], question: str) -> list[float] | None:
+    """Compute cached cosine similarity scores between ``question`` and each
+    chunk. Returns ``None`` if embeddings are disabled, unconfigured, or fail."""
+    if not chunks or len(chunks) > _MAX_EMBED_CHUNKS:
+        return None
+    if not (getattr(settings, "OPENAI_API_KEY", "") or "").strip():
+        return None
+
+    from utils.ai_text import (
+        AiUnavailable,
+        DEFAULT_EMBEDDING_MODEL,
+        cosine_similarity,
+        embed_texts,
+    )
+
+    model_name = (
+        getattr(settings, "OPENAI_EMBEDDING_MODEL", "") or DEFAULT_EMBEDDING_MODEL
+    ).strip() or DEFAULT_EMBEDDING_MODEL
+
+    chunk_inputs = [f"{c.label}\n{c.text}"[:2400] for c in chunks]
+    keys = [_embed_cache_key(model_name, t) for t in chunk_inputs]
+    try:
+        cached = cache.get_many(keys) or {}
+    except Exception:  # noqa: BLE001
+        cached = {}
+
+    missing_indices: list[int] = []
+    missing_texts: list[str] = []
+    for idx, key in enumerate(keys):
+        vec = cached.get(key)
+        if not isinstance(vec, list) or not vec:
+            missing_indices.append(idx)
+            missing_texts.append(chunk_inputs[idx])
+
+    try:
+        # Batch the query + any uncached chunk texts in a single OpenAI request.
+        batch_vectors, _used_model = embed_texts(
+            [question, *missing_texts],
+            model=model_name,
+            timeout=8.0,
+        )
+    except (AiUnavailable, Exception) as exc:  # noqa: BLE001
+        logger.debug("product_knowledge hybrid embeddings skipped: %s", exc)
+        return None
+
+    if not batch_vectors:
+        return None
+    q_vec = batch_vectors[0]
+    new_vecs = batch_vectors[1:]
+    to_cache: dict[str, list[float]] = {}
+    for idx, vec in zip(missing_indices, new_vecs):
+        cached[keys[idx]] = vec
+        to_cache[keys[idx]] = vec
+    if to_cache:
+        try:
+            cache.set_many(to_cache, timeout=_EMBED_CACHE_TTL_SECONDS)
+        except Exception:  # noqa: BLE001
+            pass
+
+    return [
+        max(0.0, cosine_similarity(q_vec, cached.get(key)))
+        for key in keys
+    ]
+
+
+def _select_top(chunks: list[Chunk], *, k: int, min_score: float = 0.0) -> list[Chunk]:
+    ranked = sorted(
+        (c for c in chunks if c.score > min_score),
+        key=lambda c: (-c.score, c.source_id, c.text[:40]),
+    )
+    picked: list[Chunk] = []
+    per_source: Counter = Counter()
+    for c in ranked:
+        if per_source[c.source_id] >= MAX_PER_SOURCE:
+            continue
+        picked.append(c)
+        per_source[c.source_id] += 1
+        if len(picked) >= k:
+            break
+    return picked
+
+
+def top_chunks(
+    sources,
+    question: str,
+    k: int = TOP_K,
+    *,
+    use_embeddings: bool | None = None,
+) -> list[Chunk]:
+    """The best ``k`` chunks for ``question`` (BM25 + optional cached semantic
+    embeddings over the brand's sources).
 
     ``sources`` are KnowledgeSource rows already filtered to one tenant and
-    to non-excluded, readable rows. A question with no matching words gets
-    the brand's homepage/about text as general context rather than nothing.
+    to non-excluded, readable rows. When ``use_embeddings`` is ``None``
+    (default), cached semantic embeddings run automatically if BM25 finds no
+    lexical match (recovering paraphrased questions) and
+    ``PRODUCT_KNOWLEDGE_HYBRID_EMBEDDINGS`` is enabled. Pass
+    ``use_embeddings=True`` for full hybrid BM25 + cosine fusion on every
+    query, or ``False`` for pure BM25.
     """
     chunks: list[Chunk] = []
     docs: list[list[str]] = []
@@ -118,6 +224,7 @@ def top_chunks(sources, question: str, k: int = TOP_K) -> list[Chunk]:
     df: Counter = Counter()
     for d in docs:
         df.update(set(d))
+    bm25_scores: list[float] = []
     for chunk, d in zip(chunks, docs):
         tf = Counter(d)
         score = 0.0
@@ -128,19 +235,30 @@ def top_chunks(sources, question: str, k: int = TOP_K) -> list[Chunk]:
             idf = math.log(1 + (n - df[term] + 0.5) / (df[term] + 0.5))
             score += idf * f * (_K1 + 1) / (f + _K1 * (1 - _B + _B * len(d) / avg))
         chunk.score = score
-    ranked = sorted(
-        (c for c in chunks if c.score > 0),
-        key=lambda c: (-c.score, c.source_id, c.text[:40]),
+        bm25_scores.append(score)
+
+    max_bm25 = max(bm25_scores) if bm25_scores else 0.0
+    hybrid_enabled = bool(getattr(settings, "PRODUCT_KNOWLEDGE_HYBRID_EMBEDDINGS", True))
+    want_embeddings = (
+        use_embeddings is True
+        or (use_embeddings is None and hybrid_enabled and max_bm25 <= 0.0)
     )
-    picked: list[Chunk] = []
-    per_source: Counter = Counter()
-    for c in ranked:
-        if per_source[c.source_id] >= MAX_PER_SOURCE:
-            continue
-        picked.append(c)
-        per_source[c.source_id] += 1
-        if len(picked) >= k:
-            break
+
+    if want_embeddings:
+        sem_scores = _semantic_scores(chunks, question)
+        if sem_scores is not None:
+            if max_bm25 > 0.0:
+                for chunk, bm25, cos in zip(chunks, bm25_scores, sem_scores):
+                    chunk.score = 0.55 * (bm25 / max_bm25) + 0.45 * cos
+                picked = _select_top(chunks, k=k, min_score=_HYBRID_MIN_SCORE)
+            else:
+                for chunk, cos in zip(chunks, sem_scores):
+                    chunk.score = cos
+                picked = _select_top(chunks, k=k, min_score=_SEMANTIC_ONLY_MIN_COSINE)
+            if picked:
+                return picked
+
+    picked = _select_top(chunks, k=k, min_score=0.0)
     if picked:
         return picked
     # Nothing matched: give the model the brand's own overview to work from.
