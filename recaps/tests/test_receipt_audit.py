@@ -479,7 +479,7 @@ class TestReceiptAudit(AmbassadorsGraphQLTestCase):
         flags, _ = compute_recap_flags(r.id)
         multi = [f for f in flags if f["kind"] == "multiple_receipts"]
         assert len(multi) == 1
-        assert multi[0]["severity"] == "low"
+        assert multi[0]["severity"] == "medium"
         assert "2 receipts" in multi[0]["explanation"]
 
     def test_short_clock_only_when_the_recap_reports_activity(self):

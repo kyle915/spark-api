@@ -679,7 +679,7 @@ def check_multiple_receipts(reading: dict) -> dict | None:
         "kind": "multiple_receipts",
         "message": (
             f"This photo shows {count} receipts. Spark can only read one per "
-            "photo, so take a separate photo of each receipt."
+            "photo — remove this shot and upload a separate photo for each receipt."
         ),
         "receiptCount": count,
     }

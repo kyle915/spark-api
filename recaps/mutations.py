@@ -8292,3 +8292,146 @@ class RecapMutations:
                 message=str(e),
                 input_obj=input,
             )
+
+    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    async def read_receipt_photo(
+        self,
+        info: strawberry.Info,
+        input: inputs.ReadReceiptPhotoInput,
+    ) -> types.ReadReceiptPhotoResponse:
+        """Pre-submit OCR + advisory scan for a receipt image uploaded on the
+        logged-in recap form (SparkRecapCreate). Read-only and fail-open on
+        transient/unconfigured OCR errors."""
+        import base64
+
+        from ambassadors.checkin_receipt_ocr import (
+            MAX_IMAGE_BYTES,
+            RECEIPT_UNREADABLE,
+            read_checkin_receipt,
+        )
+        from ambassadors.models import Ambassador, AmbassadorEvent
+        from events.models import Event
+        from tenants.models import TenantedUser
+        from utils.abuse.limiter import ahit
+
+        user = info.context.request.user
+        user_id = getattr(user, "id", None)
+
+        def _unavailable(message: str = RECEIPT_UNREADABLE) -> types.ReadReceiptPhotoResponse:
+            return build_mutation_response(
+                types.ReadReceiptPhotoResponse,
+                success=True,
+                available=False,
+                message=message,
+                input_obj=input,
+                advisories=[],
+            )
+
+        if user_id:
+            rl = await ahit(f"receipt-read-user:{user_id}", limit=60, window_seconds=600)
+            if not rl.allowed:
+                return _unavailable("Too many receipt scans — wait a moment and try again.")
+
+        raw_b64 = (input.image_base64 or "").strip()
+        if not raw_b64:
+            return _unavailable()
+        if raw_b64.startswith("data:") and "," in raw_b64:
+            raw_b64 = raw_b64.split(",", 1)[1]
+        if len(raw_b64) > (MAX_IMAGE_BYTES * 4 // 3) + 64:
+            return _unavailable()
+        try:
+            image_bytes = base64.b64decode(raw_b64, validate=True)
+        except Exception:
+            return _unavailable()
+        if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
+            return _unavailable()
+
+        event = None
+        ambassador = None
+        if input.event_id:
+            try:
+                event_pk = resolve_id_to_int(input.event_id)
+            except Exception:
+                event_pk = None
+            if event_pk:
+                role_slug, is_staff, is_super, email = await resolve_request_user_access(user)
+                is_admin = _is_admin_access(role_slug, is_staff, is_super, email)
+
+                @sync_to_async
+                def _load_authorized_event():
+                    ev = (
+                        Event.objects.select_related(
+                            "tenant",
+                            "request",
+                            "request__retailer",
+                            "retailer",
+                            "event_type",
+                        )
+                        .filter(id=event_pk)
+                        .first()
+                    )
+                    if ev is None:
+                        return None, None
+                    amb = (
+                        Ambassador.objects.filter(user_id=user_id).first()
+                        if user_id
+                        else None
+                    )
+                    if is_admin:
+                        return ev, amb
+                    if ev.tenant_id and user_id and TenantedUser.objects.filter(
+                        user_id=user_id, tenant_id=ev.tenant_id
+                    ).exists():
+                        return ev, amb
+                    if amb is not None and AmbassadorEvent.objects.filter(
+                        event_id=ev.id, ambassador_id=amb.id
+                    ).exists():
+                        return ev, amb
+                    # Unauthorized event_id: silently drop event context so we
+                    # never leak cross-tenant store metadata.
+                    return None, amb
+
+                event, ambassador = await _load_authorized_event()
+
+        content_type = (input.content_type or "image/jpeg").strip() or "image/jpeg"
+        try:
+            result = await sync_to_async(read_checkin_receipt)(
+                image_bytes,
+                content_type=content_type,
+                event=event,
+                ambassador=ambassador,
+                client_sha256=(input.sha256 or "").strip(),
+            )
+        except Exception:  # noqa: BLE001
+            return _unavailable()
+
+        advisories = [
+            types.ReceiptPhotoAdvisoryType(
+                kind=str(adv.get("kind") or ""),
+                message=str(adv.get("message") or ""),
+                receipt_count=(
+                    int(adv["receiptCount"])
+                    if isinstance(adv.get("receiptCount"), int)
+                    else None
+                ),
+            )
+            for adv in (result.get("advisories") or [])
+            if isinstance(adv, dict) and adv.get("kind") and adv.get("message")
+        ]
+        return build_mutation_response(
+            types.ReadReceiptPhotoResponse,
+            success=True,
+            available=bool(result.get("available")),
+            message=str(result.get("message") or ""),
+            input_obj=input,
+            proposed_spend=result.get("proposedSpend"),
+            receipt_total=result.get("receiptTotal"),
+            brand_product_subtotal=result.get("brandProductSubtotal"),
+            excluded_non_brand_total=result.get("excludedNonBrandTotal"),
+            excluded_non_brand_count=int(result.get("excludedNonBrandCount") or 0),
+            merchant=str(result.get("merchant") or ""),
+            store_number=str(result.get("storeNumber") or ""),
+            receipt_date=result.get("receiptDate") or None,
+            dedupe_key=str(result.get("dedupeKey") or ""),
+            advisories=advisories,
+        )

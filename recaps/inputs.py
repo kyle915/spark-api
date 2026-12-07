@@ -823,3 +823,16 @@ class ParseConnecteamRecapPdfInput(SparkGraphQLInput):
     pdf_gcs_path: str | None = None
     # Legacy/small-PDF fallback: base64-encoded PDF bytes.
     pdf_base64: str | None = None
+
+
+@strawberry.input
+class ReadReceiptPhotoInput(SparkGraphQLInput):
+    """Pre-submit receipt photo check for the logged-in recap form
+    (SparkRecapCreate). Read-only: runs the same OCR + advisory checks as
+    walk-up check-in (multiple receipts per photo, store/date mismatch,
+    duplicate receipt, itemized spend) without saving anything."""
+
+    image_base64: str
+    content_type: str = "image/jpeg"
+    event_id: strawberry.ID | None = None
+    sha256: str | None = None

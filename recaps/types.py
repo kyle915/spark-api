@@ -2585,3 +2585,32 @@ class DeleteRecapSectionResponse:
 class RecapListResponse:
     total_pages: int
     recaps: List[Recap]
+
+
+@strawberry.type
+class ReceiptPhotoAdvisoryType:
+    kind: str
+    message: str
+    receipt_count: int | None = None
+
+
+@strawberry.type
+class ReadReceiptPhotoResponse:
+    """Pre-submit receipt scan response mirroring public checkin receipt-read."""
+
+    success: bool
+    available: bool
+    message: str
+    client_mutation_id: strawberry.ID | None = None
+    proposed_spend: str | None = None
+    receipt_total: str | None = None
+    brand_product_subtotal: str | None = None
+    excluded_non_brand_total: str | None = None
+    excluded_non_brand_count: int = 0
+    merchant: str = ""
+    store_number: str = ""
+    receipt_date: str | None = None
+    dedupe_key: str = ""
+    advisories: list[ReceiptPhotoAdvisoryType] = strawberry.field(
+        default_factory=list,
+    )

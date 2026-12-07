@@ -30,6 +30,8 @@ Rules (kinds):
   printed total.
 * ``multiple_receipts`` — one photo shows several paper receipts; only one of
   them was read, so the others are missing from spend and duplicate checks.
+  Flagged as ``medium`` when an offline or bypassed upload slips past the
+  pre-submit blocker.
 
 Co-activation slices share photos and receipts on purpose and are never
 compared with each other.
@@ -607,7 +609,7 @@ def multiple_receipt_flags(readings) -> list[dict]:
         flags.append(
             _flag(
                 "multiple_receipts",
-                "low",
+                "medium",
                 f"One photo shows {count} receipts, but only one was read. "
                 "Crop or re-upload the others so their spend is counted.",
                 f"file:{r.custom_recap_file_id}",

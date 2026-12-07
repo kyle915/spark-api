@@ -7467,6 +7467,7 @@ type Mutation {
   exportCustomRecapsXlsx(input: ExportCustomRecapsXlsxInput!): RecapExportResponse!
   exportCustomRecapXlsx(input: ExportCustomRecapXlsxInput!): RecapExportResponse!
   recapFileDownloadUrl(input: RecapFileDownloadUrlInput!): RecapFileUrlResponse!
+  readReceiptPhoto(input: ReadReceiptPhotoInput!): ReadReceiptPhotoResponse!
   summarizeRecap(recapId: ID!, isCustom: Boolean! = false): RecapReviewerSummary
   refreshTenantFeedbackThemes(tenantId: ID!, startDate: String = null, endDate: String = null): TenantFeedbackThemes
   readRecapShelfPhotos(recapId: ID!): RecapShelfReadings!
@@ -9439,6 +9440,31 @@ input RateTypeFiltersInput {
   tenantId: ID = null
 }
 
+input ReadReceiptPhotoInput {
+  clientMutationId: ID = null
+  imageBase64: String!
+  contentType: String! = "image/jpeg"
+  eventId: ID = null
+  sha256: String = null
+}
+
+type ReadReceiptPhotoResponse {
+  success: Boolean!
+  available: Boolean!
+  message: String!
+  clientMutationId: ID
+  proposedSpend: String
+  receiptTotal: String
+  brandProductSubtotal: String
+  excludedNonBrandTotal: String
+  excludedNonBrandCount: Int!
+  merchant: String!
+  storeNumber: String!
+  receiptDate: String
+  dedupeKey: String!
+  advisories: [ReceiptPhotoAdvisoryType!]!
+}
+
 input ReassignRecapEventInput {
   clientMutationId: ID = null
   recapId: ID!
@@ -10114,6 +10140,12 @@ type ReceiptLineItem {
   unitPrice: String
   amount: String!
   isBrand: Boolean!
+}
+
+type ReceiptPhotoAdvisoryType {
+  kind: String!
+  message: String!
+  receiptCount: Int
 }
 
 type ReceiptSpendRecapRow {
