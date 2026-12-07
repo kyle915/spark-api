@@ -2567,6 +2567,14 @@ def build_public_context(event, ambassador=None) -> dict:
         from ambassadors.product_qa import public_state
 
         payload["productQa"] = public_state(tenant)
+        try:
+            from academy.readiness import cert_status_for_ba
+
+            payload["brandReadiness"] = cert_status_for_ba(
+                tenant.id, ambassador=ambassador
+            )
+        except Exception:  # noqa: BLE001 — readiness badge must never block check-in
+            logger.exception("brandReadiness failed event=%s", getattr(event, "id", None))
     if requires_store_identity(tenant, event) and not payload["timesheetOnly"]:
         payload["storeIdentity"] = store_identity_prefill(event)
     # Which program this event is — so a BA who picked one can see the page

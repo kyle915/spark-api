@@ -192,6 +192,24 @@ def _booked_shift_payload(
         confirmation=booking.confirmation,
         board_token=board.token,
     )
+    from academy.readiness import cert_status_for_ba
+
+    readiness = None
+    try:
+        readiness = cert_status_for_ba(
+            tenant.id,
+            ambassador=getattr(booking, "ambassador", None),
+            email=getattr(booking, "email", "") or "",
+            phone=getattr(booking, "phone", "") or "",
+        )
+    except Exception:  # noqa: BLE001
+        readiness = None
+
+    resolved_training_url = (
+        (readiness or {}).get("trainingUrl")
+        if (readiness and readiness.get("hasQuiz") and readiness.get("trainingUrl"))
+        else training_url_for(tenant)
+    )
     payload = {
         "title": f"{config.brand_label} · {gig.type_label} — {gig.venue}",
         "brandLabel": config.brand_label,
@@ -205,10 +223,11 @@ def _booked_shift_payload(
         "timeLabel": time_label(gig),
         "brief": gig.public_notes,
         "checkinCode": (getattr(tenant, "checkin_code", "") or "").strip(),
-        "trainingUrl": training_url_for(tenant),
+        "trainingUrl": resolved_training_url,
         "releaseToken": release_token,
         "releaseUrl": release_url,
         "skus": list(gig.skus or []),
+        "brandReadiness": readiness,
     }
     try:
         from recaps.store_prep_kit import build_store_prep_kit, prep_kit_is_empty
@@ -269,6 +288,40 @@ def _book_one(
             return payload
         if gig.spots_left <= 0:
             return {**result, "status": "full", "message": "All shifts were just taken."}
+
+        # Optional per-brand readiness / credential gate before shift claim.
+        from academy.models import TrainingHub
+        from academy.readiness import cert_status_for_ba, credential_label
+
+        readiness = cert_status_for_ba(
+            tenant.id,
+            ambassador=ambassador,
+            email=applicant.email,
+            phone=applicant.phone,
+        )
+        if readiness.get("enforcementMode") == TrainingHub.ENFORCEMENT_REQUIRED_CLAIM:
+            if readiness.get("hasQuiz") and not readiness.get("certified"):
+                return {
+                    **result,
+                    "status": "training_required",
+                    "message": (
+                        "Complete the quick brand readiness check before claiming this shift."
+                    ),
+                    "trainingUrl": readiness.get("trainingUrl") or training_url_for(tenant),
+                }
+            missing_creds = readiness.get("missingCredentials") or []
+            if missing_creds:
+                labels = [credential_label(c) for c in missing_creds]
+                return {
+                    **result,
+                    "status": "credential_required",
+                    "message": (
+                        f"Upload your {', '.join(labels)} in the Brand Hub before claiming this shift."
+                    ),
+                    "trainingUrl": readiness.get("trainingUrl") or training_url_for(tenant),
+                    "missingCredentials": missing_creds,
+                }
+
         clash = _conflicting_booking(applicant, gig)
         if clash is not None:
             return {

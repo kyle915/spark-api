@@ -1,26 +1,43 @@
-"""Public (no-JWT) endpoint behind the shareable BA training link.
+"""Public (no-JWT, code-gated) endpoints behind the shareable BA Brand Training Hub.
 
-    GET /api/public/training/<code>  → hub + ordered resources
+* ``GET  /api/public/training/<code>``                    — full Brand Hub (resources, Brand Kit, FAQs, SKUs, quiz)
+* ``POST /api/public/training/<code>/question``           — pre-shift AI Brand Coach Q&A (grounded strictly in brand sources)
+* ``POST /api/public/training/<code>/status``             — check BA's certification & uploaded compliance credential status
+* ``POST /api/public/training/<code>/quiz-submit``        — submit readiness check + attestation, return explanations & cert
+* ``POST /api/public/training/<code>/credentials/upload`` — upload compliance credential (TABC/food handler/ID) to GCS vault
 
-Possession of the code in the URL is the only credential, same as the web
-check-in link and the tokenized client-live page. The response is read-only
-and contains nothing but the training material the brand publishes to every
-BA, so there is no per-BA data to leak and no session to mint.
-
-Kept deliberately thin: parse → look up → serialise. The only real logic is
-:func:`embed_url`, which normalises a video link into something an ``<iframe>``
-can load, because the URL a person copies out of the address bar is a watch
-page, not an embed.
+Possession of the ``code`` in the URL is the credential, same as the web
+check-in link and job board. Write endpoints are rate-limited through the
+shared Postgres-backed ``utils.abuse.limiter`` for multi-instance parity.
 """
 
 from __future__ import annotations
 
+import json
+import logging
 import re
 
 from django.http import HttpRequest, JsonResponse
+from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
-from academy.models import TrainingHub
+from academy.models import TrainingHub, TrainingQuizQuestion
+from academy.readiness import (
+    ALLOWED_CREDENTIAL_TYPES,
+    cert_status_for_ba,
+    credential_expiry_state,
+    credential_label,
+    grade_and_record_quiz_attempt,
+    normalize_email,
+    normalize_phone_digits,
+    normalize_required_credentials,
+    resolve_ambassador_by_identity,
+    upload_public_credential_document,
+)
+from documents.models import AmbassadorDocument, DocumentStatus
+from utils.abuse.limiter import hit as abuse_hit
+
+logger = logging.getLogger(__name__)
 
 # youtu.be/<id>, youtube.com/watch?v=<id>, /embed/<id>, /shorts/<id>
 _YOUTUBE_RE = re.compile(
@@ -34,19 +51,12 @@ _DRIVE_RE = re.compile(r"drive\.google\.com/file/d/([A-Za-z0-9_-]+)")
 
 
 def embed_url(url: str) -> str | None:
-    """Return an iframe-safe embed URL for ``url``, or ``None``.
-
-    ``None`` means "this isn't a recognised embeddable host" — the caller
-    renders a plain link instead of an iframe, which is the correct fallback
-    for a direct MP4 or an unknown provider. Never raises.
-    """
+    """Return an iframe-safe embed URL for ``url``, or ``None``."""
     if not url:
         return None
 
     m = _YOUTUBE_RE.search(url)
     if m:
-        # nocookie host: the training page is sent to contractors, and there
-        # is no reason for it to drop advertising cookies on their phones.
         return f"https://www.youtube-nocookie.com/embed/{m.group(1)}?rel=0"
 
     m = _VIMEO_RE.search(url)
@@ -58,6 +68,43 @@ def embed_url(url: str) -> str | None:
         return f"https://drive.google.com/file/d/{m.group(1)}/preview"
 
     return None
+
+
+def _client_ip(request: HttpRequest) -> str:
+    xff = (request.META.get("HTTP_X_FORWARDED_FOR") or "").strip()
+    if xff:
+        return xff.split(",")[0].strip()[:64] or "unknown"
+    return (request.META.get("REMOTE_ADDR") or "unknown")[:64]
+
+
+def _rate_limited(bucket: str, key: str, *, limit: int, window_seconds: int) -> bool:
+    try:
+        return not abuse_hit(
+            f"training:{bucket}:{key}",
+            limit=limit,
+            window_seconds=window_seconds,
+        ).allowed
+    except Exception:  # noqa: BLE001 — never block training on limiter glitch
+        return False
+
+
+def _json_body(request: HttpRequest) -> dict:
+    try:
+        raw = json.loads((request.body or b"{}").decode("utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _load_active_hub(code: str) -> TrainingHub | None:
+    normalized = (code or "").strip().upper()
+    if not normalized:
+        return None
+    return (
+        TrainingHub.objects.filter(code=normalized, is_active=True)
+        .select_related("tenant")
+        .first()
+    )
 
 
 def _resource_payload(res) -> dict:
@@ -72,28 +119,85 @@ def _resource_payload(res) -> dict:
     }
 
 
+def _brand_kit_payload(tenant) -> dict:
+    from events.models import Product
+    from tenants.brand_kit import _format_msrp, effective_target_msrp
+    from tenants.models import normalize_shopper_faqs
+    from utils.gcs import extract_blob_name_from_url, public_url
+
+    skus: list[dict] = []
+    products = (
+        Product.objects.filter(tenant_id=tenant.id, is_archived=False)
+        .select_related("product_type")
+        .order_by("product_type__name", "name", "id")[:80]
+    )
+    for p in products:
+        blob = getattr(p.image, "name", None) if p.image else None
+        img_url = public_url(extract_blob_name_from_url(blob)) if blob else None
+        skus.append(
+            {
+                "id": str(p.id),
+                "name": p.name or "",
+                "category": getattr(p.product_type, "name", None) if p.product_type_id else None,
+                "description": (p.description or "").strip(),
+                "imageUrl": img_url,
+            }
+        )
+
+    return {
+        "talkingPoints": (getattr(tenant, "ba_product_notes", "") or "").strip(),
+        "targetMsrp": _format_msrp(effective_target_msrp(tenant)),
+        "shopperFaqs": normalize_shopper_faqs(getattr(tenant, "shopper_faqs", None)),
+        "activeSkus": skus,
+    }
+
+
+def _quiz_payload(hub: TrainingHub) -> dict:
+    questions = [
+        {
+            "id": q.id,
+            "order": q.order,
+            "prompt": q.prompt,
+            "choices": list(q.choices or []),
+        }
+        for q in TrainingQuizQuestion.objects.filter(hub_id=hub.id, is_active=True).order_by(
+            "order", "id"
+        )
+    ]
+    req_creds = normalize_required_credentials(getattr(hub, "required_credentials", []))
+    return {
+        "version": int(hub.quiz_version or 1),
+        "passingScorePct": int(hub.passing_score_pct or 80),
+        "attestationText": (hub.attestation_text or "").strip(),
+        "enforcementMode": hub.enforcement_mode or TrainingHub.ENFORCEMENT_SOFT_NUDGE,
+        "requiredCredentials": [
+            {"docType": c, "label": credential_label(c)} for c in req_creds
+        ],
+        "availableCredentialTypes": [
+            {"docType": c, "label": credential_label(c)} for c in ALLOWED_CREDENTIAL_TYPES
+        ],
+        "questions": questions,
+    }
+
+
 @require_http_methods(["GET"])
 def public_training_hub(request: HttpRequest, code: str) -> JsonResponse:
-    """Everything the public training page needs, in one call."""
-    normalized = (code or "").strip().upper()
+    """Everything the public Brand Training Hub needs, in one offline-cacheable call."""
+    from ambassadors import product_qa
 
-    hub = (
-        TrainingHub.objects.filter(code=normalized, is_active=True)
-        .select_related("tenant")
-        .first()
-    )
+    hub = _load_active_hub(code)
     if hub is None:
-        # Same message for "wrong code" and "retired campaign" — a public
-        # endpoint shouldn't confirm which codes exist.
         return JsonResponse(
             {"error": "not_found", "message": "Training link not found."},
             status=404,
         )
 
+    tenant = hub.tenant
     resources = [
         _resource_payload(r)
         for r in hub.resources.filter(published=True).order_by("order", "id")
     ]
+    qa_state = product_qa.public_state(tenant)
 
     return JsonResponse(
         {
@@ -101,7 +205,252 @@ def public_training_hub(request: HttpRequest, code: str) -> JsonResponse:
             "title": hub.title,
             "subtitle": hub.subtitle,
             "intro": hub.intro,
-            "brandName": getattr(hub.tenant, "name", "") or "",
+            "brandName": getattr(tenant, "name", "") or "",
+            "brandKit": _brand_kit_payload(tenant),
+            "aiQaAvailable": bool(qa_state.get("available")),
+            "quiz": _quiz_payload(hub),
             "resources": resources,
         }
     )
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def public_training_question(request: HttpRequest, code: str) -> JsonResponse:
+    """Pre-shift AI Brand Coach Q&A grounded strictly in this brand's material."""
+    from ambassadors import product_qa
+    from tenants.models import BaProductQuestion
+
+    ip = _client_ip(request)
+    if _rate_limited("qa-ip", ip, limit=30, window_seconds=300):
+        return JsonResponse(
+            {"error": "rate_limited", "message": "Too many questions — wait a moment and try again."},
+            status=429,
+        )
+
+    hub = _load_active_hub(code)
+    if hub is None:
+        return JsonResponse(
+            {"error": "not_found", "message": "Training link not found."},
+            status=404,
+        )
+    tenant = hub.tenant
+
+    data = _json_body(request)
+    question = data.get("question")
+    question = " ".join(question.split()) if isinstance(question, str) else ""
+    if len(question) < 3:
+        return JsonResponse(
+            {"error": "empty_question", "message": "Type a question first."},
+            status=400,
+        )
+    if len(question) > product_qa.QUESTION_MAX_CHARS:
+        return JsonResponse(
+            {
+                "error": "question_too_long",
+                "message": f"Keep it under {product_qa.QUESTION_MAX_CHARS} characters.",
+            },
+            status=400,
+        )
+
+    if _rate_limited("qa-tenant", str(tenant.id), limit=300, window_seconds=3600):
+        return JsonResponse(
+            {"error": "rate_limited", "message": "Too many questions right now — try again shortly."},
+            status=429,
+        )
+
+    amb = resolve_ambassador_by_identity(
+        email=str(data.get("email") or ""),
+        phone=str(data.get("phone") or ""),
+    )
+
+    try:
+        result = product_qa.answer_question(tenant=tenant, question=question)
+    except Exception:  # noqa: BLE001
+        logger.exception("training product question failed code=%s", code)
+        result = {
+            "answer": product_qa.AI_UNAVAILABLE,
+            "outcome": BaProductQuestion.OUTCOME_AI_UNAVAILABLE,
+            "answered": False,
+            "source": "",
+        }
+
+    # Log to BaProductQuestion so unanswered pre-shift questions feed the FAQ flywheel.
+    logged_result = {**result, "source": result.get("source") or "Training hub"}
+    product_qa.log_question(
+        tenant=tenant,
+        event=None,
+        ambassador=amb,
+        question=question,
+        result=logged_result,
+    )
+
+    return JsonResponse(
+        {
+            "answer": result["answer"],
+            "answered": bool(result["answered"]),
+            "outcome": result["outcome"],
+            "source": result["source"],
+        }
+    )
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def public_training_status(request: HttpRequest, code: str) -> JsonResponse:
+    """Look up a BA's certification + uploaded compliance doc statuses (no PII leaked)."""
+    ip = _client_ip(request)
+    if _rate_limited("status-ip", ip, limit=40, window_seconds=300):
+        return JsonResponse(
+            {"error": "rate_limited", "message": "Too many checks — wait a moment."},
+            status=429,
+        )
+
+    hub = _load_active_hub(code)
+    if hub is None:
+        return JsonResponse(
+            {"error": "not_found", "message": "Training link not found."},
+            status=404,
+        )
+
+    data = _json_body(request)
+    email = normalize_email(str(data.get("email") or ""))
+    phone = normalize_phone_digits(str(data.get("phone") or ""))
+    if not email and not phone:
+        return JsonResponse(
+            {"error": "identity_required", "message": "Enter your email or cell number to check status."},
+            status=400,
+        )
+
+    amb = resolve_ambassador_by_identity(email=email, phone=phone)
+    status = cert_status_for_ba(hub.tenant_id, ambassador=amb, email=email, phone=phone, hub=hub)
+
+    docs_summary: list[dict] = []
+    if amb is not None:
+        for doc in (
+            AmbassadorDocument.objects.filter(
+                ambassador_id=amb.id, status=DocumentStatus.ACTIVE
+            )
+            .only("id", "doc_type", "title", "expires_on", "verification_status")
+            .order_by("-created_at")[:20]
+        ):
+            docs_summary.append(
+                {
+                    "id": str(doc.id),
+                    "docType": doc.doc_type,
+                    "docTypeLabel": credential_label(doc.doc_type),
+                    "title": doc.title or credential_label(doc.doc_type),
+                    "expiresOn": doc.expires_on.isoformat() if doc.expires_on else None,
+                    "expiryState": credential_expiry_state(doc.expires_on),
+                    "verificationStatus": doc.verification_status,
+                }
+            )
+
+    return JsonResponse(
+        {
+            **status,
+            "credentials": docs_summary,
+        }
+    )
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def public_training_quiz_submit(request: HttpRequest, code: str) -> JsonResponse:
+    """Grade readiness check + attestation and issue a versioned BrandCertification."""
+    ip = _client_ip(request)
+    if _rate_limited("quiz-ip", ip, limit=30, window_seconds=300):
+        return JsonResponse(
+            {"error": "rate_limited", "message": "Too many attempts — wait a few minutes and try again."},
+            status=429,
+        )
+
+    hub = _load_active_hub(code)
+    if hub is None:
+        return JsonResponse(
+            {"error": "not_found", "message": "Training link not found."},
+            status=404,
+        )
+
+    data = _json_body(request)
+    ba_name = " ".join(str(data.get("name") or "").split())[:160]
+    ba_email = normalize_email(str(data.get("email") or ""))
+    ba_phone = normalize_phone_digits(str(data.get("phone") or ""))
+    if not ba_name:
+        return JsonResponse(
+            {"error": "name_required", "message": "Enter your full name first."},
+            status=400,
+        )
+    if not ba_email and not ba_phone:
+        return JsonResponse(
+            {"error": "contact_required", "message": "Enter your email or 10-digit cell number so we can save your certification."},
+            status=400,
+        )
+
+    raw_answers = data.get("answers") or {}
+    parsed_answers: dict[int, int] = {}
+    if isinstance(raw_answers, dict):
+        for k, v in raw_answers.items():
+            try:
+                parsed_answers[int(k)] = int(v)
+            except (TypeError, ValueError):
+                continue
+    elif isinstance(raw_answers, list):
+        for item in raw_answers:
+            if not isinstance(item, dict):
+                continue
+            try:
+                parsed_answers[int(item["questionId"])] = int(item["chosenIndex"])
+            except (KeyError, TypeError, ValueError):
+                continue
+
+    outcome = grade_and_record_quiz_attempt(
+        hub=hub,
+        ba_name=ba_name,
+        ba_email=ba_email,
+        ba_phone=ba_phone,
+        submitted_answers=parsed_answers,
+        attested=bool(data.get("attested")),
+    )
+    if not outcome.get("ok"):
+        return JsonResponse(
+            {"error": "validation_error", "message": outcome.get("error") or "Unable to submit check."},
+            status=400,
+        )
+    return JsonResponse(outcome)
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def public_training_credential_upload(request: HttpRequest, code: str) -> JsonResponse:
+    """Public multipart credential upload (TABC, food handler, ID) onto AmbassadorDocument."""
+    ip = _client_ip(request)
+    if _rate_limited("cred-upload-ip", ip, limit=15, window_seconds=600):
+        return JsonResponse(
+            {"error": "rate_limited", "message": "Too many uploads — wait a few minutes."},
+            status=429,
+        )
+
+    hub = _load_active_hub(code)
+    if hub is None:
+        return JsonResponse(
+            {"error": "not_found", "message": "Training link not found."},
+            status=404,
+        )
+
+    uploaded = request.FILES.get("file")
+    result = upload_public_credential_document(
+        uploaded_file=uploaded,
+        doc_type=request.POST.get("docType") or request.POST.get("doc_type") or "",
+        title=request.POST.get("title") or "",
+        expires_on_raw=request.POST.get("expiresOn") or request.POST.get("expires_on") or "",
+        ba_name=request.POST.get("name") or "",
+        ba_email=request.POST.get("email") or "",
+        ba_phone=request.POST.get("phone") or "",
+    )
+    if not result.get("ok"):
+        return JsonResponse(
+            {"error": "upload_failed", "message": result.get("error") or "Upload failed."},
+            status=400,
+        )
+    return JsonResponse(result)

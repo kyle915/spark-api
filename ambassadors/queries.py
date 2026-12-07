@@ -2410,6 +2410,17 @@ class TalentProfileDetailQueries:
         in that tenant (worked/assigned a gig there).
         """
         from events.queries import EventQueriesService
+        from utils.graphql.permissions import (
+            _is_admin_access,
+            resolve_request_user_access,
+        )
+
+        request = getattr(getattr(info, "context", None), "request", None)
+        caller_user = getattr(request, "user", None)
+        role_slug, is_staff, is_super, caller_email = await resolve_request_user_access(
+            caller_user, request=request
+        )
+        caller_is_admin = _is_admin_access(role_slug, is_staff, is_super, caller_email)
 
         service = EventQueriesService()
         try:
@@ -2450,9 +2461,53 @@ class TalentProfileDetailQueries:
                 models.AmbassadorPhoto.objects.filter(ambassador_id=ambassador.id)
             )
 
+        def _fetch_brand_certs() -> list[types.AmbassadorBrandCertType]:
+            from django.utils import timezone as _tz_now
+            from academy.models import BrandCertification, TrainingHub
+            from academy.readiness import _cert_is_valid_for_hub
+
+            qs = (
+                BrandCertification.objects.filter(
+                    ambassador_id=ambassador.id,
+                    revoked_at__isnull=True,
+                )
+                .select_related("tenant", "hub")
+                .order_by("-certified_at")
+            )
+            if not caller_is_admin:
+                qs = qs.filter(tenant_id=resolved_tenant_id)
+            rows = list(qs[:30])
+            if not rows:
+                return []
+            tids = {r.tenant_id for r in rows}
+            hubs_by_tenant: dict[int, TrainingHub] = {}
+            for h in TrainingHub.objects.filter(tenant_id__in=tids, is_active=True).order_by("id"):
+                hubs_by_tenant.setdefault(h.tenant_id, h)
+            now = _tz_now.now()
+            out: list[types.AmbassadorBrandCertType] = []
+            for cert in rows:
+                hub = hubs_by_tenant.get(cert.tenant_id) or cert.hub
+                ok, _recert = _cert_is_valid_for_hub(cert, hub, now)
+                cur_ver = int(getattr(hub, "quiz_version", 1) or 1) if hub else int(cert.quiz_version or 1)
+                out.append(
+                    types.AmbassadorBrandCertType(
+                        id=strawberry.ID(str(cert.id)),
+                        tenant_id=strawberry.ID(str(cert.tenant_id)),
+                        tenant_name=(getattr(cert.tenant, "name", "") or "").strip(),
+                        quiz_version=int(cert.quiz_version or 1),
+                        current_version=cur_ver,
+                        status="certified" if ok else "needs_recert",
+                        certified_at=cert.certified_at.isoformat() if cert.certified_at else "",
+                        expires_at=cert.expires_at.isoformat() if cert.expires_at else None,
+                        score_correct=int(cert.score_correct or 0),
+                        score_total=int(cert.score_total or 0),
+                    )
+                )
+            return out
+
         from ambassadors.reliability import compute_reliability
 
-        photos, gig_history, stats, reliability = await asyncio.gather(
+        photos, gig_history, stats, reliability, brand_certs = await asyncio.gather(
             fetch_photos(),
             sync_to_async(_gig_rows_for_ambassador)(
                 ambassador.id, resolved_tenant_id
@@ -2462,6 +2517,7 @@ class TalentProfileDetailQueries:
             # across all tenants), not tenant-scoped — a BA's dependability is
             # a property of the BA, so it reads the same from any admin.
             sync_to_async(compute_reliability)(ambassador.user_id),
+            sync_to_async(_fetch_brand_certs)(),
         )
 
         user = ambassador.user
@@ -2491,6 +2547,7 @@ class TalentProfileDetailQueries:
             else None,
             photos=photos,
             gig_history=gig_history,
+            brand_certifications=brand_certs,
             rating_average=stats["rating_average"],
             rating_count=stats["rating_count"],
             jobs_count=stats["jobs_count"],

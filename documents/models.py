@@ -21,6 +21,12 @@ class DocumentStatus(models.TextChoices):
     ARCHIVED = "archived", "Archived"
 
 
+class VerificationStatus(models.TextChoices):
+    PENDING = "pending", "Pending review"
+    VERIFIED = "verified", "Verified"
+    REJECTED = "rejected", "Rejected"
+
+
 class AmbassadorDocument(models.Model):
     """A compliance document a BA uploads to their vault.
 
@@ -62,6 +68,21 @@ class AmbassadorDocument(models.Model):
         choices=DocumentStatus.choices,
         default=DocumentStatus.ACTIVE,
     )
+    verification_status = models.CharField(
+        max_length=16,
+        choices=VerificationStatus.choices,
+        default=VerificationStatus.PENDING,
+        db_index=True,
+    )
+    verified_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="verified_ambassador_documents",
+    )
+    verified_at = models.DateTimeField(null=True, blank=True)
+    rejection_reason = models.CharField(max_length=300, blank=True, default="")
 
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -83,6 +104,7 @@ class AmbassadorDocument(models.Model):
         ordering = ["-created_at"]
         indexes = [
             models.Index(fields=["ambassador", "status"]),
+            models.Index(fields=["ambassador", "verification_status"]),
             models.Index(fields=["expires_on"]),
         ]
 

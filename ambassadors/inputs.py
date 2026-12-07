@@ -189,6 +189,11 @@ class AmbassadorFiltersInput:
     # punctuation only) matches phone digits in any format. Never matches a
     # walk-up identity's synthetic checkin-<phone>@walkup.spark address.
     talent_search: str | None = None
+    # Filter to BAs holding a valid BrandCertification for this tenant.
+    certified_for_tenant_id: strawberry.ID | None = None
+    # Filter to BAs holding an active, non-expired, non-rejected credential of
+    # this DocumentType (e.g. "alcohol_cert", "food_handler").
+    has_credential_type: str | None = None
 
 
 @strawberry.input

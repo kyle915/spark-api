@@ -50,6 +50,7 @@ from tenants.dashboard.schema import DashboardQueries
 from tenants.dashboard.mutations import DashboardMutations
 from jobs.schema import ClientJobMutations, ClientJobQueries
 from academy.schema import AcademyQueryClient, AcademyMutationsClient
+from documents.client_schema import DocumentMutationsClient, DocumentQueryClient
 from wingspan.schema import WingspanQueryClient
 from chats.schema import ChatQueryClient, ChatMutationsClient
 from announcements.schema import AnnouncementQueryClient, AnnouncementMutationsClient
@@ -124,6 +125,7 @@ QueryClients = merge_types(
         BrandGroupQueries,
         GCSQuery,
         AcademyQueryClient,
+        DocumentQueryClient,
         WingspanQueryClient,
         ChatQueryClient,
         AnnouncementQueryClient,
@@ -169,6 +171,7 @@ MutationClients = merge_types(
         DashboardMutations,
         BrandGroupMutations,
         AcademyMutationsClient,
+        DocumentMutationsClient,
         ChatMutationsClient,
         AnnouncementMutationsClient,
         ReceiptMutationsClient,

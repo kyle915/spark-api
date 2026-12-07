@@ -218,6 +218,8 @@ class LiveBoardBA:
     booking_source: str | None = None
     # BA cell phone for 1-click SMS / Call on the admin Live Board (never sent to clients).
     phone: str | None = None
+    brand_certified: bool = False
+    cert_status: str = "not_required"
 
 
 @strawberry.type
@@ -491,9 +493,27 @@ class LiveBoardQueries:
             taps = _last_clock_in_taps(event_ids)
             points = event_map_points(events)  # one query for the board
 
+            from academy.readiness import certified_ambassador_ids_for_tenant
+
+            amb_ids_by_tenant: dict[int, set[int]] = {}
+            for ev in events:
+                if not ev.tenant_id:
+                    continue
+                bucket = amb_ids_by_tenant.setdefault(ev.tenant_id, set())
+                for ae in ev.ambassadors_events.all():
+                    if ae.ambassador_id:
+                        bucket.add(ae.ambassador_id)
+            cert_by_tenant: dict[int, tuple[set[int], set[int], bool]] = {
+                tid: certified_ambassador_ids_for_tenant(tid, aids)
+                for tid, aids in amb_ids_by_tenant.items()
+            }
+
             grace = timedelta(minutes=NO_SHOW_GRACE_MIN)
             shifts: list[LiveBoardShift] = []
             for ev in events:
+                cert_ids, recert_ids, has_quiz = cert_by_tenant.get(
+                    ev.tenant_id, (set(), set(), False)
+                )
                 start = getattr(ev, "start_time", None)
                 end = getattr(ev, "end_time", None)
                 started = bool(start and start <= now)
@@ -548,6 +568,16 @@ class LiveBoardQueries:
 
                     loc = locs.get((ev.id, amb.id)) or {}
                     raw_phone = (getattr(amb, "phone", None) or "").strip()
+                    is_cert = amb.id in cert_ids
+                    c_status = (
+                        "certified"
+                        if is_cert
+                        else (
+                            "needs_recert"
+                            if amb.id in recert_ids
+                            else ("uncertified" if has_quiz else "not_required")
+                        )
+                    )
                     assigned.append(
                         LiveBoardBA(
                             ambassador_uuid=str(amb.uuid),
@@ -565,6 +595,8 @@ class LiveBoardQueries:
                             registered_at=_iso(getattr(ae, "created_at", None)),
                             booking_source=getattr(ae, "source", None) or None,
                             phone=raw_phone or None,
+                            brand_certified=is_cert,
+                            cert_status=c_status,
                         )
                     )
 

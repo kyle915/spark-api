@@ -650,20 +650,32 @@ def compute_smart_ba_matches(
     }
 
     # Active compliance / brand certification documents
+    from academy.readiness import certified_ambassador_ids_for_tenant
+    from documents.models import VerificationStatus
+
     active_cert_bas: set[int] = set()
     brand_cert_doc_bas: set[int] = set()
     today = now.date()
-    for amb_id, doc_type, title, expires_on in AmbassadorDocument.objects.filter(
-        ambassador_id__in=ba_ids,
-        status=DocumentStatus.ACTIVE,
-        doc_type__in=CERT_DOC_TYPES,
-    ).values_list("ambassador_id", "doc_type", "title", "expires_on"):
+    for amb_id, doc_type, title, expires_on in (
+        AmbassadorDocument.objects.filter(
+            ambassador_id__in=ba_ids,
+            status=DocumentStatus.ACTIVE,
+            doc_type__in=CERT_DOC_TYPES,
+        )
+        .exclude(verification_status=VerificationStatus.REJECTED)
+        .values_list("ambassador_id", "doc_type", "title", "expires_on")
+    ):
         if expires_on is not None and expires_on < today:
             continue
         aid = int(amb_id)
         active_cert_bas.add(aid)
         if tenant_name and title and tenant_name in title.lower():
             brand_cert_doc_bas.add(aid)
+
+    # Real BrandCertification completions (from /training/:code readiness quiz).
+    verified_brand_cert_bas, _recert_bas, has_brand_quiz = (
+        certified_ambassador_ids_for_tenant(tenant_id, ba_ids)
+    )
 
     uph_map = _units_per_hour_by_ambassador(tenant_id, ba_ids)
     rel_map = _checkin_reliability_by_ambassador(candidates, now)
@@ -674,12 +686,18 @@ def compute_smart_ba_matches(
         gigs = brand_gigs_map.get(ba_id, 0)
         is_fav = ba_id in favorited_ids
         has_cert = ba_id in active_cert_bas
-        brand_certified = (
-            ba_id in brand_cert_doc_bas
-            or gigs >= 2
-            or (is_fav and gigs >= 1)
-            or (has_cert and gigs >= 1)
-        )
+        if has_brand_quiz:
+            brand_certified = (
+                ba_id in verified_brand_cert_bas or ba_id in brand_cert_doc_bas
+            )
+        else:
+            brand_certified = (
+                ba_id in verified_brand_cert_bas
+                or ba_id in brand_cert_doc_bas
+                or gigs >= 2
+                or (is_fav and gigs >= 1)
+                or (has_cert and gigs >= 1)
+            )
 
         distance = (
             _haversine_miles(target_coords, ba.coordinates)

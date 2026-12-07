@@ -1974,6 +1974,42 @@ class AmbassadorQueriesService(SparkGraphQLMixin):
             if talent_search and talent_search.strip():
                 queryset = apply_talent_search(queryset, talent_search)
 
+            cert_tid_raw = getattr(filters, "certified_for_tenant_id", None) if filters else None
+            if cert_tid_raw:
+                from academy.readiness import certified_ambassador_ids_for_tenant
+                from utils.graphql.mixins import resolve_id_to_int
+
+                try:
+                    cert_tid = resolve_id_to_int(cert_tid_raw)
+                except Exception:  # noqa: BLE001
+                    cert_tid = None
+                if cert_tid:
+                    cert_ids, _recert, _has_q = certified_ambassador_ids_for_tenant(cert_tid)
+                    queryset = queryset.filter(id__in=cert_ids) if cert_ids else queryset.none()
+
+            cred_type_raw = getattr(filters, "has_credential_type", None) if filters else None
+            if cred_type_raw and str(cred_type_raw).strip():
+                from django.db.models import Exists, OuterRef
+                from django.utils import timezone as _tz_now
+                from documents.models import (
+                    AmbassadorDocument,
+                    DocumentStatus,
+                    VerificationStatus,
+                )
+
+                clean_cred = str(cred_type_raw).strip().lower()
+                today = _tz_now.now().date()
+                doc_subq = (
+                    AmbassadorDocument.objects.filter(
+                        ambassador_id=OuterRef("pk"),
+                        doc_type=clean_cred,
+                        status=DocumentStatus.ACTIVE,
+                    )
+                    .exclude(verification_status=VerificationStatus.REJECTED)
+                    .filter(Q(expires_on__isnull=True) | Q(expires_on__gte=today))
+                )
+                queryset = queryset.filter(Exists(doc_subq))
+
             if q:
                 queryset = queryset.filter(
                     Q(user__email__icontains=q)

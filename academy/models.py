@@ -115,6 +115,33 @@ class TrainingHub(models.Model):
     # finished campaign's link stops working but stays re-openable.
     is_active = models.BooleanField(default=True)
 
+    # --- Brand Readiness & Certification policy ---
+    ENFORCEMENT_OFF = "off"
+    ENFORCEMENT_SOFT_NUDGE = "soft_nudge"
+    ENFORCEMENT_REQUIRED_CLAIM = "required_claim"
+    ENFORCEMENT_REQUIRED_CHECKIN = "required_checkin"
+    ENFORCEMENT_CHOICES = [
+        (ENFORCEMENT_OFF, "Off"),
+        (ENFORCEMENT_SOFT_NUDGE, "Soft nudge"),
+        (ENFORCEMENT_REQUIRED_CLAIM, "Required before shift claim"),
+        (ENFORCEMENT_REQUIRED_CHECKIN, "Required before check-in"),
+    ]
+
+    enforcement_mode = models.CharField(
+        max_length=24,
+        choices=ENFORCEMENT_CHOICES,
+        default=ENFORCEMENT_SOFT_NUDGE,
+    )
+    # Optional list of documents.DocumentType values required for shifts on
+    # this brand (e.g. ["alcohol_cert"], ["food_handler"]).
+    required_credentials = models.JSONField(default=list, blank=True)
+    passing_score_pct = models.PositiveSmallIntegerField(default=80)
+    # Bump when major SKUs/rules change so prior completions show "Re-cert needed".
+    quiz_version = models.PositiveIntegerField(default=1)
+    attestation_text = models.TextField(blank=True, default="")
+    # Null = valid until quiz_version bumps; otherwise expires N days after pass.
+    cert_valid_days = models.PositiveIntegerField(null=True, blank=True)
+
     created_at = models.DateTimeField(auto_now_add=True, editable=False)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -179,3 +206,140 @@ class TrainingResource(models.Model):
 
     def __str__(self) -> str:  # pragma: no cover - debug only
         return f"{self.title} ({self.kind})"
+
+
+class TrainingQuizQuestion(models.Model):
+    """One multiple-choice / true-false readiness check question on a TrainingHub."""
+
+    id = models.BigAutoField(primary_key=True)
+    hub = models.ForeignKey(
+        TrainingHub,
+        on_delete=models.CASCADE,
+        related_name="quiz_questions",
+    )
+    order = models.IntegerField(default=0)
+    prompt = models.TextField()
+    # Ordered list of 2–4 plain-text answer choices.
+    choices = models.JSONField(default=list)
+    correct_index = models.PositiveSmallIntegerField(default=0)
+    # Instant learning explanation shown after the BA submits.
+    explanation = models.TextField(blank=True, default="")
+    is_active = models.BooleanField(default=True)
+
+    created_at = models.DateTimeField(auto_now_add=True, editable=False)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["order", "id"]
+        indexes = [
+            models.Index(fields=["hub", "is_active", "order"]),
+        ]
+
+    def __str__(self) -> str:  # pragma: no cover - debug only
+        return f"Q{self.order + 1}: {self.prompt[:60]}"
+
+
+class TrainingQuizAttempt(models.Model):
+    """Audit trail of each readiness check attempt submitted on /training/:code."""
+
+    id = models.BigAutoField(primary_key=True)
+    uuid = models.UUIDField(default=uuid7, unique=True, editable=False)
+    hub = models.ForeignKey(
+        TrainingHub,
+        on_delete=models.CASCADE,
+        related_name="quiz_attempts",
+    )
+    tenant = models.ForeignKey(
+        Tenant,
+        on_delete=models.RESTRICT,
+        related_name="training_quiz_attempts",
+    )
+    ambassador = models.ForeignKey(
+        "ambassadors.Ambassador",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="training_quiz_attempts",
+    )
+    ba_name = models.CharField(max_length=160, blank=True, default="")
+    ba_email = models.CharField(max_length=254, blank=True, default="", db_index=True)
+    ba_phone = models.CharField(max_length=32, blank=True, default="", db_index=True)
+
+    quiz_version = models.PositiveIntegerField(default=1)
+    score_correct = models.PositiveSmallIntegerField(default=0)
+    score_total = models.PositiveSmallIntegerField(default=0)
+    passed = models.BooleanField(default=False, db_index=True)
+    attested = models.BooleanField(default=False)
+    answers = models.JSONField(default=list, blank=True)
+
+    created_at = models.DateTimeField(auto_now_add=True, editable=False)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        indexes = [
+            models.Index(fields=["tenant", "ambassador", "-created_at"]),
+            models.Index(fields=["hub", "passed", "-created_at"]),
+        ]
+
+
+class BrandCertification(models.Model):
+    """Verified brand readiness record earned when a BA passes a hub check."""
+
+    id = models.BigAutoField(primary_key=True)
+    uuid = models.UUIDField(default=uuid7, unique=True, editable=False)
+    tenant = models.ForeignKey(
+        Tenant,
+        on_delete=models.RESTRICT,
+        related_name="brand_certifications",
+    )
+    hub = models.ForeignKey(
+        TrainingHub,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="certifications",
+    )
+    ambassador = models.ForeignKey(
+        "ambassadors.Ambassador",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="brand_certifications",
+    )
+    ba_name = models.CharField(max_length=160, blank=True, default="")
+    ba_email = models.CharField(max_length=254, blank=True, default="", db_index=True)
+    ba_phone = models.CharField(max_length=32, blank=True, default="", db_index=True)
+
+    quiz_version = models.PositiveIntegerField(default=1)
+    latest_attempt = models.ForeignKey(
+        TrainingQuizAttempt,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
+    score_correct = models.PositiveSmallIntegerField(default=0)
+    score_total = models.PositiveSmallIntegerField(default=0)
+
+    certified_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    revoked_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="revoked_brand_certifications",
+    )
+
+    class Meta:
+        ordering = ["-certified_at", "-id"]
+        indexes = [
+            models.Index(fields=["tenant", "ambassador"]),
+            models.Index(fields=["tenant", "ba_email"]),
+            models.Index(fields=["tenant", "ba_phone"]),
+        ]
+
+    def __str__(self) -> str:  # pragma: no cover - debug only
+        who = self.ba_name or self.ba_email or self.ba_phone or str(self.ambassador_id)
+        return f"BrandCert({self.tenant_id}, {who}, v{self.quiz_version})"

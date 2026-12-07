@@ -302,11 +302,37 @@ def board_for_token(token: str) -> tuple[JobBoard, JobBoardConfig] | None:
 
 
 def public_board_payload(board: JobBoard, config: JobBoardConfig, *, now=None) -> dict:
+    from academy.models import TrainingQuizQuestion
+    from academy.readiness import (
+        active_hub_for_tenant,
+        credential_label,
+        normalize_required_credentials,
+        public_training_url_for_code,
+    )
+
     gigs = [g for g in list_gigs(board.tenant, now=now) if g.on_board]
     markets = sorted({g.area for g in gigs if g.area})
+    hub = active_hub_for_tenant(board.tenant_id)
+    training_hub = None
+    if hub is not None:
+        req_creds = normalize_required_credentials(getattr(hub, "required_credentials", []))
+        has_quiz = TrainingQuizQuestion.objects.filter(
+            hub_id=hub.id, is_active=True
+        ).exists()
+        training_hub = {
+            "code": hub.code,
+            "url": public_training_url_for_code(hub.code),
+            "title": hub.title or "",
+            "hasQuiz": has_quiz,
+            "enforcementMode": hub.enforcement_mode,
+            "requiredCredentials": [
+                {"docType": c, "label": credential_label(c)} for c in req_creds
+            ],
+        }
     return {
         "brand": {**_brand_payload(board.tenant), "label": config.brand_label},
         "gigs": [public_gig(g) for g in gigs],
         "markets": markets,
         "contactEmail": STAFFING_EMAIL,
+        "trainingHub": training_hub,
     }

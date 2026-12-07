@@ -32,6 +32,8 @@ class StaffingBoardBA:
     ambassador_id: str
     name: str
     is_approved: bool
+    brand_certified: bool = False
+    cert_status: str = "not_required"
 
 
 @strawberry.type
@@ -144,14 +146,32 @@ class StaffingBoardQueries:
             elif resolved_tid is not None:
                 qs = qs.filter(tenant_id=resolved_tid)
 
+            from academy.readiness import certified_ambassador_ids_for_tenant
             from events.map_points import event_map_points
 
             events = list(qs[:600])
             points = event_map_points(events)  # one query for the board
 
+            # Batch-resolve BrandCertification status per tenant on the board.
+            amb_ids_by_tenant: dict[int, set[int]] = {}
+            for ev in events:
+                if not ev.tenant_id:
+                    continue
+                bucket = amb_ids_by_tenant.setdefault(ev.tenant_id, set())
+                for ae in ev.ambassadors_events.all():
+                    if ae.ambassador_id:
+                        bucket.add(ae.ambassador_id)
+            cert_by_tenant: dict[int, tuple[set[int], set[int], bool]] = {
+                tid: certified_ambassador_ids_for_tenant(tid, aids)
+                for tid, aids in amb_ids_by_tenant.items()
+            }
+
             shifts: list[StaffingBoardShift] = []
             for ev in events:
                 point = points.get(ev.id)
+                cert_ids, recert_ids, has_quiz = cert_by_tenant.get(
+                    ev.tenant_id, (set(), set(), False)
+                )
                 assigned: list[StaffingBoardBA] = []
                 approved_count = 0
                 for ae in ev.ambassadors_events.all():
@@ -163,12 +183,24 @@ class StaffingBoardQueries:
                             f"{user_.first_name or ''} {user_.last_name or ''}".strip()
                             or (user_.email or "")
                         )
+                    is_cert = amb.id in cert_ids
+                    c_status = (
+                        "certified"
+                        if is_cert
+                        else (
+                            "needs_recert"
+                            if amb.id in recert_ids
+                            else ("uncertified" if has_quiz else "not_required")
+                        )
+                    )
                     assigned.append(
                         StaffingBoardBA(
                             ambassador_uuid=str(amb.uuid),
                             ambassador_id=to_base64("AmbassadorType", amb.id),
                             name=nm or "(unnamed)",
                             is_approved=ae.is_approved,
+                            brand_certified=is_cert,
+                            cert_status=c_status,
                         )
                     )
                     if ae.is_approved:

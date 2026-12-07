@@ -1657,6 +1657,39 @@ def public_checkin_product_question(request: HttpRequest, code: str) -> HttpResp
 
 
 # --------------------------------------------------------------------------
+# POST credentials/upload  (web BA compliance credential upload on check-in)
+# --------------------------------------------------------------------------
+@csrf_exempt
+@require_http_methods(["POST"])
+def public_checkin_credential_upload(request: HttpRequest, code: str) -> HttpResponse:
+    """Allow an identified BA on /checkin/:code to upload a compliance doc
+    (TABC/alcohol cert, food handler, ID) directly into their vault."""
+    from academy.readiness import upload_public_credential_document
+
+    if _over_limit("checkin-cred-ip", _client_ip(request), limit=15, window=600):
+        return _rate_limited()
+    session_token = (
+        request.POST.get("session")
+        or request.META.get("HTTP_X_CHECKIN_SESSION")
+        or ""
+    )
+    loaded, err = _load_session(code, session_token)
+    if err is not None:
+        return err
+    _event, ambassador = loaded
+    res = upload_public_credential_document(
+        uploaded_file=request.FILES.get("file"),
+        doc_type=request.POST.get("docType") or request.POST.get("doc_type") or "",
+        title=request.POST.get("title") or "",
+        expires_on_raw=request.POST.get("expiresOn") or request.POST.get("expires_on") or "",
+        ambassador=ambassador,
+    )
+    if not res.get("ok"):
+        return _err(res.get("error") or "Upload failed.", code="upload_failed")
+    return JsonResponse(res)
+
+
+# --------------------------------------------------------------------------
 # POST tally-read  (proposes numbers from a tally photo; saves nothing)
 # --------------------------------------------------------------------------
 @csrf_exempt

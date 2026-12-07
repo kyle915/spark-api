@@ -655,6 +655,26 @@ def build_context(confirmation: EventConfirmation, stage: str) -> dict:
         tenant = tenants[0]
         brand_blocks = []
         training_resources = email_training_resources(tenant)
+        try:
+            from academy.readiness import cert_status_for_ba
+
+            st = cert_status_for_ba(
+                tenant.id,
+                email=(confirmation.ba_email or "").strip(),
+            )
+            if st.get("hasQuiz") and not st.get("certified") and st.get("trainingUrl"):
+                hub_url = st["trainingUrl"]
+                if not any(r.get("url") == hub_url for r in training_resources):
+                    training_resources = [
+                        {
+                            "label": "Complete 3-Min Brand Check",
+                            "url": hub_url,
+                            "note": "Review FAQs & pass the quick brand readiness check before your shift",
+                        },
+                        *training_resources,
+                    ]
+        except Exception:  # noqa: BLE001 — confirmation email still sends
+            pass
         checkin_url = checkin_url_for(tenant)
         recap_url = checkin_url
         preview_url = recap_preview_url_for(

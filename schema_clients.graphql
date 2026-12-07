@@ -527,6 +527,19 @@ type AiConnectorInfo {
   connections: [AiConnection!]!
 }
 
+type AiDraftFaqDto {
+  question: String!
+  answer: String!
+}
+
+type AiDraftQuizQuestionDto {
+  order: Int!
+  prompt: String!
+  choices: [String!]!
+  correctIndex: Int!
+  explanation: String!
+}
+
 """
 Ambassador(id, uuid, rating, address, phone, sms_opt_out, about_me, bio, college, in_college, headshot, resume, coordinates, is_active, location, t_shirt_size, user, created_by, updated_by, created_at, updated_at)
 """
@@ -553,6 +566,19 @@ type Ambassador implements Node {
   headshotUrl: String
   resumeUrl: String
   isFavorited: Boolean!
+}
+
+type AmbassadorBrandCertType {
+  id: ID!
+  tenantId: ID!
+  tenantName: String!
+  quizVersion: Int!
+  currentVersion: Int!
+  status: String!
+  certifiedAt: String!
+  expiresAt: String
+  scoreCorrect: Int!
+  scoreTotal: Int!
 }
 
 type AmbassadorCountableConnection {
@@ -659,6 +685,8 @@ input AmbassadorFiltersInput {
   aboutMe: String = null
   search: String = null
   talentSearch: String = null
+  certifiedForTenantId: ID = null
+  hasCredentialType: String = null
 }
 
 """
@@ -915,6 +943,7 @@ type AmbassadorProfileDetail {
   resumeUrl: String
   photos: [AmbassadorPhotoType!]!
   gigHistory: [GigHistoryRow!]!
+  brandCertifications: [AmbassadorBrandCertType!]!
   ratingAverage: Float!
   ratingCount: Int!
   jobsCount: Int!
@@ -1895,6 +1924,45 @@ type BrandKitType {
   pendingProposals: [BrandKitProposalType!]!
   recentProposals: [BrandKitProposalType!]!
   canReview: Boolean!
+}
+
+type BrandReadinessRosterDto {
+  tenantId: ID!
+  trainingUrl: String!
+  hasQuiz: Boolean!
+  enforcementMode: String!
+  requiredCredentials: [String!]!
+  totalUpcomingBas: Int!
+  certifiedBas: Int!
+  needsRecertBas: Int!
+  uncertifiedBas: Int!
+  missingCredBas: Int!
+  rows: [ReadinessRosterRowDto!]!
+}
+
+type BrandTrainingStudioDto {
+  tenantId: ID!
+  tenantName: String!
+  hubId: ID
+  code: String!
+  publicUrl: String!
+  title: String!
+  subtitle: String!
+  intro: String!
+  isActive: Boolean!
+  enforcementMode: String!
+  requiredCredentials: [String!]!
+  availableCredentials: [CredentialOptionDto!]!
+  passingScorePct: Int!
+  quizVersion: Int!
+  attestationText: String!
+  certValidDays: Int
+  certifiedCount: Int!
+  needsRecertCount: Int!
+  resources: [TrainingResourceDto!]!
+  quizQuestions: [TrainingQuizQuestionDto!]!
+  recentQuestions: [RecentBrandQuestionDto!]!
+  canManageEnforcement: Boolean!
 }
 
 """
@@ -2989,6 +3057,29 @@ type CompetitorBrand {
   preferTheirs: Int!
   neutral: Int!
   quote: String!
+}
+
+type ComplianceDocumentDto {
+  id: ID!
+  uuid: String!
+  ambassadorId: ID!
+  ambassadorUuid: String!
+  ambassadorName: String!
+  ambassadorEmail: String!
+  docType: String!
+  docTypeLabel: String!
+  title: String!
+  fileUrl: String!
+  originalFilename: String!
+  contentType: String!
+  expiresOn: String
+  expiryState: String!
+  status: String!
+  verificationStatus: String!
+  verifiedByName: String!
+  verifiedAt: String
+  rejectionReason: String!
+  createdAt: String!
 }
 
 input ConfirmPasswordResetInput {
@@ -4092,6 +4183,11 @@ input CreateUserInput {
   tenantId: ID = null
 }
 
+type CredentialOptionDto {
+  docType: String!
+  label: String!
+}
+
 type CronRunRow {
   name: String!
   lastRunAt: String
@@ -4876,6 +4972,20 @@ type DonorTemplateOption {
   tenantSlug: String
   eventType: String!
   fieldCount: Int!
+}
+
+type DraftBrandKitAiResponse {
+  success: Boolean!
+  message: String!
+  talkingPoints: String!
+  shopperFaqs: [AiDraftFaqDto!]!
+}
+
+type DraftTrainingQuizAiResponse {
+  success: Boolean!
+  message: String!
+  attestationText: String!
+  questions: [AiDraftQuizQuestionDto!]!
 }
 
 type DuplicateEventCluster {
@@ -7005,6 +7115,8 @@ type LiveBoardBA {
   registeredAt: String
   bookingSource: String
   phone: String
+  brandCertified: Boolean!
+  certStatus: String!
 }
 
 type LiveBoardShift {
@@ -7730,6 +7842,17 @@ type Mutation {
   createAcademyModule(input: CreateAcademyModuleInput!): AcademyModuleResponse!
   updateAcademyModule(input: UpdateAcademyModuleInput!): AcademyModuleResponse!
   deleteAcademyModule(input: DeleteAcademyModuleInput!): AcademyModuleResponse!
+  upsertTrainingHub(input: UpsertTrainingHubInput!): TrainingStudioMutationResponse!
+  upsertTrainingResource(input: UpsertTrainingResourceInput!): TrainingStudioMutationResponse!
+  deleteTrainingResource(tenantId: ID!, resourceId: ID!): TrainingStudioMutationResponse!
+  saveTrainingQuizQuestions(input: SaveTrainingQuizInput!): TrainingStudioMutationResponse!
+  draftBrandKitWithAi(tenantId: ID!): DraftBrandKitAiResponse!
+  draftTrainingQuizWithAi(tenantId: ID!): DraftTrainingQuizAiResponse!
+  promoteBaQuestionToFaq(input: PromoteBaQuestionInput!): TrainingStudioMutationResponse!
+  nudgeUncertifiedBa(input: NudgeUncertifiedBaInput!): NudgeBaResponse!
+  revokeBrandCertification(certificationId: ID!): TrainingStudioMutationResponse!
+  verifyAmbassadorDocument(input: VerifyAmbassadorDocumentInput!): VerifyDocumentResponse!
+  deleteAmbassadorDocumentAdmin(documentId: ID!): VerifyDocumentResponse!
   openChatThread(input: OpenChatThreadInput!): ChatThread!
   sendChatMessage(input: SendChatMessageInput!): ChatMessage!
   broadcastChatMessage(input: BroadcastChatMessageInput!): BroadcastChatMessageResult!
@@ -7946,6 +8069,13 @@ input NudgeAmbassadorForRecapInput {
   body: String = null
 }
 
+type NudgeBaResponse {
+  success: Boolean!
+  message: String!
+  channels: [String!]!
+  clientMutationId: ID
+}
+
 type NudgeRecapResponse {
   success: Boolean!
   message: String!
@@ -7953,6 +8083,13 @@ type NudgeRecapResponse {
   devicesNotified: Int
   lastNudgedAt: String
   lastNudgeChannel: String
+}
+
+input NudgeUncertifiedBaInput {
+  clientMutationId: ID = null
+  tenantId: ID!
+  ambassadorId: ID!
+  channel: String! = "auto"
 }
 
 input ObtainJSONWebTokenInput {
@@ -8816,6 +8953,13 @@ type ProgramShareLink {
   lastViewedAt: String
 }
 
+input PromoteBaQuestionInput {
+  clientMutationId: ID = null
+  tenantId: ID!
+  question: String!
+  answer: String!
+}
+
 input ProposeBrandKitUpdateInput {
   clientMutationId: ID = null
   tenantId: ID!
@@ -9248,6 +9392,10 @@ type Query {
   getDownloadUrl(filePath: String!): String!
   academyModulesAdmin(filters: AcademyModuleFiltersInput = null): [AcademyModule!]!
   academyModule(uuid: ID!): AcademyModule
+  brandTrainingStudio(tenantId: ID!): BrandTrainingStudioDto!
+  brandReadinessRoster(tenantId: ID!, daysAhead: Int! = 30): BrandReadinessRosterDto!
+  ambassadorDocuments(ambassadorId: ID!, includeArchived: Boolean! = false): [ComplianceDocumentDto!]!
+  complianceDocumentsQueue(verificationStatus: String = null, docType: String = null, expiringWithinDays: Int = null, limit: Int! = 80): [ComplianceDocumentDto!]!
   wingspanStatus: WingspanStatus!
   wingspanPayrollPeriods(limit: Int! = 12): [WingspanPayrollPeriod!]!
   wingspanPayments(periodId: ID = null, limit: Int! = 50): [WingspanPayment!]!
@@ -9492,6 +9640,27 @@ type ReadReceiptPhotoResponse {
   receiptDate: String
   dedupeKey: String!
   advisories: [ReceiptPhotoAdvisoryType!]!
+}
+
+type ReadinessRosterRowDto {
+  ambassadorId: ID!
+  ambassadorUuid: String!
+  name: String!
+  email: String!
+  phone: String!
+  nextShiftDate: String!
+  nextShiftVenue: String!
+  upcomingShiftCount: Int!
+  status: String!
+  certified: Boolean!
+  needsRecert: Boolean!
+  certifiedAt: String
+  quizVersion: Int
+  currentVersion: Int!
+  missingCredentials: [String!]!
+  missingCredentialLabels: [String!]!
+  canNudgeEmail: Boolean!
+  canNudgeSms: Boolean!
 }
 
 input ReassignRecapEventInput {
@@ -10201,6 +10370,14 @@ type ReceiptSpendTotals {
   tax: String!
   total: String!
   receipts: Int!
+}
+
+type RecentBrandQuestionDto {
+  question: String!
+  answer: String!
+  outcome: String!
+  askedAt: String!
+  source: String!
 }
 
 type RecentEvent {
@@ -11180,6 +11357,15 @@ type SaveStoreLogisticsNotesPayload {
   clientMutationId: ID
 }
 
+input SaveTrainingQuizInput {
+  clientMutationId: ID = null
+  tenantId: ID!
+  questions: [TrainingQuizQuestionInput!]!
+  attestationText: String = null
+  passingScorePct: Int = null
+  bumpQuizVersion: Boolean! = false
+}
+
 type SavedImportMappingItem {
   uuid: String!
   providerUuid: String!
@@ -11946,6 +12132,8 @@ type StaffingBoardBA {
   ambassadorId: String!
   name: String!
   isApproved: Boolean!
+  brandCertified: Boolean!
+  certStatus: String!
 }
 
 type StaffingBoardShift {
@@ -13110,6 +13298,42 @@ type TrackerStatusCounts {
   marketCodes: [String!]!
 }
 
+type TrainingQuizQuestionDto {
+  id: ID!
+  order: Int!
+  prompt: String!
+  choices: [String!]!
+  correctIndex: Int!
+  explanation: String!
+  isActive: Boolean!
+}
+
+input TrainingQuizQuestionInput {
+  prompt: String!
+  choices: [String!]!
+  correctIndex: Int!
+  explanation: String! = ""
+}
+
+type TrainingResourceDto {
+  id: ID!
+  order: Int!
+  kind: String!
+  title: String!
+  description: String!
+  url: String!
+  embedUrl: String
+  metaLabel: String!
+  published: Boolean!
+}
+
+type TrainingStudioMutationResponse {
+  success: Boolean!
+  message: String!
+  studio: BrandTrainingStudioDto
+  clientMutationId: ID
+}
+
 input TriggerNoShowCascadeInput {
   clientMutationId: ID = null
   eventId: ID!
@@ -14094,6 +14318,35 @@ input UpsertSparkHelpArticleInput {
   isActive: Boolean! = true
 }
 
+input UpsertTrainingHubInput {
+  clientMutationId: ID = null
+  tenantId: ID!
+  title: String = null
+  subtitle: String = null
+  intro: String = null
+  isActive: Boolean = null
+  enforcementMode: String = null
+  requiredCredentials: [String!] = null
+  passingScorePct: Int = null
+  attestationText: String = null
+  certValidDays: Int = null
+  clearCertValidDays: Boolean! = false
+  bumpQuizVersion: Boolean! = false
+}
+
+input UpsertTrainingResourceInput {
+  clientMutationId: ID = null
+  tenantId: ID!
+  resourceId: ID = null
+  kind: String! = "pdf"
+  title: String! = ""
+  description: String! = ""
+  url: String! = ""
+  metaLabel: String! = ""
+  order: Int! = 0
+  published: Boolean! = true
+}
+
 input UserFiltersInput {
   tenantId: ID = null
   name: String = null
@@ -14144,12 +14397,12 @@ type UserType {
   isActive: Boolean!
   dateJoined: DateTime!
   status: UserStatusType!
-  id: ID!
-  email: String!
   lastName: String
+  email: String!
 
   """Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only."""
   username: String!
+  id: ID!
   firstName: String
   archived: Boolean!
   verified: Boolean!
@@ -14157,6 +14410,20 @@ type UserType {
 
 input VerifyAccountInput {
   token: String!
+}
+
+input VerifyAmbassadorDocumentInput {
+  clientMutationId: ID = null
+  documentId: ID!
+  decision: String!
+  rejectionReason: String = null
+}
+
+type VerifyDocumentResponse {
+  success: Boolean!
+  message: String!
+  document: ComplianceDocumentDto
+  clientMutationId: ID
 }
 
 input VerifyTokenInput {

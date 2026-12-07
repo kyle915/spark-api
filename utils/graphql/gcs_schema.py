@@ -27,6 +27,7 @@ UPLOAD_PREFIXES: tuple[str, ...] = (
     "chat_attachments",
     "receipt-campaign-images",
     "products",
+    "training-assets",
     "connecteam-imports",
     "ba",
     "documents",
@@ -90,6 +91,7 @@ NON_ADMIN_DOWNLOAD_PREFIXES: tuple[str, ...] = (
     "products/",
     "receipt-campaign-images/",
     "tenants/images/",
+    "training-assets/",
 )
 
 

@@ -303,9 +303,20 @@ def message_for(*, kind: str, ambassador, event, url: str) -> str:
         start = getattr(event, "start_time", None)
         # Without a time zone the hour would be a guess, so don't print one.
         when = f"starts at {_clock(start, zone)}" if zone and start else "starts soon"
+        training_bit = ""
+        try:
+            tenant_id = getattr(event, "tenant_id", None)
+            if tenant_id:
+                from academy.readiness import cert_status_for_ba
+
+                st = cert_status_for_ba(tenant_id, ambassador=ambassador)
+                if st.get("hasQuiz") and not st.get("certified") and st.get("trainingUrl"):
+                    training_bit = f" Brand check: {st['trainingUrl']}"
+        except Exception:  # noqa: BLE001 — SMS still goes out without check link
+            training_bit = ""
         return (
             f"Ignite: Hi {first}, your {brand} shift at {venue} {when}. "
-            f"Clock in and out and file your recap here: {url} {_OPT_OUT}"
+            f"Clock in and out and file your recap here: {url}{training_bit} {_OPT_OUT}"
         )
     if kind == ShiftSms.KIND_RECAP_DUE:
         return (

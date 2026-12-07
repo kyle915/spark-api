@@ -792,6 +792,20 @@ class GigHistoryRow:
 
 
 @strawberry.type
+class AmbassadorBrandCertType:
+    id: strawberry.ID
+    tenant_id: strawberry.ID
+    tenant_name: str
+    quiz_version: int
+    current_version: int
+    status: str  # "certified" | "needs_recert"
+    certified_at: str
+    expires_at: str | None = None
+    score_correct: int = 0
+    score_total: int = 0
+
+
+@strawberry.type
 class AmbassadorProfileDetail:
     """Full BA profile for the admin/client pop-up (clients schema).
 
@@ -815,6 +829,7 @@ class AmbassadorProfileDetail:
     resume_url: str | None = None
     photos: list[AmbassadorPhotoType] = strawberry.field(default_factory=list)
     gig_history: list[GigHistoryRow] = strawberry.field(default_factory=list)
+    brand_certifications: list[AmbassadorBrandCertType] = strawberry.field(default_factory=list)
     # ---- stats ----
     # Mean of ALL ratings (admin + client), 1dp; 0.0 when none.
     rating_average: float = 0.0

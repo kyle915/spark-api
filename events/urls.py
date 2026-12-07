@@ -126,6 +126,11 @@ urlpatterns = [
         name="events.public_checkin_product_question",
     ),
     path(
+        "checkin/<str:code>/credentials/upload",
+        checkin_views.public_checkin_credential_upload,
+        name="events.public_checkin_credential_upload",
+    ),
+    path(
         "checkin/<str:code>/change-program",
         checkin_views.public_checkin_change_program,
         name="events.public_checkin_change_program",
