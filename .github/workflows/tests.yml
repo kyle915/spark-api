@@ -55,12 +55,21 @@ jobs:
           import pathlib
           import sys
           import django
+          from graphql import build_schema, lexicographic_sort_schema, print_schema
 
           django.setup()
           from config.schema_client import schema_clients
 
-          expected = schema_clients.as_str() + "\n"
-          committed = pathlib.Path("schema_clients.graphql").read_text(encoding="utf-8")
+          def canonical(sdl: str) -> str:
+              # strawberry-django emits set-derived fields (e.g. UserType) in
+              # PYTHONHASHSEED order; sort canonically before comparing so real
+              # schema drift fails deterministically without OS/seed flakes.
+              return print_schema(lexicographic_sort_schema(build_schema(sdl))) + "\n"
+
+          expected = canonical(schema_clients.as_str())
+          committed = canonical(
+              pathlib.Path("schema_clients.graphql").read_text(encoding="utf-8")
+          )
           if expected != committed:
               diff = list(
                   difflib.unified_diff(

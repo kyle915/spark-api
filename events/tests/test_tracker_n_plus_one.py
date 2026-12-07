@@ -1,22 +1,26 @@
-"""O(1) SQL query-count regression test for TrackerListQuery (activation_plan + co_brands)."""
+"""O(1) SQL query-count regression test for TrackerListQuery (activation_plan + co_brands).
+
+Runs synchronously and drives the async clients schema via ``async_to_sync`` so
+Django's ``CaptureQueriesContext`` wraps the entire GraphQL execution without
+tripping ``SynchronousOnlyOperation``.
+"""
 
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone as _tz
 
 import pytest
+from asgiref.sync import async_to_sync
 from django.db import connection
-from django.test.utils import CaptureQueriesContext
+from django.test.utils import CaptureQueriesContext, override_settings
 
 from events import models as event_models
 from events.tests import fe_documents as fe
 from events.tests.base import EventsGraphQLTestCase
-from plans.models import ActivationPlan
-from products.models import Product, ProductType
 
 
 TRACKER_WITH_COBRANDS_Q = """
-query TrackerWithCoBrands($first: Int, $filters: RequestFilters) {
+query TrackerWithCoBrands($first: Int, $filters: RequestFiltersInput) {
   requests(first: $first, filters: $filters) {
     totalCount
     edges {
@@ -35,6 +39,10 @@ query TrackerWithCoBrands($first: Int, $filters: RequestFilters) {
           products {
             id
             name
+            productType {
+              id
+              name
+            }
           }
         }
         recapsFiledCount
@@ -62,31 +70,30 @@ class TestTrackerListQueryConstantQueries(EventsGraphQLTestCase):
             username="tracker-n1-admin",
             email="tracker-n1-admin@igniteproductions.co",
             role=self.roles["spark_admin"],
-            is_staff=True,
         )
         self.status = self.create_request_status(
             name="Approved", tenant=self.tenant, slug="approved", is_default=True
         )
         self.req_type = self.create_request_type(name="Sampling", tenant=self.tenant)
-        self.ptype = ProductType.objects.create(
+        self.ptype = event_models.ProductType.objects.create(
             name="Beverage", tenant=self.tenant, created_by=self.system_user
         )
-        self.co_ptype = ProductType.objects.create(
+        self.co_ptype = event_models.ProductType.objects.create(
             name="Snack", tenant=self.co_tenant, created_by=self.system_user
         )
-        self.main_prod = Product.objects.create(
+        self.main_prod = event_models.Product.objects.create(
             name="Main Lime",
             tenant=self.tenant,
             product_type=self.ptype,
             created_by=self.system_user,
         )
-        self.co_prod = Product.objects.create(
+        self.co_prod = event_models.Product.objects.create(
             name="Partner Chips",
             tenant=self.co_tenant,
             product_type=self.co_ptype,
             created_by=self.system_user,
         )
-        self.plan = ActivationPlan.objects.create(
+        self.plan = event_models.ActivationPlan.objects.create(
             name="Q4 Push",
             tenant=self.tenant,
             created_by=self.system_user,
@@ -96,6 +103,7 @@ class TestTrackerListQueryConstantQueries(EventsGraphQLTestCase):
         start = datetime(2026, 11, 1, 12, 0, tzinfo=_tz.utc) + timedelta(days=idx)
         req = event_models.Request.objects.create(
             name=f"Store #{idx}",
+            date=start,
             address=f"{100 + idx} Main St, Austin, TX 78701",
             tenant=self.tenant,
             status=self.status,
@@ -108,6 +116,7 @@ class TestTrackerListQueryConstantQueries(EventsGraphQLTestCase):
         event_models.RequestProduct.objects.create(
             request=req,
             product=self.main_prod,
+            tenant=self.tenant,
             created_by=self.system_user,
         )
         cb = event_models.RequestCoBrand.objects.create(
@@ -117,61 +126,64 @@ class TestTrackerListQueryConstantQueries(EventsGraphQLTestCase):
         cb.products.add(self.co_prod)
         return req
 
-    @pytest.mark.asyncio
-    async def test_tracker_query_stays_constant_queries_with_plans_and_cobrands(self):
-        from asgiref.sync import sync_to_async
+    def _run_query(self, query: str):
+        # Disable abuse guardrails so first-call limiter/cache misses don't skew
+        # resolver SQL counts.
+        with override_settings(ABUSE_GUARDRAILS_ENABLED=False):
+            return async_to_sync(self._execute_query_authenticated)(
+                query,
+                {"first": 50, "filters": {"tenantId": str(self.tenant.id)}},
+                self.admin,
+                self.endpoint_path,
+            )
 
-        await sync_to_async(self._seed_request)(1)
-        await sync_to_async(self._seed_request)(2)
+    def test_tracker_query_stays_constant_queries_with_plans_and_cobrands(self):
+        self._seed_request(1)
+        self._seed_request(2)
+
+        # Warm up one-time Django/Strawberry caches before capturing query counts.
+        warm = self._run_query(fe.TRACKER_Q)
+        assert warm.errors is None, warm.errors
 
         with CaptureQueriesContext(connection) as ctx_small:
-            res_small = await self._execute_query(
-                fe.TRACKER_Q,
-                {"first": 50},
-                user=self.admin,
-                tenant=self.tenant,
-            )
-        assert res_small.errors is None
+            res_small = self._run_query(fe.TRACKER_Q)
+        assert res_small.errors is None, res_small.errors
         assert len(res_small.data["requests"]["edges"]) == 2
+        first_tracker_node = res_small.data["requests"]["edges"][0]["node"]
+        assert first_tracker_node["activationPlan"]["name"] == "Q4 Push"
+        assert "Main Lime" in first_tracker_node["productNames"]
+        assert "Tracker Co Brand: Partner Chips" in first_tracker_node["productNames"]
+        assert len(ctx_small) > 0
 
         with CaptureQueriesContext(connection) as ctx_cb_small:
-            res_cb_small = await self._execute_query(
-                TRACKER_WITH_COBRANDS_Q,
-                {"first": 50},
-                user=self.admin,
-                tenant=self.tenant,
-            )
-        assert res_cb_small.errors is None
-        assert res_cb_small.data["requests"]["edges"][0]["node"]["activationPlan"]["name"] == "Q4 Push"
-        assert res_cb_small.data["requests"]["edges"][0]["node"]["coBrands"][0]["tenantName"] == "Tracker Co Brand"
+            res_cb_small = self._run_query(TRACKER_WITH_COBRANDS_Q)
+        assert res_cb_small.errors is None, res_cb_small.errors
+        first_cb_node = res_cb_small.data["requests"]["edges"][0]["node"]
+        assert first_cb_node["activationPlan"]["name"] == "Q4 Push"
+        assert first_cb_node["coBrands"][0]["tenantName"] == "Tracker Co Brand"
+        assert first_cb_node["coBrands"][0]["products"][0]["name"] == "Partner Chips"
+        assert first_cb_node["coBrands"][0]["products"][0]["productType"]["name"] == "Snack"
+        assert len(ctx_cb_small) > 0
 
         for idx in range(3, 7):
-            await sync_to_async(self._seed_request)(idx)
+            self._seed_request(idx)
 
         with CaptureQueriesContext(connection) as ctx_large:
-            res_large = await self._execute_query(
-                fe.TRACKER_Q,
-                {"first": 50},
-                user=self.admin,
-                tenant=self.tenant,
-            )
-        assert res_large.errors is None
+            res_large = self._run_query(fe.TRACKER_Q)
+        assert res_large.errors is None, res_large.errors
         assert len(res_large.data["requests"]["edges"]) == 6
 
         with CaptureQueriesContext(connection) as ctx_cb_large:
-            res_cb_large = await self._execute_query(
-                TRACKER_WITH_COBRANDS_Q,
-                {"first": 50},
-                user=self.admin,
-                tenant=self.tenant,
-            )
-        assert res_cb_large.errors is None
+            res_cb_large = self._run_query(TRACKER_WITH_COBRANDS_Q)
+        assert res_cb_large.errors is None, res_cb_large.errors
         assert len(res_cb_large.data["requests"]["edges"]) == 6
 
-        # Query counts must remain O(1) as row count triples from 2 → 6.
+        # Query counts must remain O(1) as row count triples from 2 -> 6.
         assert len(ctx_large) == len(ctx_small), (
-            f"TrackerListQuery grew from {len(ctx_small)} to {len(ctx_large)} queries"
+            f"TrackerListQuery grew from {len(ctx_small)} to {len(ctx_large)} queries:\n"
+            + "\n".join(q["sql"][:160] for q in ctx_large.captured_queries)
         )
         assert len(ctx_cb_large) == len(ctx_cb_small), (
-            f"TrackerWithCoBrands grew from {len(ctx_cb_small)} to {len(ctx_cb_large)} queries"
+            f"TrackerWithCoBrands grew from {len(ctx_cb_small)} to {len(ctx_cb_large)} queries:\n"
+            + "\n".join(q["sql"][:160] for q in ctx_cb_large.captured_queries)
         )
