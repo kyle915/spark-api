@@ -101,7 +101,7 @@ class SparkJobMutations(ClientJobMutations):
 
 
 @strawberry.type
-class MobileJobQueries(ClientJobQueries):
+class MobileJobQueries(AmbassadorJobQueries):
     pass
 
 

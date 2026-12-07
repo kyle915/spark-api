@@ -401,7 +401,10 @@ def _load_request_or_404(request_id: int) -> models.Request | HttpResponse:
             "retailer__location__state",
             "distributor__location__state",
             "request_type",
-        ).prefetch_related("request_product__product").get(id=request_id)
+        ).prefetch_related("request_product__product").get(
+            id=request_id,
+            deleted_at__isnull=True,
+        )
     except models.Request.DoesNotExist:
         return JsonResponse(
             {"error": "not_found", "message": "Request not found."}, status=404
@@ -453,12 +456,28 @@ def public_approval_view(request: HttpRequest, token: str) -> HttpResponse:
     # state instead of erroring. The client UI uses this to render a
     # "Already approved by ..." message gracefully on re-clicks.
     current_status = (
-        models.RequestStatus.objects.filter(id=req.status_id)
-        .values_list("slug", flat=True)
-        .first()
+        (
+            models.RequestStatus.objects.filter(id=req.status_id)
+            .values_list("slug", flat=True)
+            .first()
+            or ""
+        )
+        .strip()
+        .lower()
         if req.status_id
-        else None
+        else ""
     )
+    if current_status in {"cancelled", "canceled", "archived", "suspended"}:
+        return JsonResponse(
+            {
+                "error": "cancelled",
+                "message": "This request has been cancelled and can no longer be approved or declined.",
+                "request": _serialize_request_for_public(req),
+                "recipientEmail": recipient_email,
+                "alreadyResolved": True,
+            },
+            status=409,
+        )
     if current_status in {"approved", "declined"}:
         return JsonResponse(
             {

@@ -298,7 +298,6 @@ class DashboardQueries:
             allowed_tenant_ids = set()
 
         async def _execute_query():
-            from recaps import models as recap_models
             from tenants import models as tenant_models
 
             # Get events that have recaps. Admins -> all tenants; a non-admin
@@ -454,7 +453,9 @@ class DashboardQueries:
                 )
             # Only further-filter by tenant if explicitly provided in filters
             base_queryset = service._apply_event_dashboard_filters(
-                base_queryset, filters
+                base_queryset,
+                filters,
+                allowed_tenant_ids=allowed_tenant_ids,
             )
 
             # Get date range (defaults to current quarter if not provided)
@@ -798,9 +799,12 @@ class DashboardQueries:
                         prev_events = event_models.Event.objects.exclude(
                             request__deleted_at__isnull=False
                         )
-                        # Apply same filters but with previous period dates
+                        # Apply same non-date filters + tenant membership scope
                         prev_events = service._apply_event_dashboard_filters(
-                            prev_events, filters
+                            prev_events,
+                            filters,
+                            allowed_tenant_ids=allowed_tenant_ids,
+                            apply_date_filters=False,
                         )
                         prev_events = prev_events.filter(
                             Q(date__date__gte=prev_start, date__date__lte=prev_end) |
@@ -950,11 +954,17 @@ class DashboardQueries:
                         prev_quarter = f"Q{quarter_num} {prev_year}"
                         prev_start, prev_end = service._parse_quarter(prev_quarter)
 
-                        # Get previous period events with same filters
-                        prev_events = event_models.Event.objects.all()
-                        prev_events = service._apply_event_dashboard_filters(
-                            prev_events, filters
+                        # Get previous period events with same filters + tenant scope
+                        prev_events = event_models.Event.objects.exclude(
+                            request__deleted_at__isnull=False
                         )
+                        prev_events = service._apply_event_dashboard_filters(
+                            prev_events,
+                            filters,
+                            allowed_tenant_ids=allowed_tenant_ids,
+                            apply_date_filters=False,
+                        )
+                        prev_events = exclude_non_aggregate_recaps(prev_events, "")
                         # Growth rate compares against total_events, so use the
                         # same "events with a recap" basis here too.
                         prev_events_count = await sync_to_async(
@@ -1378,11 +1388,15 @@ class DashboardQueries:
             base_queryset = recap_models.Recap.objects.all()
             if allowed_tenant_ids is not None:
                 base_queryset = base_queryset.filter(
-                    event__tenant_id__in=allowed_tenant_ids
+                    event__tenant_id__in=allowed_tenant_ids,
+                    approved=True,
+                    archived_at__isnull=True,
                 )
             # Only further-filter by tenant if explicitly provided in filters
             base_queryset = service._apply_recap_dashboard_filters(
-                base_queryset, filters
+                base_queryset,
+                filters,
+                allowed_tenant_ids=allowed_tenant_ids,
             )
 
             # Get date range (defaults to current quarter if not provided)
@@ -1457,10 +1471,17 @@ class DashboardQueries:
 
                     comparison_period = prev_quarter
 
-                    # Get previous period recaps with same filters
+                    # Get previous period recaps with same filters + tenant scope
                     prev_recaps = recap_models.Recap.objects.all()
+                    if allowed_tenant_ids is not None:
+                        prev_recaps = prev_recaps.filter(
+                            approved=True, archived_at__isnull=True
+                        )
                     prev_recaps = service._apply_recap_dashboard_filters(
-                        prev_recaps, filters
+                        prev_recaps,
+                        filters,
+                        allowed_tenant_ids=allowed_tenant_ids,
+                        apply_date_filters=False,
                     )
                     prev_recaps = prev_recaps.filter(
                         Q(event__date__date__gte=prev_start, event__date__date__lte=prev_end) |
@@ -1737,8 +1758,15 @@ class DashboardQueries:
                     prev_start, prev_end = service._parse_quarter(prev_quarter)
 
                     prev_recaps = recap_models.Recap.objects.all()
+                    if allowed_tenant_ids is not None:
+                        prev_recaps = prev_recaps.filter(
+                            approved=True, archived_at__isnull=True
+                        )
                     prev_recaps = service._apply_recap_dashboard_filters(
-                        prev_recaps, filters
+                        prev_recaps,
+                        filters,
+                        allowed_tenant_ids=allowed_tenant_ids,
+                        apply_date_filters=False,
                     )
                     prev_recaps_count = await sync_to_async(
                         prev_recaps.filter(
@@ -1781,10 +1809,15 @@ class DashboardQueries:
             approved_recaps_queryset = base_queryset.filter(approved=True)
 
             approved_custom_recaps_queryset = recap_models.CustomRecap.objects.filter(
-                approved=True, exclude_from_aggregates=False
+                approved=True,
+                archived_at__isnull=True,
+                exclude_from_aggregates=False,
             )
             approved_custom_recaps_queryset = service._apply_recap_dashboard_filters(
-                approved_custom_recaps_queryset, filters
+                approved_custom_recaps_queryset,
+                filters,
+                allowed_tenant_ids=allowed_tenant_ids,
+                apply_date_filters=False,
             )
             approved_custom_recaps_queryset = approved_custom_recaps_queryset.filter(
                 Q(event__date__date__gte=start_date, event__date__date__lte=end_date) |

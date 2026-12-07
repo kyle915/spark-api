@@ -112,6 +112,32 @@ def resolve_extension(
             **base,
         }
 
+    # Block approving extensions for cancelled, archived, suspended, or deleted events.
+    if approve:
+        ev_status_slug = (
+            getattr(getattr(event, "status", None), "slug", None) or ""
+        ).strip().lower()
+        ev_req = getattr(event, "request", None) if event is not None else None
+        req_status_slug = (
+            getattr(getattr(ev_req, "status", None), "slug", None) or ""
+        ).strip().lower()
+        req_deleted = getattr(ev_req, "deleted_at", None) is not None
+        blocked_slugs = {"cancelled", "canceled", "archived", "suspended"}
+        if (
+            event is None
+            or req_deleted
+            or ev_status_slug in blocked_slugs
+            or req_status_slug in blocked_slugs
+        ):
+            return {
+                "ok": False,
+                "already": False,
+                "status": "cancelled",
+                "approved_minutes": None,
+                "message": "This shift was cancelled and can no longer be extended.",
+                **base,
+            }
+
     if approve:
         mins = approved_minutes if approved_minutes else ext.minutes_requested
         ext.status = ShiftExtensionRequest.STATUS_APPROVED

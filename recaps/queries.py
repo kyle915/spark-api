@@ -8,7 +8,6 @@ from django.db.models import (
     CharField,
     Count,
     IntegerField,
-    Max,
     Model,
     OuterRef,
     Prefetch,
@@ -42,9 +41,7 @@ from utils.graphql.permissions import (
     StrictIsAuthenticated,
     resolve_request_user_access,
     _is_admin_access,
-    IGNITE_EMAIL_DOMAIN,
     IGNITE_ADMIN_EXCLUDE,
-    email_grants_ignite_admin,
 )
 from utils.graphql.mixins import SparkGraphQLMixin, resolve_id_to_int
 from utils.graphql.relay import (
@@ -1257,14 +1254,16 @@ async def _enforce_client_tenant(
     filters_tenant_id: int | None,
 ) -> int | None:
     user = await service.get_user(info)
-    role_slug = service.get_role_slug(user)
-    if role_slug == "client":
-        # Reuse the tenant resolver from the shared mixin. It validates that
-        # the user actually has access to the requested tenant; passing
-        # tenant_id=None falls back to the user's default tenant.
+    role_slug, is_staff, is_super, email = await resolve_request_user_access(user)
+    if _is_admin_access(role_slug, is_staff, is_super, email):
+        return filters_tenant_id
+    # Excluded former admins or genuine client users are pinned strictly to a
+    # tenant they hold an active membership in. Non-client non-admin roles
+    # (e.g. ambassadors) cannot enumerate tenant recap lists at all.
+    if role_slug == "client" or (email or "").lower() in IGNITE_ADMIN_EXCLUDE:
         tenant = await service.get_user_tenant(info, tenant_id=filters_tenant_id)
         return tenant.id
-    return filters_tenant_id
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1308,13 +1307,11 @@ async def _is_client_only_user(info: strawberry.Info) -> bool:
     # treat them as a restricted user here so they get the approved-only view,
     # never the admin "see drafts" path below. Checked first since this is an
     # inverted gate (False = unrestricted/admin).
-    if (email or "").lower() in IGNITE_ADMIN_EXCLUDE:
-        return True
-    if is_staff or is_super:
+    if _is_admin_access(role_slug, is_staff, is_super, email):
         return False
-    if email_grants_ignite_admin(email):
-        return False
-    return role_slug == "client"
+    # Any authenticated non-admin (clients, excluded former admins, or BAs)
+    # gets the approved-only view rather than the admin draft path.
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -1675,6 +1672,7 @@ class RecapQueries:
             )
         )
 
+        client_only = await _is_client_only_user(info)
         is_sidebar_badge_query = (
             not q
             and filters is not None
@@ -1688,6 +1686,20 @@ class RecapQueries:
             and getattr(filters, "end_date", None) is None
             and getattr(filters, "recap_type", None) is None
             and getattr(filters, "status", None) is None
+            and getattr(filters, "event_type", None) is None
+            and getattr(filters, "rmm_asigned_id", None) is None
+            and getattr(filters, "custom_recap_template_id", None) is None
+            and getattr(filters, "location_id", None) is None
+            and getattr(filters, "state_id", None) is None
+            and getattr(filters, "event_date", None) is None
+            and getattr(filters, "event_address", None) is None
+            and getattr(filters, "edited", None) is None
+            and getattr(filters, "shared", None) is None
+            and getattr(filters, "has_client_feedback", None) is None
+            and getattr(filters, "retailer_name", None) is None
+            and getattr(filters, "state_code", None) is None
+            and getattr(filters, "ambassador_name", None) is None
+            and getattr(filters, "activation_bucket", None) is None
             and not getattr(filters, "states", None)
             and not getattr(filters, "chains", None)
         )
@@ -1718,7 +1730,7 @@ class RecapQueries:
 
             if is_sidebar_badge_query:
                 return cached_sidebar_value(
-                    ("recaps_needs_review", tenant_id),
+                    ("recaps_needs_review", tenant_id, "client" if client_only else "admin"),
                     _compute,
                 )
             return _compute()

@@ -287,7 +287,10 @@ class DashboardQueriesService(SparkGraphQLMixin):
     def _apply_event_dashboard_filters(
         self,
         queryset,
-        filters: inputs.EventDashboardFiltersInput | None
+        filters: inputs.EventDashboardFiltersInput | None,
+        *,
+        allowed_tenant_ids: set[int] | None = None,
+        apply_date_filters: bool = True,
     ):
         """
         Apply Event Dashboard specific filters including quarter and tenant.
@@ -295,20 +298,31 @@ class DashboardQueriesService(SparkGraphQLMixin):
         Args:
             queryset: Base queryset (Event model)
             filters: EventDashboardFiltersInput filters
+            allowed_tenant_ids: When non-None, restrict queryset and validate
+                any requested ``filters.tenant_id`` against this membership set.
+            apply_date_filters: Set False when reusing non-date filters for
+                prior-period comparison windows.
 
         Returns:
             Filtered queryset
         """
+        if allowed_tenant_ids is not None:
+            queryset = queryset.filter(tenant_id__in=allowed_tenant_ids)
+
         if not filters:
             return queryset
 
         # Tenant filter (only if provided - admin dashboard shows all by default)
         tenant_id = self._resolve_filter_tenant_id(filters)
         if tenant_id:
+            if allowed_tenant_ids is not None and tenant_id not in allowed_tenant_ids:
+                return queryset.none()
             queryset = queryset.filter(tenant_id=tenant_id)
 
+        if not apply_date_filters:
+            pass
         # Quarter filter (takes precedence over start_date/end_date)
-        if filters.quarter:
+        elif filters.quarter:
             try:
                 start_date, end_date = self._parse_quarter(filters.quarter)
                 # Use event date or start_time for filtering
@@ -539,7 +553,10 @@ class DashboardQueriesService(SparkGraphQLMixin):
     def _apply_recap_dashboard_filters(
         self,
         queryset,
-        filters: inputs.RecapDashboardFiltersInput | None
+        filters: inputs.RecapDashboardFiltersInput | None,
+        *,
+        allowed_tenant_ids: set[int] | None = None,
+        apply_date_filters: bool = True,
     ):
         """
         Apply Recap Dashboard specific filters including quarter and tenant.
@@ -547,6 +564,10 @@ class DashboardQueriesService(SparkGraphQLMixin):
         Args:
             queryset: Base queryset (Recap model)
             filters: RecapDashboardFiltersInput filters
+            allowed_tenant_ids: When non-None, restrict queryset and validate
+                any requested ``filters.tenant_id`` against this membership set.
+            apply_date_filters: Set False when reusing non-date filters for
+                prior-period comparison windows.
 
         Returns:
             Filtered queryset
@@ -565,17 +586,24 @@ class DashboardQueriesService(SparkGraphQLMixin):
             | Q(event__request__deleted_at__isnull=True)
         )
 
+        if allowed_tenant_ids is not None:
+            queryset = queryset.filter(event__tenant_id__in=allowed_tenant_ids)
+
         if not filters:
             return queryset
 
         # Tenant filter (only if provided - admin dashboard shows all by default)
         tenant_id = self._resolve_filter_tenant_id(filters)
         if tenant_id:
+            if allowed_tenant_ids is not None and tenant_id not in allowed_tenant_ids:
+                return queryset.none()
             # Filter by tenant via event
             queryset = queryset.filter(event__tenant_id=tenant_id)
 
+        if not apply_date_filters:
+            pass
         # Quarter filter (takes precedence over start_date/end_date)
-        if filters.quarter:
+        elif filters.quarter:
             try:
                 start_date, end_date = self._parse_quarter(filters.quarter)
                 # Use event date or recap created_at for filtering

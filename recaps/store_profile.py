@@ -551,7 +551,7 @@ def _build_store_profile_uncached(
             products=[],
             comments=[],
             photos=[],
-            staff=StoreStaff(in_review=0, missing_recap=0) if staff else None,
+            staff=StoreStaffView(people=[], flags=[], in_review=0) if staff else None,
             logistics_notes=logistics_notes,
             logistics_notes_updated_at=logistics_notes_updated_at,
             lat=non_req_coords[0] if non_req_coords else None,

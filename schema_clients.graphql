@@ -7484,7 +7484,7 @@ type Mutation {
   upsertDemoBudgetTarget(targetAmount: String!, month: String = null, scopeType: String! = "workspace", scopeKey: String! = "", scopeLabel: String! = "", notes: String! = "", tenantId: ID = null): DemoBudgetTargetResult!
   deleteDemoBudgetTarget(uuid: String!, tenantId: ID = null): DemoBudgetTargetResult!
   discardTodayAttentionItems(items: [TodayAttentionDiscardItemInput!]!, tenantId: ID = null): TodayAttentionDiscardResult!
-  togglePhotoWallPin(photoId: String!, pinned: Boolean = null, note: String = null): PhotoWallPinResult!
+  togglePhotoWallPin(photoId: String!, pinned: Boolean = null, note: String = null, tenantId: ID = null): PhotoWallPinResult!
   createBuyerPitchDeck(title: String!, tenantId: ID = null, subtitle: String = null, buyerName: String = null, introNote: String = null, periodStart: String = null, periodEnd: String = null, retailerFilter: String = null, marketFilter: String = null, providerUuid: String = null, includeCosts: Boolean! = false, passcode: String = null, expiresInDays: Int = null, pinnedPhotoIds: [String!] = null): BuyerPitchDeckCreateResult!
   revokeBuyerPitchDeck(deckUuid: String!, tenantId: ID = null): BuyerPitchDeckRevokeResult!
   askBrandChat(tenantId: ID!, question: String!, conversationId: ID = null, currentPath: String = null): BrandChatReply!
@@ -9063,7 +9063,7 @@ type Query {
   brandInsightReview: [BrandInsightReviewBrand!]
   demoBudgetPacingAndLeaderboard(month: String = null, groupBy: String! = "retailer", sortBy: String! = "units_per_dollar", tenantId: ID = null): DemoBudgetPacingAndLeaderboard
   todayAttentionQueue(tenantId: ID = null): TodayAttentionQueue
-  photoWall(startDate: String = null, endDate: String = null, retailer: String = null, market: String = null, sku: String = null, category: String = null, search: String = null, pinnedOnly: Boolean! = false, first: Int! = 60, offset: Int! = 0): PhotoWallResult!
+  photoWall(tenantId: ID = null, startDate: String = null, endDate: String = null, retailer: String = null, market: String = null, sku: String = null, category: String = null, search: String = null, pinnedOnly: Boolean! = false, first: Int! = 60, offset: Int! = 0): PhotoWallResult!
   buyerPitchDecks(tenantId: ID = null): [BuyerPitchDeckSummary!]!
   brandChat(tenantId: ID!, conversationId: ID = null): BrandChatView!
   sparkHelpKnowledge(audience: String = null, search: String = null, gapStatus: String = "open"): SparkHelpKnowledgePayload!

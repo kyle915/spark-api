@@ -1785,14 +1785,30 @@ class SparkUserMutations:
                 client_mutation_id=input.client_mutation_id,
             )
 
-        previous_image_name = target_user.image.name if target_user.image else None
+        from utils.graphql.permissions import (
+            _is_admin_access,
+            normalize_email,
+            reserved_signup_email_error,
+            resolve_request_user_access,
+        )
 
-        if input.email:
-            from utils.graphql.permissions import (
-                normalize_email,
-                reserved_signup_email_error,
+        # Hard security invariant: non-admin callers (clients) may NEVER modify
+        # an Ignite/Spark admin, staff, superuser, or @igniteproductions.co user
+        # — even if that admin holds a TenantedUser row on the client's tenant.
+        target_access = await resolve_request_user_access(target_user)
+        target_is_admin = _is_admin_access(*target_access)
+        if not is_spark_admin and target_is_admin:
+            return UpdateUserResponse(
+                success=False,
+                message="You do not have permission to update this user.",
+                client_mutation_id=input.client_mutation_id,
             )
 
+        previous_image_name = target_user.image.name if target_user.image else None
+
+        normalized_input_email: str | None = None
+        if input.email:
+            normalized_input_email = normalize_email(input.email)
             # Only Ignite admins may put an address on Ignite's own domain on
             # an account: on a verified client account it would confer the
             # domain admin grant.
@@ -1804,7 +1820,7 @@ class SparkUserMutations:
                 )
             email_exists = await sync_to_async(
                 User.objects.exclude(pk=target_user.pk)
-                .filter(email__iexact=normalize_email(input.email))
+                .filter(email__iexact=normalized_input_email)
                 .exists
             )()
             if email_exists:
@@ -1827,7 +1843,7 @@ class SparkUserMutations:
                     client_mutation_id=input.client_mutation_id,
                 )
 
-        if is_client and resolved_role.slug == UserRoleEnum.SPARK.value:
+        if not is_spark_admin and resolved_role.slug == UserRoleEnum.SPARK.value:
             return UpdateUserResponse(
                 success=False,
                 message="Clients cannot assign spark-admin role.",
@@ -1878,7 +1894,23 @@ class SparkUserMutations:
                     client_mutation_id=input.client_mutation_id,
                 )
 
-            if not set(target_user_tenant_ids).intersection(requester_tenant_ids):
+            target_tenant_set = set(target_user_tenant_ids)
+            if not target_tenant_set or not target_tenant_set.issubset(
+                requester_tenant_ids
+            ):
+                return UpdateUserResponse(
+                    success=False,
+                    message="You do not have permission to update this user.",
+                    client_mutation_id=input.client_mutation_id,
+                )
+
+            # Non-admin callers may only manage their own profile or client
+            # teammates strictly scoped to their tenant (never BAs or cross-tenant accounts).
+            target_role_slug = (target_access[0] or "").lower()
+            if (
+                target_user.pk != requester.pk
+                and target_role_slug != UserRoleEnum.CLIENT.value
+            ):
                 return UpdateUserResponse(
                     success=False,
                     message="You do not have permission to update this user.",
@@ -1893,9 +1925,9 @@ class SparkUserMutations:
                     target_user.first_name = input.first_name
                 if input.last_name is not None:
                     target_user.last_name = input.last_name
-                if input.email is not None:
-                    target_user.email = input.email
-                    target_user.username = input.email
+                if normalized_input_email is not None:
+                    target_user.email = normalized_input_email
+                    target_user.username = normalized_input_email
                 if input.image is not None:
                     target_user.image = input.image
                 target_user.role = resolved_role
@@ -2253,11 +2285,16 @@ class LinkedSheetMutations:
         membership is verified via user.get_tenant() — a client user
         can only update their own tenant's linked sheet.
         """
+        from urllib.parse import urlparse
+
         user = info.context.request.user
-        if not user.is_authenticated:
+        allowed, is_spark_admin, _is_client, error = await _check_client_or_spark_admin(
+            user
+        )
+        if not allowed:
             return UpdateTenantResponse(
                 success=False,
-                message="User not authenticated.",
+                message=error or "You do not have permission to manage linked sheets.",
                 client_mutation_id=input.client_mutation_id,
             )
 
@@ -2273,6 +2310,14 @@ class LinkedSheetMutations:
                     message="No tenant in scope.",
                     client_mutation_id=input.client_mutation_id,
                 )
+            if not is_spark_admin:
+                allowed_tenant_ids = await _get_active_tenant_ids(user)
+                if tenant_id not in allowed_tenant_ids:
+                    return UpdateTenantResponse(
+                        success=False,
+                        message="You do not have permission to manage this tenant.",
+                        client_mutation_id=input.client_mutation_id,
+                    )
             tenant = await sync_to_async(Tenant.objects.get)(pk=tenant_id)
         except (Tenant.DoesNotExist, GraphQLError, ValueError, TypeError):
             return UpdateTenantResponse(
@@ -2282,18 +2327,20 @@ class LinkedSheetMutations:
             )
 
         url = (input.sheet_url or "").strip()
-        if url and not url.startswith("https://"):
-            return UpdateTenantResponse(
-                success=False,
-                message="Sheet URL must start with https://.",
-                client_mutation_id=input.client_mutation_id,
-            )
-        if url and "docs.google.com" not in url:
-            return UpdateTenantResponse(
-                success=False,
-                message="That doesn't look like a Google Sheets URL.",
-                client_mutation_id=input.client_mutation_id,
-            )
+        if url:
+            parsed = urlparse(url)
+            if parsed.scheme != "https":
+                return UpdateTenantResponse(
+                    success=False,
+                    message="Sheet URL must start with https://.",
+                    client_mutation_id=input.client_mutation_id,
+                )
+            if (parsed.hostname or "").lower() != "docs.google.com":
+                return UpdateTenantResponse(
+                    success=False,
+                    message="That doesn't look like a Google Sheets URL.",
+                    client_mutation_id=input.client_mutation_id,
+                )
 
         @sync_to_async
         def save():
@@ -2337,10 +2384,13 @@ class LinkedSheetMutations:
         from django.core.exceptions import MultipleObjectsReturned
 
         user = info.context.request.user
-        if not user.is_authenticated:
+        allowed, is_spark_admin, _is_client, error = await _check_client_or_spark_admin(
+            user
+        )
+        if not allowed:
             return UpdateTenantResponse(
                 success=False,
-                message="User not authenticated.",
+                message=error or "You do not have permission to manage tenant routing.",
                 client_mutation_id=input.client_mutation_id,
             )
 
@@ -2356,6 +2406,14 @@ class LinkedSheetMutations:
                     message="No tenant in scope.",
                     client_mutation_id=input.client_mutation_id,
                 )
+            if not is_spark_admin:
+                allowed_tenant_ids = await _get_active_tenant_ids(user)
+                if tenant_id not in allowed_tenant_ids:
+                    return UpdateTenantResponse(
+                        success=False,
+                        message="You do not have permission to manage this tenant.",
+                        client_mutation_id=input.client_mutation_id,
+                    )
             tenant = await sync_to_async(Tenant.objects.get)(pk=tenant_id)
         except MultipleObjectsReturned:
             # Multi-tenant admin (e.g. Ignite) with no tenant_id passed — the

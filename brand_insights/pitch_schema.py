@@ -140,6 +140,7 @@ class PitchDeckQueries:
     async def photo_wall(
         self,
         info: strawberry.Info,
+        tenant_id: strawberry.ID | None = None,
         start_date: str | None = None,
         end_date: str | None = None,
         retailer: str | None = None,
@@ -154,7 +155,7 @@ class PitchDeckQueries:
         def _run():
             from brand_insights.photo_wall import get_photo_wall
 
-            access = _access_for_info(info)
+            access = _access_for_info(info, tenant_id=tenant_id)
             wall = get_photo_wall(
                 access,
                 start_date=_opt_date(start_date),
@@ -204,12 +205,13 @@ class PitchDeckMutations:
         photo_id: str,
         pinned: bool | None = None,
         note: str | None = None,
+        tenant_id: strawberry.ID | None = None,
     ) -> PhotoWallPinResult:
         def _run():
             from brand_insights.photo_wall import toggle_photo_wall_pin
 
             try:
-                access = _access_for_info(info)
+                access = _access_for_info(info, tenant_id=tenant_id)
                 out = toggle_photo_wall_pin(
                     access, photo_id=photo_id, pinned=pinned, note=note
                 )

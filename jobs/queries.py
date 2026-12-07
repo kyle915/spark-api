@@ -19,7 +19,7 @@ from django.db.models import Model
 from django.db.models import BooleanField, Exists, F, OuterRef, Q, Value
 from django.db.models.functions import ACos, Cos, Radians, Sin
 from jobs import types
-from jobs.inputs import JobFiltersInput, JobStatusFilter, RateTypeFiltersInput
+from jobs.inputs import JobFiltersInput, RateTypeFiltersInput
 from ambassadors import models as ambassador_models
 from events.inputs import CoordinatesFilterInput, DistanceUnit
 
@@ -111,10 +111,17 @@ class JobsBaseQueriesService(BaseQueriesService):
         info: strawberry.Info,
         *,
         filters: SparkGraphQLInput | None = None,
+        allow_ambassador_cross_tenant: bool = False,
     ) -> int | None:
+        from utils.graphql.permissions import (
+            _is_admin_access,
+            resolve_request_user_access,
+        )
+
         user = await self.get_user(info)
         filters_tenant_id = getattr(filters, "tenant_id", None) if filters else None
-        role_slug = self.get_role_slug(user)
+        role_slug, is_staff, is_super, email = await resolve_request_user_access(user)
+        is_admin = _is_admin_access(role_slug, is_staff, is_super, email)
         resolved_tenant_id: int | None = None
 
         if filters_tenant_id is not None:
@@ -123,7 +130,7 @@ class JobsBaseQueriesService(BaseQueriesService):
             except (TypeError, ValueError, GraphQLError) as exc:
                 raise GraphQLError("Invalid tenant ID.") from exc
 
-        if role_slug in {"spark-admin", "ambassador"}:
+        if is_admin or (allow_ambassador_cross_tenant and role_slug == "ambassador"):
             if filters_tenant_id is None:
                 return None
             tenant = await self._get_tenant_without_membership(
@@ -1138,7 +1145,9 @@ class AmbassadorJobQueries:
     ) -> CountableConnection[types.Job]:
         """Get all available jobs."""
         service = JobQueriesService()
-        tenant_id = await service.resolve_query_tenant_id(info, filters=filters)
+        tenant_id = await service.resolve_query_tenant_id(
+            info, filters=filters, allow_ambassador_cross_tenant=True
+        )
         user = await service.get_user(info)
         role_slug = service.get_role_slug(user)
         queryset = service.get_ordered_queryset(
@@ -1193,12 +1202,29 @@ class AmbassadorJobQueries:
         filters: AmbassadorJobFiltersInput | None = None,
     ) -> CountableConnection[types.AmbassadorJob]:
         """Get all ambassador jobs."""
-        service = AmbassadorJobQueriesService()
-        tenant_id = await service.resolve_query_tenant_id(info, filters=filters)
-        queryset = service.get_ordered_queryset(
-            tenant_id=tenant_id,
-            q=q,
+        from utils.graphql.permissions import (
+            _is_admin_access,
+            resolve_request_user_access,
         )
+
+        service = AmbassadorJobQueriesService()
+        user = await service.get_user(info)
+        role_slug, is_staff, is_super, email = await resolve_request_user_access(user)
+        is_admin = _is_admin_access(role_slug, is_staff, is_super, email)
+        if not is_admin and role_slug != "client":
+            tenant_id = await service.resolve_query_tenant_id(
+                info, filters=filters, allow_ambassador_cross_tenant=True
+            )
+            queryset = service.get_ordered_queryset(
+                tenant_id=tenant_id,
+                q=q,
+            ).filter(ambassador__user=user)
+        else:
+            tenant_id = await service.resolve_query_tenant_id(info, filters=filters)
+            queryset = service.get_ordered_queryset(
+                tenant_id=tenant_id,
+                q=q,
+            )
 
         if filters:
             queryset = AmbassadorJobQueries._apply_ambassador_job_filters(
@@ -1230,7 +1256,9 @@ class AmbassadorJobQueries:
     ) -> CountableConnection[types.AmbassadorJob]:
         """Get ambassador jobs for the logged ambassador user (mobile)."""
         service = AmbassadorJobQueriesService()
-        tenant_id = await service.resolve_query_tenant_id(info, filters=filters)
+        tenant_id = await service.resolve_query_tenant_id(
+            info, filters=filters, allow_ambassador_cross_tenant=True
+        )
         user = await service.get_user(info)
 
         queryset = service.get_ordered_queryset(
@@ -1263,16 +1291,33 @@ class AmbassadorJobQueries:
         uuid: strawberry.ID | None = None,
     ) -> types.AmbassadorJob | None:
         """Get a single ambassador job."""
+        from utils.graphql.permissions import (
+            _is_admin_access,
+            resolve_request_user_access,
+        )
+
         try:
             service = AmbassadorJobQueriesService()
             user = await service.get_user(info)
-            role_slug = service.get_role_slug(user)
-            return await service.get_single_record(
+            role_slug, is_staff, is_super, email = await resolve_request_user_access(
+                user
+            )
+            is_admin = _is_admin_access(role_slug, is_staff, is_super, email)
+            record = await service.get_single_record(
                 info,
                 id=id,
                 uuid=str(uuid) if uuid else None,
-                enforce_tenant=role_slug != "ambassador",
+                enforce_tenant=not is_admin and role_slug == "client",
             )
+            if record is None:
+                return None
+            if not is_admin and role_slug != "client":
+                record_user_id = await sync_to_async(
+                    lambda: getattr(getattr(record, "ambassador", None), "user_id", None)
+                )()
+                if record_user_id != user.id:
+                    return None
+            return record
         except GraphQLError:
             return None
 
@@ -1290,7 +1335,9 @@ class AmbassadorJobQueries:
 
         service = AmbassadorJobQueriesService()
         user = await service.get_user(info)
-        tenant_id = await service.resolve_query_tenant_id(info, filters=filters)
+        tenant_id = await service.resolve_query_tenant_id(
+            info, filters=filters, allow_ambassador_cross_tenant=True
+        )
         lookup_filters: dict[str, int | str] = {}
         if id is not None:
             try:

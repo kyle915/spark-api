@@ -27,7 +27,6 @@ from utils.graphql.permissions import (
 )
 from utils.graphql.mixins import (
     BaseMutationService,
-    SparkGraphQLMixin,
     resolve_id_to_int,
 )
 
@@ -215,6 +214,27 @@ async def _get_default_application_status(tenant_id: int) -> JobStatus | None:
     return await sync_to_async(JobStatus.objects.filter(tenant_id=tenant_id).first)()
 
 
+async def _caller_can_manage_tenant(user, tenant_id: int | None) -> bool:
+    """Authoritative check: Ignite/Spark admins can manage any tenant;
+    non-admin client callers can only manage tenants they actively belong to."""
+    from tenants.models import TenantedUser
+    from utils.graphql.permissions import (
+        _is_admin_access,
+        resolve_request_user_access,
+    )
+
+    if user is None or not getattr(user, "is_authenticated", False):
+        return False
+    role_slug, is_staff, is_super, email = await resolve_request_user_access(user)
+    if _is_admin_access(role_slug, is_staff, is_super, email):
+        return True
+    if not tenant_id:
+        return False
+    return await TenantedUser.objects.filter(
+        user=user, tenant_id=tenant_id, is_active=True
+    ).aexists()
+
+
 @strawberry.type
 class AmbassadorMutations:
     @relay.mutation(permission_classes=[StrictIsAuthenticated])
@@ -349,6 +369,13 @@ class AmbassadorMutations:
             return InviteAmbassadorToShiftResponse(
                 success=False,
                 message="Event not found.",
+                client_mutation_id=input.client_mutation_id,
+            )
+
+        if not await _caller_can_manage_tenant(user, event.tenant_id):
+            return InviteAmbassadorToShiftResponse(
+                success=False,
+                message="You do not have permission to staff this event.",
                 client_mutation_id=input.client_mutation_id,
             )
 
@@ -610,10 +637,15 @@ class AmbassadorMutations:
 
         assigned = 0
         failed = 0
+        denied = 0
         for eid in event_ids:
             try:
                 event = await Event.objects.select_related("tenant").aget(id=eid)
             except (Event.DoesNotExist, ValueError, TypeError):
+                failed += 1
+                continue
+            if not await _caller_can_manage_tenant(user, event.tenant_id):
+                denied += 1
                 failed += 1
                 continue
             try:
@@ -626,6 +658,15 @@ class AmbassadorMutations:
                 assigned += 1
             except Exception:  # noqa: BLE001 — one bad shift shouldn't sink the batch
                 failed += 1
+
+        if assigned == 0 and denied > 0:
+            return BulkAssignAmbassadorResponse(
+                success=False,
+                message="You do not have permission to staff the selected events.",
+                client_mutation_id=input.client_mutation_id,
+                assigned=0,
+                failed=failed,
+            )
 
         # One "you're booked" summary push (best-effort). type=shift_confirmation
         # routes the mobile app to the Shifts tab, same as the single Assign.
@@ -849,6 +890,18 @@ class AmbassadorMutations:
                 client_mutation_id=input.client_mutation_id,
             )
 
+        target_tenant_id = getattr(ae, "tenant_id", None) or getattr(
+            getattr(ae, "event", None), "tenant_id", None
+        )
+        if not await _caller_can_manage_tenant(
+            info.context.request.user, target_tenant_id
+        ):
+            return CancelShiftInviteResponse(
+                success=False,
+                message="You do not have permission to modify this shift.",
+                client_mutation_id=input.client_mutation_id,
+            )
+
         # Snapshot fields we need for the push BEFORE delete — the
         # adelete() voids the in-memory references to ambassador/event.
         was_approved = bool(getattr(ae, "is_approved", False))
@@ -955,19 +1008,6 @@ class AmbassadorMutations:
                 skipped=len(input.ambassador_ids or []),
             )
 
-        from utils.graphql.permissions import (
-            email_grants_ignite_admin,
-            resolve_request_user_access,
-        )
-
-        role_slug, is_staff, is_super, email = await resolve_request_user_access(user)
-        is_admin = (
-            is_staff
-            or is_super
-            or role_slug == "spark-admin"
-            or email_grants_ignite_admin(email)
-        )
-
         try:
             event = await Event.objects.select_related("tenant").aget(
                 id=resolved_event_id
@@ -981,21 +1021,14 @@ class AmbassadorMutations:
                 skipped=len(input.ambassador_ids or []),
             )
 
-        if not is_admin:
-            # Client-role: confirm the event belongs to the caller's tenant.
-            mixin = SparkGraphQLMixin()
-            try:
-                tenant = await mixin.get_user_tenant(info, user=user)
-            except GraphQLError:
-                tenant = None
-            if tenant is None or tenant.id != event.tenant_id:
-                return BulkInviteResponse(
-                    success=False,
-                    message="You do not have permission to invite BAs to this event.",
-                    client_mutation_id=input.client_mutation_id,
-                    invited=0,
-                    skipped=len(input.ambassador_ids or []),
-                )
+        if not await _caller_can_manage_tenant(user, event.tenant_id):
+            return BulkInviteResponse(
+                success=False,
+                message="You do not have permission to invite BAs to this event.",
+                client_mutation_id=input.client_mutation_id,
+                invited=0,
+                skipped=len(input.ambassador_ids or []),
+            )
 
         invited = 0
         skipped = 0
@@ -1116,6 +1149,12 @@ class AmbassadorMutations:
                 event = await Event.objects.select_related("tenant").aget(
                     id=resolved_event_id
                 )
+                if not await _caller_can_manage_tenant(user, event.tenant_id):
+                    return RateAmbassadorResponse(
+                        success=False,
+                        message="You do not have permission to rate this event.",
+                        client_mutation_id=input.client_mutation_id,
+                    )
                 tenant = event.tenant
             except (Event.DoesNotExist, ValueError, TypeError, GraphQLError):
                 return RateAmbassadorResponse(
