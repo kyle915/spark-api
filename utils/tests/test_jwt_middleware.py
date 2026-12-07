@@ -52,6 +52,17 @@ class JwtMiddlewareStaleConnectionTests(SimpleTestCase):
         fake_conn.close_if_unusable_or_obsolete.assert_called_once_with()
         fake_conn.close.assert_called_once_with()
 
+    def test_skips_maintenance_inside_atomic_block(self):
+        atomic_conn = MagicMock(in_atomic_block=True)
+        normal_conn = MagicMock(in_atomic_block=False)
+        with patch("utils.jwt_middleware.connections") as mock_connections:
+            mock_connections.all.return_value = [atomic_conn, normal_conn]
+            _ensure_usable_connection()
+
+        atomic_conn.close_if_unusable_or_obsolete.assert_not_called()
+        atomic_conn.close.assert_not_called()
+        normal_conn.close_if_unusable_or_obsolete.assert_called_once_with()
+
     def test_retries_once_after_operational_error(self):
         request = self.factory.get("/api/v615204/graphql/clients")
         ok = UserOrError()

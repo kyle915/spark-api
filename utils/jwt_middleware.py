@@ -44,8 +44,12 @@ def _ensure_usable_connection() -> None:
 
     Reuses healthy pooled connections within ``CONN_MAX_AGE`` while ensuring
     ``CONN_HEALTH_CHECKS`` runs once per request on the asgiref sync thread.
+    Never closes a connection inside an active atomic block (e.g. Django's
+    ``TestCase`` transaction wrapper, where autocommit is intentionally False).
     """
     for conn in connections.all(initialized_only=True):
+        if getattr(conn, "in_atomic_block", False) is True:
+            continue
         try:
             conn.close_if_unusable_or_obsolete()
         except Exception:

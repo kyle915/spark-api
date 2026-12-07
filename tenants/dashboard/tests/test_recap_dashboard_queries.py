@@ -650,13 +650,13 @@ class TestRecapDashboardQueries(DashboardGraphQLTestCase):
         assert pi['topConvertingMarket']['marketName'] == "Second Retailer"
         assert pi['topConvertingMarket']['conversionRate'] == 96.0
         assert pi['highestWillingnessToBuy'] is not None
-        # Test Retailer has recap1 (70) + recap2 (50) + recap3 (90) = 210; Second has 48
+        # Test Retailer approved recaps: recap1 (70) + recap3 (90) = 160 (unapproved recap2=50 excluded for client); Second has 48
         assert pi['highestWillingnessToBuy']['marketName'] == "Test Retailer"
-        assert pi['highestWillingnessToBuy']['willingCount'] == 210
+        assert pi['highestWillingnessToBuy']['willingCount'] == 160
         assert pi['strongestBrandAwareness'] is not None
-        # Test Retailer: 40+30+50=120 brand aware; Second: 45
+        # Test Retailer approved recaps: recap1 (40) + recap3 (50) = 90 (unapproved recap2=30 excluded for client); Second: 45
         assert pi['strongestBrandAwareness']['marketName'] == "Test Retailer"
-        assert pi['strongestBrandAwareness']['brandAwareCount'] == 120
+        assert pi['strongestBrandAwareness']['brandAwareCount'] == 90
 
     @pytest.mark.asyncio
     async def test_recap_dashboard_most_active_month_by_recaps(self):

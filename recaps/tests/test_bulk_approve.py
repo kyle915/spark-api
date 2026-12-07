@@ -153,6 +153,8 @@ class TestBulkApproveRecaps(AmbassadorsGraphQLTestCase):
 
     @pytest.mark.asyncio
     async def test_client_mixed_selection_counts_only_their_own(self):
+        """Brand clients cannot flip Recap.approved via bulkApproveRecaps;
+        they use submitRecapClientSignoff instead."""
         mine = await sync_to_async(self._make_recap)(self.event)
         foreign = await sync_to_async(self._make_recap)(self.other_event)
         result = await self._execute_mutation_authenticated(
@@ -168,8 +170,10 @@ class TestBulkApproveRecaps(AmbassadorsGraphQLTestCase):
         assert result.errors is None, result.errors
         payload = result.data["bulkApproveRecaps"]
         assert payload["success"] is False
-        assert payload["updatedCount"] == 1
-        assert (await sync_to_async(recap_models.Recap.objects.get)(id=mine.id)).approved
+        assert payload["updatedCount"] == 0
+        assert not (
+            await sync_to_async(recap_models.Recap.objects.get)(id=mine.id)
+        ).approved
         assert not (
             await sync_to_async(recap_models.Recap.objects.get)(id=foreign.id)
         ).approved

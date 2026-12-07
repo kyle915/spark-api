@@ -545,13 +545,21 @@ class TestJobBoard(EventsGraphQLTestCase):
 
         self._plan_gig(name="Second Miami gig", address="1 SE 1st Ave, Miami, FL 33131")
         cache.clear()
-        res = self._identify(phone="(305) 555-0111", address="500 Brickell Ave, Miami, FL 33131")
+        res = self._identify(
+            firstName="Jordan Cruz",
+            phone="(305) 555-0111",
+            address="500 Brickell Ave, Miami, FL 33131",
+        )
         assert res.status_code == 200, res.content
         assert em.Event.objects.filter(tenant=self.tenant, request__isnull=True).count() == 1
 
     def test_walkup_retail_store_never_joins_a_plan_by_city(self):
         gig = self._gig(days_out=0, start=time(23, 0), end=time(23, 30), activity="sales_support")
-        res = self._identify(event_type=self.retail_type, address="99 Biscayne Blvd, Miami, FL 33132")
+        res = self._identify(
+            event_type=self.retail_type,
+            storeName="Total Wine",
+            address="99 Biscayne Blvd, Miami, FL 33132",
+        )
         assert res.status_code == 200, res.content
         assert not AmbassadorEvent.objects.filter(event=gig).exists()
         assert em.Event.objects.filter(tenant=self.tenant).count() == 2

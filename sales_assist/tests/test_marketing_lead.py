@@ -6,7 +6,7 @@ from unittest import mock
 
 import pytest
 
-from sales_assist.close_client import CloseClient, CloseError
+from sales_assist.close_client import CloseClient
 from sales_assist.marketing_lead import (
     NOTE_MARKER,
     _dispatch_close_sync,
@@ -18,6 +18,17 @@ from sales_assist.marketing_lead import (
 from sales_assist.models import CloseLink
 from sales_assist.tests.test_sales_assist import FakeCloseSession, FakeResponse
 from tenants.models import Tenant, User
+from tenants.tests.base import ensure_role
+
+
+def _make_user(username: str, email: str) -> User:
+    role = ensure_role("Client")
+    return User.objects.create_user(
+        username=username,
+        email=email,
+        password="x",
+        role=role,
+    )
 
 
 @pytest.mark.parametrize(
@@ -40,11 +51,7 @@ def test_sync_creates_lead_note_and_link(settings):
     settings.STANDALONE_SIGNUP_CLOSE_SYNC_ENABLED = True
     session = FakeCloseSession()
     client = CloseClient("k_test", session=session)
-    user = User.objects.create_user(
-        username="utm-owner",
-        email="owner@brand.test",
-        password="x",
-    )
+    user = _make_user("utm-owner", "owner@brand.test")
     tenant = Tenant.objects.create(
         name="Canyon Spritz Co",
         slug="canyon-spritz-co",
@@ -88,7 +95,7 @@ def test_sync_creates_lead_note_and_link(settings):
 @pytest.mark.django_db(transaction=True)
 def test_sync_noops_without_close_key(settings):
     settings.CLOSE_API_KEY = ""
-    user = User.objects.create_user(username="utm-noop", email="n@b.test", password="x")
+    user = _make_user("utm-noop", "n@b.test")
     tenant = Tenant.objects.create(
         name="Noop Brand",
         slug="noop-brand",
@@ -145,11 +152,7 @@ def test_sync_matches_secondary_contact_email(settings):
         ]
     )
     client = CloseClient("k_test", session=session)
-    user = User.objects.create_user(
-        username="utm-secondary",
-        email="owner@brand.test",
-        password="x",
-    )
+    user = _make_user("utm-secondary", "owner@brand.test")
     tenant = Tenant.objects.create(
         name="Canyon Spritz Co",
         slug="canyon-secondary",
@@ -187,11 +190,7 @@ def test_sync_aborts_create_when_lookup_errors(settings):
 
     session = FailingSearchSession()
     client = CloseClient("k_test", session=session)
-    user = User.objects.create_user(
-        username="utm-lookup-fail",
-        email="fail@brand.test",
-        password="x",
-    )
+    user = _make_user("utm-lookup-fail", "fail@brand.test")
     tenant = Tenant.objects.create(
         name="Lookup Fail Co",
         slug="lookup-fail-co",
