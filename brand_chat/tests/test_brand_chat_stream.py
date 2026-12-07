@@ -114,10 +114,10 @@ def test_stream_endpoint_emits_status_deltas_and_grounded_done(transactional_db)
             ),
             content_type="application/json",
         )
+        assert resp.status_code == 200
+        assert resp["Content-Type"].startswith("text/event-stream")
+        raw = b"".join(resp.streaming_content)
 
-    assert resp.status_code == 200
-    assert resp["Content-Type"].startswith("text/event-stream")
-    raw = b"".join(resp.streaming_content)
     events = _parse_sse(raw)
     names = [name for name, _ in events]
     assert "status" in names
