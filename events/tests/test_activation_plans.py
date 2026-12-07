@@ -363,8 +363,21 @@ class TestActivationPlans(EventsGraphQLTestCase):
         assert channels["product_seeding"]["casesCommitted"] == 12
         assert channels["retail"]["planned"] == 1
 
+    @pytest.mark.asyncio
     async def test_field_marketing_ba_staffing_fields_create_and_update(self):
         from events import models as ev_models
+
+        await ev_models.EventStatus.objects.acreate(
+            name="Approved",
+            slug="approved",
+            tenant=self.tenant,
+            created_by=self.sys,
+        )
+        await ev_models.EventType.objects.acreate(
+            name="Field Sampling",
+            tenant=self.tenant,
+            created_by=self.sys,
+        )
 
         create_plan = """
         mutation CreatePlan($input: CreateActivationPlanInput!) {
