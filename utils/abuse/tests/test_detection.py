@@ -121,7 +121,7 @@ class TestCronEndpoint:
         settings.INTERNAL_CRON_SECRET = "s3cret"
         fake = detection.Finding("user", 1, "x@brand.test", 1, ["page_walking"], {})
         with mock.patch.object(detection, "detect", return_value=[fake]), \
-                mock.patch.object(detection, "send_report") as send:
+                mock.patch.object(detection, "send_report", return_value=1) as send:
             resp = Client().post(self.URL + "?dry_run=true&notify=true",
                                  HTTP_X_CRON_SECRET="s3cret")
             assert resp.status_code == 200
@@ -130,8 +130,11 @@ class TestCronEndpoint:
             send.assert_not_called()
 
             # notify defaults OFF
-            Client().post(self.URL, HTTP_X_CRON_SECRET="s3cret")
+            resp_default = Client().post(self.URL, HTTP_X_CRON_SECRET="s3cret")
+            assert resp_default.status_code == 200
             send.assert_not_called()
 
-            Client().post(self.URL + "?notify=true", HTTP_X_CRON_SECRET="s3cret")
+            resp_notify = Client().post(self.URL + "?notify=true", HTTP_X_CRON_SECRET="s3cret")
+            assert resp_notify.status_code == 200
+            assert json.loads(resp_notify.content)["emailed_recipients"] == 1
             send.assert_called_once()
