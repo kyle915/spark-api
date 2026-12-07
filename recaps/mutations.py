@@ -3867,9 +3867,16 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         return retailer.name
 
     async def approve_recap(self) -> models.Recap:
-        """Approve or decline a recap."""
+        """Approve or decline a recap (Ignite Ops/Spark admin only).
+
+        Brand clients use ``submitRecapClientSignoff`` for client-side sign-off
+        and feedback rather than toggling Ops approval status.
+        """
         if not isinstance(self.input, inputs.ApproveRecapInput):
             raise GraphQLError("Invalid input type.")
+
+        if not await self._caller_is_admin():
+            raise GraphQLError("You are not authorized to approve recaps.")
 
         try:
             recap_id = resolve_id_to_int(self.input.id)
@@ -3878,15 +3885,6 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             )(id=recap_id)
         except (models.Recap.DoesNotExist, TypeError, ValueError, GraphQLError):
             raise GraphQLError("Recap not found.")
-
-        # Cross-tenant write gate: Recap scopes its tenant through the event
-        # (no direct tenant FK). `event` is select_related above so reading
-        # event.tenant_id here doesn't trigger a sync DB fetch in async ctx.
-        await self._assert_caller_authorized_for_recap_tenant(
-            recap.event.tenant_id if recap.event_id else None,
-            action="approve",
-            block_ambassadors=True,
-        )
 
         @sync_to_async
         def approve_recap_transaction():
@@ -3992,9 +3990,16 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         return recap
 
     async def approve_custom_recap(self) -> models.CustomRecap:
-        """Approve or decline a custom recap."""
+        """Approve or decline a custom recap (Ignite Ops/Spark admin only).
+
+        Brand clients use ``submitRecapClientSignoff`` for client-side sign-off
+        and feedback rather than toggling Ops approval status.
+        """
         if not isinstance(self.input, inputs.ApproveCustomRecapInput):
             raise GraphQLError("Invalid input type.")
+
+        if not await self._caller_is_admin():
+            raise GraphQLError("You are not authorized to approve recaps.")
 
         try:
             custom_recap_id = resolve_id_to_int(self.input.id)
@@ -4004,25 +4009,9 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         except (models.CustomRecap.DoesNotExist, TypeError, ValueError, GraphQLError):
             raise GraphQLError("Custom recap not found.")
 
-        # Cross-tenant write gate. CustomRecap carries a direct tenant FK.
-        await self._assert_caller_authorized_for_recap_tenant(
-            custom_recap.tenant_id,
-            action="approve",
-            block_ambassadors=True,
-            record_label="Custom recap",
-        )
-
         # A multi-brand activation is reviewed once: every brand slice moves
         # with the host recap, whichever of them was clicked.
         siblings = await sync_to_async(co_activation.activation_recaps)(custom_recap)
-        for sibling in siblings:
-            if sibling.id != custom_recap.id:
-                await self._assert_caller_authorized_for_recap_tenant(
-                    sibling.tenant_id,
-                    action="approve",
-                    block_ambassadors=True,
-                    record_label="Custom recap",
-                )
 
         @sync_to_async
         def approve_custom_recap_transaction():

@@ -1,7 +1,6 @@
 """Client recap sign-off (This is great / Client feedback / legacy Need more photos)."""
 
 from django.test import RequestFactory, override_settings
-from django.utils import timezone as dj_tz
 
 from recaps.client_signoff import (
     HAS_FEEDBACK,
@@ -15,6 +14,8 @@ from recaps import share_views
 
 class _Recap:
     def __init__(self):
+        self.approved = True
+        self.archived_at = None
         self.client_signoff_status = ""
         self.client_signoff_comment = ""
         self.client_signoff_at = None

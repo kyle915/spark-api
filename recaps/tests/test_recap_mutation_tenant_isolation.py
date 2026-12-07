@@ -250,10 +250,8 @@ class TestRecapMutationTenantIsolation(AmbassadorsGraphQLTestCase):
         assert result.errors is None, f"errored: {result.errors}"
         payload = result.data["approveRecap"]
         assert payload["success"] is False, payload
-        # #247: cross-tenant denial reads as non-existent — never leaks that
-        # the recap exists under another brand.
-        assert payload["message"] == "Recap not found.", payload
-        assert "authorized" not in payload["message"].lower(), payload
+        # Role-gated before DB lookup: uniform denial without existence leak.
+        assert "authorized" in payload["message"].lower(), payload
         # NOT mutated.
         refreshed = await self._refresh_recap(recap)
         assert refreshed.approved is False
@@ -276,7 +274,7 @@ class TestRecapMutationTenantIsolation(AmbassadorsGraphQLTestCase):
         assert refreshed.approved is False
 
     @pytest.mark.asyncio
-    async def test_same_tenant_client_can_approve_recap(self):
+    async def test_same_tenant_client_cannot_approve_recap(self):
         recap = await sync_to_async(self._make_recap)(self.event)
 
         result = await self._execute_mutation_authenticated(
@@ -287,9 +285,10 @@ class TestRecapMutationTenantIsolation(AmbassadorsGraphQLTestCase):
         )
         assert result.errors is None, f"errored: {result.errors}"
         payload = result.data["approveRecap"]
-        assert payload["success"] is True, payload
+        assert payload["success"] is False, payload
+        assert "authorized" in payload["message"].lower(), payload
         refreshed = await self._refresh_recap(recap)
-        assert refreshed.approved is True
+        assert refreshed.approved is False
 
     @pytest.mark.asyncio
     async def test_spark_admin_can_approve_other_tenant_recap(self):
@@ -326,14 +325,13 @@ class TestRecapMutationTenantIsolation(AmbassadorsGraphQLTestCase):
         assert result.errors is None, f"errored: {result.errors}"
         payload = result.data["approveCustomRecap"]
         assert payload["success"] is False, payload
-        # #247: cross-tenant denial reads as non-existent (no existence leak).
-        assert payload["message"] == "Custom recap not found.", payload
-        assert "authorized" not in payload["message"].lower(), payload
+        # Role-gated before DB lookup: uniform denial without existence leak.
+        assert "authorized" in payload["message"].lower(), payload
         refreshed = await self._refresh_custom(recap)
         assert refreshed.approved is False
 
     @pytest.mark.asyncio
-    async def test_same_tenant_client_can_approve_custom_recap(self):
+    async def test_same_tenant_client_cannot_approve_custom_recap(self):
         recap = await sync_to_async(self._make_custom_recap)(
             self.event, self.tenant, self.template
         )
@@ -346,9 +344,10 @@ class TestRecapMutationTenantIsolation(AmbassadorsGraphQLTestCase):
         )
         assert result.errors is None, f"errored: {result.errors}"
         payload = result.data["approveCustomRecap"]
-        assert payload["success"] is True, payload
+        assert payload["success"] is False, payload
+        assert "authorized" in payload["message"].lower(), payload
         refreshed = await self._refresh_custom(recap)
-        assert refreshed.approved is True
+        assert refreshed.approved is False
 
     @pytest.mark.asyncio
     async def test_spark_admin_can_approve_other_tenant_custom_recap(self):

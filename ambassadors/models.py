@@ -1708,8 +1708,8 @@ class PayableMileageClaim(models.Model):
             )
         ]
         indexes = [
-            models.Index(fields=["event", "-created_at"]),
-            models.Index(fields=["ambassador", "-created_at"]),
+            models.Index(fields=["event", "-created_at"], name="amb_paymile_event_idx"),
+            models.Index(fields=["ambassador", "-created_at"], name="amb_paymile_ba_idx"),
         ]
 
     def __str__(self):

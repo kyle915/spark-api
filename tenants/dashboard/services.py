@@ -324,27 +324,30 @@ class DashboardQueriesService(SparkGraphQLMixin):
         # Quarter filter (takes precedence over start_date/end_date)
         elif filters.quarter:
             try:
+                from utils.date_bounds import date_range_q
+
                 start_date, end_date = self._parse_quarter(filters.quarter)
-                # Use event date or start_time for filtering
+                # Use event date or start_time for filtering (index-friendly UTC bounds)
                 queryset = queryset.filter(
-                    Q(date__date__gte=start_date, date__date__lte=end_date) |
-                    Q(start_time__date__gte=start_date, start_time__date__lte=end_date) |
-                    Q(request__date__date__gte=start_date,
-                      request__date__date__lte=end_date)
+                    date_range_q("date", start=start_date, end=end_date)
+                    | date_range_q("start_time", start=start_date, end=end_date)
+                    | date_range_q("request__date", start=start_date, end=end_date)
                 )
             except ValueError:
                 # Invalid quarter format, ignore
                 pass
         elif filters.start_date or filters.end_date:
+            from utils.date_bounds import date_range_q
+
             # Use date range if quarter not provided
             if filters.start_date:
                 try:
                     start = datetime.fromisoformat(
                         filters.start_date.replace('Z', '+00:00')).date()
                     queryset = queryset.filter(
-                        Q(date__date__gte=start) |
-                        Q(start_time__date__gte=start) |
-                        Q(request__date__date__gte=start)
+                        date_range_q("date", start=start)
+                        | date_range_q("start_time", start=start)
+                        | date_range_q("request__date", start=start)
                     )
                 except (ValueError, AttributeError):
                     pass
@@ -354,9 +357,9 @@ class DashboardQueriesService(SparkGraphQLMixin):
                     end = datetime.fromisoformat(
                         filters.end_date.replace('Z', '+00:00')).date()
                     queryset = queryset.filter(
-                        Q(date__date__lte=end) |
-                        Q(start_time__date__lte=end) |
-                        Q(request__date__date__lte=end)
+                        date_range_q("date", end=end)
+                        | date_range_q("start_time", end=end)
+                        | date_range_q("request__date", end=end)
                     )
                 except (ValueError, AttributeError):
                     pass
@@ -605,30 +608,32 @@ class DashboardQueriesService(SparkGraphQLMixin):
         # Quarter filter (takes precedence over start_date/end_date)
         elif filters.quarter:
             try:
+                from utils.date_bounds import date_range_q
+
                 start_date, end_date = self._parse_quarter(filters.quarter)
-                # Use event date or recap created_at for filtering
+                # Use event date or recap created_at for filtering (index-friendly UTC bounds)
                 queryset = queryset.filter(
-                    Q(event__date__date__gte=start_date, event__date__date__lte=end_date) |
-                    Q(event__start_time__date__gte=start_date, event__start_time__date__lte=end_date) |
-                    Q(event__request__date__date__gte=start_date,
-                      event__request__date__date__lte=end_date) |
-                    Q(created_at__date__gte=start_date,
-                      created_at__date__lte=end_date)
+                    date_range_q("event__date", start=start_date, end=end_date)
+                    | date_range_q("event__start_time", start=start_date, end=end_date)
+                    | date_range_q("event__request__date", start=start_date, end=end_date)
+                    | date_range_q("created_at", start=start_date, end=end_date)
                 )
             except ValueError:
                 # Invalid quarter format, ignore
                 pass
         elif filters.start_date or filters.end_date:
+            from utils.date_bounds import date_range_q
+
             # Use date range if quarter not provided
             if filters.start_date:
                 try:
                     start = datetime.fromisoformat(
                         filters.start_date.replace('Z', '+00:00')).date()
                     queryset = queryset.filter(
-                        Q(event__date__date__gte=start) |
-                        Q(event__start_time__date__gte=start) |
-                        Q(event__request__date__date__gte=start) |
-                        Q(created_at__date__gte=start)
+                        date_range_q("event__date", start=start)
+                        | date_range_q("event__start_time", start=start)
+                        | date_range_q("event__request__date", start=start)
+                        | date_range_q("created_at", start=start)
                     )
                 except (ValueError, AttributeError):
                     pass
@@ -638,10 +643,10 @@ class DashboardQueriesService(SparkGraphQLMixin):
                     end = datetime.fromisoformat(
                         filters.end_date.replace('Z', '+00:00')).date()
                     queryset = queryset.filter(
-                        Q(event__date__date__lte=end) |
-                        Q(event__start_time__date__lte=end) |
-                        Q(event__request__date__date__lte=end) |
-                        Q(created_at__date__lte=end)
+                        date_range_q("event__date", end=end)
+                        | date_range_q("event__start_time", end=end)
+                        | date_range_q("event__request__date", end=end)
+                        | date_range_q("created_at", end=end)
                     )
                 except (ValueError, AttributeError):
                     pass

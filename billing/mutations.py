@@ -36,7 +36,7 @@ from billing import inputs, models, types
 from billing.queries import (
     InvoiceQueriesService,
     _enforce_client_tenant,
-    _require_admin_or_client,
+    _require_spark_admin,
 )
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import StrictIsAuthenticated
@@ -119,7 +119,7 @@ class BillingMutations:
     ) -> types.InvoiceResponse:
         """Create a draft invoice for a tenant, with its line items + totals."""
         try:
-            await _require_admin_or_client(info)
+            await _require_spark_admin(info)
 
             service = InvoiceQueriesService()
             user = await service.get_user(info)
@@ -197,7 +197,7 @@ class BillingMutations:
     ) -> types.InvoiceResponse:
         """Patch a draft/sent invoice; replace line items when provided."""
         try:
-            await _require_admin_or_client(info)
+            await _require_spark_admin(info)
             try:
                 invoice_id = resolve_id_to_int(input.id)
             except (TypeError, ValueError, GraphQLError):
@@ -299,7 +299,7 @@ class BillingMutations:
     ) -> types.InvoiceResponse:
         """Move an invoice through its lifecycle; stamp sent_at / paid_at."""
         try:
-            await _require_admin_or_client(info)
+            await _require_spark_admin(info)
 
             status = (input.status or "").strip().lower()
             if status not in _VALID_STATUSES:
@@ -374,7 +374,7 @@ class BillingMutations:
     ) -> types.InvoiceResponse:
         """Soft-delete an invoice (stamps ``deleted_at``); row is preserved."""
         try:
-            await _require_admin_or_client(info)
+            await _require_spark_admin(info)
             try:
                 invoice_id = resolve_id_to_int(input.id)
             except (TypeError, ValueError, GraphQLError):

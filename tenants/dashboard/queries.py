@@ -462,12 +462,13 @@ class DashboardQueries:
             start_date, end_date = service._get_event_dashboard_date_range(
                 filters)
 
-            # Apply date range filter to queryset
+            # Apply date range filter to queryset using index-friendly UTC bounds
+            from utils.date_bounds import date_range_q
+
             base_queryset = base_queryset.filter(
-                Q(date__date__gte=start_date, date__date__lte=end_date) |
-                Q(start_time__date__gte=start_date, start_time__date__lte=end_date) |
-                Q(request__date__date__gte=start_date,
-                  request__date__date__lte=end_date)
+                date_range_q("date", start=start_date, end=end_date)
+                | date_range_q("start_time", start=start_date, end=end_date)
+                | date_range_q("request__date", start=start_date, end=end_date)
             )
             # Agency-only events (every recap exclude_from_aggregates) don't
             # count as activations or feed any KPI below.
@@ -807,10 +808,9 @@ class DashboardQueries:
                             apply_date_filters=False,
                         )
                         prev_events = prev_events.filter(
-                            Q(date__date__gte=prev_start, date__date__lte=prev_end) |
-                            Q(start_time__date__gte=prev_start, start_time__date__lte=prev_end) |
-                            Q(request__date__date__gte=prev_start,
-                              request__date__date__lte=prev_end)
+                            date_range_q("date", start=prev_start, end=prev_end)
+                            | date_range_q("start_time", start=prev_start, end=prev_end)
+                            | date_range_q("request__date", start=prev_start, end=prev_end)
                         )
                         prev_events = exclude_non_aggregate_recaps(prev_events, "")
 
@@ -969,10 +969,9 @@ class DashboardQueries:
                         # same "events with a recap" basis here too.
                         prev_events_count = await sync_to_async(
                             lambda: prev_events.filter(
-                                Q(date__date__gte=prev_start, date__date__lte=prev_end) |
-                                Q(start_time__date__gte=prev_start, start_time__date__lte=prev_end) |
-                                Q(request__date__date__gte=prev_start,
-                                  request__date__date__lte=prev_end)
+                                date_range_q("date", start=prev_start, end=prev_end)
+                                | date_range_q("start_time", start=prev_start, end=prev_end)
+                                | date_range_q("request__date", start=prev_start, end=prev_end)
                             ).filter(has_recap).distinct().count()
                         )()
 
@@ -1403,14 +1402,14 @@ class DashboardQueries:
             start_date, end_date = service._get_recap_dashboard_date_range(
                 filters)
 
-            # Apply date range filter to queryset
+            # Apply date range filter to queryset using index-friendly UTC bounds
+            from utils.date_bounds import date_range_q
+
             base_queryset = base_queryset.filter(
-                Q(event__date__date__gte=start_date, event__date__date__lte=end_date) |
-                Q(event__start_time__date__gte=start_date, event__start_time__date__lte=end_date) |
-                Q(event__request__date__date__gte=start_date,
-                  event__request__date__date__lte=end_date) |
-                Q(created_at__date__gte=start_date,
-                  created_at__date__lte=end_date)
+                date_range_q("event__date", start=start_date, end=end_date)
+                | date_range_q("event__start_time", start=start_date, end=end_date)
+                | date_range_q("event__request__date", start=start_date, end=end_date)
+                | date_range_q("created_at", start=start_date, end=end_date)
             )
 
             # Get recaps with consumer engagements
@@ -1484,12 +1483,10 @@ class DashboardQueries:
                         apply_date_filters=False,
                     )
                     prev_recaps = prev_recaps.filter(
-                        Q(event__date__date__gte=prev_start, event__date__date__lte=prev_end) |
-                        Q(event__start_time__date__gte=prev_start, event__start_time__date__lte=prev_end) |
-                        Q(event__request__date__date__gte=prev_start,
-                          event__request__date__date__lte=prev_end) |
-                        Q(created_at__date__gte=prev_start,
-                          created_at__date__lte=prev_end)
+                        date_range_q("event__date", start=prev_start, end=prev_end)
+                        | date_range_q("event__start_time", start=prev_start, end=prev_end)
+                        | date_range_q("event__request__date", start=prev_start, end=prev_end)
+                        | date_range_q("created_at", start=prev_start, end=prev_end)
                     )
 
                     prev_recaps_with_engagements = prev_recaps.filter(
@@ -1770,12 +1767,10 @@ class DashboardQueries:
                     )
                     prev_recaps_count = await sync_to_async(
                         prev_recaps.filter(
-                            Q(event__date__date__gte=prev_start, event__date__date__lte=prev_end) |
-                            Q(event__start_time__date__gte=prev_start, event__start_time__date__lte=prev_end) |
-                            Q(event__request__date__date__gte=prev_start,
-                              event__request__date__date__lte=prev_end) |
-                            Q(created_at__date__gte=prev_start,
-                              created_at__date__lte=prev_end)
+                            date_range_q("event__date", start=prev_start, end=prev_end)
+                            | date_range_q("event__start_time", start=prev_start, end=prev_end)
+                            | date_range_q("event__request__date", start=prev_start, end=prev_end)
+                            | date_range_q("created_at", start=prev_start, end=prev_end)
                         ).count
                     )()
 

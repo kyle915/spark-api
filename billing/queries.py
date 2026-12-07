@@ -26,7 +26,6 @@ from billing import models, types
 from billing.inputs import InvoiceFiltersInput
 from utils.graphql.mixins import SparkGraphQLMixin, resolve_id_to_int
 from utils.graphql.permissions import (
-    IGNITE_EMAIL_DOMAIN,
     StrictIsAuthenticated,
     email_grants_ignite_admin,
     resolve_request_user_access,
@@ -40,17 +39,41 @@ from utils.graphql.permissions import (
 # the cross-tenant read footgun. Admins (spark-admin / staff / superuser /
 # @igniteproductions.co) keep the pass-through behavior.
 # ---------------------------------------------------------------------------
+async def _is_billing_admin(info: strawberry.Info) -> bool:
+    """True for Ignite/Spark ops admins (resolved authoritatively from DB)."""
+    request = getattr(info.context, "request", None)
+    user = getattr(request, "user", None) if request else None
+    if user is None or not getattr(user, "is_authenticated", False):
+        return False
+    role_slug, is_staff, is_super, email = await resolve_request_user_access(user)
+    return bool(
+        is_staff
+        or is_super
+        or role_slug == "spark-admin"
+        or email_grants_ignite_admin(email)
+    )
+
+
 async def _enforce_client_tenant(
     service: SparkGraphQLMixin,
     info: strawberry.Info,
     filters_tenant_id: int | None,
 ) -> int | None:
-    user = await service.get_user(info)
-    role_slug = service.get_role_slug(user)
-    if role_slug == "client":
-        tenant = await service.get_user_tenant(info, tenant_id=filters_tenant_id)
-        return tenant.id
-    return filters_tenant_id
+    if await _is_billing_admin(info):
+        return filters_tenant_id
+    tenant = await service.get_user_tenant(info, tenant_id=filters_tenant_id)
+    return tenant.id
+
+
+async def _require_spark_admin(info: strawberry.Info) -> None:
+    """Authorize Ignite/Spark admins only for invoice mutations."""
+    request = getattr(info.context, "request", None)
+    user = getattr(request, "user", None) if request else None
+    if user is None or not getattr(user, "is_authenticated", False):
+        raise GraphQLError("Authentication required.")
+    if await _is_billing_admin(info):
+        return
+    raise GraphQLError("Only Ignite admins can manage invoices.")
 
 
 async def _require_admin_or_client(info: strawberry.Info) -> None:
@@ -101,8 +124,11 @@ class InvoiceQueriesService(SparkGraphQLMixin):
         *,
         tenant_id: int,
         status: str | None = None,
+        exclude_drafts: bool = False,
     ) -> QuerySet:
         queryset = self.get_queryset().filter(tenant_id=tenant_id)
+        if exclude_drafts:
+            queryset = queryset.exclude(status=models.Invoice.STATUS_DRAFT)
         if status:
             queryset = queryset.filter(status=status)
         # Newest first — matches the model Meta ordering and the composite
@@ -120,6 +146,7 @@ class BillingQueries:
     ) -> list[types.InvoiceType]:
         """Tenant-scoped list of invoices (excludes soft-deleted; newest first)."""
         await _require_admin_or_client(info)
+        is_admin = await _is_billing_admin(info)
         service = InvoiceQueriesService()
         await service.get_user(info)
 
@@ -139,9 +166,13 @@ class BillingQueries:
         status: str | None = (
             filters.status if filters and filters.status else None
         )
+        if not is_admin and status and status.strip().lower() == models.Invoice.STATUS_DRAFT:
+            return []
 
         queryset = service.get_ordered_queryset(
-            tenant_id=tenant_id, status=status
+            tenant_id=tenant_id,
+            status=status,
+            exclude_drafts=not is_admin,
         )
         return await sync_to_async(list, thread_sensitive=True)(queryset)
 
@@ -155,10 +186,11 @@ class BillingQueries:
 
         Returns ``null`` when the invoice doesn't exist, is soft-deleted, or
         is out of the caller's tenant scope (a client asking for another
-        tenant's invoice). Accepts either the invoice UUID or its numeric pk,
-        like ``recaps.report_service.get_report_request``.
+        tenant's invoice or an unissued draft). Accepts either the invoice
+        UUID or its numeric pk, like ``recaps.report_service.get_report_request``.
         """
         await _require_admin_or_client(info)
+        is_admin = await _is_billing_admin(info)
         service = InvoiceQueriesService()
         await service.get_user(info)
 
@@ -172,6 +204,8 @@ class BillingQueries:
 
         def _load() -> models.Invoice | None:
             qs = service.get_queryset()
+            if not is_admin:
+                qs = qs.exclude(status=models.Invoice.STATUS_DRAFT)
             if scope_tenant_id:
                 qs = qs.filter(tenant_id=scope_tenant_id)
             raw = identifier

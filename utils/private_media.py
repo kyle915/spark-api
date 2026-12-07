@@ -53,6 +53,7 @@ import time
 from urllib.parse import quote, unquote, urlparse
 
 from django.conf import settings
+from django.core.cache import cache as django_cache
 
 MEDIA_PATH_PREFIX = "/api/public/media/o/"
 
@@ -303,6 +304,16 @@ def media_url(blob: str | None, *, durable: bool = False) -> str | None:
 _SIGNED_CACHE: dict[tuple, tuple[str, float]] = {}
 _SIGNED_LOCK = threading.Lock()
 _SIGNED_CACHE_MAX = 20000
+_SIGNED_CACHE_GENERATION = 0
+
+
+def _shared_signed_cache_key(
+    blob: str, response_type: str, response_disposition: str
+) -> str:
+    digest = hashlib.sha256(
+        f"{blob}\x00{response_type}\x00{response_disposition}".encode("utf-8")
+    ).hexdigest()
+    return f"pm:signed:v{_SIGNED_CACHE_GENERATION}:{digest}"
 
 
 def signed_ttl_seconds() -> int:
@@ -321,15 +332,42 @@ def signed_read_url(
     response_type: str | None = None,
     response_disposition: str | None = None,
 ) -> tuple[str, float]:
-    """``(url, expires_at_epoch)`` for a GET of ``blob``. Cached per process."""
+    """``(url, expires_at_epoch)`` for a GET of ``blob``.
+
+    Checks process-local L1 cache first, then shared Django cache (Redis-backed
+    when provisioned) so Cloud Run workers share signed GCS URLs without
+    redundant IAM ``signBlob`` calls.
+    """
     from utils.gcs import generate_download_url
 
-    cache_key = (blob, response_type or "", response_disposition or "")
+    rt = response_type or ""
+    rd = response_disposition or ""
+    cache_key = (blob, rt, rd)
     now = time.time()
+    reuse_floor = _reuse_floor_seconds()
     with _SIGNED_LOCK:
         hit = _SIGNED_CACHE.get(cache_key)
-        if hit and hit[1] - now > _reuse_floor_seconds():
+        if hit and hit[1] - now > reuse_floor:
             return hit
+
+    shared_key = _shared_signed_cache_key(blob, rt, rd)
+    try:
+        shared_hit = django_cache.get(shared_key)
+        if (
+            isinstance(shared_hit, (list, tuple))
+            and len(shared_hit) == 2
+            and isinstance(shared_hit[0], str)
+            and float(shared_hit[1]) - now > reuse_floor
+        ):
+            entry = (shared_hit[0], float(shared_hit[1]))
+            with _SIGNED_LOCK:
+                if len(_SIGNED_CACHE) >= _SIGNED_CACHE_MAX:
+                    _SIGNED_CACHE.clear()
+                _SIGNED_CACHE[cache_key] = entry
+            return entry
+    except Exception:
+        pass
+
     ttl = signed_ttl_seconds()
     url = generate_download_url(
         blob,
@@ -342,12 +380,22 @@ def signed_read_url(
         if len(_SIGNED_CACHE) >= _SIGNED_CACHE_MAX:
             _SIGNED_CACHE.clear()
         _SIGNED_CACHE[cache_key] = entry
+    try:
+        django_cache.set(
+            shared_key,
+            entry,
+            timeout=max(60, ttl - reuse_floor),
+        )
+    except Exception:
+        pass
     return entry
 
 
 def clear_signed_cache() -> None:
+    global _SIGNED_CACHE_GENERATION
     with _SIGNED_LOCK:
         _SIGNED_CACHE.clear()
+        _SIGNED_CACHE_GENERATION += 1
 
 
 def serve_url(

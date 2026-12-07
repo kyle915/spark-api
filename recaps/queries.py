@@ -267,11 +267,15 @@ class BaseRecapQueriesService(SparkGraphQLMixin):
                 | Q(job__event__retailer__location__state_id=state_id)
             )
         if event_date:
-            queryset = queryset.filter(event__date__date=event_date)
-        if start_date:
-            queryset = queryset.filter(event__date__date__gte=start_date)
-        if end_date:
-            queryset = queryset.filter(event__date__date__lte=end_date)
+            from utils.date_bounds import exact_date_q
+
+            queryset = queryset.filter(exact_date_q("event__date", event_date))
+        if start_date or end_date:
+            from utils.date_bounds import date_range_q
+
+            queryset = queryset.filter(
+                date_range_q("event__date", start=start_date, end=end_date)
+            )
         if event_address:
             queryset = queryset.filter(event__address__icontains=event_address)
         if approved is not None:
@@ -1036,11 +1040,15 @@ class CustomRecapQueriesService(SparkGraphQLMixin):
                 | Q(job__event__retailer__location__state_id=state_id)
             )
         if event_date:
-            queryset = queryset.filter(event__date__date=event_date)
-        if start_date:
-            queryset = queryset.filter(event__date__date__gte=start_date)
-        if end_date:
-            queryset = queryset.filter(event__date__date__lte=end_date)
+            from utils.date_bounds import exact_date_q
+
+            queryset = queryset.filter(exact_date_q("event__date", event_date))
+        if start_date or end_date:
+            from utils.date_bounds import date_range_q
+
+            queryset = queryset.filter(
+                date_range_q("event__date", start=start_date, end=end_date)
+            )
         if event_address:
             queryset = queryset.filter(event__address__icontains=event_address)
         if approved is not None:

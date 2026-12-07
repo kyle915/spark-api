@@ -469,7 +469,8 @@ GOOGLE_MAPS_API_KEY = env("GOOGLE_MAPS_API_KEY", default="")
 # localhost:6379 when DEBUG is False: that connection-refused on every
 # mail and paged Spark alerts. Local/CI (DEBUG=True) still use docker
 # Redis. REDIS_URL wins; CELERY_BROKER_URL is the legacy alias.
-REDIS_URL = env("REDIS_URL", default=env("CELERY_BROKER_URL", default=""))
+_EXPLICIT_REDIS_URL = env("REDIS_URL", default=env("CELERY_BROKER_URL", default=""))
+REDIS_URL = _EXPLICIT_REDIS_URL
 if not REDIS_URL and DEBUG:
     REDIS_URL = "redis://localhost:6379/0"
 RQ_ENABLED = bool(REDIS_URL)
@@ -489,19 +490,31 @@ RQ_QUEUES = {
     },
 }
 
-# Size per-worker LocMemCache generously (default Django MAX_ENTRIES is 300,
-# which culls 100 entries on key 301 and evicts hot tenant report / theme
-# entries under multi-tab traffic).
-CACHES = {
-    "default": {
-        "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
-        "LOCATION": "spark-default-cache",
-        "OPTIONS": {
-            "MAX_ENTRIES": env.int("CACHE_MAX_ENTRIES", default=4096),
-            "CULL_FREQUENCY": 4,
-        },
+# Use shared RedisCache whenever an explicit Redis URL is provisioned (e.g.
+# Memorystore via CACHE_REDIS_URL or REDIS_URL) so rate limits, signed media
+# URLs, and sidebar badge caches are shared across Cloud Run workers. Fall back
+# cleanly to generously sized per-worker LocMemCache when Redis is absent (such
+# as CI with DEBUG=True and no Redis container).
+_CACHE_REDIS_URL = env("CACHE_REDIS_URL", default=_EXPLICIT_REDIS_URL)
+if _CACHE_REDIS_URL:
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.redis.RedisCache",
+            "LOCATION": _CACHE_REDIS_URL,
+            "KEY_PREFIX": "spark",
+        }
     }
-}
+else:
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+            "LOCATION": "spark-default-cache",
+            "OPTIONS": {
+                "MAX_ENTRIES": env.int("CACHE_MAX_ENTRIES", default=4096),
+                "CULL_FREQUENCY": 4,
+            },
+        }
+    }
 
 EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
 EMAIL_HOST = "localhost"

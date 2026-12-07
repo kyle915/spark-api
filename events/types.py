@@ -17,7 +17,8 @@ from .co_brands import co_brand_lines, co_brand_rows
 from .market import market_for
 
 if TYPE_CHECKING:
-    from recaps.types import CustomRecapTemplate
+    from events.activation_plans import ActivationPlanType
+    from recaps.types import CustomRecap, CustomRecapTemplate, Recap
 
 
 def _serialize_dt(value, offset_minutes: int = 0):
@@ -564,10 +565,17 @@ class Request(Node):
         if not plan_id:
             return None
 
-        def _load():
-            return models.ActivationPlan.objects.filter(id=plan_id).first()
+        # Prefer the select_related cache from RequestQueriesService._SELECT_RELATED
+        # so list resolvers (TrackerListQuery) do not fire an N+1 query per row.
+        state = getattr(self, "_state", None)
+        fields_cache = getattr(state, "fields_cache", None) if state is not None else None
+        if isinstance(fields_cache, dict) and "activation_plan" in fields_cache:
+            plan = fields_cache["activation_plan"]
+        else:
+            def _load():
+                return models.ActivationPlan.objects.filter(id=plan_id).first()
 
-        plan = await sync_to_async(_load)()
+            plan = await sync_to_async(_load)()
         if plan is None:
             return None
         budget_val = getattr(plan, "budget_dollars", None)

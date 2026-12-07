@@ -333,6 +333,22 @@ def delete_webhook_endpoint(
     return True
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP 3xx redirects to prevent SSRF redirect bypasses."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            "Redirects are not permitted for webhook deliveries",
+            headers,
+            fp,
+        )
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
 def _deliver_once(
     endpoint: WebhookEndpoint,
     *,
@@ -374,7 +390,7 @@ def _deliver_once(
                 "X-Spark-Signature": signature,
             },
         )
-        with urllib.request.urlopen(req, timeout=WEBHOOK_TIMEOUT_SECONDS) as resp:
+        with _NO_REDIRECT_OPENER.open(req, timeout=WEBHOOK_TIMEOUT_SECONDS) as resp:
             http_status = int(getattr(resp, "status", 200) or 200)
             body_preview = resp.read(MAX_RESPONSE_EXCERPT).decode("utf-8", errors="replace")
             response_excerpt = body_preview.strip()[:MAX_RESPONSE_EXCERPT]

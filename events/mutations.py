@@ -74,7 +74,7 @@ from utils.gcs import (
     generate_download_url,
     upload_bytes,
 )
-from tenants.models import Tenant, User
+from tenants.models import Tenant
 from events.batch_requests import (
     build_request_batch_template_xlsx,
     import_requests_from_excel_bytes,

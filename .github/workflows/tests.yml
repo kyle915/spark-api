@@ -24,6 +24,32 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  lint-and-schema:
+    name: Ruff, migrations check & Pyrefly
+    if: github.event_name == 'push' || github.base_ref == 'develop' || startsWith(github.base_ref, 'cursor/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      DATABASE_URL: sqlite:///:memory:
+      SECRET_KEY: ci-only-not-a-secret
+      DEBUG: "true"
+      ALLOWED_HOSTS: "*"
+      CORS_ALLOWED_ORIGINS: "http://localhost"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install dependencies
+        run: uv sync --locked
+      - name: Ruff critical checks (undefined names, shadowed defs, duplicate keys)
+        run: uv run ruff check --select F601,F811,F821
+      - name: Check for missing Django migrations
+        run: uv run python manage.py makemigrations --check --dry-run
+      - name: Pyrefly static analysis (advisory summary)
+        continue-on-error: true
+        run: uv run pyrefly check
+
   shard:
     name: pytest (${{ matrix.shard }}/10)
     # Product suite lives on develop. main's pytest is stale; skip it on
@@ -81,27 +107,17 @@ jobs:
           shard_idx = int(sys.argv[1]) - 1
           num_shards = int(sys.argv[2])
           paths = subprocess.check_output(
-              [
-                  "git",
-                  "ls-files",
-                  "tenants/tests",
-                  "events/tests",
-                  "jobs/tests",
-                  "ambassadors/tests",
-                  "recaps/tests",
-                  "chats/tests",
-                  "pilot/tests",
-                  "brand_insights/tests",
-                  "staffing/tests",
-                  "utils/tests",
-                  "utils/abuse/tests",
-              ],
+              ["git", "ls-files"],
               text=True,
           ).splitlines()
           import re
 
           pattern = re.compile(r"(^|/)(test_[^/]*|[^/]*_tests|tests)\.py$")
-          files = sorted(p for p in paths if pattern.search(p))
+          files = sorted(
+              p
+              for p in paths
+              if pattern.search(p) and "/migrations/" not in f"/{p}"
+          )
           weighted = []
           for p in files:
               with open(p, "rb") as fh:
@@ -127,10 +143,12 @@ jobs:
     # One result for the whole suite, under the name the single job used to
     # have, so anything that waits on "pytest" still works.
     if: always() && (github.event_name == 'push' || github.base_ref == 'develop')
-    needs: shard
+    needs: [lint-and-schema, shard]
     runs-on: ubuntu-latest
     steps:
-      - name: All ten shard jobs passed
+      - name: Lint, migrations check, and all ten shard jobs passed
         run: |
+          echo "lint-and-schema result: ${{ needs.lint-and-schema.result }}"
           echo "shard result: ${{ needs.shard.result }}"
+          test "${{ needs.lint-and-schema.result }}" = "success"
           test "${{ needs.shard.result }}" = "success"

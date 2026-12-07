@@ -53,8 +53,20 @@ def _resolution_queryset(recap, *, kind: str | None = None):
     )
 
 
+_SIGNOFF_CACHE_ATTR = "_cached_signoff_resolution"
+
+
+def _invalidate_signoff_resolution_cache(recap) -> None:
+    try:
+        if hasattr(recap, _SIGNOFF_CACHE_ATTR):
+            delattr(recap, _SIGNOFF_CACHE_ATTR)
+    except Exception:
+        pass
+
+
 def _clear_signoff_resolution(recap, *, kind: str | None = None) -> None:
     """Remove any prior Ops resolution reply (safe no-op on FakeRecap)."""
+    _invalidate_signoff_resolution_cache(recap)
     try:
         qs = _resolution_queryset(recap, kind=kind)
         if qs is not None:
@@ -67,23 +79,36 @@ def _clear_signoff_resolution(recap, *, kind: str | None = None) -> None:
 def get_signoff_resolution(
     recap, *, kind: str | None = None
 ) -> dict[str, str | None] | None:
-    """Return the latest Ops resolution reply for a recap's client feedback."""
-    if not (getattr(recap, "client_signoff_status", None) or "").strip():
+    """Return the latest Ops resolution reply for a recap's client feedback.
+
+    Memoized per recap instance so reading ``clientSignoffResolutionNote``,
+    ``clientSignoffResolvedAt``, and ``clientSignoffResolvedBy`` on the same
+    row fires at most one DB query instead of three.
+    """
+    status = (getattr(recap, "client_signoff_status", None) or "").strip()
+    if not status:
         return None
+    cached = getattr(recap, _SIGNOFF_CACHE_ATTR, None)
+    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == status:
+        return cached[1]
+    result: dict[str, str | None] | None = None
     try:
         qs = _resolution_queryset(recap, kind=kind)
-        if qs is None:
-            return None
-        row = qs.order_by("-created_at", "-id").first()
-        if row is None:
-            return None
-        return {
-            "note": (row.body or "").strip(),
-            "at": row.created_at.isoformat() if row.created_at else None,
-            "by": (row.author_name or "").strip() or "Ignite Ops",
-        }
+        if qs is not None:
+            row = qs.order_by("-created_at", "-id").first()
+            if row is not None:
+                result = {
+                    "note": (row.body or "").strip(),
+                    "at": row.created_at.isoformat() if row.created_at else None,
+                    "by": (row.author_name or "").strip() or "Ignite Ops",
+                }
     except Exception:
-        return None
+        result = None
+    try:
+        setattr(recap, _SIGNOFF_CACHE_ATTR, (status, result))
+    except Exception:
+        pass
+    return result
 
 
 def resolve_client_signoff(
@@ -126,6 +151,7 @@ def resolve_client_signoff(
         RecapComment.objects.create(custom_recap=recap, **kwargs)
     else:
         RecapComment.objects.create(recap=recap, **kwargs)
+    _invalidate_signoff_resolution_cache(recap)
     return recap
 
 

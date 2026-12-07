@@ -1,10 +1,11 @@
 import datetime
 import logging
 from datetime import timedelta
-from typing import Annotated, List
+from typing import Annotated, List, TYPE_CHECKING
 
 import strawberry
 from enum import Enum
+from utils.date_bounds import date_range_q, exact_date_q
 from utils.graphql.permissions import StrictIsAuthenticated
 from asgiref.sync import sync_to_async
 from graphql import GraphQLError
@@ -33,6 +34,9 @@ from events import types
 from events import models
 from events import admin_payloads
 from tenants.models import Tenant, TenantedUser, Role
+
+if TYPE_CHECKING:
+    from ambassadors.types import LocationPingType
 from events.inputs import (
     EventFiltersInput,
     EventTypeFiltersInput,
@@ -659,11 +663,11 @@ class EventQueries:
     ) -> QuerySet:
         """Apply date filters to events, supporting exact date and date ranges."""
         if filters.date:
-            return queryset.filter(date__date=filters.date)
-        if filters.start_date:
-            queryset = queryset.filter(date__date__gte=filters.start_date)
-        if filters.end_date:
-            queryset = queryset.filter(date__date__lte=filters.end_date)
+            return queryset.filter(exact_date_q("date", filters.date))
+        if filters.start_date or filters.end_date:
+            queryset = queryset.filter(
+                date_range_q("date", start=filters.start_date, end=filters.end_date)
+            )
         return queryset
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
@@ -1453,6 +1457,9 @@ class RequestQueriesService(_StaffOnlyCrossTenantMixin, BaseEventQueriesService)
     _SELECT_RELATED = (
         "tenant",
         "timezone",
+        "status",
+        "request_type",
+        "activation_plan",
         "billing_entity__state",
         "distributor__location__state",
         "retailer__location__state",
@@ -1499,6 +1506,9 @@ class RequestQueriesService(_StaffOnlyCrossTenantMixin, BaseEventQueriesService)
         return self._base_queryset().prefetch_related(
             "requests_stores_manager",
             "request_product__product",
+            "co_brands",
+            "co_brands__tenant",
+            "co_brands__products",
             "event_set",
             "event_set__tenant",
             "event_set__timezone",
@@ -1538,6 +1548,9 @@ class RequestQueriesService(_StaffOnlyCrossTenantMixin, BaseEventQueriesService)
 
         return self._base_queryset().prefetch_related(
             "request_product__product",
+            "co_brands",
+            "co_brands__tenant",
+            "co_brands__products",
             "event_set",
             "event_set__timezone",
             # Count-only filed rows: id + event_id is all recapsFiledCount /
@@ -1717,12 +1730,11 @@ def _apply_request_list_filters(
             | _Q(retailer__name__icontains=filters.name)
         )
     if filters.date:
-        queryset = queryset.filter(date__date=filters.date)
-    else:
-        if filters.start_date:
-            queryset = queryset.filter(date__date__gte=filters.start_date)
-        if filters.end_date:
-            queryset = queryset.filter(date__date__lte=filters.end_date)
+        queryset = queryset.filter(exact_date_q("date", filters.date))
+    elif filters.start_date or filters.end_date:
+        queryset = queryset.filter(
+            date_range_q("date", start=filters.start_date, end=filters.end_date)
+        )
     if filters.created_within_hours is not None:
         if filters.created_within_hours <= 0:
             raise GraphQLError(

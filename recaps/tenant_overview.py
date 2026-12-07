@@ -2070,10 +2070,10 @@ def tenant_activation_breakdown(
         deleted_at__isnull=True,
     ).filter(_ACTIVATION_STATUS_Q)
 
-    if start is not None:
-        qs = qs.filter(date__date__gte=start)
-    if end is not None:
-        qs = qs.filter(date__date__lte=end)
+    if start is not None or end is not None:
+        from utils.date_bounds import date_range_q
+
+        qs = qs.filter(date_range_q("date", start=start, end=end))
 
     type_rows = list(
         qs.values("request_type_id", "request_type__name")
@@ -2154,10 +2154,10 @@ def tenant_program_health(
         deleted_at__isnull=True,
     ).filter(_ACTIVATION_STATUS_Q)
 
-    if start is not None:
-        qs = qs.filter(date__date__gte=start)
-    if end is not None:
-        qs = qs.filter(date__date__lte=end)
+    if start is not None or end is not None:
+        from utils.date_bounds import date_range_q
+
+        qs = qs.filter(date_range_q("date", start=start, end=end))
 
     scheduled = qs.count()
 

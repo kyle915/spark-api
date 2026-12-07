@@ -465,7 +465,9 @@ def _deliver_alert_webhook(
                 "X-Spark-Signature": signature,
             },
         )
-        with urllib.request.urlopen(req, timeout=WEBHOOK_TIMEOUT_SECONDS) as resp:
+        from pilot.webhooks import _NO_REDIRECT_OPENER
+
+        with _NO_REDIRECT_OPENER.open(req, timeout=WEBHOOK_TIMEOUT_SECONDS) as resp:
             code = int(getattr(resp, "status", 200) or 200)
             if 200 <= code < 300:
                 status = RegionalAlertDelivery.STATUS_SENT

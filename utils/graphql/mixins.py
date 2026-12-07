@@ -54,8 +54,6 @@ def decode_global_id(global_id: str) -> int:
     Raises:
         GraphQLError: If the globalId cannot be decoded or is invalid
     """
-    import base64
-
     try:
         # Decode base64
         decoded = base64.b64decode(global_id.encode("utf-8")).decode("utf-8")
