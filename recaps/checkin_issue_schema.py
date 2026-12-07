@@ -31,6 +31,7 @@ KIND_LABELS = {
     "punch_not_saved": "Clock punch not saved",
     "storage_unavailable": "Phone storage unavailable",
     "recap_submit_failed": "Recap submit failed",
+    "page_crashed": "Check-in page crashed",
 }
 
 

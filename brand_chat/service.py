@@ -345,28 +345,109 @@ _STORE_TOOLS = {
 }
 
 
-def store_links(tenant_id: int, answer: str, runs: list[dict]) -> list[dict]:
-    """Store pages for stores the answer names, from the tenant's own
-    store grouping (a name that is several stores gets no link)."""
-    if not any(r["ok"] and r["name"] in _STORE_TOOLS for r in runs):
-        return []
-    from recaps.store_places import named_store_links
+_SKU_TOOLS = {
+    "get_sku_scorecard",
+    "get_product_regions",
+    "get_consumer_breakdown",
+    "get_program_kpis",
+}
 
-    try:
-        known = named_store_links(tenant_id)
-    except Exception:  # noqa: BLE001
-        logger.exception("brand chat store links failed tenant=%s", tenant_id)
-        return []
+
+def store_links(tenant_id: int, answer: str, runs: list[dict]) -> list[dict]:
+    """Deep links for stores, SKUs, and recaps named in the answer."""
     lowered = (answer or "").casefold()
-    out = []
-    for row in sorted(known, key=lambda r: -len(r["name"])):
-        name = row["name"]
-        if len(name) < 4 or not row.get("store_key"):
-            continue
-        if re.search(r"(?<!\w)" + re.escape(name.casefold()) + r"(?!\w)", lowered):
-            out.append({"label": name, "url": f"/store/{quote(str(row['store_key']), safe='')}"})
-        if len(out) >= MAX_STORE_LINKS:
-            break
+    out: list[dict] = []
+    seen_labels: set[str] = set()
+
+    def _add(label: str, url: str) -> None:
+        key = label.casefold()
+        if not label or key in seen_labels or len(out) >= MAX_STORE_LINKS:
+            return
+        seen_labels.add(key)
+        out.append({"label": label, "url": url})
+
+    if any(r["ok"] and r["name"] in _STORE_TOOLS for r in runs):
+        from recaps.store_places import named_store_links
+
+        try:
+            known = named_store_links(tenant_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("brand chat store links failed tenant=%s", tenant_id)
+            known = []
+        for row in sorted(known, key=lambda r: -len(r["name"])):
+            name = row["name"]
+            if len(name) < 4 or not row.get("store_key"):
+                continue
+            if re.search(r"(?<!\w)" + re.escape(name.casefold()) + r"(?!\w)", lowered):
+                _add(name, f"/store/{quote(str(row['store_key']), safe='')}")
+            if len(out) >= MAX_STORE_LINKS:
+                return out
+
+    # Attach grounded SKU scorecard links when catalog SKUs are named in the answer.
+    if len(out) < MAX_STORE_LINKS and any(
+        r["ok"] and r["name"] in _SKU_TOOLS for r in runs
+    ):
+        try:
+            from events.models import Product
+            from recaps.catalog_hygiene import (
+                format_sku_name_map,
+                is_placeholder_sku_name,
+            )
+
+            raw_prods = {
+                p.id: (p.name or "").strip()
+                for p in Product.objects.filter(tenant_id=tenant_id).only("id", "name")
+                if (p.name or "").strip() and not is_placeholder_sku_name(p.name)
+            }
+            if raw_prods:
+                from tenants.models import Tenant
+
+                tname = (
+                    Tenant.objects.filter(id=tenant_id)
+                    .values_list("name", flat=True)
+                    .first()
+                    or ""
+                )
+                disp = format_sku_name_map(raw_prods, tname)
+                candidates = sorted(
+                    [(pid, disp.get(pid) or raw) for pid, raw in raw_prods.items()],
+                    key=lambda item: -len(item[1]),
+                )
+                for _pid, sku_name in candidates:
+                    if len(sku_name) < 4:
+                        continue
+                    if re.search(
+                        r"(?<!\w)" + re.escape(sku_name.casefold()) + r"(?!\w)", lowered
+                    ):
+                        _add(sku_name, "/reports/sku-scorecard")
+                    if len(out) >= MAX_STORE_LINKS:
+                        return out
+        except Exception:  # noqa: BLE001
+            logger.debug("brand chat SKU links skipped tenant=%s", tenant_id)
+
+    # Attach recap deep links when list_recaps surfaced specific recaps mentioned by name.
+    if len(out) < MAX_STORE_LINKS:
+        for run in runs:
+            if not run.get("ok") or run.get("name") != "list_recaps":
+                continue
+            data = run.get("data")
+            rows = data.get("recaps") if isinstance(data, dict) else None
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                ruuid = str(row.get("uuid") or "").strip()
+                rname = str(row.get("store") or row.get("name") or "").strip()
+                if not ruuid or len(rname) < 4:
+                    continue
+                if re.search(
+                    r"(?<!\w)" + re.escape(rname.casefold()) + r"(?!\w)", lowered
+                ):
+                    _add(rname, f"/recaps/view/{quote(ruuid, safe='')}")
+                if len(out) >= MAX_STORE_LINKS:
+                    return out
+
     return out
 
 
@@ -887,6 +968,7 @@ def ask_stream(
             "ok": True,
             "reason": None,
             "conversationId": str(turn.conversation),
+            "questionsPerHour": conf.questions_per_hour_per_user(),
             "questionsLeftThisHour": _questions_left(user.pk, tenant.id),
             "turn": serialize_turn_dict(turn),
         },
@@ -914,6 +996,53 @@ def visible_turns(user_id: int, tenant_id: int, conversation=None) -> tuple[uuid
             return None, []
         convo = latest.conversation
     return convo, list(mine.filter(conversation=convo).order_by("created_at", "id")[:50])
+
+
+def list_sessions(
+    user_id: int, tenant_id: int, *, limit: int = 15
+) -> list[dict]:
+    """Recent non-cleared chat threads for this user + brand, newest first."""
+    from .models import BrandChatTurn
+
+    rows = (
+        BrandChatTurn.objects.filter(
+            user_id=user_id, tenant_id=tenant_id, cleared_at__isnull=True
+        )
+        .order_by("created_at", "id")
+        .values_list("conversation", "question", "created_at")
+    )
+    by_convo: dict[str, dict] = {}
+    for convo, question, created_at in rows:
+        cid = str(convo)
+        entry = by_convo.get(cid)
+        q_clean = " ".join(str(question or "").split())[:72]
+        if entry is None:
+            by_convo[cid] = {
+                "conversation_id": cid,
+                "title": q_clean or "Conversation",
+                "turn_count": 1,
+                "last_at": created_at,
+            }
+        else:
+            entry["turn_count"] += 1
+            if created_at and (entry["last_at"] is None or created_at > entry["last_at"]):
+                entry["last_at"] = created_at
+            if entry["title"] == "Conversation" and q_clean:
+                entry["title"] = q_clean
+    ordered = sorted(
+        by_convo.values(),
+        key=lambda item: item["last_at"].isoformat() if item["last_at"] else "",
+        reverse=True,
+    )[: max(1, min(limit, 30))]
+    return [
+        {
+            "conversation_id": item["conversation_id"],
+            "title": item["title"],
+            "turn_count": item["turn_count"],
+            "last_at": item["last_at"].isoformat() if item["last_at"] else "",
+        }
+        for item in ordered
+    ]
 
 
 def clear(user_id: int, tenant_id: int, conversation=None) -> int:

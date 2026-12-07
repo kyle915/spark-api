@@ -138,3 +138,50 @@ class TestWalkupCheckinHardeningCompatibility(AmbassadorsGraphQLTestCase):
                 HTTP_X_FORWARDED_FOR="203.0.113.50",
             )
             assert v_resp.status_code == 200, v_resp.content
+
+    def test_upload_photo_relay_fallback_saves_to_gcs_and_enforces_limits(self):
+        relay_url = reverse(
+            "events.public_checkin_upload_photo",
+            kwargs={"code": self.event.walkup_code},
+        )
+        photo = SimpleUploadedFile(
+            "shelf.jpg", b"\xff\xd8\xff\xe0" + b"\x00" * 512, content_type="image/jpeg"
+        )
+        with patch("utils.gcs.upload_bytes") as upload_bytes:
+            resp = self.client.post(
+                relay_url,
+                data={
+                    "session": self.token,
+                    "filename": "shelf.jpg",
+                    "contentType": "image/jpeg",
+                    "file": photo,
+                },
+                HTTP_X_FORWARDED_FOR="203.0.113.51",
+            )
+            assert resp.status_code == 200, resp.content
+            payload = resp.json()
+            assert payload["relay"] is True
+            assert payload["blobName"].startswith(f"recap_files/checkin/{self.event.uuid}/")
+            assert upload_bytes.call_count == 1
+            blob_arg, bytes_arg = upload_bytes.call_args.args
+            assert blob_arg == payload["blobName"]
+            assert bytes_arg.startswith(b"\xff\xd8\xff\xe0")
+            assert upload_bytes.call_args.kwargs["content_type"] == "image/jpeg"
+
+        # Disallowed MIME type is rejected with 400.
+        bad = SimpleUploadedFile("bad.html", b"<script>x</script>", content_type="text/html")
+        bad_resp = self.client.post(
+            relay_url,
+            data={"session": self.token, "contentType": "text/html", "file": bad},
+            HTTP_X_FORWARDED_FOR="203.0.113.51",
+        )
+        assert bad_resp.status_code == 400
+
+        # Declared oversized payload is rejected with 413 before reading into RAM.
+        huge_resp = self.client.post(
+            relay_url,
+            data={"session": self.token},
+            CONTENT_LENGTH=str(20 * 1024 * 1024),
+            HTTP_X_FORWARDED_FOR="203.0.113.51",
+        )
+        assert huge_resp.status_code == 413

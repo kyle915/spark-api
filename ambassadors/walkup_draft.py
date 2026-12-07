@@ -120,6 +120,7 @@ def clean_walkup_draft(raw, *, event, previous_photos: list | None = None) -> di
         "savedAt": saved_at,
         "values": _str_map(raw.get("values")),
         "samples": _str_map(raw.get("samples"), value_limit=32),
+        "productSales": _str_map(raw.get("productSales"), value_limit=32),
         "engagements": _clip(raw.get("engagements"), 32),
         "usedCorpoCard": used,
         "photos": previous_photos if photos is None else photos,

@@ -270,12 +270,35 @@ def _sold_unit_lines(
     parts = [line for line in cans_packs if not _SOLD_ROLLUP_RE.search(line[0])]
     if parts:
         cans_packs = parts
+    sku_lines = _match(_SOLD_SKU_LINE_RE, exclude=_SOLD_EXCLUDE_RE)
     by_wording = (
-        _match(_SOLD_SKU_LINE_RE, exclude=_SOLD_EXCLUDE_RE)
+        sku_lines
         or cans_packs
         or _match(_SOLD_FALLBACK_RE, exclude=_SOLD_EXCLUDE_RE)
     )
-    return confirmed_lines + by_wording if confirmed_lines else by_wording
+    if confirmed_lines:
+        if sku_lines:
+            # When granular "Units sold: <SKU>" lines are present (e.g. dynamic
+            # per-SKU sales capture), avoid double-counting staff-confirmed
+            # generic aggregate/rollup fields ("Total cans sold", "How many
+            # single cans did consumers purchase?"). Keep any confirmed field
+            # that names a specific SKU or uses "Units sold:".
+            generic_agg_re = re.compile(
+                r"^(?:how\s+many\s+)?(?:total\s+|single\s+|individual\s+)?"
+                r"(?:units?|cans?|packs?|bottles?|cases?|products?)\s+"
+                r"(?:did\s+(?:consumers?|customers?|shoppers?)\s+)?"
+                r"(?:sold|purchased?|bought)",
+                re.IGNORECASE,
+            )
+            kept_confirmed = [
+                line
+                for line in confirmed_lines
+                if not _SOLD_ROLLUP_RE.search(line[0])
+                and not generic_agg_re.search(str(line[0]).strip())
+            ]
+            return kept_confirmed + sku_lines if kept_confirmed else sku_lines
+        return confirmed_lines + by_wording
+    return by_wording
 
 
 def _is_clean_count(value: str | None) -> bool:

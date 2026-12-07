@@ -2886,6 +2886,8 @@ def tenant_sku_pulse(
     end: date | None,
     *,
     limit: int = SKU_PULSE_LIMIT,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
 ) -> dict:
     """Top catalog SKUs by samples handed out (approved recaps only).
 
@@ -2911,6 +2913,12 @@ def tenant_sku_pulse(
     from recaps.catalog_hygiene import format_sku_name_map, is_placeholder_sku_name
     from recaps.report_cache import cached_tenant_report
     from tenants.models import Tenant
+    from utils.graphql.territory import (
+        normalize_chains,
+        normalize_states,
+        recap_chains_q,
+        recap_states_q,
+    )
 
     if start is None or end is None:
         return {
@@ -2921,11 +2929,17 @@ def tenant_sku_pulse(
             "end_date": None,
         }
 
-    cache_params = {
+    norm_states = sorted(normalize_states(states))
+    norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+    cache_params: dict = {
         "start": start.isoformat(),
         "end": end.isoformat(),
         "limit": max(0, int(limit)),
     }
+    if norm_states:
+        cache_params["states"] = norm_states
+    if norm_chains:
+        cache_params["chains"] = norm_chains
 
     def _compute() -> dict:
         window = _inclusive_dates_to_window(start, end)
@@ -2953,34 +2967,60 @@ def tenant_sku_pulse(
                 else:
                     bucket["samples"] += qty
 
-        custom_rows = (
-            _approved_only(
-                _filter_event_window(
-                    CustomRecapProductSample.objects.filter(
-                        custom_recap__tenant_id=tenant_id
-                    ),
-                    "custom_recap__event__",
-                    window,
+        custom_qs = _approved_only(
+            _filter_event_window(
+                CustomRecapProductSample.objects.filter(
+                    custom_recap__tenant_id=tenant_id
                 ),
-                "custom_recap__",
-            )
-            .values("product_id", "product__name", "product__product_type__name")
-            .annotate(total=Coalesce(Sum("quantity"), 0))
+                "custom_recap__event__",
+                window,
+            ),
+            "custom_recap__",
         )
+        c_st_q = recap_states_q(
+            norm_states,
+            recap_prefix="custom_recap__",
+            event_prefix="custom_recap__event__",
+        )
+        c_ch_q = recap_chains_q(
+            norm_chains,
+            is_custom=True,
+            recap_prefix="custom_recap__",
+            event_prefix="custom_recap__event__",
+        )
+        if c_st_q is not None:
+            custom_qs = custom_qs.filter(c_st_q)
+        if c_ch_q is not None:
+            custom_qs = custom_qs.filter(c_ch_q)
+        custom_rows = custom_qs.values(
+            "product_id", "product__name", "product__product_type__name"
+        ).annotate(total=Coalesce(Sum("quantity"), 0))
         _accumulate(custom_rows)
 
-        legacy_rows = (
-            _approved_only(
-                _filter_event_window(
-                    ProductSamples.objects.filter(recap__event__tenant_id=tenant_id),
-                    "recap__event__",
-                    window,
-                ),
-                "recap__",
-            )
-            .values("product_id", "product__name", "product__product_type__name")
-            .annotate(total=Coalesce(Sum("quantity"), 0))
+        legacy_qs = _approved_only(
+            _filter_event_window(
+                ProductSamples.objects.filter(recap__event__tenant_id=tenant_id),
+                "recap__event__",
+                window,
+            ),
+            "recap__",
         )
+        l_st_q = recap_states_q(
+            norm_states, recap_prefix="recap__", event_prefix="recap__event__"
+        )
+        l_ch_q = recap_chains_q(
+            norm_chains,
+            is_custom=False,
+            recap_prefix="recap__",
+            event_prefix="recap__event__",
+        )
+        if l_st_q is not None:
+            legacy_qs = legacy_qs.filter(l_st_q)
+        if l_ch_q is not None:
+            legacy_qs = legacy_qs.filter(l_ch_q)
+        legacy_rows = legacy_qs.values(
+            "product_id", "product__name", "product__product_type__name"
+        ).annotate(total=Coalesce(Sum("quantity"), 0))
         _accumulate(legacy_rows)
 
         if by_product:

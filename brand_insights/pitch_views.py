@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 
 from django.http import HttpRequest, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
@@ -145,3 +146,174 @@ def public_pitch_deck_view(request: HttpRequest, token: str) -> JsonResponse:
             "Could not load this Buyer Pitch Deck right now.",
             500,
         )
+
+
+_INQUIRY_INTENTS = {
+    "sample_cases": "Request sample cases",
+    "expansion_doors": "Discuss door expansion",
+    "buyer_call": "Schedule a buyer call",
+    "general": "Follow up on program",
+}
+_INQUIRY_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def send_public_buyer_inquiry(
+    *,
+    brand_name: str,
+    source_label: str,
+    recipients: list[str],
+    name: str,
+    email: str,
+    company: str = "",
+    intent: str = "sample_cases",
+    stores_count: str = "",
+    note: str = "",
+) -> bool:
+    """Deliver a buyer next-step inquiry from a shared Pitch Deck or Program link."""
+    from html import escape
+
+    from utils.mailer import Envelope, Mailer, is_placeholder_recipient_email
+
+    clean_recipients = [
+        r.strip()
+        for r in recipients
+        if r and "@" in r and not is_placeholder_recipient_email(r)
+    ]
+    if not clean_recipients:
+        clean_recipients = ["events@igniteproductions.co"]
+    # Dedup preserving order.
+    seen: set[str] = set()
+    to_emails: list[str] = []
+    for addr in clean_recipients:
+        low = addr.lower()
+        if low not in seen:
+            seen.add(low)
+            to_emails.append(addr)
+
+    intent_label = _INQUIRY_INTENTS.get(intent, _INQUIRY_INTENTS["general"])
+    subject = f"[Spark Buyer Inquiry] {brand_name} — {intent_label} ({company or name})"
+    rows = [
+        f"<tr><td style='padding:6px 12px 6px 0;color:#666'><strong>Intent</strong></td><td style='padding:6px 0'>{escape(intent_label)}</td></tr>",
+        f"<tr><td style='padding:6px 12px 6px 0;color:#666'><strong>Buyer</strong></td><td style='padding:6px 0'>{escape(name)} ({escape(email)})</td></tr>",
+    ]
+    if company:
+        rows.append(
+            f"<tr><td style='padding:6px 12px 6px 0;color:#666'><strong>Retailer / Co.</strong></td><td style='padding:6px 0'>{escape(company)}</td></tr>"
+        )
+    if stores_count:
+        rows.append(
+            f"<tr><td style='padding:6px 12px 6px 0;color:#666'><strong>Door count</strong></td><td style='padding:6px 0'>{escape(stores_count)}</td></tr>"
+        )
+    rows.append(
+        f"<tr><td style='padding:6px 12px 6px 0;color:#666'><strong>Shared link</strong></td><td style='padding:6px 0'>{escape(source_label)}</td></tr>"
+    )
+    note_html = (
+        f"<p style='margin-top:16px;padding:12px 14px;background:#f7f7f4;border-radius:8px;white-space:pre-wrap'>{escape(note)}</p>"
+        if note
+        else ""
+    )
+    body = (
+        f"<div style='font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;color:#14160f;line-height:1.5'>"
+        f"<h2 style='margin:0 0 8px'>New buyer inquiry for {escape(brand_name)}</h2>"
+        f"<p style='margin:0 0 14px;color:#52524e'>Submitted directly from your shared Spark presentation.</p>"
+        f"<table style='border-collapse:collapse;font-size:14px'>{''.join(rows)}</table>"
+        f"{note_html}"
+        f"<p style='margin-top:18px;font-size:12px;color:#73736c'>Reply directly to this email to reach {escape(name)}.</p>"
+        f"</div>"
+    )
+
+    class _BuyerInquiryMailer(Mailer):
+        def envelope(self) -> Envelope:
+            return Envelope(
+                subject=subject,
+                html=body,
+                to_emails=to_emails,
+                reply_to=email,
+            )
+
+    try:
+        _BuyerInquiryMailer().send()
+        return True
+    except Exception:  # noqa: BLE001
+        logger.exception("buyer inquiry email failed brand=%s", brand_name)
+        return False
+
+
+def _parse_inquiry_payload(request: HttpRequest) -> tuple[dict | None, JsonResponse | None]:
+    try:
+        raw = json.loads((request.body or b"{}").decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        return None, _json_error("bad_request", "Invalid request body.", 400)
+    if not isinstance(raw, dict):
+        return None, _json_error("bad_request", "Invalid request body.", 400)
+    name = " ".join(str(raw.get("name") or "").split())[:120]
+    email = str(raw.get("email") or "").strip()[:160]
+    company = " ".join(str(raw.get("company") or "").split())[:120]
+    intent = str(raw.get("intent") or "sample_cases").strip().lower()
+    if intent not in _INQUIRY_INTENTS:
+        intent = "general"
+    stores_count = " ".join(str(raw.get("storesCount") or raw.get("stores_count") or "").split())[:40]
+    note = str(raw.get("note") or "").strip()[:1000]
+    if not name:
+        return None, _json_error("missing_name", "Please enter your name.", 400)
+    if not _INQUIRY_EMAIL_RE.match(email):
+        return None, _json_error("invalid_email", "Please enter a valid work email.", 400)
+    return {
+        "name": name,
+        "email": email,
+        "company": company,
+        "intent": intent,
+        "stores_count": stores_count,
+        "note": note,
+    }, None
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def public_pitch_inquiry_view(request: HttpRequest, token: str) -> JsonResponse:
+    """Buyer CTA submission ("Request sample cases / expansion doors") from `/pitch/:token`."""
+    deck, reason, status = resolve_public_pitch_deck(token)
+    if deck is None:
+        return _json_error(
+            reason or "not_found",
+            "This Buyer Pitch Deck link is no longer active.",
+            status,
+        )
+    ip = client_ip(request)
+    ip_lim = hit(f"pitch_inquiry_ip:{ip}", limit=10, window_s=3600)
+    tok_lim = hit(f"pitch_inquiry_tok:{token[:24]}", limit=20, window_s=3600)
+    if not ip_lim.allowed or not tok_lim.allowed:
+        return _json_error(
+            "rate_limited",
+            "Too many requests right now — please wait a bit and try again.",
+            429,
+        )
+    parsed, err = _parse_inquiry_payload(request)
+    if err is not None or parsed is None:
+        return err  # type: ignore[return-value]
+
+    recipients: list[str] = []
+    if getattr(deck, "created_by", None) and getattr(deck.created_by, "email", None):
+        recipients.append(deck.created_by.email)
+    tenant = getattr(deck, "tenant", None)
+    extra = getattr(tenant, "recap_recipient_emails", None) or []
+    if isinstance(extra, (list, tuple)):
+        recipients.extend(str(e) for e in extra if e)
+
+    brand_name = getattr(tenant, "name", None) or deck.title or "Spark Brand"
+    sent = send_public_buyer_inquiry(
+        brand_name=brand_name,
+        source_label=f"Buyer Pitch Deck: {deck.title}",
+        recipients=recipients,
+        **parsed,
+    )
+    if not sent:
+        return _json_error(
+            "send_failed",
+            "We couldn't send your inquiry right now. Please try again in a moment.",
+            503,
+        )
+    resp = JsonResponse({"ok": True, "message": "Request sent — the brand team will follow up shortly."})
+    resp["Cache-Control"] = "no-store"
+    resp["X-Robots-Tag"] = "noindex, nofollow"
+    return resp

@@ -329,38 +329,67 @@ def _resolve_efficiency_store(recap, aliases: dict[str, str]) -> str:
     return stripped or ""
 
 
-def tenant_field_efficiency(tenant_id: int, start: date | None, end: date | None) -> dict:
+def tenant_field_efficiency(
+    tenant_id: int,
+    start: date | None,
+    end: date | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+) -> dict:
     from django.conf import settings
     from recaps.report_cache import cached_tenant_report
+    from utils.graphql.territory import normalize_chains, normalize_states
 
-    cache_params = {
+    norm_states = sorted(normalize_states(states))
+    norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+    cache_params: dict = {
         "start": start.isoformat() if start else None,
         "end": end.isoformat() if end else None,
         "ai": bool(getattr(settings, "OPENAI_API_KEY", "")),
     }
+    if norm_states:
+        cache_params["states"] = norm_states
+    if norm_chains:
+        cache_params["chains"] = norm_chains
     return cached_tenant_report(
         "tenant_field_efficiency",
         tenant_id,
         cache_params,
-        lambda: _compute_tenant_field_efficiency(tenant_id, start, end),
+        lambda: _compute_tenant_field_efficiency(
+            tenant_id, start, end, states=norm_states, chains=norm_chains
+        ),
     )
 
 
 def _compute_tenant_field_efficiency(
-    tenant_id: int, start: date | None, end: date | None
+    tenant_id: int,
+    start: date | None,
+    end: date | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
 ) -> dict:
     from events.pnl import event_pnl_rows
+    from utils.graphql.territory import recap_chains_q, recap_states_q
     from utils.tz import iana_for_us_state, resolve_zoneinfo, _try_zone
 
     window = _inclusive_dates_to_window(start, end)
-    recaps = _filter_event_window(
+    recaps_qs = _filter_event_window(
         _approved_only(
             CustomRecap.objects.filter(tenant_id=tenant_id, archived_at__isnull=True),
             "",
         ),
         "event__",
         window,
-    ).select_related(
+    )
+    st_q = recap_states_q(states)
+    ch_q = recap_chains_q(chains, is_custom=True)
+    if st_q is not None:
+        recaps_qs = recaps_qs.filter(st_q)
+    if ch_q is not None:
+        recaps_qs = recaps_qs.filter(ch_q)
+    recaps = recaps_qs.select_related(
         "retailer",
         "event",
         "event__timezone",

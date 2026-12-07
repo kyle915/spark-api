@@ -128,6 +128,8 @@ RECEIPT_READ_SESSION_LIMIT = 15
 # retry 2–3 times on LTE. Keep headroom above PHOTO_CAP × PHOTO_PUT_ATTEMPTS.
 CHECKIN_UPLOAD_URL_RATE_LIMIT = 500
 CHECKIN_UPLOAD_URL_RATE_WINDOW_S = 300
+# Direct-to-API photo relay fallback cap (compressed field photos are ~150–400 KB).
+CHECKIN_PHOTO_RELAY_MAX_BYTES = 12 * 1024 * 1024
 
 
 def checkin_upload_content_type(content_type: str) -> str | None:
@@ -1182,6 +1184,88 @@ def public_checkin_upload_url(request: HttpRequest, code: str) -> HttpResponse:
     return JsonResponse({"uploadUrl": upload_url, "blobName": blob_name})
 
 
+@csrf_exempt
+@require_http_methods(["POST"])
+def public_checkin_upload_photo(request: HttpRequest, code: str) -> HttpResponse:
+    """API-relay fallback when direct browser PUT to GCS fails (e.g. Android
+    Chrome ERR_UPLOAD_FILE_CHANGED, QUIC reset, or hostile store Wi-Fi blocking
+    storage.googleapis.com while api.igniteproductions.co stays reachable).
+
+    Multipart: ``session``, ``file``, optional ``filename``, ``contentType``.
+    Stores directly in GCS via ``utils.gcs.upload_bytes`` under the same
+    ``recap_files/checkin/<event_uuid>/...`` namespace and returns ``{blobName}``.
+    """
+    if _over_limit(
+        "upload-ip",
+        _client_ip(request),
+        limit=CHECKIN_UPLOAD_URL_RATE_LIMIT,
+        window=CHECKIN_UPLOAD_URL_RATE_WINDOW_S,
+    ):
+        return _rate_limited()
+    try:
+        declared = int(request.META.get("CONTENT_LENGTH") or 0)
+    except (TypeError, ValueError):
+        declared = 0
+    if declared > CHECKIN_PHOTO_RELAY_MAX_BYTES + 128 * 1024:
+        return _err(
+            "Photo is too large to relay — try taking a smaller photo.",
+            status=413,
+            code="too_large",
+        )
+    try:
+        session = request.POST.get("session") or ""
+        upload = request.FILES.get("file")
+        raw_filename = request.POST.get("filename") or getattr(upload, "name", "") or "photo.jpg"
+        raw_content_type = (
+            request.POST.get("contentType")
+            or request.POST.get("content_type")
+            or getattr(upload, "content_type", "")
+            or ""
+        )
+    except Exception:  # noqa: BLE001 — malformed multipart payload
+        return _err("Couldn't read that photo upload. Try again.", code="bad_upload")
+
+    loaded, err = _load_session(code, session)
+    if err is not None:
+        return err
+    event, _ambassador = loaded
+
+    if upload is None or upload.size <= 0:
+        return _err("That photo was empty — please pick or take it again.", code="bad_upload")
+    if upload.size > CHECKIN_PHOTO_RELAY_MAX_BYTES:
+        return _err(
+            "Photo is too large to relay — try taking a smaller photo.",
+            status=413,
+            code="too_large",
+        )
+
+    content_type = checkin_upload_content_type(raw_content_type)
+    if content_type is None:
+        return _err("Only photo and video uploads are allowed here.")
+
+    safe = _SAFE_NAME.sub("-", raw_filename.strip())[-80:] or "photo.jpg"
+    blob_name = f"recap_files/checkin/{event.uuid}/{secrets.token_hex(8)}-{safe}"
+    try:
+        from utils.gcs import upload_bytes
+
+        data = upload.read()
+        if not data:
+            return _err("That photo was empty — please pick or take it again.", code="bad_upload")
+        upload_bytes(blob_name, data, content_type=content_type)
+    except Exception:  # noqa: BLE001
+        logger.exception("checkin upload-photo relay failed code=%s event=%s", code, event.id)
+        return _err("Couldn't save that photo right now. Try again.", status=500, code="server")
+
+    logger.info(
+        "checkin upload-photo relay ok code=%s event=%s bytes=%s content_type=%s",
+        code,
+        event.id,
+        len(data),
+        content_type,
+    )
+    return JsonResponse({"blobName": blob_name, "relay": True})
+
+
 def _image_bytes(raw: object) -> bytes:
     if not isinstance(raw, str):
         return b""
@@ -1871,6 +1955,7 @@ def public_checkin_recap(request: HttpRequest, code: str) -> HttpResponse:
     field_values = data.get("fieldValues") or data.get("field_values") or []
     files = data.get("files") or []
     product_samples = data.get("productSamples") or data.get("product_samples") or []
+    product_sales = data.get("productSales") or data.get("product_sales") or []
     total_engagements = data.get("totalEngagements")
     if total_engagements is not None:
         try:
@@ -1917,6 +2002,7 @@ def public_checkin_recap(request: HttpRequest, code: str) -> HttpResponse:
     response = _submit_recap_and_respond(
         request, code, data, event, ambassador, template, kind, _target,
         field_values=field_values, files=files, product_samples=product_samples,
+        product_sales=product_sales,
         total_engagements=total_engagements, force_new=force_new,
         shift_label=shift_label, claim=claim,
     )
@@ -1931,7 +2017,7 @@ def public_checkin_recap(request: HttpRequest, code: str) -> HttpResponse:
 
 def _submit_recap_and_respond(
     request, code, data, event, ambassador, template, kind, _target, *,
-    field_values, files, product_samples, total_engagements, force_new,
+    field_values, files, product_samples, product_sales, total_engagements, force_new,
     shift_label, claim,
 ) -> HttpResponse:
     try:
@@ -1943,6 +2029,7 @@ def _submit_recap_and_respond(
             files=files,
             total_engagements=total_engagements,
             product_samples=product_samples if isinstance(product_samples, list) else [],
+            product_sales=product_sales if isinstance(product_sales, list) else [],
             force_new=force_new,
             third_party=kind == "tenant" and checkin_web.is_third_party_code(code, _target),
             source_label=(

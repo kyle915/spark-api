@@ -285,6 +285,8 @@ def consumer_rows(
     end: date | None,
     *,
     include_archived: bool = True,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
 ) -> list[dict]:
     """One row per approved recap that recorded consumers sampled.
 
@@ -296,8 +298,15 @@ def consumer_rows(
     """
     from events.retailer_aliases import accepted_alias_map
     from events.routing import extract_state_code
+    from utils.graphql.territory import recap_chains_q, recap_states_q
 
     live = {} if include_archived else {"archived_at__isnull": True}
+    custom_st_q = recap_states_q(states)
+    custom_ch_q = recap_chains_q(chains, is_custom=True)
+    legacy_st_q = recap_states_q(states, recap_prefix="recap__", event_prefix="recap__event__")
+    legacy_ch_q = recap_chains_q(
+        chains, is_custom=False, recap_prefix="recap__", event_prefix="recap__event__"
+    )
 
     window = _inclusive_dates_to_window(start, end)
     # Accepted store-name aliases only; empty for most tenants.
@@ -307,15 +316,20 @@ def consumer_rows(
     # Custom recaps: where and when each one happened…
     placed: dict[int, dict] = {}
     template_ids: set[int] = set()
+    custom_base = _approved_only(
+        _filter_event_window(
+            CustomRecap.objects.filter(tenant_id=tenant_id, **live),
+            "event__",
+            window,
+        ),
+        "",
+    )
+    if custom_st_q is not None:
+        custom_base = custom_base.filter(custom_st_q)
+    if custom_ch_q is not None:
+        custom_base = custom_base.filter(custom_ch_q)
     custom = (
-        _approved_only(
-            _filter_event_window(
-                CustomRecap.objects.filter(tenant_id=tenant_id, **live),
-                "event__",
-                window,
-            ),
-            "",
-        )
+        custom_base
         .annotate(_day=_event_date_expr("event__"))
         .filter(_day__isnull=False)
         .values_list(
@@ -404,18 +418,23 @@ def consumer_rows(
 
     # Legacy recaps: one row per recap, summing its engagement rows.
     legacy: dict[int, dict] = {}
-    engagements = (
-        _approved_only(
-            _filter_event_window(
-                ConsumerEngagements.objects.filter(
-                    recap__event__tenant_id=tenant_id,
-                    **{f"recap__{k}": v for k, v in live.items()},
-                ),
-                "recap__event__",
-                window,
+    engagements_base = _approved_only(
+        _filter_event_window(
+            ConsumerEngagements.objects.filter(
+                recap__event__tenant_id=tenant_id,
+                **{f"recap__{k}": v for k, v in live.items()},
             ),
-            "recap__",
-        )
+            "recap__event__",
+            window,
+        ),
+        "recap__",
+    )
+    if legacy_st_q is not None:
+        engagements_base = engagements_base.filter(legacy_st_q)
+    if legacy_ch_q is not None:
+        engagements_base = engagements_base.filter(legacy_ch_q)
+    engagements = (
+        engagements_base
         .annotate(_day=_event_date_expr("recap__event__"))
         .filter(_day__isnull=False)
         .values_list(
@@ -490,17 +509,35 @@ def consumers_sampled_total(
 
 
 def tenant_consumer_breakdown(
-    tenant_id: int, start: date | None, end: date | None
+    tenant_id: int,
+    start: date | None,
+    end: date | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
 ) -> dict:
     from recaps.report_cache import cached_tenant_report
+    from utils.graphql.territory import normalize_chains, normalize_states
 
-    params = {
+    norm_states = sorted(normalize_states(states))
+    norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+    params: dict = {
         "start": start.isoformat() if start else None,
         "end": end.isoformat() if end else None,
     }
+    if norm_states:
+        params["states"] = norm_states
+    if norm_chains:
+        params["chains"] = norm_chains
     return cached_tenant_report(
         "tenant_consumer_breakdown",
         tenant_id,
         params,
-        lambda: summarize_consumers(consumer_rows(tenant_id, start, end), start, end),
+        lambda: summarize_consumers(
+            consumer_rows(
+                tenant_id, start, end, states=norm_states, chains=norm_chains
+            ),
+            start,
+            end,
+        ),
     )

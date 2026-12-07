@@ -1676,6 +1676,13 @@ type BrandChatReply {
   questionsLeftThisHour: Int!
 }
 
+type BrandChatSessionType {
+  conversationId: ID!
+  title: String!
+  turnCount: Int!
+  lastAt: String!
+}
+
 type BrandChatSource {
   tool: String!
   label: String!
@@ -1704,6 +1711,7 @@ type BrandChatView {
   suggestions: [String!]!
   questionsPerHour: Int!
   questionsLeftThisHour: Int!
+  sessions: [BrandChatSessionType!]!
 }
 
 type BrandCompareRow {
@@ -2097,6 +2105,7 @@ type BuyerPitchDeckSummary {
   revokedAt: String
   photoCount: Int!
   viewCount: Int!
+  lastViewedAt: String
   createdAt: String!
   createdByEmail: String
 }
@@ -2406,6 +2415,26 @@ type ChatThread {
   unreadForAdmin: Int!
   unreadForAmbassador: Int!
   messages(first: Int! = 50, beforeUuid: String = null, afterUuid: String = null): [ChatMessage!]!
+}
+
+type CheckinFieldIssueRow {
+  id: String!
+  createdAt: String!
+  kind: String!
+  label: String!
+  detail: String!
+  code: String!
+  tenantName: String!
+  tenantSlug: String!
+  eventUuid: String
+  eventName: String!
+}
+
+type CheckinFieldIssueSummaryRow {
+  kind: String!
+  label: String!
+  count24h: Int!
+  count72h: Int!
 }
 
 type CheckinIssueSummary {
@@ -9000,7 +9029,7 @@ type Query {
   tenantActivationBreakdown(tenantId: ID!, startDate: String = null, endDate: String = null): TenantActivationBreakdown!
   tenantProgramHealth(tenantId: ID!, startDate: String = null, endDate: String = null): TenantProgramHealth!
   tenantConversionKpis(tenantId: ID!, startDate: String!, endDate: String!, states: [String!] = null, chains: [String!] = null): TenantConversionKpis!
-  tenantSkuPulse(tenantId: ID!, startDate: String!, endDate: String!): TenantSkuPulse!
+  tenantSkuPulse(tenantId: ID!, startDate: String!, endDate: String!, states: [String!] = null, chains: [String!] = null): TenantSkuPulse!
   tenantFieldCadence(tenantId: ID!): TenantFieldCadence!
   clientTodayCompletion(tenantId: ID!, lookbackDays: Int = null): ClientTodayCompletion!
   tenantKpiComparison(tenantId: ID!, period: String! = "month"): TenantKpiComparison
@@ -9019,8 +9048,8 @@ type Query {
   recapReviewTriage(recapIds: [ID!]!, isCustom: Boolean! = false): [RecapReviewTriageForRecap!]!
   programShareLink(tenantId: ID = null): ProgramShareLink!
   tenantRecapFieldTotals(tenantId: ID!, startDate: String = null, endDate: String = null): [RecapFieldTotalSection!]!
-  tenantFieldEfficiency(tenantId: ID!, startDate: String = null, endDate: String = null): FieldEfficiency
-  tenantConsumerBreakdown(tenantId: ID!, startDate: String = null, endDate: String = null): ConsumerBreakdown
+  tenantFieldEfficiency(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): FieldEfficiency
+  tenantConsumerBreakdown(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): ConsumerBreakdown
   tenantPhotoGallery(tenantId: ID!, startDate: String = null, endDate: String = null, state: String = null, store: String = null, category: String = null, includePaperwork: Boolean! = false, first: Int! = 60, offset: Int! = 0, picksOnly: Boolean! = false): PhotoGalleryPage!
   tenantBoothDayCounting(tenantId: ID!): Boolean!
   myReportSubscription(tenantId: ID = null): Boolean!
@@ -9028,7 +9057,7 @@ type Query {
   baProductQa(tenantId: ID!): BaProductQa
   recapShelfReadings(recapId: ID!): RecapShelfReadings!
   shelfSummary(tenantId: ID!, startDate: String = null, endDate: String = null): ShelfSummary!
-  shelfVoiceHub(tenantId: ID!, startDate: String = null, endDate: String = null): ShelfVoiceHub!
+  shelfVoiceHub(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): ShelfVoiceHub!
   storePrepKit(eventId: ID!): StorePrepKitPayload!
   accountMapStoreSignals(tenantId: ID = null): [StoreSignalItem!]!
   tenantWhatChanged(tenantId: ID!, startDate: String = null, endDate: String = null): WhatChanged
@@ -12469,6 +12498,10 @@ type SystemHealthType {
   sheetSyncErrors: [SheetSyncErrorRow!]!
   walkupOrphanFiledCount: Int!
   walkupOrphanFiledFamusCount: Int!
+  checkinIssues24h: Int!
+  checkinIssues72h: Int!
+  checkinIssueSummary: [CheckinFieldIssueSummaryRow!]!
+  recentCheckinIssues: [CheckinFieldIssueRow!]!
 }
 
 type TenantActivationBreakdown {

@@ -72,6 +72,7 @@ class BuyerPitchDeckSummary:
     revoked_at: str | None
     photo_count: int
     view_count: int
+    last_viewed_at: str | None = None
     created_at: str
     created_by_email: str | None
 
@@ -108,6 +109,9 @@ def _deck_summary(deck) -> BuyerPitchDeckSummary:
         revoked_at=deck.revoked_at.isoformat() if deck.revoked_at else None,
         photo_count=len(photos) if isinstance(photos, list) else 0,
         view_count=int(deck.view_count or 0),
+        last_viewed_at=(
+            deck.last_viewed_at.isoformat() if deck.last_viewed_at else None
+        ),
         created_at=deck.created_at.isoformat(),
         created_by_email=(
             deck.created_by.email if getattr(deck, "created_by", None) else None

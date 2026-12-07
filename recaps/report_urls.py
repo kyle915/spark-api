@@ -22,6 +22,11 @@ from recaps import program_views, report_views, share_views
 
 urlpatterns = [
     path(
+        "program/<str:token>/inquiry",
+        program_views.public_program_inquiry_view,
+        name="recaps.public_program_inquiry",
+    ),
+    path(
         "program/<str:token>",
         program_views.public_program_view,
         name="recaps.public_program",

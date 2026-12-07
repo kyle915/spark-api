@@ -84,3 +84,76 @@ def public_program_view(request: HttpRequest, token: str) -> JsonResponse:
     response["Cache-Control"] = "private, max-age=300"
     response["X-Robots-Tag"] = "noindex, nofollow"
     return response
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def public_program_inquiry_view(request: HttpRequest, token: str) -> JsonResponse:
+    """Buyer CTA submission ("Request sample cases / expansion doors") from `/program/:token`."""
+    from brand_insights.pitch_views import (
+        _parse_inquiry_payload,
+        send_public_buyer_inquiry,
+    )
+    from tenants.models import Tenant
+    from utils.abuse.identity import client_ip
+    from utils.abuse.limiter import hit
+
+    try:
+        tenant_id = verify_program_token(token)
+    except SignatureExpired:
+        return JsonResponse(
+            {"error": "expired", "message": "This program link has expired."},
+            status=410,
+        )
+    except (BadSignature, ValueError):
+        return JsonResponse(
+            {"error": "invalid", "message": "This program link is invalid."},
+            status=400,
+        )
+    tenant = Tenant.objects.filter(id=tenant_id, program_share_enabled=True).first()
+    if tenant is None:
+        return JsonResponse(_NOT_AVAILABLE, status=404)
+    expires = tenant.program_share_expires_at
+    if expires is not None and expires <= timezone.now():
+        return JsonResponse(_NOT_AVAILABLE, status=404)
+
+    ip = client_ip(request)
+    ip_lim = hit(f"program_inquiry_ip:{ip}", limit=10, window_s=3600)
+    tok_lim = hit(f"program_inquiry_tok:{tenant.id}", limit=20, window_s=3600)
+    if not ip_lim.allowed or not tok_lim.allowed:
+        return JsonResponse(
+            {
+                "error": "rate_limited",
+                "message": "Too many requests right now — please wait a bit and try again.",
+            },
+            status=429,
+        )
+    parsed, err = _parse_inquiry_payload(request)
+    if err is not None or parsed is None:
+        return err  # type: ignore[return-value]
+
+    recipients: list[str] = []
+    extra = getattr(tenant, "recap_recipient_emails", None) or []
+    if isinstance(extra, (list, tuple)):
+        recipients.extend(str(e) for e in extra if e)
+
+    sent = send_public_buyer_inquiry(
+        brand_name=tenant.name or "Spark Brand",
+        source_label=f"Live Program Summary: {tenant.name}",
+        recipients=recipients,
+        **parsed,
+    )
+    if not sent:
+        return JsonResponse(
+            {
+                "error": "send_failed",
+                "message": "We couldn't send your inquiry right now. Please try again in a moment.",
+            },
+            status=503,
+        )
+    resp = JsonResponse(
+        {"ok": True, "message": "Request sent — the brand team will follow up shortly."}
+    )
+    resp["Cache-Control"] = "no-store"
+    resp["X-Robots-Tag"] = "noindex, nofollow"
+    return resp

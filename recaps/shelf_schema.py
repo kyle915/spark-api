@@ -515,6 +515,8 @@ class ShelfCheckQueries:
         tenant_id: strawberry.ID,
         start_date: str | None = None,
         end_date: str | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> ShelfVoiceHub:
         """Shelf Compliance, Pricing & Competitor Voice Hub for one brand and window.
 
@@ -534,7 +536,11 @@ class ShelfCheckQueries:
             from recaps.shelf_voice_hub import build_shelf_voice_hub
 
             data = build_shelf_voice_hub(
-                target, _parse_date(start_date), _parse_date(end_date)
+                target,
+                _parse_date(start_date),
+                _parse_date(end_date),
+                states=states,
+                chains=chains,
             )
             return ShelfVoiceHub(
                 status=data["status"],

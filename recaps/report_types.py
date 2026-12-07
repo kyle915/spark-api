@@ -1005,9 +1005,16 @@ def _empty_sku_pulse(
 
 
 def _build_sku_pulse(
-    tenant_id: int, start: date, end: date
+    tenant_id: int,
+    start: date,
+    end: date,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
 ) -> TenantSkuPulse:
-    data = tenant_sku_pulse(tenant_id, start=start, end=end)
+    data = tenant_sku_pulse(
+        tenant_id, start=start, end=end, states=states, chains=chains
+    )
     return TenantSkuPulse(
         mode=str(data.get("mode") or "none"),
         items=[
@@ -3053,6 +3060,8 @@ class CampaignReportQueries:
         tenant_id: strawberry.ID,
         start_date: str,
         end_date: str,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> TenantSkuPulse:
         """Top catalog SKUs by samples handed out for Insights Program pulse.
 
@@ -3077,7 +3086,9 @@ class CampaignReportQueries:
 
             if not Tenant.objects.filter(id=target_tenant_id).exists():
                 return None
-            return _build_sku_pulse(target_tenant_id, start_d, end_d)
+            return _build_sku_pulse(
+                target_tenant_id, start_d, end_d, states=states, chains=chains
+            )
 
         try:
             data = await sync_to_async(_build, thread_sensitive=True)()
@@ -4749,6 +4760,8 @@ class ReportSubscriptionQueries:
         tenant_id: strawberry.ID,
         start_date: str | None = None,
         end_date: str | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> FieldEfficiency | None:
         """Samples and units per staffed hour — overall, by weekday, by part
         of day and by store. Approved recaps, windowed by event date; tenant
@@ -4765,7 +4778,9 @@ class ReportSubscriptionQueries:
         def _build():
             from recaps.field_efficiency import tenant_field_efficiency
 
-            return tenant_field_efficiency(target, start_d, end_d)
+            return tenant_field_efficiency(
+                target, start_d, end_d, states=states, chains=chains
+            )
 
         try:
             data = await sync_to_async(_build, thread_sensitive=True)()
@@ -4794,6 +4809,8 @@ class ReportSubscriptionQueries:
         tenant_id: strawberry.ID,
         start_date: str | None = None,
         end_date: str | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> ConsumerBreakdown | None:
         """Consumers sampled by week, by store and by state, from one pass so
         each split adds up to the same total. Approved recaps, windowed by
@@ -4811,7 +4828,9 @@ class ReportSubscriptionQueries:
         def _build():
             from recaps.consumer_breakdown import tenant_consumer_breakdown
 
-            return tenant_consumer_breakdown(target, start_d, end_d)
+            return tenant_consumer_breakdown(
+                target, start_d, end_d, states=states, chains=chains
+            )
 
         try:
             data = await sync_to_async(_build, thread_sensitive=True)()

@@ -78,6 +78,11 @@ urlpatterns = [
         name="events.public_checkin_upload_url",
     ),
     path(
+        "checkin/<str:code>/upload-photo",
+        checkin_views.public_checkin_upload_photo,
+        name="events.public_checkin_upload_photo",
+    ),
+    path(
         "checkin/<str:code>/photo-check",
         checkin_views.public_checkin_photo_check,
         name="events.public_checkin_photo_check",

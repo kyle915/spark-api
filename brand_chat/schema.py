@@ -60,6 +60,14 @@ class BrandChatTurnType:
 
 
 @strawberry.type
+class BrandChatSessionType:
+    conversation_id: strawberry.ID
+    title: str
+    turn_count: int
+    last_at: str
+
+
+@strawberry.type
 class BrandChatView:
     ok: bool
     reason: str | None
@@ -69,6 +77,7 @@ class BrandChatView:
     suggestions: list[str]
     questions_per_hour: int
     questions_left_this_hour: int
+    sessions: list[BrandChatSessionType] = strawberry.field(default_factory=list)
 
 
 @strawberry.type
@@ -290,13 +299,14 @@ class BrandChatQueries:
         user = _user(info)
 
         def _build() -> BrandChatView:
-            from .service import resolve_tenant, suggestions, visible_turns
+            from .service import list_sessions, resolve_tenant, suggestions, visible_turns
 
             tenant = resolve_tenant(user, tenant_id)
             if tenant is None:
                 return BrandChatView(
                     ok=False, reason=NO_BRAND, brand_name="", conversation_id=None, turns=[],
                     suggestions=[], questions_per_hour=0, questions_left_this_hour=0,
+                    sessions=[],
                 )
             convo, rows = visible_turns(user.pk, tenant.id, conversation_id)
             try:
@@ -304,6 +314,19 @@ class BrandChatQueries:
             except Exception:  # noqa: BLE001
                 logger.exception("brand chat suggestions failed tenant=%s", tenant.id)
                 ideas = []
+            try:
+                past_sessions = [
+                    BrandChatSessionType(
+                        conversation_id=strawberry.ID(s["conversation_id"]),
+                        title=s["title"],
+                        turn_count=s["turn_count"],
+                        last_at=s["last_at"],
+                    )
+                    for s in list_sessions(user.pk, tenant.id)
+                ]
+            except Exception:  # noqa: BLE001
+                logger.exception("brand chat sessions failed tenant=%s", tenant.id)
+                past_sessions = []
             return BrandChatView(
                 ok=True,
                 reason=None if conf.enabled() else "Brand chat is turned off right now.",
@@ -313,6 +336,7 @@ class BrandChatQueries:
                 suggestions=ideas,
                 questions_per_hour=conf.questions_per_hour_per_user(),
                 questions_left_this_hour=_left(user.pk, tenant.id),
+                sessions=past_sessions,
             )
 
         try:

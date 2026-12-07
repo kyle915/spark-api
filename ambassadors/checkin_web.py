@@ -213,15 +213,43 @@ def serialize_template(event) -> dict | None:
     sections, include_products = _template_sections(tpl)
     from recaps.sample_qty import sample_qty_labels
 
+    layout = tpl.layout if isinstance(getattr(tpl, "layout", None), dict) else {}
+    product_sales_enabled = bool(layout.get("productSales"))
+    products = (
+        _event_products(event)
+        if (include_products or product_sales_enabled)
+        else []
+    )
+    if product_sales_enabled and products:
+        # Auto-managed per-SKU sold fields ("Units sold: <SKU>") are filled via
+        # the dynamic per-SKU sales grid on check-in rather than as duplicate
+        # raw inputs in template sections.
+        auto_sold_names = {
+            f"units sold: {(p.get('name') or '').strip().lower()}"
+            for p in products
+            if (p.get("name") or "").strip()
+        }
+        filtered_sections: list[dict] = []
+        for sec in sections:
+            kept_fields = [
+                f
+                for f in (sec.get("fields") or [])
+                if (f.get("name") or "").strip().lower() not in auto_sold_names
+            ]
+            if kept_fields:
+                filtered_sections.append({**sec, "fields": kept_fields})
+        sections = filtered_sections
+
     qty_label, qty_total_label = sample_qty_labels(tpl)
     return {
         "id": str(tpl.id),
         "name": tpl.name,
         "productSamples": bool(tpl.product_samples),
+        "productSales": product_sales_enabled,
         "sampleQtyLabel": qty_label,
         "sampleQtyTotalLabel": qty_total_label,
         "sections": sections,
-        "products": _event_products(event) if include_products else [],
+        "products": products,
         # Section names asked once PER BRAND on a multi-brand activation.
         "coBrandSections": [
             s["name"]
@@ -1703,6 +1731,7 @@ def submit_checkin_recap(
     files: list[dict],
     total_engagements: int | None,
     product_samples: list[dict] | None = None,
+    product_sales: list[dict] | None = None,
     force_new: bool = False,
     third_party: bool = False,
     shift_label: str | None = None,
@@ -2015,6 +2044,92 @@ def submit_checkin_recap(
                 product_id=product_id,
                 quantity=qty_int,
             )
+
+        # Dynamic per-SKU sales capture (zero-migration): persist positive
+        # per-product sold counts as standard "Units sold: <Product.name>"
+        # CustomFieldValue rows so SKU Scorecard, Program Performance, PDF,
+        # and exports attribute 100% of those units automatically.
+        if product_sales:
+            from events.models import Product as EventProduct
+
+            clean_sales: list[tuple[int, int]] = []
+            for sale in product_sales:
+                if not isinstance(sale, dict):
+                    continue
+                raw_pid = sale.get("productId") or sale.get("product_id")
+                qty = sale.get("quantity")
+                try:
+                    product_id = int(str(raw_pid))
+                    qty_int = int(qty)
+                except (TypeError, ValueError):
+                    continue
+                if qty_int <= 0:
+                    continue
+                if str(product_id) not in allowed_product_ids:
+                    logger.warning(
+                        "checkin recap: rejected out-of-scope product sale %s",
+                        product_id,
+                    )
+                    continue
+                clean_sales.append((product_id, qty_int))
+
+            if clean_sales:
+                prods_by_id = {
+                    p.id: p
+                    for p in EventProduct.objects.filter(
+                        id__in=[pid for pid, _ in clean_sales]
+                    ).only("id", "name")
+                }
+                num_type, _ = rmodels.CustomRecapFieldType.objects.get_or_create(
+                    name="number", defaults={"created_by": actor}
+                )
+                sales_section = (
+                    rmodels.CustomField.objects.filter(
+                        custom_recap_template_id=template.id,
+                        recap_section__isnull=False,
+                    )
+                    .select_related("recap_section")
+                    .order_by("recap_section__order", "recap_section__id")
+                    .first()
+                )
+                target_section = getattr(sales_section, "recap_section", None)
+                if target_section is None:
+                    target_section, _ = rmodels.RecapSection.objects.get_or_create(
+                        name="Sales by Product",
+                        tenant=event.tenant,
+                        defaults={"created_by": actor},
+                    )
+                existing_cf_by_lower = {
+                    (cf.name or "").strip().lower(): cf
+                    for cf in rmodels.CustomField.objects.filter(
+                        custom_recap_template_id=template.id
+                    )
+                }
+                for product_id, qty_int in clean_sales:
+                    prod = prods_by_id.get(product_id)
+                    if not prod or not (prod.name or "").strip():
+                        continue
+                    field_name = f"Units sold: {prod.name.strip()}"
+                    cf = existing_cf_by_lower.get(field_name.lower())
+                    if cf is None:
+                        cf = rmodels.CustomField.objects.create(
+                            name=field_name,
+                            required=False,
+                            custom_recap_template=template,
+                            custom_field_type=num_type,
+                            recap_section=target_section,
+                            created_by=actor,
+                        )
+                        existing_cf_by_lower[field_name.lower()] = cf
+                    rmodels.CustomFieldValue.objects.filter(
+                        custom_recap=recap, custom_field=cf
+                    ).delete()
+                    rmodels.CustomFieldValue.objects.create(
+                        custom_recap=recap,
+                        custom_field=cf,
+                        value=str(qty_int),
+                        created_by=actor,
+                    )
 
         existing_blobs = set(
             rmodels.CustomRecapFile.objects.filter(custom_recap=recap).values_list(

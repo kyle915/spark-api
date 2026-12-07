@@ -172,19 +172,31 @@ def build_shelf_voice_hub(
     tenant_id: int,
     start: date | None,
     end: date | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
 ) -> dict[str, Any]:
     """Assemble full Shelf Compliance, Pricing & Competitor Voice Hub payload."""
     from recaps.report_cache import cached_tenant_report
+    from utils.graphql.territory import normalize_chains, normalize_states
 
-    cache_params = {
+    norm_states = sorted(normalize_states(states))
+    norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+    cache_params: dict[str, Any] = {
         "start": start.isoformat() if start else None,
         "end": end.isoformat() if end else None,
     }
+    if norm_states:
+        cache_params["states"] = norm_states
+    if norm_chains:
+        cache_params["chains"] = norm_chains
     return cached_tenant_report(
         "shelf_voice_hub",
         tenant_id,
         cache_params,
-        lambda: _build_shelf_voice_hub_uncached(tenant_id, start, end),
+        lambda: _build_shelf_voice_hub_uncached(
+            tenant_id, start, end, states=norm_states, chains=norm_chains
+        ),
         deepcopy_result=False,
     )
 
@@ -193,6 +205,9 @@ def _build_shelf_voice_hub_uncached(
     tenant_id: int,
     start: date | None,
     end: date | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
 ) -> dict[str, Any]:
     """Uncached builder for Shelf Compliance, Pricing & Competitor Voice Hub."""
     from events.retailer_aliases import accepted_alias_map
@@ -220,6 +235,7 @@ def _build_shelf_voice_hub_uncached(
         _inclusive_dates_to_window,
     )
     from tenants.models import TenantCommentInsight
+    from utils.graphql.territory import recap_chains_q, recap_states_q
 
     is_all_time = start is None and end is None
     if is_all_time:
@@ -240,16 +256,22 @@ def _build_shelf_voice_hub_uncached(
         prior_start = prior_end - timedelta(days=window_days - 1)
 
     window = _inclusive_dates_to_window(eff_start, eff_end)
+    base_qs = _approved_only(
+        _filter_event_window(
+            CustomRecap.objects.filter(tenant_id=tenant_id).filter(retail_recap_q()),
+            "event__",
+            window,
+        ),
+        "",
+    ).filter(archived_at__isnull=True)
+    st_q = recap_states_q(states)
+    ch_q = recap_chains_q(chains, is_custom=True)
+    if st_q is not None:
+        base_qs = base_qs.filter(st_q)
+    if ch_q is not None:
+        base_qs = base_qs.filter(ch_q)
     recaps = list(
-        _approved_only(
-            _filter_event_window(
-                CustomRecap.objects.filter(tenant_id=tenant_id).filter(retail_recap_q()),
-                "event__",
-                window,
-            ),
-            "",
-        )
-        .filter(archived_at__isnull=True)
+        base_qs
         .select_related(
             "event",
             "event__retailer",

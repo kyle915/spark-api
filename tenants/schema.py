@@ -319,12 +319,35 @@ class SheetSyncErrorRow:
 
 
 @strawberry.type
+class CheckinFieldIssueSummaryRow:
+    kind: str
+    label: str
+    count_24h: int
+    count_72h: int
+
+
+@strawberry.type
+class CheckinFieldIssueRow:
+    id: str
+    created_at: str
+    kind: str
+    label: str
+    detail: str
+    code: str
+    tenant_name: str
+    tenant_slug: str
+    event_uuid: str | None
+    event_name: str
+
+
+@strawberry.type
 class SystemHealthType:
     """Ignite-admin observability snapshot: what's running + what's broken.
 
     Surfaces the backend error monitor (digest.BackendErrorEvent — which
-    also captures silent email/push delivery failures) in the admin UI so
-    problems are visible in-app, not just in the throttled alert email.
+    also captures silent email/push delivery failures) and recent BA field
+    check-in issues (recaps.CheckinFieldIssue) in the admin UI so problems
+    are visible in-app, not just in logs or throttled alert emails.
     """
 
     server_time: str
@@ -340,6 +363,14 @@ class SystemHealthType:
     sheet_sync_errors: list[SheetSyncErrorRow]
     walkup_orphan_filed_count: int
     walkup_orphan_filed_famus_count: int
+    checkin_issues_24h: int = 0
+    checkin_issues_72h: int = 0
+    checkin_issue_summary: list[CheckinFieldIssueSummaryRow] = strawberry.field(
+        default_factory=list
+    )
+    recent_checkin_issues: list[CheckinFieldIssueRow] = strawberry.field(
+        default_factory=list
+    )
 
 
 def _build_system_health_sync() -> dict:
@@ -349,10 +380,13 @@ def _build_system_health_sync() -> dict:
 
     from digest.models import BackendErrorEvent, CronRun
     from events.missing_recaps_gate import walkup_orphan_filed_count
+    from recaps.checkin_issue_schema import KIND_LABELS
+    from recaps.models import CheckinFieldIssue
     from tenants.models import Tenant
 
     now = _tz.now()
     day_ago = now - _dt.timedelta(hours=24)
+    three_days_ago = now - _dt.timedelta(hours=72)
     week_ago = now - _dt.timedelta(days=7)
     qs = BackendErrorEvent.objects.all()
     recent = list(qs.order_by("-last_seen")[:25])
@@ -404,6 +438,56 @@ def _build_system_health_sync() -> dict:
         Tenant.objects.filter(slug="famus-energy").only("id").first()
     )
     famus_id = getattr(famus, "id", None)
+
+    checkin_qs = (
+        CheckinFieldIssue.objects.filter(created_at__gte=three_days_ago)
+        .exclude(kind__in=CheckinFieldIssue.NON_ISSUE_KINDS)
+        .select_related("tenant", "event")
+        .order_by("-created_at")
+    )
+    checkin_rows_all = list(
+        checkin_qs.values_list("kind", "created_at")
+    )
+    checkin_24h = 0
+    checkin_72h = len(checkin_rows_all)
+    summary_map: dict[str, list[int]] = {}
+    for kind_val, created_at in checkin_rows_all:
+        bucket = summary_map.setdefault(kind_val, [0, 0])
+        bucket[1] += 1
+        if created_at and created_at >= day_ago:
+            checkin_24h += 1
+            bucket[0] += 1
+    checkin_issue_summary = [
+        CheckinFieldIssueSummaryRow(
+            kind=k,
+            label=KIND_LABELS.get(k, k.replace("_", " ").capitalize()),
+            count_24h=counts[0],
+            count_72h=counts[1],
+        )
+        for k, counts in sorted(
+            summary_map.items(), key=lambda kv: (-kv[1][1], -kv[1][0], kv[0])
+        )
+    ]
+    recent_checkin_issues = [
+        CheckinFieldIssueRow(
+            id=str(row.id),
+            created_at=row.created_at.isoformat() if row.created_at else "",
+            kind=row.kind,
+            label=KIND_LABELS.get(row.kind, row.kind.replace("_", " ").capitalize()),
+            detail=(row.detail or "")[:200],
+            code=row.code or "",
+            tenant_name=getattr(row.tenant, "name", "") or "",
+            tenant_slug=getattr(row.tenant, "slug", "") or "",
+            event_uuid=(
+                str(row.event.uuid)
+                if getattr(row, "event", None) and getattr(row.event, "uuid", None)
+                else None
+            ),
+            event_name=(getattr(row.event, "name", "") or "")[:140],
+        )
+        for row in checkin_qs[:40]
+    ]
+
     return {
         "cron_runs": crons,
         "sheet_sync_errors": sheet_sync_errors,
@@ -412,6 +496,10 @@ def _build_system_health_sync() -> dict:
         "walkup_orphan_filed_famus_count": (
             walkup_orphan_filed_count(famus_id) if famus_id else 0
         ),
+        "checkin_issues_24h": checkin_24h,
+        "checkin_issues_72h": checkin_72h,
+        "checkin_issue_summary": checkin_issue_summary,
+        "recent_checkin_issues": recent_checkin_issues,
         "errors_24h": qs.filter(last_seen__gte=day_ago).count(),
         "errors_7d": qs.filter(last_seen__gte=week_ago).count(),
         "distinct_signatures": qs.count(),
@@ -463,6 +551,10 @@ class SystemHealthQueries:
             sheet_sync_errors=data["sheet_sync_errors"],
             walkup_orphan_filed_count=data["walkup_orphan_filed_count"],
             walkup_orphan_filed_famus_count=data["walkup_orphan_filed_famus_count"],
+            checkin_issues_24h=data["checkin_issues_24h"],
+            checkin_issues_72h=data["checkin_issues_72h"],
+            checkin_issue_summary=data["checkin_issue_summary"],
+            recent_checkin_issues=data["recent_checkin_issues"],
         )
 
 
