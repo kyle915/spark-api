@@ -434,6 +434,9 @@ input AddPlanActivationInput {
   endTime: String = "16:00"
   casesToDrop: Int = null
   baCount: Int = null
+  loadInTime: String = null
+  eventAssetsNeeded: String = null
+  additionalTeamDetails: String = null
   onsitePoc: String = null
   productIds: [ID!] = null
   notes: String = null
@@ -8408,6 +8411,9 @@ input PlanStopDraftInput {
   endTime: String = "16:00"
   casesToDrop: Int = null
   baCount: Int = null
+  loadInTime: String = null
+  eventAssetsNeeded: String = null
+  additionalTeamDetails: String = null
   onsitePoc: String = null
   productIds: [ID!] = null
   notes: String = null
@@ -13681,7 +13687,13 @@ input UpdatePlanStopInput {
   requestId: ID!
   fulfillmentStatus: String = null
   date: String = null
+  startTime: String = null
+  endTime: String = null
   casesToDrop: Int = null
+  baCount: Int = null
+  loadInTime: String = null
+  eventAssetsNeeded: String = null
+  additionalTeamDetails: String = null
   onsitePoc: String = null
   trackingNote: String = null
 }

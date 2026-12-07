@@ -676,6 +676,9 @@ class AddPlanActivationInput(SparkGraphQLInput):
     end_time: str | None = "16:00"
     cases_to_drop: int | None = None
     ba_count: int | None = None
+    load_in_time: str | None = None
+    event_assets_needed: str | None = None
+    additional_team_details: str | None = None
     onsite_poc: str | None = None
     product_ids: list[strawberry.ID] | None = None
     notes: str | None = None
@@ -696,6 +699,9 @@ class PlanStopDraftInput(SparkGraphQLInput):
     end_time: str | None = "16:00"
     cases_to_drop: int | None = None
     ba_count: int | None = None
+    load_in_time: str | None = None
+    event_assets_needed: str | None = None
+    additional_team_details: str | None = None
     onsite_poc: str | None = None
     product_ids: list[strawberry.ID] | None = None
     notes: str | None = None
@@ -715,7 +721,13 @@ class UpdatePlanStopInput(SparkGraphQLInput):
     request_id: strawberry.ID
     fulfillment_status: str | None = None
     date: str | None = None
+    start_time: str | None = None
+    end_time: str | None = None
     cases_to_drop: int | None = None
+    ba_count: int | None = None
+    load_in_time: str | None = None
+    event_assets_needed: str | None = None
+    additional_team_details: str | None = None
     onsite_poc: str | None = None
     tracking_note: str | None = None
 
@@ -1463,6 +1475,19 @@ def _resolve_plan_timezone(state_code: str | None) -> models.TimeZone | None:
     return tzs[0]
 
 
+def _fixed_tz_for_plan(
+    tz_row: models.TimeZone | None,
+    *,
+    state_code: str | None = None,
+) -> datetime.timezone:
+    if tz_row is not None:
+        raw_off = int(tz_row.offset or 0)
+        offset_minutes = raw_off if abs(raw_off) > 24 else raw_off * 60
+    else:
+        offset_minutes = _preferred_utc_offset_hours(state_code) * 60
+    return datetime.timezone(datetime.timedelta(minutes=offset_minutes))
+
+
 def _local_to_utc(
     d: datetime.date,
     t: datetime.time,
@@ -1470,15 +1495,22 @@ def _local_to_utc(
     *,
     state_code: str | None = None,
 ) -> datetime.datetime:
-    if tz_row is not None:
-        raw_off = int(tz_row.offset or 0)
-        offset_minutes = raw_off if abs(raw_off) > 24 else raw_off * 60
-    else:
-        offset_minutes = _preferred_utc_offset_hours(state_code) * 60
-    fixed_tz = datetime.timezone(datetime.timedelta(minutes=offset_minutes))
+    fixed_tz = _fixed_tz_for_plan(tz_row, state_code=state_code)
     return datetime.datetime.combine(d, t, tzinfo=fixed_tz).astimezone(
         datetime.timezone.utc
     )
+
+
+def _utc_to_local(
+    dt: datetime.datetime | None,
+    tz_row: models.TimeZone | None,
+    *,
+    state_code: str | None = None,
+) -> datetime.datetime | None:
+    if dt is None:
+        return None
+    aware = dt if dt.tzinfo is not None else dt.replace(tzinfo=datetime.timezone.utc)
+    return aware.astimezone(_fixed_tz_for_plan(tz_row, state_code=state_code))
 
 
 class ActivationPlanService(SparkGraphQLMixin):
@@ -1785,6 +1817,9 @@ def _create_plan_stop_record(
     tracking_note_raw: str | None = None,
     lat: float | None = None,
     lng: float | None = None,
+    load_in_time_raw: str | None = None,
+    event_assets_needed_raw: str | None = None,
+    additional_team_details_raw: str | None = None,
 ) -> tuple[models.Request, str]:
     """Validate and persist one multi-channel stop / case drop onto a plan."""
     from events.wave_requests import (
@@ -1894,7 +1929,7 @@ def _create_plan_stop_record(
     )
     scheduling_status = (
         models.SchedulingStatus.ALREADY_SCHEDULED
-        if drop_only
+        if (drop_only or ba_count == 0)
         else models.SchedulingStatus.NEEDS_SCHEDULING
     )
     stored_ba_count = 0 if drop_only else ba_count
@@ -1918,6 +1953,11 @@ def _create_plan_stop_record(
             else None
         ),
         ba_count=stored_ba_count,
+        load_in_time=(load_in_time_raw or "").strip()[:64] or None,
+        event_assets_needed=(event_assets_needed_raw or "").strip() or None,
+        additional_team_details=(
+            (additional_team_details_raw or "").strip() or None
+        ),
         onsite_poc=(onsite_poc_raw or "").strip()[:254] or None,
         notes=_merge_tracking_note(
             (notes_raw or "").strip() or None, tracking_note_raw
@@ -2342,6 +2382,9 @@ class ActivationPlanMutations:
                     end_time_raw=input.end_time,
                     cases_to_drop=input.cases_to_drop,
                     ba_count=input.ba_count,
+                    load_in_time_raw=input.load_in_time,
+                    event_assets_needed_raw=input.event_assets_needed,
+                    additional_team_details_raw=input.additional_team_details,
                     onsite_poc_raw=input.onsite_poc,
                     product_ids_raw=input.product_ids,
                     notes_raw=input.notes,
@@ -2420,6 +2463,9 @@ class ActivationPlanMutations:
                             end_time_raw=stop.end_time,
                             cases_to_drop=stop.cases_to_drop,
                             ba_count=stop.ba_count,
+                            load_in_time_raw=stop.load_in_time,
+                            event_assets_needed_raw=stop.event_assets_needed,
+                            additional_team_details_raw=stop.additional_team_details,
                             onsite_poc_raw=stop.onsite_poc,
                             product_ids_raw=stop.product_ids,
                             notes_raw=stop.notes,
@@ -2516,8 +2562,20 @@ class ActivationPlanMutations:
             parsed_date = (
                 _parse_date(input.date) if input.date is not None else None
             )
+            parsed_start_t = (
+                _parse_hhmm(input.start_time, datetime.time(12, 0))
+                if input.start_time is not None and input.start_time.strip()
+                else None
+            )
+            parsed_end_t = (
+                _parse_hhmm(input.end_time, datetime.time(16, 0))
+                if input.end_time is not None and input.end_time.strip()
+                else None
+            )
             if input.cases_to_drop is not None and input.cases_to_drop < 0:
                 raise GraphQLError("casesToDrop must be non-negative.")
+            if input.ba_count is not None and input.ba_count < 0:
+                raise GraphQLError("baCount must be non-negative.")
 
             def _update_stop() -> tuple[
                 models.ActivationPlan | None, str, str | None
@@ -2549,8 +2607,33 @@ class ActivationPlanMutations:
                 if req.activation_plan_id is not None:
                     _writable_plan(req.activation_plan_id, user.id, is_admin)
 
-                drop_only = _is_drop_only_request(req)
                 update_fields: set[str] = {"updated_at"}
+
+                if input.ba_count is not None:
+                    req.ba_count = input.ba_count
+                    update_fields.add("ba_count")
+                    if (
+                        input.ba_count == 0
+                        and req.scheduling_status
+                        == models.SchedulingStatus.NEEDS_SCHEDULING
+                    ):
+                        req.scheduling_status = (
+                            models.SchedulingStatus.ALREADY_SCHEDULED
+                        )
+                        update_fields.add("scheduling_status")
+                    elif (
+                        input.ba_count > 0
+                        and req.scheduling_status
+                        == models.SchedulingStatus.ALREADY_SCHEDULED
+                        and getattr(getattr(req, "status", None), "slug", None)
+                        in ("pending", "queue", "approved")
+                    ):
+                        req.scheduling_status = (
+                            models.SchedulingStatus.NEEDS_SCHEDULING
+                        )
+                        update_fields.add("scheduling_status")
+
+                drop_only = _is_drop_only_request(req)
 
                 if target_slug is not None:
                     next_status = (
@@ -2584,11 +2667,29 @@ class ActivationPlanMutations:
                         )
                         update_fields.add("scheduling_status")
 
-                if parsed_date is not None:
+                if (
+                    parsed_date is not None
+                    or parsed_start_t is not None
+                    or parsed_end_t is not None
+                ):
                     state_code = (
                         getattr(getattr(req, "state", None), "code", None) or ""
                     ).upper()
                     tz_row = req.timezone or _resolve_plan_timezone(state_code)
+                    existing_local_start = _utc_to_local(
+                        req.start_time or req.date, tz_row, state_code=state_code
+                    )
+                    existing_local_end = _utc_to_local(
+                        req.end_time, tz_row, state_code=state_code
+                    )
+                    effective_date = (
+                        parsed_date
+                        or (
+                            existing_local_start.date()
+                            if existing_local_start is not None
+                            else dj_tz.now().date()
+                        )
+                    )
                     default_start = (
                         datetime.time(10, 0)
                         if drop_only
@@ -2599,15 +2700,40 @@ class ActivationPlanMutations:
                         if drop_only
                         else datetime.time(16, 0)
                     )
+                    effective_start_t = (
+                        parsed_start_t
+                        or (
+                            existing_local_start.time().replace(
+                                second=0, microsecond=0
+                            )
+                            if existing_local_start is not None
+                            else default_start
+                        )
+                    )
+                    effective_end_t = (
+                        parsed_end_t
+                        or (
+                            existing_local_end.time().replace(
+                                second=0, microsecond=0
+                            )
+                            if existing_local_end is not None
+                            else default_end
+                        )
+                    )
                     utc_start = _local_to_utc(
-                        parsed_date,
-                        default_start,
+                        effective_date,
+                        effective_start_t,
                         tz_row,
                         state_code=state_code,
                     )
+                    end_date_val = (
+                        effective_date + datetime.timedelta(days=1)
+                        if effective_end_t <= effective_start_t
+                        else effective_date
+                    )
                     utc_end = _local_to_utc(
-                        parsed_date,
-                        default_end,
+                        end_date_val,
+                        effective_end_t,
                         tz_row,
                         state_code=state_code,
                     )
@@ -2615,9 +2741,7 @@ class ActivationPlanMutations:
                     req.start_time = utc_start
                     req.end_time = utc_end
                     update_fields.update({"date", "start_time", "end_time"})
-                    models.Event.objects.filter(
-                        request_id=req.id, deleted_at__isnull=True
-                    ).update(
+                    models.Event.objects.filter(request_id=req.id).update(
                         date=utc_start,
                         start_time=utc_start,
                         end_time=utc_end,
@@ -2631,6 +2755,22 @@ class ActivationPlanMutations:
                     )
                     update_fields.add("cases_to_be_shipped")
 
+                if input.load_in_time is not None:
+                    req.load_in_time = input.load_in_time.strip()[:64] or None
+                    update_fields.add("load_in_time")
+
+                if input.event_assets_needed is not None:
+                    req.event_assets_needed = (
+                        input.event_assets_needed.strip() or None
+                    )
+                    update_fields.add("event_assets_needed")
+
+                if input.additional_team_details is not None:
+                    req.additional_team_details = (
+                        input.additional_team_details.strip() or None
+                    )
+                    update_fields.add("additional_team_details")
+
                 if input.onsite_poc is not None:
                     req.onsite_poc = input.onsite_poc.strip()[:254] or None
                     update_fields.add("onsite_poc")
@@ -2643,8 +2783,17 @@ class ActivationPlanMutations:
 
                 req.save(update_fields=sorted(update_fields))
 
-                if (
+                current_slug = getattr(getattr(req, "status", None), "slug", None)
+                should_ensure_event = (
                     target_slug == "approved"
+                    or (
+                        input.ba_count is not None
+                        and input.ba_count > 0
+                        and current_slug == "approved"
+                    )
+                )
+                if (
+                    should_ensure_event
                     and not drop_only
                     and not models.Event.objects.filter(
                         request_id=req.id

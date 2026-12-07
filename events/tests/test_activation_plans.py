@@ -362,3 +362,145 @@ class TestActivationPlans(EventsGraphQLTestCase):
         channels = {c["channel"]: c for c in results["byChannel"]}
         assert channels["product_seeding"]["casesCommitted"] == 12
         assert channels["retail"]["planned"] == 1
+
+    async def test_field_marketing_ba_staffing_fields_create_and_update(self):
+        from events import models as ev_models
+
+        create_plan = """
+        mutation CreatePlan($input: CreateActivationPlanInput!) {
+          createActivationPlan(input: $input) {
+            success
+            activationPlan { id uuid }
+          }
+        }
+        """
+        add_stop = """
+        mutation AddStop($input: AddPlanActivationInput!) {
+          addPlanActivation(input: $input) {
+            success
+            message
+            requestUuid
+          }
+        }
+        """
+        update_stop = """
+        mutation UpdateStop($input: UpdatePlanStopInput!) {
+          updatePlanStop(input: $input) {
+            success
+            message
+            requestUuid
+          }
+        }
+        """
+
+        plan_res = await self._execute_mutation(
+            create_plan,
+            {
+                "input": {
+                    "tenantId": str(self.tenant.id),
+                    "name": "Summer Field Marketing Push",
+                    "activationTypes": ["field_sampling", "event_activation"],
+                    "stage": "active",
+                }
+            },
+            user=self.admin,
+        )
+        assert plan_res.errors is None, plan_res.errors
+        plan_id = plan_res.data["createActivationPlan"]["activationPlan"]["id"]
+
+        # 1. Field marketing stop requiring 2 Ignite BAs + load-in, assets, team details
+        staffed_res = await self._execute_mutation(
+            add_stop,
+            {
+                "input": {
+                    "activationPlanId": plan_id,
+                    "channel": "field_sampling",
+                    "venueName": "Venice Beach Boardwalk",
+                    "address": "1800 Ocean Front Walk",
+                    "city": "Venice",
+                    "stateCode": "CA",
+                    "date": "2026-08-08",
+                    "startTime": "11:00",
+                    "endTime": "15:00",
+                    "baCount": 2,
+                    "loadInTime": "10:30 AM",
+                    "eventAssetsNeeded": "10x10 tent, 6ft table, cooler + ice",
+                    "additionalTeamDetails": "Brand tee + black jeans; pour 4oz chilled samples",
+                    "onsitePoc": "Sam (Field Lead)",
+                }
+            },
+            user=self.admin,
+        )
+        assert staffed_res.errors is None, staffed_res.errors
+        assert staffed_res.data["addPlanActivation"]["success"] is True
+        staffed_uuid = staffed_res.data["addPlanActivation"]["requestUuid"]
+
+        req = await ev_models.Request.objects.aget(uuid=staffed_uuid)
+        assert req.ba_count == 2
+        assert req.load_in_time == "10:30 AM"
+        assert req.event_assets_needed == "10x10 tent, 6ft table, cooler + ice"
+        assert (
+            req.additional_team_details
+            == "Brand tee + black jeans; pour 4oz chilled samples"
+        )
+        assert req.scheduling_status == ev_models.SchedulingStatus.NEEDS_SCHEDULING
+
+        # 2. Field marketing stop with 0 BAs (client / RMM-run)
+        client_run_res = await self._execute_mutation(
+            add_stop,
+            {
+                "input": {
+                    "activationPlanId": plan_id,
+                    "channel": "field_sampling",
+                    "venueName": "Run Club Pop-Up",
+                    "address": "500 Main St",
+                    "city": "Austin",
+                    "stateCode": "TX",
+                    "date": "2026-08-10",
+                    "baCount": 0,
+                }
+            },
+            user=self.admin,
+        )
+        assert client_run_res.errors is None, client_run_res.errors
+        assert client_run_res.data["addPlanActivation"]["success"] is True
+        client_req = await ev_models.Request.objects.aget(
+            uuid=client_run_res.data["addPlanActivation"]["requestUuid"]
+        )
+        assert client_req.ba_count == 0
+        assert (
+            client_req.scheduling_status
+            == ev_models.SchedulingStatus.ALREADY_SCHEDULED
+        )
+
+        # 3. Update BA staffing details, date & shift window inline via updatePlanStop
+        upd_res = await self._execute_mutation(
+            update_stop,
+            {
+                "input": {
+                    "requestId": str(req.id),
+                    "date": "2026-08-09",
+                    "startTime": "13:00",
+                    "endTime": "17:00",
+                    "baCount": 3,
+                    "loadInTime": "12:15 PM",
+                    "eventAssetsNeeded": "10x10 tent, 2 coolers, branded tablecloth",
+                    "additionalTeamDetails": "Add 1 lead BA for crowd check-in",
+                    "onsitePoc": "Taylor (Event Dir)",
+                }
+            },
+            user=self.admin,
+        )
+        assert upd_res.errors is None, upd_res.errors
+        assert upd_res.data["updatePlanStop"]["success"] is True, upd_res.data
+
+        await req.arefresh_from_db()
+        assert req.ba_count == 3
+        assert req.load_in_time == "12:15 PM"
+        assert req.event_assets_needed == "10x10 tent, 2 coolers, branded tablecloth"
+        assert req.additional_team_details == "Add 1 lead BA for crowd check-in"
+        assert req.onsite_poc == "Taylor (Event Dir)"
+        ev = await ev_models.Event.objects.filter(request_id=req.id).afirst()
+        assert ev is not None
+        assert ev.start_time == req.start_time
+        assert ev.end_time == req.end_time

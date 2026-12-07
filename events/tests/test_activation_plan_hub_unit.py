@@ -23,6 +23,7 @@ from events.activation_plans import (
     _parse_hhmm,
     _parse_int_cases,
     _parse_money_float,
+    _utc_to_local,
     _valid_lat_lng,
     _week_monday_iso,
     classify_request_channel,
@@ -121,6 +122,12 @@ def test_time_and_week_helpers():
     assert utc_dt.tzinfo == datetime.timezone.utc
     assert utc_dt.hour == 20  # UTC-8 -> 12:00 local is 20:00 UTC
 
+    local_back = _utc_to_local(utc_dt, None, state_code="CA")
+    assert local_back is not None
+    assert local_back.date() == datetime.date(2026, 7, 15)
+    assert local_back.time() == datetime.time(12, 0)
+    assert _utc_to_local(None, None, state_code="CA") is None
+
     # Wednesday 2026-07-15 -> Monday 2026-07-13
     assert _week_monday_iso(datetime.date(2026, 7, 15)) == "2026-07-13"
 
@@ -151,6 +158,9 @@ def test_strawberry_schema_exposes_campaign_hub_fields_and_matches_sdl_file():
         "approvePlanPendingRequests(input: ApprovePlanPendingRequestsInput!): ApprovePlanPendingRequestsResponse!",
         "lat: Float = null",
         "lng: Float = null",
+        "loadInTime: String = null",
+        "eventAssetsNeeded: String = null",
+        "additionalTeamDetails: String = null",
         "activationTypes: [String!]!",
         "targetCases: Int",
         "budgetDollars: Float",
@@ -177,6 +187,9 @@ def test_strawberry_schema_exposes_campaign_hub_fields_and_matches_sdl_file():
         "activationTypes: [String!]!",
         "targetCases: Int",
         "budgetDollars: Float",
+        "loadInTime: String = null",
+        "eventAssetsNeeded: String = null",
+        "additionalTeamDetails: String = null",
     ):
         assert needle in committed_sdl, f"Missing from schema_clients.graphql: {needle}"
 
@@ -261,3 +274,13 @@ def test_drop_only_detection_tracking_notes_and_lat_lng_validation():
     assert _valid_lat_lng(0.0, 0.0) == []
     assert _valid_lat_lng(95.0, -97.0) == []
     assert _valid_lat_lng(30.0, None) == []
+
+
+def test_event_update_query_for_plan_stop_compiles_without_deleted_at():
+    """Guard against referencing nonexistent Event.deleted_at during stop updates."""
+    from events import models as em
+
+    qs = em.Event.objects.filter(request_id=1)
+    sql, _params = qs.query.get_compiler("default").as_sql()
+    assert "request_id" in sql
+    assert "deleted_at" not in sql
