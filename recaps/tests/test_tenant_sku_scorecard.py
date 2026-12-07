@@ -1091,3 +1091,133 @@ class TestTenantSkuScorecard(AmbassadorsGraphQLTestCase):
         item2 = res2.data["tenantSkuScorecard"]["items"][0]
         assert item2["themesSource"] == "ai"
         assert item2["feedbackThemes"][0]["label"] == "Crisp tropical flavor"
+
+    @pytest.mark.asyncio
+    async def test_multi_shape_and_confirmed_per_sku_sold_matching_and_ambiguity(self):
+        """Real template shapes (brand/size-stripped, suffix/dash, confirmed metric_mapping)
+        attribute cleanly while ambiguous variants stay in unattributedUnitsSold."""
+        from recaps import metric_mapping
+
+        def _seed():
+            wf = self._retailer("Whole Foods")
+            peach = event_models.Product.objects.create(
+                name="Scorecard Beverage Peach 12oz",
+                product_type=self.ptype,
+                tenant=self.tenant,
+                created_by=self.sys,
+            )
+            cherry_10 = event_models.Product.objects.create(
+                name="Scorecard Beverage Black Cherry 10mg 12oz",
+                product_type=self.ptype,
+                tenant=self.tenant,
+                created_by=self.sys,
+            )
+            cherry_25 = event_models.Product.objects.create(
+                name="Scorecard Beverage Black Cherry 25mg 12oz",
+                product_type=self.ptype,
+                tenant=self.tenant,
+                created_by=self.sys,
+            )
+
+            f_peach_dash = recap_models.CustomField.objects.create(
+                name="Cans sold - Peach",
+                custom_recap_template=self.template,
+                custom_field_type=self.num_field_type,
+                recap_section=self.section,
+                created_by=self.sys,
+            )
+            f_trop_suffix = recap_models.CustomField.objects.create(
+                name="Tropical Punch cans sold",
+                custom_recap_template=self.template,
+                custom_field_type=self.num_field_type,
+                recap_section=self.section,
+                created_by=self.sys,
+            )
+            f_cherry_ambig = recap_models.CustomField.objects.create(
+                name="Cans sold: Black Cherry",
+                custom_recap_template=self.template,
+                custom_field_type=self.num_field_type,
+                recap_section=self.section,
+                created_by=self.sys,
+            )
+            f_cherry_25 = recap_models.CustomField.objects.create(
+                name="Cans sold: Black Cherry 25mg",
+                custom_recap_template=self.template,
+                custom_field_type=self.num_field_type,
+                recap_section=self.section,
+                created_by=self.sys,
+            )
+            f_mango_confirmed = recap_models.CustomField.objects.create(
+                name="Mango Chill Retail Movement",
+                custom_recap_template=self.template,
+                custom_field_type=self.num_field_type,
+                recap_section=self.section,
+                created_by=self.sys,
+            )
+            recap_models.RecapFieldMetricMapping.objects.create(
+                custom_field=f_mango_confirmed,
+                metric=metric_mapping.UNITS_SOLD_SINGLE,
+                confirmed_by=self.sys,
+                confirmed_at=timezone.now(),
+            )
+
+            _ev1, rec1 = self._make_event_and_custom_recap(
+                retailer=wf, state=self.tx_state, day_offset=1
+            )
+            for prod, qty in (
+                (peach, 30),
+                (self.tropical, 25),
+                (cherry_10, 15),
+                (cherry_25, 15),
+                (self.mango, 20),
+            ):
+                recap_models.CustomRecapProductSample.objects.create(
+                    custom_recap=rec1, product=prod, quantity=qty, created_by=self.sys
+                )
+            self._add_cfv(rec1, f_peach_dash, "9")
+            self._add_cfv(rec1, f_trop_suffix, "7")
+            self._add_cfv(rec1, f_cherry_25, "4")
+            self._add_cfv(rec1, f_cherry_ambig, "6")
+            self._add_cfv(rec1, f_mango_confirmed, "5")
+
+            # Also verify a multi-SKU demo with ONLY a combined total goes to unattributedUnitsSold.
+            _ev2, rec2 = self._make_event_and_custom_recap(
+                retailer=wf, state=self.tx_state, day_offset=2
+            )
+            recap_models.CustomRecapProductSample.objects.create(
+                custom_recap=rec2, product=peach, quantity=20, created_by=self.sys
+            )
+            recap_models.CustomRecapProductSample.objects.create(
+                custom_recap=rec2, product=self.mango, quantity=20, created_by=self.sys
+            )
+            self._add_cfv(rec2, self.f_sold_total, "11")
+
+            return peach.id, cherry_10.id, cherry_25.id
+
+        peach_id, cherry_10_id, cherry_25_id = await sync_to_async(_seed)()
+
+        res = await self._execute_query_authenticated(
+            SKU_SCORECARD_QUERY,
+            {
+                "tenantId": str(self.tenant.id),
+                "startDate": self.start,
+                "endDate": self.end,
+                "limit": 200,
+            },
+            self.client_user,
+            self.endpoint,
+        )
+        assert res.errors is None, res.errors
+        sc = res.data["tenantSkuScorecard"]
+        by_id = {int(i["productId"]): i for i in sc["items"]}
+
+        assert by_id[peach_id]["unitsSold"] == 9
+        assert by_id[self.tropical.id]["unitsSold"] == 7
+        assert by_id[cherry_25_id]["unitsSold"] == 4
+        assert by_id[self.mango.id]["unitsSold"] == 5
+        # Ambiguous "Cans sold: Black Cherry" (6) was NOT guessed onto cherry_10.
+        assert by_id[cherry_10_id]["unitsSold"] == 0
+
+        # Total attributed = 9 + 7 + 4 + 5 = 25; unattributed = 6 (ambiguous) + 11 (combined recap) = 17.
+        assert sc["totalUnitsSold"] == 25
+        assert sc["unattributedUnitsSold"] == 17

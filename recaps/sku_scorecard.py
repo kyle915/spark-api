@@ -46,8 +46,6 @@ from recaps.catalog_hygiene import (
     is_placeholder_sku_name as _is_placeholder_sku_name,
 )
 from recaps.comment_insights import (
-    _SOLD_SKU_IREGEX,
-    _SOLD_SKU_LINE_RE,
     normalise,
     product_words,
 )
@@ -85,9 +83,15 @@ from recaps.tenant_overview import (
     _conversion_sample_base_from_fields,
     _inclusive_dates_to_window,
     _leading_int,
-    _sold_units_from_fields,
 )
-from recaps.types import _sold_unit_lines
+from recaps.types import (
+    _SOLD_EXCLUDE_RE,
+    _SOLD_ROLLUP_RE,
+    _is_clean_count,
+    _is_giveaway_name,
+    _parse_recap_int,
+    _sold_unit_lines,
+)
 from utils.ai_text import AiUnavailable, _small_model, generate_json
 from utils.gcs import extract_blob_name_from_url, public_url
 from utils.graphql.mixins import SparkGraphQLMixin, resolve_id_to_int
@@ -98,7 +102,7 @@ from utils.text_clip import clip_words
 logger = logging.getLogger(__name__)
 
 DEFAULT_LIMIT = 24
-MAX_LIMIT = 50
+MAX_LIMIT = 200
 MAX_TOP_RETAILERS = 5
 MAX_SAMPLE_QUOTES = 5
 MAX_AI_SKUS_PER_CALL = 6
@@ -180,6 +184,369 @@ def _format_sku_display_names(
         {pid: (product_by_id[pid].name or "") for pid in pids},
         tenant_name,
     )
+
+
+# ---------------------------------------------------------------------------
+# Per-SKU sold-line parsing & catalog matching
+# ---------------------------------------------------------------------------
+
+_SKU_SOLD_PREFIX_RE = re.compile(
+    r"^(?:how\s+many\s+|#\s*of\s+|number\s+of\s+|total\s+)?"
+    r"(?:(?:single|individual|\d+\s*-?)\s*)?"
+    r"(?:units?|cans?|packs?|bottles?|cases?|products?)?"
+    r"\s*(?:sold|purchased|bought)"
+    r"(?:\s+(?:today|at\s+event|during\s+event))?"
+    r"\s*[:\-–—]\s*(?P<sku>.+?)\s*\??$",
+    re.IGNORECASE,
+)
+
+_SKU_SOLD_SUFFIX_RE = re.compile(
+    r"^(?:how\s+many\s+|#\s*of\s+|number\s+of\s+)?"
+    r"(?P<sku>.+?)\s*"
+    r"(?:[:\-–—]\s*)?"
+    r"(?:(?:single|individual|\d+\s*-?)\s*)?"
+    r"\b(?:units?|cans?|packs?|bottles?|cases?)\s+"
+    r"(?:sold|purchased|bought)\b.*$",
+    re.IGNORECASE,
+)
+
+_SKU_BARE_SOLD_RE = re.compile(
+    r"^(?:how\s+many\s+|#\s*of\s+|number\s+of\s+)?"
+    r"(?P<sku>.+?)\s*(?:[:\-–—]\s*|\s+)"
+    r"(?:sold|purchased|bought)(?:\s+(?:today|total))?\s*\??$",
+    re.IGNORECASE,
+)
+
+_SKU_CONTAINER_PREFIX_RE = re.compile(
+    r"^(?:(?:single|individual|\d+\s*-?)\s*)?"
+    r"(?:units?|cans?|packs?|bottles?|cases?)"
+    r"\s*[:\-–—]\s*(?P<sku>.+?)\s*\??$",
+    re.IGNORECASE,
+)
+
+_SKU_CONTAINER_SUFFIX_RE = re.compile(
+    r"^(?P<sku>.+?)\s*(?:[:\-–—]\s*|\s+)"
+    r"(?:(?:single|individual|\d+\s*-?)\s*)?"
+    r"(?:cans?|packs?|bottles?|cases?)\s*\??$",
+    re.IGNORECASE,
+)
+
+_SOLD_LABEL_STOPWORDS = frozenset(
+    """
+    a an the and or of in on at to by for with from during today event demo
+    how many number total all overall combined net gross
+    unit units can cans pack packs pk bottle bottles case cases box boxes
+    product products item items single singles individual
+    sold sell sells sale sales bought buy purchase purchased purchases
+    qty quantity count movement moved
+    consumer consumers customer customers shopper shoppers people did were was
+    """.split()
+)
+
+_SIZE_OR_CONTAINER_TOKEN_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)?(?:oz|floz|ml|l|mg|mcg|g|kg|pk|pack|packs|ct|count)"
+    r"|\d+\s*pack|can|cans|bottle|bottles|pack|packs|pk|case|cases|single|singles|oz|fl|mg|ml)$",
+    re.IGNORECASE,
+)
+
+_PACK_HINT_RE = re.compile(
+    r"\b(?:\d+\s*-?\s*(?:pack|packs|pk)|packs?|cases?|multi-?pack|box(?:es)?)\b",
+    re.IGNORECASE,
+)
+_SINGLE_HINT_RE = re.compile(
+    r"\b(?:single(?:s)?|individual|cans?|bottles?|12oz|16oz|8oz|14oz)\b",
+    re.IGNORECASE,
+)
+
+_AMBIGUOUS_SKU = -1
+
+
+def _has_meaningful_sku_tokens(label: str) -> bool:
+    tokens = [t for t in normalise(label).split() if t not in _SOLD_LABEL_STOPWORDS]
+    return any(any(ch.isalpha() for ch in t) for t in tokens)
+
+
+def _extract_sold_sku_label(
+    field_name: str,
+    *,
+    is_confirmed_sold: bool = False,
+    from_sold_lines: bool = False,
+) -> str | None:
+    """Extract the SKU label from a per-SKU sold recap field name, or None.
+
+    Supports real template shapes:
+    - ``Units/Cans/Packs/Bottles/Cases sold: <SKU>`` and ``... - <SKU>``
+    - ``<SKU> units/cans/packs/bottles/cases sold`` (and ``<SKU> - Cans Sold``)
+    - ``<SKU> sold`` / ``<SKU> - Sold``
+    - ``<SKU> cans/packs`` (only when already accepted by ``_sold_unit_lines``)
+    - Staff-confirmed ``metric_mapping`` sold fields that name a SKU anywhere in
+      their label (e.g. ``"Peach Sales"`` or ``"Black Cherry 4pk Movement"``).
+    """
+    raw = " ".join((field_name or "").split())
+    if not raw:
+        return None
+    if not is_confirmed_sold:
+        if _SOLD_EXCLUDE_RE.search(raw) or _is_giveaway_name(raw):
+            return None
+
+    for pattern in (_SKU_SOLD_PREFIX_RE, _SKU_SOLD_SUFFIX_RE, _SKU_BARE_SOLD_RE):
+        m = pattern.match(raw)
+        if m:
+            candidate = (m.group("sku") or "").strip(" :-–—|()[]")
+            if candidate and _has_meaningful_sku_tokens(candidate):
+                return candidate
+            # Matched an aggregate phrasing like "Total cans sold" or
+            # "How many single cans did consumers purchase?" — not per-SKU.
+            if not is_confirmed_sold:
+                return None
+
+    if from_sold_lines and not _SOLD_ROLLUP_RE.search(raw):
+        for pattern in (_SKU_CONTAINER_PREFIX_RE, _SKU_CONTAINER_SUFFIX_RE):
+            m = pattern.match(raw)
+            if m:
+                candidate = (m.group("sku") or "").strip(" :-–—|()[]")
+                if candidate and _has_meaningful_sku_tokens(candidate):
+                    return candidate
+
+    if is_confirmed_sold and _has_meaningful_sku_tokens(raw):
+        return raw
+    return None
+
+
+def _strip_leading_tokens(tokens: list[str], drop_set: set[str]) -> list[str]:
+    idx = 0
+    while idx < len(tokens) and tokens[idx] in drop_set:
+        idx += 1
+    return tokens[idx:] if idx < len(tokens) else tokens
+
+
+_NUM_UNIT_JOIN_RE = re.compile(
+    r"\b(\d+(?:\.\d+)?)\s+(oz|floz|ml|l|mg|mcg|g|kg|pk|pack|packs|ct|count)\b",
+    re.IGNORECASE,
+)
+
+
+def _numeric_unit_tokens(norm_text: str) -> frozenset[str]:
+    joined = _NUM_UNIT_JOIN_RE.sub(
+        lambda m: f"{m.group(1)}{'pk' if m.group(2).lower().startswith('p') else m.group(2).lower()}",
+        norm_text,
+    )
+    out: set[str] = set()
+    for tok in joined.split():
+        if any(ch.isdigit() for ch in tok):
+            if tok.endswith("packs"):
+                tok = tok[:-5] + "pk"
+            elif tok.endswith("pack"):
+                tok = tok[:-4] + "pk"
+            out.add(tok)
+    return frozenset(out)
+
+
+def _strip_size_and_container_tokens(tokens: list[str]) -> list[str]:
+    out: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        # Skip "4 pack" / "6 pk" / "12 oz" pairs.
+        if (
+            tok.isdigit()
+            and i + 1 < len(tokens)
+            and tokens[i + 1] in {"pack", "packs", "pk", "oz", "fl", "mg", "ml", "ct", "count", "can", "cans"}
+        ):
+            i += 2
+            continue
+        if _SIZE_OR_CONTAINER_TOKEN_RE.match(tok):
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+_SKU_WORD_NOISE = _SOLD_LABEL_STOPWORDS | frozenset(
+    {"flavor", "flavour", "flavored", "flavoured", "variety", "sample", "samples"}
+)
+
+
+def _sku_distinctive_words(text: str, brand_tokens: set[str]) -> frozenset[str]:
+    """Distinctive alphabetic words for a SKU or sold-field label.
+
+    Unlike ``comment_insights.product_words`` (which drops ``"original"`` and
+    ``"classic"`` for free-text comments), this retains flagship flavor names
+    while stripping brand tokens, sizes, containers, and sold-field boilerplate.
+    """
+    tokens = [t for t in normalise(text).split() if t not in brand_tokens]
+    tokens = _strip_size_and_container_tokens(tokens)
+    return frozenset(
+        t
+        for t in tokens
+        if len(t) >= 3
+        and t not in _SKU_WORD_NOISE
+        and not any(ch.isdigit() for ch in t)
+    )
+
+
+class _SkuLabelMatcher:
+    """Matches extracted per-SKU sold labels against a tenant's Product catalog.
+
+    Tier precedence (first unambiguous match wins; ambiguous collisions return None):
+      1. Exact normalized full catalog name (and display-formatted name).
+      2. Brand-stripped short name (full or size/container-stripped when unique).
+      3. Unambiguous ``product_words`` match (exact word-set first, then maximal
+         specific subset), narrowed strictly by numeric/size or pack/single cues
+         only when that resolves to exactly one catalog SKU.
+    """
+
+    def __init__(self, products: list[Product], tenant_name: str) -> None:
+        self.tenant_name = tenant_name or ""
+        self.brand_tokens = set(normalise(self.tenant_name).split())
+        display_names = format_sku_name_map(
+            {p.id: (p.name or "") for p in products if p.name},
+            self.tenant_name,
+        )
+
+        self.exact_by_norm: dict[str, int] = {}
+        self.short_by_norm: dict[str, int] = {}
+        self.size_stripped_by_norm: dict[str, int] = {}
+        self.words_to_pids: dict[frozenset[str], list[int]] = {}
+        self.product_meta: dict[int, tuple[frozenset[str], frozenset[str], bool]] = {}
+
+        def _put_unique(table: dict[str, int], key: str, pid: int) -> None:
+            if not key:
+                return
+            existing = table.get(key)
+            if existing is None:
+                table[key] = pid
+            elif existing != pid:
+                table[key] = _AMBIGUOUS_SKU
+
+        for p in products:
+            if not p.name:
+                continue
+            full_norm = normalise(p.name)
+            if not full_norm:
+                continue
+            self.exact_by_norm.setdefault(full_norm, p.id)
+
+            disp_norm = normalise(display_names.get(p.id, ""))
+            if disp_norm and disp_norm != full_norm:
+                _put_unique(self.short_by_norm, disp_norm, p.id)
+
+            tokens = full_norm.split()
+            brand_stripped = _strip_leading_tokens(tokens, self.brand_tokens)
+            brand_stripped_str = " ".join(brand_stripped)
+            _put_unique(self.short_by_norm, brand_stripped_str, p.id)
+
+            # Also strip brand tokens appearing anywhere when meaningful words remain.
+            no_brand = [t for t in tokens if t not in self.brand_tokens]
+            if no_brand and no_brand != brand_stripped:
+                _put_unique(self.short_by_norm, " ".join(no_brand), p.id)
+
+            size_stripped = _strip_size_and_container_tokens(brand_stripped)
+            if size_stripped:
+                _put_unique(self.size_stripped_by_norm, " ".join(size_stripped), p.id)
+
+            p_words = _sku_distinctive_words(p.name, self.brand_tokens)
+            if p_words:
+                self.words_to_pids.setdefault(p_words, []).append(p.id)
+            num_tokens = _numeric_unit_tokens(full_norm)
+            is_pack = bool(_PACK_HINT_RE.search(p.name))
+            self.product_meta[p.id] = (p_words, num_tokens, is_pack)
+
+    def _disambiguate(
+        self, candidate_pids: list[int], sku_label: str, full_field_name: str
+    ) -> int | None:
+        if len(candidate_pids) == 1:
+            return candidate_pids[0]
+        if not candidate_pids:
+            return None
+
+        ctx = f"{sku_label} {full_field_name}".strip()
+        label_nums = _numeric_unit_tokens(normalise(sku_label))
+        ctx_nums = _numeric_unit_tokens(normalise(ctx))
+        nums = label_nums or ctx_nums
+
+        pool = list(candidate_pids)
+        if nums:
+            num_hits = [
+                pid for pid in pool if nums <= self.product_meta[pid][1]
+            ]
+            if len(num_hits) == 1:
+                return num_hits[0]
+            if num_hits:
+                pool = num_hits
+
+        wants_pack = bool(_PACK_HINT_RE.search(ctx))
+        wants_single = bool(_SINGLE_HINT_RE.search(ctx)) and not wants_pack
+        if wants_pack:
+            pack_hits = [pid for pid in pool if self.product_meta[pid][2]]
+            if len(pack_hits) == 1:
+                return pack_hits[0]
+        elif wants_single:
+            single_hits = [pid for pid in pool if not self.product_meta[pid][2]]
+            if len(single_hits) == 1:
+                return single_hits[0]
+
+        return None
+
+    def match(self, sku_label: str, *, full_field_name: str = "") -> int | None:
+        cand_norm = normalise(sku_label)
+        if not cand_norm:
+            return None
+
+        # Tier 1: Exact normalized full catalog name.
+        exact_pid = self.exact_by_norm.get(cand_norm)
+        if exact_pid is not None:
+            return exact_pid
+
+        # Tier 2: Brand-stripped & size-stripped unique short names.
+        cand_tokens = cand_norm.split()
+        cand_brand_stripped = _strip_leading_tokens(cand_tokens, self.brand_tokens)
+        cand_brand_str = " ".join(cand_brand_stripped)
+        for key in (cand_norm, cand_brand_str):
+            pid = self.short_by_norm.get(key)
+            if pid is not None and pid != _AMBIGUOUS_SKU:
+                return pid
+
+        cleaned_tokens = [
+            t for t in cand_brand_stripped if t not in _SOLD_LABEL_STOPWORDS
+        ]
+        cleaned_str = " ".join(cleaned_tokens)
+        if cleaned_str:
+            pid = self.exact_by_norm.get(cleaned_str)
+            if pid is not None:
+                return pid
+            pid = self.short_by_norm.get(cleaned_str)
+            if pid is not None and pid != _AMBIGUOUS_SKU:
+                return pid
+
+        size_stripped = _strip_size_and_container_tokens(cleaned_tokens or cand_brand_stripped)
+        size_stripped_str = " ".join(size_stripped)
+        if size_stripped_str:
+            pid = self.size_stripped_by_norm.get(size_stripped_str)
+            if pid is not None and pid != _AMBIGUOUS_SKU:
+                return pid
+
+        # Tier 3: Unambiguous distinctive-word match.
+        cand_words = _sku_distinctive_words(sku_label, self.brand_tokens)
+        if not cand_words:
+            return None
+
+        exact_word_hits = self.words_to_pids.get(cand_words)
+        if exact_word_hits:
+            return self._disambiguate(exact_word_hits, sku_label, full_field_name)
+
+        subset_hits: list[tuple[int, int]] = []  # (len(p_words), pid)
+        for p_words, pids in self.words_to_pids.items():
+            if p_words <= cand_words:
+                for pid in pids:
+                    subset_hits.append((len(p_words), pid))
+        if subset_hits:
+            max_len = max(wlen for wlen, _ in subset_hits)
+            best_pids = [pid for wlen, pid in subset_hits if wlen == max_len]
+            return self._disambiguate(best_pids, sku_label, full_field_name)
+
+        return None
 
 _SKU_THEMES_SCHEMA = {
     "type": "object",
@@ -652,7 +1019,6 @@ def _compute_scorecard_uncached(
         )
 
     product_by_id = {p.id: p for p in all_products}
-    catalog_by_norm = {normalise(p.name): p.id for p in all_products if p.name}
     target_product_ids = (
         {pid for pid in product_ids if pid in product_by_id}
         if product_ids is not None
@@ -662,6 +1028,12 @@ def _compute_scorecard_uncached(
             if not _is_placeholder_sku_name(p.name)
         }
     )
+    active_catalog = [
+        p
+        for p in all_products
+        if p.name and (not _is_placeholder_sku_name(p.name) or p.id in target_product_ids)
+    ]
+    sku_matcher = _SkuLabelMatcher(active_catalog, tenant_name)
     if not target_product_ids:
         return TenantSkuScorecard(
             items=[],
@@ -878,6 +1250,7 @@ def _compute_scorecard_uncached(
     # Custom recap field values: sold lines, audience/first-time, sample base, and comments.
     recap_sku_sold: dict[str, dict[int, int]] = {}
     recap_sold_total: dict[str, int] = {}
+    recap_unmatched_sold: dict[str, int] = {}
     recap_sample_base: dict[str, int] = {}
     recap_first_time: dict[str, tuple[int, int]] = {}  # (first_time, base)
     staged_custom_comments: list[tuple[int, str]] = []
@@ -891,10 +1264,7 @@ def _compute_scorecard_uncached(
         if confirmed:
             field_q |= Q(id__in=list(confirmed))
 
-        sold_sku_field_re = re.compile(_SOLD_SKU_IREGEX, re.IGNORECASE)
-
         kpi_tagged_by_fid: dict[int, str] = {}
-        sold_sku_name_by_fid: dict[int, str] = {}
         comment_fids: set[int] = set()
 
         for fid, fname in CustomField.objects.filter(field_q).values_list("id", "name"):
@@ -904,14 +1274,11 @@ def _compute_scorecard_uncached(
                 kpi_tagged_by_fid[fid_int] = metric_mapping.tag_name(
                     fname_str, fid_int, confirmed
                 )
-            if sold_sku_field_re.search(fname_str):
-                sold_sku_name_by_fid[fid_int] = fname_str
             if not _BA_NAME_FIELD_RE.search(fname_str) and is_comment_field(fname_str):
                 comment_fids.add(fid_int)
 
-        wanted_fids = set(kpi_tagged_by_fid) | set(sold_sku_name_by_fid) | comment_fids
+        wanted_fids = set(kpi_tagged_by_fid) | comment_fids
         kpi_pairs_by_recap: dict[int, list[tuple[str | None, str | None]]] = {}
-        sold_pairs_by_recap: dict[int, list[tuple[str | None, str | None]]] = {}
 
         if wanted_fids:
             # Avoid SQL `.order_by("id")` so PostgreSQL always uses B-tree index
@@ -930,29 +1297,88 @@ def _compute_scorecard_uncached(
                     kpi_pairs_by_recap.setdefault(rid_int, []).append(
                         (kpi_tagged_by_fid[fid_int], val)
                     )
-                if fid_int in sold_sku_name_by_fid:
-                    sold_pairs_by_recap.setdefault(rid_int, []).append(
-                        (sold_sku_name_by_fid[fid_int], val)
-                    )
                 if fid_int in comment_fids and val and val.strip():
                     staged_custom_comments.append((rid_int, val))
 
         for rid in custom_ids:
             rkey = f"C{rid}"
             pairs = kpi_pairs_by_recap.get(rid, [])
-            sold_val = _sold_units_from_fields(pairs)
+            sold_lines = _sold_unit_lines(pairs)
+            sold_val = sum(u for _, u in sold_lines) if sold_lines else None
             if sold_val is not None and sold_val > 0:
                 recap_sold_total[rkey] = int(sold_val)
 
-            # Per-SKU explicit "Units sold: <Product>" lines.
-            for fname, units in _sold_unit_lines(sold_pairs_by_recap.get(rid, [])):
-                if not _SOLD_SKU_LINE_RE.search(fname or ""):
+            # Match per-SKU sold lines across real template shapes (Units/Cans/
+            # Packs/Bottles/Cases sold: <SKU>, ... - <SKU>, <SKU> cans/packs
+            # sold, plus staff-confirmed metric_mapping sold fields naming a SKU).
+            unmatched_non_rollup = 0
+            for fname, units in sold_lines:
+                if units <= 0:
                     continue
-                suffix = normalise(fname.split(":", 1)[1])
-                matched_pid = catalog_by_norm.get(suffix)
-                if matched_pid is not None and units > 0:
+                fname_str = str(fname or "")
+                is_confirmed_sold = (
+                    metric_mapping.confirmed_metric_of(fname)
+                    in metric_mapping.SOLD_METRICS
+                )
+                sku_label = _extract_sold_sku_label(
+                    fname_str,
+                    is_confirmed_sold=is_confirmed_sold,
+                    from_sold_lines=True,
+                )
+                matched_pid = (
+                    sku_matcher.match(sku_label, full_field_name=fname_str)
+                    if sku_label
+                    else None
+                )
+                if matched_pid is not None:
                     smap = recap_sku_sold.setdefault(rkey, {})
                     smap[matched_pid] = smap.get(matched_pid, 0) + int(units)
+                elif not _SOLD_ROLLUP_RE.search(fname_str):
+                    unmatched_non_rollup += int(units)
+
+            # Fallback scan: if a recap had both a generic cans/packs field and
+            # explicit per-SKU Bottles/Cases/Units sold lines that _sold_unit_lines
+            # bypassed due to cans/packs precedence, extract those explicit lines too.
+            if rkey not in recap_sku_sold:
+                for fname, raw_val in pairs:
+                    if not fname:
+                        continue
+                    confirmed_metric = metric_mapping.confirmed_metric_of(fname)
+                    if (
+                        confirmed_metric is not None
+                        and confirmed_metric not in metric_mapping.SOLD_METRICS
+                    ):
+                        continue
+                    is_confirmed_sold = confirmed_metric in metric_mapping.SOLD_METRICS
+                    fname_str = str(fname)
+                    sku_label = _extract_sold_sku_label(
+                        fname_str,
+                        is_confirmed_sold=is_confirmed_sold,
+                        from_sold_lines=False,
+                    )
+                    if not sku_label:
+                        continue
+                    parsed_units = (
+                        _parse_recap_int(raw_val)
+                        if (not is_confirmed_sold or _is_clean_count(raw_val))
+                        else None
+                    )
+                    if parsed_units is None or parsed_units <= 0:
+                        continue
+                    matched_pid = sku_matcher.match(
+                        sku_label, full_field_name=fname_str
+                    )
+                    if matched_pid is not None:
+                        smap = recap_sku_sold.setdefault(rkey, {})
+                        smap[matched_pid] = smap.get(matched_pid, 0) + int(parsed_units)
+                if rkey in recap_sku_sold:
+                    prev_sold_total = recap_sold_total.get(rkey, 0)
+                    explicit_sum = sum(recap_sku_sold[rkey].values())
+                    recap_sold_total[rkey] = max(prev_sold_total, explicit_sum)
+                    unmatched_non_rollup = max(0, prev_sold_total - explicit_sum)
+
+            if rkey in recap_sku_sold and unmatched_non_rollup > 0:
+                recap_unmatched_sold[rkey] = unmatched_non_rollup
 
             base = _conversion_sample_base_from_fields(pairs)
             if base is None:
@@ -1262,8 +1688,9 @@ def _compute_scorecard_uncached(
     for rkey in recaps:
         explicit_map = recap_sku_sold.get(rkey)
         if explicit_map:
-            total_window_sold += sum(
-                qty for pid, qty in explicit_map.items() if pid in active_pid_set
+            total_window_sold += (
+                sum(qty for pid, qty in explicit_map.items() if pid in active_pid_set)
+                + recap_unmatched_sold.get(rkey, 0)
             )
         else:
             pids_here = recap_skus.get(rkey, set())
