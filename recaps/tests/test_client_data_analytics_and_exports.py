@@ -134,6 +134,8 @@ class TestSampleNextDefaultAndBiPortability:
             assert clients_may_see() is False
 
     def test_bi_feed_token_roundtrip_and_csv_formula_neutralization(self):
+        from unittest.mock import patch
+
         from recaps.data_portability import (
             mint_bi_feed_token,
             render_dataset_csv,
@@ -141,8 +143,9 @@ class TestSampleNextDefaultAndBiPortability:
         )
 
         tok = mint_bi_feed_token(42)
-        assert verify_bi_feed_token(tok) == 42
-        assert verify_bi_feed_token(tok + "tampered") is None
+        with patch("recaps.data_portability._bi_feed_revoked_before_ts", return_value=0.0):
+            assert verify_bi_feed_token(tok) == 42
+            assert verify_bi_feed_token(tok + "tampered") is None
 
         csv_out = render_dataset_csv(
             ["Store", "Note"],
