@@ -946,7 +946,11 @@ def public_checkin_plan_gigs(request: HttpRequest, code: str) -> HttpResponse:
     if _over_limit("plan-gigs-ip", _client_ip(request), limit=60, window=300):
         return _rate_limited()
     kind, target = checkin_web.resolve_checkin_target(code)
-    if kind != "tenant" or checkin_web.is_third_party_code(code, target):
+    if (
+        kind != "tenant"
+        or checkin_web.is_third_party_code(code, target)
+        or checkin_web.is_unbranded_photos_only_checkin(target)
+    ):
         return JsonResponse({"gigs": []})
     data = _body(request)
     on_date = _parse_iso_date(_str_field(data, "eventDate"))
@@ -2217,10 +2221,13 @@ def _submit_recap_and_respond(
         field_values=field_values, files=files,
         total_engagements=total_engagements,
     )
+    photos_only = checkin_web.is_unbranded_photos_only_checkin(
+        getattr(event, "tenant", None)
+    )
     return JsonResponse(
         {
             "success": True,
-            "message": "Recap submitted. Thanks!",
+            "message": "Photos saved. Thanks!" if photos_only else "Recap submitted. Thanks!",
             "pendingReview": not bool(getattr(ambassador, "is_active", False)),
         }
     )

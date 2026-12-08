@@ -3194,7 +3194,6 @@ class BookAmbassadorOnEventView(View):
         if deny is not None:
             return deny
 
-        from django.utils import timezone
         from events.models import Event
         from jobs.models import Job
         from ambassadors.models import Ambassador, AmbassadorEvent
@@ -7241,10 +7240,9 @@ class SetupKalshiCheckinView(View):
     """GET/POST `/internal/cron/setup-kalshi-checkin`.
 
     Creates the Kalshi tenant if missing (createTenant-style seeds), seeds
-    the Event Activation recap template ("Kalshi · Event Activation Recap")
-    mirroring Breakaway Hiyo with Kalshi field renames, mints the standing
-    ``KA-`` check-in code, pins Event Activation, and labels Activation
-    Photos (photo + video).
+    the 0-field photo-only template ("Shift Photos") so the public check-in
+    link is strictly unbranded clock in/out + photo upload, keeps the standing
+    ``KA-`` check-in code untouched, and pins Event Activation.
 
     Idempotent: get_or_create for the template, and an existing checkin_code
     is left alone (rotating it breaks every copy already shared). Recaps stay
@@ -10754,8 +10752,6 @@ class BackfillEventStateView(View):
             return deny
 
         from collections import Counter
-
-        from django.utils import timezone as djtz
 
         from events.models import Event, State
         from events.routing import extract_state_code

@@ -1,18 +1,17 @@
-"""Set up Kalshi: tenant + Event Activation recap + standing check-in.
+"""Set up Kalshi standing check-in: unbranded clock in/out + photo upload only.
 
-Mirrors the Breakaway Hiyo festival recap (HIYO_SPEC) structure, re-branded
-for Kalshi (slug: kalshi):
-- Template: "Kalshi · Event Activation Recap"
-- Sections: Event Details, Sampling Counts, Feedback
-- Metrics: Event Location, Total Tables Distributed, estimated foot traffic /
-  impressions, key highlight, consumer comments, brand awareness percent
-  ("What percent of consumer had heard of or tried Kalshi before?")
-- Photo bucket: Activation Photos (library + camera; photo and video)
-- Standing walk-up check-in code: durable KA-XXXXXX link pinned to Event
-  Activation only.
-
-Recaps stay human-reviewed (approved=False until admin approve).
-Idempotent: an existing checkin_code is never rotated.
+Configures the standing check-in link (``KA-FE8ZXR``) for ``kalshi`` so BAs see
+zero Kalshi branding/logo and zero recap questions:
+- Template: ``"Shift Photos"`` (0 custom fields, ``product_samples=False``,
+  ``sales_performance=False``)
+- Photo bucket: ``"Photos"`` (library + camera; photo and video)
+- Standing walk-up check-in code: durable ``KA-XXXXXX`` link pinned to Event
+  Activation only (never rotated once set).
+- Retires any legacy ``"Kalshi · Event Activation Recap"`` template safely:
+  unused fields/templates are removed, while any template with historical
+  ``CustomRecap`` / ``CustomFieldValue`` rows is moved onto a non-default
+  ``"Archived Event Activation Recap"`` event type so historical answers stay
+  intact in Spark Admin.
 
 DRY-RUN by default. Run via ``/internal/cron/setup-kalshi-checkin`` (or
 the "Setup Kalshi check-in" GitHub Action) against prod.
@@ -34,62 +33,21 @@ from recaps.management.commands.setup_total_wireless_checkin import (
 
 TENANT_NAME = "Kalshi"
 TENANT_SLUG = "kalshi"
-TEMPLATE_NAME = "Kalshi · Event Activation Recap"
+TEMPLATE_NAME = "Shift Photos"
+ARCHIVED_PROGRAM_NAME = "Archived Event Activation Recap"
 CODE_PREFIX = "KA-"
 PROGRAM_NAME = "Event Activation"
 
-# Breakaway Hiyo festival form with Kalshi field renames — no Hiyo / White
-# Claw / Jimmy Johns / Surge copy on this path.
-SPEC: list[tuple[str, list[tuple[str, str, bool, list[str]]]]] = [
-    (
-        "Event Details",
-        [
-            ("Event Location", "text", True, []),
-        ],
-    ),
-    (
-        "Sampling Counts",
-        [
-            ("Total Tables Distributed", "number", True, []),
-            ("Estimated foot traffic / impressions", "number", True, []),
-        ],
-    ),
-    (
-        "Feedback",
-        [
-            (
-                "Key highlight (1–2 sentences) / What worked well & What didn't?",
-                "longtext",
-                True,
-                [],
-            ),
-            (
-                "What were some consumer comments that you heard?",
-                "longtext",
-                True,
-                [],
-            ),
-            (
-                "What percent of consumer had heard of or tried Kalshi before?",
-                "text",
-                True,
-                [],
-            ),
-        ],
-    ),
-]
+# Zero custom fields — the public KA- link is strictly clock in/out + photos.
+SPEC: list[tuple[str, list[tuple[str, str, bool, list[str]]]]] = []
 
-SECTION_ORDER = {
-    "Event Details": 0,
-    "Sampling Counts": 1,
-    "Feedback": 2,
-}
+SECTION_ORDER: dict[str, int] = {}
 
 PHOTO_BUCKETS: list[dict] = [
     {
-        "name": "Activation Photos",
+        "name": "Photos",
         "accept": "image/*,video/*",
-        "helper": "Photos and videos — library or camera",
+        "helper": "Take a photo or choose from your library",
     },
 ]
 
@@ -210,6 +168,7 @@ class Command(BaseCommand):
             )
 
         self._photo_buckets(tenant, creator, apply)
+        self._clear_extra_checkin_chrome(tenant, apply)
         self._pin_event_type(tenant, event_type, apply)
         self._fold_extra_templates(
             tenant, event_type, template_name, SPEC, creator, apply, ft_cache
@@ -550,6 +509,24 @@ class Command(BaseCommand):
                     field.save(update_fields=changed)
                     updated["fields"] += 1
 
+        # Prune any unused fields on the target template that are no longer in SPEC.
+        if apply and template is not None:
+            from recaps.models import CustomFieldValue
+
+            wanted_names = {fname for _, frows in spec for fname, _, _, _ in frows}
+            for existing_cf in CustomField.objects.filter(
+                custom_recap_template=template
+            ):
+                if existing_cf.name in wanted_names:
+                    continue
+                if not CustomFieldValue.objects.filter(
+                    custom_field=existing_cf
+                ).exists():
+                    existing_cf.delete()
+                    self.stdout.write(
+                        f"    - removed unused field {existing_cf.name!r}"
+                    )
+
         self.stdout.write("\n" + "=" * 68)
         if apply:
             self.stdout.write(
@@ -600,6 +577,40 @@ class Command(BaseCommand):
         tenant.checkin_photo_buckets = wanted
         tenant.save(update_fields=["checkin_photo_buckets"])
         self.stdout.write(self.style.SUCCESS("  checkin_photo_buckets set."))
+
+    def _clear_extra_checkin_chrome(self, tenant, apply: bool) -> None:
+        """Ensure resources, training URL, and timesheet_only stay off so the
+        public link only clocks in/out + accepts photos."""
+        updates: list[str] = []
+        if getattr(tenant, "checkin_timesheet_only", False):
+            if apply:
+                tenant.checkin_timesheet_only = False
+                updates.append("checkin_timesheet_only")
+            else:
+                self.stdout.write(
+                    self.style.WARNING("  DRY-RUN — would clear checkin_timesheet_only")
+                )
+        if getattr(tenant, "checkin_resources", None):
+            if apply:
+                tenant.checkin_resources = []
+                updates.append("checkin_resources")
+            else:
+                self.stdout.write(
+                    self.style.WARNING("  DRY-RUN — would clear checkin_resources")
+                )
+        if (getattr(tenant, "checkin_training_url", "") or "").strip():
+            if apply:
+                tenant.checkin_training_url = ""
+                updates.append("checkin_training_url")
+            else:
+                self.stdout.write(
+                    self.style.WARNING("  DRY-RUN — would clear checkin_training_url")
+                )
+        if apply and updates:
+            tenant.save(update_fields=updates)
+            self.stdout.write(
+                self.style.SUCCESS(f"  Cleared extra check-in chrome: {updates}")
+            )
 
     def _pin_event_type(self, tenant, event_type, apply: bool) -> None:
         if event_type is None or not getattr(event_type, "id", None):
@@ -653,38 +664,40 @@ class Command(BaseCommand):
         apply: bool,
         ft_cache: dict,
     ) -> None:
-        """Leave one named template on the event type so walk-up hits it.
+        """Leave ONLY ``keep_name`` on ``event_type`` so walk-up always resolves
+        to the 0-field photo template.
 
-        ``resolve_template_for_event`` does
-        ``filter(event_type_id=...).order_by("id").first()``. A leftover on
-        the same event type wins over the intended form if it has the lower
-        id. Unused leftovers (0 recaps) are deleted. Leftovers with recaps
-        keep their rows: drop the empty keeper, rename the leftover, and
-        upsert fields onto it.
+        Unused legacy templates (0 recaps and 0 field values) are deleted.
+        Legacy templates that already have filed recaps or field values are
+        moved onto a non-default ``ARCHIVED_PROGRAM_NAME`` event type so all
+        historical ``CustomRecap`` and ``CustomFieldValue`` rows remain intact
+        without winning ``filter(event_type_id=...).order_by("id").first()``.
         """
-        from recaps.models import CustomRecap, CustomRecapTemplate
+        from events.models import EventType
+        from recaps.models import (
+            CustomField,
+            CustomFieldValue,
+            CustomRecap,
+            CustomRecapTemplate,
+        )
 
         tpls = list(
             CustomRecapTemplate.objects.filter(
                 tenant_id=tenant.id, event_type=event_type
             ).order_by("id")
         )
-        keepers = [t for t in tpls if t.name == keep_name]
         extras = [t for t in tpls if t.name != keep_name]
         if not extras:
             return
 
         self.stdout.write(f"\nExtra templates on {event_type.name!r}:")
-        reupsert = False
+        archived_et = None
         for extra in extras:
-            n = CustomRecap.objects.filter(custom_recap_template=extra).count()
-            keeper = keepers[0] if keepers else None
-            n_keep = (
-                CustomRecap.objects.filter(custom_recap_template=keeper).count()
-                if keeper
-                else 0
-            )
-            if n == 0:
+            n_recaps = CustomRecap.objects.filter(custom_recap_template=extra).count()
+            has_values = CustomFieldValue.objects.filter(
+                custom_field__custom_recap_template=extra
+            ).exists()
+            if n_recaps == 0 and not has_values:
                 msg = f"    leftover {extra.name!r} (id {extra.id}, 0 recaps)"
                 if not apply:
                     self.stdout.write(self.style.WARNING(f"{msg} — would delete"))
@@ -692,36 +705,40 @@ class Command(BaseCommand):
                 self._delete_template(extra)
                 self.stdout.write(self.style.SUCCESS(f"{msg} — deleted"))
                 continue
-            if keeper and n_keep == 0:
-                msg = (
-                    f"    leftover {extra.name!r} (id {extra.id}, {n} recap(s)); "
-                    f"empty {keep_name!r} would lose walk-up (order_by id)"
-                )
-                if not apply:
-                    self.stdout.write(
-                        self.style.WARNING(
-                            f"{msg} — would drop empty {keep_name!r} and rename leftover"
-                        )
-                    )
-                    continue
-                self._delete_template(keeper)
-                extra.name = keep_name
-                extra.save(update_fields=["name"])
-                keepers = [extra]
-                reupsert = True
+
+            msg = (
+                f"    legacy {extra.name!r} (id {extra.id}, {n_recaps} recap(s)); "
+                f"archiving off {event_type.name!r} to preserve history"
+            )
+            if not apply:
                 self.stdout.write(
-                    self.style.SUCCESS(f"{msg} — renamed leftover to {keep_name!r}")
+                    self.style.WARNING(
+                        f"{msg} — would re-point to {ARCHIVED_PROGRAM_NAME!r}"
+                    )
                 )
                 continue
-            self.stdout.write(
-                self.style.WARNING(
-                    f"    leftover {extra.name!r} (id {extra.id}, {n} recap(s)) AND "
-                    f"{keep_name!r} also has recaps — left both"
+            for cf in CustomField.objects.filter(custom_recap_template=extra):
+                if not CustomFieldValue.objects.filter(custom_field=cf).exists():
+                    cf.delete()
+            if archived_et is None:
+                archived_et, _ = EventType.objects.get_or_create(
+                    tenant_id=tenant.id,
+                    name=ARCHIVED_PROGRAM_NAME,
+                    defaults={
+                        "slug": slugify(ARCHIVED_PROGRAM_NAME),
+                        "is_default": False,
+                        "created_by": creator,
+                    },
                 )
-            )
-        if apply and reupsert:
-            self._upsert_template(
-                tenant, keep_name, event_type, spec, creator, apply, ft_cache
+                if archived_et.is_default:
+                    archived_et.is_default = False
+                    archived_et.save(update_fields=["is_default"])
+            extra.event_type = archived_et
+            extra.save(update_fields=["event_type"])
+            self.stdout.write(
+                self.style.SUCCESS(
+                    f"{msg} — moved to {ARCHIVED_PROGRAM_NAME!r} (id {archived_et.id})"
+                )
             )
 
     def _location_mode(self, tenant, apply: bool) -> None:

@@ -31,7 +31,11 @@ STATUS_PAID = "paid"
 def shift_history_for(*, ambassador, tenant, days: int = 60, limit: int = 30) -> dict:
     """Recent shifts for ``ambassador`` within ``tenant`` (newest first)."""
     from ambassadors.attendance_hours import clock_facts, worked_hours
-    from ambassadors.checkin_web import event_calendar_date
+    from ambassadors.checkin_web import (
+        event_calendar_date,
+        is_unbranded_photos_only_checkin,
+        scrub_unbranded_checkin_text,
+    )
     from ambassadors.models import AmbassadorEvent
     from events.models import PayrollApproval
     from recaps.filed import has_filed_recap
@@ -94,10 +98,17 @@ def shift_history_for(*, ambassador, tenant, days: int = 60, limit: int = 30) ->
 
         if hours is not None and not on_clock:
             total += hours
+        raw_name = ev.name or ""
+        if is_unbranded_photos_only_checkin(tenant):
+            raw_name = (
+                scrub_unbranded_checkin_text(raw_name)
+                or scrub_unbranded_checkin_text(ev.address)
+                or "Shift"
+            )
         out.append(
             {
                 "eventDate": cal.isoformat() if cal else None,
-                "name": ev.name or "",
+                "name": raw_name,
                 "address": ev.address or "",
                 "clockInAt": f["first_in"].isoformat() if f.get("first_in") else None,
                 "clockOutAt": (

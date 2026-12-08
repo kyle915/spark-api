@@ -1,8 +1,8 @@
 name: Setup Kalshi check-in
 
-# Creates Kalshi tenant if missing, seeds Event Activation recap
-# ("Kalshi · Event Activation Recap"), labels Activation Photos (photo + video),
-# and mints the standing KA- check-in code.
+# Creates Kalshi tenant if missing, seeds the 0-field photo-only "Shift Photos"
+# template so the public KA- link is strictly unbranded clock in/out + pictures,
+# and keeps an existing KA- check-in code untouched.
 # Idempotent — never remints an existing code. Recaps stay human-reviewed.
 #
 # RUN apply=false FIRST AND READ THE LOG.

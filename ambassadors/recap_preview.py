@@ -146,7 +146,7 @@ def build_recap_preview(code: str, program_id=None) -> dict:
     if kind == "event":
         event = target
         tenant = getattr(event, "tenant", None)
-        if checkin_web.is_timesheet_only(tenant):
+        if checkin_web.is_timesheet_only(tenant) or checkin_web.is_unbranded_photos_only_checkin(tenant):
             raise PreviewUnavailable("timesheet_only", "This link has no recap to preview.")
         et = getattr(event, "event_type", None)
         tpl = checkin_web.resolve_template_for_event(event)
@@ -160,7 +160,10 @@ def build_recap_preview(code: str, program_id=None) -> dict:
         tenant = target
         agency = checkin_web.is_third_party_code(code, tenant)
         recap_only = checkin_web.is_recap_only_code(code, tenant)
-        if checkin_web.is_timesheet_only(tenant) and not recap_only:
+        if (
+            checkin_web.is_timesheet_only(tenant)
+            or checkin_web.is_unbranded_photos_only_checkin(tenant)
+        ) and not recap_only:
             raise PreviewUnavailable("timesheet_only", "This link has no recap to preview.")
         options, title = ([], "") if agency else checkin_web.checkin_program_picker(tenant)
         multi = len(options) > 1

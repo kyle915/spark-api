@@ -25,7 +25,6 @@ Cloud SQL connection the request-boundary signals never recycle.
 """
 from __future__ import annotations
 
-import concurrent.futures
 import hashlib
 import logging
 import re
@@ -45,7 +44,6 @@ from recaps.field_conditions import apply_conditions
 from recaps.photo_reuse import normalize_content_sha256
 from recaps.fresh_vintage import inject_roadshow_calcs
 from utils.deep_links import with_tenant
-from utils.outbound import block_if_suppressed
 
 logger = logging.getLogger(__name__)
 User = get_user_model()
@@ -85,6 +83,25 @@ def resolve_template_for_event(event):
     (non-activation) template) so the web check-in renders the SAME template
     as app + desktop."""
     from recaps.models import CustomRecap, CustomRecapTemplate
+
+    tenant = getattr(event, "tenant", None)
+    if tenant is None and getattr(event, "tenant_id", None):
+        from tenants.models import Tenant
+
+        tenant = Tenant.objects.filter(id=event.tenant_id).first()
+    if is_unbranded_photos_only_checkin(tenant) and getattr(event, "tenant_id", None):
+        tenant_qs = CustomRecapTemplate.objects.filter(tenant_id=event.tenant_id)
+        if getattr(event, "event_type_id", None):
+            photo_tpl = (
+                tenant_qs.filter(event_type_id=event.event_type_id)
+                .order_by("-id")
+                .first()
+            )
+            if photo_tpl is not None:
+                return photo_tpl
+        latest_tpl = tenant_qs.order_by("-id").first()
+        if latest_tpl is not None:
+            return latest_tpl
 
     if getattr(event, "custom_recap_template_id", None):
         return CustomRecapTemplate.objects.filter(
@@ -748,9 +765,16 @@ def open_shift_summary(*, ambassador, event) -> dict:
     """What the identify step shows before the BA taps Continue my shift."""
     clock = clock_state(ambassador_id=ambassador.id, event_id=event.id)
     cal = event_calendar_date(event)
+    raw_name = event.name or ""
+    if is_unbranded_photos_only_checkin(getattr(event, "tenant", None)):
+        raw_name = (
+            scrub_unbranded_checkin_text(raw_name)
+            or scrub_unbranded_checkin_text(event.address)
+            or "Shift"
+        )
     return {
         "eventDate": cal.isoformat() if cal else None,
-        "name": event.name or "",
+        "name": raw_name,
         "address": event.address or "",
         "clockInAt": clock.get("clockInAt"),
     }
@@ -1179,6 +1203,8 @@ def unfiled_shifts_for(*, ambassador, tenant, limit: int = 8) -> list[dict]:
     from recaps.filed import has_filed_recap
 
     if ambassador is None or tenant is None:
+        return []
+    if is_unbranded_photos_only_checkin(tenant):
         return []
 
     cutoff = dj_tz.now() - timedelta(days=90)
@@ -1759,6 +1785,14 @@ def submit_checkin_recap(
     from utils.gcs import extract_blob_name_from_url
 
     actor = ambassador.user
+    tenant_for_mode = getattr(event, "tenant", None)
+    if is_unbranded_photos_only_checkin(tenant_for_mode):
+        field_values = []
+        product_samples = []
+        product_sales = []
+        total_engagements = None
+        used_corpo_card = False
+        co_brands = None
     name = (event.name or "Recap").strip() or "Recap"
     if (store_name or "").strip():
         name = compose_store_recap_name(store_name, store_number)
@@ -2480,6 +2514,14 @@ def _brand_image_url(tenant) -> str | None:
 
 
 def _brand_payload(tenant) -> dict:
+    if is_unbranded_photos_only_checkin(tenant):
+        return {
+            "name": "",
+            "primaryColor": None,
+            "image": None,
+            "logoUrl": None,
+            "requestUrlName": None,
+        }
     image = _brand_image_url(tenant)
     slug = ""
     if tenant is not None:
@@ -2656,10 +2698,12 @@ def build_public_context(event, ambassador=None) -> dict:
         "locationMode": tenant_location_mode(tenant),
         # Time-sheet-only brand: the page is a clock and nothing else.
         "timesheetOnly": is_timesheet_only(tenant),
+        # Unbranded clock + photos-only link (e.g. KA-FE8ZXR): clock in/out + pictures only.
+        "photosOnly": is_unbranded_photos_only_checkin(tenant),
     }
     # Store Prep Kit: logistics + last shelf + SKUs + training for BA shift cards.
     # Soft-fail so an older front or a logistics miss never blanks the check-in.
-    if not payload["timesheetOnly"]:
+    if not payload["timesheetOnly"] and not payload["photosOnly"]:
         try:
             from recaps.store_prep_kit import build_store_prep_kit, prep_kit_is_empty
 
@@ -2670,7 +2714,7 @@ def build_public_context(event, ambassador=None) -> dict:
             logger.exception("storePrepKit failed event=%s", getattr(event, "id", None))
     if payload["timesheetOnly"]:
         strip_for_timesheet_only(payload)
-    if ambassador is not None and not payload["timesheetOnly"]:
+    if ambassador is not None and not payload["timesheetOnly"] and not payload["photosOnly"]:
         # The product-questions box only shows once the BA has identified.
         from ambassadors.product_qa import public_state
 
@@ -2683,19 +2727,19 @@ def build_public_context(event, ambassador=None) -> dict:
             )
         except Exception:  # noqa: BLE001 — readiness badge must never block check-in
             logger.exception("brandReadiness failed event=%s", getattr(event, "id", None))
-    if requires_store_identity(tenant, event) and not payload["timesheetOnly"]:
+    if requires_store_identity(tenant, event) and not payload["timesheetOnly"] and not payload["photosOnly"]:
         payload["storeIdentity"] = store_identity_prefill(event)
     # Which program this event is — so a BA who picked one can see the page
     # agreed with them before they start filling in a 15-field form.
     etype = getattr(event, "event_type", None)
-    if etype is not None:
+    if etype is not None and not payload["photosOnly"]:
         payload["event"]["eventType"] = {
             "id": str(etype.id),
             "name": etype.name or "",
         }
     # The link's programs, so a BA who picked the wrong one can switch
     # ("Wrong program? Change it"). Only on a brand that runs more than one.
-    if ambassador is not None and not payload["timesheetOnly"]:
+    if ambassador is not None and not payload["timesheetOnly"] and not payload["photosOnly"]:
         programs, program_title = checkin_program_picker(tenant)
         if len(programs) > 1:
             payload["eventTypes"] = programs
@@ -2740,6 +2784,8 @@ def build_public_context(event, ambassador=None) -> dict:
             payload["session"]["recapDraft"] = drafts["shift"]
         if drafts.get("additional"):
             payload["session"]["additionalRecapDraft"] = drafts["additional"]
+    if payload.get("photosOnly"):
+        strip_for_photos_only(payload)
     return payload
 
 
@@ -3141,6 +3187,9 @@ def recent_checkin_locations(tenant, limit: int = 30, account_limit: int = 500) 
     trading name so typing that name finds the row.
     """
     from events.models import Event, Retailer
+
+    if is_unbranded_photos_only_checkin(tenant):
+        return []
 
     seen: set = set()
     out: list = []
@@ -3942,9 +3991,12 @@ def build_tenant_context(
         if team
         else "",
         "timesheetOnly": timesheet,
+        "photosOnly": is_unbranded_photos_only_checkin(tenant) and not recap_only,
     }
     if timesheet:
         strip_for_timesheet_only(payload)
+    elif payload["photosOnly"]:
+        strip_for_photos_only(payload)
     return payload
 
 
@@ -4354,6 +4406,119 @@ def stop_mileage_leg(*, ambassador, event, coordinates) -> tuple[dict | None, st
 # See Tenant.checkin_location_mode. A static activation keys its event on the
 # store address the BA types; a roaming crew keys it on the MARKET they picked,
 # and the individual spots become SamplingStops.
+
+UNBRANDED_PHOTOS_ONLY_SLUGS = frozenset({"kalshi", "rjhq-kalshi"})
+UNBRANDED_PHOTOS_ONLY_CODES = frozenset({"KA-FE8ZXR"})
+_UNBRANDED_KALSHI_PAREN_RE = re.compile(r"\(\s*[^()]*kalshi[^()]*\)", re.IGNORECASE)
+_UNBRANDED_KALSHI_TOKEN_RE = re.compile(
+    r"[A-Za-z0-9_.-]*kalshi[A-Za-z0-9_.-]*", re.IGNORECASE
+)
+_UNBRANDED_SEP_TRIM_RE = re.compile(r"^[\s·\-–—:|,]+|[\s·\-–—:|,]+$")
+_UNBRANDED_MULTI_SEP_RE = re.compile(r"(?:\s*[·\-–—:|]\s*){2,}")
+
+
+def is_unbranded_photos_only_checkin(tenant) -> bool:
+    """True when this tenant's public check-in link must show zero brand
+    identity/logo and capture only clock in/out + photos (nothing else)."""
+    if tenant is None:
+        return False
+    slug = (getattr(tenant, "slug", None) or "").strip().lower()
+    req_slug = (getattr(tenant, "request_url_name", None) or "").strip().lower()
+    name = (getattr(tenant, "name", None) or "").strip().lower()
+    code = (getattr(tenant, "checkin_code", None) or "").strip().upper()
+    return (
+        slug in UNBRANDED_PHOTOS_ONLY_SLUGS
+        or req_slug in UNBRANDED_PHOTOS_ONLY_SLUGS
+        or name in UNBRANDED_PHOTOS_ONLY_SLUGS
+        or code in UNBRANDED_PHOTOS_ONLY_CODES
+    )
+
+
+def scrub_unbranded_checkin_text(text: str | None) -> str:
+    """Strip any mention of Kalshi (including parentheticals or slugs) from a
+    public check-in display string."""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    cleaned = _UNBRANDED_KALSHI_PAREN_RE.sub("", raw)
+    cleaned = _UNBRANDED_KALSHI_TOKEN_RE.sub("", cleaned)
+    cleaned = _UNBRANDED_MULTI_SEP_RE.sub(" - ", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    cleaned = _UNBRANDED_SEP_TRIM_RE.sub("", cleaned).strip()
+    return cleaned
+
+
+def strip_for_photos_only(payload: dict) -> dict:
+    """Scrub brand identity and recap-question chrome from a photos-only
+    check-in payload, keeping only clock in/out + photo upload metadata."""
+    payload["photosOnly"] = True
+    payload["timesheetOnly"] = False
+    payload["storeNameRequired"] = False
+    payload["brand"] = {
+        "name": "",
+        "primaryColor": None,
+        "image": None,
+        "logoUrl": None,
+        "requestUrlName": None,
+    }
+    payload["resources"] = []
+    payload["trainingUrl"] = ""
+    payload["coBrands"] = None
+    payload["locationMode"] = "address"
+    if "recentLocations" in payload:
+        payload["recentLocations"] = []
+    if "markets" in payload:
+        payload["markets"] = []
+    if "eventTypes" in payload:
+        payload["eventTypes"] = []
+    if "programPickerTitle" in payload:
+        payload["programPickerTitle"] = ""
+    if "unfiledShifts" in payload:
+        payload["unfiledShifts"] = []
+    if "sourceLabel" in payload:
+        payload["sourceLabel"] = ""
+    payload.pop("productQa", None)
+    payload.pop("storeIdentity", None)
+    payload.pop("storePrepKit", None)
+    payload.pop("brandReadiness", None)
+
+    ev = payload.get("event")
+    if isinstance(ev, dict):
+        cleaned_name = scrub_unbranded_checkin_text(ev.get("name"))
+        fallback_name = scrub_unbranded_checkin_text(ev.get("address")) or "Shift"
+        ev["name"] = cleaned_name or fallback_name
+        ev["storeManagerName"] = None
+        ev["storeManagerPhone"] = None
+        ev.pop("eventType", None)
+
+    tpl = payload.get("template")
+    if isinstance(tpl, dict):
+        payload["template"] = {
+            "id": str(tpl.get("id") or ""),
+            "name": "Photos",
+            "productSamples": False,
+            "productSales": False,
+            "sampleQtyLabel": "",
+            "sampleQtyTotalLabel": "",
+            "sections": [],
+            "products": [],
+            "coBrandSections": [],
+        }
+
+    buckets = payload.get("photoBuckets")
+    if isinstance(buckets, list) and buckets:
+        first = buckets[0] if isinstance(buckets[0], dict) else {}
+        payload["photoBuckets"] = [
+            {
+                "id": str(first.get("id") or ""),
+                "name": "Photos",
+                "helper": "Take a photo or choose from your library",
+                "min": 0,
+                "accept": str(first.get("accept") or "image/*,video/*"),
+            }
+        ]
+    return payload
+
 
 def is_timesheet_only(tenant) -> bool:
     """True when this brand's check-in is a plain time clock (no recap).

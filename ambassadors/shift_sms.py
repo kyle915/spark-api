@@ -293,16 +293,29 @@ def _clock(dt, zone: ZoneInfo) -> str:
 
 
 def message_for(*, kind: str, ambassador, event, url: str) -> str:
+    from ambassadors.checkin_web import (
+        is_unbranded_photos_only_checkin,
+        scrub_unbranded_checkin_text,
+    )
     from ambassadors.models import ShiftSms
 
     first = _first_name(ambassador)
-    brand = (getattr(getattr(event, "tenant", None), "name", "") or "your").strip()
+    tenant = getattr(event, "tenant", None)
+    unbranded_photos = is_unbranded_photos_only_checkin(tenant)
+    brand = "" if unbranded_photos else (getattr(tenant, "name", "") or "your").strip()
     venue = _venue(event)
+    if unbranded_photos:
+        venue = scrub_unbranded_checkin_text(venue) or "your location"
     if kind == ShiftSms.KIND_PRE_SHIFT:
         zone = _event_zone(event)
         start = getattr(event, "start_time", None)
         # Without a time zone the hour would be a guess, so don't print one.
         when = f"starts at {_clock(start, zone)}" if zone and start else "starts soon"
+        if unbranded_photos:
+            return (
+                f"Ignite: Hi {first}, your shift at {venue} {when}. "
+                f"Clock in, clock out, and add your photos here: {url} {_OPT_OUT}"
+            )
         training_bit = ""
         try:
             tenant_id = getattr(event, "tenant_id", None)
@@ -317,6 +330,11 @@ def message_for(*, kind: str, ambassador, event, url: str) -> str:
         return (
             f"Ignite: Hi {first}, your {brand} shift at {venue} {when}. "
             f"Clock in and out and file your recap here: {url}{training_bit} {_OPT_OUT}"
+        )
+    if unbranded_photos:
+        return (
+            f"Ignite: Hi {first}, thanks for working at {venue}. "
+            f"Add your shift photos here: {url} {_OPT_OUT}"
         )
     if kind == ShiftSms.KIND_RECAP_DUE:
         return (
@@ -443,6 +461,10 @@ def _recap_candidates(now):
         event = events.get(event_id)
         ambassador = ambassadors.get(ambassador_id)
         if event is None or ambassador is None:
+            continue
+        from ambassadors.checkin_web import is_unbranded_photos_only_checkin
+
+        if is_unbranded_photos_only_checkin(getattr(event, "tenant", None)):
             continue
         state = clock_state(ambassador_id=ambassador_id, event_id=event_id)
         if floor is not None:
