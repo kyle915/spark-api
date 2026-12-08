@@ -500,81 +500,103 @@ def _reading_cache_key(
     return f"checkin-receipt-read:{digest}"
 
 
-def _verdict_blob_key(event_id: int | None, blob_name: str) -> str:
+def _verdict_blob_key(scope: str, blob_name: str) -> str:
     clean = (blob_name or "").strip()
-    if not event_id or not clean:
+    if not scope or not clean:
         return ""
-    digest = hashlib.sha256(f"{event_id}|{clean}".encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(f"{scope}|{clean}".encode("utf-8")).hexdigest()
     return f"checkin-receipt-verdict:blob:{digest}"
 
 
-def _verdict_sha_key(event_id: int | None, sha256: str) -> str:
+def _verdict_sha_key(scope: str, sha256: str) -> str:
     clean = normalize_content_sha256(sha256)
-    if not event_id or not clean:
+    if not scope or not clean:
         return ""
-    return f"checkin-receipt-verdict:sha:{event_id}:{clean}"
+    return f"checkin-receipt-verdict:sha:{scope}:{clean}"
 
 
-def _scoped_checkin_blob(event, blob_name: str | None) -> str:
-    clean = (blob_name or "").strip()
+def _verdict_scopes(event_id: int | None, user_id: int | None = None) -> list[str]:
+    scopes: list[str] = []
+    if event_id:
+        scopes.append(f"e:{event_id}")
+    if user_id:
+        scopes.append(f"u:{user_id}")
+    return scopes
+
+
+def _scoped_receipt_blob(
+    event, blob_name: str | None, *, allow_any_recap_blob: bool = False
+) -> str:
+    clean = (blob_name or "").strip().lstrip("/")
+    if not clean or ".." in clean:
+        return ""
     event_uuid = getattr(event, "uuid", None)
-    if not clean or not event_uuid:
-        return ""
-    prefix = f"recap_files/checkin/{event_uuid}/"
-    return clean if clean.startswith(prefix) else ""
+    if event_uuid:
+        prefix = f"recap_files/checkin/{event_uuid}/"
+        if clean.startswith(prefix):
+            return clean
+    if allow_any_recap_blob and clean.startswith("recap_files/"):
+        return clean
+    return ""
 
 
 def record_receipt_count_verdict(
     *,
-    event_id: int | None,
+    event_id: int | None = None,
+    user_id: int | None = None,
     blob_name: str = "",
     sha256: str = "",
     receipt_count: int = 1,
 ) -> None:
     """Persist a 24-hour receipt-count verdict keyed by both blobName and SHA-256
     so draft reloads, rapid submits, and server-side submit validation stay in sync."""
-    if not event_id:
+    scopes = _verdict_scopes(event_id, user_id)
+    if not scopes:
         return
     try:
         count = max(1, min(int(receipt_count), 20))
     except (TypeError, ValueError):
         return
-    for key in (
-        _verdict_blob_key(event_id, blob_name),
-        _verdict_sha_key(event_id, sha256),
-    ):
-        if not key:
-            continue
-        try:
-            cache.set(key, count, timeout=VERDICT_CACHE_SECONDS)
-        except Exception:  # noqa: BLE001
-            pass
+    for scope in scopes:
+        for key in (
+            _verdict_blob_key(scope, blob_name),
+            _verdict_sha_key(scope, sha256),
+        ):
+            if not key:
+                continue
+            try:
+                cache.set(key, count, timeout=VERDICT_CACHE_SECONDS)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def lookup_receipt_count_verdict(
     *,
-    event_id: int | None,
+    event_id: int | None = None,
+    user_id: int | None = None,
     blob_name: str = "",
     sha256: str = "",
 ) -> int | None:
     """Return cached receipt count (>= 1) for this photo if known, else None.
-    When both blobName and SHA-256 are cached, the higher count wins so a
-    multi-receipt flag can never be shadowed."""
-    if not event_id:
+    When both blobName and SHA-256 (or event/user scopes) are cached, the higher
+    count wins so a multi-receipt flag can never be shadowed."""
+    scopes = _verdict_scopes(event_id, user_id)
+    if not scopes:
         return None
     found: int | None = None
-    for key in (
-        _verdict_blob_key(event_id, blob_name),
-        _verdict_sha_key(event_id, sha256),
-    ):
-        if not key:
-            continue
-        try:
-            val = cache.get(key)
-        except Exception:  # noqa: BLE001
-            val = None
-        if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
-            found = val if found is None else max(found, val)
+    for scope in scopes:
+        for key in (
+            _verdict_blob_key(scope, blob_name),
+            _verdict_sha_key(scope, sha256),
+        ):
+            if not key:
+                continue
+            try:
+                val = cache.get(key)
+            except Exception:  # noqa: BLE001
+                val = None
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
+                found = val if found is None else max(found, val)
     return found
 
 
@@ -667,10 +689,12 @@ def find_multiple_receipt_blobs(
     *,
     event,
     file_entries: list[dict],
+    user_id: int | None = None,
     budget_seconds: float = SUBMIT_RECEIPT_CHECK_BUDGET_SECONDS,
     max_uncached: int = SUBMIT_RECEIPT_CHECK_MAX_UNCACHED,
 ) -> list[str]:
-    """Server-side guard for ``public_checkin_recap``.
+    """Server-side guard for ``public_checkin_recap`` and logged-in
+    ``createCustomRecap`` / ``updateCustomRecap``.
 
     1. Checks the 24h verdict cache (blobName + SHA-256) for EVERY attached file
        in O(1) — catches flagged photos even after refresh, offline queue, or
@@ -681,7 +705,7 @@ def find_multiple_receipt_blobs(
        Fails open if GCS/AI/OCR are unreachable.
     """
     event_id = getattr(event, "id", None)
-    if not event_id or not file_entries:
+    if (not event_id and not user_id) or not file_entries:
         return []
 
     blocked: list[str] = []
@@ -695,7 +719,7 @@ def find_multiple_receipt_blobs(
         seen_blobs.add(blob_name)
         sha = normalize_content_sha256(entry.get("sha256") or "")
         verdict = lookup_receipt_count_verdict(
-            event_id=event_id, blob_name=blob_name, sha256=sha
+            event_id=event_id, user_id=user_id, blob_name=blob_name, sha256=sha
         )
         if verdict is not None:
             if verdict >= 2:
@@ -720,7 +744,7 @@ def find_multiple_receipt_blobs(
         # Re-check cache against true downloaded bytes SHA (catches a prior
         # /receipt-read that ran before blobName was sent).
         verdict = lookup_receipt_count_verdict(
-            event_id=event_id, blob_name=blob_name, sha256=blob_sha
+            event_id=event_id, user_id=user_id, blob_name=blob_name, sha256=blob_sha
         )
         if verdict is None:
             verdict = check_receipt_image_count(
@@ -731,6 +755,7 @@ def find_multiple_receipt_blobs(
             if verdict is not None:
                 record_receipt_count_verdict(
                     event_id=event_id,
+                    user_id=user_id,
                     blob_name=blob_name,
                     sha256=blob_sha,
                     receipt_count=verdict,
@@ -738,6 +763,7 @@ def find_multiple_receipt_blobs(
                 if client_sha and client_sha != blob_sha:
                     record_receipt_count_verdict(
                         event_id=event_id,
+                        user_id=user_id,
                         blob_name=blob_name,
                         sha256=client_sha,
                         receipt_count=verdict,
@@ -746,6 +772,7 @@ def find_multiple_receipt_blobs(
             # Bind the blobName key too so future retries hit immediately.
             record_receipt_count_verdict(
                 event_id=event_id,
+                user_id=user_id,
                 blob_name=blob_name,
                 sha256=blob_sha,
                 receipt_count=verdict,
@@ -1235,6 +1262,8 @@ def read_checkin_receipt(
     ambassador=None,
     client_sha256: str = "",
     blob_name: str = "",
+    allow_any_recap_blob: bool = False,
+    user_id: int | None = None,
     store_name: str = "",
     store_number: str = "",
 ) -> dict:
@@ -1245,7 +1274,9 @@ def read_checkin_receipt(
     """
     try:
         clean_client_sha = normalize_content_sha256(client_sha256)
-        scoped_blob = _scoped_checkin_blob(event, blob_name)
+        scoped_blob = _scoped_receipt_blob(
+            event, blob_name, allow_any_recap_blob=allow_any_recap_blob
+        )
         event_id = getattr(event, "id", None)
         if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
             dup = (
@@ -1285,6 +1316,7 @@ def read_checkin_receipt(
                 for sha in digests or {""}:
                     record_receipt_count_verdict(
                         event_id=event_id,
+                        user_id=user_id,
                         blob_name=scoped_blob,
                         sha256=sha,
                         receipt_count=1,
@@ -1300,6 +1332,7 @@ def read_checkin_receipt(
             for sha in digests or {""}:
                 record_receipt_count_verdict(
                     event_id=event_id,
+                    user_id=user_id,
                     blob_name=scoped_blob,
                     sha256=sha,
                     receipt_count=verdict_count,

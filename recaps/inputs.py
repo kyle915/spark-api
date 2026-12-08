@@ -846,3 +846,4 @@ class ReadReceiptPhotoInput(SparkGraphQLInput):
     content_type: str = "image/jpeg"
     event_id: strawberry.ID | None = None
     sha256: str | None = None
+    blob_name: str | None = None

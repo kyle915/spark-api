@@ -152,6 +152,62 @@ def _assert_ba_recap_has_receipt(custom_recap, event) -> None:
         raise GraphQLError(exc.message) from exc
 
 
+def _assert_ba_recap_no_multiple_receipts(
+    event,
+    file_inputs,
+    *,
+    user_id: int | None = None,
+) -> None:
+    """Logged-in BA parity with walk-up ``public_checkin_recap``: refuse any
+    receipt photo flagged in the 24h verdict cache (or detected by the fast
+    low-detail fallback check on GCS bytes) as showing 2+ paper receipts.
+
+    Runs BEFORE entering ``transaction.atomic()`` so any fallback GCS/vision
+    call never holds a DB lock. Staff callers never reach this.
+    """
+    if not file_inputs:
+        return
+    from ambassadors.checkin_receipt_ocr import find_multiple_receipt_blobs
+    from recaps.receipt_gate import RecapMultipleReceipts, is_receipt_category
+
+    tenant_id = getattr(event, "tenant_id", None)
+    entries: list[dict] = []
+    for file_input in file_inputs:
+        raw_url = getattr(file_input, "file", None)
+        blob_name = extract_blob_name_from_url(raw_url)
+        if not blob_name:
+            continue
+        raw_cat = getattr(file_input, "file_recap_category_id", None)
+        cat_str = str(raw_cat or "").strip()
+        is_receipt = cat_str == "2" or is_receipt_category(cat_str)
+        if not is_receipt and cat_str and cat_str != "1":
+            try:
+                resolved_cat = _resolve_file_recap_category(
+                    raw_cat, tenant_id=tenant_id
+                )
+                is_receipt = is_receipt_category(
+                    getattr(resolved_cat, "name", None)
+                )
+            except Exception:  # noqa: BLE001
+                is_receipt = False
+        entries.append(
+            {
+                "blob_name": blob_name,
+                "sha256": str(getattr(file_input, "sha256", "") or ""),
+                "is_receipt": is_receipt,
+            }
+        )
+    if not entries:
+        return
+    blocked = find_multiple_receipt_blobs(
+        event=event,
+        file_entries=entries,
+        user_id=user_id,
+    )
+    if blocked:
+        raise GraphQLError(RecapMultipleReceipts(blocked).message)
+
+
 def _stamp_recap_approval(recap: models.Recap | models.CustomRecap, *, approved: bool, actor) -> None:
     """Set approved flag and durable approval audit fields."""
     recap.approved = approved
@@ -1594,6 +1650,13 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         # Approval is NEVER set on create/update submit. All tenants stay
         # Needs review until approveCustomRecap / approveRecap (which also
         # fire client-approved notify). Ignore any `approved` input here.
+        if caller_ambassador is not None and self.input.files:
+            await sync_to_async(_assert_ba_recap_no_multiple_receipts)(
+                event,
+                self.input.files,
+                user_id=getattr(self.user, "id", None),
+            )
+
         @sync_to_async
         def create_custom_recap_transaction():
             with transaction.atomic():
@@ -2021,6 +2084,19 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
 
         # Approval is NEVER set on create/update submit — use
         # approveCustomRecap. Ignore any `approved` input on this path.
+        if editing_ambassador is not None and self.input.files is not None:
+            pending_update_files = (
+                (self.input.files.add or [])
+                if is_mobile_input
+                else list(self.input.files)
+            )
+            if pending_update_files:
+                await sync_to_async(_assert_ba_recap_no_multiple_receipts)(
+                    event,
+                    pending_update_files,
+                    user_id=getattr(self.user, "id", None),
+                )
+
         @sync_to_async
         def update_custom_recap_transaction():
             with transaction.atomic():
@@ -8754,6 +8830,9 @@ class RecapMutations:
                 event=event,
                 ambassador=ambassador,
                 client_sha256=(input.sha256 or "").strip(),
+                blob_name=(input.blob_name or "").strip(),
+                allow_any_recap_blob=True,
+                user_id=user_id,
             )
         except Exception:  # noqa: BLE001
             return _unavailable()

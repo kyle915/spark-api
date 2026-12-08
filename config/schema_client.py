@@ -44,6 +44,7 @@ from recaps.month_highlight import MonthHighlightQueries
 from recaps.store_profile import StoreProfileQueries
 from recaps.sku_scorecard import SkuScorecardQueries
 from recaps.cohort_analytics import CohortAnalyticsQueries
+from recaps.program_dashboard_insights import ProgramDashboardInsightsQueries
 from recaps.voice_intelligence import VoiceIntelligenceQueries
 from recaps.data_portability import DataPortabilityMutations, DataPortabilityQueries
 from receipts.schema import ReceiptQueryClient, ReceiptMutationsClient
@@ -115,6 +116,7 @@ QueryClients = merge_types(
         StoreProfileQueries,
         SkuScorecardQueries,
         CohortAnalyticsQueries,
+        ProgramDashboardInsightsQueries,
         VoiceIntelligenceQueries,
         DataPortabilityQueries,
         MonthHighlightQueries,

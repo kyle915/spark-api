@@ -7808,6 +7808,28 @@ input MoveCustomFieldToSectionInput {
   sectionId: ID!
 }
 
+type MsrpDispersionChainRow {
+  chain: String!
+  observations: Int!
+  shelfObservations: Int!
+  receiptObservations: Int!
+  minPrice: Float
+  medianPrice: Float
+  maxPrice: Float
+  avgPrice: Float
+  variancePct: Float
+  missingPriceTagCount: Int!
+  auditedShelfPhotos: Int!
+}
+
+type MsrpDispersionResult {
+  targetMsrp: Float
+  overallMedianPrice: Float
+  totalObservations: Int!
+  totalMissingPriceTags: Int!
+  chains: [MsrpDispersionChainRow!]!
+}
+
 type MultiBrandPortfolioView {
   canAccessPortfolio: Boolean!
   brandCount: Int!
@@ -9412,6 +9434,16 @@ type ProgramBriefView {
   brief: ProgramBrief
 }
 
+type ProgramDashboardInsightsResult {
+  startDate: String
+  endDate: String
+  msrpDispersion: MsrpDispersionResult!
+  funnel: TrialToSaleFunnel!
+  skuQuadrant: SkuQuadrantResult!
+  storeActionMatrix: StoreActionMatrixResult!
+  shelfBeforeAfter: [ShelfBeforeAfterStore!]!
+}
+
 type ProgramPacingType {
   completed: Int!
   scheduled: Int!
@@ -9703,6 +9735,7 @@ type Query {
   tenantSkuScorecard(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null, productIds: [ID!] = null, limit: Int = null): TenantSkuScorecard!
   tenantCohortMatrix(tenantId: ID!, startDate: String = null, endDate: String = null, groupBy: String! = "retailer", states: [String!] = null, chains: [String!] = null): CohortMatrixResult
   tenantRepeatVisitCurve(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): RepeatVisitCurveResult
+  tenantProgramDashboardInsights(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): ProgramDashboardInsightsResult
   tenantVoiceIntelligence(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): TenantVoiceIntelligence!
   clientSheetSyncConfig(tenantId: ID!): ClientSheetSyncConfig
   monthHighlight(tenantId: ID!, month: String!): MonthHighlight
@@ -10114,6 +10147,7 @@ input ReadReceiptPhotoInput {
   contentType: String! = "image/jpeg"
   eventId: ID = null
   sha256: String = null
+  blobName: String = null
 }
 
 type ReadReceiptPhotoResponse {
@@ -12293,6 +12327,24 @@ type ShelfAnswers {
   adjacentCompetitors: [String!]!
 }
 
+type ShelfBeforeAfterStore {
+  storeKey: String!
+  storeName: String!
+  chain: String!
+  state: String!
+  visitCount: Int!
+  firstDate: String!
+  latestDate: String!
+  firstFacings: Int
+  latestFacings: Int
+  facingsDelta: Int
+  beforePhotoUrl: String
+  afterPhotoUrl: String
+  beforePhotoDate: String
+  afterPhotoDate: String
+  timeline: [ShelfVisitSnapshot!]!
+}
+
 type ShelfCorrection {
   answers: ShelfAnswers!
   note: String!
@@ -12333,6 +12385,15 @@ type ShelfTrendPoint {
   priceTagRatePct: Float
   oosGaps: Int!
   avgPrice: String
+}
+
+type ShelfVisitSnapshot {
+  recapId: ID!
+  visitDate: String!
+  facings: Int
+  inStock: Boolean
+  price: Float
+  photoUrl: String
 }
 
 type ShelfVoiceBeforeAfterPair {
@@ -12553,6 +12614,23 @@ type SkuFeedbackTheme {
   sentiment: String!
   mentionCount: Int!
   quote: String
+}
+
+type SkuQuadrantItem {
+  productId: ID!
+  productName: String!
+  category: String!
+  demosCount: Int!
+  samplesCount: Int!
+  unitsSold: Int!
+  conversionPct: Float
+  quadrant: String!
+}
+
+type SkuQuadrantResult {
+  medianSamples: Float
+  medianConversionPct: Float
+  items: [SkuQuadrantItem!]!
 }
 
 type SkuRetailerPerformance {
@@ -13016,6 +13094,34 @@ type StoreActionItem {
   outcomeSummaryJson: String!
   historyLogJson: String!
   createdAt: String!
+}
+
+type StoreActionMatrixResult {
+  medianConversionPct: Float
+  totalStores: Int!
+  scaleCount: Int!
+  restockCount: Int!
+  fixPlacementCount: Int!
+  deprioritizeCount: Int!
+  rows: [StoreActionMatrixRow!]!
+}
+
+type StoreActionMatrixRow {
+  storeKey: String!
+  storeName: String!
+  chain: String!
+  state: String!
+  visitsCount: Int!
+  auditedVisits: Int!
+  consumersSampled: Int!
+  unitsSold: Int!
+  conversionPct: Float
+  inStockPct: Float
+  avgFacings: Float
+  oosCount: Int!
+  missingPriceTagCount: Int!
+  bucket: String!
+  reason: String!
 }
 
 type StoreBenchmark {
@@ -14082,6 +14188,18 @@ type TrainingStudioMutationResponse {
   message: String!
   studio: BrandTrainingStudioDto
   clientMutationId: ID
+}
+
+type TrialToSaleFunnel {
+  visitsCount: Int!
+  consumersSampled: Int!
+  samplesPoured: Int!
+  unitsSold: Int!
+  conversionPct: Float
+  samplesPerConsumer: Float
+  brandSpend: Float
+  costPerTrial: Float
+  costPerUnit: Float
 }
 
 input TriggerNoShowCascadeInput {
@@ -15169,11 +15287,11 @@ type UserType {
   isActive: Boolean!
   dateJoined: DateTime!
   status: UserStatusType!
+  lastName: String
+  email: String!
 
   """Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only."""
   username: String!
-  lastName: String
-  email: String!
   id: ID!
   firstName: String
   archived: Boolean!

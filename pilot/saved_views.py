@@ -73,6 +73,9 @@ def sanitize_saved_view_filters(raw: dict[str, Any] | None) -> dict[str, Any]:
         "month",
         "skuFilter",
         "datePreset",
+        "comparePrior",
+        "photos",
+        "lens",
     )
     out: dict[str, Any] = {}
     for k in allowed_keys:
