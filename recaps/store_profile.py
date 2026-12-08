@@ -152,6 +152,63 @@ class StoreRebateSummary:
 
 
 @strawberry.type
+class StoreBenchmark:
+    brand_avg_conversion: float | None = None
+    brand_avg_consumers: float | None = None
+    brand_avg_units_sold: float | None = None
+    chain_name: str = ""
+    chain_avg_conversion: float | None = None
+    chain_avg_consumers: float | None = None
+    chain_avg_units_sold: float | None = None
+    conversion_vs_brand_pp: float | None = None
+    conversion_vs_chain_pp: float | None = None
+
+
+@strawberry.type
+class StoreShelfCheckItem:
+    event_date: str
+    recap_uuid: str
+    product_on_shelf: str
+    price_tag_visible: str
+    out_of_stock_gap: str
+    facings: int | None = None
+    price: str | None = None
+
+
+@strawberry.type
+class StoreShelfAuditSummary:
+    audited_visits: int = 0
+    osa_rate_pct: float | None = None
+    price_tag_rate_pct: float | None = None
+    oos_gap_visits: int = 0
+    avg_facings: float | None = None
+    latest_price: str | None = None
+    target_msrp: str | None = None
+    price_drift_pct: float | None = None
+    recent_checks: list[StoreShelfCheckItem] = strawberry.field(default_factory=list)
+
+
+@strawberry.type
+class StorePosHaloWeek:
+    offset: int
+    label: str
+    avg_units: float
+    total_units: int
+    store_weeks: int
+    lift_pct: float | None = None
+
+
+@strawberry.type
+class StorePosHalo:
+    available: bool
+    note: str
+    baseline_avg_units: float | None = None
+    demo_week_lift_pct: float | None = None
+    post_demo_halo_pct: float | None = None
+    weeks: list[StorePosHaloWeek] = strawberry.field(default_factory=list)
+
+
+@strawberry.type
 class StoreProfile:
     store_key: str
     name: str
@@ -174,6 +231,10 @@ class StoreProfile:
     lat: float | None = None
     lng: float | None = None
     rebates: StoreRebateSummary | None = None
+    benchmark: StoreBenchmark | None = None
+    shelf_audit: StoreShelfAuditSummary | None = None
+    pos_halo: StorePosHalo | None = None
+    share_token: str = ""
 
 
 @strawberry.type
@@ -578,8 +639,10 @@ def _build_store_profile_uncached(
     recaps = _store_recaps(events)
     by_recap = {(r["kind"], r["id"]): r for r in recaps}
 
-    # The dashboards' rows, kept to this store's events.
-    facts = [f for f in recap_facts(tenant_id, None, None) if f["event_id"] in events]
+    # The dashboards' rows, kept to this store's events (also keep all_facts for
+    # store vs. brand/chain benchmarking with zero extra DB work).
+    all_facts = recap_facts(tenant_id, None, None)
+    facts = [f for f in all_facts if f["event_id"] in events]
     custom_ids = [f["id"] for f in facts if f["kind"] == "custom"]
     legacy_ids = [f["id"] for f in facts if f["kind"] == "legacy"]
 
@@ -755,6 +818,237 @@ def _build_store_profile_uncached(
         except Exception:  # noqa: BLE001
             rebate_summary = None
 
+    # Benchmark: this store vs brand average and same-banner chain average
+    benchmark: StoreBenchmark | None = None
+    try:
+        from events.retailer_aliases import accepted_alias_map
+        from recaps.catalog_hygiene import clean_store_display_name
+
+        if all_facts:
+            aliases_bm = accepted_alias_map(tenant_id)
+            store_chain = clean_store_display_name(
+                header["name"], aliases_bm, strip_store_number=True
+            )
+            b_cons = [f["consumers"] for f in all_facts if f["consumers"] is not None]
+            b_cnt = [f for f in all_facts if f["base"]]
+            b_units = sum(f["units"] or 0 for f in b_cnt)
+            b_base = sum(f["base"] for f in b_cnt)
+            brand_conv = _rate(b_units, b_base)
+            brand_avg_c = round(sum(b_cons) / len(b_cons), 1) if b_cons else None
+            brand_avg_u = round(b_units / len(b_cnt), 1) if b_cnt else None
+
+            chain_conv = None
+            chain_avg_c = None
+            chain_avg_u = None
+            if store_chain:
+                c_facts = [
+                    f
+                    for f in all_facts
+                    if clean_store_display_name(
+                        f.get("store") or f.get("title_place"),
+                        aliases_bm,
+                        strip_store_number=True,
+                    ).casefold()
+                    == store_chain.casefold()
+                ]
+                if len(c_facts) >= 2:
+                    c_cons = [f["consumers"] for f in c_facts if f["consumers"] is not None]
+                    c_cnt = [f for f in c_facts if f["base"]]
+                    c_units = sum(f["units"] or 0 for f in c_cnt)
+                    c_base = sum(f["base"] for f in c_cnt)
+                    chain_conv = _rate(c_units, c_base)
+                    chain_avg_c = round(sum(c_cons) / len(c_cons), 1) if c_cons else None
+                    chain_avg_u = round(c_units / len(c_cnt), 1) if c_cnt else None
+
+            st_conv = totals["conversion"]
+            benchmark = StoreBenchmark(
+                brand_avg_conversion=brand_conv,
+                brand_avg_consumers=brand_avg_c,
+                brand_avg_units_sold=brand_avg_u,
+                chain_name=store_chain or "",
+                chain_avg_conversion=chain_conv,
+                chain_avg_consumers=chain_avg_c,
+                chain_avg_units_sold=chain_avg_u,
+                conversion_vs_brand_pp=(
+                    round(st_conv - brand_conv, 1)
+                    if st_conv is not None and brand_conv is not None
+                    else None
+                ),
+                conversion_vs_chain_pp=(
+                    round(st_conv - chain_conv, 1)
+                    if st_conv is not None and chain_conv is not None
+                    else None
+                ),
+            )
+    except Exception:  # noqa: BLE001
+        benchmark = None
+
+    # Store-level Shelf Audit & MSRP drift history (client-safe, zero staff notes)
+    shelf_audit: StoreShelfAuditSummary | None = None
+    if custom_ids:
+        try:
+            from recaps.models import CustomRecapFile
+            from recaps.shelf_check import (
+                SHELF_CATEGORY_IREGEX,
+                YES,
+                _image_q,
+                effective_answers,
+                visit_answer,
+            )
+            from tenants.brand_kit import _format_msrp, effective_target_msrp
+            from tenants.models import Tenant
+
+            tenant_obj = Tenant.objects.filter(id=tenant_id).first()
+            msrp_dec = effective_target_msrp(tenant_obj) if tenant_obj is not None else None
+            target_msrp_str = _format_msrp(msrp_dec)
+            target_msrp_f = float(msrp_dec) if msrp_dec is not None and msrp_dec > 0 else None
+
+            by_recap_ans: dict[int, list[dict]] = {}
+            recap_files = (
+                CustomRecapFile.objects.filter(
+                    custom_recap_id__in=custom_ids,
+                    file_recap_category__name__iregex=SHELF_CATEGORY_IREGEX,
+                )
+                .filter(_image_q())
+                .select_related("shelf_reading", "shelf_correction")
+            )
+            for rf in recap_files:
+                ans = effective_answers(
+                    getattr(rf, "shelf_reading", None),
+                    getattr(rf, "shelf_correction", None),
+                )
+                if ans is not None:
+                    by_recap_ans.setdefault(rf.custom_recap_id, []).append(ans)
+
+            if by_recap_ans:
+                fact_by_cid = {
+                    int(f["id"]): f for f in facts if f["kind"] == "custom"
+                }
+                checks: list[StoreShelfCheckItem] = []
+                on_shelf_v = 0
+                tag_v = 0
+                oos_v = 0
+                facings_vals: list[int] = []
+                price_vals: list[tuple[date, float]] = []
+
+                ordered_cids = sorted(
+                    by_recap_ans.keys(),
+                    key=lambda cid: (
+                        fact_by_cid.get(cid, {}).get("day") or date.min,
+                        cid,
+                    ),
+                    reverse=True,
+                )
+                for cid in ordered_cids:
+                    known = by_recap_ans[cid]
+                    v_ans = visit_answer(known)
+                    if v_ans["product_on_shelf"] == YES:
+                        on_shelf_v += 1
+                    if v_ans["price_tag_visible"] == YES:
+                        tag_v += 1
+                    has_oos = any(a.get("out_of_stock_gap") == YES for a in known)
+                    if has_oos:
+                        oos_v += 1
+                    c_facings = [
+                        int(a["facings"]) for a in known if a.get("facings") is not None
+                    ]
+                    c_prices = [
+                        float(a["price"]) for a in known if a.get("price") is not None
+                    ]
+                    facings_vals.extend(c_facings)
+                    day_val = fact_by_cid.get(cid, {}).get("day") or date.min
+                    if c_prices:
+                        price_vals.append((day_val, c_prices[-1]))
+                    rec_meta = by_recap.get(("custom", cid))
+                    checks.append(
+                        StoreShelfCheckItem(
+                            event_date=day_val.isoformat() if day_val != date.min else "",
+                            recap_uuid=rec_meta["uuid"] if rec_meta else "",
+                            product_on_shelf=str(v_ans["product_on_shelf"]),
+                            price_tag_visible=str(v_ans["price_tag_visible"]),
+                            out_of_stock_gap="yes" if has_oos else "no",
+                            facings=c_facings[-1] if c_facings else None,
+                            price=f"{c_prices[-1]:.2f}" if c_prices else None,
+                        )
+                    )
+
+                audited_n = len(ordered_cids)
+                latest_p = price_vals[0][1] if price_vals else None
+                drift_pct = (
+                    round(((latest_p - target_msrp_f) / target_msrp_f) * 100.0, 1)
+                    if latest_p is not None and target_msrp_f and target_msrp_f > 0
+                    else None
+                )
+                shelf_audit = StoreShelfAuditSummary(
+                    audited_visits=audited_n,
+                    osa_rate_pct=round((on_shelf_v / audited_n) * 100.0, 1),
+                    price_tag_rate_pct=round((tag_v / audited_n) * 100.0, 1),
+                    oos_gap_visits=oos_v,
+                    avg_facings=(
+                        round(sum(facings_vals) / len(facings_vals), 1)
+                        if facings_vals
+                        else None
+                    ),
+                    latest_price=f"{latest_p:.2f}" if latest_p is not None else None,
+                    target_msrp=target_msrp_str,
+                    price_drift_pct=drift_pct,
+                    recent_checks=checks[:12],
+                )
+        except Exception:  # noqa: BLE001
+            shelf_audit = None
+
+    # Store-level live 2–4 week POS halo trajectory
+    pos_halo: StorePosHalo | None = None
+    try:
+        from brand_insights.pitch_qbr_data import build_pitch_pos_halo
+        from pilot.imports import brand_included_visits_queryset
+        from tenants.models import Tenant
+
+        t_obj = Tenant.objects.filter(id=tenant_id).first()
+        if t_obj is not None:
+            store_visits = list(
+                brand_included_visits_queryset(t_obj).filter(store_key=key)
+            )
+            if store_visits:
+                v_dates = [v.visit_date for v in store_visits if v.visit_date]
+                if v_dates:
+                    raw_halo = build_pitch_pos_halo(
+                        t_obj,
+                        visits=store_visits,
+                        period_start=min(v_dates),
+                        period_end=max(v_dates),
+                        scoped=True,
+                    )
+                    if raw_halo.get("available"):
+                        pos_halo = StorePosHalo(
+                            available=True,
+                            note=str(raw_halo.get("note") or ""),
+                            baseline_avg_units=raw_halo.get("baselineAvgUnits"),
+                            demo_week_lift_pct=raw_halo.get("demoWeekLiftPct"),
+                            post_demo_halo_pct=raw_halo.get("postDemoHaloPct"),
+                            weeks=[
+                                StorePosHaloWeek(
+                                    offset=int(w["offset"]),
+                                    label=str(w["label"]),
+                                    avg_units=float(w["avgUnits"]),
+                                    total_units=int(w["totalUnits"]),
+                                    store_weeks=int(w["storeWeeks"]),
+                                    lift_pct=w.get("liftPct"),
+                                )
+                                for w in (raw_halo.get("weeks") or [])
+                            ],
+                        )
+    except Exception:  # noqa: BLE001
+        pos_halo = None
+
+    from django.core import signing
+
+    share_token = signing.dumps(
+        {"t": int(tenant_id), "k": key},
+        salt="spark.store-dossier.v1",
+        compress=True,
+    )
+
     return StoreProfile(
         store_key=key,
         name=header["name"],
@@ -784,6 +1078,10 @@ def _build_store_profile_uncached(
         lat=store_lat,
         lng=store_lng,
         rebates=rebate_summary,
+        benchmark=benchmark,
+        shelf_audit=shelf_audit,
+        pos_halo=pos_halo,
+        share_token=share_token,
     )
 
 

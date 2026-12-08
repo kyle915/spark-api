@@ -704,6 +704,27 @@ class PosStoreWeekItem:
 
 
 @strawberry.type
+class PosHaloWeekItem:
+    offset: int
+    label: str
+    avg_units: float
+    total_units: int
+    store_weeks: int
+    lift_pct: float | None = None
+
+
+@strawberry.type
+class PosHaloSummary:
+    available: bool
+    note: str
+    baseline_avg_units: float | None = None
+    demo_week_lift_pct: float | None = None
+    post_demo_halo_pct: float | None = None
+    matched_stores: int = 0
+    weeks: list[PosHaloWeekItem] = strawberry.field(default_factory=list)
+
+
+@strawberry.type
 class RetailerPosDashboard:
     available: bool
     unavailable_message: str | None
@@ -730,6 +751,7 @@ class RetailerPosDashboard:
     plan_gated: bool = False
     plan_upgrade_message: str | None = None
     required_plan: str | None = None
+    halo: PosHaloSummary | None = None
 
 
 @strawberry.type
@@ -1849,11 +1871,20 @@ class PilotQueries:
         period_end: str | None = None,
         store_key: str | None = None,
         contribution_per_unit: str | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> RetailerPosDashboard:
         def _run():
+            from datetime import timedelta as _td
+            from django.utils import timezone as _tz
+            from brand_insights.pitch_qbr_data import build_pitch_pos_halo
+            from pilot.imports import brand_included_visits_queryset
             from recaps.report_cache import cached_tenant_report
+            from utils.graphql.territory import normalize_chains, normalize_states
 
             access = _access_for_info(info)
+            norm_states = sorted(normalize_states(states))
+            norm_chains = sorted(normalize_chains(chains), key=str.casefold)
             scope_key = (
                 f"prov:{access.provider.id}"
                 if access.is_provider_scoped and access.provider
@@ -1861,11 +1892,13 @@ class PilotQueries:
             )
 
             def _compute() -> RetailerPosDashboard:
+                p_start = _opt_date(period_start)
+                p_end = _opt_date(period_end)
                 try:
                     data = build_retailer_pos_measurement(
                         access,
-                        period_start=_opt_date(period_start),
-                        period_end=_opt_date(period_end),
+                        period_start=p_start,
+                        period_end=p_end,
                         store_key=store_key,
                         contribution_per_unit=_opt_dec(contribution_per_unit),
                     )
@@ -1896,6 +1929,7 @@ class PilotQueries:
                         plan_gated=True,
                         plan_upgrade_message=str(exc),
                         required_plan=exc.required_plan,
+                        halo=None,
                     )
                 imports = [
                     PosImportHistoryItem(
@@ -1936,6 +1970,78 @@ class PilotQueries:
                 ]
                 cov = data["coverage"]
                 tot = data["totals"]
+                store_weeks_raw = list(data["store_weeks"])
+
+                # Build scoped CanonicalVisit set for both optional territory
+                # filtering and the 2–4 week live POS halo trajectory.
+                eff_end = p_end or _tz.localdate()
+                eff_start = p_start or (eff_end - _td(days=180))
+                visits_qs = brand_included_visits_queryset(access.tenant).filter(
+                    visit_date__gte=eff_start,
+                    visit_date__lte=eff_end,
+                )
+                if store_key:
+                    visits_qs = visits_qs.filter(store_key=store_key)
+                if access.is_provider_scoped and access.provider_id:
+                    visits_qs = visits_qs.filter(primary_provider_id=access.provider_id)
+                scoped_visits = list(visits_qs)
+                if norm_states:
+                    st_set = {s.upper() for s in norm_states}
+                    scoped_visits = [
+                        v
+                        for v in scoped_visits
+                        if (v.state_code or "").strip().upper() in st_set
+                    ]
+                if norm_chains:
+                    ch_low = [c.casefold() for c in norm_chains]
+                    scoped_visits = [
+                        v
+                        for v in scoped_visits
+                        if any(
+                            ch in (v.chain_label or "").casefold()
+                            or ch in (v.store_label or "").casefold()
+                            for ch in ch_low
+                        )
+                    ]
+                if norm_states or norm_chains:
+                    allowed_skeys = {v.store_key for v in scoped_visits if v.store_key}
+                    store_weeks_raw = [
+                        sw
+                        for sw in store_weeks_raw
+                        if sw["store_key"] in allowed_skeys
+                    ]
+
+                halo_obj: PosHaloSummary | None = None
+                try:
+                    raw_halo = build_pitch_pos_halo(
+                        access.tenant,
+                        visits=scoped_visits,
+                        period_start=eff_start,
+                        period_end=eff_end,
+                        scoped=bool(store_key or norm_states or norm_chains),
+                    )
+                    halo_obj = PosHaloSummary(
+                        available=bool(raw_halo.get("available")),
+                        note=str(raw_halo.get("note") or ""),
+                        baseline_avg_units=raw_halo.get("baselineAvgUnits"),
+                        demo_week_lift_pct=raw_halo.get("demoWeekLiftPct"),
+                        post_demo_halo_pct=raw_halo.get("postDemoHaloPct"),
+                        matched_stores=int(raw_halo.get("matchedStores") or 0),
+                        weeks=[
+                            PosHaloWeekItem(
+                                offset=int(w["offset"]),
+                                label=str(w["label"]),
+                                avg_units=float(w["avgUnits"]),
+                                total_units=int(w["totalUnits"]),
+                                store_weeks=int(w["storeWeeks"]),
+                                lift_pct=w.get("liftPct"),
+                            )
+                            for w in (raw_halo.get("weeks") or [])
+                        ],
+                    )
+                except Exception:  # noqa: BLE001
+                    halo_obj = None
+
                 return RetailerPosDashboard(
                     available=data["available"],
                     unavailable_message=data["unavailable_message"],
@@ -1984,8 +2090,9 @@ class PilotQueries:
                                 sw["sku_cells"], default=str
                             ),
                         )
-                        for sw in data["store_weeks"]
+                        for sw in store_weeks_raw
                     ],
+                    halo=halo_obj,
                 )
 
             return cached_tenant_report(
@@ -1997,6 +2104,8 @@ class PilotQueries:
                     "e": period_end,
                     "sk": store_key,
                     "cpu": contribution_per_unit,
+                    "st": norm_states,
+                    "ch": norm_chains,
                     "bl": is_client_billing_launched(),
                 },
                 _compute,

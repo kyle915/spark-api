@@ -39,6 +39,8 @@ from recaps.list_search import ListSearchQueries
 from recaps.month_highlight import MonthHighlightQueries
 from recaps.store_profile import StoreProfileQueries
 from recaps.sku_scorecard import SkuScorecardQueries
+from recaps.cohort_analytics import CohortAnalyticsQueries
+from recaps.data_portability import DataPortabilityMutations, DataPortabilityQueries
 from receipts.schema import ReceiptQueryClient, ReceiptMutationsClient
 from billing.schema import BillingQueryClient, BillingMutationsClient
 from ambassadors.schema import AmbassadorQueryClient, AmbassadorMutationsClient
@@ -102,6 +104,8 @@ QueryClients = merge_types(
         ListSearchQueries,
         StoreProfileQueries,
         SkuScorecardQueries,
+        CohortAnalyticsQueries,
+        DataPortabilityQueries,
         MonthHighlightQueries,
         NotificationPreferenceQueries,
         RecapAiQueries,
@@ -166,6 +170,7 @@ MutationClients = merge_types(
         BestPhotoMutations,
         ClientRecapDraftMutations,
         ClientRecapDeckMutations,
+        DataPortabilityMutations,
         MutationClients,
         BrandKitMutations,
         ClientJobMutations,

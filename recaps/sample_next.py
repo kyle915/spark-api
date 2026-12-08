@@ -49,9 +49,10 @@ _KM_PER_MILE = 1.609344
 
 
 def clients_may_see() -> bool:
-    """Whether brand users get this list. Off: the owner has not decided.
-    Turning it on is this one setting (``SAMPLE_NEXT_FOR_CLIENTS = True``)."""
-    return bool(getattr(settings, "SAMPLE_NEXT_FOR_CLIENTS", False))
+    """Whether brand users get this list. Enabled by default so clients can
+    act on Next Best Door recommendations; can still be disabled via
+    ``SAMPLE_NEXT_FOR_CLIENTS = False``."""
+    return bool(getattr(settings, "SAMPLE_NEXT_FOR_CLIENTS", True))
 
 
 def _km(a, b) -> float:
@@ -272,14 +273,149 @@ def _neighbours(target: dict, rated: list[dict]) -> tuple[str, list[dict]]:
     return "", []
 
 
-def compute_sample_next(tenant_id: int, today: date) -> list[dict]:
+def _recent_oos_store_keys(tenant_id: int, index, today: date) -> set[str]:
+    """Store keys whose latest approved shelf reading within 45 days showed
+    product not found or an active out-of-stock gap."""
+    from recaps.models import CustomRecap, CustomRecapFile
+    from recaps.shelf_check import (
+        NO,
+        SHELF_CATEGORY_IREGEX,
+        YES,
+        _image_q,
+        effective_answers,
+        visit_answer,
+    )
+
+    since = today - timedelta(days=45)
+    recaps = list(
+        CustomRecap.objects.filter(
+            tenant_id=tenant_id,
+            approved=True,
+            archived_at__isnull=True,
+            event__date__gte=since,
+        )
+        .select_related("event")
+        .order_by("-event__date", "-id")
+        .values_list(
+            "id",
+            "event_id",
+            "event__request_id",
+            "event__retailer_id",
+            "event__request__retailer_id",
+            "event__address",
+            "event__coordinates",
+        )
+    )
+    if not recaps:
+        return set()
+    recap_ids = [r[0] for r in recaps]
+    by_recap: dict[int, list[dict]] = {}
+    for rf in (
+        CustomRecapFile.objects.filter(
+            custom_recap_id__in=recap_ids,
+            file_recap_category__name__iregex=SHELF_CATEGORY_IREGEX,
+        )
+        .filter(_image_q())
+        .select_related("shelf_reading", "shelf_correction")
+    ):
+        ans = effective_answers(
+            getattr(rf, "shelf_reading", None),
+            getattr(rf, "shelf_correction", None),
+        )
+        if ans is not None:
+            by_recap.setdefault(rf.custom_recap_id, []).append(ans)
+    if not by_recap:
+        return set()
+
+    seen_store: set[str] = set()
+    oos_stores: set[str] = set()
+    for rid, eid, req_id, ret_id, req_ret_id, address, coords in recaps:
+        known = by_recap.get(rid)
+        if not known:
+            continue
+        key = index.store_for_event(
+            tenant_id=tenant_id,
+            request_id=req_id,
+            retailer_id=ret_id or req_ret_id,
+            address=address,
+            coordinates=coords,
+            event_id=eid,
+        )
+        if not key or key in seen_store:
+            continue
+        seen_store.add(key)
+        visit = visit_answer(known)
+        if visit["product_on_shelf"] == NO or any(
+            a.get("out_of_stock_gap") == YES for a in known
+        ):
+            oos_stores.add(key)
+    return oos_stores
+
+
+def _positive_pos_lift_by_store(tenant_id: int, store_keys: set[str], today: date) -> dict[str, float]:
+    """Positive matched POS lift % per store over the last 180 days."""
+    if not store_keys:
+        return {}
+    try:
+        from pilot.models import RetailerSalesRow
+
+        since = today - timedelta(days=180)
+        agg: dict[str, list[float]] = {}
+        for sk, reg_u, base_u in (
+            RetailerSalesRow.objects.filter(
+                tenant_id=tenant_id,
+                sales_import__is_active_version=True,
+                match_status=RetailerSalesRow.MATCH_MATCHED,
+                store_key__in=list(store_keys),
+                week_start__gte=since,
+            )
+            .exclude(register_units__isnull=True)
+            .exclude(baseline_units__isnull=True)
+            .values_list("store_key", "register_units", "baseline_units")
+        ):
+            base_f = float(base_u or 0)
+            if base_f > 0:
+                entry = agg.setdefault(sk, [0.0, 0.0])
+                entry[0] += float(reg_u or 0)
+                entry[1] += base_f
+        out: dict[str, float] = {}
+        for sk, (reg_tot, base_tot) in agg.items():
+            if base_tot > 0 and reg_tot > base_tot:
+                out[sk] = round(((reg_tot - base_tot) / base_tot) * 100.0, 1)
+        return out
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def compute_sample_next(
+    tenant_id: int,
+    today: date,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+) -> list[dict]:
     """The ranked list. Each item: ``key``, ``kind``, ``name``, ``address``,
     ``market``, ``lat`` / ``lng`` (None when unknown), ``template`` (the
     reason) and ``facts`` (the lines the reason was built from)."""
     from events.account_stores import build_store_index
+    from utils.graphql.territory import normalize_chains, normalize_states
+
+    states_set = {s.upper() for s in normalize_states(states)}
+    chains_low = [c.casefold() for c in normalize_chains(chains)]
+
+    def _in_territory(store_dict: dict) -> bool:
+        if states_set and (store_dict.get("state") or "").upper() not in states_set:
+            return False
+        if chains_low:
+            hay = f"{store_dict.get('name') or ''} {store_dict.get('address') or ''}".casefold()
+            if not any(ch in hay for ch in chains_low):
+                return False
+        return True
 
     index = build_store_index(tenant_id)
     stores = _visited_stores(tenant_id, index, today)
+    oos_keys = _recent_oos_store_keys(tenant_id, index, today)
+    pos_lift_by_store = _positive_pos_lift_by_store(tenant_id, set(stores.keys()), today)
     with_results = [s for s in stores.values() if s["base"] > 0]
     total_recaps = sum(s["recaps"] for s in with_results)
     total_base = sum(s["base"] for s in with_results)
@@ -299,6 +435,8 @@ def compute_sample_next(tenant_id: int, today: date) -> list[dict]:
     items: list[dict] = []
 
     for target in _unvisited(tenant_id, index, stores):
+        if not _in_territory(target):
+            continue
         where, near = _neighbours(target, neighbours_pool) if average else ("", [])
         if near:
             base = sum(s["base"] for s in near)
@@ -329,6 +467,10 @@ def compute_sample_next(tenant_id: int, today: date) -> list[dict]:
             if place not in best_in_city or s["rate"] > best_in_city[place]["rate"]:
                 best_in_city[place] = s
         for s in rated:
+            if not _in_territory(s):
+                continue
+            if s["key"] in oos_keys:
+                continue
             if s["last"] is None or index.is_planned(s["key"]):
                 continue
             weeks = (today - s["last"]).days // 7
@@ -343,6 +485,9 @@ def compute_sample_next(tenant_id: int, today: date) -> list[dict]:
                     f"Converted at {pct(s['rate'])}% against a {pct(average)}% "
                     f"average, {ago}."
                 )
+            pos_lift = pos_lift_by_store.get(s["key"])
+            if pos_lift is not None and pos_lift > 0:
+                reason = f"{reason} +{pct(pos_lift)}% POS lift."
             facts = (
                 f"Store: {s['name']}.\n"
                 f"Its conversion rate: {pct(s['rate'])}% "
@@ -351,6 +496,11 @@ def compute_sample_next(tenant_id: int, today: date) -> list[dict]:
                 f"Brand average conversion rate: {pct(average)}%.\n"
                 f"Weeks since the last visit: {weeks}."
             )
+            if pos_lift is not None and pos_lift > 0:
+                facts += f"\nRecent matched POS lift: +{pct(pos_lift)}%."
+            score = s["rate"] / average * min(2.0, weeks / REVISIT_MIN_WEEKS)
+            if pos_lift is not None and pos_lift > 0:
+                score *= 1.15
             items.append(
                 {
                     "key": s["key"],
@@ -362,7 +512,7 @@ def compute_sample_next(tenant_id: int, today: date) -> list[dict]:
                     "kind": KIND_REVISIT,
                     "template": reason,
                     "facts": facts,
-                    "score": s["rate"] / average * min(2.0, weeks / REVISIT_MIN_WEEKS),
+                    "score": score,
                 }
             )
 

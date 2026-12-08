@@ -66,7 +66,10 @@ def _ambassador_name(amb: Ambassador | None) -> str:
 
 
 def _send_low_stock_alert(item: StorageStockItem) -> bool:
-    """Fail-open ops email whenever a stock item crosses into low stock."""
+    """Fail-open ops + brand-admin email whenever a stock item crosses into low stock.
+
+    Respects per-user ``NotificationPreference`` opt-out for ``low_stock_alerts``.
+    """
     now = timezone.now()
     if (
         item.last_low_stock_alert_at is not None
@@ -74,11 +77,53 @@ def _send_low_stock_alert(item: StorageStockItem) -> bool:
     ):
         return False
 
-    recipients = [
+    ops_recipients = [
         addr.strip()
         for addr in (getattr(settings, "CHECKIN_HOURS_NOTIFY_EMAILS", []) or [])
         if isinstance(addr, str) and "@" in addr
     ]
+    brand_recipients: list[str] = []
+    try:
+        from pilot.models import WorkspaceMembership
+        from tenants.models import parse_recipient_emails
+
+        for email in (
+            WorkspaceMembership.objects.filter(
+                tenant_id=item.tenant_id,
+                status=WorkspaceMembership.STATUS_ACTIVE,
+                workspace_role=WorkspaceMembership.ROLE_BRAND_ADMIN,
+            )
+            .values_list("user__email", flat=True)
+        ):
+            if email and "@" in str(email):
+                brand_recipients.append(str(email).strip())
+        recap_emails = parse_recipient_emails(
+            getattr(item.tenant, "recap_recipient_emails", "") or ""
+        )
+        brand_recipients.extend(recap_emails)
+    except Exception:  # noqa: BLE001
+        logger.debug("low stock brand recipient lookup skipped", exc_info=True)
+
+    # Deduplicate while preserving order
+    seen_low: set[str] = set()
+    recipients: list[str] = []
+    for addr in [*ops_recipients, *brand_recipients]:
+        low = addr.strip().lower()
+        if low and "@" in low and low not in seen_low:
+            seen_low.add(low)
+            recipients.append(addr.strip())
+
+    # Respect NotificationPreference opt-out for low_stock_alerts
+    if recipients:
+        try:
+            from utils.notification_prefs import _muted_lower_any_context
+
+            muted = _muted_lower_any_context("low_stock_alerts", recipients)
+            if muted:
+                recipients = [r for r in recipients if r.lower() not in muted]
+        except Exception:  # noqa: BLE001
+            pass
+
     if not recipients:
         return False
 
@@ -98,7 +143,7 @@ def _send_low_stock_alert(item: StorageStockItem) -> bool:
                 if item.storage_address
                 else ""
             )
-            + "<p>Log an inbound replenishment shipment in Spark Inventory before upcoming shifts run out of product.</p>"
+            + "<p>Log an inbound replenishment shipment in Spark Sample Stock before upcoming demos run out of product.</p>"
         )
 
         class _LowStockMailer(Mailer):
@@ -716,8 +761,104 @@ def decrement_stock_for_approved_recap(recap, *, is_custom: bool) -> int:
         return 0
 
 
+def compute_stock_runway(
+    tenant: Tenant,
+    stock_items: list[StorageStockItem],
+    *,
+    today: date | None = None,
+) -> dict[int, dict[str, Any]]:
+    """Estimate upcoming demo demand, weeks of supply, and projected runout date
+    for each stock item from upcoming scheduled events + historical burn rate."""
+    if not stock_items:
+        return {}
+    ref_today = today or timezone.localdate()
+    horizon_end = ref_today + timedelta(days=60)
+
+    # Upcoming events in next 60 days for this brand
+    upcoming_events = list(
+        Event.objects.filter(
+            tenant=tenant,
+            date__date__gte=ref_today,
+            date__date__lte=horizon_end,
+        )
+        .exclude(request__deleted_at__isnull=False)
+        .select_related("location", "state", "request")
+        .order_by("date")[:400]
+    )
+
+    # Historical average burn per demo per stock item (from recent recap_decrement movements)
+    burn_by_item: dict[int, list[int]] = {}
+    for sid, delta in (
+        InventoryMovement.objects.filter(
+            tenant=tenant,
+            stock_item_id__in=[s.id for s in stock_items],
+            movement_type=InventoryMovement.TYPE_RECAP_DECREMENT,
+            quantity_delta__lt=0,
+        )
+        .order_by("-created_at")
+        .values_list("stock_item_id", "quantity_delta")[:500]
+    ):
+        burn_by_item.setdefault(int(sid), []).append(abs(int(delta)))
+
+    # Map each upcoming event to matching market stock items
+    event_dates_by_item: dict[int, list[date]] = {s.id: [] for s in stock_items}
+    for ev in upcoming_events:
+        ev_dt = getattr(ev, "date", None)
+        ev_day = ev_dt.date() if hasattr(ev_dt, "date") else ev_dt
+        if not isinstance(ev_day, date):
+            continue
+        hint = (market_hint_for_event(ev) or "").strip().lower()
+        for item in stock_items:
+            mkt = (item.market or "").strip().lower()
+            if not mkt:
+                continue
+            city = mkt.split(",")[0].strip()
+            if hint and (mkt == hint or mkt in hint or hint in mkt or (len(city) >= 4 and city in hint)):
+                event_dates_by_item[item.id].append(ev_day)
+
+    runway: dict[int, dict[str, Any]] = {}
+    for item in stock_items:
+        ev_days = sorted(event_dates_by_item.get(item.id, []))
+        upcoming_count = len(ev_days)
+        hist = burn_by_item.get(item.id, [])
+        if hist:
+            per_demo = sum(hist) / len(hist)
+        elif item.unit_type == StorageStockItem.UNIT_CASES:
+            per_demo = 1.5
+        else:
+            per_demo = float(max(12, int(item.units_per_case or 12)))
+
+        est_needed = round(upcoming_count * per_demo, 1)
+        qty = max(0, int(item.quantity_on_hand))
+        weeks_of_supply: float | None = None
+        runout_date: str | None = None
+
+        if upcoming_count > 0 and per_demo > 0:
+            # Weekly burn rate over the 60-day (~8.57-week) horizon
+            weekly_burn = (upcoming_count * per_demo) / (60.0 / 7.0)
+            if weekly_burn > 0:
+                weeks_of_supply = round(qty / weekly_burn, 1)
+            # Walk scheduled event dates chronologically to find exact runout event
+            remaining = float(qty)
+            for d in ev_days:
+                remaining -= per_demo
+                if remaining <= 0:
+                    runout_date = d.isoformat()
+                    break
+            if runout_date is None and weeks_of_supply is not None and weeks_of_supply <= 26:
+                runout_date = (ref_today + timedelta(days=int(round(weeks_of_supply * 7)))).isoformat()
+
+        runway[item.id] = {
+            "upcoming_demos_in_market": upcoming_count,
+            "estimated_cases_needed": est_needed,
+            "estimated_weeks_of_supply": weeks_of_supply,
+            "projected_runout_date": runout_date,
+        }
+    return runway
+
+
 def build_inventory_workspace(tenant: Tenant) -> dict[str, Any]:
-    """Assemble stock items, recent movements, kits, and configured storage units."""
+    """Assemble stock items, recent movements, kits, runway forecasts, and storage units."""
     stock_items = list(
         StorageStockItem.objects.select_related("product")
         .filter(tenant=tenant)
@@ -734,6 +875,7 @@ def build_inventory_workspace(tenant: Tenant) -> dict[str, Any]:
         .order_by("-updated_at", "-id")
     )
     storage_units = tenant_storage_units(tenant)
+    runway_by_item = compute_stock_runway(tenant, stock_items)
 
     low_stock_count = sum(1 for s in stock_items if s.is_low_stock)
     total_cases_on_hand = sum(
@@ -751,6 +893,7 @@ def build_inventory_workspace(tenant: Tenant) -> dict[str, Any]:
     return {
         "tenant": tenant,
         "stock_items": stock_items,
+        "runway_by_item": runway_by_item,
         "movements": movements,
         "kits": kits,
         "storage_units": storage_units,

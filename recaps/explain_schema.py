@@ -295,11 +295,15 @@ class DashboardExplainQueries:
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def tenant_sample_next(
-        self, info: strawberry.Info, tenant_id: strawberry.ID
+        self,
+        info: strawberry.Info,
+        tenant_id: strawberry.ID,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> SampleNext | None:
-        """Stores to sample next, ranked, each with its reason. Ignite staff
-        only: anyone else gets None until ``SAMPLE_NEXT_FOR_CLIENTS`` is
-        turned on."""
+        """Stores to sample next, ranked, each with its reason. Enabled for
+        both Ignite staff and brand users by default (controlled by
+        ``SAMPLE_NEXT_FOR_CLIENTS``)."""
         from recaps.sample_next import clients_may_see
 
         target, staff = await _scope(info, tenant_id)
@@ -311,12 +315,23 @@ class DashboardExplainQueries:
         def _build():
             from recaps import explain_text
             from recaps.sample_next import compute_sample_next, draft_sample_next
+            from utils.graphql.territory import normalize_chains, normalize_states
 
-            items = compute_sample_next(target, _today())
+            norm_states = sorted(normalize_states(states))
+            norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+            items = compute_sample_next(
+                target,
+                _today(),
+                states=norm_states or None,
+                chains=norm_chains or None,
+            )
+            scope_key = "all"
+            if norm_states or norm_chains:
+                scope_key = f"s:{','.join(norm_states)}|c:{','.join(norm_chains)}"[:120]
             written = {
                 w.key: w.text
                 for w in explain_text.write(
-                    target, "sample_next", "all", draft_sample_next(items)
+                    target, "sample_next", scope_key, draft_sample_next(items)
                 )
             }
             return SampleNext(

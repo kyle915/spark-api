@@ -75,6 +75,7 @@ class BuyerPitchDeckSummary:
     last_viewed_at: str | None = None
     created_at: str
     created_by_email: str | None
+    deck_type: str = "qbr"
 
 
 @strawberry.type
@@ -116,6 +117,7 @@ def _deck_summary(deck) -> BuyerPitchDeckSummary:
         created_by_email=(
             deck.created_by.email if getattr(deck, "created_by", None) else None
         ),
+        deck_type=str((deck.snapshot_payload or {}).get("deckType") or "qbr"),
     )
 
 
@@ -254,12 +256,20 @@ class PitchDeckMutations:
         passcode: str | None = None,
         expires_in_days: int | None = None,
         pinned_photo_ids: list[str] | None = None,
+        slide_config_json: str | None = None,
+        deck_type: str | None = None,
     ) -> BuyerPitchDeckCreateResult:
         def _run():
+            import json as _json
             from brand_insights.pitch_decks import create_buyer_pitch_deck
 
             try:
                 access = _access_for_info(info, tenant_id=tenant_id)
+                slide_cfg = None
+                if slide_config_json and slide_config_json.strip():
+                    parsed = _json.loads(slide_config_json)
+                    if isinstance(parsed, dict):
+                        slide_cfg = parsed
                 deck = create_buyer_pitch_deck(
                     access,
                     title=title,
@@ -275,6 +285,53 @@ class PitchDeckMutations:
                     passcode=passcode,
                     expires_in_days=expires_in_days,
                     pinned_photo_ids=pinned_photo_ids,
+                    slide_config=slide_cfg,
+                    deck_type=deck_type or "qbr",
+                )
+                return BuyerPitchDeckCreateResult(ok=True, deck=_deck_summary(deck))
+            except PermissionError as exc:
+                return BuyerPitchDeckCreateResult(ok=False, error=str(exc))
+            except ValueError as exc:
+                return BuyerPitchDeckCreateResult(ok=False, error=str(exc))
+            except Exception as exc:  # noqa: BLE001
+                return BuyerPitchDeckCreateResult(ok=False, error=str(exc))
+
+        return await sync_to_async(_run, thread_sensitive=True)()
+
+    @strawberry.mutation(permission_classes=[StrictIsAuthenticated])
+    async def create_post_wave_followup_deck(
+        self,
+        info: strawberry.Info,
+        tenant_id: strawberry.ID | None = None,
+        request_id: strawberry.ID | None = None,
+        retailer_filter: str | None = None,
+        market_filter: str | None = None,
+        buyer_name: str | None = None,
+        include_costs: bool = False,
+        slide_config_json: str | None = None,
+    ) -> BuyerPitchDeckCreateResult:
+        """1-click Post-Wave Follow-Up Deck for a completed request or retailer wave."""
+        def _run():
+            import json as _json
+            from brand_insights.pitch_decks import create_post_wave_followup_deck
+            from utils.graphql.mixins import resolve_id_to_int
+
+            try:
+                access = _access_for_info(info, tenant_id=tenant_id)
+                req_int = resolve_id_to_int(request_id) if request_id else None
+                slide_cfg = None
+                if slide_config_json and slide_config_json.strip():
+                    parsed = _json.loads(slide_config_json)
+                    if isinstance(parsed, dict):
+                        slide_cfg = parsed
+                deck = create_post_wave_followup_deck(
+                    access,
+                    request_id=req_int,
+                    retailer_filter=retailer_filter or "",
+                    market_filter=market_filter or "",
+                    buyer_name=buyer_name or "",
+                    include_costs=bool(include_costs),
+                    slide_config=slide_cfg,
                 )
                 return BuyerPitchDeckCreateResult(ok=True, deck=_deck_summary(deck))
             except PermissionError as exc:

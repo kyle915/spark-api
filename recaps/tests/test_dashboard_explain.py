@@ -885,13 +885,13 @@ class TestDashboardExplain(AmbassadorsGraphQLTestCase):
     async def test_a_brand_user_gets_nothing_until_the_switch_is_on(self):
         await sync_to_async(self._seed_sample_next)()
         variables = {"tenantId": str(self.tenant.id)}
-        with patch(GENERATE) as generate:
+        with patch(GENERATE) as generate, override_settings(
+            SAMPLE_NEXT_FOR_CLIENTS=False
+        ):
             data = await self._run(SAMPLE_NEXT_Q, variables, self.client_user)
             assert data["tenantSampleNext"] is None
             generate.assert_not_called()
-        with patch(GENERATE, side_effect=AiUnavailable("off")), override_settings(
-            SAMPLE_NEXT_FOR_CLIENTS=True
-        ):
+        with patch(GENERATE, side_effect=AiUnavailable("off")):
             data = await self._run(SAMPLE_NEXT_Q, variables, self.client_user)
         assert len(data["tenantSampleNext"]["items"]) == 2
 

@@ -4589,6 +4589,23 @@ class EfficiencyRow:
     hours: float
     samples_per_hour: float | None
     units_per_hour: float | None
+    conversion_pct: float | None = None
+    avg_units_per_visit: float | None = None
+    avg_consumers_per_visit: float | None = None
+
+
+@strawberry.type
+class EfficiencyHeatmapCell:
+    weekday: str
+    daypart: str
+    recaps: int
+    sampled: int
+    sold: int
+    hours: float
+    units_per_hour: float | None = None
+    conversion_pct: float | None = None
+    avg_units_per_visit: float | None = None
+    avg_consumers_per_visit: float | None = None
 
 
 @strawberry.type
@@ -4604,6 +4621,8 @@ class FieldEfficiency:
     headline_source: str = "template"
     # Slices whose per-hour figure was held because the clock cannot support it.
     rates_held: int = 0
+    heatmap: list[EfficiencyHeatmapCell] = strawberry.field(default_factory=list)
+    retailers: list[str] = strawberry.field(default_factory=list)
 
 
 @strawberry.type
@@ -4825,6 +4844,10 @@ class ReportSubscriptionQueries:
             headline=str(data.get("headline") or ""),
             headline_source=str(data.get("headline_source") or "template"),
             rates_held=int(data.get("rates_held") or 0),
+            heatmap=[
+                EfficiencyHeatmapCell(**cell) for cell in (data.get("heatmap") or [])
+            ],
+            retailers=list(data.get("retailers") or []),
         )
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])

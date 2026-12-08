@@ -503,6 +503,7 @@ def _build_shelf_voice_hub_uncached(
     oos_gaps_count = 0
 
     store_buckets: dict[str, dict[str, Any]] = {}
+    weekly_buckets: dict[str, dict[str, Any]] = {}
     photo_count_by_store: Counter[str] = Counter(
         p["store_key"] or p["store_name"] for p in shelf_photos_out
     )
@@ -545,6 +546,32 @@ def _build_shelf_voice_hub_uncached(
         visit_prices = [
             float(a["price"]) for a in known if a.get("price") is not None
         ]
+
+        ev_date_str = meta.get("event_date") or ""
+        if ev_date_str:
+            try:
+                ev_day_obj = date.fromisoformat(ev_date_str[:10])
+                wk_iso = (ev_day_obj - timedelta(days=ev_day_obj.weekday())).isoformat()
+                wb = weekly_buckets.setdefault(
+                    wk_iso,
+                    {
+                        "audited": 0,
+                        "on_shelf": 0,
+                        "tag_visible": 0,
+                        "oos_gaps": 0,
+                        "prices": [],
+                    },
+                )
+                wb["audited"] += 1
+                if is_on_shelf:
+                    wb["on_shelf"] += 1
+                if is_tag_visible:
+                    wb["tag_visible"] += 1
+                if has_oos_gap:
+                    wb["oos_gaps"] += 1
+                wb["prices"].extend(visit_prices)
+            except ValueError:
+                pass
 
         nkey = meta["norm_key"]
         sb = store_buckets.setdefault(
@@ -880,6 +907,97 @@ def _build_shelf_voice_hub_uncached(
     except Exception:  # noqa: BLE001
         logger.exception("shelf_voice_hub: competitor market tally failed tenant=%s", tenant_id)
 
+    weekly_trend: list[dict[str, Any]] = []
+    for wk_iso, wb in sorted(weekly_buckets.items())[-16:]:
+        aud_n = wb["audited"]
+        weekly_trend.append(
+            {
+                "week_start": wk_iso,
+                "audited_visits": aud_n,
+                "osa_rate_pct": _round1((wb["on_shelf"] / aud_n) * 100.0) if aud_n else None,
+                "price_tag_rate_pct": _round1((wb["tag_visible"] / aud_n) * 100.0) if aud_n else None,
+                "oos_gaps": wb["oos_gaps"],
+                "avg_price": (
+                    _round2_str(sum(wb["prices"]) / len(wb["prices"]))
+                    if wb["prices"]
+                    else None
+                ),
+            }
+        )
+
+    # Prior-window OSA & price-tag compliance comparison
+    prior_osa_rate_pct: float | None = None
+    prior_price_tag_rate_pct: float | None = None
+    try:
+        prior_window = _inclusive_dates_to_window(prior_start, prior_end)
+        prior_qs = _approved_only(
+            _filter_event_window(
+                CustomRecap.objects.filter(tenant_id=tenant_id).filter(retail_recap_q()),
+                "event__",
+                prior_window,
+            ),
+            "",
+        ).filter(archived_at__isnull=True)
+        if st_q is not None:
+            prior_qs = prior_qs.filter(st_q)
+        if ch_q is not None:
+            prior_qs = prior_qs.filter(ch_q)
+        prior_rids = list(prior_qs.values_list("id", flat=True))
+        if prior_rids:
+            p_by_recap: dict[int, list[dict[str, Any]]] = {}
+            for rf in (
+                CustomRecapFile.objects.filter(
+                    custom_recap_id__in=prior_rids,
+                    file_recap_category__name__iregex=SHELF_CATEGORY_IREGEX,
+                )
+                .filter(_image_q())
+                .select_related("shelf_reading", "shelf_correction")
+            ):
+                ans = effective_answers(
+                    getattr(rf, "shelf_reading", None),
+                    getattr(rf, "shelf_correction", None),
+                )
+                if ans is not None:
+                    p_by_recap.setdefault(rf.custom_recap_id, []).append(ans)
+            if p_by_recap:
+                p_aud = len(p_by_recap)
+                p_osa = sum(
+                    1
+                    for known in p_by_recap.values()
+                    if visit_answer(known)["product_on_shelf"] == YES
+                )
+                p_tag = sum(
+                    1
+                    for known in p_by_recap.values()
+                    if visit_answer(known)["price_tag_visible"] == YES
+                )
+                prior_osa_rate_pct = _round1((p_osa / p_aud) * 100.0)
+                prior_price_tag_rate_pct = _round1((p_tag / p_aud) * 100.0)
+    except Exception:  # noqa: BLE001
+        prior_osa_rate_pct = None
+        prior_price_tag_rate_pct = None
+
+    cur_osa_pct = (
+        _round1((on_shelf_count / audited_visits) * 100.0)
+        if audited_visits
+        else None
+    )
+    cur_tag_pct = (
+        _round1((price_tag_visible_count / audited_visits) * 100.0)
+        if audited_visits
+        else None
+    )
+    osa_delta_pp = (
+        _round1(cur_osa_pct - prior_osa_rate_pct)
+        if cur_osa_pct is not None and prior_osa_rate_pct is not None
+        else None
+    )
+    price_tag_delta_pp = (
+        _round1(cur_tag_pct - prior_price_tag_rate_pct)
+        if cur_tag_pct is not None and prior_price_tag_rate_pct is not None
+        else None
+    )
+
     has_any = bool(
         audited_visits > 0
         or unread_visits > 0
@@ -896,18 +1014,10 @@ def _build_shelf_voice_hub_uncached(
         "on_shelf_count": on_shelf_count,
         "not_found_count": not_found_count,
         "unclear_count": unclear_count,
-        "osa_rate_pct": (
-            _round1((on_shelf_count / audited_visits) * 100.0)
-            if audited_visits
-            else None
-        ),
+        "osa_rate_pct": cur_osa_pct,
         "price_tag_visible_count": price_tag_visible_count,
         "missing_tag_count": missing_tag_count,
-        "price_tag_rate_pct": (
-            _round1((price_tag_visible_count / audited_visits) * 100.0)
-            if audited_visits
-            else None
-        ),
+        "price_tag_rate_pct": cur_tag_pct,
         "oos_gaps_count": oos_gaps_count,
         "avg_facings": avg_facings,
         "median_price": median_price_str,
@@ -919,4 +1029,9 @@ def _build_shelf_voice_hub_uncached(
         "before_after_pairs": before_after_pairs,
         "competitor_markets": competitor_markets_out[:MAX_COMPETITOR_MARKETS],
         "competitor_promos": competitor_promos[:MAX_COMPETITOR_PROMOS],
+        "prior_osa_rate_pct": prior_osa_rate_pct,
+        "prior_price_tag_rate_pct": prior_price_tag_rate_pct,
+        "osa_delta_pp": osa_delta_pp,
+        "price_tag_delta_pp": price_tag_delta_pp,
+        "weekly_trend": weekly_trend,
     }

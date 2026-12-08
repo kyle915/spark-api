@@ -28,7 +28,6 @@ from receipts.inputs import (
 from receipts.tokens import make_event_receipt_token
 from utils.graphql.mixins import SparkGraphQLMixin, resolve_id_to_int
 from utils.graphql.permissions import (
-    IGNITE_EMAIL_DOMAIN,
     StrictIsAuthenticated,
     email_grants_ignite_admin,
     resolve_request_user_access,
@@ -334,6 +333,357 @@ class ReceiptQueries:
             token=token,
             url=url,
         )
+
+    @strawberry.field(permission_classes=[StrictIsAuthenticated])
+    async def receipt_campaign_analytics(
+        self,
+        info: strawberry.Info,
+        tenant_id: strawberry.ID | None = None,
+        campaign_id: strawberry.ID | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> types.ReceiptCampaignAnalytics:
+        """Client-safe anonymized Consumer Rebates & Trial analytics dashboard.
+
+        Aggregates redemption funnel, verified retail purchase dollars, cost per
+        verified buyer, budget burn, top stores/SKUs, and weekly trend with
+        ZERO shopper PII.
+        """
+        from datetime import date, timedelta
+        from statistics import median
+        from django.db.models.functions import Coalesce
+
+        await _require_admin_or_client(info)
+        service = ConsumerReceiptQueriesService()
+        await service.get_user(info)
+
+        raw_tid = resolve_id_to_int(tenant_id) if tenant_id not in (None, "") else None
+        resolved_tid = await _enforce_client_tenant(service, info, raw_tid)
+        if not resolved_tid:
+            return types.ReceiptCampaignAnalytics(
+                start_date=start_date,
+                end_date=end_date,
+                sampled_consumers=0,
+                submitted=0,
+                pending=0,
+                validated=0,
+                paid=0,
+                rejected=0,
+                rebate_paid=0.0,
+                rebate_committed=0.0,
+                receipt_purchase_total=0.0,
+                cost_per_verified_buyer=None,
+                redemption_rate_pct=None,
+                approval_rate_pct=None,
+                median_days_to_redeem=None,
+                campaigns=[],
+                top_stores=[],
+                top_products=[],
+                weekly_trend=[],
+            )
+
+        resolved_cid = (
+            resolve_id_to_int(campaign_id)
+            if campaign_id not in (None, "")
+            else None
+        )
+        start_d: date | None = None
+        end_d: date | None = None
+        try:
+            if start_date and start_date.strip():
+                start_d = date.fromisoformat(start_date.strip()[:10])
+            if end_date and end_date.strip():
+                end_d = date.fromisoformat(end_date.strip()[:10])
+        except ValueError:
+            start_d, end_d = None, None
+
+        def _build() -> types.ReceiptCampaignAnalytics:
+            from recaps.explain_facts import recap_facts
+
+            qs = models.ConsumerReceipt.objects.filter(tenant_id=resolved_tid)
+            if resolved_cid is not None:
+                qs = qs.filter(campaign_id=resolved_cid)
+            if start_d is not None:
+                qs = qs.filter(submitted_at__date__gte=start_d)
+            if end_d is not None:
+                qs = qs.filter(submitted_at__date__lte=end_d)
+
+            agg = qs.aggregate(
+                submitted=Count("id"),
+                pending=Count("id", filter=Q(status=models.ConsumerReceipt.STATUS_PENDING)),
+                validated=Count("id", filter=Q(status=models.ConsumerReceipt.STATUS_VALIDATED)),
+                paid=Count(
+                    "id",
+                    filter=Q(
+                        status=models.ConsumerReceipt.STATUS_VALIDATED,
+                        paid_at__isnull=False,
+                    ),
+                ),
+                rejected=Count("id", filter=Q(status=models.ConsumerReceipt.STATUS_REJECTED)),
+                rebate_paid=Sum(
+                    "reward_amount",
+                    filter=Q(
+                        status=models.ConsumerReceipt.STATUS_VALIDATED,
+                        paid_at__isnull=False,
+                    ),
+                ),
+                rebate_committed=Sum(
+                    "reward_amount",
+                    filter=Q(
+                        status=models.ConsumerReceipt.STATUS_VALIDATED,
+                        paid_at__isnull=True,
+                    ),
+                ),
+                purchase_total=Sum(
+                    Coalesce("ocr_amount", "amount"),
+                    filter=Q(status=models.ConsumerReceipt.STATUS_VALIDATED),
+                ),
+            )
+
+            submitted = int(agg.get("submitted") or 0)
+            pending = int(agg.get("pending") or 0)
+            validated = int(agg.get("validated") or 0)
+            paid = int(agg.get("paid") or 0)
+            rejected = int(agg.get("rejected") or 0)
+            rebate_paid = round(float(agg.get("rebate_paid") or 0.0), 2)
+            rebate_committed = round(float(agg.get("rebate_committed") or 0.0), 2)
+            purchase_total = round(float(agg.get("purchase_total") or 0.0), 2)
+
+            # Sampled consumers in the same window for funnel rate
+            sampled_consumers = sum(
+                int(f["consumers"] or 0)
+                for f in recap_facts(resolved_tid, start_d, end_d)
+                if f.get("consumers") is not None
+            )
+
+            total_rebate_spend = rebate_paid + rebate_committed
+            cost_per_buyer = (
+                round(total_rebate_spend / validated, 2) if validated > 0 else None
+            )
+            redemption_rate = (
+                round((validated / sampled_consumers) * 100.0, 1)
+                if sampled_consumers > 0 and validated > 0
+                else None
+            )
+            reviewed_total = validated + rejected
+            approval_rate = (
+                round((validated / reviewed_total) * 100.0, 1)
+                if reviewed_total > 0
+                else None
+            )
+
+            # Median days from purchase/event date to receipt submission + weekly trend
+            days_list: list[float] = []
+            weekly_map: dict[str, dict[str, float | int]] = {}
+            for sub_at, p_date, ev_date, st_val, p_at, r_amt in qs.values_list(
+                "submitted_at",
+                "purchase_date",
+                "event__date",
+                "status",
+                "paid_at",
+                "reward_amount",
+            ).iterator():
+                if sub_at is None:
+                    continue
+                sub_day = sub_at.date()
+                wk_iso = (sub_day - timedelta(days=sub_day.weekday())).isoformat()
+                wb = weekly_map.setdefault(
+                    wk_iso, {"submitted": 0, "validated": 0, "paid": 0, "rebate_paid": 0.0}
+                )
+                wb["submitted"] = int(wb["submitted"]) + 1
+                if st_val == models.ConsumerReceipt.STATUS_VALIDATED:
+                    wb["validated"] = int(wb["validated"]) + 1
+                    if p_at is not None:
+                        wb["paid"] = int(wb["paid"]) + 1
+                        wb["rebate_paid"] = float(wb["rebate_paid"]) + float(r_amt or 0.0)
+                ref_day = p_date or (ev_date.date() if hasattr(ev_date, "date") else ev_date)
+                if ref_day is not None and isinstance(ref_day, date):
+                    delta_d = (sub_day - ref_day).days
+                    if 0 <= delta_d <= 90:
+                        days_list.append(float(delta_d))
+
+            median_days = round(median(days_list), 1) if days_list else None
+            weekly_trend = [
+                types.RebateTrendPoint(
+                    week_start=wk,
+                    submitted=int(wb["submitted"]),
+                    validated=int(wb["validated"]),
+                    paid=int(wb["paid"]),
+                    rebate_paid=round(float(wb["rebate_paid"]), 2),
+                )
+                for wk, wb in sorted(weekly_map.items())[-16:]
+            ]
+
+            # Top stores & top products (anonymized aggregate only)
+            store_rows = (
+                qs.exclude(store_name__isnull=True)
+                .exclude(store_name="")
+                .values("store_name")
+                .annotate(
+                    submitted=Count("id"),
+                    validated=Count("id", filter=Q(status=models.ConsumerReceipt.STATUS_VALIDATED)),
+                    paid=Count(
+                        "id",
+                        filter=Q(
+                            status=models.ConsumerReceipt.STATUS_VALIDATED,
+                            paid_at__isnull=False,
+                        ),
+                    ),
+                    rebate_paid=Sum(
+                        "reward_amount",
+                        filter=Q(
+                            status=models.ConsumerReceipt.STATUS_VALIDATED,
+                            paid_at__isnull=False,
+                        ),
+                    ),
+                    purchase_total=Sum(
+                        Coalesce("ocr_amount", "amount"),
+                        filter=Q(status=models.ConsumerReceipt.STATUS_VALIDATED),
+                    ),
+                )
+                .order_by("-validated", "-submitted")[:15]
+            )
+            top_stores = [
+                types.RebateStoreBreakdown(
+                    store_name=str(r["store_name"]),
+                    submitted=int(r["submitted"] or 0),
+                    validated=int(r["validated"] or 0),
+                    paid=int(r["paid"] or 0),
+                    rebate_paid=round(float(r["rebate_paid"] or 0.0), 2),
+                    receipt_purchase_total=round(float(r["purchase_total"] or 0.0), 2),
+                )
+                for r in store_rows
+            ]
+
+            prod_rows = (
+                qs.exclude(product__isnull=True)
+                .exclude(product="")
+                .values("product")
+                .annotate(
+                    submitted=Count("id"),
+                    validated=Count("id", filter=Q(status=models.ConsumerReceipt.STATUS_VALIDATED)),
+                    paid=Count(
+                        "id",
+                        filter=Q(
+                            status=models.ConsumerReceipt.STATUS_VALIDATED,
+                            paid_at__isnull=False,
+                        ),
+                    ),
+                    rebate_paid=Sum(
+                        "reward_amount",
+                        filter=Q(
+                            status=models.ConsumerReceipt.STATUS_VALIDATED,
+                            paid_at__isnull=False,
+                        ),
+                    ),
+                    purchase_total=Sum(
+                        Coalesce("ocr_amount", "amount"),
+                        filter=Q(status=models.ConsumerReceipt.STATUS_VALIDATED),
+                    ),
+                )
+                .order_by("-validated", "-submitted")[:15]
+            )
+            top_products = [
+                types.RebateProductBreakdown(
+                    product_name=str(r["product"]),
+                    submitted=int(r["submitted"] or 0),
+                    validated=int(r["validated"] or 0),
+                    paid=int(r["paid"] or 0),
+                    rebate_paid=round(float(r["rebate_paid"] or 0.0), 2),
+                    receipt_purchase_total=round(float(r["purchase_total"] or 0.0), 2),
+                )
+                for r in prod_rows
+            ]
+
+            # Active + historical campaigns with share URLs & budget burn
+            frontend_base = (
+                getattr(settings, "CLIENT_FRONTEND_URL", "")
+                or "https://client.igniteproductions.co"
+            ).rstrip("/")
+            camp_qs = (
+                models.ReceiptCampaign.objects.filter(
+                    tenant_id=resolved_tid, deleted_at__isnull=True
+                )
+                .annotate(
+                    c_submitted=Count("receipts", distinct=True),
+                    c_validated=Count(
+                        "receipts",
+                        filter=Q(receipts__status=models.ConsumerReceipt.STATUS_VALIDATED),
+                        distinct=True,
+                    ),
+                    c_paid=Count(
+                        "receipts",
+                        filter=Q(receipts__paid_at__isnull=False),
+                        distinct=True,
+                    ),
+                    c_rejected=Count(
+                        "receipts",
+                        filter=Q(receipts__status=models.ConsumerReceipt.STATUS_REJECTED),
+                        distinct=True,
+                    ),
+                    c_total_paid=Sum(
+                        "receipts__reward_amount",
+                        filter=Q(receipts__paid_at__isnull=False),
+                    ),
+                    c_total_committed=Sum(
+                        "receipts__reward_amount",
+                        filter=Q(
+                            receipts__status=models.ConsumerReceipt.STATUS_VALIDATED,
+                            receipts__paid_at__isnull=True,
+                        ),
+                    ),
+                )
+                .order_by("-is_active", "-created_at")
+            )
+            campaigns_out: list[types.RebateCampaignSummary] = []
+            for c in camp_qs:
+                c_paid_amt = round(float(getattr(c, "c_total_paid", 0) or 0.0), 2)
+                c_comm_amt = round(float(getattr(c, "c_total_committed", 0) or 0.0), 2)
+                cap_f = float(c.budget_cap) if c.budget_cap is not None else None
+                rem_f = round(max(0.0, cap_f - c_paid_amt), 2) if cap_f is not None else None
+                campaigns_out.append(
+                    types.RebateCampaignSummary(
+                        id=strawberry.ID(str(c.id)),
+                        uuid=str(c.uuid),
+                        name=c.name,
+                        slug=c.slug,
+                        public_url=f"{frontend_base}/c/{c.slug}",
+                        is_active=bool(c.is_active),
+                        reward_amount=round(float(c.reward_amount or 0.0), 2),
+                        budget_cap=round(cap_f, 2) if cap_f is not None else None,
+                        total_paid=c_paid_amt,
+                        total_committed=c_comm_amt,
+                        budget_remaining=rem_f,
+                        submitted=int(getattr(c, "c_submitted", 0) or 0),
+                        validated=int(getattr(c, "c_validated", 0) or 0),
+                        paid=int(getattr(c, "c_paid", 0) or 0),
+                        rejected=int(getattr(c, "c_rejected", 0) or 0),
+                    )
+                )
+
+            return types.ReceiptCampaignAnalytics(
+                start_date=start_d.isoformat() if start_d else None,
+                end_date=end_d.isoformat() if end_d else None,
+                sampled_consumers=sampled_consumers,
+                submitted=submitted,
+                pending=pending,
+                validated=validated,
+                paid=paid,
+                rejected=rejected,
+                rebate_paid=rebate_paid,
+                rebate_committed=rebate_committed,
+                receipt_purchase_total=purchase_total,
+                cost_per_verified_buyer=cost_per_buyer,
+                redemption_rate_pct=redemption_rate,
+                approval_rate_pct=approval_rate,
+                median_days_to_redeem=median_days,
+                campaigns=campaigns_out,
+                top_stores=top_stores,
+                top_products=top_products,
+                weekly_trend=weekly_trend,
+            )
+
+        return await sync_to_async(_build, thread_sensitive=True)()
 
 
 def _build_public_receipt_url(info: strawberry.Info, token: str) -> str:

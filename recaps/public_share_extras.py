@@ -1,0 +1,305 @@
+"""Public signed-token read-only views for Shareable Store Dossiers & Curated Photo Albums.
+
+Zero DB migrations — uses Django's stateless cryptographic signing
+(``django.core.signing.dumps`` / ``loads``) with 90-day expiry, strict
+``staff=False`` / approved-only scoping, zero BA PII, zero cost figures,
+and ``Cache-Control: private, no-store`` + ``X-Robots-Tag: noindex, nofollow``.
+
+Routes (mounted under ``/api/public/`` via ``recaps/report_urls.py``):
+* ``GET /api/public/store-dossier/<token>``
+* ``GET /api/public/photo-album/<token>``
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from django.core import signing
+from django.http import HttpRequest, JsonResponse
+from django.views.decorators.http import require_GET
+
+logger = logging.getLogger(__name__)
+
+STORE_DOSSIER_SALT = "spark.store-dossier.v1"
+PHOTO_ALBUM_SALT = "spark.photo-album.v1"
+SHARE_MAX_AGE_SECONDS = 90 * 24 * 60 * 60
+
+
+def _no_store_json(payload: dict[str, Any], *, status: int = 200) -> JsonResponse:
+    resp = JsonResponse(payload, status=status)
+    resp["Cache-Control"] = "private, no-store"
+    resp["X-Robots-Tag"] = "noindex, nofollow"
+    return resp
+
+
+def _brand_header(tenant) -> dict[str, Any]:
+    from utils.gcs import extract_blob_name_from_url, public_url
+
+    logo_blob = getattr(getattr(tenant, "logo", None), "name", None) or getattr(
+        tenant, "logo", None
+    )
+    logo_url = (
+        public_url(extract_blob_name_from_url(str(logo_blob)))
+        if logo_blob
+        else None
+    )
+    primary = None
+    try:
+        themes = list(tenant.themes.all())
+        theme = next((t for t in themes if getattr(t, "color_scheme", None) == "light"), None) or (
+            themes[0] if themes else None
+        )
+        css = getattr(theme, "css_variables", None) or {}
+        if isinstance(css, dict):
+            primary = css.get("--color-primary")
+    except Exception:  # noqa: BLE001
+        primary = None
+    return {
+        "name": tenant.name or "Brand",
+        "slug": tenant.slug or "",
+        "logoUrl": logo_url,
+        "primary": primary,
+    }
+
+
+@require_GET
+def public_store_dossier_view(request: HttpRequest, token: str) -> JsonResponse:
+    """Client/buyer-safe read-only Store Dossier resolved from signed token."""
+    from recaps.store_profile import build_store_profile
+    from tenants.models import Tenant
+
+    try:
+        data = signing.loads(
+            token, salt=STORE_DOSSIER_SALT, max_age=SHARE_MAX_AGE_SECONDS
+        )
+    except signing.SignatureExpired:
+        return _no_store_json(
+            {"ok": False, "error": "expired", "message": "This store dossier link has expired."},
+            status=410,
+        )
+    except signing.BadSignature:
+        return _no_store_json(
+            {"ok": False, "error": "invalid", "message": "Invalid store dossier link."},
+            status=400,
+        )
+
+    if not isinstance(data, dict) or not data.get("t") or not data.get("k"):
+        return _no_store_json(
+            {"ok": False, "error": "invalid", "message": "Invalid store dossier payload."},
+            status=400,
+        )
+
+    tenant_id = int(data["t"])
+    store_key = str(data["k"]).strip()
+    tenant = Tenant.objects.filter(id=tenant_id).first()
+    if tenant is None:
+        return _no_store_json(
+            {"ok": False, "error": "not_found", "message": "Store dossier not found."},
+            status=404,
+        )
+
+    profile = build_store_profile(tenant_id, store_key, staff=False)
+    if profile is None:
+        return _no_store_json(
+            {"ok": False, "error": "not_found", "message": "Store dossier not found."},
+            status=404,
+        )
+
+    bm = profile.benchmark
+    sa = profile.shelf_audit
+    ph = profile.pos_halo
+    rb = profile.rebates
+
+    return _no_store_json(
+        {
+            "ok": True,
+            "brand": _brand_header(tenant),
+            "profile": {
+                "storeKey": profile.store_key,
+                "name": profile.name,
+                "address": profile.address,
+                "city": profile.city,
+                "state": profile.state,
+                "summary": profile.summary,
+                "totals": {
+                    "visits": profile.totals.visits,
+                    "upcoming": profile.totals.upcoming,
+                    "approvedRecaps": profile.totals.approved_recaps,
+                    "consumers": profile.totals.consumers,
+                    "unitsSold": profile.totals.units_sold,
+                    "conversion": profile.totals.conversion,
+                    "averageConsumers": profile.totals.average_consumers,
+                    "averageUnitsSold": profile.totals.average_units_sold,
+                    "firstVisit": profile.totals.first_visit,
+                    "lastVisit": profile.totals.last_visit,
+                },
+                "benchmark": (
+                    {
+                        "brandAvgConversion": bm.brand_avg_conversion,
+                        "brandAvgConsumers": bm.brand_avg_consumers,
+                        "brandAvgUnitsSold": bm.brand_avg_units_sold,
+                        "chainName": bm.chain_name,
+                        "chainAvgConversion": bm.chain_avg_conversion,
+                        "chainAvgConsumers": bm.chain_avg_consumers,
+                        "chainAvgUnitsSold": bm.chain_avg_units_sold,
+                        "conversionVsBrandPp": bm.conversion_vs_brand_pp,
+                        "conversionVsChainPp": bm.conversion_vs_chain_pp,
+                    }
+                    if bm is not None
+                    else None
+                ),
+                "shelfAudit": (
+                    {
+                        "auditedVisits": sa.audited_visits,
+                        "osaRatePct": sa.osa_rate_pct,
+                        "priceTagRatePct": sa.price_tag_rate_pct,
+                        "oosGapVisits": sa.oos_gap_visits,
+                        "avgFacings": sa.avg_facings,
+                        "latestPrice": sa.latest_price,
+                        "targetMsrp": sa.target_msrp,
+                        "priceDriftPct": sa.price_drift_pct,
+                        "recentChecks": [
+                            {
+                                "eventDate": c.event_date,
+                                "productOnShelf": c.product_on_shelf,
+                                "priceTagVisible": c.price_tag_visible,
+                                "outOfStockGap": c.out_of_stock_gap,
+                                "facings": c.facings,
+                                "price": c.price,
+                            }
+                            for c in sa.recent_checks
+                        ],
+                    }
+                    if sa is not None
+                    else None
+                ),
+                "posHalo": (
+                    {
+                        "available": ph.available,
+                        "note": ph.note,
+                        "baselineAvgUnits": ph.baseline_avg_units,
+                        "demoWeekLiftPct": ph.demo_week_lift_pct,
+                        "postDemoHaloPct": ph.post_demo_halo_pct,
+                        "weeks": [
+                            {
+                                "offset": w.offset,
+                                "label": w.label,
+                                "avgUnits": w.avg_units,
+                                "totalUnits": w.total_units,
+                                "storeWeeks": w.store_weeks,
+                                "liftPct": w.lift_pct,
+                            }
+                            for w in ph.weeks
+                        ],
+                    }
+                    if ph is not None
+                    else None
+                ),
+                "rebates": (
+                    {
+                        "submitted": rb.submitted,
+                        "validated": rb.validated,
+                        "paid": rb.paid,
+                        "receiptPurchaseTotal": rb.receipt_purchase_total,
+                        "redemptionRatePct": rb.redemption_rate_pct,
+                    }
+                    if rb is not None
+                    else None
+                ),
+                "visits": [
+                    {
+                        "date": v.date,
+                        "title": v.title,
+                        "activationType": v.activation_type,
+                        "status": v.status,
+                        "consumers": v.consumers,
+                        "unitsSold": v.units_sold,
+                        "conversion": v.conversion,
+                    }
+                    for v in profile.visits[:40]
+                    if v.status != "recap_in_review"
+                ],
+                "products": [
+                    {"label": p.label, "samples": p.samples, "sold": p.sold}
+                    for p in profile.products
+                ],
+                "comments": [
+                    {"text": c.text, "kind": c.kind} for c in profile.comments
+                ],
+                "photos": [
+                    {
+                        "url": p.url,
+                        "category": p.category,
+                        "eventDate": p.event_date,
+                    }
+                    for p in profile.photos
+                ],
+            },
+        }
+    )
+
+
+@require_GET
+def public_photo_album_view(request: HttpRequest, token: str) -> JsonResponse:
+    """Client/buyer-safe read-only Curated Photo Album resolved from signed token."""
+    from brand_insights.photo_wall import resolve_deck_photos
+    from tenants.models import Tenant
+
+    try:
+        data = signing.loads(
+            token, salt=PHOTO_ALBUM_SALT, max_age=SHARE_MAX_AGE_SECONDS
+        )
+    except signing.SignatureExpired:
+        return _no_store_json(
+            {"ok": False, "error": "expired", "message": "This photo album link has expired."},
+            status=410,
+        )
+    except signing.BadSignature:
+        return _no_store_json(
+            {"ok": False, "error": "invalid", "message": "Invalid photo album link."},
+            status=400,
+        )
+
+    if not isinstance(data, dict) or not data.get("t") or not isinstance(data.get("ids"), list):
+        return _no_store_json(
+            {"ok": False, "error": "invalid", "message": "Invalid photo album payload."},
+            status=400,
+        )
+
+    tenant_id = int(data["t"])
+    photo_ids = [str(pid) for pid in data["ids"][:48] if pid]
+    tenant = Tenant.objects.filter(id=tenant_id).first()
+    if tenant is None:
+        return _no_store_json(
+            {"ok": False, "error": "not_found", "message": "Photo album not found."},
+            status=404,
+        )
+
+    _validated, photos = resolve_deck_photos(
+        tenant_id, requested_photo_ids=photo_ids
+    )
+    return _no_store_json(
+        {
+            "ok": True,
+            "brand": _brand_header(tenant),
+            "title": str(data.get("title") or f"{tenant.name} Field Photo Album"),
+            "note": str(data.get("note") or ""),
+            "createdAt": str(data.get("createdAt") or ""),
+            "photos": [
+                {
+                    "id": str(p.get("id") or ""),
+                    "url": str(p.get("url") or ""),
+                    "category": str(p.get("category") or ""),
+                    "caption": str(p.get("caption") or ""),
+                    "store": str(p.get("store") or ""),
+                    "retailer": str(p.get("retailer") or ""),
+                    "market": str(p.get("market") or ""),
+                    "state": str(p.get("state") or ""),
+                    "eventDate": str(p.get("event_date") or ""),
+                }
+                for p in photos
+                if p.get("url")
+            ],
+        }
+    )

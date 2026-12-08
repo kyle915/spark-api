@@ -24,11 +24,16 @@ from pilot.permissions import ResolvedWorkspaceAccess, log_workspace_audit
 from pilot.pos import system_workspace_access
 from tenants.models import Tenant, parse_recipient_emails
 
+SURFACE_SKU_SCORECARD = "sku_scorecard"
+SURFACE_ROI_PACING = "roi_pacing"
+
 VALID_SURFACES = {
     SavedReportView.SURFACE_BUYER_REPORT,
     SavedReportView.SURFACE_PROGRAM_REPORT,
     SavedReportView.SURFACE_SHELF_VOICE,
     SavedReportView.SURFACE_RETAILER_POS,
+    SURFACE_SKU_SCORECARD,
+    SURFACE_ROI_PACING,
 }
 VALID_CADENCES = {
     SavedReportView.CADENCE_WEEKLY,
@@ -61,6 +66,13 @@ def sanitize_saved_view_filters(raw: dict[str, Any] | None) -> dict[str, Any]:
         "storeFilter",
         "storeQuery",
         "targetMsrp",
+        "states",
+        "chains",
+        "groupBy",
+        "sortBy",
+        "month",
+        "skuFilter",
+        "datePreset",
     )
     out: dict[str, Any] = {}
     for k in allowed_keys:
@@ -372,6 +384,81 @@ def send_saved_report_view_digest(
             or (hub.get("competitor_markets") or [])
             or (hub.get("competitor_promos") or [])
         )
+    elif view.surface == SURFACE_SKU_SCORECARD:
+        from recaps.sku_scorecard import _compute_scorecard_sync
+
+        sc = _compute_scorecard_sync(
+            tenant_id=tenant.id,
+            tenant_name=tenant.name or "",
+            start_d=period_start,
+            end_d=period_end,
+            states=None,
+            chains=None,
+            product_ids=None,
+            limit=50,
+        )
+        row_count = len(sc.items)
+        metrics = [
+            ("Active SKUs", str(sc.total_skus)),
+            ("Demos in window", str(sc.total_demos)),
+            ("Total samples", str(sc.total_samples)),
+            ("Attributed units sold", str(sc.total_units_sold)),
+        ]
+        if view.export_format == SavedReportView.FORMAT_CSV:
+            buf = io.StringIO()
+            w = csv.writer(buf)
+            w.writerow(["SKU", "Category", "Demos", "Samples", "Units Sold", "Units/Demo", "Conversion %", "First-Time %"])
+            for item in sc.items:
+                w.writerow([
+                    item.product_name,
+                    item.category,
+                    item.demos_count,
+                    item.samples_count,
+                    item.units_sold,
+                    item.units_per_demo if item.units_per_demo is not None else "",
+                    f"{item.conversion_pct}%" if item.conversion_pct is not None else "",
+                    f"{item.first_time_pct}%" if item.first_time_pct is not None else "",
+                ])
+            csv_text = buf.getvalue()
+        has_content = bool(sc.items)
+    elif view.surface == SURFACE_ROI_PACING:
+        from brand_insights.roi_pacing import (
+            compute_budget_pacing,
+            compute_roi_leaderboard,
+            parse_month,
+        )
+
+        m_start = parse_month(filters.get("month"))
+        gb = filters.get("groupBy") if filters.get("groupBy") in {"retailer", "market", "sku"} else "retailer"
+        sb = filters.get("sortBy") if filters.get("sortBy") in {"units_per_dollar", "revenue_per_dollar"} else "units_per_dollar"
+        pacing = compute_budget_pacing(access, month=m_start)
+        board = compute_roi_leaderboard(access, month=m_start, group_by=gb, sort_by=sb)  # type: ignore[arg-type]
+        row_count = len(board)
+        metrics = [
+            ("Month", pacing.month.strftime("%B %Y")),
+            ("Monthly budget", f"${pacing.target_amount}" if pacing.target_amount is not None else "Not set"),
+            ("Spent to date", f"${pacing.spent_amount}"),
+            ("Committed", f"${pacing.committed_amount}"),
+            ("Projected", f"${pacing.projected_amount}"),
+            ("Visits", str(pacing.visit_count)),
+        ]
+        if view.export_format == SavedReportView.FORMAT_CSV:
+            buf = io.StringIO()
+            w = csv.writer(buf)
+            w.writerow(["Group", "Visits", "Demo Dollars", "Units", "Sales Dollars", "Units/Dollar", "Revenue/Dollar", "Note"])
+            for r in board:
+                w.writerow([
+                    r.group_label,
+                    r.visit_count,
+                    str(r.demo_dollars),
+                    r.units if r.units is not None else "",
+                    str(r.sales_dollars) if r.sales_dollars is not None else "",
+                    str(r.units_per_dollar) if r.units_per_dollar is not None else "",
+                    str(r.revenue_per_dollar) if r.revenue_per_dollar is not None else "",
+                    r.note,
+                ])
+            csv_text = buf.getvalue()
+        has_content = bool(pacing.visit_count > 0 or board)
     else:
         report = build_weekly_buyer_store_report(
             access,

@@ -611,6 +611,15 @@ class SkuSampleQuote:
 
 
 @strawberry.type
+class SkuTrendPoint:
+    week_start: str
+    demos: int
+    samples: int
+    units_sold: int
+    conversion_pct: float | None = None
+
+
+@strawberry.type
 class SkuScorecardItem:
     product_id: strawberry.ID
     product_name: str
@@ -626,6 +635,13 @@ class SkuScorecardItem:
     top_retailers: list[SkuRetailerPerformance] = strawberry.field(default_factory=list)
     feedback_themes: list[SkuFeedbackTheme] = strawberry.field(default_factory=list)
     sample_quotes: list[SkuSampleQuote] = strawberry.field(default_factory=list)
+    prior_demos_count: int | None = None
+    prior_samples_count: int | None = None
+    prior_units_sold: int | None = None
+    prior_conversion_pct: float | None = None
+    units_delta_pct: float | None = None
+    conversion_delta_pp: float | None = None
+    weekly_trend: list[SkuTrendPoint] = strawberry.field(default_factory=list)
 
 
 @strawberry.type
@@ -1529,11 +1545,22 @@ def _compute_scorecard_uncached(
             "ft_den": 0,
             "retailers": {},  # chain_key -> {name, event_ids, samples, sold}
             "comments": [],
+            "weeks": {},  # week_start_iso -> {event_ids, samples, sold, conv_base}
         }
+
+    from datetime import timedelta as _td
 
     for rkey, pids_on_recap in recap_skus.items():
         rmeta = recaps[rkey]
         eid = rmeta["event_id"]
+        ev_date_str = rmeta.get("event_date") or ""
+        week_iso = ""
+        if ev_date_str:
+            try:
+                ev_d = date.fromisoformat(ev_date_str[:10])
+                week_iso = (ev_d - _td(days=ev_d.weekday())).isoformat()
+            except ValueError:
+                week_iso = ""
         chain = rmeta["chain"]
         ckey = alias_key(chain) if chain else ""
         explicit_sold_map = recap_sku_sold.get(rkey, {})
@@ -1561,10 +1588,23 @@ def _compute_scorecard_uncached(
             # while logging actual shoppers sampled in `recap_sample_base`. Take the
             # larger of the two on single-SKU demos so shelf-stock counts never inflate
             # conversion above 100%.
+            conv_add = 0
             if single_sku:
-                st["conv_base"] += max(samples_qty, recap_sample_base.get(rkey, 0))
+                conv_add = max(samples_qty, recap_sample_base.get(rkey, 0))
+                st["conv_base"] += conv_add
             elif samples_qty > 0:
-                st["conv_base"] += samples_qty
+                conv_add = samples_qty
+                st["conv_base"] += conv_add
+
+            if week_iso:
+                wb = st["weeks"].setdefault(
+                    week_iso,
+                    {"event_ids": set(), "samples": 0, "sold": 0, "conv_base": 0},
+                )
+                wb["event_ids"].add(eid)
+                wb["samples"] += samples_qty
+                wb["sold"] += sold_qty
+                wb["conv_base"] += conv_add
 
             if rkey in recap_first_time:
                 ft_num, ft_den = recap_first_time[rkey]
@@ -1822,6 +1862,157 @@ def _compute_scorecard_uncached(
                         source_hash,
                     )
 
+    # Lightweight prior-period rollup (skipping AI themes/quotes) when a bounded
+    # date window is selected, so each SKU card can display MoM/prior-period deltas.
+    prior_by_pid: dict[int, dict[str, int | float | None]] = {}
+    if start_d is not None and end_d is not None and shown_pids:
+        try:
+            win_days = max(1, (end_d - start_d).days + 1)
+            prev_end = start_d - _td(days=1)
+            prev_start = prev_end - _td(days=win_days - 1)
+            prev_window = _inclusive_dates_to_window(prev_start, prev_end)
+            prev_c_qs = _client_visible(
+                CustomRecap.objects.filter(tenant_id=tenant_id),
+                "event__",
+                "",
+                prev_window,
+            )
+            prev_l_qs = _client_visible(
+                Recap.objects.filter(event__tenant_id=tenant_id),
+                "event__",
+                "",
+                prev_window,
+            )
+            if st_q is not None:
+                prev_c_qs = prev_c_qs.filter(st_q)
+                prev_l_qs = prev_l_qs.filter(st_q)
+            if ch_custom_q is not None:
+                prev_c_qs = prev_c_qs.filter(ch_custom_q)
+            if ch_legacy_q is not None:
+                prev_l_qs = prev_l_qs.filter(ch_legacy_q)
+
+            prev_c_rows = list(
+                prev_c_qs.values_list("id", "event_id", "total_engagements", "custom_recap_template_id")
+            )
+            prev_l_rows = list(
+                prev_l_qs.values_list("id", "event_id", "total_engagements", "products_sold")
+            )
+            if prev_c_rows or prev_l_rows:
+                prev_c_ids = [int(r[0]) for r in prev_c_rows]
+                prev_l_ids = [int(r[0]) for r in prev_l_rows]
+                prev_meta = {
+                    f"C{int(r[0])}": {"eid": int(r[1]), "eng": int(r[2] or 0), "lsold": 0}
+                    for r in prev_c_rows
+                }
+                for r in prev_l_rows:
+                    prev_meta[f"L{int(r[0])}"] = {
+                        "eid": int(r[1]),
+                        "eng": int(r[2] or 0),
+                        "lsold": max(0, int(r[3] or 0)),
+                    }
+                p_samples: dict[str, dict[int, int]] = {}
+                if prev_c_ids:
+                    for rid, pid_v, qty in CustomRecapProductSample.objects.filter(
+                        custom_recap_id__in=prev_c_ids, quantity__gt=0
+                    ).values_list("custom_recap_id", "product_id", "quantity"):
+                        sm = p_samples.setdefault(f"C{rid}", {})
+                        sm[int(pid_v)] = sm.get(int(pid_v), 0) + int(qty)
+                if prev_l_ids:
+                    for rid, pid_v, qty in ProductSamples.objects.filter(
+                        recap_id__in=prev_l_ids, quantity__gt=0
+                    ).values_list("recap_id", "product_id", "quantity"):
+                        sm = p_samples.setdefault(f"L{rid}", {})
+                        sm[int(pid_v)] = sm.get(int(pid_v), 0) + int(qty)
+
+                p_sku_sold: dict[str, dict[int, int]] = {}
+                p_sold_tot: dict[str, int] = {}
+                p_base: dict[str, int] = {}
+                if prev_c_ids:
+                    p_tids = {int(r[3]) for r in prev_c_rows if r[3]}
+                    confirmed_p = _confirmed_metrics_for(tenant_id)
+                    fq_p = Q(custom_recap_template__tenant_id=tenant_id)
+                    if p_tids:
+                        fq_p |= Q(custom_recap_template_id__in=list(p_tids))
+                    if confirmed_p:
+                        fq_p |= Q(id__in=list(confirmed_p))
+                    kpi_map_p = {
+                        int(fid): metric_mapping.tag_name(fn or "", int(fid), confirmed_p)
+                        for fid, fn in CustomField.objects.filter(fq_p).values_list("id", "name")
+                        if _CUSTOM_KPI_NAME_RE.search(fn or "") or int(fid) in confirmed_p
+                    }
+                    pairs_p: dict[int, list[tuple[str | None, str | None]]] = {}
+                    if kpi_map_p:
+                        for rid, fid, val in CustomFieldValue.objects.filter(
+                            custom_recap_id__in=prev_c_ids,
+                            custom_field_id__in=list(kpi_map_p),
+                        ).values_list("custom_recap_id", "custom_field_id", "value"):
+                            pairs_p.setdefault(int(rid), []).append((kpi_map_p[int(fid)], val))
+                    for rid in prev_c_ids:
+                        rk = f"C{rid}"
+                        prs = pairs_p.get(rid, [])
+                        slines = _sold_unit_lines(prs)
+                        stot = sum(u for _, u in slines) if slines else 0
+                        if stot > 0:
+                            p_sold_tot[rk] = int(stot)
+                        for fn, u in slines:
+                            if u <= 0:
+                                continue
+                            fn_s = str(fn or "")
+                            ics = metric_mapping.confirmed_metric_of(fn) in metric_mapping.SOLD_METRICS
+                            slbl = _extract_sold_sku_label(fn_s, is_confirmed_sold=ics, from_sold_lines=True)
+                            mpid = sku_matcher.match(slbl, full_field_name=fn_s) if slbl else None
+                            if mpid is not None:
+                                sm = p_sku_sold.setdefault(rk, {})
+                                sm[mpid] = sm.get(mpid, 0) + int(u)
+                        b_val = _conversion_sample_base_from_fields(prs)
+                        if b_val is None:
+                            b_val = prev_meta[rk]["eng"] or sum(p_samples.get(rk, {}).values())
+                        p_base[rk] = max(0, int(b_val or 0))
+                if prev_l_ids:
+                    for rid in prev_l_ids:
+                        rk = f"L{rid}"
+                        if prev_meta[rk]["lsold"] > 0:
+                            p_sold_tot[rk] = prev_meta[rk]["lsold"]
+                        p_base[rk] = max(
+                            0,
+                            int(prev_meta[rk]["eng"] or sum(p_samples.get(rk, {}).values())),
+                        )
+
+                p_acc: dict[int, dict] = {
+                    pid: {"eids": set(), "samples": 0, "sold": 0, "base": 0}
+                    for pid in shown_pids
+                }
+                all_p_rkeys = set(p_samples.keys()) | set(p_sku_sold.keys())
+                for rk in all_p_rkeys:
+                    pids_here = set(p_samples.get(rk, {}).keys()) | set(p_sku_sold.get(rk, {}).keys())
+                    single = len(pids_here) == 1
+                    exp_sold = p_sku_sold.get(rk, {})
+                    for pid in pids_here:
+                        if pid not in p_acc:
+                            continue
+                        a = p_acc[pid]
+                        a["eids"].add(prev_meta[rk]["eid"])
+                        sq = p_samples.get(rk, {}).get(pid, 0)
+                        a["samples"] += sq
+                        uq = exp_sold.get(pid, 0) if exp_sold else (p_sold_tot.get(rk, 0) if single else 0)
+                        a["sold"] += uq
+                        a["base"] += max(sq, p_base.get(rk, 0)) if single else sq
+                for pid, a in p_acc.items():
+                    if a["eids"] or a["samples"] > 0 or a["sold"] > 0:
+                        p_conv = (
+                            _conversion_pct(a["sold"], a["base"])
+                            if a["sold"] <= a["base"]
+                            else None
+                        )
+                        prior_by_pid[pid] = {
+                            "demos": len(a["eids"]),
+                            "samples": a["samples"],
+                            "sold": a["sold"],
+                            "conv": p_conv,
+                        }
+        except Exception:  # noqa: BLE001
+            prior_by_pid = {}
+
     items: list[SkuScorecardItem] = []
     for pid in shown_pids:
         product = product_by_id[pid]
@@ -1885,6 +2076,37 @@ def _compute_scorecard_uncached(
         img_url = public_url(extract_blob_name_from_url(blob)) if blob else None
         themes_source, feedback_themes = theme_results.get(pid, ("none", []))
 
+        weekly_trend = [
+            SkuTrendPoint(
+                week_start=wk,
+                demos=len(wb["event_ids"]),
+                samples=wb["samples"],
+                units_sold=wb["sold"],
+                conversion_pct=(
+                    _conversion_pct(wb["sold"], wb["conv_base"])
+                    if wb["sold"] <= wb["conv_base"]
+                    else None
+                ),
+            )
+            for wk, wb in sorted(st["weeks"].items())[-16:]
+        ]
+
+        p_info = prior_by_pid.get(pid)
+        prior_demos = int(p_info["demos"]) if p_info else None
+        prior_samples = int(p_info["samples"]) if p_info else None
+        prior_sold = int(p_info["sold"]) if p_info else None
+        prior_conv = p_info["conv"] if p_info else None
+        units_delta_pct = (
+            round(((units_sold - prior_sold) / prior_sold) * 100.0, 1)
+            if prior_sold is not None and prior_sold > 0
+            else None
+        )
+        conv_delta_pp = (
+            round(conversion_pct - float(prior_conv), 1)
+            if conversion_pct is not None and prior_conv is not None
+            else None
+        )
+
         items.append(
             SkuScorecardItem(
                 product_id=strawberry.ID(str(product.id)),
@@ -1903,6 +2125,13 @@ def _compute_scorecard_uncached(
                 top_retailers=top_retailers,
                 feedback_themes=feedback_themes,
                 sample_quotes=sample_quotes,
+                prior_demos_count=prior_demos,
+                prior_samples_count=prior_samples,
+                prior_units_sold=prior_sold,
+                prior_conversion_pct=float(prior_conv) if prior_conv is not None else None,
+                units_delta_pct=units_delta_pct,
+                conversion_delta_pp=conv_delta_pp,
+                weekly_trend=weekly_trend,
             )
         )
 

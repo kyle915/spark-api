@@ -1,0 +1,918 @@
+"""Client-safe Cohort Comparison Matrix & Repeat-Visit Curve analytics.
+
+Zero-migration read-only engines over existing Spark tables:
+
+1. ``tenantCohortMatrix(tenantId, startDate, endDate, groupBy, states, chains)``
+   Side-by-side comparison by ``retailer`` (banner) or ``market`` (City, ST):
+   demos run, unique stores, consumers sampled, units sold, conversion %,
+   avg units/demo, OSA %, avg shelf price vs. target MSRP, POS lift %, and
+   brand-visible cost per unit.
+
+2. ``tenantRepeatVisitCurve(tenantId, startDate, endDate, states, chains)``
+   Compares performance across store visit ordinals (Visit #1, #2, #3, #4+)
+   computed over each physical store's lifetime approved history, plus optimal
+   rebook cadence buckets (<3 wks, 3–5 wks, 6–8 wks, 9+ wks) and first-time
+   shopper %.
+
+Strictly tenant-scoped, approved/non-archived recaps only, zero BA PII.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import date
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Any
+
+import strawberry
+from asgiref.sync import sync_to_async
+
+from utils.graphql.permissions import StrictIsAuthenticated
+
+logger = logging.getLogger(__name__)
+
+
+def _round1(val: float) -> float:
+    return float(Decimal(str(val)).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
+
+
+def _round2(val: float) -> float:
+    return float(Decimal(str(val)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def _iso_date(raw: str | None) -> date | None:
+    if not raw or not str(raw).strip():
+        return None
+    try:
+        return date.fromisoformat(str(raw).strip()[:10])
+    except ValueError:
+        return None
+
+
+@strawberry.type
+class CohortMatrixRow:
+    cohort_key: str
+    label: str
+    visits: int
+    unique_stores: int
+    consumers: int
+    units_sold: int
+    conversion_pct: float | None = None
+    avg_units_per_demo: float | None = None
+    avg_consumers_per_demo: float | None = None
+    osa_rate_pct: float | None = None
+    audited_visits: int = 0
+    avg_shelf_price: float | None = None
+    price_variance_pct: float | None = None
+    pos_lift_pct: float | None = None
+    demo_spend: float | None = None
+    cost_per_unit: float | None = None
+
+
+@strawberry.type
+class CohortMatrixResult:
+    group_by: str
+    start_date: str | None = None
+    end_date: str | None = None
+    target_msrp: float | None = None
+    total_visits: int = 0
+    total_consumers: int = 0
+    total_units_sold: int = 0
+    overall_conversion_pct: float | None = None
+    rows: list[CohortMatrixRow] = strawberry.field(default_factory=list)
+
+
+@strawberry.type
+class RepeatVisitBucket:
+    key: str
+    label: str
+    visits: int
+    unique_stores: int
+    consumers: int
+    units_sold: int
+    avg_consumers: float | None = None
+    avg_units_sold: float | None = None
+    conversion_pct: float | None = None
+    first_time_pct: float | None = None
+
+
+@strawberry.type
+class RepeatVisitCurveResult:
+    start_date: str | None = None
+    end_date: str | None = None
+    total_visits: int = 0
+    repeat_store_count: int = 0
+    headline: str = ""
+    recommended_cadence: str = ""
+    by_visit_ordinal: list[RepeatVisitBucket] = strawberry.field(default_factory=list)
+    by_cadence: list[RepeatVisitBucket] = strawberry.field(default_factory=list)
+
+
+def _banner_for_fact(fact: dict[str, Any], aliases: dict[str, str]) -> str:
+    from recaps.catalog_hygiene import clean_store_display_name
+
+    for cand in (fact.get("store"), fact.get("title_place")):
+        cleaned = clean_store_display_name(cand, aliases, strip_store_number=True)
+        if cleaned:
+            return cleaned
+    return "Other / Independent"
+
+
+def _market_for_fact(fact: dict[str, Any]) -> str:
+    city = (fact.get("city") or "").strip()
+    state = (fact.get("state") or "").strip().upper()
+    if city and state:
+        return f"{city}, {state}"
+    if state:
+        return state
+    if city:
+        return city
+    return "Unmapped market"
+
+
+def _matches_territory(
+    fact: dict[str, Any],
+    *,
+    states_set: set[str],
+    chains_low: list[str],
+    banner: str,
+) -> bool:
+    if states_set:
+        st = (fact.get("state") or "").strip().upper()
+        if st not in states_set:
+            return False
+    if chains_low:
+        haystack = " ".join(
+            part
+            for part in (
+                banner,
+                fact.get("store") or "",
+                fact.get("title_place") or "",
+            )
+            if part
+        ).casefold()
+        if not any(ch in haystack for ch in chains_low):
+            return False
+    return True
+
+
+def _ordinal_bucket(ordinal: int) -> tuple[str, str]:
+    if ordinal <= 1:
+        return "visit_1", "Visit #1"
+    if ordinal == 2:
+        return "visit_2", "Visit #2"
+    if ordinal == 3:
+        return "visit_3", "Visit #3"
+    return "visit_4_plus", "Visit #4+"
+
+
+def _cadence_bucket(days_since_prev: int) -> tuple[str, str]:
+    weeks = days_since_prev / 7.0
+    if weeks < 3.0:
+        return "under_3w", "< 3 wks"
+    if weeks < 6.0:
+        return "3_5w", "3–5 wks"
+    if weeks < 9.0:
+        return "6_8w", "6–8 wks"
+    return "9_plus_w", "9+ wks"
+
+
+def compute_repeat_visit_curve_from_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Pure computation for Repeat-Visit Curve & Optimal Rebook Cadence.
+
+    Each input row carries:
+      ``store_key``, ``day`` (date), ``in_window`` (bool), ``consumers`` (int|None),
+      ``units`` (int|None), ``base`` (int|None), ``ft_num`` (int), ``ft_den`` (int).
+    """
+    by_store: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        sk = (row.get("store_key") or "").strip()
+        day = row.get("day")
+        if not sk or day is None:
+            continue
+        by_store.setdefault(sk, []).append(row)
+
+    ordinal_order = [
+        ("visit_1", "Visit #1"),
+        ("visit_2", "Visit #2"),
+        ("visit_3", "Visit #3"),
+        ("visit_4_plus", "Visit #4+"),
+    ]
+    cadence_order = [
+        ("under_3w", "< 3 wks"),
+        ("3_5w", "3–5 wks"),
+        ("6_8w", "6–8 wks"),
+        ("9_plus_w", "9+ wks"),
+    ]
+
+    def _empty_bucket() -> dict[str, Any]:
+        return {
+            "visits": 0,
+            "stores": set(),
+            "consumers": 0,
+            "consumers_n": 0,
+            "units": 0,
+            "units_n": 0,
+            "base": 0,
+            "ft_num": 0,
+            "ft_den": 0,
+        }
+
+    ord_buckets = {k: _empty_bucket() for k, _ in ordinal_order}
+    cad_buckets = {k: _empty_bucket() for k, _ in cadence_order}
+    repeat_stores_in_window: set[str] = set()
+    total_visits = 0
+
+    def _add(b: dict[str, Any], sk: str, r: dict[str, Any]) -> None:
+        b["visits"] += 1
+        b["stores"].add(sk)
+        if r.get("consumers") is not None:
+            b["consumers"] += int(r["consumers"])
+            b["consumers_n"] += 1
+        if r.get("base"):
+            b["units"] += int(r.get("units") or 0)
+            b["base"] += int(r["base"])
+            b["units_n"] += 1
+        elif r.get("units") is not None:
+            b["units"] += int(r["units"])
+            b["units_n"] += 1
+        if r.get("ft_den"):
+            b["ft_num"] += int(r.get("ft_num") or 0)
+            b["ft_den"] += int(r["ft_den"])
+
+    for sk, store_rows in by_store.items():
+        store_rows.sort(key=lambda r: (r["day"], str(r.get("recap_key") or "")))
+        prev_day: date | None = None
+        for idx, r in enumerate(store_rows, start=1):
+            cur_day: date = r["day"]
+            gap_days = (cur_day - prev_day).days if prev_day is not None else None
+            prev_day = cur_day
+            if not r.get("in_window", True):
+                continue
+            total_visits += 1
+            okey, _olabel = _ordinal_bucket(idx)
+            _add(ord_buckets[okey], sk, r)
+            if idx >= 2:
+                repeat_stores_in_window.add(sk)
+            if gap_days is not None and gap_days >= 1:
+                ckey, _clabel = _cadence_bucket(gap_days)
+                _add(cad_buckets[ckey], sk, r)
+
+    def _finish(order: list[tuple[str, str]], store_map: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for k, label in order:
+            b = store_map[k]
+            if b["visits"] <= 0:
+                continue
+            conv = (
+                _round1((b["units"] / b["base"]) * 100.0)
+                if b["base"] > 0
+                else None
+            )
+            ft_pct = (
+                _round1((b["ft_num"] / b["ft_den"]) * 100.0)
+                if b["ft_den"] > 0
+                else None
+            )
+            out.append(
+                {
+                    "key": k,
+                    "label": label,
+                    "visits": b["visits"],
+                    "unique_stores": len(b["stores"]),
+                    "consumers": b["consumers"],
+                    "units_sold": b["units"],
+                    "avg_consumers": (
+                        _round1(b["consumers"] / b["consumers_n"])
+                        if b["consumers_n"]
+                        else None
+                    ),
+                    "avg_units_sold": (
+                        _round1(b["units"] / b["units_n"])
+                        if b["units_n"]
+                        else None
+                    ),
+                    "conversion_pct": conv,
+                    "first_time_pct": ft_pct,
+                }
+            )
+        return out
+
+    by_ordinal = _finish(ordinal_order, ord_buckets)
+    by_cadence = _finish(cadence_order, cad_buckets)
+
+    # Deterministic headline & recommended cadence
+    headline = ""
+    v1 = next((b for b in by_ordinal if b["key"] == "visit_1"), None)
+    repeat_candidates = [b for b in by_ordinal if b["key"] != "visit_1" and b["visits"] >= 2]
+    if v1 and repeat_candidates:
+        best_repeat = max(
+            repeat_candidates,
+            key=lambda b: (
+                b["conversion_pct"] if b["conversion_pct"] is not None else -1.0,
+                b["avg_units_sold"] if b["avg_units_sold"] is not None else -1.0,
+            ),
+        )
+        if v1["conversion_pct"] is not None and best_repeat["conversion_pct"] is not None:
+            diff = _round1(best_repeat["conversion_pct"] - v1["conversion_pct"])
+            direction = f"+{diff} pp higher" if diff > 0 else (f"{diff} pp" if diff < 0 else "steady")
+            headline = (
+                f"{best_repeat['label']} converts at {best_repeat['conversion_pct']}% "
+                f"vs {v1['conversion_pct']}% on Visit #1 ({direction})."
+            )
+        elif v1["avg_units_sold"] is not None and best_repeat["avg_units_sold"] is not None:
+            headline = (
+                f"{best_repeat['label']} averages {best_repeat['avg_units_sold']} units/demo "
+                f"vs {v1['avg_units_sold']} on Visit #1."
+            )
+
+    recommended_cadence = ""
+    solid_cadence = [b for b in by_cadence if b["visits"] >= 2 and (b["conversion_pct"] is not None or b["avg_units_sold"] is not None)]
+    if solid_cadence:
+        best_cad = max(
+            solid_cadence,
+            key=lambda b: (
+                b["conversion_pct"] if b["conversion_pct"] is not None else -1.0,
+                b["avg_units_sold"] if b["avg_units_sold"] is not None else -1.0,
+            ),
+        )
+        if best_cad["conversion_pct"] is not None:
+            recommended_cadence = (
+                f"Best rebook cadence: {best_cad['label']} "
+                f"({best_cad['conversion_pct']}% conversion across {best_cad['visits']} revisits)."
+            )
+        elif best_cad["avg_units_sold"] is not None:
+            recommended_cadence = (
+                f"Best rebook cadence: {best_cad['label']} "
+                f"({best_cad['avg_units_sold']} avg units/demo across {best_cad['visits']} revisits)."
+            )
+
+    return {
+        "total_visits": total_visits,
+        "repeat_store_count": len(repeat_stores_in_window),
+        "headline": headline,
+        "recommended_cadence": recommended_cadence,
+        "by_visit_ordinal": by_ordinal,
+        "by_cadence": by_cadence,
+    }
+
+
+def build_cohort_matrix(
+    tenant_id: int,
+    start: date | None,
+    end: date | None,
+    *,
+    group_by: str = "retailer",
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+) -> dict[str, Any]:
+    """Build Retailer Banner or Market cohort matrix from existing tables."""
+    from recaps.report_cache import cached_tenant_report
+    from utils.graphql.territory import normalize_chains, normalize_states
+
+    gb = "market" if (group_by or "").strip().lower() == "market" else "retailer"
+    norm_states = sorted(normalize_states(states))
+    norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+    cache_params: dict[str, Any] = {
+        "gb": gb,
+        "start": start.isoformat() if start else None,
+        "end": end.isoformat() if end else None,
+    }
+    if norm_states:
+        cache_params["states"] = norm_states
+    if norm_chains:
+        cache_params["chains"] = norm_chains
+
+    return cached_tenant_report(
+        "tenant_cohort_matrix",
+        tenant_id,
+        cache_params,
+        lambda: _build_cohort_matrix_uncached(
+            tenant_id,
+            start,
+            end,
+            group_by=gb,
+            states=norm_states,
+            chains=norm_chains,
+        ),
+        deepcopy_result=False,
+    )
+
+
+def _build_cohort_matrix_uncached(
+    tenant_id: int,
+    start: date | None,
+    end: date | None,
+    *,
+    group_by: str,
+    states: list[str],
+    chains: list[str],
+) -> dict[str, Any]:
+    from events.retailer_aliases import accepted_alias_map
+    from pilot.models import CanonicalVisit, RetailerSalesRow
+    from recaps.explain_facts import recap_facts
+    from recaps.models import CustomRecapFile
+    from recaps.shelf_check import (
+        SHELF_CATEGORY_IREGEX,
+        YES,
+        _image_q,
+        effective_answers,
+        visit_answer,
+    )
+    from recaps.store_places import tenant_places
+    from tenants.brand_kit import effective_target_msrp
+    from tenants.models import Tenant
+
+    tenant = Tenant.objects.filter(id=tenant_id).first()
+    msrp_dec = effective_target_msrp(tenant) if tenant is not None else None
+    target_msrp = float(msrp_dec) if msrp_dec is not None and msrp_dec > 0 else None
+
+    aliases = accepted_alias_map(tenant_id)
+    facts = recap_facts(tenant_id, start, end)
+    states_set = {s.upper() for s in states}
+    chains_low = [c.casefold() for c in chains]
+
+    filtered: list[tuple[dict[str, Any], str, str]] = []
+    for f in facts:
+        banner = _banner_for_fact(f, aliases)
+        if not _matches_territory(f, states_set=states_set, chains_low=chains_low, banner=banner):
+            continue
+        label = _market_for_fact(f) if group_by == "market" else banner
+        key = label.casefold()
+        filtered.append((f, key, label))
+
+    if not filtered:
+        return {
+            "group_by": group_by,
+            "start_date": start.isoformat() if start else None,
+            "end_date": end.isoformat() if end else None,
+            "target_msrp": target_msrp,
+            "total_visits": 0,
+            "total_consumers": 0,
+            "total_units_sold": 0,
+            "overall_conversion_pct": None,
+            "rows": [],
+        }
+
+    places = tenant_places(tenant_id)
+    event_ids = {int(f["event_id"]) for f, _, _ in filtered if f.get("event_id")}
+    event_store_map = places.for_event_ids(event_ids) if event_ids else {}
+
+    # Map custom recap IDs to cohort key for shelf OSA & observed price roll-up.
+    custom_recap_cohort: dict[int, str] = {}
+    store_key_cohort: dict[str, str] = {}
+
+    buckets: dict[str, dict[str, Any]] = {}
+    for f, key, label in filtered:
+        b = buckets.setdefault(
+            key,
+            {
+                "key": key,
+                "label": label,
+                "visits": 0,
+                "stores": set(),
+                "consumers": 0,
+                "consumers_n": 0,
+                "units": 0,
+                "units_n": 0,
+                "base": 0,
+                "audited_visits": 0,
+                "on_shelf_visits": 0,
+                "prices": [],
+                "pos_units": 0.0,
+                "pos_baseline": 0.0,
+                "demo_spend": 0.0,
+                "has_spend": False,
+            },
+        )
+        b["visits"] += 1
+        skey = event_store_map.get(int(f["event_id"])) if f.get("event_id") else None
+        store_ident = skey or f.get("place") or f"{f.get('store') or ''}|{f.get('state') or ''}"
+        if store_ident:
+            b["stores"].add(store_ident)
+        if skey:
+            store_key_cohort.setdefault(skey, key)
+        if f.get("consumers") is not None:
+            b["consumers"] += int(f["consumers"])
+            b["consumers_n"] += 1
+        if f.get("base"):
+            b["units"] += int(f.get("units") or 0)
+            b["base"] += int(f["base"])
+            b["units_n"] += 1
+        elif f.get("units") is not None:
+            b["units"] += int(f["units"])
+            b["units_n"] += 1
+        if f.get("kind") == "custom":
+            custom_recap_cohort[int(f["id"])] = key
+
+    # Shelf compliance (OSA % & avg shelf price) from existing shelf readings
+    if custom_recap_cohort:
+        by_recap: dict[int, list[dict[str, Any]]] = {}
+        files = (
+            CustomRecapFile.objects.filter(
+                custom_recap_id__in=list(custom_recap_cohort.keys()),
+                file_recap_category__name__iregex=SHELF_CATEGORY_IREGEX,
+            )
+            .filter(_image_q())
+            .select_related("shelf_reading", "shelf_correction")
+        )
+        for rf in files:
+            ans = effective_answers(
+                getattr(rf, "shelf_reading", None),
+                getattr(rf, "shelf_correction", None),
+            )
+            if ans is not None:
+                by_recap.setdefault(rf.custom_recap_id, []).append(ans)
+        for rid, known in by_recap.items():
+            ckey = custom_recap_cohort.get(rid)
+            if not ckey or ckey not in buckets:
+                continue
+            b = buckets[ckey]
+            visit = visit_answer(known)
+            b["audited_visits"] += 1
+            if visit["product_on_shelf"] == YES:
+                b["on_shelf_visits"] += 1
+            for ans in known:
+                if ans.get("price") is not None:
+                    try:
+                        b["prices"].append(float(ans["price"]))
+                    except (TypeError, ValueError):
+                        pass
+
+    # POS lift % per cohort from matched RetailerSalesRow in window
+    if store_key_cohort:
+        pos_qs = RetailerSalesRow.objects.filter(
+            tenant_id=tenant_id,
+            sales_import__is_active_version=True,
+            match_status=RetailerSalesRow.MATCH_MATCHED,
+            store_key__in=list(store_key_cohort.keys()),
+        ).exclude(register_units__isnull=True).exclude(baseline_units__isnull=True)
+        if start is not None:
+            pos_qs = pos_qs.filter(week_start__gte=start)
+        if end is not None:
+            pos_qs = pos_qs.filter(week_start__lte=end)
+        for sk, reg_u, base_u in pos_qs.values_list("store_key", "register_units", "baseline_units"):
+            ckey = store_key_cohort.get(sk)
+            if not ckey or ckey not in buckets:
+                continue
+            base_f = float(base_u or 0)
+            if base_f > 0:
+                buckets[ckey]["pos_units"] += float(reg_u or 0)
+                buckets[ckey]["pos_baseline"] += base_f
+
+    # Client-visible brand demo spend from CanonicalVisit (same spend shown on /buyer-report)
+    if store_key_cohort or event_ids:
+        cv_qs = CanonicalVisit.objects.filter(
+            tenant_id=tenant_id,
+            exclude_from_aggregates=False,
+        ).exclude(status=CanonicalVisit.STATUS_CANCELLED)
+        if start is not None:
+            cv_qs = cv_qs.filter(visit_date__gte=start)
+        if end is not None:
+            cv_qs = cv_qs.filter(visit_date__lte=end)
+        for sk, cost, chain_lbl, market_lbl, st_code in cv_qs.values_list(
+            "store_key",
+            "cached_supported_cost",
+            "chain_label",
+            "market",
+            "state_code",
+        ):
+            if cost is None or float(cost) <= 0:
+                continue
+            ckey = store_key_cohort.get(sk or "")
+            if not ckey:
+                lbl = (
+                    (market_lbl or st_code or "").strip()
+                    if group_by == "market"
+                    else (chain_lbl or "").strip()
+                )
+                if lbl and lbl.casefold() in buckets:
+                    ckey = lbl.casefold()
+            if ckey and ckey in buckets:
+                buckets[ckey]["demo_spend"] += float(cost)
+                buckets[ckey]["has_spend"] = True
+
+    all_prices = [p for b in buckets.values() for p in b["prices"]]
+    price_baseline = target_msrp or (
+        sum(all_prices) / len(all_prices) if all_prices else None
+    )
+
+    rows_out: list[dict[str, Any]] = []
+    tot_visits = 0
+    tot_consumers = 0
+    tot_units = 0
+    tot_base = 0
+    for b in buckets.values():
+        tot_visits += b["visits"]
+        tot_consumers += b["consumers"]
+        tot_units += b["units"]
+        tot_base += b["base"]
+
+        conv = _round1((b["units"] / b["base"]) * 100.0) if b["base"] > 0 else None
+        avg_u = _round1(b["units"] / b["units_n"]) if b["units_n"] > 0 else None
+        avg_c = _round1(b["consumers"] / b["consumers_n"]) if b["consumers_n"] > 0 else None
+        osa = (
+            _round1((b["on_shelf_visits"] / b["audited_visits"]) * 100.0)
+            if b["audited_visits"] > 0
+            else None
+        )
+        avg_price = (
+            _round2(sum(b["prices"]) / len(b["prices"])) if b["prices"] else None
+        )
+        price_var = (
+            _round1(((avg_price - price_baseline) / price_baseline) * 100.0)
+            if avg_price is not None and price_baseline and price_baseline > 0
+            else None
+        )
+        pos_lift = (
+            _round1(((b["pos_units"] - b["pos_baseline"]) / b["pos_baseline"]) * 100.0)
+            if b["pos_baseline"] > 0
+            else None
+        )
+        spend = _round2(b["demo_spend"]) if b["has_spend"] and b["demo_spend"] > 0 else None
+        cpu = (
+            _round2(spend / b["units"])
+            if spend is not None and b["units"] > 0
+            else None
+        )
+
+        rows_out.append(
+            {
+                "cohort_key": b["key"],
+                "label": b["label"],
+                "visits": b["visits"],
+                "unique_stores": len(b["stores"]),
+                "consumers": b["consumers"],
+                "units_sold": b["units"],
+                "conversion_pct": conv,
+                "avg_units_per_demo": avg_u,
+                "avg_consumers_per_demo": avg_c,
+                "osa_rate_pct": osa,
+                "audited_visits": b["audited_visits"],
+                "avg_shelf_price": avg_price,
+                "price_variance_pct": price_var,
+                "pos_lift_pct": pos_lift,
+                "demo_spend": spend,
+                "cost_per_unit": cpu,
+            }
+        )
+
+    rows_out.sort(
+        key=lambda r: (-r["units_sold"], -r["visits"], -r["consumers"], r["label"].casefold())
+    )
+    overall_conv = _round1((tot_units / tot_base) * 100.0) if tot_base > 0 else None
+    return {
+        "group_by": group_by,
+        "start_date": start.isoformat() if start else None,
+        "end_date": end.isoformat() if end else None,
+        "target_msrp": target_msrp,
+        "total_visits": tot_visits,
+        "total_consumers": tot_consumers,
+        "total_units_sold": tot_units,
+        "overall_conversion_pct": overall_conv,
+        "rows": rows_out[:60],
+    }
+
+
+def build_repeat_visit_curve(
+    tenant_id: int,
+    start: date | None,
+    end: date | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+) -> dict[str, Any]:
+    from recaps.report_cache import cached_tenant_report
+    from utils.graphql.territory import normalize_chains, normalize_states
+
+    norm_states = sorted(normalize_states(states))
+    norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+    cache_params: dict[str, Any] = {
+        "start": start.isoformat() if start else None,
+        "end": end.isoformat() if end else None,
+    }
+    if norm_states:
+        cache_params["states"] = norm_states
+    if norm_chains:
+        cache_params["chains"] = norm_chains
+
+    return cached_tenant_report(
+        "tenant_repeat_visit_curve",
+        tenant_id,
+        cache_params,
+        lambda: _build_repeat_visit_curve_uncached(
+            tenant_id, start, end, states=norm_states, chains=norm_chains
+        ),
+        deepcopy_result=False,
+    )
+
+
+def _build_repeat_visit_curve_uncached(
+    tenant_id: int,
+    start: date | None,
+    end: date | None,
+    *,
+    states: list[str],
+    chains: list[str],
+) -> dict[str, Any]:
+    from events.retailer_aliases import accepted_alias_map
+    from recaps.explain_facts import recap_facts
+    from recaps.models import ConsumerEngagements, CustomFieldValue
+    from recaps.store_places import tenant_places
+    from recaps.tenant_overview import (
+        _add_audience_from_pairs,
+        _asks_first_time,
+        _leading_int,
+    )
+
+    # Load full lifetime approved history so Visit #1/#2/#3/#4+ is true ordinal at each door.
+    all_facts = recap_facts(tenant_id, None, None)
+    if not all_facts:
+        return {
+            "start_date": start.isoformat() if start else None,
+            "end_date": end.isoformat() if end else None,
+            **compute_repeat_visit_curve_from_rows([]),
+        }
+
+    aliases = accepted_alias_map(tenant_id)
+    places = tenant_places(tenant_id)
+    event_ids = {int(f["event_id"]) for f in all_facts if f.get("event_id")}
+    event_store_map = places.for_event_ids(event_ids) if event_ids else {}
+
+    states_set = {s.upper() for s in states}
+    chains_low = [c.casefold() for c in chains]
+
+    custom_ids_in_window: list[int] = []
+    legacy_ids_in_window: list[int] = []
+    staged: list[dict[str, Any]] = []
+
+    for f in all_facts:
+        banner = _banner_for_fact(f, aliases)
+        if not _matches_territory(f, states_set=states_set, chains_low=chains_low, banner=banner):
+            continue
+        day: date = f["day"]
+        in_window = (start is None or day >= start) and (end is None or day <= end)
+        skey = event_store_map.get(int(f["event_id"])) if f.get("event_id") else None
+        if not skey:
+            skey = (f.get("place") or "").strip() or (
+                f"{(f.get('store') or f.get('title_place') or '').casefold()}|{f.get('state') or ''}"
+            )
+        if not skey or skey == "|":
+            continue
+        rkey = f"{'C' if f['kind'] == 'custom' else 'L'}{f['id']}"
+        if in_window:
+            if f["kind"] == "custom":
+                custom_ids_in_window.append(int(f["id"]))
+            else:
+                legacy_ids_in_window.append(int(f["id"]))
+        staged.append(
+            {
+                "recap_key": rkey,
+                "store_key": skey,
+                "day": day,
+                "in_window": in_window,
+                "consumers": f.get("consumers"),
+                "units": f.get("units"),
+                "base": f.get("base"),
+                "ft_num": 0,
+                "ft_den": 0,
+            }
+        )
+
+    ft_by_recap: dict[str, tuple[int, int]] = {}
+    if custom_ids_in_window:
+        pairs_by_recap: dict[int, list[tuple[str, str]]] = {}
+        for rid, fname, val in (
+            CustomFieldValue.objects.filter(
+                custom_recap_id__in=custom_ids_in_window,
+                custom_field__name__icontains="first",
+            )
+            .values_list("custom_recap_id", "custom_field__name", "value")
+            .iterator()
+        ):
+            if fname and _asks_first_time(fname) and _leading_int(val) is not None:
+                pairs_by_recap.setdefault(int(rid), []).append((fname, val))
+        for rid, pairs in pairs_by_recap.items():
+            aud = {
+                "first_time_consumers": 0,
+                "brand_aware_consumers": 0,
+                "willing_to_purchase": 0,
+            }
+            _add_audience_from_pairs(pairs, aud)
+            ft_by_recap[f"C{rid}"] = (int(aud["first_time_consumers"]), 0)
+
+    if legacy_ids_in_window:
+        for rid, total_c, ft_c in ConsumerEngagements.objects.filter(
+            recap_id__in=legacy_ids_in_window
+        ).values_list("recap_id", "total_consumer", "first_time_consumers"):
+            if total_c and int(total_c) > 0:
+                prev_ft, prev_tot = ft_by_recap.get(f"L{rid}", (0, 0))
+                ft_by_recap[f"L{rid}"] = (
+                    prev_ft + max(0, int(ft_c or 0)),
+                    prev_tot + max(0, int(total_c or 0)),
+                )
+
+    for row in staged:
+        ft_entry = ft_by_recap.get(row["recap_key"])
+        if ft_entry:
+            ft_n, ft_d = ft_entry
+            if ft_d <= 0:
+                ft_d = int(row["consumers"] or row["base"] or 0)
+            if ft_d > 0 and ft_n <= ft_d:
+                row["ft_num"] = ft_n
+                row["ft_den"] = ft_d
+
+    res = compute_repeat_visit_curve_from_rows(staged)
+    return {
+        "start_date": start.isoformat() if start else None,
+        "end_date": end.isoformat() if end else None,
+        **res,
+    }
+
+
+@strawberry.type
+class CohortAnalyticsQueries:
+    @strawberry.field(permission_classes=[StrictIsAuthenticated])
+    async def tenant_cohort_matrix(
+        self,
+        info: strawberry.Info,
+        tenant_id: strawberry.ID,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        group_by: str = "retailer",
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
+    ) -> CohortMatrixResult | None:
+        """Side-by-side retailer banner or market cohort comparison matrix."""
+        from recaps.explain_schema import _scope
+
+        target, _staff = await _scope(info, tenant_id)
+        if target is None:
+            return None
+        start_d, end_d = _iso_date(start_date), _iso_date(end_date)
+
+        def _build():
+            data = build_cohort_matrix(
+                target,
+                start_d,
+                end_d,
+                group_by=group_by,
+                states=states,
+                chains=chains,
+            )
+            return CohortMatrixResult(
+                group_by=data["group_by"],
+                start_date=data["start_date"],
+                end_date=data["end_date"],
+                target_msrp=data["target_msrp"],
+                total_visits=data["total_visits"],
+                total_consumers=data["total_consumers"],
+                total_units_sold=data["total_units_sold"],
+                overall_conversion_pct=data["overall_conversion_pct"],
+                rows=[CohortMatrixRow(**r) for r in data["rows"]],
+            )
+
+        try:
+            return await sync_to_async(_build, thread_sensitive=True)()
+        except Exception:  # noqa: BLE001
+            logger.exception("tenantCohortMatrix failed tenant=%s", target)
+            return None
+
+    @strawberry.field(permission_classes=[StrictIsAuthenticated])
+    async def tenant_repeat_visit_curve(
+        self,
+        info: strawberry.Info,
+        tenant_id: strawberry.ID,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
+    ) -> RepeatVisitCurveResult | None:
+        """Visit #1 vs #2 vs #3 vs #4+ repeat-visit curve & optimal rebook cadence."""
+        from recaps.explain_schema import _scope
+
+        target, _staff = await _scope(info, tenant_id)
+        if target is None:
+            return None
+        start_d, end_d = _iso_date(start_date), _iso_date(end_date)
+
+        def _build():
+            data = build_repeat_visit_curve(
+                target, start_d, end_d, states=states, chains=chains
+            )
+            return RepeatVisitCurveResult(
+                start_date=data["start_date"],
+                end_date=data["end_date"],
+                total_visits=data["total_visits"],
+                repeat_store_count=data["repeat_store_count"],
+                headline=data["headline"],
+                recommended_cadence=data["recommended_cadence"],
+                by_visit_ordinal=[RepeatVisitBucket(**b) for b in data["by_visit_ordinal"]],
+                by_cadence=[RepeatVisitBucket(**b) for b in data["by_cadence"]],
+            )
+
+        try:
+            return await sync_to_async(_build, thread_sensitive=True)()
+        except Exception:  # noqa: BLE001
+            logger.exception("tenantRepeatVisitCurve failed tenant=%s", target)
+            return None

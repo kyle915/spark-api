@@ -266,6 +266,16 @@ class ShelfVoiceCompetitorPromo:
 
 
 @strawberry.type
+class ShelfTrendPoint:
+    week_start: str
+    audited_visits: int
+    osa_rate_pct: float | None = None
+    price_tag_rate_pct: float | None = None
+    oos_gaps: int = 0
+    avg_price: str | None = None
+
+
+@strawberry.type
 class ShelfVoiceHub:
     status: str
     start_date: str
@@ -290,6 +300,11 @@ class ShelfVoiceHub:
     before_after_pairs: list[ShelfVoiceBeforeAfterPair]
     competitor_markets: list[ShelfVoiceCompetitorMarket]
     competitor_promos: list[ShelfVoiceCompetitorPromo]
+    prior_osa_rate_pct: float | None = None
+    prior_price_tag_rate_pct: float | None = None
+    osa_delta_pp: float | None = None
+    price_tag_delta_pp: float | None = None
+    weekly_trend: list[ShelfTrendPoint] = strawberry.field(default_factory=list)
 
 
 def _answers_type(answers: dict) -> ShelfAnswers:
@@ -585,6 +600,13 @@ class ShelfCheckQueries:
                 competitor_promos=[
                     ShelfVoiceCompetitorPromo(**row)
                     for row in data["competitor_promos"]
+                ],
+                prior_osa_rate_pct=data.get("prior_osa_rate_pct"),
+                prior_price_tag_rate_pct=data.get("prior_price_tag_rate_pct"),
+                osa_delta_pp=data.get("osa_delta_pp"),
+                price_tag_delta_pp=data.get("price_tag_delta_pp"),
+                weekly_trend=[
+                    ShelfTrendPoint(**row) for row in (data.get("weekly_trend") or [])
                 ],
             )
 

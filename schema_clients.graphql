@@ -1605,6 +1605,21 @@ type BestRecapMonth {
   consumersCount: Int!
 }
 
+type BiDatasetDescriptor {
+  key: String!
+  label: String!
+  description: String!
+  urlPath: String!
+}
+
+type BiFeedTokenResult {
+  ok: Boolean!
+  message: String!
+  token: String!
+  expiresAt: String!
+  datasets: [BiDatasetDescriptor!]!
+}
+
 """
 BillingEntity(id, uuid, name, state, tenant, created_by, updated_by, created_at, updated_at)
 """
@@ -1779,6 +1794,16 @@ type BrandCostRollupRow {
   hasIncompleteCosts: Boolean!
   costPerSample: String
   costPerObservedUnit: String
+}
+
+type BrandDataPackExportResult {
+  ok: Boolean!
+  message: String!
+  filename: String!
+  mimeType: String!
+  isBase64: Boolean!
+  content: String!
+  totalRows: Int!
 }
 
 type BrandGroupAccessGrant {
@@ -2215,6 +2240,7 @@ type BuyerPitchDeckSummary {
   lastViewedAt: String
   createdAt: String!
   createdByEmail: String
+  deckType: String!
 }
 
 type CalloutLink {
@@ -2850,6 +2876,22 @@ input ClientRegisterInput {
   tenantId: ID = null
 }
 
+type ClientSheetSyncConfig {
+  sheetUrl: String!
+  serviceAccountEmail: String!
+  configured: Boolean!
+  availableTabs: [String!]!
+  datasets: [BiDatasetDescriptor!]!
+}
+
+type ClientSheetSyncResult {
+  ok: Boolean!
+  message: String!
+  sheetUrl: String!
+  tabsSynced: Int!
+  totalRows: Int!
+}
+
 type ClientTodayCompletion {
   scheduled: Int!
   filed: Int!
@@ -2929,6 +2971,37 @@ input CoBrandInput {
   clientMutationId: ID = null
   tenantId: ID!
   productIds: [ID!]!
+}
+
+type CohortMatrixResult {
+  groupBy: String!
+  startDate: String
+  endDate: String
+  targetMsrp: Float
+  totalVisits: Int!
+  totalConsumers: Int!
+  totalUnitsSold: Int!
+  overallConversionPct: Float
+  rows: [CohortMatrixRow!]!
+}
+
+type CohortMatrixRow {
+  cohortKey: String!
+  label: String!
+  visits: Int!
+  uniqueStores: Int!
+  consumers: Int!
+  unitsSold: Int!
+  conversionPct: Float
+  avgUnitsPerDemo: Float
+  avgConsumersPerDemo: Float
+  osaRatePct: Float
+  auditedVisits: Int!
+  avgShelfPrice: Float
+  priceVariancePct: Float
+  posLiftPct: Float
+  demoSpend: Float
+  costPerUnit: Float
 }
 
 enum ColorSchemeEnum {
@@ -3281,14 +3354,9 @@ type ConsumerReceiptType implements Node {
   createdAt: String!
   updatedAt: String!
   eventId: ID
-  consumerName: String
-  consumerEmail: String
-  consumerPhone: String
   storeName: String
   purchaseDate: String
   product: String
-  payoutMethod: String
-  payoutHandle: String
   paidAt: String
   isFlagged: Boolean!
   flagReason: String
@@ -3301,6 +3369,11 @@ type ConsumerReceiptType implements Node {
   event: Event
   campaign: ReceiptCampaignType
   reviewedBy: SparkUserType
+  consumerName: String
+  consumerEmail: String
+  consumerPhone: String
+  payoutMethod: String
+  payoutHandle: String
   eventName: String
   campaignName: String
   amount: String
@@ -4871,6 +4944,7 @@ type DemoBudgetPacingAndLeaderboard {
   leaderboard: [RoiLeaderboardRow!]!
   groupBy: String!
   sortBy: String!
+  monthlyTrend: [MonthlyPacingPoint!]!
 }
 
 type DemoBudgetTargetItem {
@@ -5093,6 +5167,19 @@ type EarningsShiftRow {
   estimatedPay: Float
 }
 
+type EfficiencyHeatmapCell {
+  weekday: String!
+  daypart: String!
+  recaps: Int!
+  sampled: Int!
+  sold: Int!
+  hours: Float!
+  unitsPerHour: Float
+  conversionPct: Float
+  avgUnitsPerVisit: Float
+  avgConsumersPerVisit: Float
+}
+
 type EfficiencyRow {
   label: String!
   recaps: Int!
@@ -5101,6 +5188,9 @@ type EfficiencyRow {
   hours: Float!
   samplesPerHour: Float
   unitsPerHour: Float
+  conversionPct: Float
+  avgUnitsPerVisit: Float
+  avgConsumersPerVisit: Float
 }
 
 input EmailCampaignReportInput {
@@ -5673,6 +5763,8 @@ type FieldEfficiency {
   headline: String!
   headlineSource: String!
   ratesHeld: Int!
+  heatmap: [EfficiencyHeatmapCell!]!
+  retailers: [String!]!
 }
 
 type FieldMarketingBoard {
@@ -7547,6 +7639,16 @@ type MonthlyDataPoint {
   eventsCount: Int!
 }
 
+type MonthlyPacingPoint {
+  month: String!
+  label: String!
+  targetAmount: String
+  spentAmount: String!
+  committedAmount: String!
+  projectedAmount: String!
+  visitCount: Int!
+}
+
 type MonthlyPerformanceTrend {
   dataPoints: [MonthlyDataPoint!]!
 }
@@ -7762,7 +7864,8 @@ type Mutation {
   deleteDemoBudgetTarget(uuid: String!, tenantId: ID = null): DemoBudgetTargetResult!
   discardTodayAttentionItems(items: [TodayAttentionDiscardItemInput!]!, tenantId: ID = null): TodayAttentionDiscardResult!
   togglePhotoWallPin(photoId: String!, pinned: Boolean = null, note: String = null, tenantId: ID = null): PhotoWallPinResult!
-  createBuyerPitchDeck(title: String!, tenantId: ID = null, subtitle: String = null, buyerName: String = null, introNote: String = null, periodStart: String = null, periodEnd: String = null, retailerFilter: String = null, marketFilter: String = null, providerUuid: String = null, includeCosts: Boolean! = false, passcode: String = null, expiresInDays: Int = null, pinnedPhotoIds: [String!] = null): BuyerPitchDeckCreateResult!
+  createBuyerPitchDeck(title: String!, tenantId: ID = null, subtitle: String = null, buyerName: String = null, introNote: String = null, periodStart: String = null, periodEnd: String = null, retailerFilter: String = null, marketFilter: String = null, providerUuid: String = null, includeCosts: Boolean! = false, passcode: String = null, expiresInDays: Int = null, pinnedPhotoIds: [String!] = null, slideConfigJson: String = null, deckType: String = null): BuyerPitchDeckCreateResult!
+  createPostWaveFollowupDeck(tenantId: ID = null, requestId: ID = null, retailerFilter: String = null, marketFilter: String = null, buyerName: String = null, includeCosts: Boolean! = false, slideConfigJson: String = null): BuyerPitchDeckCreateResult!
   revokeBuyerPitchDeck(deckUuid: String!, tenantId: ID = null): BuyerPitchDeckRevokeResult!
   askBrandChat(tenantId: ID!, question: String!, conversationId: ID = null, currentPath: String = null): BrandChatReply!
   clearBrandChat(tenantId: ID!, conversationId: ID = null): BrandChatClearResult!
@@ -7793,6 +7896,11 @@ type Mutation {
   createClientRecapDraft(tenantId: ID!, startDate: String!, endDate: String!): ClientRecapDraftResult!
   updateClientRecapDraft(uuid: String!, title: String = null, summary: String = null, takeaways: [String!] = null, photoIds: [ID!] = null, nextSteps: [String!] = null, hiddenQuotes: [String!] = null, keptVisits: [String!] = null): ClientRecapDraftResult!
   setClientRecapDeckStatus(uuid: String!, status: String!): ClientRecapDraftResult!
+  saveClientSheetSyncUrl(tenantId: ID!, sheetUrl: String!): ClientSheetSyncResult!
+  triggerClientSheetSync(tenantId: ID!, sheetUrl: String = null): ClientSheetSyncResult!
+  exportFullBrandDataPack(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): BrandDataPackExportResult!
+  mintBiFeedToken(tenantId: ID!): BiFeedTokenResult!
+  createPhotoAlbumShareLink(tenantId: ID!, photoIds: [String!]!, title: String! = "", note: String! = ""): PhotoAlbumShareResult!
   register(input: ClientRegisterInput!): RegisterResponse!
   socialAuthGoogle(input: GoogleSocialAuthInput!): SocialAuthResponse!
   socialAuthApple(input: AppleSocialAuthInput!): SocialAuthResponse!
@@ -8098,6 +8206,7 @@ type Mutation {
   sendTestRegionalAlert(subscriptionUuid: String!, tenantId: ID = null): RegionalAlertTestOutcome!
   upsertStorageStockItem(tenantId: ID!, market: String!, skuLabel: String!, stockItemUuid: String = null, productId: ID = null, storageAddress: String = null, unitType: String! = "cases", quantityOnHand: Int = null, unitsPerCase: Int! = 12, lowStockThreshold: Int! = 5, notes: String! = ""): InventoryActionPayload!
   recordInventoryMovement(tenantId: ID!, stockItemUuid: String!, movementType: String!, quantityDelta: Int!, trackingNumber: String! = "", note: String! = ""): InventoryActionPayload!
+  logClientReplenishmentShipment(tenantId: ID!, stockItemUuid: String!, quantityDelta: Int!, trackingNumber: String! = "", note: String! = ""): InventoryActionPayload!
   deleteStorageStockItem(tenantId: ID!, stockItemUuid: String!): InventoryActionPayload!
   upsertDemoKit(tenantId: ID!, kitName: String!, kitUuid: String = null, kitCode: String! = "", contents: String! = "", market: String! = "", status: String! = "in_storage", ambassadorId: ID = null, trackingNumber: String! = "", returnDueAt: String = null, notes: String! = ""): InventoryActionPayload!
   updateDemoKitCustody(tenantId: ID!, kitUuid: String!, status: String!, ambassadorId: ID = null, trackingNumber: String = null, returnDueAt: String = null, notes: String = null): InventoryActionPayload!
@@ -8540,6 +8649,15 @@ type PerformanceInsights {
   growthRate: Float!
 }
 
+type PhotoAlbumShareResult {
+  ok: Boolean!
+  message: String!
+  token: String!
+  urlPath: String!
+  photoCount: Int!
+  expiresAt: String!
+}
+
 type PhotoGalleryPage {
   total: Int!
   photos: [GalleryPhoto!]!
@@ -8900,6 +9018,25 @@ type PosFeedDropItem {
   unmatchedRows: Int
   receivedAt: String!
   processedAt: String
+}
+
+type PosHaloSummary {
+  available: Boolean!
+  note: String!
+  baselineAvgUnits: Float
+  demoWeekLiftPct: Float
+  postDemoHaloPct: Float
+  matchedStores: Int!
+  weeks: [PosHaloWeekItem!]!
+}
+
+type PosHaloWeekItem {
+  offset: Int!
+  label: String!
+  avgUnits: Float!
+  totalUnits: Int!
+  storeWeeks: Int!
+  liftPct: Float
 }
 
 type PosImportHistoryItem {
@@ -9406,7 +9543,7 @@ type Query {
   tenantWhatChanged(tenantId: ID!, startDate: String = null, endDate: String = null): WhatChanged
   tenantCallouts(tenantId: ID!, startDate: String = null, endDate: String = null): [DashboardCallout!]!
   chartAnswer(tenantId: ID!, chart: String!, question: String!, startDate: String = null, endDate: String = null): ChartAnswer!
-  tenantSampleNext(tenantId: ID!): SampleNext
+  tenantSampleNext(tenantId: ID!, states: [String!] = null, chains: [String!] = null): SampleNext
   recapPhotoPicks(recapId: ID!): RecapPhotoPicksResult!
   clientRecapDraft(uuid: String!): ClientRecapDraftResult!
   clientRecapDrafts(tenantId: ID!, first: Int! = 20): [ClientRecapDraftSummary!]!
@@ -9419,6 +9556,9 @@ type Query {
   recapStoreKey(tenantId: ID!, recapId: ID!): String
   tenantStoreLinks(tenantId: ID!): [StoreLink!]!
   tenantSkuScorecard(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null, productIds: [ID!] = null, limit: Int = null): TenantSkuScorecard!
+  tenantCohortMatrix(tenantId: ID!, startDate: String = null, endDate: String = null, groupBy: String! = "retailer", states: [String!] = null, chains: [String!] = null): CohortMatrixResult
+  tenantRepeatVisitCurve(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): RepeatVisitCurveResult
+  clientSheetSyncConfig(tenantId: ID!): ClientSheetSyncConfig
   monthHighlight(tenantId: ID!, month: String!): MonthHighlight
   myNotificationPreferences(audience: String = null): [NotificationPreferenceItem!]!
   recapReviewerSummary(recapId: ID!, isCustom: Boolean! = false, generateIfMissing: Boolean! = false): RecapReviewerSummary
@@ -9434,7 +9574,7 @@ type Query {
   programBrief(tenantId: ID!, startDate: String!, endDate: String!): ProgramBriefView
   tenantStoreInsights(tenantId: ID!): TenantStoreInsights
   brandInsightReview: [BrandInsightReviewBrand!]
-  demoBudgetPacingAndLeaderboard(month: String = null, groupBy: String! = "retailer", sortBy: String! = "units_per_dollar", tenantId: ID = null): DemoBudgetPacingAndLeaderboard
+  demoBudgetPacingAndLeaderboard(month: String = null, groupBy: String! = "retailer", sortBy: String! = "units_per_dollar", tenantId: ID = null, states: [String!] = null, chains: [String!] = null): DemoBudgetPacingAndLeaderboard
   todayAttentionQueue(tenantId: ID = null): TodayAttentionQueue
   photoWall(tenantId: ID = null, startDate: String = null, endDate: String = null, retailer: String = null, market: String = null, sku: String = null, category: String = null, search: String = null, pinnedOnly: Boolean! = false, first: Int! = 60, offset: Int! = 0): PhotoWallResult!
   buyerPitchDecks(tenantId: ID = null): [BuyerPitchDeckSummary!]!
@@ -9608,6 +9748,7 @@ type Query {
   receipts(first: Int = null, after: String = null, last: Int = null, before: String = null, filters: ConsumerReceiptFiltersInput = null): ConsumerReceiptTypeCountableConnection!
   receiptCampaigns(filters: ReceiptCampaignFiltersInput = null): [ReceiptCampaignType!]!
   eventReceiptUploadLink(eventId: ID!): EventReceiptUploadLinkType!
+  receiptCampaignAnalytics(tenantId: ID = null, campaignId: ID = null, startDate: String = null, endDate: String = null): ReceiptCampaignAnalytics!
   invoices(filters: InvoiceFiltersInput = null): [Invoice!]!
   invoice(id: ID!): Invoice
   jobBoard(tenantId: ID = null): JobBoard!
@@ -9628,7 +9769,7 @@ type Query {
   brandCostDashboard(groupBy: String! = "store", periodStart: String = null, periodEnd: String = null, providerUuid: String = null): BrandCostDashboard!
   financeExceptionQueue(exceptionType: String = null, status: String = null, providerUuid: String = null, storeKey: String = null, periodStart: String = null, periodEnd: String = null): FinanceQueueView!
   financeExceptionDisputePack(exceptionUuid: String!, polish: Boolean! = false): FinanceDisputePack
-  retailerPosDashboard(periodStart: String = null, periodEnd: String = null, storeKey: String = null, contributionPerUnit: String = null): RetailerPosDashboard!
+  retailerPosDashboard(periodStart: String = null, periodEnd: String = null, storeKey: String = null, contributionPerUnit: String = null, states: [String!] = null, chains: [String!] = null): RetailerPosDashboard!
   storeRecommendationActions(storeKey: String = null): [StoreActionItem!]!
   posAutomationWorkspace: PosAutomationWorkspace!
   multiBrandPortfolio(startDate: String = null, endDate: String = null, tenantIds: [ID!] = null): MultiBrandPortfolioView!
@@ -9868,6 +10009,50 @@ input ReassignRecapEventInput {
   clientMutationId: ID = null
   recapId: ID!
   eventId: ID!
+}
+
+type RebateCampaignSummary {
+  id: ID!
+  uuid: String!
+  name: String!
+  slug: String!
+  publicUrl: String!
+  isActive: Boolean!
+  rewardAmount: Float!
+  budgetCap: Float
+  totalPaid: Float!
+  totalCommitted: Float!
+  budgetRemaining: Float
+  submitted: Int!
+  validated: Int!
+  paid: Int!
+  rejected: Int!
+}
+
+type RebateProductBreakdown {
+  productName: String!
+  submitted: Int!
+  validated: Int!
+  paid: Int!
+  rebatePaid: Float!
+  receiptPurchaseTotal: Float!
+}
+
+type RebateStoreBreakdown {
+  storeName: String!
+  submitted: Int!
+  validated: Int!
+  paid: Int!
+  rebatePaid: Float!
+  receiptPurchaseTotal: Float!
+}
+
+type RebateTrendPoint {
+  weekStart: String!
+  submitted: Int!
+  validated: Int!
+  paid: Int!
+  rebatePaid: Float!
 }
 
 input RebookLastCrewInput {
@@ -10483,6 +10668,28 @@ type RecapTypeCounts {
   types: [RecapTypeCount!]!
 }
 
+type ReceiptCampaignAnalytics {
+  startDate: String
+  endDate: String
+  sampledConsumers: Int!
+  submitted: Int!
+  pending: Int!
+  validated: Int!
+  paid: Int!
+  rejected: Int!
+  rebatePaid: Float!
+  rebateCommitted: Float!
+  receiptPurchaseTotal: Float!
+  costPerVerifiedBuyer: Float
+  redemptionRatePct: Float
+  approvalRatePct: Float
+  medianDaysToRedeem: Float
+  campaigns: [RebateCampaignSummary!]!
+  topStores: [RebateStoreBreakdown!]!
+  topProducts: [RebateProductBreakdown!]!
+  weeklyTrend: [RebateTrendPoint!]!
+}
+
 input ReceiptCampaignFiltersInput {
   clientMutationId: ID = null
   tenantId: ID = null
@@ -10751,6 +10958,30 @@ type RenameCatalogLabelResponse {
   message: String!
   recapsUpdated: Int!
   clientMutationId: ID
+}
+
+type RepeatVisitBucket {
+  key: String!
+  label: String!
+  visits: Int!
+  uniqueStores: Int!
+  consumers: Int!
+  unitsSold: Int!
+  avgConsumers: Float
+  avgUnitsSold: Float
+  conversionPct: Float
+  firstTimePct: Float
+}
+
+type RepeatVisitCurveResult {
+  startDate: String
+  endDate: String
+  totalVisits: Int!
+  repeatStoreCount: Int!
+  headline: String!
+  recommendedCadence: String!
+  byVisitOrdinal: [RepeatVisitBucket!]!
+  byCadence: [RepeatVisitBucket!]!
 }
 
 """
@@ -11314,6 +11545,7 @@ type RetailerPosDashboard {
   planGated: Boolean!
   planUpgradeMessage: String
   requiredPlan: String
+  halo: PosHaloSummary
 }
 
 type RetailerProposalResponse {
@@ -11924,6 +12156,15 @@ type ShelfSummary {
   notFoundMore: Int!
 }
 
+type ShelfTrendPoint {
+  weekStart: String!
+  auditedVisits: Int!
+  osaRatePct: Float
+  priceTagRatePct: Float
+  oosGaps: Int!
+  avgPrice: String
+}
+
 type ShelfVoiceBeforeAfterPair {
   storeKey: String!
   storeName: String!
@@ -11983,6 +12224,11 @@ type ShelfVoiceHub {
   beforeAfterPairs: [ShelfVoiceBeforeAfterPair!]!
   competitorMarkets: [ShelfVoiceCompetitorMarket!]!
   competitorPromos: [ShelfVoiceCompetitorPromo!]!
+  priorOsaRatePct: Float
+  priorPriceTagRatePct: Float
+  osaDeltaPp: Float
+  priceTagDeltaPp: Float
+  weeklyTrend: [ShelfTrendPoint!]!
 }
 
 type ShelfVoicePhoto {
@@ -12165,11 +12411,26 @@ type SkuScorecardItem {
   topRetailers: [SkuRetailerPerformance!]!
   feedbackThemes: [SkuFeedbackTheme!]!
   sampleQuotes: [SkuSampleQuote!]!
+  priorDemosCount: Int
+  priorSamplesCount: Int
+  priorUnitsSold: Int
+  priorConversionPct: Float
+  unitsDeltaPct: Float
+  conversionDeltaPp: Float
+  weeklyTrend: [SkuTrendPoint!]!
 }
 
 type SkuTotal {
   product: String!
   total: Int!
+}
+
+type SkuTrendPoint {
+  weekStart: String!
+  demos: Int!
+  samples: Int!
+  unitsSold: Int!
+  conversionPct: Float
 }
 
 type SmartBaMatch {
@@ -12542,6 +12803,10 @@ type StorageStockItemDto {
   notes: String!
   lastLowStockAlertAt: String
   updatedAt: String!
+  upcomingDemosInMarket: Int!
+  estimatedCasesNeeded: Float!
+  estimatedWeeksOfSupply: Float
+  projectedRunoutDate: String
 }
 
 type StorageUnitPresetDto {
@@ -12577,6 +12842,18 @@ type StoreActionItem {
   outcomeSummaryJson: String!
   historyLogJson: String!
   createdAt: String!
+}
+
+type StoreBenchmark {
+  brandAvgConversion: Float
+  brandAvgConsumers: Float
+  brandAvgUnitsSold: Float
+  chainName: String!
+  chainAvgConversion: Float
+  chainAvgConsumers: Float
+  chainAvgUnitsSold: Float
+  conversionVsBrandPp: Float
+  conversionVsChainPp: Float
 }
 
 type StoreComment {
@@ -12696,6 +12973,24 @@ type StorePlaybookTopSku {
   sold: Int
 }
 
+type StorePosHalo {
+  available: Boolean!
+  note: String!
+  baselineAvgUnits: Float
+  demoWeekLiftPct: Float
+  postDemoHaloPct: Float
+  weeks: [StorePosHaloWeek!]!
+}
+
+type StorePosHaloWeek {
+  offset: Int!
+  label: String!
+  avgUnits: Float!
+  totalUnits: Int!
+  storeWeeks: Int!
+  liftPct: Float
+}
+
 type StorePrepKit {
   logisticsNotes: String!
   skus: [String!]!
@@ -12764,6 +13059,10 @@ type StoreProfile {
   lat: Float
   lng: Float
   rebates: StoreRebateSummary
+  benchmark: StoreBenchmark
+  shelfAudit: StoreShelfAuditSummary
+  posHalo: StorePosHalo
+  shareToken: String!
 }
 
 type StoreRebateSummary {
@@ -12775,6 +13074,28 @@ type StoreRebateSummary {
   rebateCommitted: Float!
   receiptPurchaseTotal: Float!
   redemptionRatePct: Float
+}
+
+type StoreShelfAuditSummary {
+  auditedVisits: Int!
+  osaRatePct: Float
+  priceTagRatePct: Float
+  oosGapVisits: Int!
+  avgFacings: Float
+  latestPrice: String
+  targetMsrp: String
+  priceDriftPct: Float
+  recentChecks: [StoreShelfCheckItem!]!
+}
+
+type StoreShelfCheckItem {
+  eventDate: String!
+  recapUuid: String!
+  productOnShelf: String!
+  priceTagVisible: String!
+  outOfStockGap: String!
+  facings: Int
+  price: String
 }
 
 type StoreSignalItem {

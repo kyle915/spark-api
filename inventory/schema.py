@@ -47,6 +47,10 @@ class StorageStockItemDto:
     notes: str
     last_low_stock_alert_at: str | None
     updated_at: str
+    upcoming_demos_in_market: int = 0
+    estimated_cases_needed: float = 0.0
+    estimated_weeks_of_supply: float | None = None
+    projected_runout_date: str | None = None
 
 
 @strawberry.type
@@ -113,7 +117,8 @@ class InventoryActionPayload:
     kit: DemoKitCustodyDto | None = None
 
 
-def _stock_dto(item: StorageStockItem) -> StorageStockItemDto:
+def _stock_dto(item: StorageStockItem, runway: dict | None = None) -> StorageStockItemDto:
+    rw = runway or {}
     return StorageStockItemDto(
         id=strawberry.ID(str(item.id)),
         uuid=str(item.uuid),
@@ -134,21 +139,30 @@ def _stock_dto(item: StorageStockItem) -> StorageStockItemDto:
             else None
         ),
         updated_at=item.updated_at.isoformat(),
+        upcoming_demos_in_market=int(rw.get("upcoming_demos_in_market") or 0),
+        estimated_cases_needed=float(rw.get("estimated_cases_needed") or 0.0),
+        estimated_weeks_of_supply=rw.get("estimated_weeks_of_supply"),
+        projected_runout_date=rw.get("projected_runout_date"),
     )
 
 
-def _movement_dto(mov: InventoryMovement) -> InventoryMovementDto:
+def _movement_dto(mov: InventoryMovement, *, is_staff: bool = True) -> InventoryMovementDto:
     _, track_url = _carrier_tracking_url(mov.tracking_number or "")
     actor = mov.created_by
     actor_name = ""
-    if actor is not None:
+    if mov.movement_type == InventoryMovement.TYPE_RECAP_DECREMENT:
+        actor_name = "Recap auto-sync"
+    elif not is_staff:
+        # Never expose staff/BA emails or personal identifiers on client portal views.
+        if actor is not None:
+            is_brand_actor = not bool(getattr(actor, "is_staff", False))
+            actor_name = "Brand team" if is_brand_actor else "Ignite Ops"
+    elif actor is not None:
         actor_name = (
             f"{getattr(actor, 'first_name', '') or ''} {getattr(actor, 'last_name', '') or ''}".strip()
             or getattr(actor, "email", "")
             or ""
         )
-    elif mov.movement_type == InventoryMovement.TYPE_RECAP_DECREMENT:
-        actor_name = "Recap auto-sync"
     return InventoryMovementDto(
         id=strawberry.ID(str(mov.id)),
         uuid=str(mov.uuid),
@@ -167,7 +181,7 @@ def _movement_dto(mov: InventoryMovement) -> InventoryMovementDto:
     )
 
 
-def _kit_dto(kit: DemoKitCustody) -> DemoKitCustodyDto:
+def _kit_dto(kit: DemoKitCustody, *, is_staff: bool = True) -> DemoKitCustodyDto:
     carrier, track_url = _carrier_tracking_url(kit.tracking_number or "")
     amb = kit.ambassador
     return DemoKitCustodyDto(
@@ -178,14 +192,26 @@ def _kit_dto(kit: DemoKitCustody) -> DemoKitCustodyDto:
         contents=kit.contents or "",
         market=kit.market or "",
         status=kit.status,
-        ambassador_id=strawberry.ID(str(kit.ambassador_id)) if kit.ambassador_id else None,
-        ambassador_name=_ambassador_name(amb),
+        ambassador_id=(
+            strawberry.ID(str(kit.ambassador_id))
+            if is_staff and kit.ambassador_id
+            else None
+        ),
+        ambassador_name=(
+            _ambassador_name(amb)
+            if is_staff
+            else ("Assigned in field" if kit.ambassador_id else "")
+        ),
         ambassador_email=(
-            getattr(getattr(amb, "user", None), "email", "") or ""
-            if amb is not None
+            (getattr(getattr(amb, "user", None), "email", "") or "")
+            if is_staff and amb is not None
             else ""
         ),
-        ambassador_phone=(getattr(amb, "phone", "") or "" if amb is not None else ""),
+        ambassador_phone=(
+            (getattr(amb, "phone", "") or "")
+            if is_staff and amb is not None
+            else ""
+        ),
         tracking_number=kit.tracking_number or "",
         carrier=kit.carrier or carrier,
         tracking_url=track_url,
@@ -239,9 +265,15 @@ class InventoryQueries:
                     for u in ws["storage_units"]
                     if u.get("market")
                 ],
-                stock_items=[_stock_dto(s) for s in ws["stock_items"]],
-                recent_movements=[_movement_dto(m) for m in ws["movements"]],
-                kits=[_kit_dto(k) for k in ws["kits"]],
+                stock_items=[
+                    _stock_dto(s, ws.get("runway_by_item", {}).get(s.id))
+                    for s in ws["stock_items"]
+                ],
+                recent_movements=[
+                    _movement_dto(m, is_staff=bool(is_staff))
+                    for m in ws["movements"]
+                ],
+                kits=[_kit_dto(k, is_staff=bool(is_staff)) for k in ws["kits"]],
             )
 
         return await sync_to_async(_load, thread_sensitive=True)()
@@ -340,6 +372,54 @@ class InventoryMutations:
             item = StorageStockItem.objects.select_related("product").get(pk=item.pk)
             return InventoryActionPayload(
                 ok=True, message="Stock movement recorded.", stock_item=_stock_dto(item)
+            )
+
+        return await sync_to_async(_run, thread_sensitive=True)()
+
+    @strawberry.mutation(permission_classes=[StrictIsAuthenticated])
+    async def log_client_replenishment_shipment(
+        self,
+        info: strawberry.Info,
+        tenant_id: strawberry.ID,
+        stock_item_uuid: str,
+        quantity_delta: int,
+        tracking_number: str = "",
+        note: str = "",
+    ) -> InventoryActionPayload:
+        """Self-serve brand action to log an inbound replenishment shipment."""
+        target, _is_staff = await _scope(info, tenant_id)
+        if target is None:
+            return InventoryActionPayload(
+                ok=False, message="Not authorized for this brand."
+            )
+        qty = abs(int(quantity_delta or 0))
+        if qty <= 0 or qty > 10000:
+            return InventoryActionPayload(
+                ok=False, message="Enter a positive shipment quantity (1–10,000)."
+            )
+        actor = info.context.request.user
+
+        def _run():
+            tenant = Tenant.objects.filter(id=target).first()
+            if tenant is None:
+                return InventoryActionPayload(ok=False, message="Brand not found.")
+            try:
+                item, _ = record_stock_movement(
+                    tenant=tenant,
+                    stock_item_uuid=stock_item_uuid,
+                    movement_type=InventoryMovement.TYPE_INBOUND,
+                    quantity_delta=qty,
+                    tracking_number=tracking_number,
+                    note=(note or "Client inbound replenishment shipment").strip()[:400],
+                    actor=actor,
+                )
+            except Exception as exc:  # noqa: BLE001
+                return InventoryActionPayload(ok=False, message=str(exc))
+            item = StorageStockItem.objects.select_related("product").get(pk=item.pk)
+            return InventoryActionPayload(
+                ok=True,
+                message=f"Replenishment shipment logged (+{qty} {item.unit_type}).",
+                stock_item=_stock_dto(item),
             )
 
         return await sync_to_async(_run, thread_sensitive=True)()

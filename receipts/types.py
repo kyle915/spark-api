@@ -61,6 +61,38 @@ def _resolve_blob_url(instance, key: str) -> str | None:
     return public_url(extract_blob_name_from_url(blob))
 
 
+async def _viewer_is_staff_for_receipts(info: strawberry.Info | None) -> bool:
+    """True only for Ignite staff outside the client portal host."""
+    if info is None:
+        return False
+    from recaps.explain_schema import _is_client_portal_request
+    from utils.graphql.permissions import (
+        email_grants_ignite_admin,
+        resolve_request_user_access,
+    )
+
+    if _is_client_portal_request(info):
+        return False
+    request = getattr(info.context, "request", None) if info.context else None
+    user = getattr(request, "user", None) if request else None
+    if user is None or not getattr(user, "is_authenticated", False):
+        return False
+    role_slug, is_staff, is_super, email = await resolve_request_user_access(user)
+    return bool(
+        is_staff
+        or is_super
+        or role_slug == "spark-admin"
+        or email_grants_ignite_admin(email)
+    )
+
+
+def _read_receipt_str(instance, key: str) -> str | None:
+    val = instance.__dict__.get(key, None)
+    if val is None:
+        val = getattr(instance, key, None)
+    return str(val) if val is not None else None
+
+
 @strawberry_django.type(models.ReceiptCampaign)
 class ReceiptCampaignType(Node):
     """A per-tenant consumer rebate campaign (GoToAisle-style)."""
@@ -155,17 +187,12 @@ class ConsumerReceiptType(Node):
 
     event_id: strawberry.ID | None
 
-    # Optional self-reported fields.
-    consumer_name: str | None
-    consumer_email: str | None
-    consumer_phone: str | None
+    # Optional self-reported fields (shopper PII masked for non-staff callers).
     store_name: str | None
     purchase_date: str | None
     product: str | None
 
-    # Consumer payout details (v1: PayPal).
-    payout_method: str | None
-    payout_handle: str | None
+    # Consumer payout timestamp (method/handle/link masked for non-staff callers).
     paid_at: str | None
 
     # Fraud / duplicate flag + OCR auto-read. Declared nullable to match the
@@ -187,6 +214,36 @@ class ConsumerReceiptType(Node):
     event: event_types.Event | None
     campaign: ReceiptCampaignType | None
     reviewed_by: tenant_types.SparkUserType | None
+
+    @strawberry.field
+    async def consumer_name(self, info: strawberry.Info) -> str | None:
+        if not await _viewer_is_staff_for_receipts(info):
+            return None
+        return _read_receipt_str(self, "consumer_name")
+
+    @strawberry.field
+    async def consumer_email(self, info: strawberry.Info) -> str | None:
+        if not await _viewer_is_staff_for_receipts(info):
+            return None
+        return _read_receipt_str(self, "consumer_email")
+
+    @strawberry.field
+    async def consumer_phone(self, info: strawberry.Info) -> str | None:
+        if not await _viewer_is_staff_for_receipts(info):
+            return None
+        return _read_receipt_str(self, "consumer_phone")
+
+    @strawberry.field
+    async def payout_method(self, info: strawberry.Info) -> str | None:
+        if not await _viewer_is_staff_for_receipts(info):
+            return None
+        return _read_receipt_str(self, "payout_method")
+
+    @strawberry.field
+    async def payout_handle(self, info: strawberry.Info) -> str | None:
+        if not await _viewer_is_staff_for_receipts(info):
+            return None
+        return _read_receipt_str(self, "payout_handle")
 
     @strawberry.field
     async def event_name(self) -> str | None:
@@ -264,15 +321,15 @@ class ConsumerReceiptType(Node):
         return public_url(extract_blob_name_from_url(blob))
 
     @strawberry.field
-    async def payout_link(self) -> str | None:
+    async def payout_link(self, info: strawberry.Info) -> str | None:
         """A PayPal.Me link pre-filled to pay this consumer.
 
-        Spark never moves money — this just opens PayPal.Me with the
-        recipient handle and reward amount pre-filled, so the admin can send
-        the payment and then mark the receipt paid. Null when the consumer
-        left no payout handle. PayPal.Me links don't support a memo
-        parameter, so (unlike the old Venmo link) no note is appended.
+        Staff-only: brand client users never receive shopper payout handles or
+        PayPal links. Spark never moves money — the link just opens PayPal for
+        the admin to send (and then mark paid).
         """
+        if not await _viewer_is_staff_for_receipts(info):
+            return None
         handle = str(
             self.__dict__.get("payout_handle")
             or getattr(self, "payout_handle", "")
@@ -456,3 +513,74 @@ class PayPalMassPayCsvResponse:
     row_count: int = 0
     skipped_count: int = 0
     total_amount: float = 0.0
+
+
+@strawberry.type
+class RebateStoreBreakdown:
+    store_name: str
+    submitted: int
+    validated: int
+    paid: int
+    rebate_paid: float
+    receipt_purchase_total: float
+
+
+@strawberry.type
+class RebateProductBreakdown:
+    product_name: str
+    submitted: int
+    validated: int
+    paid: int
+    rebate_paid: float
+    receipt_purchase_total: float
+
+
+@strawberry.type
+class RebateTrendPoint:
+    week_start: str
+    submitted: int
+    validated: int
+    paid: int
+    rebate_paid: float
+
+
+@strawberry.type
+class RebateCampaignSummary:
+    id: strawberry.ID
+    uuid: str
+    name: str
+    slug: str
+    public_url: str
+    is_active: bool
+    reward_amount: float
+    budget_cap: float | None
+    total_paid: float
+    total_committed: float
+    budget_remaining: float | None
+    submitted: int
+    validated: int
+    paid: int
+    rejected: int
+
+
+@strawberry.type
+class ReceiptCampaignAnalytics:
+    start_date: str | None
+    end_date: str | None
+    sampled_consumers: int
+    submitted: int
+    pending: int
+    validated: int
+    paid: int
+    rejected: int
+    rebate_paid: float
+    rebate_committed: float
+    receipt_purchase_total: float
+    cost_per_verified_buyer: float | None
+    redemption_rate_pct: float | None
+    approval_rate_pct: float | None
+    median_days_to_redeem: float | None
+    campaigns: list[RebateCampaignSummary]
+    top_stores: list[RebateStoreBreakdown]
+    top_products: list[RebateProductBreakdown]
+    weekly_trend: list[RebateTrendPoint]

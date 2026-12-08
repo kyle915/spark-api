@@ -86,6 +86,17 @@ CATEGORIES: tuple[Category, ...] = (
         ),
     ),
     Category(
+        key="low_stock_alerts",
+        label="Sample inventory alerts",
+        description="Alerts when sample stock in a market drops below its threshold.",
+        client_label="Low sample stock alerts",
+        client_description=(
+            "Email alerts when sample inventory in a market drops below its replenishment threshold."
+        ),
+        audiences=(AUDIENCE_CLIENT, AUDIENCE_STAFF),
+        templates=("inventory.low_stock_alert",),
+    ),
+    Category(
         key="recap_review",
         label="Recaps ready for review",
         description="An ambassador filed a recap that needs a look.",

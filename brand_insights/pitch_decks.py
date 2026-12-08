@@ -51,6 +51,75 @@ from tenants.models import Tenant
 MAX_EXPIRY_DAYS = 365
 MAX_TOP_STORE_WINS = 8
 
+DEFAULT_SLIDE_KEYS: tuple[str, ...] = (
+    "kpis",
+    "footprint",
+    "pos_halo",
+    "winning_skus",
+    "shelf_compliance",
+    "shopper_voice",
+    "retailer_breakdown",
+    "top_store_wins",
+    "photos",
+)
+VALID_SLIDE_KEYS = frozenset(DEFAULT_SLIDE_KEYS)
+VALID_DECK_TYPES = frozenset({"qbr", "post_wave_followup"})
+
+
+def sanitize_slide_config(raw: Any) -> dict[str, Any]:
+    """Sanitize optional slide toggles, ordering, per-slide notes, and SKU focus."""
+    if not isinstance(raw, dict):
+        return {
+            "enabledSlides": list(DEFAULT_SLIDE_KEYS),
+            "slideOrder": list(DEFAULT_SLIDE_KEYS),
+            "slideNotes": {},
+            "skuFilter": [],
+        }
+    raw_enabled = raw.get("enabledSlides")
+    if isinstance(raw_enabled, list) and raw_enabled:
+        enabled = [str(k) for k in raw_enabled if str(k) in VALID_SLIDE_KEYS]
+    else:
+        enabled = list(DEFAULT_SLIDE_KEYS)
+    raw_order = raw.get("slideOrder")
+    if isinstance(raw_order, list) and raw_order:
+        seen: set[str] = set()
+        order: list[str] = []
+        for k in raw_order:
+            sk = str(k)
+            if sk in VALID_SLIDE_KEYS and sk not in seen:
+                seen.add(sk)
+                order.append(sk)
+        for k in DEFAULT_SLIDE_KEYS:
+            if k not in seen:
+                order.append(k)
+    else:
+        order = list(DEFAULT_SLIDE_KEYS)
+
+    notes_out: dict[str, str] = {}
+    raw_notes = raw.get("slideNotes")
+    if isinstance(raw_notes, dict):
+        for k, v in raw_notes.items():
+            sk = str(k)
+            if sk in VALID_SLIDE_KEYS and v is not None:
+                clean_v = str(v).strip()[:400]
+                if clean_v:
+                    notes_out[sk] = clean_v
+
+    sku_filter: list[str] = []
+    raw_skus = raw.get("skuFilter")
+    if isinstance(raw_skus, list):
+        for s in raw_skus[:20]:
+            cs = str(s).strip()[:120]
+            if cs and cs not in sku_filter:
+                sku_filter.append(cs)
+
+    return {
+        "enabledSlides": enabled,
+        "slideOrder": order,
+        "slideNotes": notes_out,
+        "skuFilter": sku_filter,
+    }
+
 
 def hash_passcode(raw_passcode: str) -> str:
     clean = (raw_passcode or "").strip()
@@ -462,6 +531,8 @@ def create_buyer_pitch_deck(
     passcode: str | None = None,
     expires_in_days: int | None = None,
     pinned_photo_ids: list[str | int] | None = None,
+    slide_config: dict[str, Any] | None = None,
+    deck_type: str = "qbr",
 ) -> BuyerPitchDeck:
     """Create a snapshot-backed, revocable BuyerPitchDeck for the caller's tenant."""
     if not access.can_view_brand_consolidated or not access.can_edit_brand_ops:
@@ -561,6 +632,26 @@ def create_buyer_pitch_deck(
     snapshot["photos"] = enriched_photos
     snapshot["sellStory"] = sell_story
     snapshot["sellStorySource"] = sell_source
+    clean_slide_cfg = sanitize_slide_config(slide_config)
+    clean_deck_type = (
+        deck_type.strip().lower()
+        if isinstance(deck_type, str) and deck_type.strip().lower() in VALID_DECK_TYPES
+        else "qbr"
+    )
+    if clean_slide_cfg["skuFilter"] and snapshot.get("winningSkus"):
+        want_low = {s.casefold() for s in clean_slide_cfg["skuFilter"]}
+        filtered_skus = [
+            sku
+            for sku in snapshot["winningSkus"]
+            if any(
+                w in str(sku.get("name") or sku.get("productName") or "").casefold()
+                for w in want_low
+            )
+        ]
+        if filtered_skus:
+            snapshot["winningSkus"] = filtered_skus
+    snapshot["slideConfig"] = clean_slide_cfg
+    snapshot["deckType"] = clean_deck_type
     if not clean_intro and sell_story:
         clean_intro = sell_story[:1500]
 
@@ -753,6 +844,8 @@ def _sanitize_public_deck_payload(deck: BuyerPitchDeck) -> dict[str, Any]:
         "introNote": deck.intro_note or sell_story,
         "sellStory": sell_story,
         "sellStorySource": snap.get("sellStorySource") or "",
+        "deckType": snap.get("deckType") or "qbr",
+        "slideConfig": sanitize_slide_config(snap.get("slideConfig")),
         "periodStart": deck.period_start.isoformat(),
         "periodEnd": deck.period_end.isoformat(),
         "retailerFilter": deck.retailer_filter,
@@ -773,6 +866,82 @@ def _sanitize_public_deck_payload(deck: BuyerPitchDeck) -> dict[str, Any]:
         "shopperVoice": shopper_voice,
         "photos": photos,
     }
+
+
+@transaction.atomic
+def create_post_wave_followup_deck(
+    access: ResolvedWorkspaceAccess,
+    *,
+    request_id: int | None = None,
+    retailer_filter: str = "",
+    market_filter: str = "",
+    buyer_name: str = "",
+    include_costs: bool = False,
+    slide_config: dict[str, Any] | None = None,
+) -> BuyerPitchDeck:
+    """1-click Post-Wave Follow-Up Deck built from a completed request or retailer wave."""
+    from events.models import Event, Request
+
+    eff_retailer = (retailer_filter or "").strip()
+    eff_market = (market_filter or "").strip()
+    p_start: date | None = None
+    p_end: date | None = None
+    wave_label = ""
+
+    if request_id is not None:
+        req = (
+            Request.objects.select_related("retailer", "state")
+            .filter(tenant=access.tenant, id=request_id, deleted_at__isnull=True)
+            .first()
+        )
+        if req is None:
+            raise ValueError("Request not found in this workspace.")
+        wave_label = (req.name or "").strip()
+        if not eff_retailer:
+            eff_retailer = (
+                getattr(getattr(req, "retailer", None), "name", None)
+                or getattr(req, "retailer_name", None)
+                or ""
+            ).strip()
+        if not eff_market and getattr(getattr(req, "state", None), "code", None):
+            eff_market = str(req.state.code).strip().upper()
+        ev_dates = [
+            d.date() if hasattr(d, "date") else d
+            for d in Event.objects.filter(request=req).values_list("date", flat=True)
+            if d is not None
+        ]
+        if ev_dates:
+            p_start = min(ev_dates)
+            p_end = max(ev_dates)
+        elif req.date:
+            req_d = req.date.date() if hasattr(req.date, "date") else req.date
+            p_start = req_d
+            p_end = req_d
+
+    if p_start is None or p_end is None:
+        today = timezone.localdate()
+        p_end = today
+        p_start = today - timedelta(days=59)
+
+    brand_name = (access.tenant.name or "Brand").strip()
+    scope_part = eff_retailer or wave_label or "Retail Wave"
+    title = f"{brand_name} × {scope_part} — Post-Wave Results & Rebook Proposal"
+    subtitle = (
+        f"In-store demo recap, shelf compliance, and shopper proof ({p_start.isoformat()} – {p_end.isoformat()})"
+    )
+    return create_buyer_pitch_deck(
+        access,
+        title=title[:180],
+        subtitle=subtitle[:280],
+        buyer_name=buyer_name or "",
+        period_start=p_start,
+        period_end=p_end,
+        retailer_filter=eff_retailer,
+        market_filter=eff_market,
+        include_costs=bool(include_costs),
+        slide_config=slide_config,
+        deck_type="post_wave_followup",
+    )
 
 
 def resolve_public_pitch_deck(

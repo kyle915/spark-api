@@ -18,9 +18,19 @@ Shared recap (``recaps.share.v1`` token) — both paths must hit
 
 from django.urls import path
 
-from recaps import program_views, report_views, share_views
+from recaps import program_views, public_share_extras, report_views, share_views
 
 urlpatterns = [
+    path(
+        "store-dossier/<str:token>",
+        public_share_extras.public_store_dossier_view,
+        name="recaps.public_store_dossier",
+    ),
+    path(
+        "photo-album/<str:token>",
+        public_share_extras.public_photo_album_view,
+        name="recaps.public_photo_album",
+    ),
     path(
         "program/<str:token>/inquiry",
         program_views.public_program_inquiry_view,

@@ -91,15 +91,26 @@ def _finish(label: str, b: dict) -> tuple[dict, bool]:
         _rate(b["timed_sampled"], b["hours"]), MAX_SAMPLES_PER_HOUR
     )
     units, held_units = _hold(_rate(b["timed_sold"], b["hours"]), MAX_UNITS_PER_HOUR)
+    recaps = b["recaps"]
+    sampled_total = b["sampled"]
+    sold_total = b["sold"]
+    conv_pct = (
+        round((sold_total / sampled_total) * 100.0, 1)
+        if sampled_total > 0 and sold_total <= sampled_total
+        else None
+    )
     return {
         "label": label,
-        "recaps": b["recaps"],
-        "sampled": b["sampled"],
-        "sold": b["sold"],
+        "recaps": recaps,
+        "sampled": sampled_total,
+        "sold": sold_total,
         "hours": round(b["hours"], 1),
         # Rates use only the recaps that have clocked hours behind them.
         "samples_per_hour": samples,
         "units_per_hour": units,
+        "conversion_pct": conv_pct,
+        "avg_units_per_visit": round(sold_total / recaps, 1) if recaps > 0 else None,
+        "avg_consumers_per_visit": round(sampled_total / recaps, 1) if recaps > 0 else None,
     }, held_samples or held_units
 
 
@@ -110,6 +121,9 @@ def summarize_efficiency(rows: list[dict]) -> dict:
     total = _bucket()
     by_day = OrderedDict((d, _bucket()) for d in WEEKDAYS)
     by_part = OrderedDict((p, _bucket()) for p in DAYPARTS)
+    grid: dict[tuple[str, str], dict] = {
+        (d, p): _bucket() for d in WEEKDAYS for p in DAYPARTS
+    }
     stores: dict[str, dict] = {}
 
     def add(b: dict, r: dict) -> None:
@@ -123,10 +137,14 @@ def summarize_efficiency(rows: list[dict]) -> dict:
 
     for r in rows:
         add(total, r)
-        if r.get("weekday") is not None:
-            add(by_day[WEEKDAYS[r["weekday"]]], r)
-        if r.get("hour") is not None:
-            add(by_part[daypart_for_hour(r["hour"])], r)
+        day_lbl = WEEKDAYS[r["weekday"]] if r.get("weekday") is not None else None
+        part_lbl = daypart_for_hour(r["hour"]) if r.get("hour") is not None else None
+        if day_lbl is not None:
+            add(by_day[day_lbl], r)
+        if part_lbl is not None:
+            add(by_part[part_lbl], r)
+        if day_lbl is not None and part_lbl is not None:
+            add(grid[(day_lbl, part_lbl)], r)
         name = (r.get("store") or "").strip()
         if name:
             key = name.casefold()
@@ -156,11 +174,33 @@ def summarize_efficiency(rows: list[dict]) -> dict:
     by_weekday, weekday_held = _rows((d, b) for d, b in by_day.items() if b["recaps"])
     by_daypart, daypart_held = _rows((p, b) for p, b in by_part.items() if b["recaps"])
     top_stores, store_held = _rows(top[:TOP_STORES])
+
+    heatmap: list[dict] = []
+    for d in WEEKDAYS:
+        for p in DAYPARTS:
+            b = grid[(d, p)]
+            row, _ = _finish(f"{d} {p}", b)
+            heatmap.append(
+                {
+                    "weekday": d,
+                    "daypart": p,
+                    "recaps": row["recaps"],
+                    "sampled": row["sampled"],
+                    "sold": row["sold"],
+                    "hours": row["hours"],
+                    "units_per_hour": row["units_per_hour"],
+                    "conversion_pct": row["conversion_pct"],
+                    "avg_units_per_visit": row["avg_units_per_visit"],
+                    "avg_consumers_per_visit": row["avg_consumers_per_visit"],
+                }
+            )
+
     return {
         "total": total_row,
         "by_weekday": by_weekday,
         "by_daypart": by_daypart,
         "top_stores": top_stores,
+        "heatmap": heatmap,
         "recaps_without_hours": sum(1 for r in rows if r["hours"] <= 0),
         "rates_held": total_held + weekday_held + daypart_held + store_held,
     }
@@ -371,6 +411,8 @@ def _compute_tenant_field_efficiency(
     chains: list[str] | None = None,
 ) -> dict:
     from events.pnl import event_pnl_rows
+    from recaps.catalog_hygiene import clean_store_display_name
+    from recaps.models import ConsumerEngagements, Recap
     from utils.graphql.territory import recap_chains_q, recap_states_q
     from utils.tz import iana_for_us_state, resolve_zoneinfo, _try_zone
 
@@ -383,25 +425,52 @@ def _compute_tenant_field_efficiency(
         "event__",
         window,
     )
+    legacy_qs = _filter_event_window(
+        _approved_only(
+            Recap.objects.filter(event__tenant_id=tenant_id, archived_at__isnull=True),
+            "",
+        ),
+        "event__",
+        window,
+    )
     st_q = recap_states_q(states)
-    ch_q = recap_chains_q(chains, is_custom=True)
+    ch_q_custom = recap_chains_q(chains, is_custom=True)
+    ch_q_legacy = recap_chains_q(chains, is_custom=False)
     if st_q is not None:
         recaps_qs = recaps_qs.filter(st_q)
-    if ch_q is not None:
-        recaps_qs = recaps_qs.filter(ch_q)
-    recaps = recaps_qs.select_related(
-        "retailer",
-        "event",
-        "event__timezone",
-        "event__retailer",
-        "event__state",
-        "event__event_type",
-        "event__request",
-        "event__request__retailer",
+        legacy_qs = legacy_qs.filter(st_q)
+    if ch_q_custom is not None:
+        recaps_qs = recaps_qs.filter(ch_q_custom)
+    if ch_q_legacy is not None:
+        legacy_qs = legacy_qs.filter(ch_q_legacy)
+    recaps = list(
+        recaps_qs.select_related(
+            "retailer",
+            "event",
+            "event__timezone",
+            "event__retailer",
+            "event__state",
+            "event__event_type",
+            "event__request",
+            "event__request__retailer",
+        )
     )
-    recaps = list(recaps)
-    if not recaps:
-        return _with_headline(tenant_id, start, end, summarize_efficiency([]))
+    legacy_recaps = list(
+        legacy_qs.select_related(
+            "retailer",
+            "event",
+            "event__timezone",
+            "event__retailer",
+            "event__state",
+            "event__event_type",
+            "event__request",
+            "event__request__retailer",
+        )
+    )
+    if not recaps and not legacy_recaps:
+        summary = _with_headline(tenant_id, start, end, summarize_efficiency([]))
+        summary["retailers"] = []
+        return summary
 
     pairs: dict[int, list[tuple[str | None, str | None]]] = {}
     template_ids = {
@@ -410,7 +479,7 @@ def _compute_tenant_field_efficiency(
         if getattr(r, "custom_recap_template_id", None)
     }
     kpi_tagged_by_fid = kpi_field_map_for_templates(tenant_id, template_ids)
-    if kpi_tagged_by_fid:
+    if kpi_tagged_by_fid and recaps:
         values = (
             CustomFieldValue.objects.filter(
                 custom_recap_id__in=[r.id for r in recaps],
@@ -424,11 +493,21 @@ def _compute_tenant_field_efficiency(
                 (kpi_tagged_by_fid[int(field_id)], value)
             )
 
+    legacy_sampled_by_id: dict[int, int] = {}
+    if legacy_recaps:
+        for lid, tot_c in ConsumerEngagements.objects.filter(
+            recap_id__in=[r.id for r in legacy_recaps]
+        ).values_list("recap_id", "total_consumer"):
+            legacy_sampled_by_id[int(lid)] = legacy_sampled_by_id.get(int(lid), 0) + max(
+                0, int(tot_c or 0)
+            )
+
+    all_recap_objs = [*recaps, *legacy_recaps]
     # Clocked hours per event. Bound the P&L pull to the recaps' own dates so
     # an all-time report does not scan every event the brand ever had.
     event_dates = [
         (getattr(r.event, "date", None) or getattr(r.event, "start_time", None))
-        for r in recaps
+        for r in all_recap_objs
         if r.event is not None
     ]
     event_dates = [d.date() for d in event_dates if d is not None]
@@ -445,15 +524,11 @@ def _compute_tenant_field_efficiency(
     # Several recaps can sit on one event (two ambassadors): split the
     # event's clocked hours evenly so they are not counted once per recap.
     per_event: dict[int, int] = {}
-    for r in recaps:
+    for r in all_recap_objs:
         if r.event_id:
             per_event[r.event_id] = per_event.get(r.event_id, 0) + 1
 
-    rows: list[dict] = []
-    for r in recaps:
-        fields = pairs.get(r.id, [])
-        sampled = _consumers_sampled_from_fields(fields) or 0
-        sold = _sold_units_from_fields(fields) or 0
+    def _event_when_hours(r) -> tuple[int | None, int | None, float]:
         event = r.event
         when = None
         hours = 0.0
@@ -471,15 +546,53 @@ def _compute_tenant_field_efficiency(
                     pass
             share = per_event.get(event.id, 1) or 1
             hours = hours_by_event.get(event.id, 0.0) / share
+        return (
+            when.weekday() if when is not None else None,
+            when.hour if when is not None else None,
+            hours,
+        )
+
+    rows: list[dict] = []
+    banners_seen: set[str] = set()
+    for r in recaps:
+        fields = pairs.get(r.id, [])
+        sampled = _consumers_sampled_from_fields(fields) or 0
+        sold = _sold_units_from_fields(fields) or 0
+        wd, hr, hours = _event_when_hours(r)
         store = _resolve_efficiency_store(r, aliases)
+        banner = clean_store_display_name(store, aliases, strip_store_number=True)
+        if banner:
+            banners_seen.add(banner)
         rows.append(
             {
                 "sampled": int(sampled),
                 "sold": int(sold),
                 "hours": hours,
-                "weekday": when.weekday() if when is not None else None,
-                "hour": when.hour if when is not None else None,
+                "weekday": wd,
+                "hour": hr,
                 "store": store,
             }
         )
-    return _with_headline(tenant_id, start, end, summarize_efficiency(rows))
+    for r in legacy_recaps:
+        sampled = legacy_sampled_by_id.get(r.id, 0) or max(
+            0, int(getattr(r, "total_engagements", 0) or 0)
+        )
+        sold = max(0, int(getattr(r, "products_sold", 0) or 0))
+        wd, hr, hours = _event_when_hours(r)
+        store = _resolve_efficiency_store(r, aliases)
+        banner = clean_store_display_name(store, aliases, strip_store_number=True)
+        if banner:
+            banners_seen.add(banner)
+        rows.append(
+            {
+                "sampled": int(sampled),
+                "sold": int(sold),
+                "hours": hours,
+                "weekday": wd,
+                "hour": hr,
+                "store": store,
+            }
+        )
+    summary = _with_headline(tenant_id, start, end, summarize_efficiency(rows))
+    summary["retailers"] = sorted(banners_seen, key=str.casefold)[:40]
+    return summary

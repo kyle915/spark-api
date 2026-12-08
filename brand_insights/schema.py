@@ -463,6 +463,17 @@ class RoiLeaderboardRow:
 
 
 @strawberry.type
+class MonthlyPacingPoint:
+    month: str
+    label: str
+    target_amount: str | None
+    spent_amount: str
+    committed_amount: str
+    projected_amount: str
+    visit_count: int
+
+
+@strawberry.type
 class DemoBudgetPacingAndLeaderboard:
     month: str
     month_end: str
@@ -483,6 +494,7 @@ class DemoBudgetPacingAndLeaderboard:
     leaderboard: list[RoiLeaderboardRow]
     group_by: str
     sort_by: str
+    monthly_trend: list[MonthlyPacingPoint] = strawberry.field(default_factory=list)
 
 
 @strawberry.type
@@ -554,9 +566,18 @@ def _target_item(t) -> DemoBudgetTargetItem:
     )
 
 
-def _pacing_payload(access, *, month_raw: str | None, group_by: str, sort_by: str):
+def _pacing_payload(
+    access,
+    *,
+    month_raw: str | None,
+    group_by: str,
+    sort_by: str,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+):
     from brand_insights.roi_pacing import (
         compute_budget_pacing,
+        compute_monthly_pacing_trend,
         compute_roi_leaderboard,
         parse_month,
     )
@@ -568,9 +589,17 @@ def _pacing_payload(access, *, month_raw: str | None, group_by: str, sort_by: st
         if sort_by in {"units_per_dollar", "revenue_per_dollar"}
         else "units_per_dollar"
     )
-    pacing = compute_budget_pacing(access, month=month)
+    pacing = compute_budget_pacing(access, month=month, states=states, chains=chains)
     board = compute_roi_leaderboard(
-        access, month=month, group_by=gb, sort_by=sb  # type: ignore[arg-type]
+        access,
+        month=month,
+        group_by=gb,  # type: ignore[arg-type]
+        sort_by=sb,  # type: ignore[arg-type]
+        states=states,
+        chains=chains,
+    )
+    trend = compute_monthly_pacing_trend(
+        access, end_month=month, months=6, states=states, chains=chains
     )
     return DemoBudgetPacingAndLeaderboard(
         month=pacing.month.isoformat(),
@@ -619,6 +648,7 @@ def _pacing_payload(access, *, month_raw: str | None, group_by: str, sort_by: st
         ],
         group_by=gb,
         sort_by=sb,
+        monthly_trend=[MonthlyPacingPoint(**pt) for pt in trend],
     )
 
 
@@ -632,11 +662,15 @@ class BrandInsightPacingQueries:
         group_by: str = "retailer",
         sort_by: str = "units_per_dollar",
         tenant_id: strawberry.ID | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> DemoBudgetPacingAndLeaderboard | None:
         """Monthly demo budget pacing bar + ROI leaderboard for the active
         workspace. Null when the caller has no access."""
 
         def _build():
+            from utils.graphql.territory import normalize_chains, normalize_states
+
             access = _access_or_none(info, tenant_id)
             if access is None:
                 return None
@@ -650,6 +684,8 @@ class BrandInsightPacingQueries:
                     return None
             from recaps.report_cache import cached_tenant_report
 
+            norm_states = sorted(normalize_states(states))
+            norm_chains = sorted(normalize_chains(chains), key=str.casefold)
             scope_key = (
                 f"prov:{access.provider.id}"
                 if access.is_provider_scoped and access.provider
@@ -663,9 +699,16 @@ class BrandInsightPacingQueries:
                     "m": month,
                     "gb": group_by,
                     "sb": sort_by,
+                    "st": norm_states,
+                    "ch": norm_chains,
                 },
                 lambda: _pacing_payload(
-                    access, month_raw=month, group_by=group_by, sort_by=sort_by
+                    access,
+                    month_raw=month,
+                    group_by=group_by,
+                    sort_by=sort_by,
+                    states=norm_states or None,
+                    chains=norm_chains or None,
                 ),
                 deepcopy_result=False,
             )

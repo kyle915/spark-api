@@ -105,8 +105,15 @@ def _can_edit(access: ResolvedWorkspaceAccess) -> bool:
     )
 
 
-def _visits_qs(access: ResolvedWorkspaceAccess, start: date, end: date):
-    return (
+def _visits_qs(
+    access: ResolvedWorkspaceAccess,
+    start: date,
+    end: date,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+):
+    qs = (
         CanonicalVisit.objects.filter(access.allowed_canonical_visits_q())
         .filter(
             visit_date__gte=start,
@@ -116,6 +123,19 @@ def _visits_qs(access: ResolvedWorkspaceAccess, start: date, end: date):
         .exclude(status=CanonicalVisit.STATUS_CANCELLED)
         .select_related("retailer")
     )
+    if states:
+        clean_st = [s.strip().upper() for s in states if s and s.strip()]
+        if clean_st:
+            qs = qs.filter(state_code__in=clean_st)
+    if chains:
+        ch_q = Q()
+        for ch in chains:
+            c = (ch or "").strip()
+            if c:
+                ch_q |= Q(chain_label__icontains=c) | Q(store_label__icontains=c)
+        if ch_q:
+            qs = qs.filter(ch_q)
+    return qs
 
 
 def _spent_for_visits(visits, *, today: date) -> tuple[Decimal, int]:
@@ -166,7 +186,13 @@ def _spent_for_visits(visits, *, today: date) -> tuple[Decimal, int]:
 
 
 def _committed_amount(
-    access: ResolvedWorkspaceAccess, start: date, end: date, today: date
+    access: ResolvedWorkspaceAccess,
+    start: date,
+    end: date,
+    today: date,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
 ) -> Decimal:
     """Future scheduled visits this month without complete costs + open rebooks.
 
@@ -174,7 +200,7 @@ def _committed_amount(
     spent, so incomplete cache estimates are never double-counted.
     """
     future = (
-        _visits_qs(access, start, end)
+        _visits_qs(access, start, end, states=states, chains=chains)
         .filter(visit_date__gte=today)
         .filter(
             status__in={
@@ -279,6 +305,8 @@ def compute_budget_pacing(
     *,
     month: date | None = None,
     today: date | None = None,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
 ) -> PacingSummary:
     today = today or timezone.localdate()
     month_start = (month or today).replace(day=1)
@@ -291,10 +319,12 @@ def compute_budget_pacing(
         elapsed_days = days_in_month
     elapsed_pct = quantize_money(Decimal(elapsed_days) / Decimal(days_in_month))
 
-    visits = _visits_qs(access, start, end)
+    visits = _visits_qs(access, start, end, states=states, chains=chains)
     visit_count = visits.count()
     spent, incomplete = _spent_for_visits(visits, today=today)
-    committed = _committed_amount(access, start, end, today)
+    committed = _committed_amount(
+        access, start, end, today, states=states, chains=chains
+    )
     # Spent = known costs (past + complete). Committed = incomplete future
     # estimates + open rebook budgets. No overlap between the two.
     projected = quantize_money(spent + committed)
@@ -351,6 +381,49 @@ def _group_identity(visit: CanonicalVisit, group_by: GroupBy) -> tuple[str, str]
     return key.lower(), label or key
 
 
+def compute_monthly_pacing_trend(
+    access: ResolvedWorkspaceAccess,
+    *,
+    end_month: date | None = None,
+    months: int = 6,
+    today: date | None = None,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Return chronological 6-month budget pacing history ending at ``end_month``."""
+    ref_today = today or timezone.localdate()
+    anchor = (end_month or ref_today).replace(day=1)
+    month_starts: list[date] = []
+    y, m = anchor.year, anchor.month
+    for _ in range(max(1, min(int(months), 12))):
+        month_starts.append(date(y, m, 1))
+        m -= 1
+        if m == 0:
+            m = 12
+            y -= 1
+    month_starts.reverse()
+
+    out: list[dict[str, Any]] = []
+    for ms in month_starts:
+        p = compute_budget_pacing(
+            access, month=ms, today=ref_today, states=states, chains=chains
+        )
+        out.append(
+            {
+                "month": ms.strftime("%Y-%m"),
+                "label": ms.strftime("%b %Y"),
+                "target_amount": (
+                    str(p.target_amount) if p.target_amount is not None else None
+                ),
+                "spent_amount": str(p.spent_amount),
+                "committed_amount": str(p.committed_amount),
+                "projected_amount": str(p.projected_amount),
+                "visit_count": p.visit_count,
+            }
+        )
+    return out
+
+
 def compute_roi_leaderboard(
     access: ResolvedWorkspaceAccess,
     *,
@@ -358,11 +431,13 @@ def compute_roi_leaderboard(
     group_by: GroupBy = "retailer",
     sort_by: Literal["units_per_dollar", "revenue_per_dollar"] = "units_per_dollar",
     today: date | None = None,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
 ) -> list[LeaderboardRow]:
     today = today or timezone.localdate()
     month_start = (month or today).replace(day=1)
     start, end = month_bounds(month_start)
-    visits = list(_visits_qs(access, start, end))
+    visits = list(_visits_qs(access, start, end, states=states, chains=chains))
     if not visits:
         return []
 

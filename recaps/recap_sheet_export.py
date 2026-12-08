@@ -518,3 +518,93 @@ def export_tenant_recaps_to_sheet(tenant, *, tab: str = DEFAULT_TAB, sheet_url: 
     except Exception as e:  # pragma: no cover - defensive
         logger.exception("recap_sheet_export: unexpected failure")
         return {"ok": False, "error": "unexpected", "detail": " ".join(str(e).split())[:400]}
+
+
+def sync_client_brand_sheet(tenant, *, sheet_url: str | None = None) -> dict:
+    """Push 6 client-safe tabs (Approved Recaps, Store Metrics, SKU Scorecard,
+    Shelf Audits, POS Velocity, Rebates Summary) to a brand's Google Sheet.
+
+    Approved-only, ZERO BA PII, ZERO shopper PII. Never raises.
+    """
+    from recaps.data_portability import (
+        DATASET_SPECS,
+        _safe_csv_cell,
+        build_client_dataset_tables,
+    )
+
+    url = sheet_url or getattr(tenant, "recap_export_sheet_url", None)
+    if not url:
+        return {
+            "ok": False,
+            "error": "no-sheet-url",
+            "detail": "Paste your Google Sheet URL first and share it with the Spark sync account.",
+        }
+    sheet_id = extract_sheet_id(url)
+    if not sheet_id:
+        return {
+            "ok": False,
+            "error": "bad-sheet-url",
+            "detail": "Could not parse a valid Google Sheets ID from that URL.",
+        }
+    svc = _service()
+    if svc is None:
+        return {
+            "ok": False,
+            "error": "no-credentials",
+            "detail": "Google Sheets sync credentials are not configured on this server.",
+        }
+
+    try:
+        existing_titles = set(_tab_titles(svc, sheet_id))
+        tables = build_client_dataset_tables(tenant)
+        add_requests = [
+            {"addSheet": {"properties": {"title": tab_title}}}
+            for _ds_key, tab_title, _desc in DATASET_SPECS
+            if tab_title not in existing_titles
+        ]
+        if add_requests:
+            svc.spreadsheets().batchUpdate(
+                spreadsheetId=sheet_id, body={"requests": add_requests}
+            ).execute()
+
+        tabs_synced = 0
+        total_rows = 0
+        for ds_key, tab_title, _desc in DATASET_SPECS:
+            headers, rows = tables.get(ds_key, ([], []))
+            ncols = max(len(headers), 1)
+            end_col = _col_letter(ncols)
+            svc.spreadsheets().values().clear(
+                spreadsheetId=sheet_id, range=f"'{tab_title}'!A1:{end_col}"
+            ).execute()
+            payload_rows = [headers] + [
+                [_safe_csv_cell(v) for v in row] for row in rows
+            ]
+            svc.spreadsheets().values().update(
+                spreadsheetId=sheet_id,
+                range=f"'{tab_title}'!A1",
+                valueInputOption="USER_ENTERED",
+                body={"values": payload_rows},
+            ).execute()
+            tabs_synced += 1
+            total_rows += len(rows)
+
+        return {
+            "ok": True,
+            "sheet_id": sheet_id,
+            "tabs_synced": tabs_synced,
+            "total_rows": total_rows,
+        }
+    except HttpError as e:
+        status = getattr(getattr(e, "resp", None), "status", None)
+        if str(status) == "403":
+            detail = (
+                f"Sheets API 403 — share your Google Sheet with {SERVICE_ACCOUNT_EMAIL} "
+                f"as Editor, then click Sync Now again."
+            )
+        else:
+            detail = " ".join(str(e).split())[:400]
+        logger.warning("sync_client_brand_sheet failed (status=%s): %s", status, e)
+        return {"ok": False, "error": "sheets-api", "status": status, "detail": detail}
+    except Exception as e:  # noqa: BLE001
+        logger.exception("sync_client_brand_sheet unexpected failure")
+        return {"ok": False, "error": "unexpected", "detail": " ".join(str(e).split())[:400]}
