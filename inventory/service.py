@@ -342,7 +342,6 @@ def record_stock_movement(
 
     item = (
         StorageStockItem.objects.select_for_update()
-        .select_related("tenant")
         .filter(tenant=tenant, uuid=stock_item_uuid)
         .first()
     )
@@ -422,9 +421,11 @@ def upsert_demo_kit(
 
     kit: DemoKitCustody | None = None
     if kit_uuid:
-        kit = DemoKitCustody.objects.select_for_update().select_related(
-            "tenant", "ambassador", "ambassador__user"
-        ).filter(tenant=tenant, uuid=kit_uuid).first()
+        kit = (
+            DemoKitCustody.objects.select_for_update()
+            .filter(tenant=tenant, uuid=kit_uuid)
+            .first()
+        )
         if kit is None:
             raise ValueError("Demo kit not found.")
 
@@ -493,7 +494,6 @@ def update_demo_kit_custody(
 ) -> DemoKitCustody:
     kit = (
         DemoKitCustody.objects.select_for_update()
-        .select_related("tenant", "ambassador", "ambassador__user")
         .filter(tenant=tenant, uuid=kit_uuid)
         .first()
     )
