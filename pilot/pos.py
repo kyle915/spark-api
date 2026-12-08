@@ -524,6 +524,25 @@ def import_retailer_pos_csv(
             f"{matched_c} matched, {unmatched_c} unmatched."
         ),
     )
+    try:
+        from pilot.webhooks import dispatch_webhook_event
+
+        dispatch_webhook_event(
+            tenant_id=access.tenant.id,
+            event_type="pos.import_completed",
+            data={
+                "importUuid": str(sales_import.uuid),
+                "retailerBanner": clean_banner,
+                "version": int(next_version),
+                "periodStart": p_start.isoformat(),
+                "periodEnd": p_end.isoformat(),
+                "totalRows": len(parsed_rows),
+                "matchedRows": matched_c,
+                "unmatchedRows": unmatched_c,
+            },
+        )
+    except Exception:  # noqa: BLE001
+        pass
     return sales_import
 
 

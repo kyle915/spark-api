@@ -24,7 +24,7 @@ from receipts.queries import (
     _require_admin_or_client,
 )
 from utils.gcs import download_blob_bytes, extract_blob_name_from_url
-from utils.graphql.mixins import SparkGraphQLMixin, resolve_id_to_int
+from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import StrictIsAuthenticated
 from utils.graphql.relay import ensure_relay_mutation
 from utils.utils import build_mutation_response
@@ -105,6 +105,8 @@ class ReceiptMutations:
                 if receipt.tenant_id != user_tenant.id:
                     raise GraphQLError("Receipt not found.")
 
+            prev_status = receipt.status
+            prev_note = receipt.review_note or ""
             receipt.status = status
             receipt.reviewed_by = user
             receipt.reviewed_at = timezone.now()
@@ -128,6 +130,34 @@ class ReceiptMutations:
                 receipt.reward_amount = receipt.campaign.reward_amount
                 update_fields.append("reward_amount")
             await sync_to_async(receipt.save)(update_fields=update_fields)
+
+            if prev_status != status or (
+                status == models.ConsumerReceipt.STATUS_REJECTED
+                and receipt.review_note != prev_note
+            ):
+                def _notify_review():
+                    from receipts.notifications import (
+                        notify_receipt_rejected,
+                        notify_receipt_validated,
+                    )
+
+                    if status == models.ConsumerReceipt.STATUS_VALIDATED:
+                        notify_receipt_validated(receipt)
+                    elif status == models.ConsumerReceipt.STATUS_REJECTED:
+                        notify_receipt_rejected(receipt)
+
+                try:
+                    await sync_to_async(_notify_review, thread_sensitive=True)()
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                from recaps.report_cache import bump_tenant_report_cache
+
+                await sync_to_async(bump_tenant_report_cache, thread_sensitive=True)(
+                    receipt.tenant_id
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
             # Reload through the queries service queryset so the response's
             # nested fields (publicUrl / reviewedBy / eventName) read the
@@ -364,6 +394,7 @@ class ReceiptMutations:
             elif amount is None and receipt.campaign is not None:
                 amount = receipt.campaign.reward_amount
 
+            was_paid = receipt.paid_at is not None
             update_fields = ["paid_at", "paid_by", "updated_at"]
             receipt.paid_at = timezone.now()
             receipt.paid_by = user
@@ -375,6 +406,24 @@ class ReceiptMutations:
                 update_fields.append("payout_handle")
 
             await sync_to_async(receipt.save)(update_fields=update_fields)
+
+            if not was_paid:
+                try:
+                    from receipts.notifications import notify_receipt_paid
+
+                    await sync_to_async(notify_receipt_paid, thread_sensitive=True)(
+                        receipt
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                from recaps.report_cache import bump_tenant_report_cache
+
+                await sync_to_async(bump_tenant_report_cache, thread_sensitive=True)(
+                    receipt.tenant_id
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
             # Reload through the queries service queryset so the response's
             # nested fields read the same select_related relations the list does.
@@ -575,6 +624,273 @@ class ReceiptMutations:
         except GraphQLError as exc:
             return build_mutation_response(
                 types.ReviewReceiptResponse,
+                success=False,
+                message=str(exc),
+                input_obj=input,
+            )
+
+    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    async def bulk_approve_clean_receipts(
+        self,
+        info: strawberry.Info,
+        input: inputs.BulkApproveCleanReceiptsInput,
+    ) -> types.BulkApproveCleanReceiptsResponse:
+        """Confidence-gated bulk approval: approves ONLY unflagged pending receipts
+        whose OCR pre-check verdict is strictly ``matched``."""
+        try:
+            await _require_admin_or_client(info)
+            service = ConsumerReceiptQueriesService()
+            user = await service.get_user(info)
+            tenant_id = await _enforce_client_tenant(info, input.tenant_id)
+            campaign_id = (
+                resolve_id_to_int(input.campaign_id) if input.campaign_id else None
+            )
+            explicit_ids = (
+                [resolve_id_to_int(rid) for rid in input.receipt_ids if rid]
+                if input.receipt_ids
+                else None
+            )
+            cap = max(1, min(int(input.limit or 100), 250))
+
+            def _run():
+                from events.models import Product
+                from receipts.notifications import notify_receipt_validated
+                from recaps.report_cache import bump_tenant_report_cache
+
+                qs = models.ConsumerReceipt.objects.select_related(
+                    "tenant", "campaign", "event"
+                ).filter(
+                    status=models.ConsumerReceipt.STATUS_PENDING,
+                    is_flagged=False,
+                )
+                if tenant_id is not None:
+                    qs = qs.filter(tenant_id=tenant_id)
+                if campaign_id is not None:
+                    qs = qs.filter(campaign_id=campaign_id)
+                if explicit_ids is not None:
+                    qs = qs.filter(id__in=explicit_ids)
+                candidates = list(qs.order_by("submitted_at")[:cap])
+
+                product_names_by_tenant: dict[int, list[str]] = {}
+                approved = 0
+                skipped = 0
+                touched_tenants: set[int] = set()
+                now = timezone.now()
+
+                for r in candidates:
+                    tid = r.tenant_id
+                    if tid not in product_names_by_tenant:
+                        product_names_by_tenant[tid] = list(
+                            Product.objects.filter(
+                                tenant_id=tid, is_archived=False
+                            ).values_list("name", flat=True)
+                        )
+                    verdict = precheck.evaluate_receipt_precheck(
+                        r, active_product_names=product_names_by_tenant[tid]
+                    )
+                    if verdict.status != "matched":
+                        skipped += 1
+                        continue
+                    r.status = models.ConsumerReceipt.STATUS_VALIDATED
+                    r.reviewed_by = user
+                    r.reviewed_at = now
+                    update_fields = ["status", "reviewed_by", "reviewed_at", "updated_at"]
+                    if (
+                        r.reward_amount is None
+                        and r.campaign_id
+                        and r.campaign is not None
+                    ):
+                        r.reward_amount = r.campaign.reward_amount
+                        update_fields.append("reward_amount")
+                    r.save(update_fields=update_fields)
+                    approved += 1
+                    touched_tenants.add(tid)
+                    try:
+                        notify_receipt_validated(r)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                for tid in touched_tenants:
+                    try:
+                        bump_tenant_report_cache(tid)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                return approved, skipped
+
+            approved_count, skipped_count = await sync_to_async(
+                _run, thread_sensitive=True
+            )()
+            return build_mutation_response(
+                types.BulkApproveCleanReceiptsResponse,
+                success=True,
+                message=(
+                    f"Approved {approved_count} clean OCR-matched receipt"
+                    f"{'' if approved_count == 1 else 's'}."
+                ),
+                input_obj=input,
+                approved_count=approved_count,
+                skipped_count=skipped_count,
+            )
+        except GraphQLError as exc:
+            return build_mutation_response(
+                types.BulkApproveCleanReceiptsResponse,
+                success=False,
+                message=str(exc),
+                input_obj=input,
+            )
+
+    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    async def bulk_mark_receipts_paid(
+        self,
+        info: strawberry.Info,
+        input: inputs.BulkMarkReceiptsPaidInput,
+    ) -> types.BulkMarkReceiptsPaidResponse:
+        """Batch-mark validated unpaid receipts paid & notify shoppers."""
+        try:
+            await _require_admin_or_client(info)
+            service = ConsumerReceiptQueriesService()
+            user = await service.get_user(info)
+            tenant_id = await _enforce_client_tenant(info, input.tenant_id)
+            campaign_id = (
+                resolve_id_to_int(input.campaign_id) if input.campaign_id else None
+            )
+            explicit_ids = (
+                [resolve_id_to_int(rid) for rid in input.receipt_ids if rid]
+                if input.receipt_ids
+                else None
+            )
+
+            def _run():
+                from receipts.notifications import notify_receipt_paid
+                from recaps.report_cache import bump_tenant_report_cache
+
+                qs = models.ConsumerReceipt.objects.select_related(
+                    "tenant", "campaign", "event"
+                ).filter(
+                    status=models.ConsumerReceipt.STATUS_VALIDATED,
+                    paid_at__isnull=True,
+                )
+                if tenant_id is not None:
+                    qs = qs.filter(tenant_id=tenant_id)
+                if campaign_id is not None:
+                    qs = qs.filter(campaign_id=campaign_id)
+                if explicit_ids is not None:
+                    qs = qs.filter(id__in=explicit_ids)
+                rows = list(qs.order_by("submitted_at")[:500])
+
+                now = timezone.now()
+                paid = 0
+                total_amt = Decimal("0.00")
+                touched_tenants: set[int] = set()
+
+                for r in rows:
+                    amt = r.reward_amount
+                    if amt is None and r.campaign_id and r.campaign is not None:
+                        amt = r.campaign.reward_amount
+                    update_fields = ["paid_at", "paid_by", "updated_at"]
+                    r.paid_at = now
+                    r.paid_by = user
+                    if amt is not None:
+                        r.reward_amount = amt
+                        update_fields.append("reward_amount")
+                        total_amt += Decimal(str(amt))
+                    r.save(update_fields=update_fields)
+                    paid += 1
+                    touched_tenants.add(r.tenant_id)
+                    try:
+                        notify_receipt_paid(r)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                for tid in touched_tenants:
+                    try:
+                        bump_tenant_report_cache(tid)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                return paid, float(total_amt)
+
+            paid_count, total_amount = await sync_to_async(
+                _run, thread_sensitive=True
+            )()
+            return build_mutation_response(
+                types.BulkMarkReceiptsPaidResponse,
+                success=True,
+                message=(
+                    f"Marked {paid_count} receipt{'' if paid_count == 1 else 's'} paid "
+                    f"(${total_amount:,.2f})."
+                ),
+                input_obj=input,
+                paid_count=paid_count,
+                total_amount=total_amount,
+            )
+        except GraphQLError as exc:
+            return build_mutation_response(
+                types.BulkMarkReceiptsPaidResponse,
+                success=False,
+                message=str(exc),
+                input_obj=input,
+            )
+
+    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    async def export_receipts_paypal_mass_pay_csv(
+        self,
+        info: strawberry.Info,
+        input: inputs.ExportReceiptsPayPalMassPayInput,
+    ) -> types.PayPalMassPayCsvResponse:
+        """Build a PayPal Mass Pay batch CSV for validated unpaid receipts."""
+        try:
+            await _require_admin_or_client(info)
+            tenant_id = await _enforce_client_tenant(info, input.tenant_id)
+            campaign_id = (
+                resolve_id_to_int(input.campaign_id) if input.campaign_id else None
+            )
+            explicit_ids = (
+                [resolve_id_to_int(rid) for rid in input.receipt_ids if rid]
+                if input.receipt_ids
+                else None
+            )
+
+            def _run():
+                from receipts.notifications import build_paypal_mass_pay_csv
+
+                qs = models.ConsumerReceipt.objects.select_related(
+                    "tenant", "campaign"
+                ).filter(
+                    status=models.ConsumerReceipt.STATUS_VALIDATED,
+                    paid_at__isnull=True,
+                )
+                if tenant_id is not None:
+                    qs = qs.filter(tenant_id=tenant_id)
+                if campaign_id is not None:
+                    qs = qs.filter(campaign_id=campaign_id)
+                if explicit_ids is not None:
+                    qs = qs.filter(id__in=explicit_ids)
+                rows = list(qs.order_by("submitted_at")[:1000])
+                return build_paypal_mass_pay_csv(rows)
+
+            csv_text, row_count, skipped_count, total_amt = await sync_to_async(
+                _run, thread_sensitive=True
+            )()
+            today_str = timezone.localdate().isoformat()
+            return build_mutation_response(
+                types.PayPalMassPayCsvResponse,
+                success=True,
+                message=(
+                    f"Prepared PayPal Mass Pay CSV ({row_count} payout"
+                    f"{'' if row_count == 1 else 's'}, ${float(total_amt):,.2f})."
+                ),
+                input_obj=input,
+                filename=f"spark-paypal-mass-pay-{today_str}.csv",
+                csv_text=csv_text,
+                row_count=row_count,
+                skipped_count=skipped_count,
+                total_amount=float(total_amt),
+            )
+        except GraphQLError as exc:
+            return build_mutation_response(
+                types.PayPalMassPayCsvResponse,
                 success=False,
                 message=str(exc),
                 input_obj=input,

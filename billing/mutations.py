@@ -347,6 +347,30 @@ class BillingMutations:
 
             await sync_to_async(invoice.save)(update_fields=update_fields)
 
+            if status == models.Invoice.STATUS_SENT:
+                try:
+                    from pilot.webhooks import dispatch_webhook_event
+
+                    await sync_to_async(dispatch_webhook_event, thread_sensitive=True)(
+                        tenant_id=invoice.tenant_id,
+                        event_type="invoice.sent",
+                        data={
+                            "invoiceUuid": str(invoice.uuid),
+                            "invoiceNumber": invoice.number or "",
+                            "total": float(invoice.total or 0),
+                            "dueDate": (
+                                invoice.due_date.isoformat()
+                                if getattr(invoice, "due_date", None)
+                                else ""
+                            ),
+                            "sentAt": (
+                                invoice.sent_at.isoformat() if invoice.sent_at else ""
+                            ),
+                        },
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+
             invoice = await sync_to_async(
                 InvoiceQueriesService().get_queryset().get
             )(id=invoice.id)

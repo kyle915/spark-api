@@ -101,6 +101,16 @@ def notify_nearby_bas_of_new_gig(job) -> None:
         if not getattr(settings, "PUSH_ENABLED", True):
             return
 
+        try:
+            from utils import cloud_tasks
+
+            if cloud_tasks.enqueue(
+                "/api/tasks/notify-nearby-bas", {"job_id": int(job_id)}
+            ):
+                return
+        except Exception:  # noqa: BLE001
+            pass
+
         import threading
         from utils.db import fresh_db_connection
 

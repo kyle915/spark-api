@@ -169,6 +169,8 @@ INSTALLED_APPS = [
     "legal",
     # Standalone Spark pilot & self-service workspace foundation.
     "pilot",
+    # Physical demo kit custody & market storage sample inventory ledger.
+    "inventory",
 ]
 
 AUTH_USER_MODEL = "tenants.User"

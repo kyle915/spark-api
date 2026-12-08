@@ -35,7 +35,6 @@ import uuid
 from decimal import Decimal
 from typing import Any
 
-from asgiref.sync import sync_to_async
 from django.db.models import Sum
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
@@ -48,7 +47,6 @@ from receipts.tokens import (
     SignatureExpired,
     verify_event_receipt_token,
 )
-from tenants.models import Tenant
 from utils.gcs import extract_blob_name_from_url, public_url, upload_bytes
 
 logger = logging.getLogger(__name__)
@@ -354,7 +352,7 @@ def public_receipt_submit_view(request: HttpRequest, token: str) -> HttpResponse
     )
 
     try:
-        models.ConsumerReceipt.objects.create(
+        receipt = models.ConsumerReceipt.objects.create(
             tenant=event.tenant,
             event=event,
             image=blob_name,
@@ -375,7 +373,14 @@ def public_receipt_submit_view(request: HttpRequest, token: str) -> HttpResponse
             status=500,
         )
 
-    return JsonResponse({"ok": True})
+    try:
+        from receipts.notifications import notify_receipt_submitted
+
+        notify_receipt_submitted(receipt)
+    except Exception:  # noqa: BLE001
+        logger.debug("receipt submit notification skipped receipt=%s", receipt.id)
+
+    return JsonResponse({"ok": True, "receiptUuid": str(receipt.uuid)})
 
 
 # ---------------------------------------------------------------------------
@@ -556,10 +561,39 @@ def public_campaign_submit_view(
         fields=fields,
     )
 
+    # Optional demo-to-rebate event attribution (when QR link includes ?eventToken= or ?eventId=).
+    attributed_event = None
+    event_token = (
+        request.GET.get("eventToken")
+        or request.POST.get("eventToken")
+        or request.POST.get("event_token")
+        or ""
+    ).strip()
+    if event_token:
+        try:
+            ev_id = verify_event_receipt_token(event_token)
+            attributed_event = Event.objects.filter(
+                id=ev_id, tenant_id=campaign.tenant_id
+            ).first()
+        except Exception:  # noqa: BLE001
+            attributed_event = None
+    if attributed_event is None:
+        raw_ev_id = (
+            request.GET.get("eventId")
+            or request.POST.get("eventId")
+            or request.POST.get("event_id")
+            or ""
+        ).strip()
+        if raw_ev_id.isdigit():
+            attributed_event = Event.objects.filter(
+                id=int(raw_ev_id), tenant_id=campaign.tenant_id
+            ).first()
+
     try:
-        models.ConsumerReceipt.objects.create(
+        receipt = models.ConsumerReceipt.objects.create(
             tenant=campaign.tenant,
             campaign=campaign,
+            event=attributed_event,
             image=blob_name,
             status=models.ConsumerReceipt.STATUS_PENDING,
             **precheck_fields,
@@ -578,7 +612,14 @@ def public_campaign_submit_view(
             status=500,
         )
 
-    return JsonResponse({"ok": True})
+    try:
+        from receipts.notifications import notify_receipt_submitted
+
+        notify_receipt_submitted(receipt)
+    except Exception:  # noqa: BLE001
+        logger.debug("campaign receipt submit notification skipped receipt=%s", receipt.id)
+
+    return JsonResponse({"ok": True, "receiptUuid": str(receipt.uuid)})
 
 
 # Async wrappers — config/urls.py wires the public surface into an ASGI app

@@ -146,6 +146,17 @@ class CampaignReportQuote:
 
 
 @dataclass
+class CampaignReportRebates:
+    submitted: int = 0
+    validated: int = 0
+    paid: int = 0
+    rebate_paid: float = 0.0
+    rebate_committed: float = 0.0
+    receipt_purchase_total: float = 0.0
+    redemption_rate_pct: float | None = None
+
+
+@dataclass
 class CampaignReportData:
     request_id: int
     brand_name: str
@@ -157,6 +168,7 @@ class CampaignReportData:
     photos: list[CampaignReportPhoto] = field(default_factory=list)
     ambassadors: list[CampaignReportBa] = field(default_factory=list)
     highlights: list[CampaignReportQuote] = field(default_factory=list)
+    rebates: CampaignReportRebates | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -673,6 +685,61 @@ def build_campaign_report(
     tenant = getattr(request_obj, "tenant", None)
     brand_name = getattr(tenant, "name", None) or ""
 
+    rebates_summary: CampaignReportRebates | None = None
+    event_ids = [ev.id for ev in events if getattr(ev, "id", None)]
+    if event_ids and getattr(request_obj, "tenant_id", None):
+        try:
+            from decimal import Decimal as _Dec
+            from django.db.models import Count as _Count, Q as _Q, Sum as _Sum
+            from django.db.models.functions import Coalesce as _Coalesce
+            from receipts.models import ConsumerReceipt
+
+            agg = ConsumerReceipt.objects.filter(
+                tenant_id=request_obj.tenant_id, event_id__in=event_ids
+            ).aggregate(
+                submitted=_Count("id"),
+                validated=_Count(
+                    "id", filter=_Q(status=ConsumerReceipt.STATUS_VALIDATED)
+                ),
+                paid=_Count(
+                    "id",
+                    filter=_Q(
+                        status=ConsumerReceipt.STATUS_VALIDATED,
+                        paid_at__isnull=False,
+                    ),
+                ),
+                rebate_paid=_Sum(
+                    "reward_amount",
+                    filter=_Q(
+                        status=ConsumerReceipt.STATUS_VALIDATED,
+                        paid_at__isnull=False,
+                    ),
+                ),
+                rebate_committed=_Sum(
+                    "reward_amount",
+                    filter=_Q(status=ConsumerReceipt.STATUS_VALIDATED),
+                ),
+                purchase_total=_Sum(_Coalesce("ocr_amount", "amount")),
+            )
+            sub_c = int(agg.get("submitted") or 0)
+            if sub_c > 0:
+                val_c = int(agg.get("validated") or 0)
+                rebates_summary = CampaignReportRebates(
+                    submitted=sub_c,
+                    validated=val_c,
+                    paid=int(agg.get("paid") or 0),
+                    rebate_paid=float(agg.get("rebate_paid") or _Dec("0")),
+                    rebate_committed=float(agg.get("rebate_committed") or _Dec("0")),
+                    receipt_purchase_total=float(agg.get("purchase_total") or _Dec("0")),
+                    redemption_rate_pct=(
+                        round((val_c / float(kpis.consumers_reached)) * 100.0, 1)
+                        if kpis.consumers_reached > 0
+                        else None
+                    ),
+                )
+        except Exception:  # noqa: BLE001
+            rebates_summary = None
+
     return CampaignReportData(
         request_id=request_obj.id,
         brand_name=brand_name,
@@ -684,6 +751,7 @@ def build_campaign_report(
         photos=_collect_photos(legacy_recaps, custom_recaps),
         ambassadors=_collect_ambassadors(legacy_recaps, custom_recaps),
         highlights=_collect_highlights(legacy_recaps, custom_recaps),
+        rebates=rebates_summary,
     )
 
 
@@ -740,4 +808,17 @@ def report_to_dict(data: CampaignReportData) -> dict:
         "highlights": [
             {"text": q.text, "source": q.source} for q in data.highlights
         ],
+        "rebates": (
+            {
+                "submitted": data.rebates.submitted,
+                "validated": data.rebates.validated,
+                "paid": data.rebates.paid,
+                "rebatePaid": data.rebates.rebate_paid,
+                "rebateCommitted": data.rebates.rebate_committed,
+                "receiptPurchaseTotal": data.rebates.receipt_purchase_total,
+                "redemptionRatePct": data.rebates.redemption_rate_pct,
+            }
+            if data.rebates is not None
+            else None
+        ),
     }

@@ -426,3 +426,33 @@ class ReceiptCampaignResponse:
     message: str
     client_mutation_id: strawberry.ID | None = None
     campaign: ReceiptCampaignType | None = None
+
+
+@strawberry.type
+class BulkApproveCleanReceiptsResponse:
+    success: bool
+    message: str
+    client_mutation_id: strawberry.ID | None = None
+    approved_count: int = 0
+    skipped_count: int = 0
+
+
+@strawberry.type
+class BulkMarkReceiptsPaidResponse:
+    success: bool
+    message: str
+    client_mutation_id: strawberry.ID | None = None
+    paid_count: int = 0
+    total_amount: float = 0.0
+
+
+@strawberry.type
+class PayPalMassPayCsvResponse:
+    success: bool
+    message: str
+    client_mutation_id: strawberry.ID | None = None
+    filename: str = ""
+    csv_text: str = ""
+    row_count: int = 0
+    skipped_count: int = 0
+    total_amount: float = 0.0

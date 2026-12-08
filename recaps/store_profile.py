@@ -140,6 +140,18 @@ class StoreStaffView:
 
 
 @strawberry.type
+class StoreRebateSummary:
+    submitted: int = 0
+    validated: int = 0
+    paid: int = 0
+    rejected: int = 0
+    rebate_paid: float = 0.0
+    rebate_committed: float = 0.0
+    receipt_purchase_total: float = 0.0
+    redemption_rate_pct: float | None = None
+
+
+@strawberry.type
 class StoreProfile:
     store_key: str
     name: str
@@ -161,6 +173,7 @@ class StoreProfile:
     logistics_notes_updated_at: str | None = None
     lat: float | None = None
     lng: float | None = None
+    rebates: StoreRebateSummary | None = None
 
 
 @strawberry.type
@@ -682,6 +695,66 @@ def _build_store_profile_uncached(
 
     store_lat, store_lng = _store_coordinates(tenant_id, places, key)
 
+    rebate_summary: StoreRebateSummary | None = None
+    if events:
+        try:
+            from decimal import Decimal as _Dec
+            from django.db.models import Count as _Count, Q as _Q, Sum as _Sum
+            from django.db.models.functions import Coalesce as _Coalesce
+            from receipts.models import ConsumerReceipt
+
+            agg = ConsumerReceipt.objects.filter(
+                tenant_id=tenant_id,
+                event_id__in=list(events.keys()),
+            ).aggregate(
+                submitted=_Count("id"),
+                validated=_Count(
+                    "id", filter=_Q(status=ConsumerReceipt.STATUS_VALIDATED)
+                ),
+                paid=_Count(
+                    "id",
+                    filter=_Q(
+                        status=ConsumerReceipt.STATUS_VALIDATED,
+                        paid_at__isnull=False,
+                    ),
+                ),
+                rejected=_Count(
+                    "id", filter=_Q(status=ConsumerReceipt.STATUS_REJECTED)
+                ),
+                rebate_paid=_Sum(
+                    "reward_amount",
+                    filter=_Q(
+                        status=ConsumerReceipt.STATUS_VALIDATED,
+                        paid_at__isnull=False,
+                    ),
+                ),
+                rebate_committed=_Sum(
+                    "reward_amount",
+                    filter=_Q(status=ConsumerReceipt.STATUS_VALIDATED),
+                ),
+                purchase_total=_Sum(_Coalesce("ocr_amount", "amount")),
+            )
+            sub_c = int(agg.get("submitted") or 0)
+            if sub_c > 0:
+                val_c = int(agg.get("validated") or 0)
+                consumers_total = int(totals.get("consumers") or 0)
+                rebate_summary = StoreRebateSummary(
+                    submitted=sub_c,
+                    validated=val_c,
+                    paid=int(agg.get("paid") or 0),
+                    rejected=int(agg.get("rejected") or 0),
+                    rebate_paid=float(agg.get("rebate_paid") or _Dec("0")),
+                    rebate_committed=float(agg.get("rebate_committed") or _Dec("0")),
+                    receipt_purchase_total=float(agg.get("purchase_total") or _Dec("0")),
+                    redemption_rate_pct=(
+                        round((val_c / float(consumers_total)) * 100.0, 1)
+                        if consumers_total > 0
+                        else None
+                    ),
+                )
+        except Exception:  # noqa: BLE001
+            rebate_summary = None
+
     return StoreProfile(
         store_key=key,
         name=header["name"],
@@ -710,6 +783,7 @@ def _build_store_profile_uncached(
         logistics_notes_updated_at=logistics_notes_updated_at,
         lat=store_lat,
         lng=store_lng,
+        rebates=rebate_summary,
     )
 
 

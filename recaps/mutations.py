@@ -3976,6 +3976,28 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                         ),
                     },
                 )
+                await sync_to_async(dispatch_webhook_event, thread_sensitive=True)(
+                    tenant_id=getattr(ev, "tenant_id", None),
+                    event_type="event.completed",
+                    data={
+                        "eventUuid": str(ev.uuid) if ev is not None else "",
+                        "recapUuid": str(recap.uuid),
+                        "storeName": (
+                            getattr(getattr(recap, "retailer", None), "name", None)
+                            or getattr(ev, "name", None)
+                            or recap.name
+                            or ""
+                        ),
+                        "eventDate": (
+                            ev.date.date().isoformat()
+                            if getattr(ev, "date", None)
+                            else ""
+                        ),
+                        "completedAt": (
+                            recap.approved_at.isoformat() if recap.approved_at else ""
+                        ),
+                    },
+                )
             except Exception:  # noqa: BLE001
                 logger.debug("recap.approved webhook skipped recap=%s", recap.id)
             try:
@@ -3993,6 +4015,14 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                     getattr(recap, "event_id", None),
                     tenant_id=getattr(getattr(recap, "event", None), "tenant_id", None),
                 )
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                from inventory.service import decrement_stock_for_approved_recap
+
+                await sync_to_async(
+                    decrement_stock_for_approved_recap, thread_sensitive=True
+                )(recap, is_custom=False)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -4127,10 +4157,42 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                         ),
                     },
                 )
+                await sync_to_async(dispatch_webhook_event, thread_sensitive=True)(
+                    tenant_id=custom_recap.tenant_id,
+                    event_type="event.completed",
+                    data={
+                        "eventUuid": str(ev.uuid) if ev is not None else "",
+                        "recapUuid": str(custom_recap.uuid),
+                        "storeName": (
+                            getattr(getattr(custom_recap, "retailer", None), "name", None)
+                            or getattr(ev, "name", None)
+                            or custom_recap.name
+                            or ""
+                        ),
+                        "eventDate": (
+                            ev.date.date().isoformat()
+                            if getattr(ev, "date", None)
+                            else ""
+                        ),
+                        "completedAt": (
+                            custom_recap.approved_at.isoformat()
+                            if custom_recap.approved_at
+                            else ""
+                        ),
+                    },
+                )
             except Exception:  # noqa: BLE001
                 logger.debug(
                     "recap.approved webhook skipped custom_recap=%s", custom_recap.id
                 )
+            try:
+                from inventory.service import decrement_stock_for_approved_recap
+
+                await sync_to_async(
+                    decrement_stock_for_approved_recap, thread_sensitive=True
+                )(custom_recap, is_custom=True)
+            except Exception:  # noqa: BLE001
+                pass
             # Each brand slice mails its OWN brand's recipients (its event
             # and tenant), never the host brand's.
             for slice_id in slice_ids:

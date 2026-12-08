@@ -117,6 +117,8 @@ class SmartBaMatch:
     distance_miles: float | None = None
     is_available: bool | None = None
     is_favorited: bool = False
+    holds_brand_kit: bool = False
+    held_kit_label: str | None = None
     email: str | None = None
     phone: str | None = None
     reasons: List[str] = strawberry.field(default_factory=list)
@@ -267,6 +269,8 @@ def _match_type(row: dict) -> SmartBaMatch:
         distance_miles=row.get("distance_miles"),
         is_available=row.get("is_available"),
         is_favorited=bool(row.get("is_favorited")),
+        holds_brand_kit=bool(row.get("holds_brand_kit")),
+        held_kit_label=row.get("held_kit_label"),
         email=row.get("email"),
         phone=row.get("phone"),
         reasons=list(row.get("reasons") or []),

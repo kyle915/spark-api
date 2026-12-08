@@ -36,6 +36,8 @@ logger = logging.getLogger(__name__)
 WEBHOOK_TIMEOUT_SECONDS = 5.0
 MAX_RESPONSE_EXCERPT = 280
 MAX_ENDPOINTS_PER_TENANT = 15
+AUTO_PAUSE_FAILURE_THRESHOLD = 10
+WEBHOOK_RETRY_DELAYS_SECONDS: tuple[int, ...] = (30, 120, 600)
 
 SUPPORTED_WEBHOOK_EVENTS: tuple[dict[str, str], ...] = (
     {
@@ -52,6 +54,31 @@ SUPPORTED_WEBHOOK_EVENTS: tuple[dict[str, str], ...] = (
         "event": WebhookEndpoint.EVENT_SHELF_OOS_DETECTED,
         "label": "Shelf Out-of-Stock Detected",
         "description": "Fires when a shelf photo audit or correction flags product not found or an OOS gap.",
+    },
+    {
+        "event": WebhookEndpoint.EVENT_EVENT_COMPLETED,
+        "label": "Activation Completed",
+        "description": "Fires when a store demo or field activation finishes and its approved recap lands.",
+    },
+    {
+        "event": WebhookEndpoint.EVENT_SHIFT_NOSHOW,
+        "label": "Shift No-Show Alert",
+        "description": "Fires when an upcoming shift triggers a no-show or unconfirmed backup cascade.",
+    },
+    {
+        "event": WebhookEndpoint.EVENT_INVOICE_SENT,
+        "label": "Invoice Sent",
+        "description": "Fires when a client invoice is marked sent and issued for payment.",
+    },
+    {
+        "event": WebhookEndpoint.EVENT_CASE_DROP_DELIVERED,
+        "label": "Case Drop Delivered",
+        "description": "Fires when a QR delivery proof is submitted for a sample case drop.",
+    },
+    {
+        "event": WebhookEndpoint.EVENT_POS_IMPORT_COMPLETED,
+        "label": "POS Import Completed",
+        "description": "Fires after a manual or automated retailer POS CSV import finishes processing.",
     },
 )
 SUPPORTED_EVENT_SET = {item["event"] for item in SUPPORTED_WEBHOOK_EVENTS}
@@ -349,13 +376,69 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 _NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
 
 
+def _is_retryable_failure(http_status: int | None, error_message: str) -> bool:
+    """Retry transient network/5xx/429 errors; never retry permanent 4xx or SSRF blocks."""
+    if http_status is None:
+        lower = (error_message or "").lower()
+        if any(
+            tok in lower
+            for tok in ("private", "loopback", "metadata", "https", "blocked", "redirect")
+        ):
+            return False
+        return True
+    return http_status == 429 or http_status >= 500
+
+
+def _notify_webhook_auto_paused(endpoint: WebhookEndpoint) -> None:
+    """Best-effort alert email to endpoint creator / ops when an endpoint auto-pauses."""
+    try:
+        from django.conf import settings
+        from utils.mailer import Envelope, Mailer
+
+        recipients: list[str] = []
+        creator_email = (
+            getattr(getattr(endpoint, "created_by", None), "email", "") or ""
+        ).strip()
+        if creator_email and "@" in creator_email:
+            recipients.append(creator_email)
+        for addr in getattr(settings, "CHECKIN_HOURS_NOTIFY_EMAILS", []) or []:
+            clean = (addr or "").strip()
+            if clean and "@" in clean and clean.lower() not in {r.lower() for r in recipients}:
+                recipients.append(clean)
+        if not recipients:
+            return
+
+        brand = getattr(endpoint.tenant, "name", "Spark")
+        subject = f"[Spark Webhooks] Endpoint auto-paused after {endpoint.consecutive_failures} failures: {endpoint.name}"
+        html = (
+            f"<p><strong>Webhook endpoint paused automatically</strong></p>"
+            f"<p><strong>Brand:</strong> {brand}<br/>"
+            f"<strong>Endpoint:</strong> {endpoint.name}<br/>"
+            f"<strong>URL:</strong> {endpoint.url}<br/>"
+            f"<strong>Consecutive failures:</strong> {endpoint.consecutive_failures}<br/>"
+            f"<strong>Last HTTP status:</strong> {endpoint.last_status_code or 'Network / timeout'}</p>"
+            "<p>Check your receiver logs, fix the destination, and re-enable the endpoint in Spark AI Connector & Webhooks (you can replay failed deliveries directly from the delivery log).</p>"
+        )
+
+        class _WebhookPauseMailer(Mailer):
+            def envelope(self) -> Envelope:
+                return Envelope(subject=subject, html=html, to_emails=recipients)
+
+        _WebhookPauseMailer().send()
+    except Exception:  # noqa: BLE001
+        logger.warning("webhook auto-pause email skipped endpoint=%s", endpoint.uuid, exc_info=True)
+
+
 def _deliver_once(
     endpoint: WebhookEndpoint,
     *,
     event_type: str,
     data: dict[str, Any],
+    attempt: int = 1,
+    event_id: str | None = None,
+    schedule_retries: bool = False,
 ) -> WebhookDelivery:
-    event_id = f"evt_{secrets.token_hex(12)}"
+    event_id = (event_id or "").strip() or f"evt_{secrets.token_hex(12)}"
     ts = int(time.time())
     envelope = {
         "id": event_id,
@@ -363,6 +446,7 @@ def _deliver_once(
         "createdAt": timezone.now().isoformat(),
         "tenantUuid": str(endpoint.tenant.uuid),
         "tenantName": endpoint.tenant.name or "",
+        "attempt": int(attempt),
         "data": data,
     }
     raw_body = json.dumps(envelope, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -386,6 +470,7 @@ def _deliver_once(
                 "User-Agent": "Spark-Webhooks/1.0",
                 "X-Spark-Event": event_type,
                 "X-Spark-Delivery": event_id,
+                "X-Spark-Attempt": str(int(attempt)),
                 "X-Spark-Timestamp": str(ts),
                 "X-Spark-Signature": signature,
             },
@@ -427,19 +512,147 @@ def _deliver_once(
     now = timezone.now()
     endpoint.last_delivery_at = now
     endpoint.last_status_code = http_status
+    auto_paused = False
+    update_fields = [
+        "last_delivery_at",
+        "last_status_code",
+        "consecutive_failures",
+        "updated_at",
+    ]
     if status == WebhookDelivery.STATUS_DELIVERED:
         endpoint.consecutive_failures = 0
     else:
-        endpoint.consecutive_failures = min(999, int(endpoint.consecutive_failures or 0) + 1)
-    endpoint.save(
-        update_fields=[
-            "last_delivery_at",
-            "last_status_code",
-            "consecutive_failures",
-            "updated_at",
-        ]
-    )
+        endpoint.consecutive_failures = min(
+            999, int(endpoint.consecutive_failures or 0) + 1
+        )
+        if (
+            endpoint.is_active
+            and event_type != "webhook.test"
+            and endpoint.consecutive_failures >= AUTO_PAUSE_FAILURE_THRESHOLD
+        ):
+            endpoint.is_active = False
+            update_fields.append("is_active")
+            auto_paused = True
+
+    endpoint.save(update_fields=update_fields)
+
+    if auto_paused:
+        log_workspace_audit(
+            tenant=endpoint.tenant,
+            actor=None,
+            category="webhooks",
+            action="webhook_endpoint_auto_paused",
+            target_type="WebhookEndpoint",
+            target_id=str(endpoint.uuid),
+            summary=(
+                f"Auto-paused webhook endpoint '{endpoint.name}' after "
+                f"{endpoint.consecutive_failures} consecutive delivery failures."
+            ),
+            metadata={
+                "endpoint_uuid": str(endpoint.uuid),
+                "consecutive_failures": endpoint.consecutive_failures,
+                "last_status_code": http_status,
+            },
+        )
+        _notify_webhook_auto_paused(endpoint)
+    elif (
+        schedule_retries
+        and status == WebhookDelivery.STATUS_FAILED
+        and endpoint.is_active
+        and event_type != "webhook.test"
+        and _is_retryable_failure(http_status, error_message)
+        and attempt <= len(WEBHOOK_RETRY_DELAYS_SECONDS)
+    ):
+        delay = WEBHOOK_RETRY_DELAYS_SECONDS[attempt - 1]
+        try:
+            from utils import cloud_tasks
+
+            cloud_tasks.enqueue(
+                "/api/tasks/webhook-deliver",
+                {
+                    "endpoint_uuid": str(endpoint.uuid),
+                    "event_type": event_type,
+                    "data": data,
+                    "event_id": event_id,
+                    "attempt": int(attempt) + 1,
+                },
+                schedule_delay_seconds=delay,
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("webhook retry schedule skipped endpoint=%s", endpoint.uuid)
     return delivery
+
+
+def deliver_webhook_task_payload(
+    *,
+    endpoint_uuid: str,
+    event_type: str,
+    data: dict[str, Any],
+    attempt: int = 1,
+    event_id: str | None = None,
+) -> WebhookDelivery | None:
+    """Execute one Cloud Tasks webhook delivery with exponential backoff retries."""
+    endpoint = (
+        WebhookEndpoint.objects.select_related("tenant", "created_by")
+        .filter(uuid=endpoint_uuid, is_active=True)
+        .first()
+    )
+    if endpoint is None:
+        return None
+    if event_type != "webhook.test" and event_type not in (endpoint.events or []):
+        return None
+    return _deliver_once(
+        endpoint,
+        event_type=event_type,
+        data=data if isinstance(data, dict) else {},
+        attempt=max(1, int(attempt or 1)),
+        event_id=event_id,
+        schedule_retries=True,
+    )
+
+
+def replay_webhook_delivery(
+    access: ResolvedWorkspaceAccess,
+    *,
+    delivery_uuid: str,
+) -> WebhookDelivery:
+    """Re-send a previously logged webhook delivery synchronously and log the new attempt."""
+    _require_webhook_admin(access)
+    prior = (
+        WebhookDelivery.objects.select_related("endpoint", "endpoint__tenant", "endpoint__created_by")
+        .filter(tenant=access.tenant, uuid=delivery_uuid)
+        .first()
+    )
+    if prior is None:
+        raise ValueError("Webhook delivery not found.")
+    endpoint = prior.endpoint
+    stored_payload = prior.payload if isinstance(prior.payload, dict) else {}
+    stored_data = stored_payload.get("data")
+    if not isinstance(stored_data, dict):
+        stored_data = {}
+    replayed = _deliver_once(
+        endpoint,
+        event_type=prior.event_type,
+        data=stored_data,
+        attempt=1,
+        event_id=f"evt_{secrets.token_hex(12)}",
+        schedule_retries=False,
+    )
+    log_workspace_audit(
+        tenant=access.tenant,
+        actor=access.user,
+        category="webhooks",
+        action="webhook_delivery_replayed",
+        target_type="WebhookDelivery",
+        target_id=str(replayed.uuid),
+        summary=f"Replayed {prior.event_type} webhook to '{endpoint.name}' ({replayed.status}).",
+        metadata={
+            "source_delivery_uuid": str(prior.uuid),
+            "replayed_delivery_uuid": str(replayed.uuid),
+            "http_status": replayed.http_status,
+        },
+    )
+    return replayed
 
 
 def send_test_webhook(
@@ -477,14 +690,15 @@ def dispatch_webhook_event(
 ) -> int:
     """Fire an outbound webhook event to every active subscribed endpoint for ``tenant_id``.
 
-    Runs asynchronously in a daemon thread by default so it never delays or breaks
-    recap approvals, request creation, or shelf checks.
+    Uses Cloud Tasks (``/api/tasks/webhook-deliver``) when configured so Cloud Run
+    ``min-instances=0`` CPU throttling never cuts off deliveries; falls back to a
+    daemon thread in local dev or when Cloud Tasks is disabled.
     """
     if not tenant_id or event_type not in SUPPORTED_EVENT_SET:
         return 0
     try:
         endpoints = list(
-            WebhookEndpoint.objects.select_related("tenant").filter(
+            WebhookEndpoint.objects.select_related("tenant", "created_by").filter(
                 tenant_id=tenant_id, is_active=True
             )
         )
@@ -496,30 +710,63 @@ def dispatch_webhook_event(
     if not matching:
         return 0
 
-    def _run_all() -> None:
-        from utils.db import close_thread_connections
+    if sync:
+        for ep in matching:
+            try:
+                _deliver_once(ep, event_type=event_type, data=data)
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "webhook delivery failed endpoint=%s event=%s", ep.uuid, event_type
+                )
+        return len(matching)
 
-        if not sync:
+    fallback_eps: list[WebhookEndpoint] = []
+    try:
+        from utils import cloud_tasks
+
+        for ep in matching:
+            ev_id = f"evt_{secrets.token_hex(12)}"
+            enqueued = cloud_tasks.enqueue(
+                "/api/tasks/webhook-deliver",
+                {
+                    "endpoint_uuid": str(ep.uuid),
+                    "event_type": event_type,
+                    "data": data,
+                    "event_id": ev_id,
+                    "attempt": 1,
+                },
+            )
+            if not enqueued:
+                fallback_eps.append(ep)
+    except Exception:  # noqa: BLE001
+        fallback_eps = list(matching)
+
+    if fallback_eps:
+        def _run_fallback() -> None:
+            from utils.db import close_thread_connections
+
             close_thread_connections()
-        try:
-            for ep in matching:
-                try:
-                    _deliver_once(ep, event_type=event_type, data=data)
-                except Exception:  # noqa: BLE001
-                    logger.exception(
-                        "webhook delivery failed endpoint=%s event=%s", ep.uuid, event_type
-                    )
-        finally:
-            if not sync:
+            try:
+                for ep in fallback_eps:
+                    try:
+                        _deliver_once(
+                            ep,
+                            event_type=event_type,
+                            data=data,
+                            schedule_retries=False,
+                        )
+                    except Exception:  # noqa: BLE001
+                        logger.exception(
+                            "webhook delivery failed endpoint=%s event=%s",
+                            ep.uuid,
+                            event_type,
+                        )
+            finally:
                 close_thread_connections()
 
-    if sync:
-        _run_all()
-    else:
-        t = threading.Thread(
-            target=_run_all,
+        threading.Thread(
+            target=_run_fallback,
             name=f"spark-webhook-{event_type}",
             daemon=True,
-        )
-        t.start()
+        ).start()
     return len(matching)

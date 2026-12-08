@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 from datetime import date
 from decimal import Decimal
@@ -613,6 +614,55 @@ def public_pos_feed_drop_view(request: HttpRequest, token: str) -> JsonResponse:
             ),
         }
     )
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def public_pos_feed_inbound_email_view(request: HttpRequest) -> JsonResponse:
+    """POST `/api/public/pos-feed/inbound-email`.
+
+    Accepts forwarded POS CSV emails from Postmark, Resend, SendGrid, Mailgun,
+    or raw RFC 822 MIME payloads addressed to ``pos+<ingest_token>@...``.
+    """
+    from django.conf import settings
+
+    from pilot.pos_inbound_email import (
+        ingest_parsed_pos_email,
+        parse_inbound_pos_email_request,
+    )
+
+    configured_secret = (
+        getattr(settings, "POS_INBOUND_EMAIL_SECRET", "") or ""
+    ).strip()
+    if configured_secret:
+        supplied = (
+            request.headers.get("X-Pos-Inbound-Secret")
+            or request.GET.get("secret")
+            or ""
+        ).strip()
+        if not supplied or not hmac.compare_digest(supplied, configured_secret):
+            return JsonResponse(
+                {"error": "forbidden", "message": "Invalid inbound email secret."},
+                status=403,
+            )
+
+    process_now = str(request.GET.get("process") or "true").lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+    try:
+        parsed = parse_inbound_pos_email_request(request)
+        summary = ingest_parsed_pos_email(parsed, process_now=process_now)
+    except PermissionError as exc:
+        return JsonResponse({"error": "forbidden", "message": str(exc)}, status=403)
+    except ValueError as exc:
+        return JsonResponse(
+            {"error": "invalid_payload", "message": str(exc)}, status=400
+        )
+
+    return JsonResponse(summary)
 
 
 def _resolve_authenticated_request_user(request: HttpRequest):

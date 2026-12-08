@@ -57,7 +57,10 @@ def _esc(value) -> str:
     return _html.escape(str(value))
 
 
-def _kpi_tiles(kpis: report_service.CampaignReportKpis) -> str:
+def _kpi_tiles(
+    kpis: report_service.CampaignReportKpis,
+    rebates: report_service.CampaignReportRebates | None = None,
+) -> str:
     # Always show core activation counts; include CPG retail/sampling tiles
     # only when non-zero so conference/event activations never print 0/0/0/0.
     always_tiles = [
@@ -74,6 +77,7 @@ def _kpi_tiles(kpis: report_service.CampaignReportKpis) -> str:
         ("First-Time", kpis.first_time_consumers),
         ("Brand Aware", kpis.brand_aware_consumers),
         ("Willing To Buy", kpis.willing_to_purchase),
+        ("Verified Rebates", rebates.validated if rebates else 0),
     ]
     tiles = list(always_tiles) + [(lbl, val) for lbl, val in optional_tiles if int(val or 0) > 0]
     cells = "".join(
@@ -199,7 +203,7 @@ def _build_report_html(data: report_service.CampaignReportData) -> str:
 
     <section class="card">
       <h2>Performance</h2>
-      {_kpi_tiles(data.kpis)}
+      {_kpi_tiles(data.kpis, data.rebates)}
       <div class="kpi-chart-wrap">{kpi_bar_svg(data.kpis)}</div>
     </section>
 

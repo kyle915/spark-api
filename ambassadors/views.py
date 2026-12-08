@@ -202,24 +202,41 @@ class ExtensionApprovalView(View):
 
         push = (result or {}).get("push")
         if push and getattr(settings, "PUSH_ENABLED", True):
-            import threading
-            from ambassadors.push import _send_push_to_user_sync
+            enqueued_push = False
+            try:
+                from utils import cloud_tasks
 
-            def _fire() -> None:
-                from utils.db import close_thread_connections
+                enqueued_push = cloud_tasks.enqueue(
+                    "/api/tasks/send-push",
+                    {
+                        "user_id": push["user_id"],
+                        "title": push["title"],
+                        "body": push["body"],
+                        "data": push.get("data") or {},
+                    },
+                )
+            except Exception:  # noqa: BLE001
+                enqueued_push = False
 
-                close_thread_connections()
-                try:
-                    _send_push_to_user_sync(
-                        push["user_id"], title=push["title"],
-                        body=push["body"], data=push["data"],
-                    )
-                except Exception:  # noqa: BLE001
-                    logger.warning("extension public-page push failed")
-                finally:
+            if not enqueued_push:
+                import threading
+                from ambassadors.push import _send_push_to_user_sync
+
+                def _fire() -> None:
+                    from utils.db import close_thread_connections
+
                     close_thread_connections()
+                    try:
+                        _send_push_to_user_sync(
+                            push["user_id"], title=push["title"],
+                            body=push["body"], data=push["data"],
+                        )
+                    except Exception:  # noqa: BLE001
+                        logger.warning("extension public-page push failed")
+                    finally:
+                        close_thread_connections()
 
-            threading.Thread(target=_fire, daemon=True).start()
+                threading.Thread(target=_fire, daemon=True).start()
 
         ba_name = escape(result.get("ba_name") or "The BA")
         venue = escape(result.get("venue") or "their shift")

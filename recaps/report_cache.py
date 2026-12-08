@@ -177,7 +177,9 @@ SELECT
       (SELECT COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0)
          FROM pilot_executivesnapshotconfig WHERE tenant_id = %s),
       (SELECT CONCAT_WS(':', COUNT(*), COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0))
-         FROM brand_insights_demobudgettarget WHERE tenant_id = %s)
+         FROM brand_insights_demobudgettarget WHERE tenant_id = %s),
+      (SELECT CONCAT_WS(':', COUNT(*), COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0))
+         FROM receipts_consumerreceipt WHERE tenant_id = %s)
    ))
 """
 

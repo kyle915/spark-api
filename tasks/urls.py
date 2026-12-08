@@ -65,4 +65,29 @@ urlpatterns = [
         views.generate_thumbs_view,
         name="tasks.generate_thumbs",
     ),
+    path(
+        "webhook-deliver",
+        views.webhook_deliver_view,
+        name="tasks.webhook_deliver",
+    ),
+    path(
+        "regional-alert-dispatch",
+        views.regional_alert_dispatch_view,
+        name="tasks.regional_alert_dispatch",
+    ),
+    path(
+        "calendar-sync-ambassador",
+        views.calendar_sync_ambassador_view,
+        name="tasks.calendar_sync_ambassador",
+    ),
+    path(
+        "notify-nearby-bas",
+        views.notify_nearby_bas_view,
+        name="tasks.notify_nearby_bas",
+    ),
+    path(
+        "send-push",
+        views.send_push_view,
+        name="tasks.send_push",
+    ),
 ]

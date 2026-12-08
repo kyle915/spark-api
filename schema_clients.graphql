@@ -2039,6 +2039,22 @@ type BulkAddPlanActivationsResponse {
   activationPlan: ActivationPlanType
 }
 
+input BulkApproveCleanReceiptsInput {
+  clientMutationId: ID = null
+  tenantId: ID = null
+  campaignId: ID = null
+  receiptIds: [ID!] = null
+  limit: Int = 100
+}
+
+type BulkApproveCleanReceiptsResponse {
+  success: Boolean!
+  message: String!
+  clientMutationId: ID
+  approvedCount: Int!
+  skippedCount: Int!
+}
+
 input BulkApproveRecapsInput {
   clientMutationId: ID = null
   recapIds: [ID!] = null
@@ -2099,11 +2115,34 @@ input BulkInviteToShiftInput {
   approved: Boolean! = false
 }
 
+input BulkMarkReceiptsPaidInput {
+  clientMutationId: ID = null
+  tenantId: ID = null
+  campaignId: ID = null
+  receiptIds: [ID!] = null
+}
+
+type BulkMarkReceiptsPaidResponse {
+  success: Boolean!
+  message: String!
+  clientMutationId: ID
+  paidCount: Int!
+  totalAmount: Float!
+}
+
 type BulkRecapsResponse {
   success: Boolean!
   message: String!
   clientMutationId: ID
   updatedCount: Int!
+}
+
+type BulkResolvePosAliasesOutcome {
+  ok: Boolean!
+  resolvedRows: Int!
+  aliasesSaved: Int!
+  importsUpdated: Int!
+  error: String
 }
 
 type BulkSchedulePreviewRow {
@@ -2229,6 +2268,7 @@ type CampaignReport {
   photos: [CampaignReportPhoto!]!
   ambassadors: [CampaignReportBa!]!
   highlights: [CampaignReportQuote!]!
+  rebates: CampaignReportRebates
 }
 
 type CampaignReportAiAnswer {
@@ -2283,6 +2323,16 @@ type CampaignReportPhoto {
 type CampaignReportQuote {
   text: String!
   source: String
+}
+
+type CampaignReportRebates {
+  submitted: Int!
+  validated: Int!
+  paid: Int!
+  rebatePaid: Float!
+  rebateCommitted: Float!
+  receiptPurchaseTotal: Float!
+  redemptionRatePct: Float
 }
 
 input CancelDemoInput {
@@ -4838,6 +4888,28 @@ type DemoBudgetTargetResult {
   target: DemoBudgetTargetItem
 }
 
+type DemoKitCustodyDto {
+  id: ID!
+  uuid: String!
+  kitCode: String!
+  kitName: String!
+  contents: String!
+  market: String!
+  status: String!
+  ambassadorId: ID
+  ambassadorName: String!
+  ambassadorEmail: String!
+  ambassadorPhone: String!
+  trackingNumber: String!
+  carrier: String!
+  trackingUrl: String!
+  assignedAt: String
+  confirmedAt: String
+  returnDueAt: String
+  notes: String!
+  updatedAt: String!
+}
+
 input DetachRequestsFromPlanInput {
   clientMutationId: ID = null
   requestIds: [ID!]!
@@ -5565,6 +5637,13 @@ input ExportRecapsXlsxInput {
   endDate: String = null
 }
 
+input ExportReceiptsPayPalMassPayInput {
+  clientMutationId: ID = null
+  tenantId: ID = null
+  campaignId: ID = null
+  receiptIds: [ID!] = null
+}
+
 type FavoriteAmbassadorResponse {
   success: Boolean!
   message: String!
@@ -6252,6 +6331,44 @@ type Insights {
   totalFeedbackCount: Int!
   reports: [InsightReport!]!
   createdAt: String!
+}
+
+type InventoryActionPayload {
+  ok: Boolean!
+  message: String!
+  stockItem: StorageStockItemDto
+  kit: DemoKitCustodyDto
+}
+
+type InventoryMovementDto {
+  id: ID!
+  uuid: String!
+  stockItemUuid: String!
+  market: String!
+  skuLabel: String!
+  movementType: String!
+  quantityDelta: Int!
+  quantityAfter: Int!
+  eventName: String
+  trackingNumber: String!
+  trackingUrl: String!
+  note: String!
+  actorName: String!
+  createdAt: String!
+}
+
+type InventoryWorkspaceDto {
+  tenantId: ID!
+  tenantName: String!
+  canManage: Boolean!
+  lowStockCount: Int!
+  totalCasesOnHand: Int!
+  activeBaKits: Int!
+  returnPendingKits: Int!
+  storageUnits: [StorageUnitPresetDto!]!
+  stockItems: [StorageStockItemDto!]!
+  recentMovements: [InventoryMovementDto!]!
+  kits: [DemoKitCustodyDto!]!
 }
 
 input InviteAmbassadorToShiftInput {
@@ -7460,6 +7577,24 @@ input MoveCustomFieldToSectionInput {
   sectionId: ID!
 }
 
+type MultiBrandPortfolioView {
+  canAccessPortfolio: Boolean!
+  brandCount: Int!
+  startDate: String!
+  endDate: String!
+  totalRecapsApproved: Int!
+  totalConsumersSampled: Int!
+  totalUnitsSold: Int!
+  overallConversionPct: Float
+  totalSpendAmount: Float!
+  totalBudgetTarget: Float!
+  overallPacingPct: Float
+  totalUpcomingShifts: Int!
+  totalPendingRecaps: Int!
+  caveat: String!
+  brands: [PortfolioBrandRow!]!
+}
+
 type Mutation {
   mergeEvents(input: MergeEventsInput!): MergeEventsResponse!
   setEventMileageTracking(eventId: ID!, trackMileage: Boolean!, mileageRate: Float = null): EventDetailResponse!
@@ -7868,6 +8003,9 @@ type Mutation {
   markReceiptPaid(input: MarkReceiptPaidInput!): ReviewReceiptResponse!
   deleteReceiptCampaign(input: DeleteReceiptCampaignInput!): ReceiptCampaignResponse!
   runReceiptOcr(input: RunReceiptOcrInput!): ReviewReceiptResponse!
+  bulkApproveCleanReceipts(input: BulkApproveCleanReceiptsInput!): BulkApproveCleanReceiptsResponse!
+  bulkMarkReceiptsPaid(input: BulkMarkReceiptsPaidInput!): BulkMarkReceiptsPaidResponse!
+  exportReceiptsPaypalMassPayCsv(input: ExportReceiptsPayPalMassPayInput!): PayPalMassPayCsvResponse!
   createInvoice(input: CreateInvoiceInput!): InvoiceResponse!
   updateInvoice(input: UpdateInvoiceInput!): InvoiceResponse!
   setInvoiceStatus(input: SetInvoiceStatusInput!): InvoiceResponse!
@@ -7915,6 +8053,9 @@ type Mutation {
   resolveFinanceException(exceptionUuid: String!, resolutionStatus: String!, reason: String!, updatedAmount: String = null): PilotMutationOutcome!
   importRetailerPosSales(retailerBanner: String!, csvText: String!, filename: String! = "pos.csv", feedCompleteness: String! = "complete", columnMapJson: String = null, presetKey: String = null): PilotMutationOutcome!
   upsertPosFeedConfig(retailerBanner: String!, presetKey: String! = "", sourceKind: String! = "email_drop", enabled: Boolean! = true, defaultFeedCompleteness: String! = "complete", notes: String! = "", remintToken: Boolean! = false, feedUuid: String = null): PilotMutationOutcome!
+  deletePosFeedConfig(feedUuid: String!, tenantId: ID = null): PilotMutationOutcome!
+  suggestPosAliasesWithAi(tenantId: ID = null, limit: Int! = 30): PosAliasSuggestionResult!
+  bulkResolvePosAliases(mappings: [PosAliasResolutionInput!]!, tenantId: ID = null): BulkResolvePosAliasesOutcome!
   setBuyerWeeklyDigest(enabled: Boolean!, recipientEmails: String = null): PilotMutationOutcome!
   resolveUnmatchedPosRow(rowUuid: String!, retailerId: Int = null, storeKey: String = null, storeLabel: String = null, productId: Int = null, saveProductAlias: Boolean! = true): PilotMutationOutcome!
   linkCrewPurchaseAdjustment(visitUuid: String!, productId: Int!, unitsPurchased: Int!, purchaseDate: String = null, retailerBanner: String! = "", transactionRef: String! = ""): PilotMutationOutcome!
@@ -7948,12 +8089,19 @@ type Mutation {
   rotateWebhookSecret(endpointUuid: String!, tenantId: ID = null): WebhookEndpointMutationOutcome!
   deleteWebhookEndpoint(endpointUuid: String!, tenantId: ID = null): PilotMutationOutcome!
   sendTestWebhook(endpointUuid: String!, tenantId: ID = null): WebhookTestOutcome!
+  replayWebhookDelivery(deliveryUuid: String!, tenantId: ID = null): WebhookTestOutcome!
   updateExecutiveSnapshotConfig(enabled: Boolean = null, recipientEmails: String = null, targetMsrp: String = null, includePhotos: Boolean = null, tenantId: ID = null): ExecutiveSnapshotConfigOutcome!
   sendExecutiveSnapshotNow(testEmail: String = null, year: Int = null, month: Int = null, tenantId: ID = null): ExecutiveSnapshotSendOutcome!
   exportExecutiveSnapshotPdf(year: Int = null, month: Int = null, tenantId: ID = null): ExecutiveSnapshotPdfOutcome!
   upsertRegionalAlertSubscription(name: String!, subscriptionUuid: String = null, states: [String!] = null, chains: [String!] = null, alertOos: Boolean! = true, alertPriceDrift: Boolean! = true, alertMissingTag: Boolean! = true, targetMsrp: String = null, driftThresholdPct: String = "5.0", notifyEmail: Boolean! = true, recipientEmails: String! = "", notifyWebhook: Boolean! = false, webhookUrl: String! = "", isActive: Boolean! = true, tenantId: ID = null): RegionalAlertMutationOutcome!
   deleteRegionalAlertSubscription(subscriptionUuid: String!, tenantId: ID = null): PilotMutationOutcome!
   sendTestRegionalAlert(subscriptionUuid: String!, tenantId: ID = null): RegionalAlertTestOutcome!
+  upsertStorageStockItem(tenantId: ID!, market: String!, skuLabel: String!, stockItemUuid: String = null, productId: ID = null, storageAddress: String = null, unitType: String! = "cases", quantityOnHand: Int = null, unitsPerCase: Int! = 12, lowStockThreshold: Int! = 5, notes: String! = ""): InventoryActionPayload!
+  recordInventoryMovement(tenantId: ID!, stockItemUuid: String!, movementType: String!, quantityDelta: Int!, trackingNumber: String! = "", note: String! = ""): InventoryActionPayload!
+  deleteStorageStockItem(tenantId: ID!, stockItemUuid: String!): InventoryActionPayload!
+  upsertDemoKit(tenantId: ID!, kitName: String!, kitUuid: String = null, kitCode: String! = "", contents: String! = "", market: String! = "", status: String! = "in_storage", ambassadorId: ID = null, trackingNumber: String! = "", returnDueAt: String = null, notes: String! = ""): InventoryActionPayload!
+  updateDemoKitCustody(tenantId: ID!, kitUuid: String!, status: String!, ambassadorId: ID = null, trackingNumber: String = null, returnDueAt: String = null, notes: String = null): InventoryActionPayload!
+  deleteDemoKit(tenantId: ID!, kitUuid: String!): InventoryActionPayload!
 }
 
 type MutationNormalOutput {
@@ -8268,6 +8416,17 @@ type ParseConnecteamRecapPdfResponse {
   accountNotes: String
   matchedCount: Int!
   rawPairs: [ConnecteamRawPair!]!
+}
+
+type PayPalMassPayCsvResponse {
+  success: Boolean!
+  message: String!
+  clientMutationId: ID
+  filename: String!
+  csvText: String!
+  rowCount: Int!
+  skippedCount: Int!
+  totalAmount: Float!
 }
 
 """
@@ -8668,6 +8827,45 @@ type PortalSessionOutcome {
   mode: String
 }
 
+type PortfolioBrandRow {
+  tenantId: ID!
+  tenantUuid: String!
+  tenantName: String!
+  recapsApproved: Int!
+  consumersSampled: Int!
+  unitsSold: Int!
+  conversionPct: Float
+  spendAmount: Float!
+  budgetTarget: Float!
+  pacingPct: Float
+  upcomingShifts: Int!
+  pendingRecaps: Int!
+  posActiveImports: Int!
+}
+
+input PosAliasResolutionInput {
+  kind: String!
+  rawKey: String!
+  targetId: Int!
+  saveAlias: Boolean! = true
+}
+
+type PosAliasSuggestionItem {
+  kind: String!
+  rawKey: String!
+  rowCount: Int!
+  sampleRowUuids: [String!]!
+  suggestedId: Int!
+  suggestedLabel: String!
+  confidence: Float!
+  reason: String!
+}
+
+type PosAliasSuggestionResult {
+  source: String!
+  suggestions: [PosAliasSuggestionItem!]!
+}
+
 type PosAutomationWorkspace {
   presets: [PosPresetItem!]!
   feeds: [PosFeedConfigItem!]!
@@ -8685,6 +8883,7 @@ type PosFeedConfigItem {
   notes: String!
   lastIngestedAt: String
   dropUrlPath: String!
+  emailDropAddress: String!
   createdAt: String!
 }
 
@@ -9432,6 +9631,7 @@ type Query {
   retailerPosDashboard(periodStart: String = null, periodEnd: String = null, storeKey: String = null, contributionPerUnit: String = null): RetailerPosDashboard!
   storeRecommendationActions(storeKey: String = null): [StoreActionItem!]!
   posAutomationWorkspace: PosAutomationWorkspace!
+  multiBrandPortfolio(startDate: String = null, endDate: String = null, tenantIds: [ID!] = null): MultiBrandPortfolioView!
   weeklyBuyerStoreReport(periodStart: String = null, periodEnd: String = null, retailerFilter: String = null, marketFilter: String = null, providerUuid: String = null): WeeklyBuyerReport!
   exportWeeklyBuyerReport(format: String! = "csv", periodStart: String = null, periodEnd: String = null, retailerFilter: String = null, marketFilter: String = null, providerUuid: String = null): WeeklyBuyerReportExport!
   selfServeStarterCatalog: OnboardingStarterCatalogView!
@@ -9443,6 +9643,7 @@ type Query {
   workspaceWebhooks(tenantId: ID = null): WebhooksWorkspaceView!
   executiveSnapshot(year: Int = null, month: Int = null, tenantId: ID = null): ExecutiveSnapshotView!
   regionalAlertSubscriptions(tenantId: ID = null): RegionalAlertsWorkspaceView!
+  inventoryWorkspace(tenantId: ID!): InventoryWorkspaceDto
 }
 
 """
@@ -11985,6 +12186,8 @@ type SmartBaMatch {
   distanceMiles: Float
   isAvailable: Boolean
   isFavorited: Boolean!
+  holdsBrandKit: Boolean!
+  heldKitLabel: String
   email: String
   phone: String
   reasons: [String!]!
@@ -12323,6 +12526,29 @@ type StatusDetailResponse {
   status: Status
 }
 
+type StorageStockItemDto {
+  id: ID!
+  uuid: String!
+  market: String!
+  storageAddress: String!
+  productId: ID
+  productName: String
+  skuLabel: String!
+  unitType: String!
+  quantityOnHand: Int!
+  unitsPerCase: Int!
+  lowStockThreshold: Int!
+  isLowStock: Boolean!
+  notes: String!
+  lastLowStockAlertAt: String
+  updatedAt: String!
+}
+
+type StorageUnitPresetDto {
+  market: String!
+  address: String!
+}
+
 type StoreActionItem {
   uuid: String!
   findingId: String!
@@ -12537,6 +12763,18 @@ type StoreProfile {
   logisticsNotesUpdatedAt: String
   lat: Float
   lng: Float
+  rebates: StoreRebateSummary
+}
+
+type StoreRebateSummary {
+  submitted: Int!
+  validated: Int!
+  paid: Int!
+  rejected: Int!
+  rebatePaid: Float!
+  rebateCommitted: Float!
+  receiptPurchaseTotal: Float!
+  redemptionRatePct: Float
 }
 
 type StoreSignalItem {
@@ -14397,11 +14635,11 @@ type UserType {
   isActive: Boolean!
   dateJoined: DateTime!
   status: UserStatusType!
-  lastName: String
-  email: String!
 
   """Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only."""
   username: String!
+  lastName: String
+  email: String!
   id: ID!
   firstName: String
   archived: Boolean!
@@ -14525,6 +14763,7 @@ type WebhookDeliveryItem {
   durationMs: Int
   responseExcerpt: String!
   errorMessage: String!
+  payloadJson: String!
   createdAt: String!
 }
 

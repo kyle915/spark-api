@@ -308,7 +308,79 @@ class PosFeedConfigItem:
     notes: str
     last_ingested_at: str | None
     drop_url_path: str
-    created_at: str
+    email_drop_address: str = ""
+    created_at: str = ""
+
+
+@strawberry.type
+class PosAliasSuggestionItem:
+    kind: str
+    raw_key: str
+    row_count: int
+    sample_row_uuids: list[str]
+    suggested_id: int
+    suggested_label: str
+    confidence: float
+    reason: str
+
+
+@strawberry.type
+class PosAliasSuggestionResult:
+    source: str
+    suggestions: list[PosAliasSuggestionItem]
+
+
+@strawberry.input
+class PosAliasResolutionInput:
+    kind: str
+    raw_key: str
+    target_id: int
+    save_alias: bool = True
+
+
+@strawberry.type
+class BulkResolvePosAliasesOutcome:
+    ok: bool
+    resolved_rows: int = 0
+    aliases_saved: int = 0
+    imports_updated: int = 0
+    error: str | None = None
+
+
+@strawberry.type
+class PortfolioBrandRow:
+    tenant_id: strawberry.ID
+    tenant_uuid: str
+    tenant_name: str
+    recaps_approved: int
+    consumers_sampled: int
+    units_sold: int
+    conversion_pct: float | None
+    spend_amount: float
+    budget_target: float
+    pacing_pct: float | None
+    upcoming_shifts: int
+    pending_recaps: int
+    pos_active_imports: int
+
+
+@strawberry.type
+class MultiBrandPortfolioView:
+    can_access_portfolio: bool
+    brand_count: int
+    start_date: str
+    end_date: str
+    total_recaps_approved: int
+    total_consumers_sampled: int
+    total_units_sold: int
+    overall_conversion_pct: float | None
+    total_spend_amount: float
+    total_budget_target: float
+    overall_pacing_pct: float | None
+    total_upcoming_shifts: int
+    total_pending_recaps: int
+    caveat: str
+    brands: list[PortfolioBrandRow]
 
 
 @strawberry.type
@@ -1992,6 +2064,14 @@ class PilotQueries:
                         if access.can_manage_pos
                         else ""
                     ),
+                    email_drop_address=(
+                        __import__(
+                            "pilot.pos_inbound_email",
+                            fromlist=["email_drop_address_for_token"],
+                        ).email_drop_address_for_token(cfg.ingest_token)
+                        if access.can_manage_pos
+                        else ""
+                    ),
                     created_at=cfg.created_at.isoformat(),
                 )
                 for cfg in list_pos_feed_configs(access)
@@ -2023,6 +2103,71 @@ class PilotQueries:
             ]
             return PosAutomationWorkspace(
                 presets=presets, feeds=feeds, recent_drops=drops
+            )
+
+        return await sync_to_async(_run, thread_sensitive=True)()
+
+    @strawberry.field(permission_classes=[StrictIsAuthenticated])
+    async def multi_brand_portfolio(
+        self,
+        info: strawberry.Info,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        tenant_ids: list[strawberry.ID] | None = None,
+    ) -> MultiBrandPortfolioView:
+        def _run():
+            from datetime import date as _date
+
+            from pilot.portfolio import build_multi_brand_portfolio
+            from utils.graphql.mixins import resolve_id_to_int
+
+            user = info.context.request.user
+            s_date = _date.fromisoformat(start_date[:10]) if start_date else None
+            e_date = _date.fromisoformat(end_date[:10]) if end_date else None
+            req_ids = (
+                [resolve_id_to_int(tid) for tid in tenant_ids if tid]
+                if tenant_ids
+                else None
+            )
+            data = build_multi_brand_portfolio(
+                user,
+                start_date=s_date,
+                end_date=e_date,
+                requested_tenant_ids=req_ids,
+            )
+            return MultiBrandPortfolioView(
+                can_access_portfolio=bool(data["can_access_portfolio"]),
+                brand_count=int(data["brand_count"]),
+                start_date=data["start_date"],
+                end_date=data["end_date"],
+                total_recaps_approved=int(data["total_recaps_approved"]),
+                total_consumers_sampled=int(data["total_consumers_sampled"]),
+                total_units_sold=int(data["total_units_sold"]),
+                overall_conversion_pct=data["overall_conversion_pct"],
+                total_spend_amount=float(data["total_spend_amount"]),
+                total_budget_target=float(data["total_budget_target"]),
+                overall_pacing_pct=data["overall_pacing_pct"],
+                total_upcoming_shifts=int(data["total_upcoming_shifts"]),
+                total_pending_recaps=int(data["total_pending_recaps"]),
+                caveat=data["caveat"],
+                brands=[
+                    PortfolioBrandRow(
+                        tenant_id=strawberry.ID(str(b["tenant_id"])),
+                        tenant_uuid=b["tenant_uuid"],
+                        tenant_name=b["tenant_name"],
+                        recaps_approved=int(b["recaps_approved"]),
+                        consumers_sampled=int(b["consumers_sampled"]),
+                        units_sold=int(b["units_sold"]),
+                        conversion_pct=b["conversion_pct"],
+                        spend_amount=float(b["spend_amount"]),
+                        budget_target=float(b["budget_target"]),
+                        pacing_pct=b["pacing_pct"],
+                        upcoming_shifts=int(b["upcoming_shifts"]),
+                        pending_recaps=int(b["pending_recaps"]),
+                        pos_active_imports=int(b["pos_active_imports"]),
+                    )
+                    for b in data["brands"]
+                ],
             )
 
         return await sync_to_async(_run, thread_sensitive=True)()
@@ -2448,6 +2593,11 @@ class PilotQueries:
                                 duration_ms=d.duration_ms,
                                 response_excerpt=d.response_excerpt or "",
                                 error_message=d.error_message or "",
+                                payload_json=(
+                                    json.dumps(d.payload, indent=2, sort_keys=True)
+                                    if isinstance(d.payload, dict)
+                                    else "{}"
+                                ),
                                 created_at=d.created_at.isoformat(),
                             )
                             for d in deliveries
@@ -2720,7 +2870,8 @@ class WebhookDeliveryItem:
     duration_ms: int | None
     response_excerpt: str
     error_message: str
-    created_at: str
+    payload_json: str = "{}"
+    created_at: str = ""
 
 
 @strawberry.type
@@ -3654,6 +3805,95 @@ class PilotMutations:
                 return PilotMutationOutcome(ok=True, target_uuid=str(cfg.uuid))
             except Exception as exc:  # noqa: BLE001
                 return PilotMutationOutcome(ok=False, error=str(exc))
+
+        return await sync_to_async(_run, thread_sensitive=True)()
+
+    @strawberry.mutation(permission_classes=[StrictIsAuthenticated])
+    async def delete_pos_feed_config(
+        self,
+        info: strawberry.Info,
+        feed_uuid: str,
+        tenant_id: strawberry.ID | None = None,
+    ) -> PilotMutationOutcome:
+        def _run():
+            try:
+                from pilot.ingest import delete_pos_feed_config as _delete_feed
+
+                access = _access_for_info(info, tenant_id=tenant_id)
+                ok = _delete_feed(access, feed_uuid=feed_uuid)
+                return PilotMutationOutcome(
+                    ok=ok,
+                    target_uuid=feed_uuid,
+                    error=None if ok else "POS feed not found.",
+                )
+            except Exception as exc:  # noqa: BLE001
+                return PilotMutationOutcome(ok=False, error=str(exc))
+
+        return await sync_to_async(_run, thread_sensitive=True)()
+
+    @strawberry.mutation(permission_classes=[StrictIsAuthenticated])
+    async def suggest_pos_aliases_with_ai(
+        self,
+        info: strawberry.Info,
+        tenant_id: strawberry.ID | None = None,
+        limit: int = 30,
+    ) -> PosAliasSuggestionResult:
+        def _run():
+            from pilot.pos_alias_ai import suggest_pos_aliases_with_ai as _suggest
+
+            access = _access_for_info(info, tenant_id=tenant_id)
+            res = _suggest(access, limit=limit)
+            return PosAliasSuggestionResult(
+                source=res["source"],
+                suggestions=[
+                    PosAliasSuggestionItem(
+                        kind=s["kind"],
+                        raw_key=s["raw_key"],
+                        row_count=int(s["row_count"]),
+                        sample_row_uuids=list(s["sample_row_uuids"]),
+                        suggested_id=int(s["suggested_id"]),
+                        suggested_label=s["suggested_label"],
+                        confidence=float(s["confidence"]),
+                        reason=s["reason"],
+                    )
+                    for s in res["suggestions"]
+                ],
+            )
+
+        return await sync_to_async(_run, thread_sensitive=True)()
+
+    @strawberry.mutation(permission_classes=[StrictIsAuthenticated])
+    async def bulk_resolve_pos_aliases(
+        self,
+        info: strawberry.Info,
+        mappings: list[PosAliasResolutionInput],
+        tenant_id: strawberry.ID | None = None,
+    ) -> BulkResolvePosAliasesOutcome:
+        def _run():
+            try:
+                from pilot.pos_alias_ai import bulk_apply_pos_alias_resolutions
+
+                access = _access_for_info(info, tenant_id=tenant_id)
+                summary = bulk_apply_pos_alias_resolutions(
+                    access,
+                    mappings=[
+                        {
+                            "kind": m.kind,
+                            "raw_key": m.raw_key,
+                            "target_id": m.target_id,
+                            "save_alias": m.save_alias,
+                        }
+                        for m in mappings
+                    ],
+                )
+                return BulkResolvePosAliasesOutcome(
+                    ok=True,
+                    resolved_rows=summary["resolved_rows"],
+                    aliases_saved=summary["aliases_saved"],
+                    imports_updated=summary["imports_updated"],
+                )
+            except Exception as exc:  # noqa: BLE001
+                return BulkResolvePosAliasesOutcome(ok=False, error=str(exc))
 
         return await sync_to_async(_run, thread_sensitive=True)()
 
@@ -4669,6 +4909,33 @@ class PilotMutations:
 
                 access = _access_for_info(info, tenant_id=tenant_id)
                 d = send_test_webhook(access, endpoint_uuid=endpoint_uuid)
+                return WebhookTestOutcome(
+                    ok=d.status == "delivered",
+                    status=d.status,
+                    http_status=d.http_status,
+                    duration_ms=d.duration_ms,
+                    error=d.error_message or None,
+                )
+            except Exception as exc:  # noqa: BLE001
+                return WebhookTestOutcome(
+                    ok=False, status="failed", error=str(exc)
+                )
+
+        return await sync_to_async(_run, thread_sensitive=True)()
+
+    @strawberry.mutation(permission_classes=[StrictIsAuthenticated])
+    async def replay_webhook_delivery(
+        self,
+        info: strawberry.Info,
+        delivery_uuid: str,
+        tenant_id: strawberry.ID | None = None,
+    ) -> WebhookTestOutcome:
+        def _run():
+            try:
+                from pilot.webhooks import replay_webhook_delivery
+
+                access = _access_for_info(info, tenant_id=tenant_id)
+                d = replay_webhook_delivery(access, delivery_uuid=delivery_uuid)
                 return WebhookTestOutcome(
                     ok=d.status == "delivered",
                     status=d.status,

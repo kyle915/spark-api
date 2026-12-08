@@ -122,3 +122,31 @@ class RunReceiptOcrInput(SparkGraphQLInput):
     """Input for `runReceiptOcr` — admin-triggered OCR of one receipt."""
 
     id: strawberry.ID
+
+
+@strawberry.input
+class BulkApproveCleanReceiptsInput(SparkGraphQLInput):
+    """Confidence-gated batch approval of clean OCR-matched pending receipts."""
+
+    tenant_id: strawberry.ID | None = None
+    campaign_id: strawberry.ID | None = None
+    receipt_ids: list[strawberry.ID] | None = None
+    limit: int | None = 100
+
+
+@strawberry.input
+class BulkMarkReceiptsPaidInput(SparkGraphQLInput):
+    """Batch mark validated unpaid receipts as paid after PayPal Mass Pay."""
+
+    tenant_id: strawberry.ID | None = None
+    campaign_id: strawberry.ID | None = None
+    receipt_ids: list[strawberry.ID] | None = None
+
+
+@strawberry.input
+class ExportReceiptsPayPalMassPayInput(SparkGraphQLInput):
+    """Export validated unpaid receipts to a PayPal Mass Pay CSV batch."""
+
+    tenant_id: strawberry.ID | None = None
+    campaign_id: strawberry.ID | None = None
+    receipt_ids: list[strawberry.ID] | None = None

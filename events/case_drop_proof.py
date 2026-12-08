@@ -540,4 +540,21 @@ def public_case_drop_confirm_view(request: HttpRequest, token: str) -> HttpRespo
     req.notes = merge_delivery_proof(req.notes, proof_record)
     req.save(update_fields=update_fields)
 
+    try:
+        from pilot.webhooks import dispatch_webhook_event
+
+        dispatch_webhook_event(
+            tenant_id=req.tenant_id,
+            event_type="case_drop.delivered",
+            data={
+                "requestUuid": str(req.uuid),
+                "storeName": req.store_name or req.name or "",
+                "recipientName": final_recipient or "",
+                "confirmedAt": confirmed_at,
+                "hasPhoto": bool(photo_blob or photo_url),
+            },
+        )
+    except Exception:  # noqa: BLE001
+        logger.debug("case_drop.delivered webhook skipped request=%s", req.id)
+
     return JsonResponse({"ok": True, **_case_drop_payload(req)})

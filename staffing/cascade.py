@@ -438,6 +438,24 @@ def trigger_noshow_cascade_for_event(
     reserved.ops_notified_emails = ops_emails
     reserved.status = NoShowCascadeAlert.STATUS_DISPATCHED
     reserved.dispatched_at = now
+    try:
+        from pilot.webhooks import dispatch_webhook_event
+
+        dispatch_webhook_event(
+            tenant_id=event.tenant_id,
+            event_type="shift.noshow",
+            data={
+                "alertUuid": str(reserved.uuid),
+                "eventUuid": str(event.uuid),
+                "venue": venue,
+                "reason": trigger_reason,
+                "minutesPastStart": minutes_past,
+                "backupCountNotified": len(backup_snapshots),
+                "dispatchedAt": now_iso,
+            },
+        )
+    except Exception:  # noqa: BLE001
+        logger.debug("shift.noshow webhook skipped alert=%s", reserved.uuid)
     reserved.save(
         update_fields=[
             "notified_backup_bas",

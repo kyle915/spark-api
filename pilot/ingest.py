@@ -122,6 +122,29 @@ def list_pos_feed_configs(access: ResolvedWorkspaceAccess) -> list[PosFeedConfig
     )
 
 
+def delete_pos_feed_config(
+    access: ResolvedWorkspaceAccess, *, feed_uuid: str
+) -> bool:
+    if not access.can_manage_pos:
+        raise PermissionError("You do not have permission to delete POS feeds.")
+    cfg = PosFeedConfig.objects.filter(
+        tenant=access.tenant, uuid=feed_uuid
+    ).first()
+    if cfg is None:
+        return False
+    banner = cfg.retailer_banner
+    cfg.delete()
+    log_workspace_audit(
+        tenant=access.tenant,
+        actor=access.user,
+        category="pos",
+        action="pos_feed_config_deleted",
+        summary=f"Deleted POS feed for {banner}.",
+        metadata={"feed_uuid": str(feed_uuid)},
+    )
+    return True
+
+
 def list_recent_pos_feed_drops(
     access: ResolvedWorkspaceAccess, *, limit: int = 40
 ) -> list[PosFeedDrop]:

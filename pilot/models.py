@@ -2505,10 +2505,20 @@ class WebhookEndpoint(models.Model):
     EVENT_RECAP_APPROVED = "recap.approved"
     EVENT_REQUEST_CREATED = "request.created"
     EVENT_SHELF_OOS_DETECTED = "shelf.oos_detected"
+    EVENT_EVENT_COMPLETED = "event.completed"
+    EVENT_SHIFT_NOSHOW = "shift.noshow"
+    EVENT_INVOICE_SENT = "invoice.sent"
+    EVENT_CASE_DROP_DELIVERED = "case_drop.delivered"
+    EVENT_POS_IMPORT_COMPLETED = "pos.import_completed"
     SUPPORTED_EVENTS = (
         EVENT_RECAP_APPROVED,
         EVENT_REQUEST_CREATED,
         EVENT_SHELF_OOS_DETECTED,
+        EVENT_EVENT_COMPLETED,
+        EVENT_SHIFT_NOSHOW,
+        EVENT_INVOICE_SENT,
+        EVENT_CASE_DROP_DELIVERED,
+        EVENT_POS_IMPORT_COMPLETED,
     )
 
     id = models.BigAutoField(primary_key=True)

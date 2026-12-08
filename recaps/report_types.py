@@ -234,6 +234,17 @@ class CampaignReportQuote:
 
 
 @strawberry.type
+class CampaignReportRebates:
+    submitted: int
+    validated: int
+    paid: int
+    rebate_paid: float
+    rebate_committed: float
+    receipt_purchase_total: float
+    redemption_rate_pct: float | None = None
+
+
+@strawberry.type
 class CampaignReport:
     request_id: strawberry.ID
     brand_name: str
@@ -246,6 +257,7 @@ class CampaignReport:
     photos: list[CampaignReportPhoto]
     ambassadors: list[CampaignReportBa]
     highlights: list[CampaignReportQuote]
+    rebates: CampaignReportRebates | None = None
 
 
 @strawberry.type
@@ -2162,6 +2174,19 @@ def _to_graphql(data: report_service.CampaignReportData) -> CampaignReport:
             CampaignReportQuote(text=q.text, source=q.source)
             for q in data.highlights
         ],
+        rebates=(
+            CampaignReportRebates(
+                submitted=data.rebates.submitted,
+                validated=data.rebates.validated,
+                paid=data.rebates.paid,
+                rebate_paid=data.rebates.rebate_paid,
+                rebate_committed=data.rebates.rebate_committed,
+                receipt_purchase_total=data.rebates.receipt_purchase_total,
+                redemption_rate_pct=data.rebates.redemption_rate_pct,
+            )
+            if data.rebates is not None
+            else None
+        ),
     )
 
 

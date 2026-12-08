@@ -98,6 +98,8 @@ class SmartBaSignalInput:
     distance_miles: float | None
     same_state: bool
     is_available: bool | None
+    holds_brand_kit: bool = False
+    held_kit_label: str | None = None
 
 
 def score_smart_ba_candidate(sig: SmartBaSignalInput) -> dict[str, Any]:
@@ -151,6 +153,8 @@ def score_smart_ba_candidate(sig: SmartBaSignalInput) -> dict[str, Any]:
 
     if sig.is_available is True:
         reasons.append("Available")
+    if sig.holds_brand_kit:
+        reasons.append("Holds brand kit")
 
     composite01 = (
         WEIGHT_UNITS_PER_HOUR * uph_norm
@@ -163,6 +167,10 @@ def score_smart_ba_candidate(sig: SmartBaSignalInput) -> dict[str, Any]:
         composite01 = max(0.0, composite01 - 0.10)
     elif sig.is_available is True:
         composite01 = min(1.0, composite01 + 0.03)
+    # Meaningful staffing preference when BA already holds a reusable demo kit
+    # for this brand (saves shipping cost and eliminates kit-delivery risk).
+    if sig.holds_brand_kit:
+        composite01 = min(1.0, composite01 + 0.06)
 
     score = int(round(max(0.0, min(1.0, composite01)) * 100))
 
@@ -198,6 +206,8 @@ def score_smart_ba_candidate(sig: SmartBaSignalInput) -> dict[str, Any]:
         ),
         "is_available": sig.is_available,
         "is_favorited": bool(sig.is_favorited),
+        "holds_brand_kit": bool(sig.holds_brand_kit),
+        "held_kit_label": sig.held_kit_label,
         "reasons": reasons,
         "summary_reason": " · ".join(reasons),
     }
@@ -677,6 +687,14 @@ def compute_smart_ba_matches(
         certified_ambassador_ids_for_tenant(tenant_id, ba_ids)
     )
 
+    # Active reusable demo kit custody for this brand (single batch query).
+    try:
+        from inventory.service import active_kit_holders_for_tenant
+
+        kit_holders_map = active_kit_holders_for_tenant(tenant_id, ba_ids)
+    except Exception:  # noqa: BLE001
+        kit_holders_map = {}
+
     uph_map = _units_per_hour_by_ambassador(tenant_id, ba_ids)
     rel_map = _checkin_reliability_by_ambassador(candidates, now)
 
@@ -736,6 +754,12 @@ def compute_smart_ba_matches(
                     distance_miles=distance,
                     same_state=same_state,
                     is_available=available,
+                    holds_brand_kit=bool(kit_holders_map.get(ba_id)),
+                    held_kit_label=(
+                        kit_holders_map[ba_id][0]
+                        if kit_holders_map.get(ba_id)
+                        else None
+                    ),
                 )
             )
         )

@@ -640,11 +640,34 @@ def dispatch_regional_shelf_alerts(
     if sync:
         _run_all()
     else:
-        threading.Thread(
-            target=_run_all,
-            name=f"spark-regional-alerts-{tenant_id}",
-            daemon=True,
-        ).start()
+        enqueued = False
+        try:
+            from utils import cloud_tasks
+
+            enqueued = cloud_tasks.enqueue(
+                "/api/tasks/regional-alert-dispatch",
+                {
+                    "tenant_id": int(tenant_id),
+                    "store_name": store_name,
+                    "state_code": state_code,
+                    "event_date": event_date,
+                    "product_on_shelf": product_on_shelf,
+                    "out_of_stock_gap": out_of_stock_gap,
+                    "price_tag_visible": price_tag_visible,
+                    "observed_price": (
+                        str(observed_price) if observed_price is not None else None
+                    ),
+                    "photo_url": photo_url,
+                },
+            )
+        except Exception:  # noqa: BLE001
+            enqueued = False
+        if not enqueued:
+            threading.Thread(
+                target=_run_all,
+                name=f"spark-regional-alerts-{tenant_id}",
+                daemon=True,
+            ).start()
     return len(matches)
 
 

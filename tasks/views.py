@@ -507,3 +507,177 @@ def generate_thumbs_view(request: HttpRequest) -> HttpResponse:
             logger.warning("generate-thumbs failed for blob=%r", blob, exc_info=True)
 
     return JsonResponse({"ok": True, "blobs": len(blobs), "generated": generated})
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def webhook_deliver_view(request: HttpRequest) -> HttpResponse:
+    """POST `/api/tasks/webhook-deliver`.
+
+    Delivers one outbound webhook attempt via ``pilot.webhooks.deliver_webhook_task_payload``
+    which handles signing, SSRF checks, audit logging, auto-pause, and exponential
+    backoff retry scheduling. Always returns 200 so Cloud Tasks does not double-retry
+    on top of our explicit schedule_delay_seconds backoff ladder.
+    """
+    if not _secret_ok(request):
+        return HttpResponseForbidden("Forbidden")
+
+    from pilot.webhooks import deliver_webhook_task_payload
+
+    try:
+        body = json.loads((request.body or b"").decode("utf-8") or "{}")
+    except (ValueError, UnicodeDecodeError):
+        return JsonResponse({"ok": False, "error": "bad-json"}, status=200)
+
+    if not isinstance(body, dict):
+        return JsonResponse({"ok": False, "error": "bad-payload"}, status=200)
+
+    endpoint_uuid = str(body.get("endpoint_uuid") or "").strip()
+    event_type = str(body.get("event_type") or "").strip()
+    data = body.get("data") if isinstance(body.get("data"), dict) else {}
+    attempt = body.get("attempt") or 1
+    event_id = str(body.get("event_id") or "").strip() or None
+    if not endpoint_uuid or not event_type:
+        return JsonResponse({"ok": False, "error": "missing-fields"}, status=200)
+
+    try:
+        delivery = deliver_webhook_task_payload(
+            endpoint_uuid=endpoint_uuid,
+            event_type=event_type,
+            data=data,
+            attempt=int(attempt),
+            event_id=event_id,
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("webhook-deliver failed endpoint=%s event=%s", endpoint_uuid, event_type)
+        return JsonResponse({"ok": False}, status=200)
+
+    return JsonResponse(
+        {
+            "ok": bool(delivery and delivery.status == "delivered"),
+            "status": delivery.status if delivery else "skipped",
+            "httpStatus": delivery.http_status if delivery else None,
+        }
+    )
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def regional_alert_dispatch_view(request: HttpRequest) -> HttpResponse:
+    """POST `/api/tasks/regional-alert-dispatch`."""
+    if not _secret_ok(request):
+        return HttpResponseForbidden("Forbidden")
+
+    from pilot.regional_alerts import dispatch_regional_shelf_alerts
+
+    try:
+        body = json.loads((request.body or b"").decode("utf-8") or "{}")
+    except (ValueError, UnicodeDecodeError):
+        return JsonResponse({"ok": False, "error": "bad-json"}, status=200)
+
+    if not isinstance(body, dict) or not body.get("tenant_id"):
+        return JsonResponse({"ok": False, "error": "bad-payload"}, status=200)
+
+    try:
+        count = dispatch_regional_shelf_alerts(
+            tenant_id=int(body["tenant_id"]),
+            store_name=str(body.get("store_name") or ""),
+            state_code=str(body.get("state_code") or ""),
+            event_date=str(body.get("event_date") or ""),
+            product_on_shelf=body.get("product_on_shelf"),
+            out_of_stock_gap=body.get("out_of_stock_gap"),
+            price_tag_visible=body.get("price_tag_visible"),
+            observed_price=body.get("observed_price"),
+            photo_url=body.get("photo_url"),
+            sync=True,
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("regional-alert-dispatch failed")
+        return JsonResponse({"ok": False}, status=200)
+
+    return JsonResponse({"ok": True, "matched": count})
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def calendar_sync_ambassador_view(request: HttpRequest) -> HttpResponse:
+    """POST `/api/tasks/calendar-sync-ambassador`."""
+    if not _secret_ok(request):
+        return HttpResponseForbidden("Forbidden")
+
+    try:
+        body = json.loads((request.body or b"").decode("utf-8") or "{}")
+    except (ValueError, UnicodeDecodeError):
+        return JsonResponse({"ok": False, "error": "bad-json"}, status=200)
+
+    event_id = body.get("event_id") if isinstance(body, dict) else None
+    if not isinstance(event_id, int) or isinstance(event_id, bool):
+        return JsonResponse({"ok": False, "error": "bad-payload"}, status=200)
+
+    try:
+        from events.jobs.google_calendar_jobs import EventGoogleCalendarJob
+
+        EventGoogleCalendarJob(event_id).send_to_ambassadors()
+    except Exception:  # noqa: BLE001
+        logger.warning("calendar-sync-ambassador failed event=%s", event_id, exc_info=True)
+        return JsonResponse({"ok": False}, status=200)
+
+    return JsonResponse({"ok": True, "event_id": event_id})
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def notify_nearby_bas_view(request: HttpRequest) -> HttpResponse:
+    """POST `/api/tasks/notify-nearby-bas`."""
+    if not _secret_ok(request):
+        return HttpResponseForbidden("Forbidden")
+
+    try:
+        body = json.loads((request.body or b"").decode("utf-8") or "{}")
+    except (ValueError, UnicodeDecodeError):
+        return JsonResponse({"ok": False, "error": "bad-json"}, status=200)
+
+    job_id = body.get("job_id") if isinstance(body, dict) else None
+    if not isinstance(job_id, int) or isinstance(job_id, bool):
+        return JsonResponse({"ok": False, "error": "bad-payload"}, status=200)
+
+    try:
+        from jobs.notifications import _run_notify_nearby_bas_task
+
+        _run_notify_nearby_bas_task(job_id)
+    except Exception:  # noqa: BLE001
+        logger.warning("notify-nearby-bas failed job=%s", job_id, exc_info=True)
+        return JsonResponse({"ok": False}, status=200)
+
+    return JsonResponse({"ok": True, "job_id": job_id})
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def send_push_view(request: HttpRequest) -> HttpResponse:
+    """POST `/api/tasks/send-push`."""
+    if not _secret_ok(request):
+        return HttpResponseForbidden("Forbidden")
+
+    try:
+        body = json.loads((request.body or b"").decode("utf-8") or "{}")
+    except (ValueError, UnicodeDecodeError):
+        return JsonResponse({"ok": False, "error": "bad-json"}, status=200)
+
+    if not isinstance(body, dict) or not body.get("user_id"):
+        return JsonResponse({"ok": False, "error": "bad-payload"}, status=200)
+
+    try:
+        from ambassadors.push import _send_push_to_user_sync
+
+        _send_push_to_user_sync(
+            body["user_id"],
+            title=str(body.get("title") or ""),
+            body=str(body.get("body") or ""),
+            data=body.get("data") if isinstance(body.get("data"), dict) else {},
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning("send-push task failed user=%s", body.get("user_id"), exc_info=True)
+        return JsonResponse({"ok": False}, status=200)
+
+    return JsonResponse({"ok": True})

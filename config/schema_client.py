@@ -78,6 +78,7 @@ from utils.utils import BlockIntrospectionForAnonymous
 from legal.graphql_extension import LegalAcceptanceGate
 from legal.schema import LegalMutations, LegalQueries
 from pilot.schema import PilotMutations, PilotQueries
+from inventory.schema import InventoryMutations, InventoryQueries
 from utils.graphql.gcs_schema import GCSQuery
 from utils.abuse.graphql_extension import guardrail_extensions
 from utils.abuse.persisted_queries import PersistedQueryExtension
@@ -138,6 +139,7 @@ QueryClients = merge_types(
         IgniteStaffingQueries,
         LegalQueries,
         PilotQueries,
+        InventoryQueries,
     ),
 )
 MutationClients = merge_types(
@@ -184,6 +186,7 @@ MutationClients = merge_types(
         IgniteStaffingMutations,
         LegalMutations,
         PilotMutations,
+        InventoryMutations,
     ),
 )
 

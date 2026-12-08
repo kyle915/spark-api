@@ -24,6 +24,7 @@ never raises and only returns True on a confirmed 2xx CreateTask response.
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timedelta, timezone as _tz
 import json
 import logging
 
@@ -80,13 +81,19 @@ def _is_enabled() -> bool:
     )
 
 
-def enqueue(path: str, payload: dict) -> bool:
+def enqueue(
+    path: str,
+    payload: dict,
+    *,
+    schedule_delay_seconds: int | None = None,
+) -> bool:
     """Enqueue a Cloud Task that will POST `payload` (as JSON) to `path`.
 
     `path` is appended to CLOUD_TASKS_HANDLER_BASE_URL to form the task's
     target URL (e.g. "/api/tasks/recap-approved-notify"). The task carries the
     shared secret in the `X-Tasks-Secret` header so the handler can authorize
-    it.
+    it. Pass `schedule_delay_seconds` to defer delivery (e.g. exponential
+    backoff webhook retries).
 
     Returns True only on a confirmed 2xx from the CreateTask call. Returns
     False immediately when the feature is off, and False on ANY error — so the
@@ -108,19 +115,23 @@ def enqueue(path: str, payload: dict) -> bool:
             f"/locations/{location}/queues/{queue}/tasks"
         )
         body_bytes = json.dumps(payload).encode("utf-8")
-        task = {
-            "task": {
-                "httpRequest": {
-                    "url": base_url + path,
-                    "httpMethod": "POST",
-                    "headers": {
-                        "Content-Type": "application/json",
-                        "X-Tasks-Secret": settings.CLOUD_TASKS_SECRET,
-                    },
-                    "body": base64.b64encode(body_bytes).decode("ascii"),
-                }
+        task_body: dict = {
+            "httpRequest": {
+                "url": base_url + path,
+                "httpMethod": "POST",
+                "headers": {
+                    "Content-Type": "application/json",
+                    "X-Tasks-Secret": settings.CLOUD_TASKS_SECRET,
+                },
+                "body": base64.b64encode(body_bytes).decode("ascii"),
             }
         }
+        if schedule_delay_seconds and int(schedule_delay_seconds) > 0:
+            run_at = datetime.now(_tz.utc) + timedelta(
+                seconds=int(schedule_delay_seconds)
+            )
+            task_body["scheduleTime"] = run_at.isoformat().replace("+00:00", "Z")
+        task = {"task": task_body}
 
         session = _get_authorized_session()
         resp = session.post(endpoint, json=task, timeout=_TIMEOUT_SECONDS)
