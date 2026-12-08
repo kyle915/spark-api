@@ -47,36 +47,66 @@ logger = logging.getLogger(__name__)
 # Keys MUST match the CronRun.name recorded by digest.urls (the
 # _registered_views() path segment).
 EXPECTED_MAX_HOURS: dict[str, float] = {
-    # every ~10 min
+    # every ~10 min (shift-ops-tick + sub-steps + recap decks)
+    "shift-ops-tick": 1,
     "activation-reminders": 1,
+    "ambassador-job-reminders": 1,
     "send-open-shift-alerts": 1,
+    "pre-shift-checklists": 1,
+    "shift-sms": 1,
+    "send-event-confirmations": 1,
+    "no-show-alerts": 1,
+    "noshow-cascade": 1,
+    "clock-links": 1,
+    "build-recap-decks": 2,
+    # every 15 min
+    "read-recap-receipts": 2,
+    "sync-sheet-staffing": 2,
     # hourly
+    "auto-clock-out": 3,
+    "propose-recap-retailers": 3,
     "recap-nudges": 3,
-    "walkup-draft-reminders": 3,
+    "score-recap-photos": 3,
     "shift-confirmations": 3,
-    # every 6h
-    "activation-autopilot": 9,
-    # daily
-    "send-admin-digest": 30,
-    "send-document-expiry-reminders": 30,
-    "send-payment-notifications": 30,
-    "send-new-gig-digest": 30,
-    "send-recap-reminders": 30,
-    "export-recaps-to-sheet": 30,
-    "export-ld-summary": 30,
-    "send-daily-retail-rollup": 30,
-    "reconcile-tracker-rows": 30,
-    "link-walkin-recaps-to-requests": 30,
-    # weekly (Monday)
-    "audit-brand-group-sheet-config": 8 * 24,
-    "send-client-weekly-digest": 8 * 24,
-    "send-weekly-buyer-digest": 8 * 24,
-    "recap-data-health": 8 * 24,
-    "send-executive-summary": 8 * 24,
-    "weekly-mileage-report": 8 * 24,
-    # POS feed drops — frequent (hourly GHA); allow up to 3h drift
+    "tag-recap-photos": 3,
+    "walkup-draft-reminders": 3,
     "process-pos-feed-drops": 3,
+    # every 3–6h
+    "prebuild-feedback-themes": 9,
+    "read-shelf-photos": 9,
+    "activation-autopilot": 9,
+    "sync-tenant-to-sheet-incremental": 12,
+    "geocode-events": 12,
+    # daily
+    "abuse-usage-watch": 30,
+    "export-ld-recaps": 30,
+    "export-ld-summary": 30,
+    "export-recaps-to-sheet": 30,
+    "generate-brand-insights": 30,
+    "generate-weekly-client-summaries": 30,
+    "geocode-account-map": 30,
+    "link-walkin-recaps-to-requests": 30,
+    "reconcile-tracker-rows": 30,
+    "send-admin-digest": 30,
+    "send-daily-retail-rollup": 30,
+    "send-document-expiry-reminders": 30,
+    "send-new-gig-digest": 30,
+    "send-payment-notifications": 30,
+    "send-recap-reminders": 30,
+    "send-saved-view-digests": 30,
+    "tag-consumer-mentions": 30,
+    # weekly
+    "audit-brand-group-sheet-config": 8 * 24,
+    "audit-tenant-onboarding": 8 * 24,
+    "recap-data-health": 8 * 24,
+    "refresh-product-knowledge": 8 * 24,
+    "sales-assist": 8 * 24,
+    "send-client-weekly-digest": 8 * 24,
+    "send-executive-summary": 8 * 24,
+    "send-weekly-buyer-digest": 8 * 24,
+    "weekly-mileage-report": 8 * 24,
     # monthly (1st)
+    "send-monthly-executive-snapshots": 33 * 24,
     "send-scheduled-client-reports": 33 * 24,
 }
 

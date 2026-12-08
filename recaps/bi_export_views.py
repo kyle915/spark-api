@@ -20,8 +20,10 @@ from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.views.decorators.http import require_GET
 
 from recaps.data_portability import (
+    BRAND_ONLY_DATASETS,
     VALID_DATASETS,
     build_client_dataset_table,
+    is_provider_agency_only_user,
     render_dataset_csv,
     verify_bi_feed_token,
 )
@@ -38,7 +40,7 @@ def _parse_date(raw: str | None) -> date | None:
         return None
 
 
-def _resolve_tenant_for_bi_request(request: HttpRequest):
+def _resolve_tenant_for_bi_request(request: HttpRequest, *, dataset: str):
     """Return ``(tenant, error_response)`` via signed token, MCP Bearer, or JWT."""
     from tenants.models import Tenant
 
@@ -48,7 +50,7 @@ def _resolve_tenant_for_bi_request(request: HttpRequest):
         tid = verify_bi_feed_token(feed_token)
         if tid is None:
             return None, JsonResponse(
-                {"ok": False, "error": "Invalid or expired BI feed token."}, status=401
+                {"ok": False, "error": "Invalid, expired, or revoked BI feed token."}, status=401
             )
         tenant = Tenant.objects.filter(id=tid).first()
         if tenant is None:
@@ -67,6 +69,17 @@ def _resolve_tenant_for_bi_request(request: HttpRequest):
                 if conn is not None and getattr(conn, "tenant_id", None):
                     tenant = Tenant.objects.filter(id=conn.tenant_id).first()
                     if tenant is not None:
+                        conn_user = getattr(conn, "user", None)
+                        if dataset in BRAND_ONLY_DATASETS and is_provider_agency_only_user(
+                            conn_user, tenant.id
+                        ):
+                            return None, JsonResponse(
+                                {
+                                    "ok": False,
+                                    "error": "Outside field agencies cannot export consolidated brand POS or rebate datasets.",
+                                },
+                                status=403,
+                            )
                         return tenant, None
             except Exception:  # noqa: BLE001
                 logger.debug("BI export MCP bearer check skipped", exc_info=True)
@@ -86,6 +99,14 @@ def _resolve_tenant_for_bi_request(request: HttpRequest):
         return None, JsonResponse(
             {"ok": False, "error": "No authorized brand in scope."}, status=403
         )
+    if dataset in BRAND_ONLY_DATASETS and is_provider_agency_only_user(user, tenant.id):
+        return None, JsonResponse(
+            {
+                "ok": False,
+                "error": "Outside field agencies cannot export consolidated brand POS or rebate datasets.",
+            },
+            status=403,
+        )
     return tenant, None
 
 
@@ -101,7 +122,7 @@ def bi_csv_export_view(request: HttpRequest, dataset: str) -> HttpResponse:
             status=404,
         )
 
-    tenant, err_resp = _resolve_tenant_for_bi_request(request)
+    tenant, err_resp = _resolve_tenant_for_bi_request(request, dataset=ds)
     if err_resp is not None or tenant is None:
         return err_resp or JsonResponse({"ok": False, "error": "Unauthorized."}, status=401)
 

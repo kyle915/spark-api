@@ -7899,7 +7899,8 @@ type Mutation {
   saveClientSheetSyncUrl(tenantId: ID!, sheetUrl: String!): ClientSheetSyncResult!
   triggerClientSheetSync(tenantId: ID!, sheetUrl: String = null): ClientSheetSyncResult!
   exportFullBrandDataPack(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): BrandDataPackExportResult!
-  mintBiFeedToken(tenantId: ID!): BiFeedTokenResult!
+  mintBiFeedToken(tenantId: ID!, revokePrevious: Boolean! = false): BiFeedTokenResult!
+  revokeBiFeedTokens(tenantId: ID!): BiFeedTokenResult!
   createPhotoAlbumShareLink(tenantId: ID!, photoIds: [String!]!, title: String! = "", note: String! = ""): PhotoAlbumShareResult!
   register(input: ClientRegisterInput!): RegisterResponse!
   socialAuthGoogle(input: GoogleSocialAuthInput!): SocialAuthResponse!

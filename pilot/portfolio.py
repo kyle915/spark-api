@@ -137,11 +137,17 @@ def build_multi_brand_portfolio(
             logger.warning("portfolio KPI lookup skipped tenant=%s", tid, exc_info=True)
             continue
 
-        recaps_approved = int(counts.get("recaps_approved", 0) if isinstance(counts, dict) else 0)
+        if isinstance(counts, tuple) and len(counts) >= 2:
+            recaps_approved = int(counts[1] or 0)
+        elif isinstance(counts, dict):
+            recaps_approved = int(counts.get("recaps_approved", 0) or 0)
+        else:
+            recaps_approved = 0
         sampled = int(kpis.consumers_reached or 0)
         sold = int(kpis.products_sold or 0)
-        c_sampled = int((conv or {}).get("consumers_sampled") or 0)
-        c_sold = int((conv or {}).get("units_sold") or 0)
+        conv_dict = conv if isinstance(conv, dict) else {}
+        c_sampled = int(conv_dict.get("base") or conv_dict.get("consumers_sampled") or 0)
+        c_sold = int(conv_dict.get("sold") or conv_dict.get("units_sold") or 0)
         conv_pct = (
             round((c_sold / float(c_sampled)) * 100.0, 1) if c_sampled > 0 else None
         )

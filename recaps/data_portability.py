@@ -11,6 +11,7 @@ import base64
 import csv
 import io
 import logging
+import time
 from datetime import date, timedelta
 from typing import Any
 
@@ -25,6 +26,9 @@ logger = logging.getLogger(__name__)
 
 BI_FEED_SALT = "spark.bi-feed.v1"
 BI_FEED_MAX_AGE_SECONDS = 365 * 24 * 60 * 60
+BI_FEED_AUDIT_CATEGORY = "data_portability"
+BI_FEED_REVOKED_ACTION = "bi_feed_tokens_revoked"
+BRAND_ONLY_DATASETS = frozenset({"pos", "rebates"})
 PHOTO_ALBUM_SALT = "spark.photo-album.v1"
 
 DATASET_SPECS: tuple[tuple[str, str, str], ...] = (
@@ -361,7 +365,13 @@ def _dataset_pos(
             sales_import__is_active_version=True,
             match_status=RetailerSalesRow.MATCH_MATCHED,
         )
-        .select_related("product", "sales_import")
+        .select_related(
+            "product",
+            "sales_import",
+            "retailer_store",
+            "retailer_store__location",
+            "retailer_store__location__state",
+        )
         .order_by("-week_start", "raw_retailer", "raw_store_name")
     )
     if start is not None:
@@ -388,8 +398,19 @@ def _dataset_pos(
         banner = (r.raw_retailer or getattr(r.sales_import, "retailer_banner", "") or "").strip()
         store = (r.raw_store_name or r.raw_store_id or r.store_key or "").strip()
         if states_set:
-            st_val = (getattr(r, "raw_state", "") or "").strip().upper()
-            if st_val and st_val not in states_set:
+            raw_state = ""
+            if r.retailer_store_id and r.retailer_store and r.retailer_store.location_id:
+                loc = r.retailer_store.location
+                if loc and loc.state_id and loc.state:
+                    raw_state = (loc.state.code or loc.state.name or "").strip()
+            if not raw_state and isinstance(r.raw_row, dict):
+                for key in ("state", "State", "STATE", "store_state", "Store State"):
+                    val = r.raw_row.get(key)
+                    if val and str(val).strip():
+                        raw_state = str(val).strip()
+                        break
+            norm_states = normalize_states([raw_state]) if raw_state else []
+            if not norm_states or not any(s.upper() in states_set for s in norm_states):
                 continue
         if chains_low:
             hay = f"{banner} {store}".casefold()
@@ -559,9 +580,92 @@ def build_full_brand_data_pack_xlsx(
     return buf.getvalue(), counts
 
 
-def mint_bi_feed_token(tenant_id: int) -> str:
+def is_provider_agency_only_user(user, tenant_id: int) -> bool:
+    """True when ``user`` only belongs to ``tenant_id`` via an outside field agency
+    (``WorkspaceMembership.PROVIDER_ROLES``) and holds no brand-side membership.
+    Ignite staff/superusers are never treated as outside agency users."""
+    if user is None or not getattr(user, "is_authenticated", False):
+        return False
+    if getattr(user, "is_staff", False) or getattr(user, "is_superuser", False):
+        return False
+    from utils.graphql.permissions import email_grants_ignite_admin
+
+    if email_grants_ignite_admin(getattr(user, "email", "") or ""):
+        return False
+    role_obj = getattr(user, "role", None)
+    if role_obj and getattr(role_obj, "slug", "") == "spark-admin":
+        return False
+
+    from pilot.models import WorkspaceMembership
+
+    active_roles = set(
+        WorkspaceMembership.objects.filter(
+            tenant_id=tenant_id,
+            user=user,
+            status=WorkspaceMembership.STATUS_ACTIVE,
+        ).values_list("workspace_role", flat=True)
+    )
+    if not active_roles:
+        return False
+    if active_roles & WorkspaceMembership.BRAND_ROLES:
+        return False
+    return bool(active_roles & WorkspaceMembership.PROVIDER_ROLES)
+
+
+def _request_user(info: strawberry.Info):
+    request = getattr(info.context, "request", None)
+    return getattr(request, "user", None) if request is not None else None
+
+
+def _bi_feed_revoked_before_ts(tenant_id: int) -> float:
+    """Latest revocation cutoff timestamp (epoch seconds) stored in WorkspaceAuditLog."""
+    from pilot.models import WorkspaceAuditLog
+
+    row = (
+        WorkspaceAuditLog.objects.filter(
+            tenant_id=tenant_id,
+            category=BI_FEED_AUDIT_CATEGORY,
+            action=BI_FEED_REVOKED_ACTION,
+        )
+        .order_by("-created_at", "-id")
+        .first()
+    )
+    if row is None:
+        return 0.0
+    meta = row.metadata if isinstance(row.metadata, dict) else {}
+    raw_ts = meta.get("revoked_before_ts")
+    if raw_ts is not None:
+        try:
+            return float(raw_ts)
+        except (TypeError, ValueError):
+            pass
+    return float(row.created_at.timestamp())
+
+
+def revoke_bi_feed_tokens(tenant_id: int, *, actor=None) -> float:
+    """Immediately invalidate all previously minted BI CSV feed tokens for ``tenant_id``."""
+    from pilot.models import WorkspaceAuditLog
+
+    cutoff = time.time()
+    WorkspaceAuditLog.objects.create(
+        tenant_id=int(tenant_id),
+        actor=actor if getattr(actor, "is_authenticated", False) else None,
+        category=BI_FEED_AUDIT_CATEGORY,
+        action=BI_FEED_REVOKED_ACTION,
+        target_type="Tenant",
+        target_id=str(int(tenant_id)),
+        summary="Revoked active BI CSV feed tokens.",
+        metadata={"revoked_before_ts": cutoff},
+    )
+    return cutoff
+
+
+def mint_bi_feed_token(tenant_id: int, *, min_iat: float | None = None) -> str:
+    iat = time.time()
+    if min_iat is not None and iat <= min_iat:
+        iat = min_iat + 0.001
     return signing.dumps(
-        {"t": int(tenant_id), "v": 1},
+        {"t": int(tenant_id), "v": 2, "iat": round(iat, 6)},
         salt=BI_FEED_SALT,
         compress=True,
     )
@@ -574,7 +678,19 @@ def verify_bi_feed_token(token: str) -> int | None:
         return None
     if not isinstance(data, dict) or not data.get("t"):
         return None
-    return int(data["t"])
+    tid = int(data["t"])
+    try:
+        token_iat = float(data.get("iat") or 0.0)
+    except (TypeError, ValueError):
+        token_iat = 0.0
+    try:
+        revoked_before = _bi_feed_revoked_before_ts(tid)
+    except Exception:  # noqa: BLE001
+        logger.warning("BI feed revocation lookup failed tenant=%s", tid, exc_info=True)
+        return None
+    if revoked_before > 0.0 and token_iat <= revoked_before:
+        return None
+    return tid
 
 
 @strawberry.type
@@ -645,8 +761,12 @@ class DataPortabilityQueries:
         from recaps.recap_sheet_export import SERVICE_ACCOUNT_EMAIL
         from tenants.models import Tenant
 
-        target, _staff = await _scope(info, tenant_id)
+        target, is_staff = await _scope(info, tenant_id)
         if target is None:
+            return None
+        if not is_staff and await sync_to_async(
+            is_provider_agency_only_user, thread_sensitive=True
+        )(_request_user(info), target):
             return None
 
         def _load():
@@ -686,9 +806,16 @@ class DataPortabilityMutations:
         from tenants.models import Tenant
         from utils.sheets_mirror import extract_sheet_id
 
-        target, _staff = await _scope(info, tenant_id)
+        target, is_staff = await _scope(info, tenant_id)
         if target is None:
             return ClientSheetSyncResult(ok=False, message="Not authorized for this brand.")
+        if not is_staff and await sync_to_async(
+            is_provider_agency_only_user, thread_sensitive=True
+        )(_request_user(info), target):
+            return ClientSheetSyncResult(
+                ok=False,
+                message="Outside field agencies cannot configure brand-consolidated Google Sheets exports.",
+            )
 
         clean_url = (sheet_url or "").strip()
         if clean_url and not extract_sheet_id(clean_url):
@@ -722,9 +849,16 @@ class DataPortabilityMutations:
         from recaps.recap_sheet_export import sync_client_brand_sheet
         from tenants.models import Tenant
 
-        target, _staff = await _scope(info, tenant_id)
+        target, is_staff = await _scope(info, tenant_id)
         if target is None:
             return ClientSheetSyncResult(ok=False, message="Not authorized for this brand.")
+        if not is_staff and await sync_to_async(
+            is_provider_agency_only_user, thread_sensitive=True
+        )(_request_user(info), target):
+            return ClientSheetSyncResult(
+                ok=False,
+                message="Outside field agencies cannot sync brand-consolidated POS or rebate datasets.",
+            )
 
         def _sync():
             tenant = Tenant.objects.filter(id=target).first()
@@ -760,9 +894,16 @@ class DataPortabilityMutations:
         from recaps.explain_schema import _scope
         from tenants.models import Tenant
 
-        target, _staff = await _scope(info, tenant_id)
+        target, is_staff = await _scope(info, tenant_id)
         if target is None:
             return BrandDataPackExportResult(ok=False, message="Not authorized for this brand.")
+        if not is_staff and await sync_to_async(
+            is_provider_agency_only_user, thread_sensitive=True
+        )(_request_user(info), target):
+            return BrandDataPackExportResult(
+                ok=False,
+                message="Outside field agencies cannot export brand-consolidated data packs.",
+            )
         start_d, end_d = _iso_date(start_date), _iso_date(end_date)
 
         def _export():
@@ -797,18 +938,37 @@ class DataPortabilityMutations:
         self,
         info: strawberry.Info,
         tenant_id: strawberry.ID,
+        revoke_previous: bool = False,
     ) -> BiFeedTokenResult:
         from recaps.explain_schema import _scope
 
-        target, _staff = await _scope(info, tenant_id)
+        target, is_staff = await _scope(info, tenant_id)
         if target is None:
             return BiFeedTokenResult(ok=False, message="Not authorized for this brand.")
+        user = _request_user(info)
+        if not is_staff and await sync_to_async(
+            is_provider_agency_only_user, thread_sensitive=True
+        )(user, target):
+            return BiFeedTokenResult(
+                ok=False,
+                message="Outside field agencies cannot mint brand-consolidated BI CSV feed links.",
+            )
 
-        token = mint_bi_feed_token(target)
+        def _mint():
+            min_iat: float | None = None
+            if revoke_previous:
+                min_iat = revoke_bi_feed_tokens(target, actor=user)
+            return mint_bi_feed_token(target, min_iat=min_iat)
+
+        token = await sync_to_async(_mint, thread_sensitive=True)()
         expires_at = (timezone.now() + timedelta(days=365)).isoformat()
         return BiFeedTokenResult(
             ok=True,
-            message="Read-only BI CSV feed links generated.",
+            message=(
+                "Previous BI feed links revoked and new read-only links generated."
+                if revoke_previous
+                else "Read-only BI CSV feed links generated."
+            ),
             token=token,
             expires_at=expires_at,
             datasets=[
@@ -820,6 +980,37 @@ class DataPortabilityMutations:
                 )
                 for key, tab, desc in DATASET_SPECS
             ],
+        )
+
+    @strawberry.mutation(permission_classes=[StrictIsAuthenticated])
+    async def revoke_bi_feed_tokens(
+        self,
+        info: strawberry.Info,
+        tenant_id: strawberry.ID,
+    ) -> BiFeedTokenResult:
+        from recaps.explain_schema import _scope
+
+        target, is_staff = await _scope(info, tenant_id)
+        if target is None:
+            return BiFeedTokenResult(ok=False, message="Not authorized for this brand.")
+        user = _request_user(info)
+        if not is_staff and await sync_to_async(
+            is_provider_agency_only_user, thread_sensitive=True
+        )(user, target):
+            return BiFeedTokenResult(
+                ok=False,
+                message="Outside field agencies cannot manage brand-consolidated BI feed links.",
+            )
+
+        await sync_to_async(revoke_bi_feed_tokens, thread_sensitive=True)(
+            target, actor=user
+        )
+        return BiFeedTokenResult(
+            ok=True,
+            message="All previously generated BI CSV feed links have been revoked.",
+            token="",
+            expires_at="",
+            datasets=[],
         )
 
     @strawberry.mutation(permission_classes=[StrictIsAuthenticated])

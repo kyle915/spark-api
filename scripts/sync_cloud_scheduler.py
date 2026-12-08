@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Idempotently sync Spark's 34 scheduled cron jobs to Google Cloud Scheduler.
+"""Idempotently sync Spark's 45 scheduled cron jobs to Google Cloud Scheduler.
 
-Targets the 33 unique `/internal/cron/*` endpoints across the 34 scheduled
-GitHub Actions workflows (`weekly-client-summaries` and `monthly-client-drafts`
+Targets the 44 unique `/internal/cron/*` endpoints across the 45 single-URI
+scheduled GitHub Actions workflows (`weekly-client-summaries` and `monthly-client-drafts`
 share `/internal/cron/generate-weekly-client-summaries` with different schedules
 and query params; `daily-retail-rollup` consolidates its 19:00, 20:00, and 21:00
 UTC triggers into `0 19,20,21 * * *`).
@@ -406,6 +406,15 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
         attempt_deadline_s=540,
         description="Every 30m additive request tracker sheet row reconciliation",
         workflow_file="reconcile-tracker-rows.yml",
+    ),
+    CronJobSpec(
+        job_id="saved-view-digests",
+        slug="send-saved-view-digests",
+        schedule="0 14 * * *",
+        query_params=(("dry_run", "false"),),
+        attempt_deadline_s=300,
+        description="Daily check & delivery for due scheduled Saved Report View digests",
+        workflow_file="saved-view-digests.yml",
     ),
     CronJobSpec(
         job_id="score-recap-photos",

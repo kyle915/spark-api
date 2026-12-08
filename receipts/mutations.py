@@ -641,10 +641,17 @@ class ReceiptMutations:
             await _require_admin_or_client(info)
             service = ConsumerReceiptQueriesService()
             user = await service.get_user(info)
-            tenant_id = await _enforce_client_tenant(info, input.tenant_id)
+            raw_tenant_id = (
+                resolve_id_to_int(input.tenant_id) if input.tenant_id else None
+            )
+            tenant_id = await _enforce_client_tenant(service, info, raw_tenant_id)
             campaign_id = (
                 resolve_id_to_int(input.campaign_id) if input.campaign_id else None
             )
+            if tenant_id is None and campaign_id is None:
+                raise GraphQLError(
+                    "Specify a brand (tenantId) or campaignId before running bulk approval."
+                )
             explicit_ids = (
                 [resolve_id_to_int(rid) for rid in input.receipt_ids if rid]
                 if input.receipt_ids
@@ -751,10 +758,17 @@ class ReceiptMutations:
             await _require_admin_or_client(info)
             service = ConsumerReceiptQueriesService()
             user = await service.get_user(info)
-            tenant_id = await _enforce_client_tenant(info, input.tenant_id)
+            raw_tenant_id = (
+                resolve_id_to_int(input.tenant_id) if input.tenant_id else None
+            )
+            tenant_id = await _enforce_client_tenant(service, info, raw_tenant_id)
             campaign_id = (
                 resolve_id_to_int(input.campaign_id) if input.campaign_id else None
             )
+            if tenant_id is None and campaign_id is None:
+                raise GraphQLError(
+                    "Specify a brand (tenantId) or campaignId before marking receipts paid."
+                )
             explicit_ids = (
                 [resolve_id_to_int(rid) for rid in input.receipt_ids if rid]
                 if input.receipt_ids
@@ -842,10 +856,18 @@ class ReceiptMutations:
         """Build a PayPal Mass Pay batch CSV for validated unpaid receipts."""
         try:
             await _require_admin_or_client(info)
-            tenant_id = await _enforce_client_tenant(info, input.tenant_id)
+            service = ConsumerReceiptQueriesService()
+            raw_tenant_id = (
+                resolve_id_to_int(input.tenant_id) if input.tenant_id else None
+            )
+            tenant_id = await _enforce_client_tenant(service, info, raw_tenant_id)
             campaign_id = (
                 resolve_id_to_int(input.campaign_id) if input.campaign_id else None
             )
+            if tenant_id is None and campaign_id is None:
+                raise GraphQLError(
+                    "Specify a brand (tenantId) or campaignId before exporting Mass Pay CSV."
+                )
             explicit_ids = (
                 [resolve_id_to_int(rid) for rid in input.receipt_ids if rid]
                 if input.receipt_ids

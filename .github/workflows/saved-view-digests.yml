@@ -1,0 +1,78 @@
+name: Saved report view digests
+
+# Fires `/internal/cron/send-saved-view-digests` on Cloud Run once a day
+# (14:00 UTC). Each SavedReportView with `schedule_enabled=True` checks
+# `is_saved_view_due_today()` (weekday/cadence) before emailing its CSV digest.
+#
+# NOTE: GitHub only fires `schedule:` from the DEFAULT branch (main), while
+# Cloud Scheduler (`scripts/sync_cloud_scheduler.py`) fires directly from GCP.
+
+on:
+  schedule:
+    - cron: "0 14 * * *"
+  workflow_dispatch:
+    inputs:
+      tenant:
+        description: "Restrict to a single tenant id (optional)"
+        required: false
+        default: ""
+      view_uuid:
+        description: "Restrict to a single SavedReportView UUID (optional)"
+        required: false
+        default: ""
+      force:
+        description: "Send even if not due today"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      dry_run:
+        description: "Build + log recipients without sending email (manual runs default to dry run)"
+        required: false
+        default: "true"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+jobs:
+  fire-saved-view-digests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fire saved report view digests cron endpoint
+        env:
+          CRON_URL: https://spark-api-new-490085168610.us-central1.run.app/internal/cron/send-saved-view-digests
+          CRON_SECRET: ${{ secrets.INTERNAL_CRON_SECRET }}
+          TENANT: ${{ github.event.inputs.tenant || '' }}
+          VIEW_UUID: ${{ github.event.inputs.view_uuid || '' }}
+          FORCE: ${{ github.event.inputs.force || 'false' }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CRON_SECRET" ]; then
+            echo "::error::INTERNAL_CRON_SECRET is not set in repo secrets."
+            exit 1
+          fi
+
+          QS="dry_run=$DRY_RUN"
+          if [ "$FORCE" = "true" ]; then
+            QS="$QS&force=true"
+          fi
+          if [ -n "$TENANT" ]; then
+            QS="$QS&tenant=$TENANT"
+          fi
+          if [ -n "$VIEW_UUID" ]; then
+            QS="$QS&view_uuid=$VIEW_UUID"
+          fi
+
+          STATUS=$(curl -sS -o /tmp/cron-response.json -w '%{http_code}' \
+            -X POST "$CRON_URL?$QS" \
+            -H "X-Cron-Secret: $CRON_SECRET")
+          echo "HTTP $STATUS"
+          cat /tmp/cron-response.json
+          if [ "$STATUS" != "200" ]; then
+            echo "::error::Cron endpoint returned $STATUS — see body above."
+            exit 1
+          fi
