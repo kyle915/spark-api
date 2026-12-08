@@ -598,7 +598,7 @@ def _dataset_inventory(tenant) -> tuple[list[str], list[list[Any]]]:
     runway_map = compute_stock_runway(tenant, stock_items)
     headers = [
         "Market",
-        "State",
+        "Storage Location",
         "SKU",
         "Unit Type",
         "Qty On Hand",
@@ -624,7 +624,7 @@ def _dataset_inventory(tenant) -> tuple[list[str], list[list[Any]]]:
         rows.append(
             [
                 item.market or "",
-                item.state_code or "",
+                item.storage_address or "",
                 (item.product.name if item.product_id and item.product else item.sku_label) or "",
                 item.unit_type or "cases",
                 qty,

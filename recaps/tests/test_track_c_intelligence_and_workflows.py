@@ -285,7 +285,7 @@ def test_bi_exports_include_cohorts_and_inventory_datasets():
     StorageStockItem.objects.create(
         tenant=tenant,
         market="Austin",
-        state_code="TX",
+        storage_address="Austin, TX",
         sku_label="Mango Chili 12pk",
         unit_type=StorageStockItem.UNIT_CASES,
         quantity_on_hand=3,
