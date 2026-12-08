@@ -139,7 +139,6 @@ class TestInventoryAndKitCustody(AmbassadorsGraphQLTestCase):
         recap = Recap.objects.create(
             event=event,
             name="Austin Demo Recap",
-            samples_distributed=24,
             approved=True,
             created_by=self.system_user,
             updated_by=self.system_user,

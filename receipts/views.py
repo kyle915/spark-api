@@ -380,7 +380,7 @@ def public_receipt_submit_view(request: HttpRequest, token: str) -> HttpResponse
     except Exception:  # noqa: BLE001
         logger.debug("receipt submit notification skipped receipt=%s", receipt.id)
 
-    return JsonResponse({"ok": True, "receiptUuid": str(receipt.uuid)})
+    return JsonResponse({"ok": True})
 
 
 # ---------------------------------------------------------------------------
@@ -619,7 +619,7 @@ def public_campaign_submit_view(
     except Exception:  # noqa: BLE001
         logger.debug("campaign receipt submit notification skipped receipt=%s", receipt.id)
 
-    return JsonResponse({"ok": True, "receiptUuid": str(receipt.uuid)})
+    return JsonResponse({"ok": True})
 
 
 # Async wrappers — config/urls.py wires the public surface into an ASGI app
