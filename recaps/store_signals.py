@@ -354,8 +354,12 @@ def list_account_map_store_signals(
 
     from events.market import parse_address_geo
     from events.retailer_aliases import accepted_alias_map, resolve_store_name
-    from recaps.models import CustomFieldValue, CustomRecap
+    from recaps.cohort_analytics import _banner_for_fact
+    from recaps.models import CustomFieldValue, CustomRecap, CustomRecapFile
+    from recaps.photo_gallery import _image_url
+    from recaps.shelf_check import SHELF_CATEGORY_IREGEX, _image_q
     from recaps.store_places import store_header, tenant_places
+    from recaps.types import _PAPERWORK_CATEGORY_RE
 
     cutoff = timezone.now() - timedelta(days=lookback_days)
     qs = CustomRecap.objects.filter(
@@ -401,6 +405,7 @@ def list_account_map_store_signals(
 
     seen_stores: set[str] = set()
     items: list[dict] = []
+    recap_id_to_index: dict[int, int] = {}
 
     for recap in recaps:
         if isinstance(recap.store_signals, dict):
@@ -431,6 +436,10 @@ def list_account_map_store_signals(
             or (getattr(ev, "address", None) or "")
             or (getattr(req, "address", None) or "")
         ).strip()
+        chain = _banner_for_fact(
+            {"store": store_name, "title_place": "", "address": address},
+            aliases,
+        )
         geo = parse_address_geo(address) if address else None
         city = (header.get("city") or (geo.city if geo else "") or "").strip()
         state_code = (
@@ -455,11 +464,13 @@ def list_account_map_store_signals(
         ).strip()
         rmm_email = rmm_by_state.get(state_code) or fallback_rmm
 
+        recap_id_to_index[int(recap.id)] = len(items)
         items.append(
             {
                 "recap_uuid": str(recap.uuid),
                 "store_key": skey or "",
                 "store_name": store_name,
+                "chain": chain,
                 "address": address,
                 "city": city,
                 "state_code": state_code,
@@ -472,9 +483,43 @@ def list_account_map_store_signals(
                 "competitor_promo": sig["competitor_promo"]["detail"],
                 "rmm_email": rmm_email,
                 "distributor_name": distributor_name,
+                "photo_url": "",
             }
         )
         if len(items) >= limit:
             break
+
+    if recap_id_to_index:
+        import re as _re
+
+        shelf_re = _re.compile(SHELF_CATEGORY_IREGEX, _re.IGNORECASE)
+        best_photo: dict[int, tuple[int, str]] = {}
+        file_qs = (
+            CustomRecapFile.objects.filter(
+                custom_recap_id__in=list(recap_id_to_index.keys()),
+            )
+            .exclude(library_tag__status="excluded")
+            .filter(_image_q())
+            .select_related("file_recap_category")
+            .order_by("id")
+        )
+        for rf in file_qs:
+            cat_name = (
+                getattr(getattr(rf, "file_recap_category", None), "name", "") or ""
+            )
+            if _PAPERWORK_CATEGORY_RE.search(cat_name):
+                continue
+            url = _image_url(rf)
+            if not url:
+                continue
+            rank = 0 if shelf_re.search(cat_name) else 1
+            prev = best_photo.get(rf.custom_recap_id)
+            if prev is None or rank < prev[0]:
+                best_photo[rf.custom_recap_id] = (rank, url)
+
+        for rid, (_rank, url) in best_photo.items():
+            idx = recap_id_to_index.get(rid)
+            if idx is not None:
+                items[idx]["photo_url"] = url
 
     return items

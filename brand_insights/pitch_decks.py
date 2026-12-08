@@ -19,6 +19,7 @@ Security invariants:
 
 from __future__ import annotations
 
+import logging
 import secrets
 from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
@@ -47,6 +48,8 @@ from pilot.costs import quantize_money
 from pilot.permissions import ResolvedWorkspaceAccess, log_workspace_audit
 from pilot.pos import build_retailer_pos_measurement
 from tenants.models import Tenant
+
+logger = logging.getLogger(__name__)
 
 MAX_EXPIRY_DAYS = 365
 MAX_TOP_STORE_WINS = 8
@@ -965,11 +968,102 @@ def resolve_public_pitch_deck(
     return deck, None, 200
 
 
+PITCH_DECK_OPEN_ALERT_TTL_SECONDS = 4 * 3600
+
+
+def _notify_pitch_deck_opened(deck: BuyerPitchDeck, *, new_view_count: int) -> int:
+    """Emit a throttled in-app inbox notification when a shared Buyer Proof Pack is opened.
+
+    Throttled to at most one notification per deck every 4 hours so repeated page
+    reloads by a buyer do not flood the creator or client team's inbox.
+    Returns the number of PushNotification rows created.
+    """
+    if not deck.pk:
+        return 0
+    try:
+        from django.core.cache import cache
+
+        cache_key = f"pitch_deck:open_alert:{deck.pk}"
+        if not cache.add(cache_key, 1, timeout=PITCH_DECK_OPEN_ALERT_TTL_SECONDS):
+            return 0
+    except Exception:  # noqa: BLE001
+        pass
+
+    from ambassadors.models import PushNotification
+    from pilot.models import WorkspaceMembership
+    from tenants.models import TenantedUser, User
+
+    recipient_ids: set[int] = set()
+    if deck.created_by_id:
+        if User.objects.filter(pk=deck.created_by_id, is_active=True).exists():
+            recipient_ids.add(int(deck.created_by_id))
+
+    if deck.tenant_id:
+        member_ids = TenantedUser.objects.filter(
+            tenant_id=deck.tenant_id,
+            is_active=True,
+            user__is_active=True,
+        ).values_list("user_id", flat=True)[:25]
+        recipient_ids.update(int(uid) for uid in member_ids if uid)
+
+        ws_ids = WorkspaceMembership.objects.filter(
+            tenant_id=deck.tenant_id,
+            status=WorkspaceMembership.STATUS_ACTIVE,
+            provider__isnull=True,
+            workspace_role__in=list(WorkspaceMembership.BRAND_ROLES),
+            user__is_active=True,
+        ).values_list("user_id", flat=True)[:25]
+        recipient_ids.update(int(uid) for uid in ws_ids if uid)
+
+    if not recipient_ids:
+        return 0
+
+    who = (
+        (deck.buyer_name or "").strip()
+        or (deck.retailer_filter or "").strip()
+        or "A retail buyer"
+    )
+    clean_title = (deck.title or "Buyer Proof Pack").strip()[:120]
+    plural = "" if new_view_count == 1 else "s"
+    title = f"Buyer Proof Pack opened: {clean_title}"[:255]
+    body = f"{who} viewed your shared Proof Pack ({new_view_count} total view{plural})."
+    payload = {
+        "screen": "reports",
+        "deckUuid": str(deck.uuid),
+        "retailer": (deck.retailer_filter or "").strip(),
+    }
+    rows = [
+        PushNotification(
+            user_id=uid,
+            kind="buyer_deck_opened",
+            title=title,
+            body=body,
+            data=payload,
+        )
+        for uid in sorted(recipient_ids)
+    ]
+    PushNotification.objects.bulk_create(rows)
+    return len(rows)
+
+
 def record_pitch_deck_view(deck: BuyerPitchDeck) -> None:
+    now = timezone.now()
     BuyerPitchDeck.objects.filter(pk=deck.pk).update(
         view_count=F("view_count") + 1,
-        last_viewed_at=timezone.now(),
+        last_viewed_at=now,
     )
+    try:
+        fresh_views = (
+            BuyerPitchDeck.objects.filter(pk=deck.pk)
+            .values_list("view_count", flat=True)
+            .first()
+        )
+        _notify_pitch_deck_opened(
+            deck,
+            new_view_count=int(fresh_views or ((deck.view_count or 0) + 1)),
+        )
+    except Exception:  # noqa: BLE001
+        logger.debug("pitch deck open notification skipped deck=%s", deck.pk, exc_info=True)
 
 
 def locked_pitch_deck_preview(deck: BuyerPitchDeck) -> dict[str, Any]:

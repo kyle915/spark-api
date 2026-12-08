@@ -461,6 +461,12 @@ input AddRecapFileInput {
   fileRecapCategoryId: ID = null
 }
 
+type AdjacentCompetitorRow {
+  brand: String!
+  sightings: Int!
+  sharePct: Float!
+}
+
 type AdminAttendanceResponse {
   success: Boolean!
   message: String!
@@ -9185,6 +9191,25 @@ type PosFeedDropItem {
   processedAt: String
 }
 
+type PosHaloCurvePoint {
+  offsetWeeks: Int!
+  label: String!
+  storeWeeks: Int!
+  avgRegisterUnits: Float
+  avgBaselineUnits: Float
+  liftPct: Float
+}
+
+type PosHaloCurveResult {
+  matchedStores: Int!
+  preDemoAvgUnits: Float
+  demoWeekAvgUnits: Float
+  postDemoAvgUnits: Float
+  duringDemoLiftPct: Float
+  postDemoHaloPct: Float
+  points: [PosHaloCurvePoint!]!
+}
+
 type PosHaloSummary {
   available: Boolean!
   note: String!
@@ -9278,6 +9303,28 @@ input PostJobInput {
   description: String = null
   maxApplications: Int = null
   openToAll: Boolean = null
+}
+
+type PriceElasticityResult {
+  referencePrice: Float
+  referenceSource: String!
+  totalPricedVisits: Int!
+  optimalTierLabel: String
+  promoVsPremiumMultiplier: Float
+  tiers: [PriceElasticityTierRow!]!
+}
+
+type PriceElasticityTierRow {
+  tierKey: String!
+  label: String!
+  visits: Int!
+  minPrice: Float
+  maxPrice: Float
+  avgPrice: Float
+  unitsSold: Int!
+  avgUnitsPerDemo: Float
+  conversionPct: Float
+  volumeMultiplier: Float
 }
 
 """
@@ -9442,6 +9489,10 @@ type ProgramDashboardInsightsResult {
   skuQuadrant: SkuQuadrantResult!
   storeActionMatrix: StoreActionMatrixResult!
   shelfBeforeAfter: [ShelfBeforeAfterStore!]!
+  weeklyUnits: [WeeklySalesPoint!]!
+  shelfPlacementLift: ShelfPlacementLiftResult!
+  priceElasticity: PriceElasticityResult!
+  posHaloCurve: PosHaloCurveResult!
 }
 
 type ProgramPacingType {
@@ -9462,6 +9513,17 @@ type ProgramShareLink {
   expired: Boolean!
   views: Int!
   lastViewedAt: String
+}
+
+type PromoTagLiftSummary {
+  promoVisits: Int!
+  promoAvgUnits: Float
+  promoConversionPct: Float
+  regularVisits: Int!
+  regularAvgUnits: Float
+  regularConversionPct: Float
+  unitsMultiplier: Float
+  conversionDeltaPts: Float
 }
 
 input PromoteBaQuestionInput {
@@ -12366,6 +12428,25 @@ type ShelfPhotoReading {
   correction: ShelfCorrection
 }
 
+type ShelfPlacementLiftResult {
+  auditedVisits: Int!
+  aisleAvgUnits: Float
+  secondaryDisplayMultiplier: Float
+  placements: [ShelfPlacementRow!]!
+  promoTag: PromoTagLiftSummary!
+  adjacentCompetitors: [AdjacentCompetitorRow!]!
+}
+
+type ShelfPlacementRow {
+  level: String!
+  label: String!
+  visits: Int!
+  unitsSold: Int!
+  avgUnitsPerDemo: Float
+  conversionPct: Float
+  liftVsAislePct: Float
+}
+
 type ShelfSummary {
   status: String!
   visits: Int!
@@ -13382,6 +13463,7 @@ type StoreSignalItem {
   recapUuid: String!
   storeKey: String!
   storeName: String!
+  chain: String!
   address: String!
   city: String!
   stateCode: String!
@@ -13394,6 +13476,7 @@ type StoreSignalItem {
   competitorPromo: String!
   rmmEmail: String!
   distributorName: String!
+  photoUrl: String!
 }
 
 type StoreStaffView {
@@ -15287,13 +15370,13 @@ type UserType {
   isActive: Boolean!
   dateJoined: DateTime!
   status: UserStatusType!
-  lastName: String
   email: String!
+  id: ID!
+  firstName: String
+  lastName: String
 
   """Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only."""
   username: String!
-  id: ID!
-  firstName: String
   archived: Boolean!
   verified: Boolean!
 }
@@ -15591,6 +15674,15 @@ type WeeklyClientSummaryWeek {
   weekStart: String!
   weekEnd: String!
   rows: [WeeklyClientSummaryRow!]!
+}
+
+type WeeklySalesPoint {
+  weekStart: String!
+  demosCount: Int!
+  consumersSampled: Int!
+  unitsSold: Int!
+  avgUnitsPerDemo: Float
+  conversionPct: Float
 }
 
 type WhatChanged {

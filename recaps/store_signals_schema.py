@@ -20,18 +20,20 @@ class StoreSignalItem:
     recap_uuid: str
     store_key: str
     store_name: str
-    address: str
-    city: str
-    state_code: str
-    event_date: str
-    stockout_risk: str
-    reorder_opportunity: str
-    manager_contact: str
-    manager_note: str
-    competitor_brand: str
-    competitor_promo: str
-    rmm_email: str
-    distributor_name: str
+    chain: str = ""
+    address: str = ""
+    city: str = ""
+    state_code: str = ""
+    event_date: str = ""
+    stockout_risk: str = ""
+    reorder_opportunity: str = ""
+    manager_contact: str = ""
+    manager_note: str = ""
+    competitor_brand: str = ""
+    competitor_promo: str = ""
+    rmm_email: str = ""
+    distributor_name: str = ""
+    photo_url: str = ""
 
 
 @strawberry.type

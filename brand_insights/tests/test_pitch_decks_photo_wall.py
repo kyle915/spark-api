@@ -768,3 +768,41 @@ class PitchDeckPhotoWallTests(TransactionTestCase):
         self.assertEqual(len(payload["photos"]), 1)
         self.assertEqual(payload["photos"][0]["id"], str(tw_photo.id))
         self.assertIn("tw_shelf.jpg", payload["photos"][0]["url"])
+
+    def test_unlocked_pitch_deck_view_emits_throttled_brand_only_open_notifications(self):
+        from django.core.cache import cache
+
+        from ambassadors.models import PushNotification
+
+        cache.clear()
+        PushNotification.objects.filter(kind="buyer_deck_opened").delete()
+
+        deck = create_buyer_pitch_deck(
+            self.access_a,
+            title="Sprouts Q4 Category Review",
+            buyer_name="Elena Vasquez",
+            retailer_filter="Sprouts",
+            period_start=date(2026, 10, 1),
+            period_end=date(2026, 10, 31),
+        )
+        unlocked_pitch_deck_payload(deck)
+        deck.refresh_from_db()
+        self.assertEqual(deck.view_count, 1)
+        self.assertIsNotNone(deck.last_viewed_at)
+
+        notifs = list(
+            PushNotification.objects.filter(kind="buyer_deck_opened")
+        )
+        notified_users = {n.user_id for n in notifs}
+        self.assertIn(self.brand_admin.id, notified_users)
+        self.assertNotIn(self.provider_user.id, notified_users)
+        self.assertTrue(any("Elena Vasquez" in n.body for n in notifs))
+
+        # Second open within 4h increments view_count without duplicate inbox spam
+        unlocked_pitch_deck_payload(deck)
+        deck.refresh_from_db()
+        self.assertEqual(deck.view_count, 2)
+        self.assertEqual(
+            PushNotification.objects.filter(kind="buyer_deck_opened").count(),
+            len(notifs),
+        )

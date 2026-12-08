@@ -19,7 +19,7 @@ READ-ONLY. Strictly tenant-scoped; never exposes BA names or BA payroll.
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 import logging
 from statistics import median
 from typing import Any
@@ -413,6 +413,526 @@ def build_shelf_before_after(
     return results[:MAX_BEFORE_AFTER_STORES]
 
 
+PLACEMENT_PRIORITY = ("cooler", "endcap", "eye_level", "mid", "top", "bottom")
+PLACEMENT_LABELS: dict[str, str] = {
+    "cooler": "Chilled Cooler",
+    "endcap": "Endcap Display",
+    "eye_level": "Eye-Level Shelf",
+    "mid": "Mid Aisle Shelf",
+    "top": "Top Shelf",
+    "bottom": "Bottom Shelf",
+}
+AISLE_PLACEMENT_LEVELS = {"eye_level", "mid", "top", "bottom"}
+SECONDARY_PLACEMENT_LEVELS = {"cooler", "endcap"}
+
+
+def build_weekly_sales_series(
+    weekly_buckets: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Chronological Monday-aligned weekly units sold and conversion series."""
+    out: list[dict[str, Any]] = []
+    for week_start in sorted(weekly_buckets.keys()):
+        b = weekly_buckets[week_start]
+        demos = int(b.get("demos_count") or 0)
+        consumers = int(b.get("consumers_sampled") or 0)
+        units = int(b.get("units_sold") or 0)
+        conv_units = int(b.get("conv_units") or 0)
+        conv_base = int(b.get("conv_base") or 0)
+        out.append(
+            {
+                "week_start": week_start,
+                "demos_count": demos,
+                "consumers_sampled": consumers,
+                "units_sold": units,
+                "avg_units_per_demo": _round1(units / demos) if demos > 0 else None,
+                "conversion_pct": (
+                    _round1((conv_units / conv_base) * 100.0)
+                    if conv_base > 0
+                    else None
+                ),
+            }
+        )
+    return out
+
+
+def build_shelf_placement_lift(
+    visit_telemetry: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Quantify units/demo & conversion by shelf placement, promo tag, and adjacent competitors."""
+    by_level: dict[str, dict[str, int]] = {}
+    aisle_visits = 0
+    aisle_units = 0
+    secondary_visits = 0
+    secondary_units = 0
+
+    promo_stats = {
+        "yes": {"visits": 0, "units": 0, "conv_units": 0, "conv_base": 0},
+        "no": {"visits": 0, "units": 0, "conv_units": 0, "conv_base": 0},
+    }
+    comp_sightings: dict[str, dict[str, Any]] = {}
+    audited_visits = 0
+
+    for row in visit_telemetry:
+        level = str(row.get("shelf_level") or "unclear").strip().lower()
+        promo = str(row.get("promo_tag_visible") or "unclear").strip().lower()
+        comps = row.get("adjacent_competitors") or []
+        units = int(row.get("units_sold") or 0)
+        conv_u = int(row.get("conv_units") or 0)
+        conv_b = int(row.get("conv_base") or 0)
+
+        has_signal = (
+            level in PLACEMENT_LABELS
+            or promo in ("yes", "no")
+            or bool(comps)
+        )
+        if has_signal:
+            audited_visits += 1
+
+        if level in PLACEMENT_LABELS:
+            lb = by_level.setdefault(
+                level,
+                {"visits": 0, "units": 0, "conv_units": 0, "conv_base": 0},
+            )
+            lb["visits"] += 1
+            lb["units"] += units
+            lb["conv_units"] += conv_u
+            lb["conv_base"] += conv_b
+            if level in AISLE_PLACEMENT_LEVELS:
+                aisle_visits += 1
+                aisle_units += units
+            elif level in SECONDARY_PLACEMENT_LEVELS:
+                secondary_visits += 1
+                secondary_units += units
+
+        if promo in ("yes", "no"):
+            pb = promo_stats[promo]
+            pb["visits"] += 1
+            pb["units"] += units
+            pb["conv_units"] += conv_u
+            pb["conv_base"] += conv_b
+
+        seen_visit_comps: set[str] = set()
+        for raw_c in comps:
+            clean = " ".join(str(raw_c or "").split())[:60]
+            if not clean:
+                continue
+            ckey = clean.casefold()
+            if ckey in seen_visit_comps:
+                continue
+            seen_visit_comps.add(ckey)
+            entry = comp_sightings.setdefault(
+                ckey, {"brand": clean, "sightings": 0}
+            )
+            entry["sightings"] += 1
+
+    aisle_avg = (aisle_units / aisle_visits) if aisle_visits > 0 else None
+    secondary_avg = (
+        (secondary_units / secondary_visits) if secondary_visits > 0 else None
+    )
+    secondary_mult = (
+        _round2(secondary_avg / aisle_avg)
+        if secondary_avg is not None and aisle_avg is not None and aisle_avg > 0
+        else None
+    )
+
+    placements: list[dict[str, Any]] = []
+    for level in PLACEMENT_PRIORITY:
+        lb = by_level.get(level)
+        if not lb or lb["visits"] <= 0:
+            continue
+        avg_u = _round1(lb["units"] / lb["visits"])
+        conv = (
+            _round1((lb["conv_units"] / lb["conv_base"]) * 100.0)
+            if lb["conv_base"] > 0
+            else None
+        )
+        lift_pct = (
+            _round1(((lb["units"] / lb["visits"] - aisle_avg) / aisle_avg) * 100.0)
+            if aisle_avg is not None and aisle_avg > 0
+            else None
+        )
+        placements.append(
+            {
+                "level": level,
+                "label": PLACEMENT_LABELS[level],
+                "visits": lb["visits"],
+                "units_sold": lb["units"],
+                "avg_units_per_demo": avg_u,
+                "conversion_pct": conv,
+                "lift_vs_aisle_pct": lift_pct,
+            }
+        )
+
+    placements.sort(
+        key=lambda r: (
+            -(r["avg_units_per_demo"] or 0.0),
+            -(r["visits"] or 0),
+            PLACEMENT_PRIORITY.index(r["level"]),
+        )
+    )
+
+    p_yes = promo_stats["yes"]
+    p_no = promo_stats["no"]
+    promo_avg_u = (
+        _round1(p_yes["units"] / p_yes["visits"]) if p_yes["visits"] > 0 else None
+    )
+    reg_avg_u = (
+        _round1(p_no["units"] / p_no["visits"]) if p_no["visits"] > 0 else None
+    )
+    promo_conv = (
+        _round1((p_yes["conv_units"] / p_yes["conv_base"]) * 100.0)
+        if p_yes["conv_base"] > 0
+        else None
+    )
+    reg_conv = (
+        _round1((p_no["conv_units"] / p_no["conv_base"]) * 100.0)
+        if p_no["conv_base"] > 0
+        else None
+    )
+    promo_mult = (
+        _round2((p_yes["units"] / p_yes["visits"]) / (p_no["units"] / p_no["visits"]))
+        if p_yes["visits"] > 0
+        and p_no["visits"] > 0
+        and (p_no["units"] / p_no["visits"]) > 0
+        else None
+    )
+    conv_delta = (
+        _round1(promo_conv - reg_conv)
+        if promo_conv is not None and reg_conv is not None
+        else None
+    )
+
+    comp_rows = [
+        {
+            "brand": item["brand"],
+            "sightings": item["sightings"],
+            "share_pct": (
+                _round1((item["sightings"] / audited_visits) * 100.0)
+                if audited_visits > 0
+                else 0.0
+            )
+            or 0.0,
+        }
+        for item in comp_sightings.values()
+    ]
+    comp_rows.sort(key=lambda r: (-(r["sightings"] or 0), r["brand"].casefold()))
+
+    return {
+        "audited_visits": audited_visits,
+        "aisle_avg_units": _round1(aisle_avg),
+        "secondary_display_multiplier": secondary_mult,
+        "placements": placements,
+        "promo_tag": {
+            "promo_visits": p_yes["visits"],
+            "promo_avg_units": promo_avg_u,
+            "promo_conversion_pct": promo_conv,
+            "regular_visits": p_no["visits"],
+            "regular_avg_units": reg_avg_u,
+            "regular_conversion_pct": reg_conv,
+            "units_multiplier": promo_mult,
+            "conversion_delta_pts": conv_delta,
+        },
+        "adjacent_competitors": comp_rows[:10],
+    }
+
+
+def build_price_elasticity(
+    *,
+    visit_prices: list[dict[str, Any]],
+    target_msrp: float | None,
+) -> dict[str, Any]:
+    """Bucket priced demos into Promo / Standard / Above-MSRP tiers vs velocity & conversion."""
+    valid = [
+        row
+        for row in visit_prices
+        if _clean_price(row.get("price")) is not None
+    ]
+    if not valid:
+        has_msrp = target_msrp is not None and target_msrp > 0
+        return {
+            "reference_price": _round2(target_msrp) if has_msrp else None,
+            "reference_source": "target_msrp" if has_msrp else "none",
+            "total_priced_visits": 0,
+            "optimal_tier_label": None,
+            "promo_vs_premium_multiplier": None,
+            "tiers": [],
+        }
+
+    prices = [float(_clean_price(r["price"]) or 0.0) for r in valid]
+    has_msrp = target_msrp is not None and target_msrp > 0
+    ref_price = float(target_msrp) if has_msrp else float(median(prices))
+    ref_source = "target_msrp" if has_msrp else "observed_median"
+
+    low_cut = round(ref_price * 0.92, 2)
+    high_cut = round(ref_price * 1.08, 2)
+
+    tier_defs = [
+        (
+            "promo",
+            f"Promo (< ${low_cut:.2f})" if has_msrp else f"Value (< ${low_cut:.2f})",
+        ),
+        (
+            "standard",
+            (
+                f"At MSRP (${low_cut:.2f}–${high_cut:.2f})"
+                if has_msrp
+                else f"Mid-tier (${low_cut:.2f}–${high_cut:.2f})"
+            ),
+        ),
+        (
+            "premium",
+            (
+                f"Above MSRP (> ${high_cut:.2f})"
+                if has_msrp
+                else f"Premium (> ${high_cut:.2f})"
+            ),
+        ),
+    ]
+    buckets: dict[str, dict[str, Any]] = {
+        key: {
+            "label": lbl,
+            "prices": [],
+            "visits": 0,
+            "units_sold": 0,
+            "conv_units": 0,
+            "conv_base": 0,
+        }
+        for key, lbl in tier_defs
+    }
+
+    for row in valid:
+        p = float(_clean_price(row["price"]) or 0.0)
+        if p < low_cut:
+            tkey = "promo"
+        elif p <= high_cut:
+            tkey = "standard"
+        else:
+            tkey = "premium"
+        tb = buckets[tkey]
+        tb["prices"].append(p)
+        tb["visits"] += 1
+        tb["units_sold"] += int(row.get("units_sold") or 0)
+        tb["conv_units"] += int(row.get("conv_units") or 0)
+        tb["conv_base"] += int(row.get("conv_base") or 0)
+
+    tiers_out: list[dict[str, Any]] = []
+    for key, _lbl in tier_defs:
+        tb = buckets[key]
+        if tb["visits"] <= 0:
+            continue
+        p_list: list[float] = tb["prices"]
+        raw_avg_units = tb["units_sold"] / tb["visits"]
+        conv = (
+            _round1((tb["conv_units"] / tb["conv_base"]) * 100.0)
+            if tb["conv_base"] > 0
+            else None
+        )
+        tiers_out.append(
+            {
+                "tier_key": key,
+                "label": tb["label"],
+                "visits": tb["visits"],
+                "min_price": _round2(min(p_list)),
+                "max_price": _round2(max(p_list)),
+                "avg_price": _round2(sum(p_list) / len(p_list)),
+                "units_sold": tb["units_sold"],
+                "avg_units_per_demo": _round1(raw_avg_units),
+                "_raw_avg_units": raw_avg_units,
+                "conversion_pct": conv,
+                "volume_multiplier": None,
+            }
+        )
+
+    highest_raw_avg = (
+        tiers_out[-1]["_raw_avg_units"] if len(tiers_out) >= 2 else None
+    )
+    for t in tiers_out:
+        if highest_raw_avg is not None and highest_raw_avg > 0:
+            t["volume_multiplier"] = _round2(t["_raw_avg_units"] / highest_raw_avg)
+        del t["_raw_avg_units"]
+
+    optimal = max(
+        tiers_out,
+        key=lambda t: (
+            t["avg_units_per_demo"] if t["avg_units_per_demo"] is not None else -1.0,
+            t["conversion_pct"] if t["conversion_pct"] is not None else -1.0,
+        ),
+    )
+    promo_vs_premium = (
+        tiers_out[0]["volume_multiplier"] if len(tiers_out) >= 2 else None
+    )
+
+    return {
+        "reference_price": _round2(ref_price),
+        "reference_source": ref_source,
+        "total_priced_visits": len(valid),
+        "optimal_tier_label": optimal["label"] if optimal else None,
+        "promo_vs_premium_multiplier": promo_vs_premium,
+        "tiers": tiers_out,
+    }
+
+
+POS_HALO_OFFSETS: tuple[tuple[int, str], ...] = (
+    (-2, "Wk -2"),
+    (-1, "Wk -1"),
+    (0, "Demo wk"),
+    (1, "Wk +1"),
+    (2, "Wk +2"),
+    (3, "Wk +3"),
+    (4, "Wk +4"),
+)
+
+
+def build_pos_halo_curve(
+    *,
+    store_demo_weeks: dict[str, set[date]],
+    pos_rows: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Align matched POS weekly register sales around each store's demo week (-2..+4)."""
+    empty = {
+        "matched_stores": 0,
+        "pre_demo_avg_units": None,
+        "demo_week_avg_units": None,
+        "post_demo_avg_units": None,
+        "during_demo_lift_pct": None,
+        "post_demo_halo_pct": None,
+        "points": [],
+    }
+    if not store_demo_weeks or not pos_rows:
+        return empty
+
+    # Sum multi-SKU register & baseline units per (store_key, monday).
+    store_week_pos: dict[tuple[str, date], dict[str, Any]] = {}
+    for row in pos_rows:
+        skey = str(row.get("store_key") or "").strip()
+        w_raw = row.get("week_start")
+        if not skey or not isinstance(w_raw, date):
+            continue
+        monday = w_raw - timedelta(days=w_raw.weekday())
+        cell = store_week_pos.setdefault(
+            (skey, monday),
+            {"register_units": 0.0, "baseline_units": 0.0, "has_baseline": False},
+        )
+        cell["register_units"] += float(row.get("register_units") or 0.0)
+        if row.get("baseline_units") is not None:
+            cell["baseline_units"] += float(row["baseline_units"])
+            cell["has_baseline"] = True
+
+    if not store_week_pos:
+        return empty
+
+    offset_buckets: dict[int, dict[str, Any]] = {
+        off: {"reg": [], "base": []} for off, _ in POS_HALO_OFFSETS
+    }
+    contributing_stores: set[str] = set()
+
+    for skey, demo_mondays in store_demo_weeks.items():
+        for demo_monday in sorted(demo_mondays):
+            norm_demo = demo_monday - timedelta(days=demo_monday.weekday())
+            # Fallback baseline for a store-demo when POS import lacks baseline_units:
+            # use pre-demo weeks (-2, -1) register average for that store.
+            pre_vals = [
+                store_week_pos[(skey, norm_demo + timedelta(days=pre_off * 7))]["register_units"]
+                for pre_off in (-2, -1)
+                if (skey, norm_demo + timedelta(days=pre_off * 7)) in store_week_pos
+            ]
+            fallback_pre = (sum(pre_vals) / len(pre_vals)) if pre_vals else None
+
+            matched_any = False
+            for off, _lbl in POS_HALO_OFFSETS:
+                target_week = norm_demo + timedelta(days=off * 7)
+                cell = store_week_pos.get((skey, target_week))
+                if cell is None:
+                    continue
+                matched_any = True
+                offset_buckets[off]["reg"].append(cell["register_units"])
+                base_val = (
+                    cell["baseline_units"]
+                    if cell["has_baseline"] and cell["baseline_units"] > 0
+                    else fallback_pre
+                )
+                if base_val is not None and base_val > 0:
+                    offset_buckets[off]["base"].append(base_val)
+            if matched_any:
+                contributing_stores.add(skey)
+
+    if not contributing_stores:
+        return empty
+
+    points: list[dict[str, Any]] = []
+    pre_regs: list[float] = []
+    pre_bases: list[float] = []
+    demo_regs: list[float] = []
+    demo_bases: list[float] = []
+    post_regs: list[float] = []
+    post_bases: list[float] = []
+
+    for off, lbl in POS_HALO_OFFSETS:
+        regs: list[float] = offset_buckets[off]["reg"]
+        bases: list[float] = offset_buckets[off]["base"]
+        avg_reg = (sum(regs) / len(regs)) if regs else None
+        avg_base = (sum(bases) / len(bases)) if bases else None
+        lift = (
+            _round1(((avg_reg - avg_base) / avg_base) * 100.0)
+            if avg_reg is not None and avg_base is not None and avg_base > 0
+            else None
+        )
+        points.append(
+            {
+                "offset_weeks": off,
+                "label": lbl,
+                "store_weeks": len(regs),
+                "avg_register_units": _round1(avg_reg),
+                "avg_baseline_units": _round1(avg_base),
+                "lift_pct": lift,
+            }
+        )
+        if off < 0:
+            pre_regs.extend(regs)
+            pre_bases.extend(bases)
+        elif off == 0:
+            demo_regs.extend(regs)
+            demo_bases.extend(bases)
+        else:
+            post_regs.extend(regs)
+            post_bases.extend(bases)
+
+    pre_avg = (sum(pre_regs) / len(pre_regs)) if pre_regs else None
+    demo_avg = (sum(demo_regs) / len(demo_regs)) if demo_regs else None
+    post_avg = (sum(post_regs) / len(post_regs)) if post_regs else None
+
+    demo_ref_base = (
+        (sum(demo_bases) / len(demo_bases))
+        if demo_bases
+        else pre_avg
+    )
+    post_ref_base = (
+        (sum(post_bases) / len(post_bases))
+        if post_bases
+        else pre_avg
+    )
+    during_lift = (
+        _round1(((demo_avg - demo_ref_base) / demo_ref_base) * 100.0)
+        if demo_avg is not None and demo_ref_base is not None and demo_ref_base > 0
+        else None
+    )
+    post_halo = (
+        _round1(((post_avg - post_ref_base) / post_ref_base) * 100.0)
+        if post_avg is not None and post_ref_base is not None and post_ref_base > 0
+        else None
+    )
+
+    return {
+        "matched_stores": len(contributing_stores),
+        "pre_demo_avg_units": _round1(pre_avg),
+        "demo_week_avg_units": _round1(demo_avg),
+        "post_demo_avg_units": _round1(post_avg),
+        "during_demo_lift_pct": during_lift,
+        "post_demo_halo_pct": post_halo,
+        "points": points,
+    }
+
+
 # ─── DB aggregation ──────────────────────────────────────────────────────────
 
 
@@ -426,7 +946,7 @@ def compute_program_dashboard_insights(
 ) -> dict[str, Any]:
     """Compute all 4 Program Dashboard Insights panels for a tenant & filter window."""
     from events.retailer_aliases import accepted_alias_map
-    from pilot.models import CanonicalVisit
+    from pilot.models import CanonicalVisit, RetailerSalesRow
     from recaps.cohort_analytics import _banner_for_fact, _matches_territory
     from recaps.explain_facts import recap_facts
     from recaps.models import CustomRecapFile, ReceiptReading
@@ -437,6 +957,7 @@ def compute_program_dashboard_insights(
         YES,
         _image_q,
         effective_answers,
+        load_shelf_telemetry_map,
         visit_answer,
     )
     from recaps.sku_scorecard import _compute_scorecard_sync
@@ -479,6 +1000,8 @@ def compute_program_dashboard_insights(
     custom_recap_meta: dict[int, dict[str, Any]] = {}
     stores: dict[str, dict[str, Any]] = {}
     chain_prices: dict[str, dict[str, Any]] = {}
+    weekly_buckets: dict[str, dict[str, Any]] = {}
+    store_demo_weeks: dict[str, set[date]] = {}
 
     for fact, banner in filtered:
         skey = (
@@ -520,13 +1043,21 @@ def compute_program_dashboard_insights(
             },
         )
         sb["visits_count"] += 1
+        fact_consumers = 0
+        fact_units = 0
+        fact_conv_u = 0
+        fact_conv_b = 0
         if fact.get("consumers") is not None:
             c_val = int(fact["consumers"])
+            fact_consumers = c_val
             tot_consumers += c_val
             sb["consumers_sampled"] += c_val
         if fact.get("base"):
             u_val = int(fact.get("units") or 0)
             b_val = int(fact["base"])
+            fact_units = u_val
+            fact_conv_u = u_val
+            fact_conv_b = b_val
             tot_units += u_val
             tot_conv_units += u_val
             tot_conv_base += b_val
@@ -535,19 +1066,50 @@ def compute_program_dashboard_insights(
             sb["conv_base"] += b_val
         elif fact.get("units") is not None:
             u_val = int(fact["units"])
+            fact_units = u_val
             tot_units += u_val
             sb["units_sold"] += u_val
+
+        fact_day = fact.get("day")
+        if isinstance(fact_day, date):
+            week_key = (fact_day - timedelta(days=fact_day.weekday())).isoformat()
+            wb = weekly_buckets.setdefault(
+                week_key,
+                {
+                    "demos_count": 0,
+                    "consumers_sampled": 0,
+                    "units_sold": 0,
+                    "conv_units": 0,
+                    "conv_base": 0,
+                },
+            )
+            wb["demos_count"] += 1
+            wb["consumers_sampled"] += fact_consumers
+            wb["units_sold"] += fact_units
+            wb["conv_units"] += fact_conv_u
+            wb["conv_base"] += fact_conv_b
+            if store_key:
+                store_demo_weeks.setdefault(store_key, set()).add(
+                    fact_day - timedelta(days=fact_day.weekday())
+                )
 
         if fact.get("kind") == "custom":
             custom_recap_meta[int(fact["id"])] = {
                 "store_key": store_key,
                 "chain": banner,
-                "day": fact["day"].isoformat() if fact.get("day") else "",
+                "day": fact_day.isoformat() if isinstance(fact_day, date) else "",
+                "consumers_sampled": fact_consumers,
+                "units_sold": fact_units,
+                "conv_units": fact_conv_u,
+                "conv_base": fact_conv_b,
+                "observed_prices": [],
             }
 
-    # Shelf readings & shelf photos across filtered custom recaps.
+    visit_telemetry_rows: list[dict[str, Any]] = []
+
+    # Shelf readings, visual telemetry & shelf photos across filtered custom recaps.
     if custom_recap_meta:
-        shelf_files = (
+        shelf_files_list = list(
             CustomRecapFile.objects.filter(
                 custom_recap_id__in=list(custom_recap_meta.keys()),
                 file_recap_category__name__iregex=SHELF_CATEGORY_IREGEX,
@@ -556,15 +1118,22 @@ def compute_program_dashboard_insights(
             .select_related("shelf_reading", "shelf_correction")
             .order_by("id")
         )
-        by_recap_shelf: dict[int, list[tuple[dict[str, Any] | None, str | None]]] = {}
-        for rf in shelf_files:
+        telemetry_map = load_shelf_telemetry_map([rf.id for rf in shelf_files_list])
+
+        by_recap_shelf: dict[
+            int, list[tuple[dict[str, Any] | None, str | None, dict[str, Any] | None]]
+        ] = {}
+        for rf in shelf_files_list:
             ans = effective_answers(
                 getattr(rf, "shelf_reading", None),
                 getattr(rf, "shelf_correction", None),
             )
             url = _image_url(rf)
-            if ans is not None or url:
-                by_recap_shelf.setdefault(rf.custom_recap_id, []).append((ans, url))
+            tel = telemetry_map.get(rf.id)
+            if ans is not None or url or tel:
+                by_recap_shelf.setdefault(rf.custom_recap_id, []).append(
+                    (ans, url, tel)
+                )
 
         for rid, entries in by_recap_shelf.items():
             meta = custom_recap_meta.get(rid)
@@ -583,8 +1152,9 @@ def compute_program_dashboard_insights(
             )
             sb = stores.get(skey)
 
-            known_answers = [ans for ans, _ in entries if ans is not None]
-            first_photo_url = next((url for _, url in entries if url), None)
+            known_answers = [ans for ans, _, _ in entries if ans is not None]
+            first_photo_url = next((url for _, url, _ in entries if url), None)
+            known_tels = [tel for _, _, tel in entries if isinstance(tel, dict)]
             recap_facings: list[int] = []
             recap_prices: list[float] = []
             recap_missing_tags = 0
@@ -598,11 +1168,47 @@ def compute_program_dashboard_insights(
                 if p is not None:
                     cb["shelf_prices"].append(p)
                     recap_prices.append(p)
+                    meta["observed_prices"].append(p)
                 if ans.get("facings") is not None:
                     try:
                         recap_facings.append(int(ans["facings"]))
                     except (TypeError, ValueError):
                         pass
+
+            if known_tels:
+                seen_levels = {
+                    str(t.get("shelf_level") or "").strip().lower()
+                    for t in known_tels
+                }
+                chosen_level = next(
+                    (lvl for lvl in PLACEMENT_PRIORITY if lvl in seen_levels),
+                    "unclear",
+                )
+                promo_vals = {
+                    str(t.get("promo_tag_visible") or "").strip().lower()
+                    for t in known_tels
+                }
+                chosen_promo = (
+                    YES
+                    if YES in promo_vals
+                    else (NO if NO in promo_vals else "unclear")
+                )
+                merged_comps: list[str] = []
+                for t in known_tels:
+                    raw_c = t.get("adjacent_competitors")
+                    if isinstance(raw_c, list):
+                        merged_comps.extend(str(c) for c in raw_c if c)
+                visit_telemetry_rows.append(
+                    {
+                        "shelf_level": chosen_level,
+                        "promo_tag_visible": chosen_promo,
+                        "adjacent_competitors": merged_comps,
+                        "units_sold": meta["units_sold"],
+                        "conv_units": meta["conv_units"],
+                        "conv_base": meta["conv_base"],
+                        "consumers_sampled": meta["consumers_sampled"],
+                    }
+                )
 
             in_stock_visit: bool | None = None
             if known_answers and sb is not None:
@@ -646,6 +1252,7 @@ def compute_program_dashboard_insights(
             unit_prices = _extract_receipt_brand_unit_prices(line_items)
             if not unit_prices:
                 continue
+            meta["observed_prices"].extend(unit_prices)
             cb = chain_prices.setdefault(
                 meta["chain"],
                 {
@@ -656,6 +1263,45 @@ def compute_program_dashboard_insights(
                 },
             )
             cb["receipt_prices"].extend(unit_prices)
+
+    visit_prices_rows: list[dict[str, Any]] = [
+        {
+            "price": float(median(meta["observed_prices"])),
+            "units_sold": meta["units_sold"],
+            "conv_units": meta["conv_units"],
+            "conv_base": meta["conv_base"],
+            "consumers_sampled": meta["consumers_sampled"],
+        }
+        for meta in custom_recap_meta.values()
+        if meta["observed_prices"]
+    ]
+
+    pos_rows_raw: list[dict[str, Any]] = []
+    if store_demo_weeks:
+        all_demo_mondays = [w for ws in store_demo_weeks.values() for w in ws]
+        min_w = min(all_demo_mondays)
+        max_w = max(all_demo_mondays)
+        pos_qs = RetailerSalesRow.objects.filter(
+            tenant_id=tenant_id,
+            sales_import__is_active_version=True,
+            match_status=RetailerSalesRow.MATCH_MATCHED,
+            store_key__in=list(store_demo_weeks.keys()),
+            week_start__isnull=False,
+            register_units__isnull=False,
+            week_start__gte=min_w - timedelta(days=21),
+            week_start__lte=max_w + timedelta(days=35),
+        )
+        for skey_val, w_start, reg_u, base_u in pos_qs.values_list(
+            "store_key", "week_start", "register_units", "baseline_units"
+        ):
+            pos_rows_raw.append(
+                {
+                    "store_key": skey_val,
+                    "week_start": w_start,
+                    "register_units": int(reg_u or 0),
+                    "baseline_units": float(base_u) if base_u is not None else None,
+                }
+            )
 
     # Brand demo spend (client-visible canonical visits; never BA payroll).
     brand_spend_total = 0.0
@@ -798,6 +1444,16 @@ def compute_program_dashboard_insights(
         "sku_quadrant": build_sku_quadrant(sku_rows),
         "store_action_matrix": build_store_action_matrix(store_buckets_for_matrix),
         "shelf_before_after": build_shelf_before_after(store_timelines),
+        "weekly_units": build_weekly_sales_series(weekly_buckets),
+        "shelf_placement_lift": build_shelf_placement_lift(visit_telemetry_rows),
+        "price_elasticity": build_price_elasticity(
+            visit_prices=visit_prices_rows,
+            target_msrp=target_msrp,
+        ),
+        "pos_halo_curve": build_pos_halo_curve(
+            store_demo_weeks=store_demo_weeks,
+            pos_rows=pos_rows_raw,
+        ),
     }
 
 
@@ -920,6 +1576,105 @@ class ShelfBeforeAfterStore:
 
 
 @strawberry.type
+class WeeklySalesPoint:
+    week_start: str
+    demos_count: int = 0
+    consumers_sampled: int = 0
+    units_sold: int = 0
+    avg_units_per_demo: float | None = None
+    conversion_pct: float | None = None
+
+
+@strawberry.type
+class ShelfPlacementRow:
+    level: str
+    label: str
+    visits: int = 0
+    units_sold: int = 0
+    avg_units_per_demo: float | None = None
+    conversion_pct: float | None = None
+    lift_vs_aisle_pct: float | None = None
+
+
+@strawberry.type
+class PromoTagLiftSummary:
+    promo_visits: int = 0
+    promo_avg_units: float | None = None
+    promo_conversion_pct: float | None = None
+    regular_visits: int = 0
+    regular_avg_units: float | None = None
+    regular_conversion_pct: float | None = None
+    units_multiplier: float | None = None
+    conversion_delta_pts: float | None = None
+
+
+@strawberry.type
+class AdjacentCompetitorRow:
+    brand: str
+    sightings: int = 0
+    share_pct: float = 0.0
+
+
+@strawberry.type
+class ShelfPlacementLiftResult:
+    audited_visits: int = 0
+    aisle_avg_units: float | None = None
+    secondary_display_multiplier: float | None = None
+    placements: list[ShelfPlacementRow] = strawberry.field(default_factory=list)
+    promo_tag: PromoTagLiftSummary = strawberry.field(
+        default_factory=PromoTagLiftSummary
+    )
+    adjacent_competitors: list[AdjacentCompetitorRow] = strawberry.field(
+        default_factory=list
+    )
+
+
+@strawberry.type
+class PriceElasticityTierRow:
+    tier_key: str
+    label: str
+    visits: int = 0
+    min_price: float | None = None
+    max_price: float | None = None
+    avg_price: float | None = None
+    units_sold: int = 0
+    avg_units_per_demo: float | None = None
+    conversion_pct: float | None = None
+    volume_multiplier: float | None = None
+
+
+@strawberry.type
+class PriceElasticityResult:
+    reference_price: float | None = None
+    reference_source: str = "none"
+    total_priced_visits: int = 0
+    optimal_tier_label: str | None = None
+    promo_vs_premium_multiplier: float | None = None
+    tiers: list[PriceElasticityTierRow] = strawberry.field(default_factory=list)
+
+
+@strawberry.type
+class PosHaloCurvePoint:
+    offset_weeks: int
+    label: str
+    store_weeks: int = 0
+    avg_register_units: float | None = None
+    avg_baseline_units: float | None = None
+    lift_pct: float | None = None
+
+
+@strawberry.type
+class PosHaloCurveResult:
+    matched_stores: int = 0
+    pre_demo_avg_units: float | None = None
+    demo_week_avg_units: float | None = None
+    post_demo_avg_units: float | None = None
+    during_demo_lift_pct: float | None = None
+    post_demo_halo_pct: float | None = None
+    points: list[PosHaloCurvePoint] = strawberry.field(default_factory=list)
+
+
+@strawberry.type
 class ProgramDashboardInsightsResult:
     start_date: str | None = None
     end_date: str | None = None
@@ -936,12 +1691,26 @@ class ProgramDashboardInsightsResult:
     shelf_before_after: list[ShelfBeforeAfterStore] = strawberry.field(
         default_factory=list
     )
+    weekly_units: list[WeeklySalesPoint] = strawberry.field(default_factory=list)
+    shelf_placement_lift: ShelfPlacementLiftResult = strawberry.field(
+        default_factory=ShelfPlacementLiftResult
+    )
+    price_elasticity: PriceElasticityResult = strawberry.field(
+        default_factory=PriceElasticityResult
+    )
+    pos_halo_curve: PosHaloCurveResult = strawberry.field(
+        default_factory=PosHaloCurveResult
+    )
 
 
 def _hydrate_result(data: dict[str, Any]) -> ProgramDashboardInsightsResult:
     msrp = data["msrp_dispersion"]
     quad = data["sku_quadrant"]
     mat = data["store_action_matrix"]
+    spl = data.get("shelf_placement_lift") or {}
+    pel = data.get("price_elasticity") or {}
+    pos = data.get("pos_halo_curve") or {}
+    promo_raw = spl.get("promo_tag") or {}
     return ProgramDashboardInsightsResult(
         start_date=data["start_date"],
         end_date=data["end_date"],
@@ -1009,6 +1778,43 @@ def _hydrate_result(data: dict[str, Any]) -> ProgramDashboardInsightsResult:
             )
             for s in data["shelf_before_after"]
         ],
+        weekly_units=[
+            WeeklySalesPoint(**w) for w in (data.get("weekly_units") or [])
+        ],
+        shelf_placement_lift=ShelfPlacementLiftResult(
+            audited_visits=spl.get("audited_visits", 0),
+            aisle_avg_units=spl.get("aisle_avg_units"),
+            secondary_display_multiplier=spl.get("secondary_display_multiplier"),
+            placements=[
+                ShelfPlacementRow(**p) for p in (spl.get("placements") or [])
+            ],
+            promo_tag=PromoTagLiftSummary(**promo_raw) if promo_raw else PromoTagLiftSummary(),
+            adjacent_competitors=[
+                AdjacentCompetitorRow(**c)
+                for c in (spl.get("adjacent_competitors") or [])
+            ],
+        ),
+        price_elasticity=PriceElasticityResult(
+            reference_price=pel.get("reference_price"),
+            reference_source=pel.get("reference_source", "none"),
+            total_priced_visits=pel.get("total_priced_visits", 0),
+            optimal_tier_label=pel.get("optimal_tier_label"),
+            promo_vs_premium_multiplier=pel.get("promo_vs_premium_multiplier"),
+            tiers=[
+                PriceElasticityTierRow(**t) for t in (pel.get("tiers") or [])
+            ],
+        ),
+        pos_halo_curve=PosHaloCurveResult(
+            matched_stores=pos.get("matched_stores", 0),
+            pre_demo_avg_units=pos.get("pre_demo_avg_units"),
+            demo_week_avg_units=pos.get("demo_week_avg_units"),
+            post_demo_avg_units=pos.get("post_demo_avg_units"),
+            during_demo_lift_pct=pos.get("during_demo_lift_pct"),
+            post_demo_halo_pct=pos.get("post_demo_halo_pct"),
+            points=[
+                PosHaloCurvePoint(**pt) for pt in (pos.get("points") or [])
+            ],
+        ),
     )
 
 
