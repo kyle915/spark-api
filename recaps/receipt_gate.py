@@ -36,6 +36,36 @@ from recaps.spend_amount import (
 logger = logging.getLogger(__name__)
 
 NEEDS_RECEIPT_CODE = "needs_receipt"
+MULTIPLE_RECEIPTS_CODE = "multiple_receipts"
+
+
+def multiple_receipts_blocked_message(count: int) -> str:
+    if count <= 1:
+        return (
+            "One receipt per photo — remove the photo showing multiple receipts "
+            "and upload a separate photo for each receipt."
+        )
+    return (
+        f"One receipt per photo — remove the {count} photos showing multiple "
+        "receipts and upload a separate photo for each receipt."
+    )
+
+
+class RecapMultipleReceipts(ValueError):
+    """One or more attached receipt photos show multiple separate paper receipts.
+
+    The BA's to fix, so callers turn it into a 400 carrying ``blob_names`` and
+    ``message`` (same sentence the page shows)."""
+
+    def __init__(self, blob_names: Iterable[str]):
+        cleaned = [str(b).strip() for b in blob_names if str(b or "").strip()]
+        self.blob_names = list(dict.fromkeys(cleaned))
+        self.count = max(1, len(self.blob_names))
+        super().__init__(multiple_receipts_blocked_message(self.count))
+
+    @property
+    def message(self) -> str:
+        return multiple_receipts_blocked_message(self.count)
 
 
 class RecapNeedsAReceipt(ValueError):

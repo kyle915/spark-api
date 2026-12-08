@@ -666,3 +666,238 @@ class TestCheckinReceiptOcr(AmbassadorsGraphQLTestCase):
         )
         assert submit_res.status_code == 200, submit_res.content
         assert CustomRecap.objects.count() == 1
+
+    def test_gcp_ocr_fallback_flags_dual_receipts_and_blocks_submit(
+        self, monkeypatch, settings
+    ):
+        settings.OPENAI_API_KEY = ""
+        dual_sunoco_text = (
+            "WELCOME TO Sunoco\n"
+            "940 Main St Sacramento Ky 42372\n"
+            "K FAMUS LIME 1 3.49\n"
+            "Subtotal 3.49\n"
+            "Tax 0.21\n"
+            "TOTAL 3.70\n"
+            "Auth #: S24540\n"
+            "Stan: 0317516781\n"
+            "Invoice #: 292112\n"
+            "CUSTOMER COPY\n"
+            "THANK YOU\n"
+            "DR#1 TRAN#1017686 12/4/26 11:43:12 AM\n"
+            "WELCOME TO Sunoco\n"
+            "K FAMUS TROPICAL ICE 3 10.47\n"
+            "K ICE SMALL 1 2.99\n"
+            "Subtotal 13.46\n"
+            "Tax 0.81\n"
+            "TOTAL 14.27\n"
+            "Auth #: S73342\n"
+            "Stan: 0317516775\n"
+            "Invoice #: 292111\n"
+            "CUSTOMER COPY\n"
+            "THANK YOU\n"
+            "DR#1 TRAN#1017685 12/4/26 11:41:32 AM\n"
+        )
+        monkeypatch.setattr(
+            checkin_receipt_ocr,
+            "run_ocr",
+            lambda _b, **_kw: OcrResult(
+                ok=True,
+                text=dual_sunoco_text,
+                store="Sunoco",
+                amount=Decimal("14.27"),
+                purchase_date=date(2026, 10, 16),
+            ),
+        )
+        blob = f"recap_files/checkin/{self.event.uuid}/dual-sunoco.jpg"
+        raw = _jpeg_bytes(77)
+        sha = hashlib.sha256(raw).hexdigest()
+        read_res = self._post(
+            image_b64=base64.b64encode(raw).decode("ascii"),
+            blobName=blob,
+            sha256=sha,
+        )
+        assert read_res.status_code == 200
+        body = read_res.json()
+        kinds = [a["kind"] for a in body["advisories"]]
+        assert "multiple_receipts" in kinds
+
+        # Server-side submit gate refuses the cached multi-receipt blob even if
+        # the client tries to bypass the UI blocker or refreshes the draft.
+        submit_res = self.http.post(
+            reverse(
+                "events.public_checkin_recap",
+                kwargs={"code": self.event.walkup_code},
+            ),
+            data={
+                "session": self.token,
+                "fieldValues": [
+                    {"customFieldId": str(self.spend_field.id), "value": "17.97"},
+                ],
+                "files": [
+                    {
+                        "blobName": blob,
+                        "category": str(self.receipt_cat.id),
+                        "sha256": sha,
+                    }
+                ],
+                "usedCorpoCard": True,
+            },
+            content_type="application/json",
+        )
+        assert submit_res.status_code == 400
+        err = submit_res.json()
+        assert err["error"] == "multiple_receipts"
+        assert err["blockedBlobs"] == [blob]
+        assert CustomRecap.objects.count() == 0
+
+    def test_submit_runs_fast_uncached_check_and_blocks_multiple_receipts(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(checkin_web, "_finalize_recap_offthread", lambda _id: None)
+        blob = f"recap_files/checkin/{self.event.uuid}/skipped-read-dual.jpg"
+        raw = _jpeg_bytes(91)
+        monkeypatch.setattr(
+            checkin_receipt_ocr,
+            "_download_blob_bytes",
+            lambda name: raw if name == blob else None,
+        )
+        calls = self._mock_vision(
+            monkeypatch,
+            {"isReceipt": True, "receiptCount": 2},
+        )
+        submit_res = self.http.post(
+            reverse(
+                "events.public_checkin_recap",
+                kwargs={"code": self.event.walkup_code},
+            ),
+            data={
+                "session": self.token,
+                "fieldValues": [
+                    {"customFieldId": str(self.spend_field.id), "value": "17.97"},
+                ],
+                "files": [{"blobName": blob, "category": str(self.receipt_cat.id)}],
+                "usedCorpoCard": True,
+            },
+            content_type="application/json",
+        )
+        assert submit_res.status_code == 400
+        err = submit_res.json()
+        assert err["error"] == "multiple_receipts"
+        assert err["blockedBlobs"] == [blob]
+        assert len(calls) == 1
+        assert CustomRecap.objects.count() == 0
+
+    def test_submit_allows_single_receipt_and_caches_clean_verdict(self, monkeypatch):
+        monkeypatch.setattr(checkin_web, "_finalize_recap_offthread", lambda _id: None)
+        blob = f"recap_files/checkin/{self.event.uuid}/clean-single.jpg"
+        raw = _jpeg_bytes(112)
+        monkeypatch.setattr(
+            checkin_receipt_ocr,
+            "_download_blob_bytes",
+            lambda name: raw if name == blob else None,
+        )
+        self._mock_vision(
+            monkeypatch,
+            {"isReceipt": True, "receiptCount": 1},
+        )
+        submit_res = self.http.post(
+            reverse(
+                "events.public_checkin_recap",
+                kwargs={"code": self.event.walkup_code},
+            ),
+            data={
+                "session": self.token,
+                "fieldValues": [
+                    {"customFieldId": str(self.spend_field.id), "value": "14.27"},
+                ],
+                "files": [{"blobName": blob, "category": str(self.receipt_cat.id)}],
+                "usedCorpoCard": True,
+            },
+            content_type="application/json",
+        )
+        assert submit_res.status_code == 200, submit_res.content
+        assert (
+            checkin_receipt_ocr.lookup_receipt_count_verdict(
+                event_id=self.event.id, blob_name=blob
+            )
+            == 1
+        )
+
+
+def test_estimate_ocr_receipt_count_heuristics():
+    from ambassadors.checkin_receipt_ocr import estimate_ocr_receipt_count
+    from ambassadors.walkup_draft import clean_walkup_draft
+    from types import SimpleNamespace
+
+    # Single complex grocery receipt (tax lines + savings + tender + thank you) => 1
+    single_complex = (
+        "KROGER #412\n"
+        "BREW DR KOMBUCHA 19.98\n"
+        "SOOPER SAVINGS 2.00\n"
+        "SUBTOTAL 19.98\n"
+        "TOTAL SAVINGS 2.00\n"
+        "STATE TAX 1.20\n"
+        "LOCAL TAX 0.40\n"
+        "TOTAL 21.58\n"
+        "VISA CREDIT 21.58\n"
+        "AUTH # 982112\n"
+        "THANK YOU FOR SHOPPING\n"
+    )
+    assert estimate_ocr_receipt_count(single_complex) == 1
+
+    # Same transaction Merchant + Customer copies (identical total & auth code) => 1
+    merchant_and_customer = (
+        "CUSTOMER COPY\n"
+        "TOTAL 21.58\n"
+        "AUTH #: S24540\n"
+        "INVOICE #: 292112\n"
+        "MERCHANT COPY\n"
+        "TOTAL 21.58\n"
+        "AUTH #: S24540\n"
+        "INVOICE #: 292112\n"
+    )
+    assert estimate_ocr_receipt_count(merchant_and_customer) == 1
+
+    # Merged two-column side-by-side receipts => 2
+    merged_columns = (
+        "WELCOME TO Sunoco   WELCOME TO Sunoco\n"
+        "Subtotal 3.49   Subtotal 13.46\n"
+        "TOTAL 3.70   TOTAL 14.27\n"
+        "THANK YOU   THANK YOU\n"
+    )
+    assert estimate_ocr_receipt_count(merged_columns) == 2
+
+    # Walkup draft preserves sha256 + valid multipleReceiptsCount (2..20) and drops invalid ones
+    fake_event = SimpleNamespace(uuid="evt-uuid-1")
+    valid_sha = "a" * 64
+    cleaned = clean_walkup_draft(
+        {
+            "savedAt": 1234,
+            "values": {},
+            "photos": [
+                {
+                    "id": "p1",
+                    "blobName": "recap_files/checkin/evt-uuid-1/dual.jpg",
+                    "category": "9",
+                    "name": "dual.jpg",
+                    "type": "image/jpeg",
+                    "sha256": valid_sha,
+                    "multipleReceiptsCount": 2,
+                },
+                {
+                    "id": "p2",
+                    "blobName": "recap_files/checkin/evt-uuid-1/ok.jpg",
+                    "category": "9",
+                    "name": "ok.jpg",
+                    "type": "image/jpeg",
+                    "sha256": "not-a-sha",
+                    "multipleReceiptsCount": 1,
+                },
+            ],
+        },
+        event=fake_event,
+    )
+    assert cleaned["photos"][0]["sha256"] == valid_sha
+    assert cleaned["photos"][0]["multipleReceiptsCount"] == 2
+    assert "sha256" not in cleaned["photos"][1]
+    assert "multipleReceiptsCount" not in cleaned["photos"][1]

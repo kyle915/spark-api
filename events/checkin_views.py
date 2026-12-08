@@ -55,7 +55,12 @@ from jobboard.checkin import (
     public_gig,
 )
 from recaps.photo_check import classify_photo
-from recaps.receipt_gate import NEEDS_RECEIPT_CODE, RecapNeedsAReceipt
+from recaps.receipt_gate import (
+    MULTIPLE_RECEIPTS_CODE,
+    NEEDS_RECEIPT_CODE,
+    RecapMultipleReceipts,
+    RecapNeedsAReceipt,
+)
 from recaps.recap_precheck import precheck_recap, public_items, record_submit_checks
 from recaps.shelf_coach import (
     coach_shelf_photo,
@@ -1829,6 +1834,7 @@ def public_checkin_receipt_read(request: HttpRequest, code: str) -> HttpResponse
             event=event,
             ambassador=ambassador,
             client_sha256=str(data.get("sha256") or ""),
+            blob_name=str(data.get("blobName") or data.get("blob_name") or ""),
             store_name=_str_field(data, "storeName"),
             store_number=_str_field(data, "storeNumber"),
         )
@@ -2158,6 +2164,23 @@ def _submit_recap_and_respond(
             exc.amount,
         )
         return _err(exc.message, status=400, code=NEEDS_RECEIPT_CODE)
+    except RecapMultipleReceipts as exc:
+        # One or more attached receipt photos show multiple paper receipts.
+        # Returned as 400 carrying blockedBlobs so the page highlights those
+        # exact tiles and asks the BA to upload one photo per receipt.
+        logger.warning(
+            "checkin recap refused, multiple receipts in one photo, code=%s: %d blob(s)",
+            code,
+            exc.count,
+        )
+        return JsonResponse(
+            {
+                "error": MULTIPLE_RECEIPTS_CODE,
+                "message": exc.message,
+                "blockedBlobs": exc.blob_names,
+            },
+            status=400,
+        )
     except checkin_web.RecapAlreadyApproved:
         # Not a fault and not retryable: staff approved this recap, so the
         # public link may no longer change it.

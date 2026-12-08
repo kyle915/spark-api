@@ -80,15 +80,42 @@ logger = logging.getLogger(__name__)
 
 RECEIPT_UNREADABLE = "Could not read that receipt. Enter the spend amount by hand."
 
-# Bounded well inside the mobile page's 12-second fetch timeout.
-MODEL_DEADLINE_SECONDS = 7.5
-_MODEL_REQUEST_TIMEOUT = 6.5
+# Bounded well inside the mobile page's 12-second fetch timeout (and 9-second
+# submit wait).
+MODEL_DEADLINE_SECONDS = 8.0
+_MODEL_REQUEST_TIMEOUT = 7.0
 _MODEL_MAX_TOKENS = 1200
 _MIN_REMAINING_SECONDS = 0.05
 _MAX_INFLIGHT_READS = 8
 
 MAX_IMAGE_BYTES = 4_000_000
 RESULT_CACHE_SECONDS = 15 * 60
+VERDICT_CACHE_SECONDS = 24 * 60 * 60
+SUBMIT_RECEIPT_CHECK_BUDGET_SECONDS = 5.0
+SUBMIT_RECEIPT_CHECK_MAX_UNCACHED = 4
+_FAST_COUNT_MAX_DIM = 768
+_FAST_COUNT_TIMEOUT = 3.5
+
+_FAST_COUNT_SYSTEM = (
+    "You inspect a photo uploaded as a retail receipt and count how many "
+    "separate physical paper receipts appear in the frame. Two receipts side by "
+    "side or overlapping count as 2 (never 1). One long receipt folded or "
+    "photographed once counts as 1. A banking/card-app screenshot counts as 1. "
+    "If the image is not a receipt at all, set isReceipt to false and receiptCount to 1."
+)
+_FAST_COUNT_USER = (
+    "Is this a receipt photo, and how many separate physical paper receipts are "
+    "visible in the frame? Return JSON with isReceipt and receiptCount."
+)
+_FAST_COUNT_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["isReceipt", "receiptCount"],
+    "properties": {
+        "isReceipt": {"type": "boolean"},
+        "receiptCount": {"type": "integer"},
+    },
+}
 
 _CENT = Decimal("0.01")
 _ZERO = Decimal("0.00")
@@ -214,13 +241,128 @@ def _parse_ocr_items(text: str, tokens: set[str]) -> list[dict]:
     return items
 
 
+_OCR_SUBTOTAL_RE = re.compile(r"\bsub\s*-?\s*total\b", re.IGNORECASE)
+_OCR_GRAND_TOTAL_AMOUNT_RE = re.compile(
+    r"(?<![a-z])(?<!sub\s)(?<!sub-)(?:grand\s+)?total\b"
+    r"(?!\s*(?:savings?|saved?|tax|items?|qty|units?|points?|rewards?|disc(?:ount)?s?|number\s+of))"
+    r"\s*[:#]?\s*\$?\s*(\d{1,5}(?:,\d{3})*[.,]\d{2})",
+    re.IGNORECASE,
+)
+_OCR_PREFIXED_ID_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "auth",
+        re.compile(
+            r"\b(?:auth(?:orization)?|appr(?:oval)?)\s*(?:code|no\.?|num(?:ber)?|id|#|:)\s*#?\s*([0-9A-Za-z]{4,12})\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "tran",
+        re.compile(
+            r"\b(?:tran(?:saction)?|trxn)\s*(?:no\.?|num(?:ber)?|id|#|:)\s*#?\s*([0-9A-Za-z-]{4,24})\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "invoice",
+        re.compile(
+            r"\b(?:invoice|inv|ticket|rcpt|receipt|order|check)\s*(?:no\.?|num(?:ber)?|id|#|:)\s*#?\s*([0-9A-Za-z-]{4,24})\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "stan",
+        re.compile(r"\bstan\s*(?:no\.?|#|:)\s*#?\s*([0-9A-Za-z]{4,16})\b", re.IGNORECASE),
+    ),
+)
+_OCR_BOUNDARY_MARKERS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bwelcome\s+to\b", re.IGNORECASE),
+    re.compile(r"\bthank\s+you\b", re.IGNORECASE),
+    re.compile(r"\bcustomer\s+copy\b", re.IGNORECASE),
+    re.compile(r"\bsale\s+receipt\b", re.IGNORECASE),
+)
+_OCR_TIME_RE = re.compile(r"\b(\d{1,2}:\d{2})(?::\d{2})?\s*(?:am|pm)?\b", re.IGNORECASE)
+
+
+def estimate_ocr_receipt_count(text: str | None) -> int:
+    """Conservative heuristic counting separate paper receipts in plain OCR text.
+
+    Requires corroborated multi-receipt evidence (two independent signals) so
+    a single receipt with multiple tax/savings/tender lines never false-positives.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return 1
+
+    # 1. Distinct printed totals (excluding Subtotal / Total Savings / Total Tax / Total Items).
+    distinct_totals: set[Decimal] = set()
+    for match in _OCR_GRAND_TOTAL_AMOUNT_RE.finditer(raw):
+        amt = parse_total(match.group(1).replace(",", ""))
+        if amt is not None and amt > _ZERO:
+            distinct_totals.add(amt.quantize(_CENT))
+    total_count = len(distinct_totals)
+
+    # 2. Repeated Subtotal markers.
+    subtotal_count = len(_OCR_SUBTOTAL_RE.findall(raw))
+
+    # 3. Same-prefix distinct transaction/invoice/auth/STAN identifiers.
+    max_prefixed_ids = 0
+    for _family, pattern in _OCR_PREFIXED_ID_PATTERNS:
+        vals = {
+            re.sub(r"[^0-9A-Z]", "", m.group(1).upper())
+            for m in pattern.finditer(raw)
+        }
+        vals.discard("")
+        if len(vals) > max_prefixed_ids:
+            max_prefixed_ids = len(vals)
+
+    # 4. Repeated receipt boundary headers/footers (WELCOME TO, THANK YOU, CUSTOMER COPY, SALE RECEIPT).
+    max_boundary = max((len(p.findall(raw)) for p in _OCR_BOUNDARY_MARKERS), default=0)
+
+    # 5. Distinct HH:MM timestamps (e.g. 11:41 AM and 11:43 AM on two sequential tickets).
+    distinct_minutes = {m.group(1) for m in _OCR_TIME_RE.finditer(raw)}
+    time_count = len(distinct_minutes)
+
+    if max_prefixed_ids >= 2 and (
+        total_count >= 2 or subtotal_count >= 2 or max_boundary >= 2 or time_count >= 2
+    ):
+        return max(2, min(max(max_prefixed_ids, total_count, subtotal_count), 10))
+    if subtotal_count >= 2 and total_count >= 2:
+        return max(2, min(max(subtotal_count, total_count), 10))
+    if total_count >= 2 and max_boundary >= 2:
+        return max(2, min(max(total_count, max_boundary), 10))
+    return 1
+
+
 def _reading_from_ocr_fallback(ocr: OcrResult, tokens: set[str]) -> dict | None:
     """Convert :class:`receipts.ocr.OcrResult` into the same dict shape as
     :mod:`recaps.receipt_reader`."""
     if not ocr.ok or not ocr.text.strip():
         return None
+    ocr_receipt_count = estimate_ocr_receipt_count(ocr.text)
     total = parse_total(str(ocr.amount)) if ocr.amount is not None else None
     if total is None:
+        if ocr_receipt_count >= 2:
+            return {
+                "status": "unreadable",
+                "total": None,
+                "merchant": (ocr.store or "").strip()[:120],
+                "store_number": "",
+                "receipt_date": ocr.purchase_date.isoformat() if ocr.purchase_date else "",
+                "address": "",
+                "city": "",
+                "state_code": "",
+                "ticket_number": "",
+                "purchase_time": "",
+                "line_items": [],
+                "subtotal": None,
+                "fees": None,
+                "tax": None,
+                "fingerprint": "",
+                "ticket_key": "",
+                "loose_key": "",
+                "receipt_count": ocr_receipt_count,
+            }
         return None
     merchant = (ocr.store or "").strip()[:120]
     chain_name, chain_num = chain_in_text(merchant)
@@ -268,6 +410,7 @@ def _reading_from_ocr_fallback(ocr: OcrResult, tokens: set[str]) -> dict | None:
         "subtotal": None,
         "fees": None,
         "tax": None,
+        "receipt_count": ocr_receipt_count,
         **keys,
     }
 
@@ -329,12 +472,14 @@ def _ask_vision_or_ocr(
         base = interpret_reading(scrubbed)
         detail = interpret_detail(scrubbed, tokens)
         merged = {**base, **detail}
-        # Even if the total was cut off, merchant/date/ticket can still power advisories.
+        # Even if the total was cut off, merchant/date/ticket or a multi-receipt
+        # detection can still power pre-submit advisories and blockers.
         if (
             merged.get("status") == "read"
             or merged.get("merchant")
             or merged.get("receipt_date")
             or merged.get("ticket_number")
+            or int(merged.get("receipt_count") or 1) >= 2
         ):
             return merged
 
@@ -353,6 +498,262 @@ def _reading_cache_key(
         f"{image_sha256}|{tenant_id or 0}|{tok_part}".encode("utf-8")
     ).hexdigest()
     return f"checkin-receipt-read:{digest}"
+
+
+def _verdict_blob_key(event_id: int | None, blob_name: str) -> str:
+    clean = (blob_name or "").strip()
+    if not event_id or not clean:
+        return ""
+    digest = hashlib.sha256(f"{event_id}|{clean}".encode("utf-8")).hexdigest()
+    return f"checkin-receipt-verdict:blob:{digest}"
+
+
+def _verdict_sha_key(event_id: int | None, sha256: str) -> str:
+    clean = normalize_content_sha256(sha256)
+    if not event_id or not clean:
+        return ""
+    return f"checkin-receipt-verdict:sha:{event_id}:{clean}"
+
+
+def _scoped_checkin_blob(event, blob_name: str | None) -> str:
+    clean = (blob_name or "").strip()
+    event_uuid = getattr(event, "uuid", None)
+    if not clean or not event_uuid:
+        return ""
+    prefix = f"recap_files/checkin/{event_uuid}/"
+    return clean if clean.startswith(prefix) else ""
+
+
+def record_receipt_count_verdict(
+    *,
+    event_id: int | None,
+    blob_name: str = "",
+    sha256: str = "",
+    receipt_count: int = 1,
+) -> None:
+    """Persist a 24-hour receipt-count verdict keyed by both blobName and SHA-256
+    so draft reloads, rapid submits, and server-side submit validation stay in sync."""
+    if not event_id:
+        return
+    try:
+        count = max(1, min(int(receipt_count), 20))
+    except (TypeError, ValueError):
+        return
+    for key in (
+        _verdict_blob_key(event_id, blob_name),
+        _verdict_sha_key(event_id, sha256),
+    ):
+        if not key:
+            continue
+        try:
+            cache.set(key, count, timeout=VERDICT_CACHE_SECONDS)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def lookup_receipt_count_verdict(
+    *,
+    event_id: int | None,
+    blob_name: str = "",
+    sha256: str = "",
+) -> int | None:
+    """Return cached receipt count (>= 1) for this photo if known, else None.
+    When both blobName and SHA-256 are cached, the higher count wins so a
+    multi-receipt flag can never be shadowed."""
+    if not event_id:
+        return None
+    found: int | None = None
+    for key in (
+        _verdict_blob_key(event_id, blob_name),
+        _verdict_sha_key(event_id, sha256),
+    ):
+        if not key:
+            continue
+        try:
+            val = cache.get(key)
+        except Exception:  # noqa: BLE001
+            val = None
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
+            found = val if found is None else max(found, val)
+    return found
+
+
+def _download_blob_bytes(blob_name: str) -> bytes | None:
+    """Download uploaded check-in photo bytes from GCS, failing open to None."""
+    if not blob_name or not getattr(settings, "GS_BUCKET_NAME", ""):
+        return None
+    try:
+        from utils.gcs import download_blob_bytes
+
+        return download_blob_bytes(blob_name)
+    except Exception:  # noqa: BLE001
+        logger.debug("checkin submit receipt download skipped blob=%s", blob_name, exc_info=True)
+        return None
+
+
+def _detect_image_content_type(image_bytes: bytes, blob_name: str = "") -> str:
+    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if image_bytes.startswith(b"RIFF") and image_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    low = (blob_name or "").lower()
+    if low.endswith(".png"):
+        return "image/png"
+    if low.endswith(".webp"):
+        return "image/webp"
+    return "image/jpeg"
+
+
+def check_receipt_image_count(
+    image_bytes: bytes,
+    *,
+    content_type: str = "image/jpeg",
+    deadline: float,
+) -> int | None:
+    """Fast low-detail receipt count check for uncached receipt blobs on submit.
+
+    Returns an integer count (>= 1) when determinable, or None on timeout/outage
+    so legitimate submissions fail open instead of stranding a BA.
+    """
+    if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES * 3:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= _MIN_REMAINING_SECONDS:
+        return None
+    prepared = downscale_image_bytes(image_bytes, max_dim=_FAST_COUNT_MAX_DIM) or image_bytes
+    effective_ct = "image/jpeg" if prepared is not image_bytes else content_type
+    parsed = None
+    try:
+        parsed = generate_vision_json(
+            _FAST_COUNT_SYSTEM,
+            _FAST_COUNT_USER,
+            image_bytes=prepared,
+            content_type=effective_ct,
+            schema=_FAST_COUNT_SCHEMA,
+            max_tokens=80,
+            small=True,
+            detail="low",
+            reasoning_effort="low",
+            timeout=min(_FAST_COUNT_TIMEOUT, remaining),
+            deadline=deadline,
+        )
+    except AiUnavailable:
+        parsed = None
+    except Exception:  # noqa: BLE001
+        logger.info("fast receipt count vision failed; trying OCR heuristic", exc_info=True)
+        parsed = None
+
+    if isinstance(parsed, dict):
+        if parsed.get("isReceipt") is False:
+            return 1
+        raw = parsed.get("receiptCount")
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return max(1, min(raw, 20))
+        try:
+            return max(1, min(int(raw), 20))
+        except (TypeError, ValueError):
+            pass
+
+    remaining = deadline - time.monotonic()
+    if remaining <= _MIN_REMAINING_SECONDS:
+        return None
+    ocr = _run_ocr_with_timeout(prepared, timeout=remaining)
+    if ocr.ok and ocr.text.strip():
+        return estimate_ocr_receipt_count(ocr.text)
+    return None
+
+
+def find_multiple_receipt_blobs(
+    *,
+    event,
+    file_entries: list[dict],
+    budget_seconds: float = SUBMIT_RECEIPT_CHECK_BUDGET_SECONDS,
+    max_uncached: int = SUBMIT_RECEIPT_CHECK_MAX_UNCACHED,
+) -> list[str]:
+    """Server-side guard for ``public_checkin_recap``.
+
+    1. Checks the 24h verdict cache (blobName + SHA-256) for EVERY attached file
+       in O(1) — catches flagged photos even after refresh, offline queue, or
+       bucket moves with zero added latency.
+    2. For uncached receipt-bucket photos (e.g. BA tapped Submit before
+       ``/receipt-read`` finished, or bypassed it), downloads the blob from GCS
+       and runs :func:`check_receipt_image_count` within ``budget_seconds``.
+       Fails open if GCS/AI/OCR are unreachable.
+    """
+    event_id = getattr(event, "id", None)
+    if not event_id or not file_entries:
+        return []
+
+    blocked: list[str] = []
+    uncached_receipts: list[dict] = []
+    seen_blobs: set[str] = set()
+
+    for entry in file_entries:
+        blob_name = str(entry.get("blob_name") or "").strip()
+        if not blob_name or blob_name in seen_blobs:
+            continue
+        seen_blobs.add(blob_name)
+        sha = normalize_content_sha256(entry.get("sha256") or "")
+        verdict = lookup_receipt_count_verdict(
+            event_id=event_id, blob_name=blob_name, sha256=sha
+        )
+        if verdict is not None:
+            if verdict >= 2:
+                blocked.append(blob_name)
+            continue
+        if entry.get("is_receipt"):
+            uncached_receipts.append({"blob_name": blob_name, "sha256": sha})
+
+    if not uncached_receipts:
+        return blocked
+
+    deadline = time.monotonic() + max(0.1, float(budget_seconds))
+    for entry in uncached_receipts[: max(0, int(max_uncached))]:
+        if time.monotonic() >= deadline - _MIN_REMAINING_SECONDS:
+            break
+        blob_name = entry["blob_name"]
+        client_sha = entry["sha256"]
+        raw = _download_blob_bytes(blob_name)
+        if not raw:
+            continue
+        blob_sha = hashlib.sha256(raw).hexdigest()
+        # Re-check cache against true downloaded bytes SHA (catches a prior
+        # /receipt-read that ran before blobName was sent).
+        verdict = lookup_receipt_count_verdict(
+            event_id=event_id, blob_name=blob_name, sha256=blob_sha
+        )
+        if verdict is None:
+            verdict = check_receipt_image_count(
+                raw,
+                content_type=_detect_image_content_type(raw, blob_name),
+                deadline=deadline,
+            )
+            if verdict is not None:
+                record_receipt_count_verdict(
+                    event_id=event_id,
+                    blob_name=blob_name,
+                    sha256=blob_sha,
+                    receipt_count=verdict,
+                )
+                if client_sha and client_sha != blob_sha:
+                    record_receipt_count_verdict(
+                        event_id=event_id,
+                        blob_name=blob_name,
+                        sha256=client_sha,
+                        receipt_count=verdict,
+                    )
+        else:
+            # Bind the blobName key too so future retries hit immediately.
+            record_receipt_count_verdict(
+                event_id=event_id,
+                blob_name=blob_name,
+                sha256=blob_sha,
+                receipt_count=verdict,
+            )
+        if verdict is not None and verdict >= 2:
+            blocked.append(blob_name)
+
+    return blocked
 
 
 def _extract_reading(
@@ -833,6 +1234,7 @@ def read_checkin_receipt(
     event,
     ambassador=None,
     client_sha256: str = "",
+    blob_name: str = "",
     store_name: str = "",
     store_number: str = "",
 ) -> dict:
@@ -843,6 +1245,8 @@ def read_checkin_receipt(
     """
     try:
         clean_client_sha = normalize_content_sha256(client_sha256)
+        scoped_blob = _scoped_checkin_blob(event, blob_name)
+        event_id = getattr(event, "id", None)
         if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
             dup = (
                 check_duplicate_receipt(
@@ -877,9 +1281,29 @@ def read_checkin_receipt(
             advisories.append(dup)
 
         if not isinstance(reading, dict) or reading.get("status") == "not_a_receipt":
+            if isinstance(reading, dict) and reading.get("status") == "not_a_receipt":
+                for sha in digests or {""}:
+                    record_receipt_count_verdict(
+                        event_id=event_id,
+                        blob_name=scoped_blob,
+                        sha256=sha,
+                        receipt_count=1,
+                    )
             return _unreadable_payload(advisories=advisories, sha256=image_sha)
 
         multi_adv = check_multiple_receipts(reading)
+        try:
+            verdict_count = max(1, int(reading.get("receipt_count") or 1))
+        except (TypeError, ValueError):
+            verdict_count = 1
+        if reading.get("status") == "read" or verdict_count >= 2:
+            for sha in digests or {""}:
+                record_receipt_count_verdict(
+                    event_id=event_id,
+                    blob_name=scoped_blob,
+                    sha256=sha,
+                    receipt_count=verdict_count,
+                )
         if multi_adv is not None:
             advisories.append(multi_adv)
 

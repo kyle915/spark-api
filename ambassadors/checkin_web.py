@@ -1828,11 +1828,86 @@ def submit_checkin_recap(
     # Spend with no receipt is refused only when this page actually offered a
     # receipt bucket to put the photo in. Without one every photo lands in the
     # generic pile and the BA could never satisfy the rule.
-    from recaps.receipt_gate import is_receipt_category
+    from ambassadors.checkin_receipt_ocr import find_multiple_receipt_blobs
+    from recaps.receipt_gate import RecapMultipleReceipts, is_receipt_category
 
+    bucket_names_by_id = {
+        str(b["id"]): str(b.get("name") or "") for b in offered_buckets
+    }
     offers_receipt_bucket = any(
-        is_receipt_category(b.get("name")) for b in offered_buckets
+        is_receipt_category(name) for name in bucket_names_by_id.values()
     )
+
+    # Server-side one-receipt-per-photo gate (runs BEFORE opening the DB
+    # transaction so any fallback GCS/vision check never holds a DB lock).
+    # Pass 1 checks the 24h verdict cache for every attached blob/SHA; Pass 2
+    # runs a fast bounded check on uncached receipt-bucket photos (fail-open on
+    # GCS/AI outages).
+    submit_check_entries: list[dict] = []
+    for file_input in files or []:
+        if not isinstance(file_input, dict):
+            continue
+        raw = (
+            file_input.get("blobName")
+            or file_input.get("blob_name")
+            or file_input.get("file")
+        )
+        blob_name = extract_blob_name_from_url(raw)
+        if not blob_name or not blob_name.startswith(expected_blob_prefix):
+            continue
+        raw_cat = str(
+            file_input.get("category") or file_input.get("categoryId") or ""
+        ).strip()
+        is_receipt = bool(
+            raw_cat
+            and raw_cat in bucket_names_by_id
+            and is_receipt_category(bucket_names_by_id[raw_cat])
+        )
+        submit_check_entries.append(
+            {
+                "blob_name": blob_name,
+                "sha256": str(
+                    file_input.get("sha256") or file_input.get("contentSha256") or ""
+                ),
+                "is_receipt": is_receipt,
+            }
+        )
+    if isinstance(co_brands, list):
+        for cb in co_brands:
+            if not isinstance(cb, dict):
+                continue
+            for cb_file in cb.get("files") or []:
+                if not isinstance(cb_file, dict):
+                    continue
+                raw = (
+                    cb_file.get("blobName")
+                    or cb_file.get("blob_name")
+                    or cb_file.get("file")
+                )
+                blob_name = extract_blob_name_from_url(raw)
+                if not blob_name or not blob_name.startswith(expected_blob_prefix):
+                    continue
+                raw_cat = str(
+                    cb_file.get("category") or cb_file.get("categoryId") or ""
+                ).strip()
+                submit_check_entries.append(
+                    {
+                        "blob_name": blob_name,
+                        "sha256": str(
+                            cb_file.get("sha256") or cb_file.get("contentSha256") or ""
+                        ),
+                        "is_receipt": is_receipt_category(
+                            bucket_names_by_id.get(raw_cat, raw_cat)
+                        ),
+                    }
+                )
+    if submit_check_entries:
+        blocked_receipt_blobs = find_multiple_receipt_blobs(
+            event=event,
+            file_entries=submit_check_entries,
+        )
+        if blocked_receipt_blobs:
+            raise RecapMultipleReceipts(blocked_receipt_blobs)
 
     with transaction.atomic():
         # Default is idempotent: a returning/edited check-in updates its

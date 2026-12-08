@@ -91,15 +91,24 @@ def _photos(raw, *, event) -> list[dict] | None:
         if not isinstance(blob, str) or not blob.startswith(prefix):
             blob = None
         category = photo.get("category")
-        out.append(
-            {
-                "id": photo_id,
-                "blobName": blob,
-                "category": category if isinstance(category, str) else None,
-                "name": _clip(photo.get("name"), 200),
-                "type": _clip(photo.get("type"), 80),
-            }
-        )
+        row: dict = {
+            "id": photo_id,
+            "blobName": blob,
+            "category": category if isinstance(category, str) else None,
+            "name": _clip(photo.get("name"), 200),
+            "type": _clip(photo.get("type"), 80),
+        }
+        raw_sha = photo.get("sha256")
+        if (
+            isinstance(raw_sha, str)
+            and len(raw_sha) == 64
+            and all(ch in "0123456789abcdef" for ch in raw_sha.lower())
+        ):
+            row["sha256"] = raw_sha.lower()
+        raw_multi = photo.get("multipleReceiptsCount")
+        if isinstance(raw_multi, int) and not isinstance(raw_multi, bool) and 2 <= raw_multi <= 20:
+            row["multipleReceiptsCount"] = raw_multi
+        out.append(row)
     return out
 
 

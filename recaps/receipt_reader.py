@@ -48,7 +48,9 @@ from utils.ai_text import AiUnavailable, generate_vision_json
 
 logger = logging.getLogger(__name__)
 
-RECEIPT_CATEGORY_RE = re.compile(r"receipt|product\s*spend|expense", re.IGNORECASE)
+RECEIPT_CATEGORY_RE = re.compile(
+    r"receipt|product\s*spend|expense|reimburs", re.IGNORECASE
+)
 _IMAGE_RE = re.compile(r"\.(jpe?g|png|webp|gif|heic|heif)$", re.IGNORECASE)
 
 # Bumped when the reader starts capturing more. Rows written by an older
