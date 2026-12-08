@@ -1837,6 +1837,38 @@ def submit_checkin_recap(
     offers_receipt_bucket = any(
         is_receipt_category(name) for name in bucket_names_by_id.values()
     )
+    # Also resolve tenant FileRecapCategory names for any numeric category IDs
+    # sent on attached files (e.g. tenants without explicit checkin_photo_buckets
+    # or legacy receipt categories like "Product Spend").
+    extra_cat_ids: set[int] = set()
+    for file_input in files or []:
+        if not isinstance(file_input, dict):
+            continue
+        rc = str(
+            file_input.get("category") or file_input.get("categoryId") or ""
+        ).strip()
+        if rc.isdigit() and rc not in bucket_names_by_id:
+            extra_cat_ids.add(int(rc))
+    if isinstance(co_brands, list):
+        for cb in co_brands:
+            if not isinstance(cb, dict):
+                continue
+            for cb_file in cb.get("files") or []:
+                if not isinstance(cb_file, dict):
+                    continue
+                rc = str(
+                    cb_file.get("category") or cb_file.get("categoryId") or ""
+                ).strip()
+                if rc.isdigit() and rc not in bucket_names_by_id:
+                    extra_cat_ids.add(int(rc))
+    receipt_cat_names_by_id = dict(bucket_names_by_id)
+    if extra_cat_ids and getattr(event, "tenant_id", None):
+        from recaps.models import FileRecapCategory
+
+        for cid, cname in FileRecapCategory.objects.filter(
+            tenant_id=event.tenant_id, id__in=extra_cat_ids
+        ).values_list("id", "name"):
+            receipt_cat_names_by_id[str(cid)] = str(cname or "")
 
     # Server-side one-receipt-per-photo gate (runs BEFORE opening the DB
     # transaction so any fallback GCS/vision check never holds a DB lock).
@@ -1860,8 +1892,9 @@ def submit_checkin_recap(
         ).strip()
         is_receipt = bool(
             raw_cat
-            and raw_cat in bucket_names_by_id
-            and is_receipt_category(bucket_names_by_id[raw_cat])
+            and is_receipt_category(
+                receipt_cat_names_by_id.get(raw_cat, raw_cat)
+            )
         )
         submit_check_entries.append(
             {
@@ -1897,7 +1930,7 @@ def submit_checkin_recap(
                             cb_file.get("sha256") or cb_file.get("contentSha256") or ""
                         ),
                         "is_receipt": is_receipt_category(
-                            bucket_names_by_id.get(raw_cat, raw_cat)
+                            receipt_cat_names_by_id.get(raw_cat, raw_cat)
                         ),
                     }
                 )
