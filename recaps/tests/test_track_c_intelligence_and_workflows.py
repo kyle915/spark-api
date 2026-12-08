@@ -31,7 +31,7 @@ from events.distributor_scope import (
     recap_distributor_q,
     user_distributor_ids,
 )
-from events.models import Distributor, Event, Request, UserDistributor
+from events.models import Distributor, Event, Request, RequestType, UserDistributor
 from inventory.models import StorageStockItem
 from pilot.actions import eligible_stores_for_insight
 from pilot.models import CanonicalVisit
@@ -275,8 +275,9 @@ def test_bi_exports_include_cohorts_and_inventory_datasets():
     assert "inventory" in BRAND_ONLY_DATASETS
     assert len(DATASET_SPECS) == 8
 
+    admin_role, _ = Role.objects.get_or_create(slug="spark-admin", defaults={"name": "Admin"})
     admin_user = User.objects.create_user(
-        username="bi_owner_c3", email="bi@igniteproductions.co", password="pw", is_staff=True
+        username="bi_owner_c3", email="bi@igniteproductions.co", password="pw", role=admin_role, is_staff=True
     )
     tenant = Tenant.objects.create(
         name="TrackC Brand", slug="trackc-brand", created_by=admin_user
@@ -366,8 +367,14 @@ def test_reschedule_event_and_request_preserve_hours_when_omitted():
     assert outcome.new_start.date() == target_day
     assert outcome.new_end > outcome.new_start
 
+    req_type = RequestType.objects.create(
+        name="Retail Demo",
+        tenant=tenant,
+        created_by=admin_user,
+    )
     req = Request.objects.create(
         tenant=tenant,
+        request_type=req_type,
         date=start_dt,
         start_time=start_dt,
         end_time=end_dt,

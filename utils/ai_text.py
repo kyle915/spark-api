@@ -506,7 +506,7 @@ def generate_summary(
         tier = _resolve_service_tier(service_tier, model_name)
         if tier:
             payload["service_tier"] = tier
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         body = _post_json_with_tier(
             OPENAI_CHAT_COMPLETIONS_URL,
             payload,
@@ -518,7 +518,7 @@ def generate_summary(
             model_name,
             _extract_usage_details(body),
             service_tier=tier,
-            latency_ms=int((time.monotonic() - t0) * 1000),
+            latency_ms=int((time.perf_counter() - t0) * 1000),
         )
         return _extract_message_text(body)
 
@@ -631,7 +631,7 @@ def generate_structured_answer(
         tier = _resolve_service_tier(service_tier, model_name)
         if tier:
             payload["service_tier"] = tier
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         body = _post_json_with_tier(
             OPENAI_CHAT_COMPLETIONS_URL,
             payload,
@@ -643,7 +643,7 @@ def generate_structured_answer(
             model_name,
             _extract_usage_details(body),
             service_tier=tier,
-            latency_ms=int((time.monotonic() - t0) * 1000),
+            latency_ms=int((time.perf_counter() - t0) * 1000),
         )
         content = _extract_message_text(body)
         parsed = json.loads(content)  # JSONDecodeError handled below
@@ -759,7 +759,7 @@ def generate_json(
         tier = _resolve_service_tier(service_tier, model_name)
         if tier:
             payload["service_tier"] = tier
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         body = _post_json_with_tier(
             OPENAI_CHAT_COMPLETIONS_URL,
             payload,
@@ -771,7 +771,7 @@ def generate_json(
             model_name,
             _extract_usage_details(body),
             service_tier=tier,
-            latency_ms=int((time.monotonic() - t0) * 1000),
+            latency_ms=int((time.perf_counter() - t0) * 1000),
         )
         content = _extract_message_text(body)
         parsed = json.loads(content)  # JSONDecodeError caught below
@@ -895,7 +895,7 @@ def generate_vision_json(
         tier = _resolve_service_tier(service_tier, model_name)
         if tier:
             payload["service_tier"] = tier
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         body = _post_json_with_tier(
             OPENAI_CHAT_COMPLETIONS_URL,
             payload,
@@ -908,7 +908,7 @@ def generate_vision_json(
             model_name,
             details,
             service_tier=tier,
-            latency_ms=int((time.monotonic() - t0) * 1000),
+            latency_ms=int((time.perf_counter() - t0) * 1000),
         )
         if meta is not None:
             usage = body.get("usage") if isinstance(body, dict) else None
@@ -1469,7 +1469,7 @@ def generate_web_search_json(
         tier = _resolve_service_tier(service_tier, model_name)
         if tier:
             payload["service_tier"] = tier
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         body = _post_json_with_tier(
             OPENAI_RESPONSES_URL,
             payload,
@@ -1481,7 +1481,7 @@ def generate_web_search_json(
             model_name,
             _extract_usage_details(body),
             service_tier=tier,
-            latency_ms=int((time.monotonic() - t0) * 1000),
+            latency_ms=int((time.perf_counter() - t0) * 1000),
         )
         output_text, _calls, citations = _extract_responses_output(body)
         if not output_text:
@@ -2115,7 +2115,7 @@ def embed_texts(
     }
     if dimensions is not None and chosen_model.lower().startswith("text-embedding-3-"):
         payload["dimensions"] = max(64, min(3072, int(dimensions)))
-    t0 = time.monotonic()
+    t0 = time.perf_counter()
     body = _post_json(
         OPENAI_EMBEDDINGS_URL,
         payload,
@@ -2126,7 +2126,7 @@ def embed_texts(
         "embeddings",
         chosen_model,
         _extract_usage_details(body),
-        latency_ms=int((time.monotonic() - t0) * 1000),
+        latency_ms=int((time.perf_counter() - t0) * 1000),
     )
     if not isinstance(body, dict):
         raise AiUnavailable("AI embeddings service returned an unexpected response.")
@@ -2238,7 +2238,7 @@ def generate_responses_json(
         tier = _resolve_service_tier(service_tier, model_name)
         if tier:
             payload["service_tier"] = tier
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         body = _post_json_with_tier(
             OPENAI_RESPONSES_URL, payload, headers, timeout=timeout
         )
@@ -2247,7 +2247,7 @@ def generate_responses_json(
             model_name,
             _extract_usage_details(body),
             service_tier=tier,
-            latency_ms=int((time.monotonic() - t0) * 1000),
+            latency_ms=int((time.perf_counter() - t0) * 1000),
         )
         output_text, _calls, _cites = _extract_responses_output(body)
         if not output_text:
@@ -2330,7 +2330,7 @@ def generate_multi_vision_json(
         tier = _resolve_service_tier(service_tier, model_name)
         if tier:
             payload["service_tier"] = tier
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         body = _post_json_with_tier(
             OPENAI_RESPONSES_URL, payload, headers, timeout=timeout
         )
@@ -2339,7 +2339,7 @@ def generate_multi_vision_json(
             model_name,
             _extract_usage_details(body),
             service_tier=tier,
-            latency_ms=int((time.monotonic() - t0) * 1000),
+            latency_ms=int((time.perf_counter() - t0) * 1000),
         )
         output_text, _calls, _cites = _extract_responses_output(body)
         if not output_text:
@@ -2432,7 +2432,7 @@ def generate_document_json(
         tier = _resolve_service_tier(service_tier, model_name)
         if tier:
             payload["service_tier"] = tier
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         body = _post_json_with_tier(
             OPENAI_RESPONSES_URL, payload, headers, timeout=timeout
         )
@@ -2441,7 +2441,7 @@ def generate_document_json(
             model_name,
             _extract_usage_details(body),
             service_tier=tier,
-            latency_ms=int((time.monotonic() - t0) * 1000),
+            latency_ms=int((time.perf_counter() - t0) * 1000),
         )
         output_text, _calls, _cites = _extract_responses_output(body)
         if not output_text:
@@ -2513,7 +2513,7 @@ def extract_pdf_text_responses(
         tier = _resolve_service_tier(service_tier, model_name)
         if tier:
             payload["service_tier"] = tier
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         body = _post_json_with_tier(
             OPENAI_RESPONSES_URL, payload, headers, timeout=timeout
         )
@@ -2522,7 +2522,7 @@ def extract_pdf_text_responses(
             model_name,
             _extract_usage_details(body),
             service_tier=tier,
-            latency_ms=int((time.monotonic() - t0) * 1000),
+            latency_ms=int((time.perf_counter() - t0) * 1000),
         )
         text, _calls, _cites = _extract_responses_output(body)
         return text.strip()
@@ -2569,18 +2569,22 @@ def moderate_content(
 
     try:
         headers = _auth_headers()
-        t0 = time.monotonic()
-        body = _post_json(
+        t0 = time.perf_counter()
+        session = _http_session()
+        resp = session.post(
             OPENAI_MODERATIONS_URL,
-            {"model": DEFAULT_MODERATION_MODEL, "input": inputs},
-            headers,
+            json={"model": DEFAULT_MODERATION_MODEL, "input": inputs},
+            headers=headers,
             timeout=timeout,
         )
+        if resp.status_code >= 400:
+            return unscreened
+        body = resp.json()
         _log_usage(
             "moderation",
             DEFAULT_MODERATION_MODEL,
             {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "reasoning_tokens": 0},
-            latency_ms=int((time.monotonic() - t0) * 1000),
+            latency_ms=int((time.perf_counter() - t0) * 1000),
         )
         results = body.get("results") if isinstance(body, dict) else None
         if not isinstance(results, list) or not results:
@@ -2736,7 +2740,7 @@ def generate_speech_audio(
         payload["instructions"] = " ".join(instructions.split())[:500]
 
     session = _http_session()
-    t0 = time.monotonic()
+    t0 = time.perf_counter()
     try:
         resp = session.post(
             OPENAI_AUDIO_SPEECH_URL,
@@ -2780,7 +2784,7 @@ def generate_speech_audio(
             "cached_tokens": 0,
             "reasoning_tokens": 0,
         },
-        latency_ms=int((time.monotonic() - t0) * 1000),
+        latency_ms=int((time.perf_counter() - t0) * 1000),
     )
     return audio_bytes
 
@@ -2824,7 +2828,7 @@ def create_realtime_client_secret(
     if tools:
         session_cfg["tools"] = tools
 
-    t0 = time.monotonic()
+    t0 = time.perf_counter()
     body = _post_json(
         OPENAI_REALTIME_CLIENT_SECRETS_URL,
         {"session": session_cfg},
@@ -2835,7 +2839,7 @@ def create_realtime_client_secret(
         "realtime_token",
         chosen_model,
         {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "reasoning_tokens": 0},
-        latency_ms=int((time.monotonic() - t0) * 1000),
+        latency_ms=int((time.perf_counter() - t0) * 1000),
     )
     secret_val = str(
         body.get("value")

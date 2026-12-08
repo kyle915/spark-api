@@ -401,23 +401,26 @@ def _semantic_photo_rank(
             missing_indices.append(idx)
             missing_texts.append(desc)
 
-    with ai_telemetry_context(feature="photo_library_semantic_512"):
-        q_vecs, _q_model = embed_texts([text_query], dimensions=512, timeout=10.0)
-        if not q_vecs or not q_vecs[0]:
-            return None
-        q_vec = q_vecs[0]
-        if missing_texts:
-            new_vecs, _d_model = embed_texts(missing_texts[:80], dimensions=512, timeout=15.0)
-            if new_vecs and len(new_vecs) == len(missing_texts[:80]):
-                to_store = {}
-                for i, vec in zip(missing_indices[:80], new_vecs):
-                    ckey = doc_texts[i][2]
-                    cached_vecs[ckey] = vec
-                    to_store[ckey] = vec
-                try:
-                    cache.set_many(to_store, timeout=14 * 86400)
-                except Exception:  # noqa: BLE001
-                    pass
+    try:
+        with ai_telemetry_context(feature="photo_library_semantic_512"):
+            q_vecs, _q_model = embed_texts([text_query], dimensions=512, timeout=10.0)
+            if not q_vecs or not q_vecs[0]:
+                return None
+            q_vec = q_vecs[0]
+            if missing_texts:
+                new_vecs, _d_model = embed_texts(missing_texts[:80], dimensions=512, timeout=15.0)
+                if new_vecs and len(new_vecs) == len(missing_texts[:80]):
+                    to_store = {}
+                    for i, vec in zip(missing_indices[:80], new_vecs):
+                        ckey = doc_texts[i][2]
+                        cached_vecs[ckey] = vec
+                        to_store[ckey] = vec
+                    try:
+                        cache.set_many(to_store, timeout=14 * 86400)
+                    except Exception:  # noqa: BLE001
+                        pass
+    except Exception:  # noqa: BLE001 — fail open to FTS results
+        return None
 
     scored: list[tuple[float, object]] = []
     for f, _desc, ckey in doc_texts:
@@ -470,8 +473,8 @@ def search_photos(
     qs, query = narrow(base, filters)
     total = qs.count()
 
-    # Semantic 512-dim search when explicitly toggled OR as zero/sparse-hit fallback on free text
-    if filters.text and (filters.semantic or total < 6):
+    # Semantic 512-dim search when explicitly toggled OR as zero-hit fallback on free text
+    if filters.text and (filters.semantic or total == 0):
         no_text_qs, _ = narrow(base, replace(filters, text=""))
         sem = _semantic_photo_rank(
             no_text_qs,
