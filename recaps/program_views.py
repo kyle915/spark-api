@@ -141,16 +141,20 @@ def public_program_inquiry_view(request: HttpRequest, token: str) -> JsonRespons
     try:
         from brand_insights.pitch_decks import record_public_buyer_inquiry
 
-        record_public_buyer_inquiry(
-            tenant=tenant,
-            source_kind="program",
-            token=token,
-            deck=None,
-            **parsed,
+        persisted = bool(
+            record_public_buyer_inquiry(
+                tenant=tenant,
+                source_kind="program",
+                token=token,
+                deck=None,
+                **parsed,
+            )
         )
-        persisted = True
     except Exception:  # noqa: BLE001
-        logger.exception("program buyer inquiry audit persist failed tenant=%s", tenant.id)
+        logger.exception(
+            "program buyer inquiry audit persist failed tenant=%s",
+            getattr(tenant, "pk", getattr(tenant, "id", None)),
+        )
 
     sent = send_public_buyer_inquiry(
         brand_name=tenant.name or "Spark Brand",

@@ -306,16 +306,19 @@ def public_pitch_inquiry_view(request: HttpRequest, token: str) -> JsonResponse:
         try:
             from brand_insights.pitch_decks import record_public_buyer_inquiry
 
-            record_public_buyer_inquiry(
-                tenant=tenant,
-                source_kind="pitch",
-                token=token,
-                deck=deck,
-                **parsed,
+            persisted = bool(
+                record_public_buyer_inquiry(
+                    tenant=tenant,
+                    source_kind="pitch",
+                    token=token,
+                    deck=deck,
+                    **parsed,
+                )
             )
-            persisted = True
         except Exception:  # noqa: BLE001
-            logger.exception("buyer inquiry audit persist failed deck=%s", deck.pk)
+            logger.exception(
+                "buyer inquiry audit persist failed deck=%s", getattr(deck, "pk", None)
+            )
 
     sent = send_public_buyer_inquiry(
         brand_name=brand_name,

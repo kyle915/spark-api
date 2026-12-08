@@ -19,6 +19,7 @@ Security invariants:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import secrets
 from datetime import date, timedelta
@@ -105,12 +106,15 @@ def sanitize_slide_config(raw: Any) -> dict[str, Any]:
             ck = _canonical_slide_key(k)
             if ck in VALID_SLIDE_KEYS and ck not in enabled:
                 enabled.append(ck)
-        # Auto-enable newly introduced slides (e.g. merchandising_lift) on older
-        # saved slideConfigs whose slideOrder predated that slide key.
-        if known_in_saved_order:
-            for k in DEFAULT_SLIDE_KEYS:
-                if k not in known_in_saved_order and k not in enabled:
-                    enabled.append(k)
+        # Auto-enable newly introduced slides (e.g. merchandising_lift) only on
+        # full legacy 9-slide saved configs whose slideOrder predated that slide key.
+        legacy_pre_merch_keys = VALID_SLIDE_KEYS - {"merchandising_lift"}
+        if (
+            known_in_saved_order >= legacy_pre_merch_keys
+            and "merchandising_lift" not in known_in_saved_order
+            and "merchandising_lift" not in enabled
+        ):
+            enabled.append("merchandising_lift")
     else:
         enabled = list(DEFAULT_SLIDE_KEYS)
     if isinstance(raw_order, list) and raw_order:
@@ -1275,11 +1279,14 @@ def refresh_pitch_merchandising_lift(
 ) -> dict[str, Any]:
     """Return fresh merchandising lift + non-expired Before/After photo URLs for
     `/pitch/:token` reads (cached 10m per deck scope)."""
+    scope_digest = hashlib.sha256(
+        f"{(deck.retailer_filter or '').strip().lower()}|{(deck.market_filter or '').strip().lower()}".encode(
+            "utf-8"
+        )
+    ).hexdigest()[:16]
     cache_key = (
         f"pitch_merch_lift:v1:{deck.tenant_id}:"
-        f"{deck.period_start.isoformat()}:{deck.period_end.isoformat()}:"
-        f"{(deck.retailer_filter or '').strip().lower()}:"
-        f"{(deck.market_filter or '').strip().lower()}"
+        f"{deck.period_start.isoformat()}:{deck.period_end.isoformat()}:{scope_digest}"
     )
     try:
         from django.core.cache import cache
@@ -1332,6 +1339,9 @@ def record_public_buyer_inquiry(
 ) -> Any:
     """Persist a public buyer inquiry in WorkspaceAuditLog(category='buyer_inquiry')
     and fan out an instant PushNotification to brand + Ignite ops inboxes."""
+    if not isinstance(tenant, Tenant) or getattr(tenant, "pk", None) is None:
+        return None
+
     from django.db.models import Q
 
     from ambassadors.models import PushNotification
@@ -1343,25 +1353,25 @@ def record_public_buyer_inquiry(
         intent_key = "general"
     intent_label = BUYER_INQUIRY_INTENT_LABELS[intent_key]
 
-    deck_uuid = str(deck.uuid) if deck is not None else ""
+    deck_uuid = str(getattr(deck, "uuid", "") or "") if deck is not None else ""
     deck_title = (
-        (deck.title or "Buyer Proof Pack").strip()[:180]
+        (getattr(deck, "title", None) or "Buyer Proof Pack").strip()[:180]
         if deck is not None
         else f"Live Program Summary: {(tenant.name or 'Brand').strip()}"[:180]
     )
     retailer_scope = (
         (company or "").strip()
-        or ((deck.retailer_filter or "").strip() if deck is not None else "")
+        or ((getattr(deck, "retailer_filter", None) or "").strip() if deck is not None else "")
     )[:120]
     market_scope = (
-        (deck.market_filter or "").strip() if deck is not None else ""
+        (getattr(deck, "market_filter", None) or "").strip() if deck is not None else ""
     )[:80]
 
     metadata = {
         "sourceKind": "pitch" if source_kind == "pitch" else "program",
         "deckUuid": deck_uuid,
         "deckTitle": deck_title,
-        "token": (deck.token if deck is not None else token)[:120],
+        "token": ((getattr(deck, "token", None) or token) if deck is not None else token)[:120],
         "retailer": retailer_scope,
         "market": market_scope,
         "buyerName": (name or "").strip()[:120],
