@@ -2496,6 +2496,42 @@ def _training_url_from_resources(resources: list[dict]) -> str:
     return ""
 
 
+def _active_demo_kits_for_ba(event, ambassador) -> list[dict]:
+    """Return active DemoKitCustody items assigned to this BA for this tenant."""
+    tenant_id = getattr(event, "tenant_id", None)
+    amb_id = getattr(ambassador, "id", None)
+    if not tenant_id or not amb_id:
+        return []
+    try:
+        from inventory.models import DemoKitCustody
+
+        kits = (
+            DemoKitCustody.objects.filter(
+                tenant_id=tenant_id,
+                ambassador_id=amb_id,
+                status__in=DemoKitCustody.ACTIVE_BA_HOLD_STATUSES,
+            )
+            .order_by("-assigned_at", "-id")[:5]
+        )
+        return [
+            {
+                "uuid": str(k.uuid),
+                "kitCode": k.kit_code,
+                "kitName": k.kit_name,
+                "contents": k.contents or "",
+                "status": k.status,
+                "confirmedAt": k.confirmed_at.isoformat() if k.confirmed_at else None,
+                "returnDueAt": k.return_due_at.isoformat() if k.return_due_at else None,
+                "trackingNumber": k.tracking_number or "",
+                "carrier": k.carrier or "",
+            }
+            for k in kits
+        ]
+    except Exception:  # noqa: BLE001 — kit custody card must never block check-in
+        logger.exception("demoKits lookup failed event=%s amb=%s", getattr(event, "id", None), amb_id)
+        return []
+
+
 def build_public_context(event, ambassador=None) -> dict:
     """The JSON the public page renders: event + brand + template, and — when a
     session already exists (ambassador given) — that BA's current clock/recap
@@ -2549,13 +2585,24 @@ def build_public_context(event, ambassador=None) -> dict:
         # Time-sheet-only brand: the page is a clock and nothing else.
         "timesheetOnly": is_timesheet_only(tenant),
     }
-    # Store Prep Kit: logistics + last shelf + SKUs + training for BA shift cards.
+    # Store Prep Kit: logistics + last shelf + SKUs + training + onsite manager + BA demo kits.
     # Soft-fail so an older front or a logistics miss never blanks the check-in.
     if not payload["timesheetOnly"]:
         try:
             from recaps.store_prep_kit import build_store_prep_kit, prep_kit_is_empty
 
             kit = build_store_prep_kit(event)
+            if ambassador is not None:
+                demo_kits = _active_demo_kits_for_ba(event, ambassador)
+                if demo_kits:
+                    kit["demoKits"] = demo_kits
+            # Also backfill top-level event manager contact from RequestStoreManager / Retailer fallback
+            mgr = kit.get("storeManager")
+            if isinstance(mgr, dict):
+                if not payload["event"].get("storeManagerName") and mgr.get("name"):
+                    payload["event"]["storeManagerName"] = mgr["name"]
+                if not payload["event"].get("storeManagerPhone") and mgr.get("phone"):
+                    payload["event"]["storeManagerPhone"] = mgr["phone"]
             if not prep_kit_is_empty(kit):
                 payload["storePrepKit"] = kit
         except Exception:  # noqa: BLE001

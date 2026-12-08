@@ -71,7 +71,7 @@ def test_bi_audit_query_compiles_and_brand_only_datasets():
     ).order_by("-created_at", "-id")
     sql, _params = qs.query.get_compiler("default").as_sql()
     assert "SELECT" in sql.upper()
-    assert {"pos", "rebates"} == BRAND_ONLY_DATASETS
+    assert {"pos", "rebates", "inventory"} == BRAND_ONLY_DATASETS
 
 
 def test_check_cron_health_watches_saved_view_digests_and_core_crons():

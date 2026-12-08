@@ -34,6 +34,10 @@ NOT_IN_NOTES = "I don't have that — check with your lead."
 NO_NOTES_YET = "No product info for this brand yet — check with your lead."
 AI_UNAVAILABLE = "Product answers aren't available right now — check with your lead."
 
+NOT_IN_NOTES_ES = "No tengo esa información — consulta con tu coordinador."
+NO_NOTES_YET_ES = "Todavía no hay información de producto para esta marca — consulta con tu coordinador."
+AI_UNAVAILABLE_ES = "Las respuestas de producto no están disponibles ahora — consulta con tu coordinador."
+
 QUESTION_MAX_CHARS = 300
 ANSWER_MAX_CHARS = 420
 ANSWER_MAX_SENTENCES = 3
@@ -239,18 +243,24 @@ def tidy_answer(text: str) -> str:
     return _clip(text, ANSWER_MAX_CHARS)
 
 
-def answer_question(*, tenant, question: str) -> dict:
+def answer_question(*, tenant, question: str, lang: str = "en") -> dict:
     """``{"answer", "outcome", "answered", "source"}`` for one question.
 
     Never raises. ``outcome`` is one of BaProductQuestion's OUTCOME_* values.
+    Supports ``lang="es"`` for bilingual Spanish field responses.
     """
     from tenants.models import BaProductQuestion
     from utils.ai_text import AiUnavailable, generate_json
 
+    is_es = str(lang or "en").strip().lower().startswith("es")
+    not_in_notes = NOT_IN_NOTES_ES if is_es else NOT_IN_NOTES
+    no_notes_yet = NO_NOTES_YET_ES if is_es else NO_NOTES_YET
+    ai_unavail = AI_UNAVAILABLE_ES if is_es else AI_UNAVAILABLE
+
     material = build_material(tenant, question)
     if not material["hasMaterial"]:
         return {
-            "answer": NO_NOTES_YET,
+            "answer": no_notes_yet,
             "outcome": BaProductQuestion.OUTCOME_NO_MATERIAL,
             "answered": False,
             "source": "",
@@ -273,9 +283,15 @@ def answer_question(*, tenant, question: str) -> dict:
         + question
         + "\n>>>"
     )
+    system_prompt = (
+        SYSTEM_PROMPT
+        + "\n11. Respond in natural, clear Spanish suitable for an in-store brand ambassador."
+        if is_es
+        else SYSTEM_PROMPT
+    )
     try:
         result = generate_json(
-            SYSTEM_PROMPT,
+            system_prompt,
             user,
             schema=_ANSWER_SCHEMA,
             max_tokens=300,
@@ -289,7 +305,7 @@ def answer_question(*, tenant, question: str) -> dict:
         unavailable = result is None
     if unavailable:
         return {
-            "answer": AI_UNAVAILABLE,
+            "answer": ai_unavail,
             "outcome": BaProductQuestion.OUTCOME_AI_UNAVAILABLE,
             "answered": False,
             "source": "",
@@ -297,7 +313,7 @@ def answer_question(*, tenant, question: str) -> dict:
     text = tidy_answer(str(result.get("answer") or ""))
     if not result.get("answered") or not text:
         return {
-            "answer": NOT_IN_NOTES,
+            "answer": not_in_notes,
             "outcome": BaProductQuestion.OUTCOME_NOT_IN_NOTES,
             "answered": False,
             "source": "",

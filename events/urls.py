@@ -181,6 +181,16 @@ urlpatterns = [
         name="events.public_checkin_client_event",
     ),
     path(
+        "checkin/<str:code>/shift-status",
+        checkin_views.public_checkin_shift_status,
+        name="events.public_checkin_shift_status",
+    ),
+    path(
+        "checkin/<str:code>/demo-kit/confirm",
+        checkin_views.public_checkin_demo_kit_confirm,
+        name="events.public_checkin_demo_kit_confirm",
+    ),
+    path(
         "checkin/<str:code>/recap",
         checkin_views.public_checkin_recap,
         name="events.public_checkin_recap",

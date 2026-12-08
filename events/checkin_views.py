@@ -1529,6 +1529,8 @@ def public_checkin_voice_transcribe(request: HttpRequest, code: str) -> HttpResp
         return _rate_limited()
 
     fields, products = _voice_template(event)
+    req_lang = str(request.POST.get("lang") or "en").strip().lower()[:2]
+    voice_lang = req_lang if req_lang in {"en", "es"} else "en"
     audio = upload.read()
     ok = False
     transcript = ""
@@ -1537,6 +1539,7 @@ def public_checkin_voice_transcribe(request: HttpRequest, code: str) -> HttpResp
             audio,
             content_type=content_type,
             prompt=transcription_hint(fields, products),
+            language=voice_lang,
             timeout=_VOICE_TRANSCRIBE_TIMEOUT,
         )
         ok = True
@@ -1631,8 +1634,10 @@ def public_checkin_product_question(request: HttpRequest, code: str) -> HttpResp
         )
     if _over_limit("product-qa-tenant", str(tenant.id), limit=PRODUCT_QA_TENANT_LIMIT, window=3600):
         return _rate_limited()
+    req_lang = str(data.get("lang") or "en").strip().lower()[:2]
+    qa_lang = req_lang if req_lang in {"en", "es"} else "en"
     try:
-        result = product_qa.answer_question(tenant=tenant, question=question)
+        result = product_qa.answer_question(tenant=tenant, question=question, lang=qa_lang)
     except Exception:  # noqa: BLE001 — the BA keeps working without it
         logger.exception("checkin product question failed code=%s", code)
         from tenants.models import BaProductQuestion
@@ -2777,3 +2782,208 @@ def public_checkin_client_event(request: HttpRequest, code: str) -> HttpResponse
     except Exception:  # noqa: BLE001 - reporting must never fail loudly
         logger.exception("checkin client-event failed")
     return ok
+
+
+# --------------------------------------------------------------------------
+# POST shift-status  (in-shift "Running late / Need backup" -> rescue cascade)
+# --------------------------------------------------------------------------
+SHIFT_STATUS_ALLOWED = {"running_late", "need_backup", "cant_make_it"}
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def public_checkin_shift_status(request: HttpRequest, code: str) -> HttpResponse:
+    """Allow a web check-in BA to report running late or request backup mid-shift.
+
+    Always alerts Ignite ops via email + in-app Notification, and wires
+    ``need_backup`` / ``cant_make_it`` (or ``requestBackup=True``) directly into
+    ``staffing.cascade.trigger_noshow_cascade_for_event`` so nearby backup BAs
+    receive 1-tap rescue claim links immediately (ZERO DB migrations).
+    """
+    from ambassadors.models import AmbassadorEvent, PushNotification
+    from django.contrib.auth import get_user_model
+    from staffing.cascade import _send_email_fail_open, trigger_noshow_cascade_for_event
+
+    ip = _client_ip(request)
+    if _over_limit("shift-status-ip", ip, limit=20, window=300):
+        return _rate_limited()
+    data = _body(request)
+    loaded, err = _load_session(code, data.get("session") or "")
+    if err is not None:
+        return err
+    event, ambassador = loaded
+    who = f"{event.id}:{getattr(ambassador, 'id', '')}"
+    if _over_limit("shift-status-session", who, limit=6, window=3600):
+        return _rate_limited()
+
+    status = str(data.get("status") or "").strip().lower()
+    if status not in SHIFT_STATUS_ALLOWED:
+        return _err(
+            "Choose running_late, need_backup, or cant_make_it.",
+            code="invalid_status",
+        )
+    eta_raw = data.get("etaMinutes")
+    eta_minutes: int | None = None
+    if eta_raw not in (None, ""):
+        try:
+            eta_minutes = max(5, min(180, int(eta_raw)))
+        except (TypeError, ValueError):
+            eta_minutes = None
+    note = " ".join(str(data.get("note") or "").split())[:400]
+    request_backup = bool(data.get("requestBackup")) or status in {
+        "need_backup",
+        "cant_make_it",
+    }
+
+    ba_user = getattr(ambassador, "user", None)
+    ba_name = (
+        f"{getattr(ba_user, 'first_name', '')} {getattr(ba_user, 'last_name', '')}".strip()
+        or getattr(ba_user, "email", None)
+        or f"Ambassador #{ambassador.id}"
+    )
+    venue = (getattr(event, "name", None) or "Shift").strip()
+    ae = AmbassadorEvent.objects.filter(event=event, ambassador=ambassador).first()
+
+    headline = (
+        f"{ba_name} requested backup for {venue}"
+        if status in {"need_backup", "cant_make_it"}
+        else f"{ba_name} is running late for {venue}"
+        + (f" (~{eta_minutes} min)" if eta_minutes else "")
+    )
+    detail_parts = [headline]
+    if note:
+        detail_parts.append(f"Note: {note}")
+    detail_body = "\n".join(detail_parts)
+
+    # 1. Admin in-app notification rows (non-fatal)
+    try:
+        User = get_user_model()
+        staff_ids = list(
+            User.objects.filter(is_active=True, is_staff=True).values_list("id", flat=True)[:25]
+        )
+        notif_kind = (
+            "cant_make_it"
+            if status in {"need_backup", "cant_make_it"}
+            else "running_late"
+        )
+        PushNotification.objects.bulk_create(
+            [
+                PushNotification(
+                    user_id=uid,
+                    title=headline[:180],
+                    body=detail_body[:500],
+                    kind=notif_kind,
+                    data={
+                        "screen": "tracker",
+                        "eventUuid": str(getattr(event, "uuid", "")),
+                        "kind": "shift_status",
+                        "shiftStatus": status,
+                    },
+                )
+                for uid in staff_ids
+            ]
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("shift-status admin notification failed event=%s", event.id)
+
+    # 2. Ops email alert (fail-open)
+    ops_emails = list(getattr(settings, "CHECKIN_HOURS_NOTIFY_EMAILS", None) or [])
+    now_iso = dj_tz.now().isoformat()
+    for email_addr in ops_emails[:5]:
+        _send_email_fail_open(
+            to_email=email_addr,
+            subject=f"[Spark Ops] {headline}",
+            body=detail_body,
+            role="ops_shift_status",
+            now_iso=now_iso,
+            dry_run=False,
+        )
+
+    # 3. Trigger No-Show Rescue Cascade when backup is needed
+    cascade_dispatched = False
+    backups_alerted = 0
+    if request_backup:
+        try:
+            alert, created, _msg = trigger_noshow_cascade_for_event(
+                event=event,
+                trigger_reason="manual",
+                ambassador_event=ae,
+                notes=detail_body[:500],
+                force=False,
+            )
+            if alert is not None:
+                cascade_dispatched = True
+                backups_alerted = len(getattr(alert, "notified_backup_bas", None) or [])
+        except Exception:  # noqa: BLE001
+            logger.exception("shift-status rescue cascade failed event=%s", event.id)
+
+    return JsonResponse(
+        {
+            "ok": True,
+            "status": status,
+            "cascadeDispatched": cascade_dispatched,
+            "backupsAlerted": backups_alerted,
+            "message": (
+                "Ignite ops has been notified and backup rescue alerts are going out."
+                if cascade_dispatched
+                else "Ignite ops has been notified right away."
+            ),
+        }
+    )
+
+
+# --------------------------------------------------------------------------
+# POST demo-kit/confirm  (BA confirms receipt of assigned DemoKitCustody)
+# --------------------------------------------------------------------------
+@csrf_exempt
+@require_http_methods(["POST"])
+def public_checkin_demo_kit_confirm(request: HttpRequest, code: str) -> HttpResponse:
+    """1-tap Demo Kit receipt confirmation inside the Check-In Store Prep Kit."""
+    from inventory.models import DemoKitCustody
+
+    ip = _client_ip(request)
+    if _over_limit("demo-kit-confirm-ip", ip, limit=30, window=300):
+        return _rate_limited()
+    data = _body(request)
+    loaded, err = _load_session(code, data.get("session") or "")
+    if err is not None:
+        return err
+    event, ambassador = loaded
+    kit_uuid = str(data.get("kitUuid") or "").strip()
+    if not kit_uuid:
+        return _err("Missing demo kit id.", code="missing_kit_uuid")
+
+    kit = DemoKitCustody.objects.filter(
+        tenant_id=event.tenant_id,
+        ambassador_id=ambassador.id,
+        uuid=kit_uuid,
+    ).first()
+    if kit is None:
+        return _err(
+            "That demo kit isn't assigned to your account.",
+            status=404,
+            code="kit_not_found",
+        )
+
+    now = dj_tz.now()
+    kit.status = DemoKitCustody.STATUS_WITH_BA
+    kit.confirmed_at = now
+    kit.last_event = event
+    kit.save(update_fields=["status", "confirmed_at", "last_event", "updated_at"])
+
+    return JsonResponse(
+        {
+            "ok": True,
+            "demoKit": {
+                "uuid": str(kit.uuid),
+                "kitCode": kit.kit_code,
+                "kitName": kit.kit_name,
+                "contents": kit.contents or "",
+                "status": kit.status,
+                "confirmedAt": kit.confirmed_at.isoformat() if kit.confirmed_at else None,
+                "returnDueAt": kit.return_due_at.isoformat() if kit.return_due_at else None,
+                "trackingNumber": kit.tracking_number or "",
+                "carrier": kit.carrier or "",
+            },
+        }
+    )

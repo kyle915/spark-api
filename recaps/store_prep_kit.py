@@ -145,6 +145,45 @@ def _stock_risk(event, last_shelf: dict | None) -> dict | None:
     }
 
 
+def _store_manager_contact(event) -> dict | None:
+    """Resolve onsite store manager name & phone from Request, RequestStoreManager, or Retailer."""
+    req = getattr(event, "request", None)
+    name = (getattr(req, "store_manager_name", None) or "").strip() if req else ""
+    phone = (getattr(req, "store_manager_phone", None) or "").strip() if req else ""
+
+    if (not name or not phone) and req is not None:
+        try:
+            mgr = req.requests_stores_manager.first()
+            if mgr is not None:
+                if not name:
+                    name = (getattr(mgr, "name", None) or "").strip()
+                if not phone:
+                    phone = (getattr(mgr, "phone", None) or "").strip()
+        except Exception:  # noqa: BLE001 — optional contact fallback
+            pass
+
+    if not name and not phone and req is not None:
+        fallback = (
+            (getattr(req, "retailer_store_contact", None) or "").strip()
+            or (
+                getattr(getattr(req, "retailer", None), "store_contact", None) or ""
+            ).strip()
+        )
+        if fallback:
+            # Split simple "Name - 555-123-4567" or treat pure digits as phone
+            if any(ch.isdigit() for ch in fallback) and sum(c.isdigit() for c in fallback) >= 7:
+                phone = fallback
+            else:
+                name = fallback
+
+    if not name and not phone:
+        return None
+    return {
+        "name": name or None,
+        "phone": phone or None,
+    }
+
+
 def build_store_prep_kit(event) -> dict:
     """Public prep-kit DTO for check-in context / GraphQL / job-board shifts."""
     empty = {
@@ -157,6 +196,8 @@ def build_store_prep_kit(event) -> dict:
         "targetMsrp": None,
         "shopperFaqs": [],
         "storePlaybook": None,
+        "storeManager": None,
+        "demoKits": [],
     }
     if event is None or not getattr(event, "tenant_id", None):
         return empty
@@ -215,6 +256,8 @@ def build_store_prep_kit(event) -> dict:
         "targetMsrp": target_msrp,
         "shopperFaqs": shopper_faqs,
         "storePlaybook": store_playbook,
+        "storeManager": _store_manager_contact(event),
+        "demoKits": [],
     }
 
 
@@ -222,6 +265,8 @@ def prep_kit_is_empty(kit: dict | None) -> bool:
     if not isinstance(kit, dict):
         return True
     if (kit.get("logisticsNotes") or "").strip():
+        return False
+    if kit.get("storeManager") or kit.get("demoKits"):
         return False
     if kit.get("lastShelfVisit"):
         return False

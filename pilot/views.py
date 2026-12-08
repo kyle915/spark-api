@@ -6,8 +6,13 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
+import re
+import secrets
 from datetime import date
 from decimal import Decimal
+
+logger = logging.getLogger(__name__)
 
 from django.http import HttpRequest, JsonResponse
 from django.utils import timezone
@@ -30,6 +35,73 @@ from pilot.models import (
 )
 from pilot.subscriptions import process_stripe_webhook
 from pilot.workspaces import resolve_assignment_by_submission_code
+
+
+_PROVIDER_UPLOAD_MAX_BYTES = 15 * 1024 * 1024
+_PROVIDER_ALLOWED_TYPES = {
+    "image/jpeg",
+    "image/jpg",
+    "image/png",
+    "image/webp",
+    "image/heic",
+    "image/heif",
+    "application/pdf",
+    "application/octet-stream",
+}
+
+
+def _persist_provider_uploads(
+    files,
+    *,
+    tenant_id: int,
+    code: str,
+    bucket_folder: str,
+) -> list[str]:
+    """Upload external-agency multipart photos/receipts to GCS when configured.
+
+    Returns public GCS URLs (or safe filenames when GCS is unconfigured in local/test
+    environments) so VisitSubmissionSource & CostEvidenceLink store durable proof links.
+    """
+    from utils.gcs import public_url, upload_bytes
+
+    urls: list[str] = []
+    safe_code = re.sub(r"[^a-zA-Z0-9_-]", "", str(code or "sub"))[:32] or "sub"
+    for f in files[:20]:
+        raw_name = getattr(f, "name", None) or "upload.bin"
+        safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", raw_name)[-80:] or "upload.bin"
+        ct = (
+            (getattr(f, "content_type", None) or "application/octet-stream")
+            .split(";", 1)[0]
+            .strip()
+            .lower()
+        )
+        size = getattr(f, "size", 0) or 0
+        if (
+            ct not in _PROVIDER_ALLOWED_TYPES
+            or size <= 0
+            or size > _PROVIDER_UPLOAD_MAX_BYTES
+        ):
+            urls.append(safe_name)
+            continue
+        blob_name = (
+            f"provider-submissions/tenant-{tenant_id}/{safe_code}/"
+            f"{bucket_folder}/{secrets.token_hex(8)}_{safe_name}"
+        )
+        try:
+            data = f.read()
+            if not data:
+                urls.append(safe_name)
+                continue
+            upload_bytes(blob_name, data, content_type=ct)
+            urls.append(public_url(blob_name) or blob_name)
+        except Exception:  # noqa: BLE001 — fail open in local/test without GCS creds
+            logger.warning(
+                "provider upload GCS persist skipped for %s (falling back to filename)",
+                safe_name,
+                exc_info=True,
+            )
+            urls.append(safe_name)
+    return urls
 
 
 @csrf_exempt
@@ -123,8 +195,18 @@ def public_provider_submission_view(
                 {"error": "invalid_json", "message": "Invalid multipart payload JSON."},
                 status=400,
             )
-        uploaded_photos = [f.name for f in request.FILES.getlist("photos")]
-        uploaded_receipts = [f.name for f in request.FILES.getlist("receipts")]
+        uploaded_photos = _persist_provider_uploads(
+            request.FILES.getlist("photos"),
+            tenant_id=tenant.id,
+            code=assignment.submission_code,
+            bucket_folder="photos",
+        )
+        uploaded_receipts = _persist_provider_uploads(
+            request.FILES.getlist("receipts"),
+            tenant_id=tenant.id,
+            code=assignment.submission_code,
+            bucket_folder="receipts",
+        )
     else:
         try:
             payload = json.loads(request.body.decode("utf-8") or "{}")

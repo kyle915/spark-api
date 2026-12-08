@@ -275,7 +275,12 @@ def test_bi_exports_include_cohorts_and_inventory_datasets():
     assert "inventory" in BRAND_ONLY_DATASETS
     assert len(DATASET_SPECS) == 8
 
-    tenant = Tenant.objects.create(name="TrackC Brand", slug="trackc-brand")
+    admin_user = User.objects.create_user(
+        username="bi_owner_c3", email="bi@igniteproductions.co", password="pw", is_staff=True
+    )
+    tenant = Tenant.objects.create(
+        name="TrackC Brand", slug="trackc-brand", created_by=admin_user
+    )
     StorageStockItem.objects.create(
         tenant=tenant,
         market="Austin",
@@ -309,7 +314,9 @@ def test_distributor_scope_blocks_writes_and_consolidated_costs():
     broker_user = User.objects.create_user(
         username="broker_c3", email="broker@unfi.com", password="pw", role=client_role
     )
-    tenant = Tenant.objects.create(name="Broker Brand", slug="broker-brand")
+    tenant = Tenant.objects.create(
+        name="Broker Brand", slug="broker-brand", created_by=admin_user
+    )
     TenantedUser.objects.create(user=broker_user, tenant=tenant, is_active=True)
     dist = Distributor.objects.create(name="UNFI West", tenant=tenant, created_by=admin_user)
     UserDistributor.objects.create(
@@ -333,7 +340,9 @@ def test_reschedule_event_and_request_preserve_hours_when_omitted():
     admin_user = User.objects.create_user(
         username="admin_resch", email="ops@igniteproductions.co", password="pw", role=admin_role, is_staff=True
     )
-    tenant = Tenant.objects.create(name="Resch Brand", slug="resch-brand")
+    tenant = Tenant.objects.create(
+        name="Resch Brand", slug="resch-brand", created_by=admin_user
+    )
 
     future_day = timezone.localdate() + timedelta(days=5)
     target_day = timezone.localdate() + timedelta(days=8)

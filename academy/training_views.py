@@ -264,8 +264,12 @@ def public_training_question(request: HttpRequest, code: str) -> JsonResponse:
         phone=str(data.get("phone") or ""),
     )
 
+    lang = str(data.get("lang") or "en").strip().lower()[:2]
+    if lang not in {"en", "es"}:
+        lang = "en"
+
     try:
-        result = product_qa.answer_question(tenant=tenant, question=question)
+        result = product_qa.answer_question(tenant=tenant, question=question, lang=lang)
     except Exception:  # noqa: BLE001
         logger.exception("training product question failed code=%s", code)
         result = {

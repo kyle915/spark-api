@@ -580,7 +580,7 @@ def test_brand_chat_stream_view_sse_frames_and_auth():
     fake_user = SimpleNamespace(pk=7, is_authenticated=True)
     fake_tenant = SimpleNamespace(id=42, name="Alpha Brew")
 
-    def fake_ask_stream(_user, _tenant, _q, _convo, *, current_path=None):
+    def fake_ask_stream(_user, _tenant, _q, _convo, *, current_path=None, ops_mode=False):
         yield ("status", {"stage": "tool", "tool": "get_program_kpis", "label": "Reading Program KPIs…"})
         yield ("delta", {"text": "You sampled 100 consumers."})
         yield (

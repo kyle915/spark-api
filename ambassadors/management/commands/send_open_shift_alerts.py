@@ -56,6 +56,8 @@ class Command(BaseCommand):
             NEUTRAL_SORT_SCORE,
             reliability_for_users,
         )
+        from django.conf import settings
+        from staffing.cascade import _send_email_fail_open, _send_sms_fail_open
 
         try:
             from ambassadors.staffing import _haversine_miles
@@ -67,8 +69,14 @@ class Command(BaseCommand):
         open_shift_id = opts.get("open_shift_id")
         dry_run = bool(opts["dry_run"])
         now = timezone.now()
+        now_iso = now.isoformat()
+        public_base = (
+            getattr(settings, "PUBLIC_CHECKIN_BASE_URL", None)
+            or getattr(settings, "CLIENT_FRONTEND_URL", None)
+            or "https://client.igniteproductions.co"
+        ).rstrip("/")
 
-        qs = OpenShift.objects.select_related("event", "event__state").filter(
+        qs = OpenShift.objects.select_related("event", "event__state", "event__tenant").filter(
             claimed_at__isnull=True,
             notified_at__isnull=True,
             event__start_time__gt=now,
@@ -87,11 +95,21 @@ class Command(BaseCommand):
         )
 
         total_sent = 0
+        push_sent = 0
+        sms_sent = 0
+        email_sent = 0
         processed = 0
         for os_row in open_shifts:
             ev = os_row.event
             venue = (getattr(ev, "name", None) or "a shift").strip() or "a shift"
+            tenant_name = (getattr(getattr(ev, "tenant", None), "name", None) or "Ignite").strip()
             ev_coords = getattr(ev, "coordinates", None)
+            walkup_code = (getattr(ev, "walkup_code", None) or "").strip()
+            claim_url = (
+                f"{public_base}/checkin/{walkup_code}"
+                if walkup_code
+                else f"{public_base}/jobs"
+            )
 
             worked_amb_ids = set(
                 AmbassadorEvent.objects.filter(
@@ -103,10 +121,11 @@ class Command(BaseCommand):
                     "ambassador_id", flat=True
                 )
             )
+            # Reach ALL worked-with-brand BAs — mobile push users get push,
+            # while web/walk-up BAs (without an active PushDevice) receive SMS
+            # and/or email fallback so open shifts fill faster.
             candidates = list(
-                Ambassador.objects.filter(
-                    id__in=worked_amb_ids, user_id__in=device_user_ids
-                )
+                Ambassador.objects.filter(id__in=worked_amb_ids)
                 .exclude(id__in=already_amb_ids)
                 .select_related("user")
             )
@@ -158,29 +177,78 @@ class Command(BaseCommand):
                         f"it's gone."
                     )
 
-                if not dry_run:
-                    try:
-                        _send_push_to_user_sync(
-                            amb.user_id,
-                            title="Open shift available",
-                            body=body,
-                            data={
-                                "kind": "open_shift",
-                                "screen": "openshifts",
-                                "openShiftUuid": str(os_row.uuid),
-                                "eventUuid": str(getattr(ev, "uuid", "")),
-                            },
+                has_push = amb.user_id in device_user_ids
+                delivered = False
+
+                if has_push:
+                    if dry_run:
+                        delivered = True
+                        push_sent += 1
+                    else:
+                        try:
+                            sent_count = _send_push_to_user_sync(
+                                amb.user_id,
+                                title="Open shift available",
+                                body=body,
+                                data={
+                                    "kind": "open_shift",
+                                    "screen": "openshifts",
+                                    "openShiftUuid": str(os_row.uuid),
+                                    "eventUuid": str(getattr(ev, "uuid", "")),
+                                },
+                            )
+                            if sent_count:
+                                delivered = True
+                                push_sent += 1
+                        except Exception:
+                            logger.warning(
+                                "open-shift alert push failed amb=%s open_shift=%s",
+                                amb.id, os_row.id,
+                                exc_info=True,
+                            )
+
+                # SMS + Email fallback for web/walk-up BAs (or failed push)
+                if not delivered:
+                    ba_label = (
+                        f"{getattr(amb.user, 'first_name', '')} {getattr(amb.user, 'last_name', '')}".strip()
+                        or getattr(amb.user, "email", "")
+                        or f"BA #{amb.id}"
+                    )
+                    sms_body = f"Ignite Open Shift ({tenant_name}): {body} {claim_url}"
+                    sms_res = _send_sms_fail_open(
+                        phone=getattr(amb, "phone", None),
+                        recipient_label=ba_label,
+                        body=sms_body,
+                        role="open_shift_fallback",
+                        now_iso=now_iso,
+                        dry_run=dry_run,
+                        ambassador=amb,
+                    )
+                    if sms_res.get("status") in {"sent", "dry_run"}:
+                        delivered = True
+                        sms_sent += 1
+
+                    to_email = (getattr(amb.user, "email", None) or "").strip()
+                    if not delivered and to_email:
+                        email_res = _send_email_fail_open(
+                            to_email=to_email,
+                            subject=f"Open shift available — {venue} ({tenant_name})",
+                            body=(
+                                f"Hi {getattr(amb.user, 'first_name', None) or 'there'},\n\n"
+                                f"{body}\n\n"
+                                f"Open shift link: {claim_url}\n\n"
+                                "— Ignite Productions"
+                            ),
+                            role="open_shift_fallback",
+                            now_iso=now_iso,
+                            dry_run=dry_run,
                         )
-                    except Exception:
-                        # Best-effort push: WARNING, not exception — must
-                        # not page the error monitor per BA per shift.
-                        logger.warning(
-                            "open-shift alert push failed amb=%s open_shift=%s",
-                            amb.id, os_row.id,
-                            exc_info=True,
-                        )
-                        continue
-                sent_this += 1
+                        if email_res.get("status") in {"sent", "dry_run"}:
+                            delivered = True
+                            email_sent += 1
+
+                if delivered:
+                    sent_this += 1
 
             if capped:
                 logger.info(
@@ -196,5 +264,5 @@ class Command(BaseCommand):
         verb = "would alert" if dry_run else "alerted"
         self.stdout.write(
             f"open-shift alerts: {verb} {total_sent} BA(s) across "
-            f"{processed} open shift(s)."
+            f"{processed} open shift(s) (push={push_sent}, sms={sms_sent}, email={email_sent})."
         )
