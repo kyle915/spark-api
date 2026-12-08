@@ -1139,6 +1139,8 @@ class ChatResult:
         # The whole conversation as sent, tool results included, so a
         # caller can ask a follow-up (e.g. "use only the figures given").
         self.messages: list[dict] = []
+        # Stdout/logs produced by OpenAI Responses code_interpreter calls.
+        self.code_interpreter_outputs: list[str] = []
 
 
 def strict_function_tool(name: str, description: str, parameters: dict) -> dict:
@@ -1610,6 +1612,7 @@ def iter_responses_chat_with_tools(
     reasoning_effort: str | None = None,
     tool_reasoning_effort: str | None = "low",
     prompt_cache_key: str | None = None,
+    enable_code_interpreter: bool = False,
 ) -> Iterator[tuple[str, object]]:
     """Same-thread streaming generator over OpenAI's Responses API with tools.
 
@@ -1623,6 +1626,11 @@ def iter_responses_chat_with_tools(
     started = time.monotonic()
     per_request = timeout or DEFAULT_TIMEOUT_SECONDS
     resp_tools = _responses_tools(tools)
+    if enable_code_interpreter:
+        resp_tools = [
+            *resp_tools,
+            {"type": "code_interpreter", "container": {"type": "auto"}},
+        ]
 
     def _stream_round(
         model_name: str,
@@ -1631,7 +1639,13 @@ def iter_responses_chat_with_tools(
         previous_response_id: str | None,
         allow_tools: bool,
         is_initial_tool_round: bool,
+        use_code_interpreter: bool = enable_code_interpreter,
     ) -> Iterator[tuple[str, object]]:
+        active_tools = (
+            resp_tools
+            if use_code_interpreter
+            else [t for t in resp_tools if t.get("type") != "code_interpreter"]
+        )
         payload: dict = {
             "model": model_name,
             "instructions": instructions,
@@ -1639,11 +1653,13 @@ def iter_responses_chat_with_tools(
             "max_output_tokens": _completion_cap(max_tokens),
             "stream": True,
         }
-        if resp_tools:
-            payload["tools"] = resp_tools
+        if active_tools:
+            payload["tools"] = active_tools
             payload["tool_choice"] = "auto" if allow_tools else "none"
             if allow_tools:
                 payload["parallel_tool_calls"] = True
+            if use_code_interpreter:
+                payload["include"] = ["code_interpreter_call.outputs"]
         if previous_response_id:
             payload["previous_response_id"] = previous_response_id
         effort = (
@@ -1663,26 +1679,63 @@ def iter_responses_chat_with_tools(
 
         completed_resp: dict | None = None
         streamed_chunks: list[str] = []
-        for event_name, data in _post_sse_events(
-            OPENAI_RESPONSES_URL, payload, headers, timeout=per_request
-        ):
-            ev = event_name or str(data.get("type") or "")
-            if ev == "response.output_text.delta":
-                delta = data.get("delta")
-                if isinstance(delta, str) and delta:
-                    streamed_chunks.append(delta)
-                    yield ("delta", delta)
-            elif ev == "response.completed":
-                resp_obj = data.get("response")
-                if isinstance(resp_obj, dict):
-                    completed_resp = resp_obj
-            elif ev in ("response.failed", "error"):
-                err = data.get("error") or (data.get("response") or {}).get("error")
-                msg = err.get("message") if isinstance(err, dict) else str(err or "stream error")
-                raise AiUnavailable(f"AI service error: {msg}")
+        notified_ci = False
+        try:
+            sse_iter = _post_sse_events(
+                OPENAI_RESPONSES_URL, payload, headers, timeout=per_request
+            )
+            for event_name, data in sse_iter:
+                ev = event_name or str(data.get("type") or "")
+                if ev in (
+                    "response.code_interpreter_call.in_progress",
+                    "response.code_interpreter_call.interpreting",
+                ) and not notified_ci:
+                    notified_ci = True
+                    yield ("tool_start", {"name": "code_interpreter", "args": {}})
+                elif ev == "response.output_text.delta":
+                    delta = data.get("delta")
+                    if isinstance(delta, str) and delta:
+                        streamed_chunks.append(delta)
+                        yield ("delta", delta)
+                elif ev == "response.completed":
+                    resp_obj = data.get("response")
+                    if isinstance(resp_obj, dict):
+                        completed_resp = resp_obj
+                elif ev in ("response.failed", "error"):
+                    err = data.get("error") or (data.get("response") or {}).get("error")
+                    msg = err.get("message") if isinstance(err, dict) else str(err or "stream error")
+                    raise AiUnavailable(f"AI service error: {msg}")
+        except AiUnavailable as exc:
+            # If the selected model rejects code_interpreter or prompt_cache_retention with 400,
+            # cleanly retry once without code_interpreter so Ask Spark never stalls.
+            if (
+                use_code_interpreter
+                and not streamed_chunks
+                and getattr(exc, "status_code", None) == 400
+            ):
+                yield from _stream_round(
+                    model_name,
+                    round_input,
+                    previous_response_id=previous_response_id,
+                    allow_tools=allow_tools,
+                    is_initial_tool_round=is_initial_tool_round,
+                    use_code_interpreter=False,
+                )
+                return
+            raise
 
         if completed_resp is None:
             raise AiUnavailable("AI stream ended without a completed response.")
+
+        # Capture any code_interpreter stdout logs so grounding checks can trust Python math.
+        for item in completed_resp.get("output") or []:
+            if not isinstance(item, dict) or item.get("type") != "code_interpreter_call":
+                continue
+            for out_item in item.get("outputs") or []:
+                if isinstance(out_item, dict):
+                    log_text = out_item.get("logs") or out_item.get("text")
+                    if isinstance(log_text, str) and log_text.strip():
+                        result.code_interpreter_outputs.append(log_text.strip()[:4000])
 
         result.requests += 1
         details = _extract_usage_details(completed_resp)
@@ -2643,3 +2696,161 @@ def download_file_content(file_id: str, *, timeout: float = 30.0) -> bytes:
             status_code=resp.status_code,
         )
     return resp.content
+
+
+# ─── OpenAI Text-to-Speech (/v1/audio/speech) ───────────────────────────
+
+_ALLOWED_TTS_VOICES = frozenset(
+    {"alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer", "verse"}
+)
+
+
+def generate_speech_audio(
+    text: str,
+    *,
+    voice: str | None = None,
+    model: str | None = None,
+    instructions: str | None = None,
+    response_format: str = "mp3",
+    timeout: float = 30.0,
+) -> bytes:
+    """Synthesize spoken MP3 audio via OpenAI ``POST /v1/audio/speech``."""
+    clean = " ".join((text or "").split())[:4000]
+    if not clean:
+        raise AiUnavailable("No script text provided for speech synthesis.")
+    headers = _auth_headers()
+    chosen_model = (
+        model
+        or getattr(settings, "OPENAI_TTS_MODEL", "")
+        or DEFAULT_TTS_MODEL
+    ).strip()
+    raw_voice = (voice or DEFAULT_TTS_VOICE or "coral").strip().lower()
+    chosen_voice = raw_voice if raw_voice in _ALLOWED_TTS_VOICES else DEFAULT_TTS_VOICE
+    payload: dict = {
+        "model": chosen_model,
+        "voice": chosen_voice,
+        "input": clean,
+        "response_format": response_format or "mp3",
+    }
+    if instructions and chosen_model.startswith("gpt-4o"):
+        payload["instructions"] = " ".join(instructions.split())[:500]
+
+    session = _http_session()
+    t0 = time.monotonic()
+    try:
+        resp = session.post(
+            OPENAI_AUDIO_SPEECH_URL,
+            headers=headers,
+            json=payload,
+            timeout=timeout,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise AiUnavailable("Audio brief generation failed.", retryable=True) from exc
+    if resp.status_code >= 400:
+        # Retry once on tts-1 if gpt-4o-mini-tts is unavailable on the account
+        if chosen_model != "tts-1" and resp.status_code in (400, 404):
+            fallback_payload = {
+                "model": "tts-1",
+                "voice": chosen_voice if chosen_voice in {"alloy", "echo", "fable", "onyx", "nova", "shimmer"} else "nova",
+                "input": clean,
+                "response_format": response_format or "mp3",
+            }
+            resp = session.post(
+                OPENAI_AUDIO_SPEECH_URL,
+                headers=headers,
+                json=fallback_payload,
+                timeout=timeout,
+            )
+            chosen_model = "tts-1"
+    if resp.status_code >= 400:
+        raise AiUnavailable(
+            _http_error_reason(resp.status_code, resp.text),
+            status_code=resp.status_code,
+        )
+    audio_bytes = resp.content or b""
+    if not audio_bytes:
+        raise AiUnavailable("Speech synthesis returned empty audio.")
+    est_tokens = max(1, len(clean) // 4)
+    _log_usage(
+        "tts",
+        chosen_model,
+        {
+            "prompt_tokens": est_tokens,
+            "completion_tokens": est_tokens,
+            "cached_tokens": 0,
+            "reasoning_tokens": 0,
+        },
+        latency_ms=int((time.monotonic() - t0) * 1000),
+    )
+    return audio_bytes
+
+
+# ─── OpenAI Realtime WebRTC Client Secrets (/v1/realtime/client_secrets) ─
+
+
+def create_realtime_client_secret(
+    *,
+    instructions: str,
+    model: str | None = None,
+    voice: str | None = None,
+    tools: list[dict] | None = None,
+    timeout: float = 15.0,
+) -> dict:
+    """Mint a short-lived ephemeral client secret for browser WebRTC Realtime audio.
+
+    Never exposes the server's ``OPENAI_API_KEY`` to the client.
+    """
+    headers = _auth_headers()
+    chosen_model = (
+        model
+        or getattr(settings, "OPENAI_REALTIME_MODEL", "")
+        or DEFAULT_REALTIME_MODEL
+    ).strip()
+    raw_voice = (voice or DEFAULT_TTS_VOICE or "coral").strip().lower()
+    chosen_voice = raw_voice if raw_voice in _ALLOWED_TTS_VOICES else DEFAULT_TTS_VOICE
+
+    session_cfg: dict = {
+        "type": "realtime",
+        "model": chosen_model,
+        "instructions": (instructions or "").strip()[:6000],
+        "audio": {
+            "input": {
+                "transcription": {"model": "gpt-4o-mini-transcribe"},
+                "turn_detection": {"type": "server_vad", "create_response": True},
+            },
+            "output": {"voice": chosen_voice},
+        },
+    }
+    if tools:
+        session_cfg["tools"] = tools
+
+    t0 = time.monotonic()
+    body = _post_json(
+        OPENAI_REALTIME_CLIENT_SECRETS_URL,
+        {"session": session_cfg},
+        headers,
+        timeout=timeout,
+    )
+    _log_usage(
+        "realtime_token",
+        chosen_model,
+        {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "reasoning_tokens": 0},
+        latency_ms=int((time.monotonic() - t0) * 1000),
+    )
+    secret_val = str(
+        body.get("value")
+        or (body.get("client_secret") or {}).get("value")
+        or ""
+    ).strip()
+    expires_at = (
+        body.get("expires_at")
+        or (body.get("client_secret") or {}).get("expires_at")
+    )
+    if not secret_val:
+        raise AiUnavailable("OpenAI Realtime did not return an ephemeral token.")
+    return {
+        "clientSecret": secret_val,
+        "expiresAt": expires_at,
+        "model": chosen_model,
+        "voice": chosen_voice,
+    }

@@ -734,6 +734,7 @@ input AmbassadorFiltersInput {
   aboutMe: String = null
   search: String = null
   talentSearch: String = null
+  semanticSearch: Boolean = null
   certifiedForTenantId: ID = null
   hasCredentialType: String = null
 }
@@ -2004,6 +2005,29 @@ type BrandKitType {
   pendingProposals: [BrandKitProposalType!]!
   recentProposals: [BrandKitProposalType!]!
   canReview: Boolean!
+}
+
+type BrandKitWebsiteDraftCitationType {
+  title: String!
+  url: String!
+}
+
+type BrandKitWebsiteDraftFaqType {
+  question: String!
+  answer: String!
+}
+
+type BrandKitWebsiteDraftResponse {
+  success: Boolean!
+  message: String!
+  brandName: String!
+  brandSummary: String!
+  talkingPoints: String!
+  targetMsrp: String
+  shopperFaqs: [BrandKitWebsiteDraftFaqType!]!
+  suggestedSkus: [String!]!
+  competitors: [String!]!
+  citations: [BrandKitWebsiteDraftCitationType!]!
 }
 
 type BrandReadinessRosterDto {
@@ -7963,6 +7987,7 @@ type Mutation {
   saveWeeklyClientSummary(id: ID!, editedBody: String!): WeeklyClientSummaryResult!
   setWeeklyClientSummaryReviewed(id: ID!, reviewed: Boolean!): WeeklyClientSummaryResult!
   sendWeeklyClientSummary(id: ID!, recipients: [String!]!, message: String = null): WeeklyClientSummaryResult!
+  weeklyBriefAudio(tenantId: ID!, weekStart: String = null, period: String = null, voice: String = null): WeeklyBriefAudioResult!
   generateProgramBrief(tenantId: ID!, startDate: String!, endDate: String!, preset: String! = "custom"): ProgramBriefResult!
   saveProgramBrief(id: ID!, paragraph: String!, bullets: [String!]!, quote: String! = ""): ProgramBriefResult!
   setProgramBriefReviewed(id: ID!, reviewed: Boolean!): ProgramBriefResult!
@@ -8058,6 +8083,7 @@ type Mutation {
   verifyAccount(input: VerifyAccountInput!): MutationNormalOutput!
   proposeBrandKitUpdate(input: ProposeBrandKitUpdateInput!): BrandKitMutationResponse!
   reviewBrandKitProposal(input: ReviewBrandKitProposalInput!): BrandKitMutationResponse!
+  draftBrandKitFromWebsite(websiteUrl: String!, brandName: String = null, tenantId: ID = null): BrandKitWebsiteDraftResponse!
   createAmbassadorJob(input: CreateAmbassadorJobInput!): AmbassadorJobDetailResponse!
   updateAmbassadorJob(input: UpdateAmbassadorJobInput!): AmbassadorJobDetailResponse!
   acceptAmbassadorJobInvitation(input: AcceptAmbassadorJobInvitationInput!): AmbassadorJobDetailResponse!
@@ -8798,6 +8824,7 @@ input PhotoLibraryFilterInput {
   approvedOnly: Boolean! = true
   picksOnly: Boolean! = false
   sort: String = null
+  semantic: Boolean! = false
 }
 
 type PhotoLibraryFilters {
@@ -8833,6 +8860,7 @@ type PhotoLibraryPage {
   crowdOptions: [PhotoLibraryOption!]!
   settingOptions: [PhotoLibraryOption!]!
   approvedOnly: Boolean!
+  semanticUsed: Boolean!
 }
 
 type PhotoSearchInterpretation {
@@ -13894,6 +13922,7 @@ type TenantVoiceIntelligence {
   byRetailer: [VoiceDimensionRow!]!
   byMarket: [VoiceDimensionRow!]!
   verbatimQuotes: [VoiceQuoteItem!]!
+  quoteClusters: [VoiceQuoteCluster!]!
 }
 
 type TenantWeeklyNarration {
@@ -15213,6 +15242,15 @@ type VoiceIntentBreakdown {
   likelyPct: Float
 }
 
+type VoiceQuoteCluster {
+  theme: String!
+  count: Int!
+  representativeQuote: String!
+  sampleQuotes: [String!]!
+  topMarkets: [String!]!
+  topRetailers: [String!]!
+}
+
 type VoiceQuoteItem {
   quote: String!
   intent: String!
@@ -15352,6 +15390,16 @@ input WeeklyAvailabilitySlotInput {
   startTime: String!
   endTime: String!
   note: String = null
+}
+
+type WeeklyBriefAudioResult {
+  ok: Boolean!
+  reason: String
+  audioUrl: String
+  audioBase64: String
+  script: String!
+  cached: Boolean!
+  voice: String!
 }
 
 type WeeklyBuyerReport {

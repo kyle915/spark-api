@@ -864,15 +864,26 @@ def ask_stream(
                 reasoning=True,
                 tool_reasoning_effort="low",
                 prompt_cache_key=chat_cache_key,
+                enable_code_interpreter=conf.code_interpreter_enabled(),
             ):
                 if kind == "tool_start" and isinstance(value, dict):
                     t_name = str(value.get("name") or "")
-                    tool_spec = chat_tools.get_tool(t_name)
-                    label = tool_spec.label if tool_spec else t_name.replace("_", " ")
-                    yield (
-                        "status",
-                        {"stage": "tool", "tool": t_name, "label": f"Reading {label}…"},
-                    )
+                    if t_name == "code_interpreter":
+                        yield (
+                            "status",
+                            {
+                                "stage": "tool",
+                                "tool": "code_interpreter",
+                                "label": "Running Python analysis…",
+                            },
+                        )
+                    else:
+                        tool_spec = chat_tools.get_tool(t_name)
+                        label = tool_spec.label if tool_spec else t_name.replace("_", " ")
+                        yield (
+                            "status",
+                            {"stage": "tool", "tool": t_name, "label": f"Reading {label}…"},
+                        )
                 elif kind == "delta" and isinstance(value, str):
                     emitted_delta = True
                     yield ("delta", {"text": value if admin_ops else scrubber.text(value)})
@@ -905,6 +916,9 @@ def ask_stream(
             if stream_result is not None:
                 answer = (stream_result.text or "").strip()
                 used = list(dict.fromkeys(r["name"] for r in runs if r["ok"]))
+                if getattr(stream_result, "code_interpreter_outputs", None):
+                    if "code_interpreter" not in used:
+                        used.append("code_interpreter")
 
         if stream_result is not None:
             prompt_tokens = stream_result.prompt_tokens
@@ -915,7 +929,12 @@ def ask_stream(
 
         status = BrandChatTurn.STATUS_ANSWERED if answer else BrandChatTurn.STATUS_FAILED
 
-        supplied = "\n".join(r["text"] for r in runs if r["ok"]) + f"\nTODAY {today.isoformat()}\n" + earlier
+        ci_logs = [
+            (log if admin_ops else scrubber.text(log))
+            for log in (getattr(stream_result, "code_interpreter_outputs", None) or [])
+        ]
+        ci_text = ("\n" + "\n".join(ci_logs)) if ci_logs else ""
+        supplied = "\n".join(r["text"] for r in runs if r["ok"]) + ci_text + f"\nTODAY {today.isoformat()}\n" + earlier
         bad = unsupported(answer, supplied) if answer else []
         if answer and bad:
             yield (

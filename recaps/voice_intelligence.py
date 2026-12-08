@@ -80,6 +80,16 @@ class VoiceQuoteItem:
 
 
 @strawberry.type
+class VoiceQuoteCluster:
+    theme: str
+    count: int
+    representative_quote: str
+    sample_quotes: list[str]
+    top_markets: list[str]
+    top_retailers: list[str]
+
+
+@strawberry.type
 class TenantVoiceIntelligence:
     tenant_id: strawberry.ID
     start_date: str | None = None
@@ -95,6 +105,7 @@ class TenantVoiceIntelligence:
     by_retailer: list[VoiceDimensionRow] = strawberry.field(default_factory=list)
     by_market: list[VoiceDimensionRow] = strawberry.field(default_factory=list)
     verbatim_quotes: list[VoiceQuoteItem] = strawberry.field(default_factory=list)
+    quote_clusters: list[VoiceQuoteCluster] = strawberry.field(default_factory=list)
 
 
 def aggregate_voice_intelligence_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -298,6 +309,7 @@ def aggregate_voice_intelligence_rows(rows: list[dict[str, Any]]) -> dict[str, A
 
     # Prioritize quotes with dated recaps newest first
     quotes_out.sort(key=lambda x: x["event_date"], reverse=True)
+    quote_clusters = cluster_verbatim_quotes(quotes_out[:40])
 
     return {
         "recaps_analyzed": total,
@@ -315,7 +327,154 @@ def aggregate_voice_intelligence_rows(rows: list[dict[str, Any]]) -> dict[str, A
         "by_retailer": _serialize_dims(ret_dims, "retailer", limit=12),
         "by_market": _serialize_dims(mkt_dims, "market", limit=15),
         "verbatim_quotes": quotes_out[:18],
+        "quote_clusters": quote_clusters,
     }
+
+
+_QUOTE_STOP = frozenset(
+    {
+        "the", "and", "for", "that", "this", "with", "they", "them", "very",
+        "really", "said", "like", "just", "have", "from", "were", "about",
+        "shopper", "shoppers", "customer", "customers", "people", "would",
+    }
+)
+
+
+def _cosine_vec(a: list[float], b: list[float]) -> float:
+    import math
+
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    return (dot / (na * nb)) if (na > 0 and nb > 0) else 0.0
+
+
+def _token_sim(a: str, b: str) -> float:
+    import re
+
+    ta = {w for w in re.findall(r"[a-z]{3,}", a.lower()) if w not in _QUOTE_STOP}
+    tb = {w for w in re.findall(r"[a-z]{3,}", b.lower()) if w not in _QUOTE_STOP}
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / max(1, min(len(ta), len(tb)))
+
+
+def _cluster_theme_label(quotes: list[str]) -> str:
+    import re
+
+    words: Counter[str] = Counter()
+    for q in quotes:
+        for w in re.findall(r"[a-z]{3,}", q.lower()):
+            if w not in _QUOTE_STOP:
+                words[w] += 1
+    top = [w.capitalize() for w, _ in words.most_common(3)]
+    return " · ".join(top) if top else "Shopper feedback"
+
+
+def cluster_verbatim_quotes(
+    quotes: list[dict[str, Any]],
+    *,
+    threshold: float = 0.78,
+    max_clusters: int = 6,
+) -> list[dict[str, Any]]:
+    """Cluster verbatim shopper quotes via cached 512-dim OpenAI embeddings
+    (``voice:qemb512:v1:{sha}``), falling back gracefully to token similarity
+    when OpenAI is unconfigured so clusters always remain deterministic."""
+    import hashlib
+    from django.conf import settings
+    from django.core.cache import cache
+
+    items = [q for q in quotes if isinstance(q, dict) and (q.get("quote") or "").strip()]
+    if len(items) < 2:
+        return []
+
+    vecs: list[list[float] | None] = [None] * len(items)
+    if (getattr(settings, "OPENAI_API_KEY", "") or "").strip():
+        try:
+            from utils.ai_telemetry import ai_telemetry_context
+            from utils.ai_text import embed_texts
+
+            keys = [
+                f"voice:qemb512:v1:{hashlib.sha256(str(q['quote']).encode('utf-8')).hexdigest()[:20]}"
+                for q in items
+            ]
+            cached = cache.get_many(keys) or {}
+            miss_idx: list[int] = []
+            miss_txt: list[str] = []
+            for idx, (q, k) in enumerate(zip(items, keys)):
+                v = cached.get(k)
+                if isinstance(v, list):
+                    vecs[idx] = v
+                else:
+                    miss_idx.append(idx)
+                    miss_txt.append(str(q["quote"])[:400])
+            if miss_txt:
+                with ai_telemetry_context(feature="voice_quote_clusters_512"):
+                    embedded, _emb_model = embed_texts(miss_txt[:40], dimensions=512, timeout=12.0)
+                if embedded and len(embedded) == len(miss_txt[:40]):
+                    to_set = {}
+                    for i, v in zip(miss_idx[:40], embedded):
+                        vecs[i] = v
+                        to_set[keys[i]] = v
+                    try:
+                        cache.set_many(to_set, timeout=14 * 86400)
+                    except Exception:  # noqa: BLE001
+                        pass
+        except Exception:  # noqa: BLE001 — fail open to lexical clustering
+            logger.debug("voice quote 512-dim embedding skipped", exc_info=True)
+
+    # Greedy centroid-free single-linkage clustering (fast, deterministic, <=40 quotes)
+    clusters: list[dict[str, Any]] = []
+    for idx, q in enumerate(items):
+        q_vec = vecs[idx]
+        q_txt = str(q["quote"])
+        best_c = None
+        best_sim = 0.0
+        for c in clusters:
+            anchor_idx = c["anchor_idx"]
+            a_vec = vecs[anchor_idx]
+            if q_vec is not None and a_vec is not None:
+                sim = _cosine_vec(q_vec, a_vec)
+                cutoff = threshold
+            else:
+                sim = _token_sim(q_txt, items[anchor_idx]["quote"])
+                cutoff = 0.55
+            if sim >= cutoff and sim > best_sim:
+                best_sim = sim
+                best_c = c
+        if best_c is None:
+            clusters.append(
+                {
+                    "anchor_idx": idx,
+                    "quotes": [q_txt],
+                    "markets": Counter([q["state_code"]] if q.get("state_code") else []),
+                    "retailers": Counter([q["retailer"]] if q.get("retailer") else []),
+                }
+            )
+        else:
+            best_c["quotes"].append(q_txt)
+            if q.get("state_code"):
+                best_c["markets"][q["state_code"]] += 1
+            if q.get("retailer"):
+                best_c["retailers"][q["retailer"]] += 1
+
+    multi = [c for c in clusters if len(c["quotes"]) >= 2]
+    multi.sort(key=lambda c: (-len(c["quotes"]), c["quotes"][0].casefold()))
+    out: list[dict[str, Any]] = []
+    for c in multi[:max_clusters]:
+        out.append(
+            {
+                "theme": _cluster_theme_label(c["quotes"]),
+                "count": len(c["quotes"]),
+                "representative_quote": c["quotes"][0],
+                "sample_quotes": c["quotes"][:4],
+                "top_markets": [k for k, _ in c["markets"].most_common(3)],
+                "top_retailers": [k for k, _ in c["retailers"].most_common(3)],
+            }
+        )
+    return out
 
 
 def build_voice_intelligence(
@@ -528,6 +687,9 @@ def _to_gql(tenant_id: strawberry.ID, payload: dict[str, Any]) -> TenantVoiceInt
         ],
         verbatim_quotes=[
             VoiceQuoteItem(**item) for item in (payload.get("verbatim_quotes") or [])
+        ],
+        quote_clusters=[
+            VoiceQuoteCluster(**item) for item in (payload.get("quote_clusters") or [])
         ],
     )
 

@@ -458,3 +458,96 @@ def public_training_credential_upload(request: HttpRequest, code: str) -> JsonRe
             status=400,
         )
     return JsonResponse(result)
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def public_training_realtime_token(request: HttpRequest, code: str) -> JsonResponse:
+    """Mint an ephemeral OpenAI Realtime WebRTC client secret for live spoken
+    Brand Pitch Coaching & shopper objection roleplay inside `/training/:code`."""
+    from utils.ai_telemetry import ai_telemetry_context
+    from utils.ai_text import AiUnavailable, create_realtime_client_secret
+
+    ip = _client_ip(request)
+    if _rate_limited("realtime-ip", ip, limit=12, window_seconds=600):
+        return JsonResponse(
+            {"available": False, "message": "Too many voice coaching sessions — try again shortly."},
+            status=429,
+        )
+
+    hub = _load_active_hub(code)
+    if hub is None:
+        return JsonResponse(
+            {"available": False, "message": "Training link not found."},
+            status=404,
+        )
+    tenant = hub.tenant
+    brand_name = (getattr(tenant, "name", None) or "this brand").strip()
+    if _rate_limited("realtime-tenant", str(tenant.id), limit=120, window_seconds=3600):
+        return JsonResponse(
+            {"available": False, "message": "Voice coaching is busy right now — try again shortly."},
+            status=429,
+        )
+
+    data = _json_body(request)
+    lang = str(data.get("lang") or "en").strip().lower()[:2]
+    if lang not in {"en", "es"}:
+        lang = "en"
+
+    kit = _brand_kit_payload(tenant)
+    talking = (kit.get("talkingPoints") or "")[:900]
+    msrp = kit.get("targetMsrp") or ""
+    sku_names = [s["name"] for s in (kit.get("activeSkus") or [])[:8] if s.get("name")]
+    faq_bits = [
+        f"Q: {f.get('question', '')} A: {f.get('answer', '')}"
+        for f in (kit.get("shopperFaqs") or [])[:5]
+        if isinstance(f, dict) and f.get("question") and f.get("answer")
+    ]
+
+    lang_line = (
+        "Conduct this coaching session naturally in Spanish (Español)."
+        if lang == "es"
+        else "Conduct this coaching session naturally in English."
+    )
+    instructions = (
+        f"You are a live retail sampling Pitch Coach for {brand_name}. {lang_line} "
+        "Roleplay as a curious grocery shopper asking 2–3 realistic questions (ingredients, taste, price, how it compares to competitors), "
+        "then give brief, encouraging 1-sentence coaching feedback on the Brand Ambassador's pitch using ONLY the brand facts below. "
+        "Keep every reply under 2 short sentences so it feels snappy and conversational.\n"
+        f"Brand: {brand_name}\n"
+        + (f"Target MSRP: {msrp}\n" if msrp else "")
+        + (f"SKUs: {', '.join(sku_names)}\n" if sku_names else "")
+        + (f"Talking points: {talking}\n" if talking else "")
+        + ("Shopper FAQs:\n" + "\n".join(faq_bits) if faq_bits else "")
+    )
+    voice = "sage" if lang == "es" else "coral"
+    try:
+        with ai_telemetry_context(
+            feature="training_realtime_pitch_coach",
+            tenant_id=tenant.id,
+            tenant_name=brand_name,
+        ):
+            token_info = create_realtime_client_secret(
+                instructions=instructions,
+                voice=voice,
+            )
+    except AiUnavailable as exc:
+        return JsonResponse(
+            {"available": False, "message": str(exc) or "Live Pitch Coach is unavailable right now."},
+            status=503,
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("training realtime-token failed code=%s", code)
+        return JsonResponse(
+            {"available": False, "message": "Live Pitch Coach is unavailable right now."},
+            status=503,
+        )
+
+    return JsonResponse(
+        {
+            "available": True,
+            **token_info,
+            "lang": lang,
+            "brandName": brand_name,
+        }
+    )

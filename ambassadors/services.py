@@ -1971,8 +1971,12 @@ class AmbassadorQueriesService(SparkGraphQLMixin):
                     )
 
             talent_search = getattr(filters, "talent_search", None) if filters else None
+            semantic_search = bool(getattr(filters, "semantic_search", False)) if filters else False
             if talent_search and talent_search.strip():
-                queryset = apply_talent_search(queryset, talent_search)
+                if semantic_search:
+                    queryset = apply_semantic_talent_search(queryset, talent_search)
+                else:
+                    queryset = apply_talent_search(queryset, talent_search)
 
             cert_tid_raw = getattr(filters, "certified_for_tenant_id", None) if filters else None
             if cert_tid_raw:
@@ -4716,3 +4720,127 @@ def apply_talent_search(queryset, text: str):
             | (Q(user__email__icontains=word) & real_email)
         )
     return queryset
+
+
+def apply_semantic_talent_search(queryset, text: str, *, max_candidates: int = 250):
+    """Rank Ambassadors semantically over bio, about_me, college, address, and
+    name using cached 512-dim OpenAI embeddings (``ba:emb512:v1:{id}:{sha}``).
+
+    Falls back seamlessly to :func:`apply_talent_search` when the query is a
+    phone number, OpenAI is unconfigured, or embeddings fail.
+    """
+    import hashlib
+    import math
+    import re
+    from django.conf import settings
+    from django.core.cache import cache
+    from django.db.models import Case, IntegerField, When
+
+    clean = (text or "").strip()
+    if not clean:
+        return queryset
+    digits = re.sub(r"\D", "", clean)
+    if len(digits) >= 3 and re.match(_PHONE_QUERY_PATTERN, clean):
+        return apply_talent_search(queryset, clean)
+    if not (getattr(settings, "OPENAI_API_KEY", "") or "").strip():
+        return apply_talent_search(queryset, clean)
+
+    rows = list(
+        queryset.select_related("user")
+        .only(
+            "id",
+            "bio",
+            "about_me",
+            "college",
+            "address",
+            "rating",
+            "user__first_name",
+            "user__last_name",
+        )
+        .order_by("-rating", "-id")[:max_candidates]
+    )
+    if not rows:
+        return queryset.none()
+
+    profiles: list[tuple[int, str, str]] = []
+    keys: list[str] = []
+    for amb in rows:
+        u = getattr(amb, "user", None)
+        name = f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}".strip()
+        desc = " | ".join(
+            p.strip()
+            for p in [
+                name,
+                getattr(amb, "address", "") or "",
+                getattr(amb, "college", "") or "",
+                getattr(amb, "about_me", "") or "",
+                getattr(amb, "bio", "") or "",
+            ]
+            if p and str(p).strip()
+        )[:500]
+        if not desc:
+            continue
+        sha = hashlib.sha256(desc.encode("utf-8")).hexdigest()[:16]
+        ckey = f"ba:emb512:v1:{amb.id}:{sha}"
+        profiles.append((amb.id, desc, ckey))
+        keys.append(ckey)
+    if not profiles:
+        return apply_talent_search(queryset, clean)
+
+    try:
+        from utils.ai_telemetry import ai_telemetry_context
+        from utils.ai_text import embed_texts
+
+        cached = cache.get_many(keys) or {}
+        miss_idx: list[int] = []
+        miss_txt: list[str] = []
+        for idx, (_aid, desc, ckey) in enumerate(profiles):
+            if not isinstance(cached.get(ckey), list):
+                miss_idx.append(idx)
+                miss_txt.append(desc)
+
+        with ai_telemetry_context(feature="talent_semantic_search_512"):
+            q_vecs, _q_model = embed_texts([clean], dimensions=512, timeout=10.0)
+            if not q_vecs or not q_vecs[0]:
+                return apply_talent_search(queryset, clean)
+            q_vec = q_vecs[0]
+            if miss_txt:
+                new_vecs, _d_model = embed_texts(miss_txt[:100], dimensions=512, timeout=15.0)
+                if new_vecs and len(new_vecs) == len(miss_txt[:100]):
+                    to_set = {}
+                    for i, v in zip(miss_idx[:100], new_vecs):
+                        ckey = profiles[i][2]
+                        cached[ckey] = v
+                        to_set[ckey] = v
+                    try:
+                        cache.set_many(to_set, timeout=14 * 86400)
+                    except Exception:  # noqa: BLE001
+                        pass
+    except Exception:  # noqa: BLE001
+        return apply_talent_search(queryset, clean)
+
+    def _cos(a: list[float], b: list[float]) -> float:
+        if not a or not b or len(a) != len(b):
+            return 0.0
+        dot = sum(x * y for x, y in zip(a, b))
+        na = math.sqrt(sum(x * x for x in a))
+        nb = math.sqrt(sum(y * y for y in b))
+        return (dot / (na * nb)) if (na > 0 and nb > 0) else 0.0
+
+    scored: list[tuple[float, int]] = []
+    for aid, _desc, ckey in profiles:
+        vec = cached.get(ckey)
+        if isinstance(vec, list):
+            sim = _cos(q_vec, vec)
+            if sim >= 0.24:
+                scored.append((sim, aid))
+    if not scored:
+        return apply_talent_search(queryset, clean)
+
+    scored.sort(key=lambda pair: -pair[0])
+    ordered_ids = [aid for _sim, aid in scored[:60]]
+    preserved = Case(
+        *[When(id=pk, then=pos) for pos, pk in enumerate(ordered_ids)],
+        output_field=IntegerField(),
+    )
+    return queryset.filter(id__in=ordered_ids).order_by(preserved)

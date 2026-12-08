@@ -66,6 +66,7 @@ class Filters:
     approved_only: bool = True
     picks_only: bool = False
     sort: str = ""
+    semantic: bool = False
 
     def has_tag_filters(self) -> bool:
         return bool(
@@ -138,6 +139,7 @@ def clean_filters(raw: dict, *, is_staff: bool) -> Filters:
         approved_only=True if not is_staff else raw.get("approved_only") is not False,
         picks_only=bool(raw.get("picks_only")),
         sort=sort if sort in SORTS else "",
+        semantic=bool(raw.get("semantic")),
     )
 
 
@@ -305,6 +307,133 @@ def _photo(recap_file, *, is_staff: bool) -> dict | None:
     }
 
 
+def _photo_embedding_text(recap_file) -> str:
+    """Compact descriptor text for 512-dim photo library semantic search."""
+    from recaps.photo_picks import _related
+
+    tag = _related(recap_file, "library_tag")
+    if tag is None or tag.status != "tagged":
+        return ""
+    recap = recap_file.custom_recap
+    parts = [
+        tag.caption or "",
+        " ".join(tag.shows or []),
+        tag.crowd_size or "",
+        tag.setting or "",
+        " ".join(tag.product_names or []),
+        getattr(getattr(recap, "retailer", None), "name", "") or recap.typed_store_name or "",
+        getattr(getattr(recap, "location", None), "name", "") or "",
+    ]
+    return " | ".join(p.strip() for p in parts if p and p.strip())[:600]
+
+
+def _cosine(a: list[float], b: list[float]) -> float:
+    import math
+
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    return (dot / (na * nb)) if (na > 0 and nb > 0) else 0.0
+
+
+def _semantic_photo_rank(
+    base_without_text,
+    text_query: str,
+    *,
+    is_staff: bool,
+    first: int,
+    offset: int,
+) -> tuple[list[dict], int] | None:
+    """512-dim cached embedding semantic search over visible tagged photos."""
+    import hashlib
+    from django.conf import settings
+    from django.core.cache import cache
+    from utils.ai_telemetry import ai_telemetry_context
+    from utils.ai_text import embed_texts
+
+    if not (text_query or "").strip():
+        return None
+    if not (getattr(settings, "OPENAI_API_KEY", "") or "").strip():
+        return None
+
+    candidates = list(
+        base_without_text.filter(library_tag__status="tagged")
+        .select_related(
+            "file_recap_category",
+            "custom_recap",
+            "custom_recap__retailer",
+            "custom_recap__location",
+            "custom_recap__state",
+            "custom_recap__event",
+            "custom_recap__event__retailer",
+            "custom_recap__event__request__retailer",
+            "custom_recap__event__state",
+            "library_tag",
+            "photo_score",
+            "staff_pick",
+            "receipt_reading",
+        )
+        .order_by(F("library_tag__quality_score").desc(nulls_last=True), "-id")[:200]
+    )
+    if not candidates:
+        return None
+
+    doc_texts: list[tuple[object, str, str]] = []
+    cache_keys: list[str] = []
+    for f in candidates:
+        desc = _photo_embedding_text(f)
+        if not desc:
+            continue
+        sha = hashlib.sha256(desc.encode("utf-8")).hexdigest()[:16]
+        ckey = f"photo:emb512:v1:{f.id}:{sha}"
+        doc_texts.append((f, desc, ckey))
+        cache_keys.append(ckey)
+    if not doc_texts:
+        return None
+
+    cached_vecs = cache.get_many(cache_keys) or {}
+    missing_indices: list[int] = []
+    missing_texts: list[str] = []
+    for idx, (_f, desc, ckey) in enumerate(doc_texts):
+        if not isinstance(cached_vecs.get(ckey), list):
+            missing_indices.append(idx)
+            missing_texts.append(desc)
+
+    with ai_telemetry_context(feature="photo_library_semantic_512"):
+        q_vecs, _q_model = embed_texts([text_query], dimensions=512, timeout=10.0)
+        if not q_vecs or not q_vecs[0]:
+            return None
+        q_vec = q_vecs[0]
+        if missing_texts:
+            new_vecs, _d_model = embed_texts(missing_texts[:80], dimensions=512, timeout=15.0)
+            if new_vecs and len(new_vecs) == len(missing_texts[:80]):
+                to_store = {}
+                for i, vec in zip(missing_indices[:80], new_vecs):
+                    ckey = doc_texts[i][2]
+                    cached_vecs[ckey] = vec
+                    to_store[ckey] = vec
+                try:
+                    cache.set_many(to_store, timeout=14 * 86400)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    scored: list[tuple[float, object]] = []
+    for f, _desc, ckey in doc_texts:
+        vec = cached_vecs.get(ckey)
+        if not isinstance(vec, list):
+            continue
+        sim = _cosine(q_vec, vec)
+        if sim >= 0.28:
+            scored.append((sim, f))
+    scored.sort(key=lambda pair: -pair[0])
+    total = len(scored)
+    sliced = [f for _sim, f in scored[offset : offset + first]]
+    photos = [p for p in (_photo(f, is_staff=is_staff) for f in sliced) if p]
+    return photos, total
+
+
 def search_photos(
     tenant_id: int,
     filters: Filters,
@@ -314,6 +443,7 @@ def search_photos(
     offset: int = 0,
 ) -> dict:
     """One page of photos plus the choices that exist for this brand."""
+    from dataclasses import replace
     from photo_library.models import RecapPhotoTag
     from photo_library.vision import catalog_labels
 
@@ -333,10 +463,37 @@ def search_photos(
     in_scope = base.count()
     tagged = base.filter(library_tag__status=RecapPhotoTag.STATUS_TAGGED).count()
 
-    qs, query = narrow(base, filters)
-    total = qs.count()
     first = max(1, min(int(first or 60), MAX_PAGE))
     offset = max(0, min(int(offset or 0), MAX_OFFSET))
+    semantic_used = False
+
+    qs, query = narrow(base, filters)
+    total = qs.count()
+
+    # Semantic 512-dim search when explicitly toggled OR as zero/sparse-hit fallback on free text
+    if filters.text and (filters.semantic or total < 6):
+        no_text_qs, _ = narrow(base, replace(filters, text=""))
+        sem = _semantic_photo_rank(
+            no_text_qs,
+            filters.text,
+            is_staff=is_staff,
+            first=first,
+            offset=offset,
+        )
+        if sem is not None and (filters.semantic or sem[1] > total):
+            photos, total = sem
+            semantic_used = True
+            return {
+                "total": total,
+                "in_scope": in_scope,
+                "tagged": tagged,
+                "photos": photos,
+                "states": states,
+                "products": [{"key": str(pid), "label": label} for pid, label in catalog_labels(tenant_id)],
+                "approved_only": filters.approved_only,
+                "semantic_used": semantic_used,
+            }
+
     page = _ordered(
         qs.select_related(
             "file_recap_category",
@@ -365,6 +522,7 @@ def search_photos(
         "states": states,
         "products": [{"key": str(pid), "label": label} for pid, label in catalog_labels(tenant_id)],
         "approved_only": filters.approved_only,
+        "semantic_used": semantic_used,
     }
 
 

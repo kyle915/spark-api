@@ -492,6 +492,95 @@ async def _authorize_tenant_member_or_admin(
 
 
 @strawberry.type
+class BrandKitWebsiteDraftCitationType:
+    title: str
+    url: str
+
+
+@strawberry.type
+class BrandKitWebsiteDraftFaqType:
+    question: str
+    answer: str
+
+
+@strawberry.type
+class BrandKitWebsiteDraftResponse:
+    success: bool
+    message: str
+    brand_name: str = ""
+    brand_summary: str = ""
+    talking_points: str = ""
+    target_msrp: str | None = None
+    shopper_faqs: list[BrandKitWebsiteDraftFaqType] = strawberry.field(default_factory=list)
+    suggested_skus: list[str] = strawberry.field(default_factory=list)
+    competitors: list[str] = strawberry.field(default_factory=list)
+    citations: list[BrandKitWebsiteDraftCitationType] = strawberry.field(default_factory=list)
+
+
+_DRAFT_BRAND_KIT_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "brandName",
+        "brandSummary",
+        "talkingPoints",
+        "targetMsrp",
+        "shopperFaqs",
+        "suggestedSkus",
+        "competitors",
+    ],
+    "properties": {
+        "brandName": {"type": "string"},
+        "brandSummary": {"type": "string"},
+        "talkingPoints": {"type": "string"},
+        "targetMsrp": {"type": "string"},
+        "shopperFaqs": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["question", "answer"],
+                "properties": {
+                    "question": {"type": "string"},
+                    "answer": {"type": "string"},
+                },
+            },
+        },
+        "suggestedSkus": {"type": "array", "items": {"type": "string"}},
+        "competitors": {"type": "array", "items": {"type": "string"}},
+    },
+}
+
+
+def _normalize_public_website_url(raw: str) -> str:
+    """Validate and normalize a public HTTP(S) brand website URL (SSRF-safe)."""
+    import ipaddress
+    from urllib.parse import urlsplit
+
+    s = (raw or "").strip()
+    if not s:
+        raise ValueError("Enter a brand website URL.")
+    if "://" not in s:
+        s = "https://" + s
+    parts = urlsplit(s)
+    if parts.scheme not in ("http", "https"):
+        raise ValueError("Website URL must use http:// or https://.")
+    host = (parts.hostname or "").strip().lower()
+    if not host or "." not in host or host in ("localhost", "127.0.0.1", "0.0.0.0", "::1"):
+        raise ValueError("Enter a public brand website domain (e.g. liquiddeath.com).")
+    if host.endswith((".local", ".internal", ".localhost")):
+        raise ValueError("Private or internal URLs are not allowed.")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            raise ValueError("Private IP addresses are not allowed.")
+    except ValueError as exc:
+        if "Private IP" in str(exc):
+            raise
+    return f"{parts.scheme}://{host}{parts.path or '/'}"[:300]
+
+
+@strawberry.type
 class BrandKitQueries:
     @strawberry.field(permission_classes=[IsClientOrSparkAdmin])
     async def brand_kit(
@@ -756,4 +845,134 @@ class BrandKitMutations:
             proposal=proposal_dto,
             brand_kit=kit_dto,
             client_mutation_id=input.client_mutation_id,
+        )
+
+    @strawberry.mutation(permission_classes=[IsClientOrSparkAdmin])
+    async def draft_brand_kit_from_website(
+        self,
+        info: strawberry.Info,
+        website_url: str,
+        brand_name: str | None = None,
+        tenant_id: strawberry.ID | None = None,
+    ) -> BrandKitWebsiteDraftResponse:
+        """1-Click Brand Onboarding Auto-Builder using OpenAI Responses web_search.
+
+        Inspects the brand's public website and returns a structured, non-mutating
+        Brand Kit draft (talking points, target MSRP, shopper FAQs, suggested SKUs,
+        and competitors) for review before saving or proposing.
+        """
+        from utils.ai_telemetry import ai_telemetry_context
+        from utils.ai_text import generate_web_search_json
+
+        try:
+            clean_url = _normalize_public_website_url(website_url)
+        except ValueError as exc:
+            return BrandKitWebsiteDraftResponse(success=False, message=str(exc))
+
+        hint_name = " ".join((brand_name or "").split())[:120]
+        tenant_label = hint_name
+        resolved_tid: int | None = None
+        if tenant_id:
+            try:
+                _user, tenant_obj, _is_admin = await _authorize_tenant_member_or_admin(
+                    info, tenant_id
+                )
+                resolved_tid = tenant_obj.id
+                tenant_label = tenant_label or getattr(tenant_obj, "name", "") or ""
+            except GraphQLError as exc:
+                return BrandKitWebsiteDraftResponse(success=False, message=str(exc.message))
+
+        system = (
+            "You are a CPG retail field-marketing onboarding strategist. Search the brand's public "
+            "website and retail product pages to build a crisp, factual Brand Kit draft for Brand "
+            "Ambassadors running in-store sampling demos. Never invent certifications, health claims, "
+            "or prices that aren't publicly listed. "
+            "talkingPoints: 4–6 punchy, easy-to-speak bullets (newline-separated, under 1200 chars). "
+            "targetMsrp: single unit or pack retail price as plain decimal string like '3.49' or '' if unclear. "
+            "shopperFaqs: 4–6 concise real shopper Q&As (ingredients, taste, dietary, where to find, price). "
+            "suggestedSkus: up to 12 flagship retail SKU / flavor names. "
+            "competitors: up to 6 closest shelf competitors."
+        )
+        user_prompt = (
+            f"Brand website: {clean_url}\n"
+            + (f"Brand name: {tenant_label}\n" if tenant_label else "")
+            + "Research this brand's flagship retail products, key differentiators, retail price (MSRP), "
+            "common shopper questions, and top shelf competitors."
+        )
+
+        def _run():
+            with ai_telemetry_context(
+                feature="brand_kit_website_draft",
+                tenant_id=resolved_tid,
+                tenant_name=tenant_label,
+            ):
+                return generate_web_search_json(
+                    system,
+                    user_prompt,
+                    schema=_DRAFT_BRAND_KIT_SCHEMA,
+                    max_tokens=1600,
+                    timeout=35.0,
+                    reasoning=False,
+                )
+
+        parsed, citations = await sync_to_async(_run, thread_sensitive=False)()
+        if not isinstance(parsed, dict):
+            return BrandKitWebsiteDraftResponse(
+                success=False,
+                message="Could not draft a Brand Kit from that website right now. Check the URL or fill in manually.",
+            )
+
+        out_name = " ".join(str(parsed.get("brandName") or tenant_label).split())[:120]
+        summary = " ".join(str(parsed.get("brandSummary") or "").split())[:500]
+        talking = str(parsed.get("talkingPoints") or "").replace("\r", "").strip()[:TALKING_POINTS_MAX_CHARS]
+        raw_msrp = str(parsed.get("targetMsrp") or "").strip()
+        try:
+            msrp_dec = _parse_msrp(raw_msrp) if raw_msrp else None
+            msrp_str = _format_msrp(msrp_dec)
+        except ValueError:
+            msrp_str = None
+
+        faqs: list[BrandKitWebsiteDraftFaqType] = []
+        for item in (parsed.get("shopperFaqs") or [])[:8]:
+            if not isinstance(item, dict):
+                continue
+            q = " ".join(str(item.get("question") or "").split())[:240]
+            a = " ".join(str(item.get("answer") or "").split())[:600]
+            if q and a:
+                faqs.append(BrandKitWebsiteDraftFaqType(question=q, answer=a))
+
+        skus: list[str] = []
+        for s in (parsed.get("suggestedSkus") or [])[:12]:
+            clean_s = " ".join(str(s or "").split())[:100]
+            if clean_s and clean_s not in skus:
+                skus.append(clean_s)
+
+        comps: list[str] = []
+        for c in (parsed.get("competitors") or [])[:8]:
+            clean_c = " ".join(str(c or "").split())[:80]
+            if clean_c and clean_c not in comps:
+                comps.append(clean_c)
+
+        cite_dtos: list[BrandKitWebsiteDraftCitationType] = []
+        seen_urls: set[str] = set()
+        for c in citations or []:
+            if not isinstance(c, dict):
+                continue
+            u = str(c.get("url") or "").strip()
+            t = str(c.get("title") or u).strip()[:160]
+            if u and u not in seen_urls:
+                seen_urls.add(u)
+                cite_dtos.append(BrandKitWebsiteDraftCitationType(title=t, url=u))
+
+        return BrandKitWebsiteDraftResponse(
+            success=True,
+            message=f"Drafted Brand Kit for {out_name or 'brand'} from {clean_url}. Review and edit before saving.",
+            brand_name=out_name,
+            brand_summary=summary,
+            talking_points=talking,
+            target_msrp=msrp_str,
+            shopper_faqs=faqs,
+            suggested_skus=skus,
+            competitors=comps,
+            citations=cite_dtos[:8],
         )

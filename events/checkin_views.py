@@ -2969,3 +2969,313 @@ def public_checkin_shift_status(request: HttpRequest, code: str) -> HttpResponse
             ),
         }
     )
+
+
+# --------------------------------------------------------------------------
+# POST realtime-token  (OpenAI Realtime WebRTC hands-free spoken debrief)
+# --------------------------------------------------------------------------
+@csrf_exempt
+@require_http_methods(["POST"])
+def public_checkin_realtime_token(request: HttpRequest, code: str) -> HttpResponse:
+    """Mint an ephemeral OpenAI Realtime WebRTC client secret for a hands-free
+    post-shift spoken recap debrief. Auth via check-in session token."""
+    from utils.ai_telemetry import ai_telemetry_context
+    from utils.ai_text import AiUnavailable, create_realtime_client_secret
+
+    ip = _client_ip(request)
+    if _over_limit("realtime-ip", ip, limit=12, window=600):
+        return _rate_limited()
+    data = _body(request)
+    loaded, err = _load_session(code, data.get("session") or "")
+    if err is not None:
+        return err
+    event, ambassador = loaded
+    who = f"{event.id}:{getattr(ambassador, 'id', '')}"
+    if _over_limit("realtime-session", who, limit=6, window=600):
+        return _rate_limited()
+
+    lang = str(data.get("lang") or "en").strip().lower()[:2]
+    if lang not in {"en", "es"}:
+        lang = "en"
+
+    tenant = getattr(event, "tenant", None)
+    brand_name = (getattr(tenant, "name", None) or "the brand").strip()
+    store_name = (getattr(event, "name", None) or "this store").strip()
+    template = checkin_web.serialize_template(event) or {}
+    field_labels: list[str] = []
+    for f in (template.get("fields") or [])[:18]:
+        if not isinstance(f, dict):
+            continue
+        lbl = str(f.get("label") or f.get("name") or "").strip()
+        if lbl and lbl not in field_labels:
+            field_labels.append(lbl)
+
+    lang_line = (
+        "Respond naturally and concisely in Spanish (Español). Keep every turn under 2 short sentences."
+        if lang == "es"
+        else "Respond naturally and concisely in English. Keep every turn under 2 short sentences."
+    )
+    fields_line = (
+        "Ask about these recap fields one quick group at a time: " + ", ".join(field_labels[:12]) + "."
+        if field_labels
+        else "Ask for total samples given, shopper engagements, units sold, top shopper feedback, and any shelf or stock notes."
+    )
+    instructions = (
+        f"You are Spark, a friendly, concise field debrief assistant helping a Brand Ambassador wrap up their shift "
+        f"for {brand_name} at {store_name}. {lang_line} "
+        f"{fields_line} "
+        "Wait for the BA to answer, confirm numbers clearly out loud, and do NOT invent any figures. "
+        "Never ask for or mention store manager contact info or demo kit tracking. "
+        "Once you have the key numbers and shopper feedback, summarize them briefly and tell the BA to tap Apply to Form."
+    )
+
+    voice = "coral" if lang == "en" else "sage"
+    try:
+        with ai_telemetry_context(
+            feature="checkin_realtime_debrief",
+            tenant_id=getattr(tenant, "id", None),
+            tenant_name=brand_name,
+        ):
+            token_info = create_realtime_client_secret(
+                instructions=instructions,
+                voice=voice,
+            )
+    except AiUnavailable as exc:
+        return JsonResponse(
+            {"available": False, "message": str(exc) or "Live voice debrief is unavailable right now."},
+            status=503,
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("checkin realtime-token failed code=%s", code)
+        return JsonResponse(
+            {"available": False, "message": "Live voice debrief is unavailable right now."},
+            status=503,
+        )
+
+    return JsonResponse(
+        {
+            "available": True,
+            **token_info,
+            "lang": lang,
+            "brandName": brand_name,
+            "storeName": store_name,
+            "templateFields": field_labels[:12],
+        }
+    )
+
+
+# --------------------------------------------------------------------------
+# GET / POST prep-audio  (OpenAI TTS EN/ES spoken Store Prep Brief, GCS cached)
+# --------------------------------------------------------------------------
+_PREP_AUDIO_SCRUB_RE = re.compile(
+    r"(?:store\s+manager|manager\s+(?:name|phone|contact)|demo\s+kit|"
+    r"\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b|"
+    r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})",
+    re.IGNORECASE,
+)
+
+
+def _build_prep_audio_script(event, kit: dict, *, lang: str = "en") -> str:
+    """Compose a concise ~45-second manager-free, demo-kit-free spoken store prep brief."""
+    tenant = getattr(event, "tenant", None)
+    brand = (getattr(tenant, "name", None) or "this brand").strip()
+    store = (getattr(event, "name", None) or "your store").strip()
+    parts: list[str] = []
+
+    if lang == "es":
+        parts.append(f"Resumen rápido de preparación para {brand} en {store}.")
+    else:
+        parts.append(f"Quick pre-shift prep brief for {brand} at {store}.")
+
+    skus = [str(s).strip() for s in (kit.get("skus") or []) if str(s).strip()][:5]
+    if skus:
+        joined = ", ".join(skus)
+        parts.append(
+            f"Productos destacados hoy: {joined}."
+            if lang == "es"
+            else f"Featured SKUs for today: {joined}."
+        )
+
+    msrp = str(kit.get("targetMsrp") or "").strip()
+    if msrp:
+        parts.append(
+            f"Precio de referencia sugerido: {msrp}."
+            if lang == "es"
+            else f"Target retail price is {msrp}."
+        )
+
+    talking = " ".join(str(kit.get("talkingPoints") or "").split())[:420]
+    if talking and not _PREP_AUDIO_SCRUB_RE.search(talking):
+        parts.append(
+            f"Puntos clave de venta: {talking}"
+            if lang == "es"
+            else f"Key talking points: {talking}"
+        )
+
+    risk = kit.get("stockRisk") if isinstance(kit.get("stockRisk"), dict) else None
+    if risk and risk.get("level") in ("high", "watch") and risk.get("reason"):
+        reason = " ".join(str(risk.get("reason") or "").split())[:200]
+        parts.append(
+            f"Alerta de inventario: {reason}"
+            if lang == "es"
+            else f"Shelf watch: {reason}"
+        )
+
+    raw_notes = str(kit.get("logisticsNotes") or "")
+    safe_lines = [
+        line.strip()
+        for line in raw_notes.splitlines()
+        if line.strip() and not _PREP_AUDIO_SCRUB_RE.search(line)
+    ]
+    if safe_lines:
+        notes_text = " ".join(safe_lines)[:260]
+        parts.append(
+            f"Notas de la tienda: {notes_text}"
+            if lang == "es"
+            else f"Store logistics: {notes_text}"
+        )
+
+    faqs = kit.get("shopperFaqs") if isinstance(kit.get("shopperFaqs"), list) else []
+    if faqs and isinstance(faqs[0], dict):
+        q = str(faqs[0].get("question") or "").strip()
+        a = str(faqs[0].get("answer") or "").strip()
+        if q and a:
+            parts.append(
+                f"Pregunta frecuente de clientes: {q} Respuesta: {a[:160]}"
+                if lang == "es"
+                else f"Top shopper question: {q} Answer: {a[:160]}"
+            )
+
+    parts.append(
+        "¡Mucho éxito en tu turno!"
+        if lang == "es"
+        else "Have a great shift!"
+    )
+    return " ".join(parts)[:1800]
+
+
+@csrf_exempt
+@require_http_methods(["GET", "POST"])
+def public_checkin_prep_audio(request: HttpRequest, code: str) -> HttpResponse:
+    """Return a cached EN/ES MP3 spoken Store Prep Brief (OpenAI TTS)."""
+    import hashlib
+    from recaps.store_prep_kit import build_store_prep_kit
+    from utils.ai_telemetry import ai_telemetry_context
+    from utils.ai_text import AiUnavailable, generate_speech_audio
+    from utils.gcs import blob_exists, generate_download_url, upload_bytes
+
+    ip = _client_ip(request)
+    if _over_limit("prep-audio-ip", ip, limit=25, window=600):
+        return _rate_limited()
+
+    data = _body(request) if request.method == "POST" else {}
+    session = (
+        data.get("session")
+        or request.GET.get("session")
+        or request.META.get("HTTP_X_CHECKIN_SESSION")
+        or ""
+    )
+    loaded, err = _load_session(code, session)
+    if err is not None:
+        return err
+    event, _ambassador = loaded
+
+    lang = str(data.get("lang") or request.GET.get("lang") or "en").strip().lower()[:2]
+    if lang not in {"en", "es"}:
+        lang = "en"
+    voice = "sage" if lang == "es" else "coral"
+
+    kit = build_store_prep_kit(event)
+    script = _build_prep_audio_script(event, kit, lang=lang)
+    digest = hashlib.sha256(f"{lang}:{voice}:{script}".encode("utf-8")).hexdigest()[:24]
+    tenant_id = getattr(event, "tenant_id", None) or 0
+    blob_name = f"tts-cache/prep/{tenant_id}/{digest}.mp3"
+
+    # 1. Check GCS cache first (zero OpenAI cost on repeat plays)
+    try:
+        if getattr(settings, "GS_BUCKET_NAME", "") and blob_exists(blob_name):
+            url = generate_download_url(
+                blob_name,
+                expiration_minutes=120,
+                response_type="audio/mpeg",
+                response_disposition="inline",
+            )
+            return JsonResponse(
+                {
+                    "available": True,
+                    "audioUrl": url,
+                    "audioBase64": None,
+                    "script": script,
+                    "lang": lang,
+                    "voice": voice,
+                    "cached": True,
+                }
+            )
+    except Exception:  # noqa: BLE001
+        logger.debug("prep-audio GCS cache check skipped", exc_info=True)
+
+    # 2. Generate MP3 via OpenAI TTS
+    tts_instructions = (
+        "Speak clearly, warmly, and energetically in natural Spanish like a field coach briefing an ambassador before a store demo."
+        if lang == "es"
+        else "Speak clearly, warmly, and energetically like a field coach giving a 45-second pre-shift store brief."
+    )
+    try:
+        with ai_telemetry_context(
+            feature="checkin_prep_audio_tts",
+            tenant_id=tenant_id or None,
+            tenant_name=getattr(getattr(event, "tenant", None), "name", "") or "",
+        ):
+            mp3_bytes = generate_speech_audio(
+                script,
+                voice=voice,
+                instructions=tts_instructions,
+            )
+    except AiUnavailable as exc:
+        return JsonResponse(
+            {"available": False, "message": str(exc) or "Audio prep brief is unavailable right now."},
+            status=503,
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("checkin prep-audio failed code=%s", code)
+        return JsonResponse(
+            {"available": False, "message": "Audio prep brief is unavailable right now."},
+            status=503,
+        )
+
+    # 3. Persist to GCS cache (fail-open to inline base64 data URI if GCS unavailable)
+    try:
+        if getattr(settings, "GS_BUCKET_NAME", ""):
+            upload_bytes(blob_name, mp3_bytes, content_type="audio/mpeg")
+            url = generate_download_url(
+                blob_name,
+                expiration_minutes=120,
+                response_type="audio/mpeg",
+                response_disposition="inline",
+            )
+            return JsonResponse(
+                {
+                    "available": True,
+                    "audioUrl": url,
+                    "audioBase64": None,
+                    "script": script,
+                    "lang": lang,
+                    "voice": voice,
+                    "cached": False,
+                }
+            )
+    except Exception:  # noqa: BLE001
+        logger.debug("prep-audio GCS cache write skipped", exc_info=True)
+
+    b64 = base64.b64encode(mp3_bytes).decode("ascii")
+    return JsonResponse(
+        {
+            "available": True,
+            "audioUrl": None,
+            "audioBase64": f"data:audio/mpeg;base64,{b64}",
+            "script": script,
+            "lang": lang,
+            "voice": voice,
+            "cached": False,
+        }
+    )

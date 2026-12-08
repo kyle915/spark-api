@@ -43,6 +43,7 @@ class PhotoLibraryFilterInput:
     picks_only: bool = False
     # relevance | quality | newest
     sort: str | None = None
+    semantic: bool = False
 
 
 @strawberry.type
@@ -107,6 +108,7 @@ class PhotoLibraryPage:
     crowd_options: list[PhotoLibraryOption]
     setting_options: list[PhotoLibraryOption]
     approved_only: bool
+    semantic_used: bool = False
 
 
 @strawberry.type
@@ -185,6 +187,7 @@ def _raw(filters: PhotoLibraryFilterInput | None) -> dict:
         "approved_only": filters.approved_only,
         "picks_only": filters.picks_only,
         "sort": filters.sort,
+        "semantic": filters.semantic,
     }
 
 
@@ -230,6 +233,7 @@ class PhotoLibraryQueries:
             crowd_options=[PhotoLibraryOption(**o) for o in options["crowd_sizes"]],
             setting_options=[PhotoLibraryOption(**o) for o in options["settings"]],
             approved_only=data["approved_only"],
+            semantic_used=bool(data.get("semantic_used")),
         )
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])

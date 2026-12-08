@@ -40,4 +40,9 @@ urlpatterns = [
         training_views.public_training_credential_upload,
         name="academy.public_training_credential_upload",
     ),
+    path(
+        "training/<str:code>/realtime-token",
+        training_views.public_training_realtime_token,
+        name="academy.public_training_realtime_token",
+    ),
 ]

@@ -16,6 +16,11 @@ def enabled() -> bool:
     return bool(_get("BRAND_CHAT_ENABLED", True))
 
 
+def code_interpreter_enabled() -> bool:
+    """Allow Responses API code_interpreter container for Python math/tables."""
+    return bool(_get("BRAND_CHAT_CODE_INTERPRETER_ENABLED", True))
+
+
 def questions_per_hour_per_user() -> int:
     return int(_get("BRAND_CHAT_QUESTIONS_PER_HOUR", 20))
 

@@ -186,6 +186,16 @@ urlpatterns = [
         name="events.public_checkin_shift_status",
     ),
     path(
+        "checkin/<str:code>/realtime-token",
+        checkin_views.public_checkin_realtime_token,
+        name="events.public_checkin_realtime_token",
+    ),
+    path(
+        "checkin/<str:code>/prep-audio",
+        checkin_views.public_checkin_prep_audio,
+        name="events.public_checkin_prep_audio",
+    ),
+    path(
         "checkin/<str:code>/recap",
         checkin_views.public_checkin_recap,
         name="events.public_checkin_recap",

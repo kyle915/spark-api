@@ -189,6 +189,9 @@ class AmbassadorFiltersInput:
     # punctuation only) matches phone digits in any format. Never matches a
     # walk-up identity's synthetic checkin-<phone>@walkup.spark address.
     talent_search: str | None = None
+    # When True, rank talentSearch semantically over BA bios, skills, college,
+    # and markets using cached 512-dim OpenAI embeddings (falls back to keyword).
+    semantic_search: bool | None = None
     # Filter to BAs holding a valid BrandCertification for this tenant.
     certified_for_tenant_id: strawberry.ID | None = None
     # Filter to BAs holding an active, non-expired, non-rejected credential of
