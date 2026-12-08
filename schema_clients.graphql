@@ -7987,7 +7987,6 @@ type Mutation {
   saveWeeklyClientSummary(id: ID!, editedBody: String!): WeeklyClientSummaryResult!
   setWeeklyClientSummaryReviewed(id: ID!, reviewed: Boolean!): WeeklyClientSummaryResult!
   sendWeeklyClientSummary(id: ID!, recipients: [String!]!, message: String = null): WeeklyClientSummaryResult!
-  weeklyBriefAudio(tenantId: ID!, weekStart: String = null, period: String = null, voice: String = null): WeeklyBriefAudioResult!
   generateProgramBrief(tenantId: ID!, startDate: String!, endDate: String!, preset: String! = "custom"): ProgramBriefResult!
   saveProgramBrief(id: ID!, paragraph: String!, bullets: [String!]!, quote: String! = ""): ProgramBriefResult!
   setProgramBriefReviewed(id: ID!, reviewed: Boolean!): ProgramBriefResult!
@@ -15390,16 +15389,6 @@ input WeeklyAvailabilitySlotInput {
   startTime: String!
   endTime: String!
   note: String = null
-}
-
-type WeeklyBriefAudioResult {
-  ok: Boolean!
-  reason: String
-  audioUrl: String
-  audioBase64: String
-  script: String!
-  cached: Boolean!
-  voice: String!
 }
 
 type WeeklyBuyerReport {
