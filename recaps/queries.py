@@ -1468,6 +1468,14 @@ async def _legacy_recaps_list_queryset(
         ch_q = recap_chains_q(getattr(filters, "chains", None), is_custom=False)
         if ch_q is not None:
             queryset = queryset.filter(ch_q)
+    from events.distributor_scope import recap_distributor_q, user_distributor_ids
+
+    dist_scope = await sync_to_async(user_distributor_ids)(
+        getattr(getattr(info.context, "request", None), "user", None),
+        tenant_id,
+    )
+    if dist_scope:
+        queryset = queryset.filter(recap_distributor_q(dist_scope))
     return _apply_activation_bucket_filter(
         queryset,
         activation_bucket=filters.activation_bucket if filters else None,
@@ -1526,6 +1534,14 @@ async def _custom_recaps_list_queryset(
         ch_q = recap_chains_q(getattr(filters, "chains", None), is_custom=True)
         if ch_q is not None:
             queryset = queryset.filter(ch_q)
+    from events.distributor_scope import recap_distributor_q, user_distributor_ids
+
+    dist_scope = await sync_to_async(user_distributor_ids)(
+        getattr(getattr(info.context, "request", None), "user", None),
+        tenant_id,
+    )
+    if dist_scope:
+        queryset = queryset.filter(recap_distributor_q(dist_scope))
     # Custom list cards label by template name (same as FE
     # activationBucketForTypeName on customRecapTemplate.name).
     queryset = _apply_activation_bucket_filter(

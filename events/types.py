@@ -1655,6 +1655,14 @@ class RescheduleEventResponse:
 
 
 @strawberry.type
+class RescheduleRequestResponse:
+    success: bool
+    message: str
+    client_mutation_id: strawberry.ID | None = None
+    request: Request | None = None
+
+
+@strawberry.type
 class CancelDemoResponse:
     success: bool
     message: str

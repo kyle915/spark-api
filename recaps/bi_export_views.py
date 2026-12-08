@@ -60,29 +60,28 @@ def _resolve_tenant_for_bi_request(request: HttpRequest, *, dataset: str):
     # 2. Spark MCP OAuth Bearer token
     auth_header = (request.META.get("HTTP_AUTHORIZATION") or "").strip()
     if auth_header.lower().startswith("bearer "):
-        raw_bearer = auth_header[7:].strip()
-        if raw_bearer:
-            try:
-                from spark_mcp.access import authenticate_bearer
+        try:
+            from spark_mcp.access import authenticate_bearer
 
-                conn = authenticate_bearer(raw_bearer)
-                if conn is not None and getattr(conn, "tenant_id", None):
-                    tenant = Tenant.objects.filter(id=conn.tenant_id).first()
-                    if tenant is not None:
-                        conn_user = getattr(conn, "user", None)
-                        if dataset in BRAND_ONLY_DATASETS and is_provider_agency_only_user(
-                            conn_user, tenant.id
-                        ):
-                            return None, JsonResponse(
-                                {
-                                    "ok": False,
-                                    "error": "Outside field agencies cannot export consolidated brand POS or rebate datasets.",
-                                },
-                                status=403,
-                            )
-                        return tenant, None
-            except Exception:  # noqa: BLE001
-                logger.debug("BI export MCP bearer check skipped", exc_info=True)
+            bearer_res = authenticate_bearer(auth_header)
+            conn = getattr(bearer_res, "connection", None)
+            if conn is not None and getattr(conn, "tenant_id", None):
+                tenant = Tenant.objects.filter(id=conn.tenant_id).first()
+                if tenant is not None:
+                    conn_user = getattr(conn, "user", None)
+                    if dataset in BRAND_ONLY_DATASETS and is_provider_agency_only_user(
+                        conn_user, tenant.id
+                    ):
+                        return None, JsonResponse(
+                            {
+                                "ok": False,
+                                "error": "Outside field agencies and distributor accounts cannot export consolidated brand POS, rebate, or inventory datasets.",
+                            },
+                            status=403,
+                        )
+                    return tenant, None
+        except Exception:  # noqa: BLE001
+            logger.debug("BI export MCP bearer check skipped", exc_info=True)
 
     # 3. Standard Spark JWT / Django session auth
     from brand_chat.service import resolve_tenant

@@ -83,6 +83,16 @@ def find(tenant_id: int, today: date) -> list[tuple[Finding, date, date]]:
         out.append((finding, *periods[detectors.KIND_RECOMMENDATION]))
     for finding in detectors.alerts(up_to_week, week_start, week_end):
         out.append((finding, week_start, week_end))
+    from brand_insights.weekly_detectors import run_weekly_intelligence_detectors
+
+    out.extend(
+        run_weekly_intelligence_detectors(
+            tenant_id,
+            today,
+            periods[detectors.KIND_RECOMMENDATION],
+            (week_start, week_end),
+        )
+    )
     return out
 
 

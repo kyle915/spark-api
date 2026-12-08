@@ -71,8 +71,14 @@ def brand_chat_stream(request: HttpRequest):
     if not question:
         return JsonResponse({"ok": False, "reason": "Ask a question first."}, status=400)
 
+    from .admin_ops_tools import is_client_portal_request
+    from .help_knowledge import is_ignite_admin_user
+
+    is_portal = is_client_portal_request(request)
+    ops_mode = bool(is_ignite_admin_user(user) and not is_portal)
+
     tenant_id = body.get("tenantId") or body.get("tenant_id")
-    tenant = service.resolve_tenant(user, tenant_id)
+    tenant = service.resolve_tenant(user, tenant_id, allow_admin_default=ops_mode)
     if tenant is None:
         return JsonResponse(
             {"ok": False, "reason": "Brand chat is not available for this account."},
@@ -90,6 +96,7 @@ def brand_chat_stream(request: HttpRequest):
                 question,
                 conversation_id,
                 current_path=str(current_path) if current_path else None,
+                ops_mode=ops_mode,
             ):
                 yield _sse_frame(event_name, payload)
         except Exception:  # noqa: BLE001

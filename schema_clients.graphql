@@ -3468,6 +3468,14 @@ type CorrectShelfReadingPayload {
   photo: ShelfPhotoReading
 }
 
+type CostEvidenceItem {
+  uuid: String!
+  label: String!
+  proofUrl: String!
+  verifiedAmount: String
+  isItemized: Boolean!
+}
+
 type CostLineItem {
   uuid: String!
   category: String!
@@ -3481,6 +3489,7 @@ type CostLineItem {
   providerName: String
   evidenceCount: Int!
   hasUnitemizedProof: Boolean!
+  evidences: [CostEvidenceItem!]!
 }
 
 type CountedVisitMeterItem {
@@ -5136,6 +5145,12 @@ input DistributorFiltersInput {
 type DistributorOption {
   id: ID!
   name: String!
+}
+
+type DistributorScopeSummary {
+  isDistributorScoped: Boolean!
+  distributorIds: [String!]!
+  distributorNames: [String!]!
 }
 
 type DjangoImageType {
@@ -7742,6 +7757,7 @@ type Mutation {
   updateEventWithRequest(input: UpdateEventWithRequestInput!): EventWithRequestDetailResponse!
   updateEvent(input: UpdateEventInput!): EventDetailResponse!
   rescheduleEvent(input: RescheduleEventInput!): RescheduleEventResponse!
+  rescheduleRequest(input: RescheduleRequestInput!): RescheduleRequestResponse!
   suspendEvent(input: SuspendEventInput!): EventDetailResponse!
   archiveEvent(input: ArchiveEventInput!): EventDetailResponse!
   approveEvent(input: ApproveEventInput!): EventDetailResponse!
@@ -7824,6 +7840,8 @@ type Mutation {
   restoreFieldMarketing(input: RestoreFieldMarketingInput!): FieldMarketingEventResponse!
   pushRecapToPlan(input: PushRecapToPlanInput!): PushRecapToPlanResponse!
   removeRecapFromPlan(input: RemoveRecapFromPlanInput!): PushRecapToPlanResponse!
+  assignUserDistributor(userId: ID!, distributorId: ID!): UserDistributorMutationResponse!
+  removeUserDistributor(userId: ID!, distributorId: ID!): UserDistributorMutationResponse!
   createRecap(input: CreateRecapInput!): RecapDetailResponse!
   updateRecap(input: UpdateRecapInput!): RecapDetailResponse!
   createCustomRecap(input: CreateCustomRecapInput!): CustomRecapDetailResponse!
@@ -9523,6 +9541,8 @@ type Query {
   state(id: ID = null, uuid: ID = null): State
   timezones(first: Int = null, after: String = null, last: Int = null, before: String = null, q: String = null): TimeZoneCountableConnection!
   publicTimezones(first: Int = null, after: String = null, last: Int = null, before: String = null, q: String = null): TimeZoneCountableConnection!
+  myDistributorScope(tenantId: ID = null): DistributorScopeSummary!
+  userDistributors(tenantId: ID = null, userId: ID = null): [UserDistributorAssignment!]!
   recaps(first: Int = null, after: String = null, last: Int = null, before: String = null, q: String = null, filters: RecapFiltersInput = null): RecapCountableConnection!
   recapTypeCounts(q: String = null, filters: CustomRecapFiltersInput = null): RecapTypeCounts!
   recap(uuid: ID!): Recap
@@ -9602,6 +9622,7 @@ type Query {
   tenantSkuScorecard(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null, productIds: [ID!] = null, limit: Int = null): TenantSkuScorecard!
   tenantCohortMatrix(tenantId: ID!, startDate: String = null, endDate: String = null, groupBy: String! = "retailer", states: [String!] = null, chains: [String!] = null): CohortMatrixResult
   tenantRepeatVisitCurve(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): RepeatVisitCurveResult
+  tenantVoiceIntelligence(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): TenantVoiceIntelligence!
   clientSheetSyncConfig(tenantId: ID!): ClientSheetSyncConfig
   monthHighlight(tenantId: ID!, month: String!): MonthHighlight
   myNotificationPreferences(audience: String = null): [NotificationPreferenceItem!]!
@@ -9790,8 +9811,8 @@ type Query {
   chatRecipientAmbassadors(tenantId: ID = null, tenantUuid: ID = null, q: String = null): [ChatRecipient!]!
   chatUnreadCount: Int!
   announcementsAdmin(filters: AnnouncementFiltersInput = null): [Announcement!]!
-  myAnnouncements: [Announcement!]!
-  myAnnouncementsUnreadCount(since: String = null): Int!
+  myAnnouncements(tenantId: ID = null): [Announcement!]!
+  myAnnouncementsUnreadCount(since: String = null, tenantId: ID = null): Int!
   receipts(first: Int = null, after: String = null, last: Int = null, before: String = null, filters: ConsumerReceiptFiltersInput = null): ConsumerReceiptTypeCountableConnection!
   receiptCampaigns(filters: ReceiptCampaignFiltersInput = null): [ReceiptCampaignType!]!
   eventReceiptUploadLink(eventId: ID!): EventReceiptUploadLinkType!
@@ -11432,8 +11453,8 @@ input RescheduleEventInput {
   clientMutationId: ID = null
   eventId: ID!
   date: String!
-  startTime: String!
-  endTime: String!
+  startTime: String = null
+  endTime: String = null
 }
 
 type RescheduleEventResponse {
@@ -11442,6 +11463,21 @@ type RescheduleEventResponse {
   clientMutationId: ID
   event: Event
   requestMoved: Boolean!
+}
+
+input RescheduleRequestInput {
+  clientMutationId: ID = null
+  requestId: ID!
+  date: String!
+  startTime: String = null
+  endTime: String = null
+}
+
+type RescheduleRequestResponse {
+  success: Boolean!
+  message: String!
+  clientMutationId: ID
+  request: Request
 }
 
 type ResendBaWelcomeResponse {
@@ -13781,6 +13817,21 @@ type TenantTypeCountableEdge {
   node: TenantType!
 }
 
+type TenantVoiceIntelligence {
+  tenantId: ID!
+  startDate: String
+  endDate: String
+  recapsAnalyzed: Int!
+  purchaseIntent: VoiceIntentBreakdown!
+  topObjections: [VoiceSignalItem!]!
+  topCompetitors: [VoiceSignalItem!]!
+  topThemes: [VoiceSignalItem!]!
+  bySku: [VoiceDimensionRow!]!
+  byRetailer: [VoiceDimensionRow!]!
+  byMarket: [VoiceDimensionRow!]!
+  verbatimQuotes: [VoiceQuoteItem!]!
+}
+
 type TenantWeeklyNarration {
   weekStart: String!
   weekEnd: String!
@@ -14961,6 +15012,21 @@ input UpsertTrainingResourceInput {
   published: Boolean! = true
 }
 
+type UserDistributorAssignment {
+  id: String!
+  userId: String!
+  userEmail: String!
+  userName: String!
+  distributorId: String!
+  distributorName: String!
+}
+
+type UserDistributorMutationResponse {
+  success: Boolean!
+  message: String!
+  assignment: UserDistributorAssignment
+}
+
 input UserFiltersInput {
   tenantId: ID = null
   name: String = null
@@ -15063,6 +15129,42 @@ type VisitSubmissionItem {
   consumersSampled: Int
   repObservedUnits: Int
   notes: String!
+}
+
+type VoiceDimensionRow {
+  dimension: String!
+  label: String!
+  recapsCount: Int!
+  likelyPct: Float
+  topObjections: [String!]!
+  topCompetitors: [String!]!
+}
+
+type VoiceIntentBreakdown {
+  likely: Int!
+  mixed: Int!
+  unlikely: Int!
+  unknown: Int!
+  likelyPct: Float
+}
+
+type VoiceQuoteItem {
+  quote: String!
+  intent: String!
+  retailer: String!
+  stateCode: String!
+  eventDate: String!
+  skus: [String!]!
+}
+
+type VoiceSignalItem {
+  label: String!
+  count: Int!
+  sharePct: Float!
+  topMarkets: [String!]!
+  topRetailers: [String!]!
+  topSkus: [String!]!
+  sampleQuotes: [String!]!
 }
 
 type WalkupActionResponse {

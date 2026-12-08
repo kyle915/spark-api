@@ -1367,6 +1367,73 @@ class EventMutations:
             )
 
     @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    async def reschedule_request(
+        self,
+        info: strawberry.Info,
+        input: inputs.RescheduleRequestInput,
+    ) -> types.RescheduleRequestResponse:
+        """Move an unmaterialized request (or its single event) to a new day."""
+        from events.client_reschedule import (
+            RescheduleError,
+            notify_admins_of_client_reschedule,
+            reschedule_request_sync,
+        )
+        from utils.graphql.permissions import (
+            _is_admin_access,
+            resolve_request_user_access,
+        )
+
+        try:
+            actor = await EventMutationService().get_user(info)
+            is_admin = _is_admin_access(*await resolve_request_user_access(actor))
+            req, zone, old_start, old_end, new_start, new_end = await sync_to_async(
+                reschedule_request_sync
+            )(
+                request_id=input.request_id,
+                actor=actor,
+                is_admin=is_admin,
+                date=input.date,
+                start_time=input.start_time,
+                end_time=input.end_time,
+            )
+            if not is_admin:
+                await sync_to_async(notify_admins_of_client_reschedule)(
+                    actor=actor,
+                    tenant=req.tenant,
+                    zone=zone,
+                    old_start=old_start,
+                    old_end=old_end,
+                    new_start=new_start,
+                    new_end=new_end,
+                    event=None,
+                    request=req,
+                    booked_count=0,
+                    source="request",
+                    unmoved_events=0,
+                )
+            fresh = await sync_to_async(
+                models.Request.objects.select_related(
+                    "tenant", "retailer", "status", "timezone"
+                ).get
+            )(id=req.id)
+            return build_mutation_response(
+                types.RescheduleRequestResponse,
+                success=True,
+                message="Date changed."
+                if is_admin
+                else "Date changed. Ignite has been notified.",
+                input_obj=input,
+                request=fresh,
+            )
+        except (RescheduleError, GraphQLError) as e:
+            return build_mutation_response(
+                types.RescheduleRequestResponse,
+                success=False,
+                message=str(e),
+                input_obj=input,
+            )
+
+    @relay.mutation(permission_classes=[StrictIsAuthenticated])
     async def suspend_event(
         self,
         info: strawberry.Info,

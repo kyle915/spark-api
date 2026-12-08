@@ -81,37 +81,105 @@ class AnnouncementQueries:
         return await _load()
 
 
+ALLOWED_WEB_AUDIENCES = ("all_clients", "all")
+ALLOWED_BA_AUDIENCES = ("all_bas", "all")
+
+
+def _resolve_int_tenant(raw: Optional[strawberry.ID]) -> Optional[int]:
+    if raw in (None, ""):
+        return None
+    from utils.graphql.mixins import resolve_id_to_int
+
+    try:
+        return int(resolve_id_to_int(str(raw)))
+    except Exception:  # noqa: BLE001
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return None
+
+
+@sync_to_async
+def _announcement_scope_for_user(
+    user, requested_tenant_id: Optional[strawberry.ID] = None
+) -> tuple[List[int], Optional[tuple[str, ...]]]:
+    """Return ``(tenant_ids, audience_filter_or_None)`` for BAs, clients, or admins."""
+    from brand_chat.help_knowledge import is_ignite_admin_user
+    from tenants.models import TenantedUser
+
+    req_tid = _resolve_int_tenant(requested_tenant_id)
+    if is_ignite_admin_user(user):
+        if req_tid:
+            return [req_tid], None
+        tids = list(
+            TenantedUser.objects.filter(user_id=user.pk, is_active=True)
+            .values_list("tenant_id", flat=True)
+            .distinct()
+        )
+        return tids, None
+
+    # Check active web client tenant membership first
+    client_tids = list(
+        TenantedUser.objects.filter(user_id=user.pk, is_active=True)
+        .values_list("tenant_id", flat=True)
+        .distinct()
+    )
+    if client_tids:
+        if req_tid and req_tid in client_tids:
+            return [req_tid], ALLOWED_WEB_AUDIENCES
+        return client_tids, ALLOWED_WEB_AUDIENCES
+
+    # Fallback: Field Brand Ambassador tenants via AmbassadorEvent
+    from ambassadors.models import Ambassador, AmbassadorEvent
+
+    amb = Ambassador.objects.filter(user_id=user.pk).only("id").first()
+    if amb is None:
+        return [], None
+    ba_tids = list(
+        AmbassadorEvent.objects.filter(ambassador_id=amb.id)
+        .values_list("tenant_id", flat=True)
+        .distinct()
+    )
+    if req_tid and req_tid in ba_tids:
+        return [req_tid], ALLOWED_BA_AUDIENCES
+    return ba_tids, ALLOWED_BA_AUDIENCES
+
+
 @strawberry.type
 class AnnouncementMobileQueries:
-    """BA-facing: published announcements across the caller's tenants."""
+    """Published announcements across the caller's tenants (BA, web client, and admin)."""
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def my_announcements(
-        self, info: strawberry.Info
+        self,
+        info: strawberry.Info,
+        tenant_id: Optional[strawberry.ID] = None,
     ) -> List[types.Announcement]:
         user = getattr(getattr(info.context, "request", None), "user", None)
         if user is None or not getattr(user, "is_authenticated", False):
             return []
-        tenant_ids = await _tenant_ids_for_ba(user.pk)
+        tenant_ids, audiences = await _announcement_scope_for_user(user, tenant_id)
         if not tenant_ids:
             return []
 
         @sync_to_async
         def _load():
-            return list(
-                models.Announcement.objects.select_related("created_by")
-                .filter(
-                    tenant_id__in=tenant_ids,
-                    published_at__isnull=False,
-                )
-                .order_by("-published_at", "-created_at")[:100]
+            qs = models.Announcement.objects.select_related("created_by").filter(
+                tenant_id__in=tenant_ids,
+                published_at__isnull=False,
             )
+            if audiences is not None:
+                qs = qs.filter(audience__in=audiences)
+            return list(qs.order_by("-published_at", "-created_at")[:100])
 
         return await _load()
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def my_announcements_unread_count(
-        self, info: strawberry.Info, since: Optional[str] = None
+        self,
+        info: strawberry.Info,
+        since: Optional[str] = None,
+        tenant_id: Optional[strawberry.ID] = None,
     ) -> int:
         """Count of published announcements newer than `since` (ISO
         datetime). When `since` is None/empty, returns the total
@@ -119,7 +187,7 @@ class AnnouncementMobileQueries:
         user = getattr(getattr(info.context, "request", None), "user", None)
         if user is None or not getattr(user, "is_authenticated", False):
             return 0
-        tenant_ids = await _tenant_ids_for_ba(user.pk)
+        tenant_ids, audiences = await _announcement_scope_for_user(user, tenant_id)
         if not tenant_ids:
             return 0
 
@@ -131,6 +199,8 @@ class AnnouncementMobileQueries:
                 tenant_id__in=tenant_ids,
                 published_at__isnull=False,
             )
+            if audiences is not None:
+                qs = qs.filter(audience__in=audiences)
             if since_dt is not None:
                 qs = qs.filter(published_at__gt=since_dt)
             return qs.count()

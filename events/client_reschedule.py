@@ -226,14 +226,15 @@ def reschedule_event_sync(
     actor,
     is_admin: bool,
     date: str,
-    start_time: str,
-    end_time: str,
+    start_time: str | None = None,
+    end_time: str | None = None,
     now: _dt.datetime | None = None,
 ) -> RescheduleOutcome:
     """Validate and move one event (+ its request). Raises RescheduleError."""
     from django.utils import timezone as dj_tz
 
     from events.cancelled import event_is_called_off
+    from events.distributor_scope import is_distributor_scoped_user
     from events.live_board import _ops_today
     from events.mutations import _localize_model_times_to_own_tz
 
@@ -242,6 +243,10 @@ def reschedule_event_sync(
     if event is None:
         raise not_found
     if not is_admin:
+        if is_distributor_scoped_user(actor, event.tenant_id):
+            raise RescheduleError(
+                "Distributor accounts have read-only access and cannot reschedule events."
+            )
         if _is_ambassador(actor) or not _is_member(actor, event.tenant_id):
             raise not_found
     if event.co_activation_host_id:
@@ -262,12 +267,25 @@ def reschedule_event_sync(
         )
 
     day = parse_day(date)
-    start_clock = parse_clock(start_time, "start")
-    end_clock = parse_clock(end_time, "end")
+    zone = zone_for(event)
+    if start_time and str(start_time).strip():
+        start_clock = parse_clock(start_time, "start")
+    elif event.start_time is not None:
+        start_clock = _aware(event.start_time).astimezone(zone).time().replace(second=0, microsecond=0)
+    else:
+        start_clock = _dt.time(11, 0)
+
+    if end_time and str(end_time).strip():
+        end_clock = parse_clock(end_time, "end")
+    elif event.end_time is not None:
+        end_clock = _aware(event.end_time).astimezone(zone).time().replace(second=0, microsecond=0)
+    else:
+        end_clock = (
+            _dt.datetime.combine(day, start_clock) + _dt.timedelta(hours=3)
+        ).time()
     if end_clock <= start_clock:
         raise RescheduleError("The end time has to be after the start time.")
 
-    zone = zone_for(event)
     new_start = _dt.datetime.combine(day, start_clock, tzinfo=zone)
     new_end = _dt.datetime.combine(day, end_clock, tzinfo=zone)
     new_midnight = _dt.datetime.combine(day, _dt.time(0, 0), tzinfo=zone)
@@ -363,6 +381,143 @@ def reschedule_event_sync(
         request_moved=request_moved,
         other_event_ids=other_event_ids,
     )
+
+
+def load_request(raw_id) -> models.Request | None:
+    """Request by uuid, Relay id or numeric id."""
+    from graphql import GraphQLError
+    from utils.graphql.mixins import resolve_id_to_int
+
+    qs = models.Request.objects.select_related("tenant", "retailer", "timezone", "status")
+    text = str(raw_id or "").strip()
+    if not text:
+        return None
+    try:
+        return qs.filter(uuid=_uuid.UUID(text)).first()
+    except ValueError:
+        pass
+    try:
+        pk = resolve_id_to_int(text)
+    except (TypeError, ValueError, GraphQLError):
+        return None
+    return qs.filter(id=pk).first()
+
+
+def reschedule_request_sync(
+    *,
+    request_id,
+    actor,
+    is_admin: bool,
+    date: str,
+    start_time: str | None = None,
+    end_time: str | None = None,
+    now: _dt.datetime | None = None,
+) -> tuple[models.Request, ZoneInfo, _dt.datetime | None, _dt.datetime | None, _dt.datetime, _dt.datetime]:
+    """Validate and move an unmaterialized Request (or delegate to its single Event)."""
+    from django.utils import timezone as dj_tz
+
+    from events.distributor_scope import is_distributor_scoped_user
+    from events.live_board import _ops_today
+    from events.mutations import _localize_model_times_to_own_tz
+
+    req = load_request(request_id)
+    not_found = RescheduleError("Request not found.")
+    if req is None or getattr(req, "deleted_at", None) is not None:
+        raise not_found
+    if not is_admin:
+        if is_distributor_scoped_user(actor, req.tenant_id):
+            raise RescheduleError(
+                "Distributor accounts have read-only access and cannot reschedule requests."
+            )
+        if _is_ambassador(actor) or not _is_member(actor, req.tenant_id):
+            raise not_found
+
+    status_slug = (getattr(req.status, "slug", "") or "").strip().lower()
+    if status_slug in {"cancelled", "canceled", "declined", "rejected", "completed"}:
+        raise RescheduleError(
+            "This request can no longer be rescheduled."
+        )
+
+    primary_events = _primary_events_for_request(req.id)
+    if len(primary_events) == 1:
+        outcome = reschedule_event_sync(
+            event_id=primary_events[0],
+            actor=actor,
+            is_admin=is_admin,
+            date=date,
+            start_time=start_time,
+            end_time=end_time,
+            now=now,
+        )
+        req.refresh_from_db()
+        return req, outcome.zone, outcome.old_start, outcome.old_end, outcome.new_start, outcome.new_end
+    if len(primary_events) > 1:
+        raise RescheduleError(
+            "This request spans multiple scheduled events. Reschedule each shift directly."
+        )
+
+    day = parse_day(date)
+    zone = zone_for(req)
+    if start_time and str(start_time).strip():
+        start_clock = parse_clock(start_time, "start")
+    elif req.start_time is not None:
+        start_clock = _aware(req.start_time).astimezone(zone).time().replace(second=0, microsecond=0)
+    else:
+        start_clock = _dt.time(11, 0)
+
+    if end_time and str(end_time).strip():
+        end_clock = parse_clock(end_time, "end")
+    elif req.end_time is not None:
+        end_clock = _aware(req.end_time).astimezone(zone).time().replace(second=0, microsecond=0)
+    else:
+        end_clock = (
+            _dt.datetime.combine(day, start_clock) + _dt.timedelta(hours=3)
+        ).time()
+    if end_clock <= start_clock:
+        raise RescheduleError("The end time has to be after the start time.")
+
+    new_start = _dt.datetime.combine(day, start_clock, tzinfo=zone)
+    new_end = _dt.datetime.combine(day, end_clock, tzinfo=zone)
+    new_midnight = _dt.datetime.combine(day, _dt.time(0, 0), tzinfo=zone)
+
+    if day < _ops_today():
+        raise RescheduleError("Pick today or a later date.")
+    if new_start <= (now or dj_tz.now()):
+        raise RescheduleError("That start time has already passed. Pick a later time.")
+
+    old_start, old_end = req.start_time, req.end_time
+    if local_window(old_start, old_end, zone) == local_window(new_start, new_end, zone):
+        raise RescheduleError("That's already the scheduled date and time.")
+
+    with transaction.atomic():
+        req.date = new_midnight
+        req.start_time = new_start
+        req.end_time = new_end
+        req_fields = ["date", "start_time", "end_time", "updated_at"]
+        if getattr(actor, "id", None):
+            req.updated_by = actor
+            req_fields.append("updated_by")
+        _localize_model_times_to_own_tz(req)
+        req.save(update_fields=req_fields)
+        old_label = window_label(old_start, old_end, zone, with_zone=True)
+        new_label = window_label(new_start, new_end, zone, with_zone=True)
+        try:
+            models.RequestActivityLog.objects.create(
+                tenant_id=req.tenant_id,
+                request=req,
+                kind=models.RequestActivityLog.KIND_UPDATED,
+                actor_user=actor if getattr(actor, "id", None) else None,
+                summary=f"Date changed: {old_label} → {new_label}"[:512],
+                metadata={
+                    "fields": ["date", "start_time", "end_time"],
+                    "source": "reschedule_request",
+                    "by_client": not is_admin,
+                },
+            )
+        except Exception:
+            logger.exception("reschedule_request activity log failed for request %s", req.id)
+
+    return req, zone, old_start, old_end, new_start, new_end
 
 
 # ── updateRequest: client date changes ───────────────────────────────────

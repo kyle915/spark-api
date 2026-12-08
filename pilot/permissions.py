@@ -297,6 +297,13 @@ def resolve_workspace_access(
             can_approve_spend=True,
         )
 
+    from events.distributor_scope import is_distributor_scoped_user
+
+    if is_distributor_scoped_user(user, resolved_tenant.id):
+        raise PermissionError(
+            "Distributor accounts have read-only access and cannot access consolidated brand cost or POS surfaces."
+        )
+
     meta = getattr(request, "META", {}) or {}
     header_membership_uuid = _parse_uuid_str(meta.get(SELECTED_MEMBERSHIP_HEADER))
 

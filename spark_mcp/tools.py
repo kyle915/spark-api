@@ -1185,6 +1185,231 @@ class Tool:
         }
 
 
+def get_sku_scorecard(ctx: ToolContext, args: dict) -> tuple[dict, int]:
+    """Per-SKU demos, samples, units sold, conversion % and top banners."""
+    from recaps.sku_scorecard import _compute_scorecard_sync
+
+    start, end = date_range(args, default_days=90)
+    limit = _int_arg(args, "limit", 15, 1, 30)
+    state = (args.get("state") or "").strip().upper() if isinstance(args.get("state"), str) else ""
+    states = [state] if len(state) == 2 else None
+    sc = _compute_scorecard_sync(
+        tenant_id=ctx.tenant_id,
+        tenant_name=ctx.tenant_name,
+        start_d=start,
+        end_d=end,
+        states=states,
+        chains=None,
+        product_ids=None,
+        limit=limit,
+        skip_ai_themes=True,
+    )
+    rows = [
+        {
+            "sku": it.product_name,
+            "demos": it.demos_count,
+            "samples": it.samples_count,
+            "units_sold": it.units_sold,
+            "units_per_demo": it.units_per_demo,
+            "conversion_pct": it.conversion_pct,
+            "first_time_pct": it.first_time_pct,
+            "top_retailers": [
+                {"retailer": r.name, "demos": r.demos, "units_sold": r.units_sold}
+                for r in (it.top_retailers or [])[:3]
+            ],
+        }
+        for it in (sc.items or [])
+    ]
+    return (
+        {
+            "brand": ctx.tenant_name,
+            "start_date": start.isoformat(),
+            "end_date": end.isoformat(),
+            "state": state or None,
+            "total_skus": sc.total_skus,
+            "total_demos": sc.total_demos,
+            "total_samples": sc.total_samples,
+            "total_units_sold": sc.total_units_sold,
+            "skus": rows,
+        },
+        len(rows),
+    )
+
+
+def get_cohort_and_repeat_curves(ctx: ToolContext, args: dict) -> tuple[dict, int]:
+    """Retailer/market cohorts plus Visit #1 -> #4+ repeat-visit lift & cadence."""
+    from recaps.cohort_analytics import build_cohort_matrix, build_repeat_visit_curve
+
+    start, end = date_range(args, default_days=180)
+    group_by = str(args.get("group_by") or "retailer").strip().lower()
+    if group_by not in {"retailer", "market"}:
+        raise ToolInputError("group_by must be 'retailer' or 'market'.")
+    state = (args.get("state") or "").strip().upper() if isinstance(args.get("state"), str) else ""
+    states = [state] if len(state) == 2 else None
+
+    cohorts = build_cohort_matrix(
+        ctx.tenant_id, start, end, group_by=group_by, states=states
+    )
+    curve = build_repeat_visit_curve(ctx.tenant_id, start, end, states=states)
+    cohort_rows = [
+        {
+            "label": r.get("label"),
+            "visits": r.get("visits"),
+            "unique_stores": r.get("unique_stores"),
+            "consumers": r.get("consumers"),
+            "units_sold": r.get("units_sold"),
+            "conversion_pct": r.get("conversion_pct"),
+            "avg_units_per_demo": r.get("avg_units_per_demo"),
+            "osa_rate_pct": r.get("osa_rate_pct"),
+            "pos_lift_pct": r.get("pos_lift_pct"),
+        }
+        for r in (cohorts.get("rows") or [])[:15]
+    ]
+    return (
+        {
+            "brand": ctx.tenant_name,
+            "start_date": start.isoformat(),
+            "end_date": end.isoformat(),
+            "group_by": group_by,
+            "state": state or None,
+            "cohorts": cohort_rows,
+            "repeat_visit_curve": {
+                "repeat_store_count": curve.get("repeat_store_count"),
+                "headline": curve.get("headline"),
+                "recommended_cadence": curve.get("recommended_cadence"),
+                "by_visit_ordinal": curve.get("by_visit_ordinal") or [],
+                "by_cadence": curve.get("by_cadence") or [],
+            },
+        },
+        len(cohort_rows) + len(curve.get("by_visit_ordinal") or []),
+    )
+
+
+def get_sample_stock_runway(ctx: ToolContext, args: dict) -> tuple[dict, int]:
+    """Brand-safe market sample stock cases on hand and estimated weeks of supply."""
+    from inventory.models import StorageStockItem
+    from inventory.service import compute_stock_runway
+    from tenants.models import Tenant
+
+    tenant = Tenant.objects.filter(id=ctx.tenant_id).first()
+    if tenant is None:
+        return {"brand": ctx.tenant_name, "items": []}, 0
+    market_filter = (
+        str(args.get("market") or "").strip().lower()
+        if isinstance(args.get("market"), str)
+        else ""
+    )
+    items = list(
+        StorageStockItem.objects.filter(tenant_id=ctx.tenant_id)
+        .select_related("product")
+        .order_by("market", "sku_label")
+    )
+    if market_filter:
+        items = [i for i in items if market_filter in (i.market or "").lower()]
+    rw_map = compute_stock_runway(tenant, items)
+    rows = []
+    for item in items[:30]:
+        rw = rw_map.get(item.id) or {}
+        wks = rw.get("estimated_weeks_of_supply")
+        rows.append(
+            {
+                "market": item.market,
+                "sku": item.sku_label,
+                "quantity_on_hand": item.quantity_on_hand,
+                "unit_type": item.unit_type,
+                "low_stock_threshold": item.low_stock_threshold,
+                "is_low_stock": item.is_low_stock,
+                "upcoming_demos_60d": int(rw.get("upcoming_demos_in_market") or 0),
+                "estimated_cases_needed": rw.get("estimated_cases_needed"),
+                "estimated_weeks_of_supply": round(float(wks), 1) if wks is not None else None,
+                "projected_runout_date": rw.get("projected_runout_date"),
+            }
+        )
+    low_runway = sum(
+        1
+        for r in rows
+        if r["estimated_weeks_of_supply"] is not None
+        and r["estimated_weeks_of_supply"] <= 2.0
+    )
+    return (
+        {
+            "brand": ctx.tenant_name,
+            "total_rows": len(rows),
+            "low_stock_count": sum(1 for r in rows if r["is_low_stock"]),
+            "low_runway_2w_count": low_runway,
+            "items": rows,
+        },
+        len(rows),
+    )
+
+
+def get_rebates_summary(ctx: ToolContext, args: dict) -> tuple[dict, int]:
+    """Anonymized consumer rebate campaigns, verified redemptions & budget burn (zero shopper PII)."""
+    from django.db.models import Count, Q, Sum
+    from receipts.models import ReceiptCampaign
+
+    # Agency isolation: outside field agencies cannot read brand-consolidated rebates.
+    _brand_workspace_access(ctx)
+
+    campaigns = list(
+        ReceiptCampaign.objects.filter(
+            tenant_id=ctx.tenant_id, deleted_at__isnull=True
+        )
+        .annotate(
+            total_submissions=Count("receipts"),
+            validated_count=Count("receipts", filter=Q(receipts__status="validated")),
+            paid_count=Count("receipts", filter=Q(receipts__paid_at__isnull=False)),
+            total_paid_usd=Sum(
+                "receipts__reward_amount",
+                filter=Q(receipts__paid_at__isnull=False),
+            ),
+            committed_usd=Sum(
+                "receipts__reward_amount",
+                filter=Q(receipts__status="validated", receipts__paid_at__isnull=True),
+            ),
+            verified_retail_spend_usd=Sum(
+                "receipts__receipt_total",
+                filter=Q(receipts__status="validated"),
+            ),
+        )
+        .order_by("-is_active", "-created_at")[:20]
+    )
+    rows = []
+    for c in campaigns:
+        cap = float(c.budget_cap) if c.budget_cap is not None else None
+        paid = round(float(c.total_paid_usd or 0), 2)
+        committed = round(float(c.committed_usd or 0), 2)
+        burn_pct = round(((paid + committed) / cap) * 100.0, 1) if cap and cap > 0 else None
+        rows.append(
+            {
+                "campaign_name": c.name,
+                "is_active": c.is_active,
+                "submissions": int(c.total_submissions or 0),
+                "validated_redemptions": int(c.validated_count or 0),
+                "paid_redemptions": int(c.paid_count or 0),
+                "total_paid_usd": paid,
+                "committed_unpaid_usd": committed,
+                "verified_retail_spend_usd": round(float(c.verified_retail_spend_usd or 0), 2),
+                "budget_cap_usd": cap,
+                "budget_burn_pct": burn_pct,
+            }
+        )
+    return (
+        {
+            "brand": ctx.tenant_name,
+            "campaign_count": len(rows),
+            "active_campaigns": sum(1 for r in rows if r["is_active"]),
+            "total_validated_redemptions": sum(r["validated_redemptions"] for r in rows),
+            "total_paid_usd": round(sum(r["total_paid_usd"] for r in rows), 2),
+            "total_verified_retail_spend_usd": round(
+                sum(r["verified_retail_spend_usd"] for r in rows), 2
+            ),
+            "campaigns": rows,
+        },
+        len(rows),
+    )
+
+
 TOOLS: dict[str, Tool] = {
     t.name: t
     for t in [
@@ -1371,6 +1596,82 @@ TOOLS: dict[str, Tool] = {
             "Counts come from stored mention tags — never invented. Up to 15 brands.",
             {"type": "object", "properties": dict(_DATE_PROPS), "additionalProperties": False},
             get_competitor_mentions,
+        ),
+        Tool(
+            "get_sku_scorecard",
+            "SKU scorecard",
+            "Per-SKU performance for the connected brand over a date range (default "
+            "last 90 days): demos run, samples handed out, units sold, units per demo, "
+            "conversion %, first-time shopper %, and top performing retailers per SKU.",
+            {
+                "type": "object",
+                "properties": {
+                    **_DATE_PROPS,
+                    "state": {
+                        "type": "string",
+                        "description": "Optional two-letter state code (e.g. CA, TX).",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 30,
+                        "description": "Maximum SKUs to return (default 15).",
+                    },
+                },
+                "additionalProperties": False,
+            },
+            get_sku_scorecard,
+        ),
+        Tool(
+            "get_cohort_and_repeat_curves",
+            "Cohort & repeat-visit curves",
+            "Retailer-banner or market cohort comparison alongside Visit #1 -> #4+ "
+            "repeat-visit conversion lift and optimal rebook cadence buckets over a "
+            "date range (default last 180 days).",
+            {
+                "type": "object",
+                "properties": {
+                    **_DATE_PROPS,
+                    "group_by": {
+                        "type": "string",
+                        "enum": ["retailer", "market"],
+                        "description": "Cohort dimension: retailer (default) or market.",
+                    },
+                    "state": {
+                        "type": "string",
+                        "description": "Optional two-letter state code.",
+                    },
+                },
+                "additionalProperties": False,
+            },
+            get_cohort_and_repeat_curves,
+        ),
+        Tool(
+            "get_sample_stock_runway",
+            "Sample stock runway",
+            "Brand-safe market sample stock cases on hand, upcoming scheduled demos "
+            "(60d), estimated cases needed, estimated weeks of supply, and projected "
+            "runout date. Never exposes ambassador contact info.",
+            {
+                "type": "object",
+                "properties": {
+                    "market": {
+                        "type": "string",
+                        "description": "Optional market/city substring filter (e.g. Austin).",
+                    }
+                },
+                "additionalProperties": False,
+            },
+            get_sample_stock_runway,
+        ),
+        Tool(
+            "get_rebates_summary",
+            "Rebates & verified trial",
+            "Anonymized consumer rebate campaign performance: submissions, validated "
+            "redemptions, paid payouts, verified retail spend, budget caps, and burn %. "
+            "Zero shopper PII. Outside field agencies cannot call this tool.",
+            {"type": "object", "properties": {}, "additionalProperties": False},
+            get_rebates_summary,
         ),
     ]
 }

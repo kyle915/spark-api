@@ -240,17 +240,27 @@ class SuspendEventInput(SparkGraphQLInput):
 
 @strawberry.input
 class RescheduleEventInput(SparkGraphQLInput):
-    """Move an event to a new day and times (clients: their own brand only).
+    """Move an event to a new day and optional start/end times (clients: their own brand only).
 
     ``event_id`` is the event's uuid, Relay id or numeric id. ``date`` is
-    ``YYYY-MM-DD``; ``start_time`` / ``end_time`` are ``HH:MM`` wall clock
-    at the venue. Nothing else on the event changes.
+    ``YYYY-MM-DD``; optional ``start_time`` / ``end_time`` are ``HH:MM`` wall clock
+    at the venue (existing hours are preserved when omitted for calendar drag-and-drop).
     """
 
     event_id: strawberry.ID
     date: str
-    start_time: str
-    end_time: str
+    start_time: str | None = None
+    end_time: str | None = None
+
+
+@strawberry.input
+class RescheduleRequestInput(SparkGraphQLInput):
+    """Move an unmaterialized request (or single-shift request) to a new day."""
+
+    request_id: strawberry.ID
+    date: str
+    start_time: str | None = None
+    end_time: str | None = None
 
 
 @strawberry.input

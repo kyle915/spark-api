@@ -969,8 +969,9 @@ def _compute_scorecard_sync(
     chains: list[str] | None,
     product_ids: list[int] | None,
     limit: int,
+    skip_ai_themes: bool = False,
 ) -> TenantSkuScorecard:
-    api_key = getattr(settings, "OPENAI_API_KEY", "") or ""
+    api_key = "" if skip_ai_themes else (getattr(settings, "OPENAI_API_KEY", "") or "")
     cache_params = {
         "tenant_name": tenant_name,
         "start": start_d.isoformat() if start_d else None,
@@ -996,6 +997,7 @@ def _compute_scorecard_sync(
             product_ids=product_ids,
             limit=limit,
             cache_state=cache_state,
+            skip_ai_themes=skip_ai_themes,
         ),
         deepcopy_result=False,
         ttl=lambda _: (
@@ -1017,6 +1019,7 @@ def _compute_scorecard_uncached(
     product_ids: list[int] | None,
     limit: int,
     cache_state: dict[str, bool],
+    skip_ai_themes: bool = False,
 ) -> TenantSkuScorecard:
     all_products = list(
         Product.objects.filter(tenant_id=tenant_id)
@@ -1747,7 +1750,7 @@ def _compute_scorecard_uncached(
 
     # Resolve feedbackThemes: LocMemCache -> durable Postgres TenantCommentInsight
     # -> single-wave bounded OPENAI_MODEL_SMALL (reasoning_effort="low") -> instant deterministic fallback.
-    api_key = (getattr(settings, "OPENAI_API_KEY", "") or "").strip()
+    api_key = "" if skip_ai_themes else (getattr(settings, "OPENAI_API_KEY", "") or "").strip()
     ai_flag = "1" if api_key else "0"
     persist_db = bool(api_key) and _persist_ai_themes_enabled()
     theme_results: dict[int, tuple[str, list[SkuFeedbackTheme]]] = {}

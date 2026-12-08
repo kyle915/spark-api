@@ -77,9 +77,14 @@ CODE_REPEAT_NO_PRODUCT = "repeat_no_product"
 CODE_NO_PRODUCT_WEEK = "no_product_week"
 CODE_CONVERSION_DROP = "conversion_drop"
 CODE_CHAIN_CONVERSION_DROP = "chain_conversion_drop"
+CODE_MSRP_PRICE_DRIFT = "msrp_price_drift"
+CODE_MARKET_STOCK_RUNWAY = "market_stock_runway"
+CODE_STORE_FATIGUE_REBOOK = "store_fatigue_rebook"
+CODE_SKU_RETAILER_MISMATCH = "sku_retailer_mismatch"
+CODE_REBATE_BUDGET_CAP = "rebate_budget_cap"
 
 # Recommendations the card lists under "Go back" and under "Fix".
-GO_BACK_CODES = (CODE_TOP_STORE,)
+GO_BACK_CODES = (CODE_TOP_STORE, CODE_SKU_RETAILER_MISMATCH, CODE_STORE_FATIGUE_REBOOK)
 FIX_CODES = (CODE_REPEAT_NO_PRODUCT, CODE_LOW_SALES)
 
 

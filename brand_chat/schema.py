@@ -299,9 +299,15 @@ class BrandChatQueries:
         user = _user(info)
 
         def _build() -> BrandChatView:
+            from .admin_ops_tools import is_client_portal_request
+            from .help_knowledge import is_ignite_admin_user
             from .service import list_sessions, resolve_tenant, suggestions, visible_turns
 
-            tenant = resolve_tenant(user, tenant_id)
+            req = getattr(info.context, "request", None)
+            ops_mode = bool(
+                is_ignite_admin_user(user) and not is_client_portal_request(req)
+            )
+            tenant = resolve_tenant(user, tenant_id, allow_admin_default=ops_mode)
             if tenant is None:
                 return BrandChatView(
                     ok=False, reason=NO_BRAND, brand_name="", conversation_id=None, turns=[],
@@ -454,9 +460,15 @@ class BrandChatMutations:
             )
 
         def _run() -> BrandChatReply:
+            from .admin_ops_tools import is_client_portal_request
+            from .help_knowledge import is_ignite_admin_user
             from .service import ask, resolve_tenant
 
-            tenant = resolve_tenant(user, tenant_id)
+            req = getattr(info.context, "request", None)
+            ops_mode = bool(
+                is_ignite_admin_user(user) and not is_client_portal_request(req)
+            )
+            tenant = resolve_tenant(user, tenant_id, allow_admin_default=ops_mode)
             if tenant is None:
                 return BrandChatReply(
                     ok=False, reason=NO_BRAND, conversation_id=None, turn=None,
@@ -468,6 +480,7 @@ class BrandChatMutations:
                 question,
                 conversation_id,
                 current_path=current_path,
+                ops_mode=ops_mode,
             )
             return BrandChatReply(
                 ok=row.status != row.STATUS_LIMITED,

@@ -131,6 +131,8 @@ def eligible_stores_for_insight(
     - `chain:<key>` -> all known stores of that chain in this brand workspace
     - `brand` -> all known stores in this brand workspace."""
     scope = insight.scope_key or ""
+    if scope.startswith(("market:", "sku:", "rebate:", "cadence:")):
+        return []
     if known_stores is None:
         known_stores = build_known_stores_map(insight.tenant)
 
@@ -158,6 +160,11 @@ def eligible_stores_for_insight(
         ]
         matches.sort(key=lambda item: item["store_label"])
         return matches
+
+    # Non-store weekly detectors (market runway, SKU breakout, rebate cap, cadence)
+    # do not target individual store rebook actions.
+    if scope.startswith(("market:", "sku:", "rebate:", "cadence:")):
+        return []
 
     all_list = list(known_stores.values())
     all_list.sort(key=lambda item: item["store_label"])

@@ -59,8 +59,13 @@ class AnnouncementMutations:
                 message="No tenant in scope to post the announcement under.",
             )
 
+        allowed_audiences = {
+            models.Announcement.AUDIENCE_ALL_BAS,
+            "all_clients",
+            "all",
+        }
         audience = (input.audience or models.Announcement.AUDIENCE_ALL_BAS).strip()
-        if audience not in dict(models.Announcement.AUDIENCE_CHOICES):
+        if audience not in allowed_audiences:
             audience = models.Announcement.AUDIENCE_ALL_BAS
 
         try:
@@ -80,20 +85,21 @@ class AnnouncementMutations:
                 message=f"Failed to create announcement: {exc}",
             )
 
-        # Fan out the push — best-effort, never blocks the write.
-        try:
-            from announcements.push import fan_out_announcement
+        # Fan out the push to BAs only when BAs are in the target audience — best-effort.
+        if audience in (models.Announcement.AUDIENCE_ALL_BAS, "all"):
+            try:
+                from announcements.push import fan_out_announcement
 
-            await fan_out_announcement(
-                tenant_id=tenant_id,
-                announcement_uuid=str(announcement.uuid),
-                title=announcement.title,
-                body=announcement.body,
-            )
-        except Exception as e:  # pragma: no cover
-            logger.warning(
-                "announcement fan-out failed id=%s: %s", announcement.id, e
-            )
+                await fan_out_announcement(
+                    tenant_id=tenant_id,
+                    announcement_uuid=str(announcement.uuid),
+                    title=announcement.title,
+                    body=announcement.body,
+                )
+            except Exception as e:  # pragma: no cover
+                logger.warning(
+                    "announcement fan-out failed id=%s: %s", announcement.id, e
+                )
 
         return types.AnnouncementResponse(
             success=True,

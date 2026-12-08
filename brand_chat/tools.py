@@ -40,6 +40,8 @@ from urllib.parse import urlencode
 
 from spark_mcp import tools as mcp
 
+from . import admin_ops_tools as ops_tools
+
 MAX_STORE_ROWS = 25
 MAX_COMMENT_ROWS = 20
 STORE_SORTS = ("conversion", "consumers", "units_sold", "recaps")
@@ -695,6 +697,30 @@ CHAT_TOOLS: dict[str, ChatTool] = {
             "/client-dashboard#performance",
             "Performance",
         ),
+        _from_mcp(
+            "get_sku_scorecard",
+            "SKU scorecard",
+            "/reports/sku-scorecard",
+            "SKU Scorecard",
+        ),
+        _from_mcp(
+            "get_cohort_and_repeat_curves",
+            "Cohorts & repeat curves",
+            "/reports",
+            "Reports",
+        ),
+        _from_mcp(
+            "get_sample_stock_runway",
+            "Sample stock runway",
+            "/sample-stock",
+            "Sample Stock",
+        ),
+        _from_mcp(
+            "get_rebates_summary",
+            "Rebates & trial",
+            "/reports/rebates",
+            "Rebates",
+        ),
         ChatTool(
             "get_store_performance",
             "Store performance",
@@ -818,12 +844,121 @@ CHAT_TOOLS: dict[str, ChatTool] = {
 }
 
 
-def openai_tools() -> list[dict]:
+ADMIN_OPS_TOOLS: dict[str, ChatTool] = {
+    t.name: t
+    for t in [
+        ChatTool(
+            "ops_unstaffed_weekend_shifts",
+            "Unstaffed shifts",
+            "Ignite Admin Ops only: list unstaffed shifts across all brands (or just "
+            "the active brand) for the upcoming weekend (Fri-Sun) or the next N days.",
+            {
+                "type": "object",
+                "properties": {
+                    "scope": {
+                        "type": "string",
+                        "enum": ["weekend", "upcoming"],
+                        "description": "Use 'weekend' (default) for Fri-Sun or 'upcoming' for next N days.",
+                    },
+                    "days_ahead": {
+                        "type": "integer",
+                        "description": "Optional number of days ahead (1-30) when scope is 'upcoming'.",
+                    },
+                    "current_brand_only": {
+                        "type": "boolean",
+                        "description": "Set true to limit to the active brand; false (default) scans all brands.",
+                    },
+                },
+            },
+            ops_tools.ops_unstaffed_weekend_shifts,
+            "/schedule",
+            "Staffing Board",
+        ),
+        ChatTool(
+            "ops_recap_sla_breaches",
+            "SLA breaches",
+            "Ignite Admin Ops only: cross-brand pending approval requests open >72h, "
+            "completed shifts missing a recap >72h, and unapproved recaps waiting >72h.",
+            {
+                "type": "object",
+                "properties": {
+                    "sla_hours": {
+                        "type": "integer",
+                        "description": "SLA age threshold in hours (default 72).",
+                    },
+                    "current_brand_only": {
+                        "type": "boolean",
+                        "description": "Set true to limit to the active brand; false (default) scans all brands.",
+                    },
+                },
+            },
+            ops_tools.ops_recap_sla_breaches,
+            "/approvals",
+            "Approvals & Missing Recaps",
+        ),
+        ChatTool(
+            "ops_low_stock_runway_portfolio",
+            "Low stock runway",
+            "Ignite Admin Ops only: scan all brands' market storage stock for SKUs "
+            "with <=2 weeks of estimated supply or below low-stock threshold.",
+            {
+                "type": "object",
+                "properties": {
+                    "max_weeks": {
+                        "type": "number",
+                        "description": "Runway alert threshold in weeks (default 2.0).",
+                    },
+                    "current_brand_only": {
+                        "type": "boolean",
+                        "description": "Set true to limit to the active brand; false (default) scans all brands.",
+                    },
+                },
+            },
+            ops_tools.ops_low_stock_runway_portfolio,
+            "/inventory",
+            "Inventory & Kits",
+        ),
+        ChatTool(
+            "ops_overdue_kits_and_compliance_queue",
+            "Overdue kits & compliance",
+            "Ignite Admin Ops only: overdue BA demo kits past return due date plus "
+            "the compliance credential queue (pending, expired, expiring <=30d).",
+            {
+                "type": "object",
+                "properties": {
+                    "current_brand_only": {
+                        "type": "boolean",
+                        "description": "Set true to limit to the active brand; false (default) scans all brands.",
+                    },
+                },
+            },
+            ops_tools.ops_overdue_kits_and_compliance_queue,
+            "/people/compliance",
+            "Compliance Queue",
+        ),
+    ]
+}
+
+
+def is_admin_ops_tool(name: str) -> bool:
+    return name in ADMIN_OPS_TOOLS
+
+
+def get_tool(name: str, *, is_admin: bool = False) -> ChatTool | None:
+    if name in CHAT_TOOLS:
+        return CHAT_TOOLS[name]
+    if is_admin and name in ADMIN_OPS_TOOLS:
+        return ADMIN_OPS_TOOLS[name]
+    return None
+
+
+def openai_tools(*, is_admin: bool = False) -> list[dict]:
     from utils.ai_text import strict_function_tool
 
-    return [
-        strict_function_tool(t.name, t.description, t.parameters) for t in CHAT_TOOLS.values()
-    ]
+    pool = list(CHAT_TOOLS.values())
+    if is_admin:
+        pool.extend(ADMIN_OPS_TOOLS.values())
+    return [strict_function_tool(t.name, t.description, t.parameters) for t in pool]
 
 
 def today_date() -> date:
@@ -834,12 +969,14 @@ def today_iso() -> str:
     return today_date().isoformat()
 
 
-def run(ctx: mcp.ToolContext, name: str, args: dict) -> tuple[dict, int, bool]:
+def run(
+    ctx: mcp.ToolContext, name: str, args: dict, *, is_admin: bool = False
+) -> tuple[dict, int, bool]:
     """``(payload, rows, ok)``. Never raises: a bad argument or a failure is
     a payload with ``error`` the model can read."""
     import logging
 
-    tool = CHAT_TOOLS.get(name)
+    tool = get_tool(name, is_admin=is_admin)
     if tool is None:
         return {"error": f"There is no tool called {name[:60]}."}, 0, False
     # Strict schemas send every argument; null means "not given".

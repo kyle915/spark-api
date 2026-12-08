@@ -33,6 +33,44 @@ from recaps.aggregates import client_counted_q, exclude_non_aggregate_recaps
 from tenants import models as tenant_models
 
 
+async def _enforce_distributor_dashboard_scope(info, filters, input_cls, allowed_tenant_ids):
+    """Pin dashboard filters to assigned distributor IDs for broker/distributor users."""
+    from copy import copy
+    from events.distributor_scope import user_distributor_ids
+
+    user = getattr(getattr(info.context, "request", None), "user", None)
+    tid = None
+    if filters and getattr(filters, "tenant_id", None):
+        try:
+            tid = int(resolve_id_to_int(str(filters.tenant_id)))
+        except Exception:  # noqa: BLE001
+            tid = None
+    if tid is None and allowed_tenant_ids and len(allowed_tenant_ids) == 1:
+        tid = next(iter(allowed_tenant_ids))
+    dist_ids = await sync_to_async(user_distributor_ids)(user, tid)
+    if not dist_ids:
+        return filters
+
+    scoped = copy(filters) if filters is not None else input_cls()
+    requested: list[int] = []
+    if getattr(scoped, "distributor_id", None):
+        try:
+            requested.append(int(resolve_id_to_int(str(scoped.distributor_id))))
+        except Exception:  # noqa: BLE001
+            pass
+    for raw in getattr(scoped, "distributor_ids", None) or []:
+        try:
+            requested.append(int(resolve_id_to_int(str(raw))))
+        except Exception:  # noqa: BLE001
+            pass
+    effective = (
+        sorted(set(requested) & set(dist_ids)) if requested else dist_ids
+    )
+    scoped.distributor_id = None
+    scoped.distributor_ids = [strawberry.ID(str(d)) for d in (effective or [-1])]
+    return scoped
+
+
 def _narrowed(filters) -> bool:
     """True when the dashboard is filtered below "one brand, one window"
     (RMM, distributor, state or retailer) — the shared per-tenant consumer
@@ -434,6 +472,9 @@ class DashboardQueries:
             allowed_tenant_ids = await scope.accessible_tenant_ids(info)
         except Exception:  # noqa: BLE001
             allowed_tenant_ids = set()
+        filters = await _enforce_distributor_dashboard_scope(
+            info, filters, inputs.EventDashboardFiltersInput, allowed_tenant_ids
+        )
 
         async def _execute_query():
             from recaps import models as recap_models
@@ -1378,6 +1419,9 @@ class DashboardQueries:
             allowed_tenant_ids = await scope.accessible_tenant_ids(info)
         except Exception:  # noqa: BLE001
             allowed_tenant_ids = set()
+        filters = await _enforce_distributor_dashboard_scope(
+            info, filters, inputs.RecapDashboardFiltersInput, allowed_tenant_ids
+        )
 
         async def _execute_query():
             from recaps import models as recap_models

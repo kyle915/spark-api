@@ -492,6 +492,15 @@ class VisitSubmissionItem:
 
 
 @strawberry.type
+class CostEvidenceItem:
+    uuid: str
+    label: str
+    proof_url: str
+    verified_amount: str | None
+    is_itemized: bool
+
+
+@strawberry.type
 class CostLineItem:
     uuid: str
     category: str
@@ -505,6 +514,7 @@ class CostLineItem:
     provider_name: str | None
     evidence_count: int
     has_unitemized_proof: bool
+    evidences: list[CostEvidenceItem] = strawberry.field(default_factory=list)
 
 
 @strawberry.type
@@ -1481,6 +1491,7 @@ class PilotQueries:
                     "cost_lines",
                     "cost_lines__provider",
                     "cost_lines__evidence_links",
+                    "cost_lines__evidence_links__recap_file",
                 )
                 .filter(access.allowed_canonical_visits_q())
             )
@@ -1544,6 +1555,35 @@ class PilotQueries:
                             not ev.is_itemized
                             for ev in cl.evidence_links.all()
                         ),
+                        evidences=[
+                            CostEvidenceItem(
+                                uuid=str(ev.uuid),
+                                label=(
+                                    (ev.label or "").strip()
+                                    or (
+                                        getattr(ev.recap_file, "name", "")
+                                        if ev.recap_file_id and ev.recap_file
+                                        else ""
+                                    )
+                                    or "Receipt proof"
+                                ),
+                                proof_url=(
+                                    (ev.proof_url or "").strip()
+                                    or (
+                                        str(getattr(ev.recap_file, "url", "") or "").strip()
+                                        if ev.recap_file_id and ev.recap_file
+                                        else ""
+                                    )
+                                ),
+                                verified_amount=(
+                                    str(ev.verified_amount)
+                                    if ev.verified_amount is not None
+                                    else None
+                                ),
+                                is_itemized=bool(ev.is_itemized),
+                            )
+                            for ev in cl.evidence_links.all()
+                        ],
                     )
                     for cl in v_lines
                 ]

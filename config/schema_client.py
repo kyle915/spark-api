@@ -5,6 +5,10 @@ from strawberry_django.optimizer import DjangoOptimizerExtension
 # masked GraphQL 200.
 from utils.graphql.monitored_schema import MonitoredJwtSchema as JwtSchema
 from events.schema import EventQueryClient, EventMutationsClient
+from events.distributor_scope import (
+    DistributorScopeMutations,
+    DistributorScopeQueries,
+)
 from recaps.schema import RecapQueryClient, RecapMutationsClient
 from recaps.recap_ai import RecapAiMutations, RecapAiQueries
 from recaps.feedback_themes import FeedbackThemeMutations, FeedbackThemeQueries
@@ -40,6 +44,7 @@ from recaps.month_highlight import MonthHighlightQueries
 from recaps.store_profile import StoreProfileQueries
 from recaps.sku_scorecard import SkuScorecardQueries
 from recaps.cohort_analytics import CohortAnalyticsQueries
+from recaps.voice_intelligence import VoiceIntelligenceQueries
 from recaps.data_portability import DataPortabilityMutations, DataPortabilityQueries
 from receipts.schema import ReceiptQueryClient, ReceiptMutationsClient
 from billing.schema import BillingQueryClient, BillingMutationsClient
@@ -94,6 +99,7 @@ QueryClients = merge_types(
     "Query",
     (
         EventQueryClient,
+        DistributorScopeQueries,
         RecapQueryClient,
         CampaignReportQueries,
         ReportSubscriptionQueries,
@@ -109,6 +115,7 @@ QueryClients = merge_types(
         StoreProfileQueries,
         SkuScorecardQueries,
         CohortAnalyticsQueries,
+        VoiceIntelligenceQueries,
         DataPortabilityQueries,
         MonthHighlightQueries,
         NotificationPreferenceQueries,
@@ -155,6 +162,7 @@ MutationClients = merge_types(
     "Mutation",
     (
         EventMutationsClient,
+        DistributorScopeMutations,
         RecapMutationsClient,
         RecapAiMutations,
         FeedbackThemeMutations,

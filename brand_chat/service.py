@@ -167,7 +167,7 @@ def _parse_tenant_ref(raw) -> int | None:
         return None
 
 
-def resolve_tenant(user, requested):
+def resolve_tenant(user, requested, *, allow_admin_default: bool = False):
     """The brand this person's chat reads, or None. See the module notes."""
     from spark_mcp.access import is_brand_user
     from tenants.models import Tenant
@@ -176,7 +176,14 @@ def resolve_tenant(user, requested):
         return None
     wanted = _parse_tenant_ref(requested)
     if is_admin(user):
-        return Tenant.objects.filter(id=wanted).first() if wanted else None
+        if wanted:
+            return Tenant.objects.filter(id=wanted).first()
+        if allow_admin_default:
+            return (
+                Tenant.objects.filter(is_active=True).order_by("id").first()
+                or Tenant.objects.order_by("id").first()
+            )
+        return None
     if not is_brand_user(user):
         return None
     mine = _member_tenants(user)
@@ -296,14 +303,16 @@ def _span(run_args: dict, payload: dict) -> str:
 
 
 def build_sources(runs: list[dict], used_names: list[str]) -> list[dict]:
-    from .tools import CHAT_TOOLS
+    from .tools import get_tool
 
     ok = [r for r in runs if r["ok"]]
-    wanted = {n for n in used_names if n in CHAT_TOOLS}
+    wanted = {n for n in used_names if get_tool(n) is not None}
     chosen = [r for r in ok if r["name"] in wanted] or ok
     out: dict[str, dict] = {}
     for run in chosen:
-        tool = CHAT_TOOLS[run["name"]]
+        tool = get_tool(run["name"])
+        if tool is None:
+            continue
         payload = run["payload"] if isinstance(run.get("payload"), dict) else {}
         if (
             tool.name == "propose_demo_wave"
@@ -483,7 +492,15 @@ def _new_conversation_id(raw) -> uuid_lib.UUID:
         return uuid_lib.uuid4()
 
 
-def ask(user, tenant, question: str, conversation=None, *, current_path: str | None = None):
+def ask(
+    user,
+    tenant,
+    question: str,
+    conversation=None,
+    *,
+    current_path: str | None = None,
+    ops_mode: bool = False,
+):
     """Answer one question. Always returns a saved :class:`BrandChatTurn`."""
     from spark_mcp.privacy import Scrubber
     from spark_mcp.tools import ToolContext
@@ -501,10 +518,11 @@ def ask(user, tenant, question: str, conversation=None, *, current_path: str | N
     question = " ".join((question or "").split())[:MAX_QUESTION_CHARS]
     clean_path = normalize_route(current_path)
     caller_is_admin = is_ignite_admin_user(user)
+    admin_ops = bool(ops_mode and caller_is_admin)
     convo_id = _new_conversation_id(conversation)
     turn = BrandChatTurn(tenant=tenant, user=user, conversation=convo_id, question=question)
 
-    if is_restricted_internal_topic(question):
+    if not admin_ops and is_restricted_internal_topic(question):
         turn.status = BrandChatTurn.STATUS_ANSWERED
         turn.answer = RESTRICTED_INTERNAL_REFUSAL
         turn.save()
@@ -531,11 +549,12 @@ def ask(user, tenant, question: str, conversation=None, *, current_path: str | N
             payload, rows, ok = {"error": aligned.note}, 0, False
             logged = dict(args or {})
         else:
-            payload, rows, ok = chat_tools.run(ctx, name, aligned.args)
+            payload, rows, ok = chat_tools.run(ctx, name, aligned.args, is_admin=admin_ops)
             if aligned.note and ok and isinstance(payload, dict):
                 payload = {**payload, "date_note": aligned.note}
             logged = dict(aligned.args)
-        payload = scrubber.deep(payload)
+        if not (admin_ops and chat_tools.is_admin_ops_tool(name)):
+            payload = scrubber.deep(payload)
         text = json.dumps(payload, default=str, ensure_ascii=False)
         runs.append(
             {"name": name, "args": logged, "payload": payload, "text": text, "ok": ok, "rows": rows}
@@ -543,12 +562,18 @@ def ask(user, tenant, question: str, conversation=None, *, current_path: str | N
         return text, ok
 
     messages = [
-        {"role": "system", "content": system_prompt(tenant.name, today, is_admin=caller_is_admin)},
+        {
+            "role": "system",
+            "content": system_prompt(
+                tenant.name, today, is_admin=caller_is_admin, ops_mode=admin_ops
+            ),
+        },
         *history,
         {"role": "user", "content": user_message(question, today, current_path=clean_path or None)},
     ]
-    tool_defs = chat_tools.openai_tools()
-    chat_cache_key = f"spark:chat:t{tenant.id}:{'adm' if caller_is_admin else 'usr'}"
+    tool_defs = chat_tools.openai_tools(is_admin=admin_ops)
+    role_tag = "ops" if admin_ops else ("adm" if caller_is_admin else "usr")
+    chat_cache_key = f"spark:chat:t{tenant.id}:{role_tag}"
     prompt_tokens = completion_tokens = cached_tokens = reasoning_tokens = 0
     model = ""
     answer, used = "", []
@@ -617,7 +642,8 @@ def ask(user, tenant, question: str, conversation=None, *, current_path: str | N
 
     if status == BrandChatTurn.STATUS_FAILED and not answer:
         answer = FAILED
-    answer = scrubber.text(strip_links(answer))[:MAX_ANSWER_CHARS]
+    cleaned_answer = strip_links(answer)
+    answer = (cleaned_answer if admin_ops else scrubber.text(cleaned_answer))[:MAX_ANSWER_CHARS]
     if status == BrandChatTurn.STATUS_ANSWERED:
         turn.sources = build_sources(runs, used)
         turn.links = store_links(tenant.id, answer, runs)
@@ -703,6 +729,7 @@ def ask_stream(
     conversation=None,
     *,
     current_path: str | None = None,
+    ops_mode: bool = False,
 ):
     """Streaming variant of :func:`ask` backed by OpenAI's Responses API.
 
@@ -737,10 +764,11 @@ def ask_stream(
     question = " ".join((question or "").split())[:MAX_QUESTION_CHARS]
     clean_path = normalize_route(current_path)
     caller_is_admin = is_ignite_admin_user(user)
+    admin_ops = bool(ops_mode and caller_is_admin)
     convo_id = _new_conversation_id(conversation)
     turn = BrandChatTurn(tenant=tenant, user=user, conversation=convo_id, question=question)
 
-    if is_restricted_internal_topic(question):
+    if not admin_ops and is_restricted_internal_topic(question):
         turn.status = BrandChatTurn.STATUS_ANSWERED
         turn.answer = RESTRICTED_INTERNAL_REFUSAL
         turn.save()
@@ -772,7 +800,13 @@ def ask_stream(
         )
         return
 
-    yield ("status", {"stage": "thinking", "label": "Checking your program data…"})
+    yield (
+        "status",
+        {
+            "stage": "thinking",
+            "label": "Checking Ignite ops data…" if admin_ops else "Checking your program data…",
+        },
+    )
 
     started = time.monotonic()
     scrubber = Scrubber(tenant.id)
@@ -789,25 +823,27 @@ def ask_stream(
             payload, rows, ok = {"error": aligned.note}, 0, False
             logged = dict(args or {})
         else:
-            payload, rows, ok = chat_tools.run(ctx, name, aligned.args)
+            payload, rows, ok = chat_tools.run(ctx, name, aligned.args, is_admin=admin_ops)
             if aligned.note and ok and isinstance(payload, dict):
                 payload = {**payload, "date_note": aligned.note}
             logged = dict(aligned.args)
-        payload = scrubber.deep(payload)
+        if not (admin_ops and chat_tools.is_admin_ops_tool(name)):
+            payload = scrubber.deep(payload)
         text = json.dumps(payload, default=str, ensure_ascii=False)
         runs.append(
             {"name": name, "args": logged, "payload": payload, "text": text, "ok": ok, "rows": rows}
         )
         return text, ok
 
-    base_system = system_prompt(tenant.name, today, is_admin=caller_is_admin)
+    base_system = system_prompt(tenant.name, today, is_admin=caller_is_admin, ops_mode=admin_ops)
     user_msg_content = user_message(question, today, current_path=clean_path or None)
     input_items = [
         *history,
         {"role": "user", "content": user_msg_content},
     ]
-    tool_defs = chat_tools.openai_tools()
-    chat_cache_key = f"spark:chat:t{tenant.id}:{'adm' if caller_is_admin else 'usr'}"
+    tool_defs = chat_tools.openai_tools(is_admin=admin_ops)
+    role_tag = "ops" if admin_ops else ("adm" if caller_is_admin else "usr")
+    chat_cache_key = f"spark:chat:t{tenant.id}:{role_tag}"
     prompt_tokens = completion_tokens = cached_tokens = reasoning_tokens = 0
     model = ""
     answer, used = "", []
@@ -831,7 +867,7 @@ def ask_stream(
             ):
                 if kind == "tool_start" and isinstance(value, dict):
                     t_name = str(value.get("name") or "")
-                    tool_spec = chat_tools.CHAT_TOOLS.get(t_name)
+                    tool_spec = chat_tools.get_tool(t_name)
                     label = tool_spec.label if tool_spec else t_name.replace("_", " ")
                     yield (
                         "status",
@@ -839,7 +875,7 @@ def ask_stream(
                     )
                 elif kind == "delta" and isinstance(value, str):
                     emitted_delta = True
-                    yield ("delta", {"text": scrubber.text(value)})
+                    yield ("delta", {"text": value if admin_ops else scrubber.text(value)})
                 elif kind == "result":
                     stream_result = value
         except AiUnavailable:
@@ -931,7 +967,10 @@ def ask_stream(
 
     if status == BrandChatTurn.STATUS_FAILED and not answer:
         answer = FAILED
-    answer = scrubber.text(strip_links(answer))[:MAX_ANSWER_CHARS]
+    cleaned_stream_answer = strip_links(answer)
+    answer = (
+        cleaned_stream_answer if admin_ops else scrubber.text(cleaned_stream_answer)
+    )[:MAX_ANSWER_CHARS]
     if status == BrandChatTurn.STATUS_ANSWERED:
         turn.sources = build_sources(runs, used)
         turn.links = store_links(tenant.id, answer, runs)

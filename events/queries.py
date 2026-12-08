@@ -697,6 +697,14 @@ class EventQueries:
         ba_scope = await _ambassador_event_scope(info)
         if ba_scope is not None:
             queryset = queryset.filter(ba_scope)
+        from events.distributor_scope import event_distributor_q, user_distributor_ids
+
+        dist_scope = await sync_to_async(user_distributor_ids)(
+            getattr(getattr(info.context, "request", None), "user", None),
+            resolved_tenant_id,
+        )
+        if dist_scope:
+            queryset = queryset.filter(event_distributor_q(dist_scope))
 
         if filters:
             if filters.rmm_asigned:
@@ -1866,6 +1874,14 @@ class RequestQueries:
         )
 
         queryset = service.get_filtered_queryset(tenant_id=resolved_tenant_id, q=q)
+        from events.distributor_scope import user_distributor_ids
+
+        dist_scope = await sync_to_async(user_distributor_ids)(
+            getattr(getattr(info.context, "request", None), "user", None),
+            resolved_tenant_id,
+        )
+        if dist_scope:
+            queryset = queryset.filter(distributor_id__in=dist_scope)
         queryset = await _apply_rmm_assigned_filter(queryset, filters)
         queryset = _apply_request_list_filters(queryset, filters)
 
@@ -1927,6 +1943,14 @@ class RequestQueries:
             tenant_uuid=tenant_uuid,
         )
         queryset = service.get_filtered_queryset(tenant_id=resolved_tenant_id, q=q)
+        from events.distributor_scope import user_distributor_ids
+
+        dist_scope = await sync_to_async(user_distributor_ids)(
+            getattr(getattr(info.context, "request", None), "user", None),
+            resolved_tenant_id,
+        )
+        if dist_scope:
+            queryset = queryset.filter(distributor_id__in=dist_scope)
         queryset = await _apply_rmm_assigned_filter(queryset, filters)
         if filters and filters.rmm_asigned:
             queryset = queryset.distinct()

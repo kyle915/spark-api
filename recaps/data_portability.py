@@ -28,7 +28,7 @@ BI_FEED_SALT = "spark.bi-feed.v1"
 BI_FEED_MAX_AGE_SECONDS = 365 * 24 * 60 * 60
 BI_FEED_AUDIT_CATEGORY = "data_portability"
 BI_FEED_REVOKED_ACTION = "bi_feed_tokens_revoked"
-BRAND_ONLY_DATASETS = frozenset({"pos", "rebates"})
+BRAND_ONLY_DATASETS = frozenset({"pos", "rebates", "inventory"})
 PHOTO_ALBUM_SALT = "spark.photo-album.v1"
 
 DATASET_SPECS: tuple[tuple[str, str, str], ...] = (
@@ -38,6 +38,8 @@ DATASET_SPECS: tuple[tuple[str, str, str], ...] = (
     ("shelf", "Shelf Audits", "Audited store shelf compliance, OSA %, facings, observed price & drift"),
     ("pos", "POS Velocity", "Matched retailer POS store-week register units, baseline & incremental lift"),
     ("rebates", "Rebates Summary", "Anonymized consumer rebate campaign & store totals (zero shopper PII)"),
+    ("cohorts", "Cohorts & Repeat Curve", "Retailer & market cohort matrix plus Visit #1/#2/#3/#4+ repeat conversion curve"),
+    ("inventory", "Sample Stock Runway", "Market sample stock on hand, upcoming scheduled demand, weeks of supply & runout dates"),
 )
 VALID_DATASETS = frozenset(k for k, _, _ in DATASET_SPECS)
 DATASET_TAB_NAME = {k: tab for k, tab, _ in DATASET_SPECS}
@@ -86,6 +88,10 @@ def build_client_dataset_table(
         return _dataset_pos(tenant, start=start, end=end, states=states, chains=chains)
     if ds == "rebates":
         return _dataset_rebates(tenant.id, start=start, end=end)
+    if ds == "cohorts":
+        return _dataset_cohorts(tenant.id, start=start, end=end, states=states, chains=chains)
+    if ds == "inventory":
+        return _dataset_inventory(tenant)
     raise ValueError(f"Unsupported dataset: {dataset!r}")
 
 
@@ -501,6 +507,138 @@ def _dataset_rebates(
     return headers, rows
 
 
+def _dataset_cohorts(
+    tenant_id: int,
+    *,
+    start: date | None,
+    end: date | None,
+    states: list[str] | None,
+    chains: list[str] | None,
+) -> tuple[list[str], list[list[Any]]]:
+    """Retailer cohort rows + Visit #1/#2/#3/#4+ repeat-visit curve (ZERO PII)."""
+    from recaps.cohort_analytics import build_cohort_matrix, build_repeat_visit_curve
+
+    matrix = build_cohort_matrix(
+        tenant_id,
+        start,
+        end,
+        group_by="retailer",
+        states=states,
+        chains=chains,
+    )
+    curve = build_repeat_visit_curve(
+        tenant_id,
+        start,
+        end,
+        states=states,
+        chains=chains,
+    )
+    headers = [
+        "Section",
+        "Cohort / Bucket",
+        "Visits",
+        "Unique Stores",
+        "Consumers Sampled",
+        "Units Sold",
+        "Conversion %",
+        "Avg Units / Demo",
+        "OSA %",
+        "Avg Shelf Price ($)",
+        "POS Lift %",
+        "First-Time Shoppers %",
+    ]
+    rows: list[list[Any]] = []
+    for r in matrix.get("rows") or []:
+        rows.append(
+            [
+                "Retailer Cohort",
+                r.get("label") or "",
+                int(r.get("visits") or 0),
+                int(r.get("unique_stores") or 0),
+                int(r.get("consumers") or 0),
+                int(r.get("units_sold") or 0),
+                r["conversion_pct"] if r.get("conversion_pct") is not None else "",
+                r["avg_units_per_demo"] if r.get("avg_units_per_demo") is not None else "",
+                r["osa_rate_pct"] if r.get("osa_rate_pct") is not None else "",
+                f"{float(r['avg_shelf_price']):.2f}" if r.get("avg_shelf_price") is not None else "",
+                r["pos_lift_pct"] if r.get("pos_lift_pct") is not None else "",
+                "",
+            ]
+        )
+    for b in curve.get("by_visit_ordinal") or []:
+        rows.append(
+            [
+                "Repeat Visit Curve",
+                b.get("label") or b.get("key") or "",
+                int(b.get("visits") or 0),
+                int(b.get("unique_stores") or 0),
+                int(b.get("consumers") or 0),
+                int(b.get("units_sold") or 0),
+                b["conversion_pct"] if b.get("conversion_pct") is not None else "",
+                b["avg_units_sold"] if b.get("avg_units_sold") is not None else "",
+                "",
+                "",
+                "",
+                b["first_time_pct"] if b.get("first_time_pct") is not None else "",
+            ]
+        )
+    return headers, rows
+
+
+def _dataset_inventory(tenant) -> tuple[list[str], list[list[Any]]]:
+    """Client-safe market sample stock & runway snapshot (ZERO BA PII)."""
+    from inventory.models import StorageStockItem
+    from inventory.service import compute_stock_runway
+
+    stock_items = list(
+        StorageStockItem.objects.select_related("product")
+        .filter(tenant=tenant)
+        .order_by("market", "sku_label", "id")
+    )
+    runway_map = compute_stock_runway(tenant, stock_items)
+    headers = [
+        "Market",
+        "State",
+        "SKU",
+        "Unit Type",
+        "Qty On Hand",
+        "Low Stock Threshold",
+        "Upcoming Demos (60d)",
+        "Est. Needed (60d)",
+        "Weeks of Supply",
+        "Projected Runout Date",
+        "Status",
+    ]
+    rows: list[list[Any]] = []
+    for item in stock_items:
+        rw = runway_map.get(item.id) or {}
+        wos = rw.get("estimated_weeks_of_supply")
+        qty = int(item.quantity_on_hand or 0)
+        threshold = int(item.low_stock_threshold or 0)
+        if qty <= 0:
+            status = "Out of Stock"
+        elif (wos is not None and float(wos) <= 2.0) or (threshold > 0 and qty <= threshold):
+            status = "Low Runway"
+        else:
+            status = "Healthy"
+        rows.append(
+            [
+                item.market or "",
+                item.state_code or "",
+                (item.product.name if item.product_id and item.product else item.sku_label) or "",
+                item.unit_type or "cases",
+                qty,
+                threshold,
+                int(rw.get("upcoming_demos_in_market") or 0),
+                rw["estimated_cases_needed"] if rw.get("estimated_cases_needed") is not None else "",
+                wos if wos is not None else "",
+                rw.get("projected_runout_date") or "",
+                status,
+            ]
+        )
+    return headers, rows
+
+
 def build_client_dataset_tables(
     tenant,
     *,
@@ -595,6 +733,11 @@ def is_provider_agency_only_user(user, tenant_id: int) -> bool:
     role_obj = getattr(user, "role", None)
     if role_obj and getattr(role_obj, "slug", "") == "spark-admin":
         return False
+
+    from events.distributor_scope import is_distributor_scoped_user
+
+    if is_distributor_scoped_user(user, tenant_id):
+        return True
 
     from pilot.models import WorkspaceMembership
 
