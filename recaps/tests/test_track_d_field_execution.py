@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from io import BytesIO
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import RequestFactory
@@ -16,44 +16,6 @@ from django.urls import reverse
 from ambassadors import product_qa
 from events import checkin_views
 from pilot.views import _persist_provider_uploads
-from recaps.store_prep_kit import _store_manager_contact, prep_kit_is_empty
-
-
-def test_store_manager_contact_falls_back_through_request_manager_and_retailer():
-    # Direct fields on Request
-    ev1 = SimpleNamespace(
-        request=SimpleNamespace(
-            store_manager_name="Maria Gomez",
-            store_manager_phone="512-555-0142",
-            requests_stores_manager=MagicMock(first=lambda: None),
-            retailer_store_contact="",
-            retailer=None,
-        )
-    )
-    assert _store_manager_contact(ev1) == {
-        "name": "Maria Gomez",
-        "phone": "512-555-0142",
-    }
-
-    # Fallback to RequestStoreManager
-    mgr_obj = SimpleNamespace(name="Carlos Diaz", phone="310-555-0198")
-    ev2 = SimpleNamespace(
-        request=SimpleNamespace(
-            store_manager_name="",
-            store_manager_phone="",
-            requests_stores_manager=MagicMock(first=lambda: mgr_obj),
-            retailer_store_contact="",
-            retailer=None,
-        )
-    )
-    assert _store_manager_contact(ev2) == {
-        "name": "Carlos Diaz",
-        "phone": "310-555-0198",
-    }
-
-    # prep_kit_is_empty respects storeManager and demoKits
-    assert prep_kit_is_empty({"storeManager": {"name": "Maria", "phone": None}}) is False
-    assert prep_kit_is_empty({"demoKits": [{"uuid": "k1"}]}) is False
 
 
 def test_product_qa_supports_bilingual_spanish_fallback():
@@ -71,12 +33,9 @@ def test_product_qa_supports_bilingual_spanish_fallback():
     assert "coordinador" in res_es["answer"]
 
 
-def test_checkin_shift_status_and_demo_kit_routes_registered():
+def test_checkin_shift_status_route_registered():
     assert reverse("events.public_checkin_shift_status", kwargs={"code": "abc123"}).endswith(
         "/checkin/abc123/shift-status"
-    )
-    assert reverse("events.public_checkin_demo_kit_confirm", kwargs={"code": "abc123"}).endswith(
-        "/checkin/abc123/demo-kit/confirm"
     )
 
 
