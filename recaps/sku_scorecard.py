@@ -862,6 +862,7 @@ def _ai_themes_for_sku(
             timeout=AI_CALL_TIMEOUT_SECONDS,
             models=(_small_model(),),
             reasoning_effort="low",
+            service_tier="flex",
         )
     except AiUnavailable:
         return None

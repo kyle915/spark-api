@@ -286,6 +286,26 @@ def refresh_documents(tenant, fetcher: Fetcher, *, deadline: Deadline) -> dict:
         if not extracted["kind"]:
             stats["skipped"] += 1
             continue
+        # Native PDF vision fallback via OpenAI Responses `input_file` when pypdf
+        # extracts sparse/empty text (scanned PDFs, visual sell sheets, flavor matrices).
+        if (
+            extracted["kind"] == "pdf"
+            and len((extracted.get("text") or "").strip()) < 120
+            and len(data) <= 10 * 1024 * 1024
+        ):
+            try:
+                from utils.ai_text import extract_pdf_text_responses
+
+                ai_pdf_text = extract_pdf_text_responses(
+                    data,
+                    filename=(doc.title or doc.location.rsplit("/", 1)[-1] or "document.pdf"),
+                    service_tier="flex",
+                )
+                if len(ai_pdf_text.strip()) > len((extracted.get("text") or "").strip()):
+                    extracted["text"] = clip(clean_text(ai_pdf_text), DOC_TEXT_MAX_CHARS)
+                    stats["pdf_vision"] = int(stats.get("pdf_vision", 0)) + 1
+            except Exception:  # noqa: BLE001 — fail open to pypdf text
+                logger.debug("pdf vision extraction skipped ref=%s", doc.ref, exc_info=True)
         _row, changed = save_source(
             tenant_id=tenant.id,
             kind=doc.kind,

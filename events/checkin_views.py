@@ -1253,12 +1253,47 @@ def public_checkin_upload_photo(request: HttpRequest, code: str) -> HttpResponse
 
     safe = _SAFE_NAME.sub("-", raw_filename.strip())[-80:] or "photo.jpg"
     blob_name = f"recap_files/checkin/{event.uuid}/{secrets.token_hex(8)}-{safe}"
+    moderation_warning = False
+    moderation_categories: list[str] = []
     try:
         from utils.gcs import upload_bytes
 
         data = upload.read()
         if not data:
             return _err("That photo was empty — please pick or take it again.", code="bad_upload")
+        if content_type.startswith("image/") and getattr(settings, "OPENAI_MODERATION_ENABLED", True):
+            try:
+                from utils.ai_text import moderate_content
+
+                mod = moderate_content(
+                    image_bytes=data,
+                    content_type=content_type,
+                    timeout=6.0,
+                )
+                if mod.get("flagged"):
+                    moderation_categories = list(mod.get("categories") or [])
+                    hard_block = {"sexual/minors", "violence/graphic", "self-harm/intent", "self-harm/instructions"}
+                    if hard_block.intersection(moderation_categories):
+                        logger.warning(
+                            "checkin upload-photo blocked by moderation code=%s event=%s cats=%s",
+                            code,
+                            event.id,
+                            moderation_categories,
+                        )
+                        return _err(
+                            "That photo could not be uploaded because it failed our safety check.",
+                            status=400,
+                            code="moderation_blocked",
+                        )
+                    moderation_warning = True
+                    logger.warning(
+                        "checkin upload-photo soft-flagged by moderation code=%s event=%s cats=%s",
+                        code,
+                        event.id,
+                        moderation_categories,
+                    )
+            except Exception:  # noqa: BLE001 — moderation is fail-open
+                pass
         upload_bytes(blob_name, data, content_type=content_type)
     except Exception:  # noqa: BLE001
         logger.exception("checkin upload-photo relay failed code=%s event=%s", code, event.id)
@@ -1271,7 +1306,11 @@ def public_checkin_upload_photo(request: HttpRequest, code: str) -> HttpResponse
         len(data),
         content_type,
     )
-    return JsonResponse({"blobName": blob_name, "relay": True})
+    payload: dict[str, object] = {"blobName": blob_name, "relay": True}
+    if moderation_warning:
+        payload["moderationWarning"] = True
+        payload["moderationCategories"] = moderation_categories
+    return JsonResponse(payload)
 
 
 def _image_bytes(raw: object) -> bytes:

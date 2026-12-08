@@ -40,7 +40,12 @@ from recaps.recap_quality import (
     _is_blank,
     deterministic_quality_flags,
 )
-from utils.ai_text import AiUnavailable, generate_json
+from utils.ai_text import (
+    AiUnavailable,
+    generate_json,
+    generate_multi_vision_json,
+    moderate_content,
+)
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import (
     StrictIsAuthenticated,
@@ -366,11 +371,24 @@ def extract_recap_feedback(recap_id: int, is_custom: bool) -> None:
         return
 
     try:
+        mod = moderate_content(text=source[:4000])
+        if mod.get("flagged"):
+            logger.info(
+                "recap feedback extract skipped due to moderation recap=%s cats=%s",
+                recap_id,
+                mod.get("categories"),
+            )
+            return
+    except Exception:  # noqa: BLE001 — fail open
+        pass
+
+    try:
         raw = generate_json(
             _EXTRACT_SYSTEM,
             "NOTES:\n" + source[:4000],
             schema=_EXTRACT_SCHEMA,
             max_tokens=600,
+            service_tier="flex",
         )
     except AiUnavailable:
         return
@@ -650,6 +668,126 @@ def _save_summary(recap_id: int, is_custom: bool, payload: dict) -> None:
     row.save(update_fields=["summary", "summarized_at"])
 
 
+_VISUAL_QA_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["visual_qa_notes", "duplicate_photo_suspected"],
+    "properties": {
+        "visual_qa_notes": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+        "duplicate_photo_suspected": {"type": "boolean"},
+    },
+}
+
+_VISUAL_QA_SYSTEM = (
+    "You review up to 4 field-marketing recap photos together for an ops reviewer. "
+    "Do NOT describe or identify any people. Focus only on: table setup visibility, "
+    "product/branding visibility, shelf stock alignment with the filed summary, "
+    "photo sharpness/lighting, and whether any two photos look duplicated or recycled. "
+    "Return 1-3 short, factual bullet notes in visual_qa_notes (each <= 110 chars)."
+)
+
+
+def _run_holistic_visual_qa_and_moderation(
+    recap_id: int, is_custom: bool, sheet: str
+) -> tuple[list[str], list[str], str]:
+    """Optional multi-image visual QA + free moderation check on recap photos & text."""
+    visual_notes: list[str] = []
+    mod_flags: list[str] = []
+    safety_warning = ""
+
+    # 1. Free text moderation on the filed recap sheet
+    try:
+        t_mod = moderate_content(text=sheet[:4000])
+        if t_mod.get("flagged"):
+            mod_flags.extend(t_mod.get("categories") or ["text_flagged"])
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 2. Fetch up to 4 downscaled recap photos when GCS is configured
+    images: list[tuple[bytes, str]] = []
+    if (getattr(settings, "GS_BUCKET_NAME", "") or "").strip():
+        try:
+            from recaps.models import CustomRecapFile, RecapFile
+            from recaps.pdf import downscale_image_bytes
+            from utils.gcs import download_blob_bytes, extract_blob_name_from_url
+
+            if is_custom:
+                urls = list(
+                    CustomRecapFile.objects.filter(custom_recap_id=recap_id)
+                    .order_by("id")
+                    .values_list("url", flat=True)[:8]
+                )
+            else:
+                urls = list(
+                    RecapFile.objects.filter(recap_id=recap_id)
+                    .order_by("id")
+                    .values_list("file", flat=True)[:8]
+                )
+            for u in urls:
+                if len(images) >= 4:
+                    break
+                if not u or not _IMAGE_EXT_RE.search(str(u)):
+                    continue
+                blob = extract_blob_name_from_url(str(u))
+                if not blob:
+                    continue
+                raw_b = download_blob_bytes(blob)
+                if not raw_b:
+                    continue
+                small = downscale_image_bytes(raw_b, max_dim=768, quality=72) or raw_b
+                images.append((small, "image/jpeg"))
+        except Exception:  # noqa: BLE001
+            logger.debug("holistic visual qa photo fetch skipped recap=%s", recap_id)
+
+    # 3. Free image moderation on sampled photos
+    for img_bytes, mime in images[:2]:
+        try:
+            i_mod = moderate_content(image_bytes=img_bytes, content_type=mime)
+            if i_mod.get("flagged"):
+                for c in i_mod.get("categories") or ["image_flagged"]:
+                    if c not in mod_flags:
+                        mod_flags.append(c)
+        except Exception:  # noqa: BLE001
+            pass
+
+    if mod_flags:
+        safety_warning = (
+            "Safety screening flagged content ("
+            + ", ".join(mod_flags[:4])
+            + ") — review photos and notes before approving for client view."
+        )
+
+    # 4. Multi-image holistic visual QA (single Responses API call)
+    if images:
+        try:
+            v_res = generate_multi_vision_json(
+                _VISUAL_QA_SYSTEM,
+                "RECAP CONTEXT:\n" + sheet[:1500],
+                images=images,
+                schema=_VISUAL_QA_SCHEMA,
+                max_tokens=320,
+                small=True,
+                detail="low",
+                timeout=18.0,
+            )
+            if isinstance(v_res, dict):
+                for note in v_res.get("visual_qa_notes") or []:
+                    clean = _collapse(str(note))[:140]
+                    if clean and clean not in visual_notes:
+                        visual_notes.append(clean)
+                if v_res.get("duplicate_photo_suspected"):
+                    dup = "Possible duplicate or repeated photos detected across the set."
+                    if dup not in visual_notes:
+                        visual_notes.insert(0, dup)
+        except Exception:  # noqa: BLE001
+            logger.debug("holistic visual qa skipped recap=%s", recap_id)
+
+    return visual_notes[:4], mod_flags[:6], safety_warning
+
+
 def _compose_summary(recap_id: int, is_custom: bool, *, generate: bool) -> dict | None:
     """Build the reviewer payload. ``generate`` may call the model once."""
     facts = _load_review_facts(recap_id, is_custom)
@@ -670,6 +808,9 @@ def _compose_summary(recap_id: int, is_custom: bool, *, generate: bool) -> dict 
             extract=extract,
             cached=True,
             source=str(cached.get("source") or "rules"),
+            visual_qa_notes=list(cached.get("visual_qa_notes") or []),
+            moderation_flags=list(cached.get("moderation_flags") or []),
+            safety_warning=str(cached.get("safety_warning") or ""),
         )
 
     rules_what = _rules_what_happened(facts)
@@ -698,6 +839,9 @@ def _compose_summary(recap_id: int, is_custom: bool, *, generate: bool) -> dict 
     what = rules_what
     question = rules_q
     source = "rules"
+    visual_qa_notes, moderation_flags, safety_warning = _run_holistic_visual_qa_and_moderation(
+        recap_id, is_custom, sheet
+    )
     try:
         raw = generate_json(
             _SUMMARY_SYSTEM,
@@ -732,6 +876,9 @@ def _compose_summary(recap_id: int, is_custom: bool, *, generate: bool) -> dict 
                         "what_happened": what,
                         "follow_up_question": question,
                         "source": "model",
+                        "visual_qa_notes": visual_qa_notes,
+                        "moderation_flags": moderation_flags,
+                        "safety_warning": safety_warning,
                     },
                 )
             except Exception:
@@ -743,6 +890,9 @@ def _compose_summary(recap_id: int, is_custom: bool, *, generate: bool) -> dict 
                 extract=extract,
                 cached=True,
                 source="model",
+                visual_qa_notes=visual_qa_notes,
+                moderation_flags=moderation_flags,
+                safety_warning=safety_warning,
             )
     # Model failed or invented numbers. Remember the safe rules text so the
     # next open does not call the model again.
@@ -754,6 +904,9 @@ def _compose_summary(recap_id: int, is_custom: bool, *, generate: bool) -> dict 
                 "what_happened": rules_what,
                 "follow_up_question": rules_q,
                 "source": "rules",
+                "visual_qa_notes": visual_qa_notes,
+                "moderation_flags": moderation_flags,
+                "safety_warning": safety_warning,
             },
         )
     except Exception:
@@ -765,6 +918,9 @@ def _compose_summary(recap_id: int, is_custom: bool, *, generate: bool) -> dict 
             extract=extract,
             cached=False,
             source="rules",
+            visual_qa_notes=visual_qa_notes,
+            moderation_flags=moderation_flags,
+            safety_warning=safety_warning,
         )
     return _payload(
         what_happened=rules_what,
@@ -773,6 +929,9 @@ def _compose_summary(recap_id: int, is_custom: bool, *, generate: bool) -> dict 
         extract=extract,
         cached=True,
         source="rules",
+        visual_qa_notes=visual_qa_notes,
+        moderation_flags=moderation_flags,
+        safety_warning=safety_warning,
     )
 
 
@@ -784,6 +943,9 @@ def _payload(
     extract: dict | None,
     cached: bool,
     source: str,
+    visual_qa_notes: list[str] | None = None,
+    moderation_flags: list[str] | None = None,
+    safety_warning: str = "",
 ) -> dict:
     return {
         "what_happened": what_happened,
@@ -792,6 +954,9 @@ def _payload(
         "cached": cached,
         "source": source,
         "feedback": extract,
+        "visual_qa_notes": list(visual_qa_notes or []),
+        "moderation_flags": list(moderation_flags or []),
+        "safety_warning": safety_warning or "",
     }
 
 
@@ -844,6 +1009,9 @@ class RecapReviewerSummaryType:
     cached: bool
     source: str
     feedback: RecapFeedbackExtractType | None
+    visual_qa_notes: list[str] = strawberry.field(default_factory=list)
+    moderation_flags: list[str] = strawberry.field(default_factory=list)
+    safety_warning: str = ""
 
 
 def _extract_type(payload: dict | None) -> RecapFeedbackExtractType | None:
@@ -882,6 +1050,9 @@ def _summary_type(payload: dict) -> RecapReviewerSummaryType:
         cached=bool(payload.get("cached")),
         source=str(payload.get("source") or "rules"),
         feedback=_extract_type(payload.get("feedback")),
+        visual_qa_notes=[str(n) for n in (payload.get("visual_qa_notes") or []) if n],
+        moderation_flags=[str(m) for m in (payload.get("moderation_flags") or []) if m],
+        safety_warning=str(payload.get("safety_warning") or ""),
     )
 
 

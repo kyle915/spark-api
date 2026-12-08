@@ -39,6 +39,8 @@ class ShelfAnswers:
     # e.g. "3.49"; null when no price was legible.
     price: str | None
     out_of_stock_gap: str
+    shelf_level: str = "unclear"
+    adjacent_competitors: list[str] = strawberry.field(default_factory=list)
 
 
 @strawberry.type
@@ -207,6 +209,8 @@ class ShelfVoiceStoreRow:
     competitor_promo: str
     has_before_after: bool
     skus: list[str] = strawberry.field(default_factory=list)
+    shelf_level: str = "unclear"
+    adjacent_competitors: list[str] = strawberry.field(default_factory=list)
 
 
 @strawberry.type
@@ -225,6 +229,8 @@ class ShelfVoicePhoto:
     price_tag_visible: str
     price: str | None
     out_of_stock_gap: str
+    shelf_level: str = "unclear"
+    adjacent_competitors: list[str] = strawberry.field(default_factory=list)
 
 
 @strawberry.type
@@ -307,24 +313,31 @@ class ShelfVoiceHub:
     weekly_trend: list[ShelfTrendPoint] = strawberry.field(default_factory=list)
 
 
-def _answers_type(answers: dict) -> ShelfAnswers:
+def _answers_type(answers: dict, *, telemetry: dict | None = None) -> ShelfAnswers:
     price = answers.get("price")
+    tel = telemetry if isinstance(telemetry, dict) else {}
     return ShelfAnswers(
         product_on_shelf=answers["product_on_shelf"],
         facings=answers.get("facings"),
         price_tag_visible=answers["price_tag_visible"],
         price=f"{price:.2f}" if price is not None else None,
         out_of_stock_gap=answers["out_of_stock_gap"],
+        shelf_level=str(tel.get("shelf_level") or "unclear"),
+        adjacent_competitors=[
+            str(c) for c in (tel.get("adjacent_competitors") or []) if str(c).strip()
+        ],
     )
 
 
-def _photo_type(row: dict) -> ShelfPhotoReading:
+def _photo_type(row: dict, *, telemetry: dict | None = None) -> ShelfPhotoReading:
     reading, correction = row["reading"], row["correction"]
     status = "pending"
     read_answers = None
     if reading is not None and reading.status == "read":
         status = "read"
-        read_answers = _answers_type(shelf_check._answers_of(reading))
+        read_answers = _answers_type(
+            shelf_check._answers_of(reading), telemetry=telemetry
+        )
     elif reading is not None and reading.status == "unreadable":
         status = "unreadable"
     corrected = None
@@ -373,9 +386,11 @@ def _load_recap_photos(rid: int) -> RecapShelfReadings:
 
     if not CustomRecap.objects.filter(id=rid).exists():
         return _not_allowed()
+    rows = shelf_check.recap_shelf_photos(rid)
+    tel_map = shelf_check.load_shelf_telemetry_map([int(r["file_id"]) for r in rows])
     return RecapShelfReadings(
         allowed=True,
-        photos=[_photo_type(row) for row in shelf_check.recap_shelf_photos(rid)],
+        photos=[_photo_type(row, telemetry=tel_map.get(int(row["file_id"]))) for row in rows],
     )
 
 
@@ -455,6 +470,10 @@ def _hub_photo_type(row: dict) -> ShelfVoicePhoto:
         price_tag_visible=str(row.get("price_tag_visible") or "unclear"),
         price=row.get("price"),
         out_of_stock_gap=str(row.get("out_of_stock_gap") or "unclear"),
+        shelf_level=str(row.get("shelf_level") or "unclear"),
+        adjacent_competitors=[
+            str(c) for c in (row.get("adjacent_competitors") or []) if str(c).strip()
+        ],
     )
 
 

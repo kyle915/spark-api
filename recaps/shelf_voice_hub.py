@@ -390,7 +390,9 @@ def _build_shelf_voice_hub_uncached(
     all_prices: list[float] = []
 
     if recap_ids:
-        files = (
+        from recaps.shelf_check import load_shelf_telemetry_map
+
+        files = list(
             CustomRecapFile.objects.filter(
                 custom_recap_id__in=recap_ids,
                 file_recap_category__name__iregex=SHELF_CATEGORY_IREGEX,
@@ -403,6 +405,7 @@ def _build_shelf_voice_hub_uncached(
             )
             .order_by("-id")
         )
+        telemetry_map = load_shelf_telemetry_map([rf.id for rf in files])
         for rf in files:
             meta = recap_meta.get(rf.custom_recap_id)
             if meta is None:
@@ -411,6 +414,17 @@ def _build_shelf_voice_hub_uncached(
                 getattr(rf, "shelf_reading", None),
                 getattr(rf, "shelf_correction", None),
             )
+            tel = telemetry_map.get(rf.id) or {}
+            shelf_level = str(tel.get("shelf_level") or "unclear")
+            adjacent_comps = [
+                str(c) for c in (tel.get("adjacent_competitors") or []) if str(c).strip()
+            ]
+            if isinstance(ans, dict):
+                ans = {
+                    **ans,
+                    "shelf_level": shelf_level,
+                    "adjacent_competitors": adjacent_comps,
+                }
             by_recap_answers.setdefault(rf.custom_recap_id, []).append(ans)
             if ans is None:
                 if len(pending_shelf_photos) < MAX_PHOTOS:
@@ -434,6 +448,8 @@ def _build_shelf_voice_hub_uncached(
                                 "price_tag_visible": "unclear",
                                 "price": None,
                                 "out_of_stock_gap": "unclear",
+                                "shelf_level": "unclear",
+                                "adjacent_competitors": [],
                             }
                         )
                 continue
@@ -475,6 +491,8 @@ def _build_shelf_voice_hub_uncached(
                         "price_tag_visible": ans["price_tag_visible"],
                         "price": price_str,
                         "out_of_stock_gap": ans["out_of_stock_gap"],
+                        "shelf_level": shelf_level,
+                        "adjacent_competitors": adjacent_comps,
                     }
                 )
 
@@ -594,11 +612,20 @@ def _build_shelf_voice_hub_uncached(
                 "prices_list": [],
                 "latest_price": None,
                 "skus": [],
+                "shelf_level": "unclear",
+                "adjacent_competitors": [],
             },
         )
         for sku_name in skus_by_recap.get(rec_id, ()):
             if sku_name not in sb["skus"] and len(sb["skus"]) < 6:
                 sb["skus"].append(sku_name)
+        for a in known:
+            lvl = str(a.get("shelf_level") or "unclear")
+            if lvl != "unclear" and sb["shelf_level"] == "unclear":
+                sb["shelf_level"] = lvl
+            for comp in a.get("adjacent_competitors") or []:
+                if comp and comp not in sb["adjacent_competitors"] and len(sb["adjacent_competitors"]) < 6:
+                    sb["adjacent_competitors"].append(comp)
         sb["visit_count"] += 1
         if is_on_shelf:
             sb["on_shelf_visits"] += 1
@@ -661,6 +688,8 @@ def _build_shelf_voice_hub_uncached(
                 "competitor_promo": promo_by_store.get(nkey, ""),
                 "has_before_after": photo_count_by_store.get(photo_lookup_key, 0) >= 2,
                 "skus": list(sb["skus"]),
+                "shelf_level": sb["shelf_level"],
+                "adjacent_competitors": list(sb["adjacent_competitors"]),
             }
         )
 

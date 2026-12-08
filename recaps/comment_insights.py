@@ -290,7 +290,9 @@ def _ask(system: str, user: str, schema: dict) -> dict | None:
     """One tagging call on the small model. None when it is not available
     or returned nothing usable."""
     try:
-        raw = generate_json(system, user, schema=schema, small=True)
+        raw = generate_json(
+            system, user, schema=schema, small=True, service_tier="flex"
+        )
     except AiUnavailable:
         return None
     except Exception:  # noqa: BLE001

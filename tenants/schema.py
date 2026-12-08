@@ -341,6 +341,44 @@ class CheckinFieldIssueRow:
 
 
 @strawberry.type
+class AiTelemetryRow:
+    key: str
+    calls: int = 0
+    errors: int = 0
+    fallbacks: int = 0
+    input_tokens: int = 0
+    cached_tokens: int = 0
+    output_tokens: int = 0
+    cache_hit_rate_pct: float = 0.0
+    spend_usd: float = 0.0
+
+
+@strawberry.type
+class AiTelemetryType:
+    window_hours: int = 24
+    calls: int = 0
+    errors: int = 0
+    fallbacks: int = 0
+    flex_calls: int = 0
+    flex_fallbacks: int = 0
+    flex_share_pct: float = 0.0
+    input_tokens: int = 0
+    cached_tokens: int = 0
+    output_tokens: int = 0
+    reasoning_tokens: int = 0
+    cache_hit_rate_pct: float = 0.0
+    avg_latency_ms: int = 0
+    daily_spend_usd: float = 0.0
+    daily_cap_usd: float = 50.0
+    cap_exceeded: bool = False
+    prompt_cache_retention: str = "24h"
+    store_disabled: bool = True
+    by_feature: list[AiTelemetryRow] = strawberry.field(default_factory=list)
+    by_model: list[AiTelemetryRow] = strawberry.field(default_factory=list)
+    by_tenant: list[AiTelemetryRow] = strawberry.field(default_factory=list)
+
+
+@strawberry.type
 class SystemHealthType:
     """Ignite-admin observability snapshot: what's running + what's broken.
 
@@ -371,6 +409,7 @@ class SystemHealthType:
     recent_checkin_issues: list[CheckinFieldIssueRow] = strawberry.field(
         default_factory=list
     )
+    ai_telemetry: AiTelemetryType | None = None
 
 
 def _build_system_health_sync() -> dict:
@@ -488,8 +527,53 @@ def _build_system_health_sync() -> dict:
         for row in checkin_qs[:40]
     ]
 
+    from utils.ai_telemetry import get_ai_telemetry_snapshot
+
+    snap = get_ai_telemetry_snapshot(hours=24)
+
+    def _to_ai_rows(items: list[dict]) -> list[AiTelemetryRow]:
+        return [
+            AiTelemetryRow(
+                key=str(r.get("key") or ""),
+                calls=int(r.get("calls") or 0),
+                errors=int(r.get("errors") or 0),
+                fallbacks=int(r.get("fallbacks") or 0),
+                input_tokens=int(r.get("inputTokens") or 0),
+                cached_tokens=int(r.get("cachedTokens") or 0),
+                output_tokens=int(r.get("outputTokens") or 0),
+                cache_hit_rate_pct=float(r.get("cacheHitRatePct") or 0.0),
+                spend_usd=float(r.get("spendUsd") or 0.0),
+            )
+            for r in (items or [])
+        ]
+
+    ai_telemetry = AiTelemetryType(
+        window_hours=int(snap.get("windowHours") or 24),
+        calls=int(snap.get("calls") or 0),
+        errors=int(snap.get("errors") or 0),
+        fallbacks=int(snap.get("fallbacks") or 0),
+        flex_calls=int(snap.get("flexCalls") or 0),
+        flex_fallbacks=int(snap.get("flexFallbacks") or 0),
+        flex_share_pct=float(snap.get("flexSharePct") or 0.0),
+        input_tokens=int(snap.get("inputTokens") or 0),
+        cached_tokens=int(snap.get("cachedTokens") or 0),
+        output_tokens=int(snap.get("outputTokens") or 0),
+        reasoning_tokens=int(snap.get("reasoningTokens") or 0),
+        cache_hit_rate_pct=float(snap.get("cacheHitRatePct") or 0.0),
+        avg_latency_ms=int(snap.get("avgLatencyMs") or 0),
+        daily_spend_usd=float(snap.get("dailySpendUsd") or 0.0),
+        daily_cap_usd=float(snap.get("dailyCapUsd") or 50.0),
+        cap_exceeded=bool(snap.get("capExceeded")),
+        prompt_cache_retention=str(snap.get("promptCacheRetention") or "24h"),
+        store_disabled=bool(snap.get("storeDisabled", True)),
+        by_feature=_to_ai_rows(snap.get("byFeature") or []),
+        by_model=_to_ai_rows(snap.get("byModel") or []),
+        by_tenant=_to_ai_rows(snap.get("byTenant") or []),
+    )
+
     return {
         "cron_runs": crons,
+        "ai_telemetry": ai_telemetry,
         "sheet_sync_errors": sheet_sync_errors,
         "sheet_sync_error_tenant_count": sheet_sync_error_tenant_count,
         "walkup_orphan_filed_count": walkup_orphan_filed_count(),
@@ -555,6 +639,7 @@ class SystemHealthQueries:
             checkin_issues_72h=data["checkin_issues_72h"],
             checkin_issue_summary=data["checkin_issue_summary"],
             recent_checkin_issues=data["recent_checkin_issues"],
+            ai_telemetry=data["ai_telemetry"],
         )
 
 

@@ -819,6 +819,62 @@ def read_receipt_image(
     return reading
 
 
+def read_receipt_images_multi(
+    images: list[tuple[bytes, str]],
+    *,
+    brand_hint: str = "",
+    tokens: set[str] | None = None,
+) -> dict:
+    """Reconcile a multi-photo / multi-page receipt (2-4 images) in ONE
+    OpenAI Responses multi-image call so split subtotals and line items do
+    not get double-counted or dropped."""
+    from utils.ai_text import generate_multi_vision_json
+
+    valid = [(b, ct or "image/jpeg") for b, ct in images if b][:4]
+    if not valid:
+        return {**interpret_reading(None), **interpret_detail(None), "raw": {}}
+    if len(valid) == 1:
+        return read_receipt_image(valid[0][0], valid[0][1], brand_hint=brand_hint, tokens=tokens)
+    user = (
+        RECEIPT_USER_V3
+        + "\nThese images are multiple shots/pages of the SAME purchase receipt. "
+        "Combine line items without double-counting overlapping lines and return one reconciled total."
+    )
+    if brand_hint:
+        user += "\nThe brand and its products: " + brand_hint[:600]
+    try:
+        parsed = generate_multi_vision_json(
+            RECEIPT_SYSTEM_V3,
+            user,
+            images=valid,
+            schema=_RECEIPT_SCHEMA_V3,
+            max_tokens=1600,
+            small=bool(getattr(settings, "RECEIPT_READER_USE_SMALL_MODEL", False)),
+            detail="high",
+            service_tier="flex",
+            max_images=4,
+        )
+    except AiUnavailable:
+        raise
+    except Exception:  # noqa: BLE001
+        parsed = None
+    if parsed is None:
+        return {
+            **interpret_reading(None),
+            **interpret_detail(None),
+            "status": "failed",
+            "raw": {},
+            "error": "Multi-page receipt model returned nothing usable",
+        }
+    reading = {**interpret_reading(parsed), **interpret_detail(parsed, tokens)}
+    if parsed.get("isReceipt") is not True:
+        reading["status"] = "not_a_receipt"
+    scrubbed = scrub_card_numbers(parsed)
+    scrubbed["multi_image_count"] = len(valid)
+    reading["raw"] = scrubbed
+    return reading
+
+
 def _receipt_file_q():
     from django.db.models import Q
 

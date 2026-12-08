@@ -395,7 +395,7 @@ def compose_summary(
     # naming the exact offending tokens so the model can strip them.
     for _attempt in range(2):
         try:
-            text = generate_summary(system, user)
+            text = generate_summary(system, user, service_tier="flex")
         except AiUnavailable:
             return None, REASON_UNAVAILABLE
         except Exception:  # noqa: BLE001

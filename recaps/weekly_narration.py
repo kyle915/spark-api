@@ -137,7 +137,11 @@ def compose_narration(facts: dict, *, generate=generate_summary) -> tuple[str, L
     if int(facts.get("filed_recaps") or 0) == 0 and not facts.get("buckets"):
         return fallback_narration(facts), "fallback"
     try:
-        text = generate(_SYSTEM, "FACTS:\n" + json.dumps(facts, indent=2))
+        user_msg = "FACTS:\n" + json.dumps(facts, indent=2)
+        if generate is generate_summary:
+            text = generate(_SYSTEM, user_msg, service_tier="flex")
+        else:
+            text = generate(_SYSTEM, user_msg)
     except Exception:
         return fallback_narration(facts), "fallback"
     if text and numbers_are_grounded(text, facts):

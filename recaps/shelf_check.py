@@ -69,6 +69,16 @@ _MAX_PRODUCT_NAMES = 40
 # Stores listed under "not found" in the brand summary.
 NOT_FOUND_LIST_MAX = 8
 
+SHELF_LEVELS = (
+    "eye_level",
+    "top",
+    "mid",
+    "bottom",
+    "endcap",
+    "cooler",
+    "unclear",
+)
+
 SHELF_SYSTEM = (
     "You look at one photo of a retail store shelf, cooler or display taken "
     "during a product sampling visit, and answer questions about one brand's "
@@ -83,7 +93,12 @@ SHELF_SYSTEM = (
     "yes when a shelf price tag for that product is visible. price: the "
     "price printed on that tag as a plain decimal, and priceLegible true "
     "only when every digit can be read. outOfStockGap: yes when there is an "
-    "empty space on the shelf where that product belongs."
+    "empty space on the shelf where that product belongs. "
+    "shelfLevel: where the product sits ('eye_level', 'top', 'mid', 'bottom', "
+    "'endcap', 'cooler', or 'unclear'). adjacentCompetitors: up to 6 competing "
+    "brand names clearly readable on adjacent packages on the same shelf/cooler "
+    "(empty list if none are clearly legible). promoTagVisible: yes if a sale "
+    "or promo tag is clearly attached to the product's shelf slot."
 )
 
 _ANSWER_PROP = {"type": "string", "enum": list(ANSWERS)}
@@ -99,6 +114,9 @@ SHELF_SCHEMA = {
         "price",
         "priceLegible",
         "outOfStockGap",
+        "shelfLevel",
+        "adjacentCompetitors",
+        "promoTagVisible",
     ],
     "properties": {
         "isShelfPhoto": {"type": "boolean"},
@@ -110,6 +128,12 @@ SHELF_SCHEMA = {
         "price": {"type": "string"},
         "priceLegible": {"type": "boolean"},
         "outOfStockGap": _ANSWER_PROP,
+        "shelfLevel": {"type": "string", "enum": list(SHELF_LEVELS)},
+        "adjacentCompetitors": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+        "promoTagVisible": _ANSWER_PROP,
     },
 }
 
@@ -177,6 +201,127 @@ def interpret_shelf(parsed: dict | None) -> dict:
     }
 
 
+def interpret_shelf_telemetry(parsed: dict | None) -> dict:
+    """Extract extended visual shelf telemetry (shelf level, adjacent
+    competitors, promo tag) separately so :func:`interpret_shelf` keeps its
+    exact 6-field ``ShelfReading`` contract."""
+    if not isinstance(parsed, dict) or parsed.get("isShelfPhoto") is not True:
+        return {
+            "shelf_level": UNCLEAR,
+            "adjacent_competitors": [],
+            "promo_tag_visible": UNCLEAR,
+        }
+    shelf_level = str(parsed.get("shelfLevel") or UNCLEAR).strip().lower()
+    if shelf_level not in SHELF_LEVELS:
+        shelf_level = UNCLEAR
+    raw_comps = parsed.get("adjacentCompetitors")
+    comps: list[str] = []
+    seen_c: set[str] = set()
+    if isinstance(raw_comps, list):
+        for item in raw_comps:
+            clean = " ".join(str(item or "").split())[:60]
+            if clean and clean.lower() not in seen_c:
+                seen_c.add(clean.lower())
+                comps.append(clean)
+            if len(comps) >= 6:
+                break
+    return {
+        "shelf_level": shelf_level,
+        "adjacent_competitors": comps,
+        "promo_tag_visible": _answer(parsed.get("promoTagVisible")),
+    }
+
+
+_SHELF_TEL_CACHE_PREFIX = "shelf:tel:v1:"
+
+
+def save_shelf_telemetry(tenant_id: int | None, file_id: int, telemetry: dict | None) -> None:
+    """Zero-migration persistence for extended visual shelf telemetry."""
+    if not file_id or not isinstance(telemetry, dict):
+        return
+    has_data = (
+        telemetry.get("shelf_level") not in (None, "", UNCLEAR)
+        or bool(telemetry.get("adjacent_competitors"))
+        or telemetry.get("promo_tag_visible") in (YES, NO)
+    )
+    if not has_data:
+        return
+    try:
+        from django.core.cache import cache
+
+        cache.set(f"{_SHELF_TEL_CACHE_PREFIX}{file_id}", telemetry, timeout=7 * 86400)
+    except Exception:  # noqa: BLE001
+        pass
+    if not tenant_id:
+        return
+    try:
+        from pilot.models import WorkspaceAuditLog
+
+        WorkspaceAuditLog.objects.create(
+            tenant_id=tenant_id,
+            category="shelf_telemetry",
+            action="reading",
+            target_type="custom_recap_file",
+            target_id=str(file_id),
+            summary=f"Shelf telemetry: {telemetry.get('shelf_level') or 'unclear'}",
+            metadata=telemetry,
+        )
+    except Exception:  # noqa: BLE001
+        logger.debug("shelf telemetry audit write skipped file=%s", file_id, exc_info=True)
+
+
+def load_shelf_telemetry_map(file_ids: list[int]) -> dict[int, dict]:
+    """Batch-load extended shelf telemetry from cache + WorkspaceAuditLog."""
+    ids = [int(fid) for fid in file_ids if fid]
+    if not ids:
+        return {}
+    out: dict[int, dict] = {}
+    try:
+        from django.core.cache import cache
+
+        key_map = {f"{_SHELF_TEL_CACHE_PREFIX}{fid}": fid for fid in ids}
+        cached = cache.get_many(list(key_map.keys())) or {}
+        for k, val in cached.items():
+            if isinstance(val, dict) and k in key_map:
+                out[key_map[k]] = val
+    except Exception:  # noqa: BLE001
+        pass
+    missing = [fid for fid in ids if fid not in out]
+    if not missing:
+        return out
+    try:
+        from pilot.models import WorkspaceAuditLog
+
+        rows = (
+            WorkspaceAuditLog.objects.filter(
+                category="shelf_telemetry",
+                target_type="custom_recap_file",
+                target_id__in=[str(fid) for fid in missing],
+            )
+            .order_by("-created_at", "-id")
+            .values_list("target_id", "metadata")
+        )
+        to_cache: dict[str, dict] = {}
+        for tid_str, meta in rows:
+            try:
+                fid = int(tid_str)
+            except (TypeError, ValueError):
+                continue
+            if fid not in out and isinstance(meta, dict):
+                out[fid] = meta
+                to_cache[f"{_SHELF_TEL_CACHE_PREFIX}{fid}"] = meta
+        if to_cache:
+            try:
+                from django.core.cache import cache
+
+                cache.set_many(to_cache, timeout=7 * 86400)
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception:  # noqa: BLE001
+        logger.debug("shelf telemetry bulk read skipped", exc_info=True)
+    return out
+
+
 def compose_prompt(brand: str, product_names: list[str]) -> str:
     lines = [f"Brand: {' '.join((brand or '').split())[:80] or 'not given'}"]
     names = [" ".join(n.split())[:80] for n in product_names if n and n.strip()]
@@ -208,7 +353,10 @@ def read_shelf_image(image_bytes: bytes, *, brand: str, product_names: list[str]
         raise
     except Exception:  # noqa: BLE001
         parsed = None
-    return interpret_shelf(parsed)
+    out = interpret_shelf(parsed)
+    if out.get("status") == "read":
+        out["telemetry"] = interpret_shelf_telemetry(parsed)
+    return out
 
 
 # ─── Which photos ───────────────────────────────────────────────────
@@ -330,12 +478,15 @@ def _read_files(files, *, limit: int, max_seconds: float) -> dict:
             continue
 
         status = answer.pop("status")
+        telemetry = answer.pop("telemetry", None)
         existing = ShelfReading.objects.filter(custom_recap_file=recap_file).first()
         attempts = (existing.attempts if existing else 0) + 1
         ShelfReading.objects.update_or_create(
             custom_recap_file=recap_file,
             defaults={"status": status, "attempts": attempts, **answer},
         )
+        if status == "read" and isinstance(telemetry, dict):
+            save_shelf_telemetry(getattr(recap, "tenant_id", None), recap_file.id, telemetry)
         if status == "read":
             ev = getattr(recap, "event", None)
             store_nm = _store_name(ev)

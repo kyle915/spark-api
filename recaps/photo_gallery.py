@@ -49,7 +49,7 @@ def _base_queryset(tenant_id: int, start: date | None, end: date | None):
     qs = CustomRecapFile.objects.filter(
         custom_recap__tenant_id=tenant_id,
         custom_recap__archived_at__isnull=True,
-    )
+    ).exclude(library_tag__status="excluded")
     qs = _approved_only(qs, "custom_recap__")
     qs = _filter_event_window(
         qs, "custom_recap__event__", _inclusive_dates_to_window(start, end)

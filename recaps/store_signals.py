@@ -250,6 +250,7 @@ def extract_store_signals_from_text(raw_text: str, *, brand: str = "") -> dict:
             max_tokens=320,
             timeout=12.0,
             small=True,
+            service_tier="flex",
         )
         return normalize_store_signals(parsed)
     except AiUnavailable:

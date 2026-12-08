@@ -540,6 +540,42 @@ type AiDraftQuizQuestionDto {
   explanation: String!
 }
 
+type AiTelemetryRow {
+  key: String!
+  calls: Int!
+  errors: Int!
+  fallbacks: Int!
+  inputTokens: Int!
+  cachedTokens: Int!
+  outputTokens: Int!
+  cacheHitRatePct: Float!
+  spendUsd: Float!
+}
+
+type AiTelemetryType {
+  windowHours: Int!
+  calls: Int!
+  errors: Int!
+  fallbacks: Int!
+  flexCalls: Int!
+  flexFallbacks: Int!
+  flexSharePct: Float!
+  inputTokens: Int!
+  cachedTokens: Int!
+  outputTokens: Int!
+  reasoningTokens: Int!
+  cacheHitRatePct: Float!
+  avgLatencyMs: Int!
+  dailySpendUsd: Float!
+  dailyCapUsd: Float!
+  capExceeded: Boolean!
+  promptCacheRetention: String!
+  storeDisabled: Boolean!
+  byFeature: [AiTelemetryRow!]!
+  byModel: [AiTelemetryRow!]!
+  byTenant: [AiTelemetryRow!]!
+}
+
 """
 Ambassador(id, uuid, rating, address, phone, sms_opt_out, about_me, bio, college, in_college, headshot, resume, coordinates, is_active, location, t_shirt_size, user, created_by, updated_by, created_at, updated_at)
 """
@@ -3209,6 +3245,22 @@ type CompetitorBrand {
   quote: String!
 }
 
+type ComplianceDocumentAiCheckDto {
+  checked: Boolean!
+  detectedDocType: String!
+  holderName: String!
+  holderNameMatches: Boolean
+  issuingState: String!
+  certificateNumber: String!
+  expiresOn: String
+  isExpired: Boolean!
+  isBlurryOrUnreadable: Boolean!
+  confidence: String!
+  warnings: [String!]!
+  summary: String!
+  checkedAt: String!
+}
+
 type ComplianceDocumentDto {
   id: ID!
   uuid: String!
@@ -3230,6 +3282,7 @@ type ComplianceDocumentDto {
   verifiedAt: String
   rejectionReason: String!
   createdAt: String!
+  aiVerification: ComplianceDocumentAiCheckDto
 }
 
 type ComplianceQueueSummaryDto {
@@ -8154,6 +8207,7 @@ type Mutation {
   revokeBrandCertification(certificationId: ID!): TrainingStudioMutationResponse!
   verifyAmbassadorDocument(input: VerifyAmbassadorDocumentInput!): VerifyDocumentResponse!
   deleteAmbassadorDocumentAdmin(documentId: ID!): VerifyDocumentResponse!
+  analyzeAmbassadorDocument(documentId: ID!): VerifyDocumentResponse!
   setAmbassadorWeeklyAvailability(ambassadorId: ID!, slots: [WeeklyAvailabilitySlotInput!]!): AvailabilityMutationResponse!
   upsertAmbassadorDateOverride(ambassadorId: ID!, dateStr: String!, startTime: String = null, endTime: String = null, isBlackout: Boolean! = false, note: String = null): AvailabilityMutationResponse!
   deleteAmbassadorAvailabilitySlot(slotId: ID!): AvailabilityMutationResponse!
@@ -10640,6 +10694,9 @@ type RecapReviewerSummary {
   cached: Boolean!
   source: String!
   feedback: RecapFeedbackExtract
+  visualQaNotes: [String!]!
+  moderationFlags: [String!]!
+  safetyWarning: String!
 }
 
 """
@@ -12205,6 +12262,8 @@ type ShelfAnswers {
   priceTagVisible: String!
   price: String
   outOfStockGap: String!
+  shelfLevel: String!
+  adjacentCompetitors: [String!]!
 }
 
 type ShelfCorrection {
@@ -12330,6 +12389,8 @@ type ShelfVoicePhoto {
   priceTagVisible: String!
   price: String
   outOfStockGap: String!
+  shelfLevel: String!
+  adjacentCompetitors: [String!]!
 }
 
 type ShelfVoiceStoreRow {
@@ -12354,6 +12415,8 @@ type ShelfVoiceStoreRow {
   competitorPromo: String!
   hasBeforeAfter: Boolean!
   skus: [String!]!
+  shelfLevel: String!
+  adjacentCompetitors: [String!]!
 }
 
 type ShiftContext {
@@ -13333,6 +13396,7 @@ type SystemHealthType {
   checkinIssues72h: Int!
   checkinIssueSummary: [CheckinFieldIssueSummaryRow!]!
   recentCheckinIssues: [CheckinFieldIssueRow!]!
+  aiTelemetry: AiTelemetryType
 }
 
 type TenantActivationBreakdown {
@@ -15097,6 +15161,7 @@ input VerifyAmbassadorDocumentInput {
   documentId: ID!
   decision: String!
   rejectionReason: String = null
+  expiresOn: String = null
 }
 
 type VerifyDocumentResponse {

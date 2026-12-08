@@ -481,6 +481,7 @@ def build_tenant_sentiment(tenant_id: int, year: int | None = None) -> dict | No
             _SENTIMENT_SYSTEM_PROMPT,
             _compose_user_prompt(snippets),
             schema=SENTIMENT_JSON_SCHEMA,
+            service_tier="flex",
         )
         if result is None:
             return None

@@ -60,7 +60,7 @@ def _base_photo_wall_queryset(
     qs = CustomRecapFile.objects.filter(
         custom_recap__tenant_id=tenant_id,
         custom_recap__archived_at__isnull=True,
-    )
+    ).exclude(library_tag__status="excluded")
     qs = _approved_only(qs, "custom_recap__")
     qs = qs.exclude(
         file_recap_category__name__iregex=_PAPERWORK_CATEGORY_RE.pattern

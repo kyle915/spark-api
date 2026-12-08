@@ -666,6 +666,41 @@ def upload_public_credential_document(
         created_by=getattr(ambassador, "user", None),
         updated_by=getattr(ambassador, "user", None),
     )
+
+    ai_verification: dict | None = None
+    try:
+        from documents.ai_verify import analyze_document_bytes
+
+        amb_user = getattr(ambassador, "user", None)
+        expected_name = (
+            f"{getattr(amb_user, 'first_name', '') or ''} {getattr(amb_user, 'last_name', '') or ''}".strip()
+            if amb_user is not None
+            else str(getattr(ambassador, "name", "") or "").strip()
+        )
+        ai_verification = analyze_document_bytes(
+            doc_uuid=str(doc.uuid),
+            file_bytes=data,
+            filename=orig_name,
+            content_type=raw_ctype,
+            expected_name=expected_name,
+            claimed_doc_type=clean_type,
+            timeout=15.0,
+        )
+        # If the BA left expires_on blank and AI extracted a clear date, prefill it on the record
+        if (
+            doc.expires_on is None
+            and isinstance(ai_verification, dict)
+            and ai_verification.get("expiresOn")
+            and ai_verification.get("confidence") in ("high", "medium")
+        ):
+            try:
+                doc.expires_on = date.fromisoformat(str(ai_verification["expiresOn"]))
+                doc.save(update_fields=["expires_on", "updated_at"])
+            except ValueError:
+                pass
+    except Exception:  # noqa: BLE001 — AI pre-check is strictly best-effort
+        logger.debug("public credential ai verify skipped doc=%s", doc.id, exc_info=True)
+
     return {
         "ok": True,
         "document": {
@@ -679,6 +714,7 @@ def upload_public_credential_document(
             "verificationStatus": doc.verification_status,
             "fileUrl": public_url(blob_name) or "",
         },
+        "aiVerification": ai_verification,
     }
 
 

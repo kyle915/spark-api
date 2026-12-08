@@ -776,6 +776,14 @@ OPENAI_MODEL_REASONING = env("OPENAI_MODEL_REASONING", default="gpt-6.2-sol")
 # OpenAI Flex service tier (~50% lower token cost) for non-interactive cron/bulk
 # jobs. Automatically retries without flex if rejected or capacity-constrained.
 OPENAI_FLEX_TIER_ENABLED = env.bool("OPENAI_FLEX_TIER_ENABLED", default=True)
+# Extended prompt cache retention ("24h" on supported models; auto-strips if rejected).
+OPENAI_PROMPT_CACHE_RETENTION = env("OPENAI_PROMPT_CACHE_RETENTION", default="24h")
+# Explicit privacy default: pass store=False on stateless OpenAI calls.
+OPENAI_STORE_DEFAULT = env.bool("OPENAI_STORE_DEFAULT", default=False)
+# Soft daily OpenAI spend cap (USD) surfaced on System Health & checked by circuit breaker.
+OPENAI_DAILY_SPEND_CAP_USD = env.float("OPENAI_DAILY_SPEND_CAP_USD", default=50.0)
+# Free multimodal safety screen (omni-moderation-latest) for uploads & verbatim quotes.
+OPENAI_MODERATION_ENABLED = env.bool("OPENAI_MODERATION_ENABLED", default=True)
 # OpenAI Responses API built-in web_search for Sales Assist lead research.
 SALES_ASSIST_WEB_SEARCH_ENABLED = env.bool("SALES_ASSIST_WEB_SEARCH_ENABLED", default=True)
 # Hybrid semantic embeddings fallback for BA Product Q&A (cached in Django cache).

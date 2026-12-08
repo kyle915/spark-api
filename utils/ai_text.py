@@ -46,7 +46,16 @@ logger = logging.getLogger(__name__)
 OPENAI_CHAT_COMPLETIONS_URL = "https://api.openai.com/v1/chat/completions"
 OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses"
 OPENAI_EMBEDDINGS_URL = "https://api.openai.com/v1/embeddings"
+OPENAI_FILES_URL = "https://api.openai.com/v1/files"
+OPENAI_BATCHES_URL = "https://api.openai.com/v1/batches"
+OPENAI_MODERATIONS_URL = "https://api.openai.com/v1/moderations"
+OPENAI_AUDIO_SPEECH_URL = "https://api.openai.com/v1/audio/speech"
+OPENAI_REALTIME_CLIENT_SECRETS_URL = "https://api.openai.com/v1/realtime/client_secrets"
 DEFAULT_EMBEDDING_MODEL = "text-embedding-3-small"
+DEFAULT_MODERATION_MODEL = "omni-moderation-latest"
+DEFAULT_TTS_MODEL = "gpt-4o-mini-tts"
+DEFAULT_TTS_VOICE = "coral"
+DEFAULT_REALTIME_MODEL = "gpt-realtime-mini"
 
 # Generous enough for the model to "think" + return 2–3 short paragraphs,
 # tight enough that a hung upstream can't wedge the request loop.
@@ -110,7 +119,44 @@ def _supports_reasoning_effort(model_name: str) -> bool:
 def _supports_prompt_cache_key(model_name: str) -> bool:
     """True when the target OpenAI model supports ``prompt_cache_key`` routing."""
     m = (model_name or "").strip().lower()
-    return m.startswith(("gpt-6", "gpt-5"))
+    return m.startswith(("gpt-6", "gpt-5", "gpt-4.1"))
+
+
+def _resolve_prompt_cache_retention(model_name: str) -> str | None:
+    """Return configured extended prompt cache retention (e.g. ``'24h'``) when supported."""
+    retention = str(
+        getattr(settings, "OPENAI_PROMPT_CACHE_RETENTION", "24h") or ""
+    ).strip().lower()
+    if retention not in ("24h", "in_memory"):
+        return None
+    return retention if _supports_prompt_cache_key(model_name) else None
+
+
+def _default_store_flag() -> bool:
+    """Privacy default for stateless OpenAI calls (False unless explicitly opted in)."""
+    return bool(getattr(settings, "OPENAI_STORE_DEFAULT", False))
+
+
+def _apply_cache_and_privacy(
+    payload: dict,
+    *,
+    model_name: str,
+    kind: str,
+    system_seed: str,
+    prompt_cache_key: str | None = None,
+    store: bool | None = None,
+) -> None:
+    """Attach prompt cache key, 24h retention, and explicit ``store`` privacy flag."""
+    if _supports_prompt_cache_key(model_name):
+        payload["prompt_cache_key"] = _resolve_prompt_cache_key(
+            prompt_cache_key, kind=kind, system_seed=system_seed
+        )
+        retention = _resolve_prompt_cache_retention(model_name)
+        if retention:
+            payload["prompt_cache_retention"] = retention
+    effective_store = _default_store_flag() if store is None else bool(store)
+    if not effective_store:
+        payload["store"] = False
 
 
 def _supports_service_tier(model_name: str) -> bool:
@@ -198,6 +244,7 @@ def _log_usage(
     details: dict[str, int],
     *,
     service_tier: str | None = None,
+    latency_ms: int = 0,
 ) -> None:
     if details["prompt_tokens"] or details["completion_tokens"]:
         logger.debug(
@@ -210,6 +257,21 @@ def _log_usage(
             details["completion_tokens"],
             details["reasoning_tokens"],
         )
+    try:
+        from utils.ai_telemetry import record_ai_usage
+
+        record_ai_usage(
+            kind=kind,
+            model=model_name,
+            input_tokens=details["prompt_tokens"],
+            cached_tokens=details["cached_tokens"],
+            output_tokens=details["completion_tokens"],
+            reasoning_tokens=details["reasoning_tokens"],
+            service_tier=service_tier,
+            latency_ms=latency_ms,
+        )
+    except Exception:  # noqa: BLE001
+        pass
 
 
 class AiUnavailable(Exception):
@@ -318,7 +380,18 @@ def _with_model_fallback(
             return ask(model_name)
         except AiUnavailable as exc:
             last_exc = exc
-            if not getattr(exc, "allow_fallback", True) or idx == len(candidates) - 1:
+            can_next = getattr(exc, "allow_fallback", True) and idx < len(candidates) - 1
+            try:
+                from utils.ai_telemetry import record_ai_event
+
+                record_ai_event(
+                    model=model_name,
+                    error=not can_next,
+                    fallback=can_next,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            if not can_next:
                 raise
     assert last_exc is not None
     raise last_exc
@@ -331,22 +404,45 @@ def _post_json_with_tier(
     *,
     timeout: float,
 ) -> dict:
-    """POST ``payload`` via :func:`_post_json`, transparently retrying once
-    without ``service_tier='flex'`` if OpenAI rejects or throttles flex."""
+    """POST ``payload`` via :func:`_post_json`, transparently stripping
+    optional ``service_tier='flex'`` or ``prompt_cache_retention`` if rejected."""
     try:
         return _post_json(url, payload, headers, timeout=timeout)
     except AiUnavailable as exc:
-        if payload.get("service_tier") != "flex":
-            raise
         msg = str(exc).lower()
         status = getattr(exc, "status_code", None)
-        if status in (400, 404, 422, 429, 503) or "service_tier" in msg or "flex" in msg:
+        has_flex = payload.get("service_tier") == "flex"
+        has_ret = "prompt_cache_retention" in payload
+        strip_flex = has_flex and (
+            status in (400, 404, 422, 429, 503) or "service_tier" in msg or "flex" in msg
+        )
+        strip_ret = has_ret and (
+            status in (400, 422)
+            and ("prompt_cache_retention" in msg or "cache_retention" in msg or "unknown parameter" in msg)
+        )
+        if strip_flex or strip_ret:
             fallback_payload = dict(payload)
-            fallback_payload.pop("service_tier", None)
-            logger.info(
-                "openai flex tier rejected/throttled (status=%s); retrying auto tier",
-                status,
-            )
+            if strip_flex:
+                fallback_payload.pop("service_tier", None)
+                logger.info(
+                    "openai flex tier rejected/throttled (status=%s); retrying auto tier",
+                    status,
+                )
+                try:
+                    from utils.ai_telemetry import record_ai_event
+
+                    record_ai_event(
+                        model=str(payload.get("model") or ""),
+                        flex_fallback=True,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            if strip_ret:
+                fallback_payload.pop("prompt_cache_retention", None)
+                logger.info(
+                    "openai prompt_cache_retention rejected (status=%s); retrying without retention",
+                    status,
+                )
             return _post_json(url, fallback_payload, headers, timeout=timeout)
         raise
 
@@ -400,20 +496,30 @@ def generate_summary(
         }
         if effective_effort and _supports_reasoning_effort(model_name):
             payload["reasoning_effort"] = effective_effort
-        if _supports_prompt_cache_key(model_name):
-            payload["prompt_cache_key"] = _resolve_prompt_cache_key(
-                prompt_cache_key, kind="sum", system_seed=system
-            )
+        _apply_cache_and_privacy(
+            payload,
+            model_name=model_name,
+            kind="sum",
+            system_seed=system,
+            prompt_cache_key=prompt_cache_key,
+        )
         tier = _resolve_service_tier(service_tier, model_name)
         if tier:
             payload["service_tier"] = tier
+        t0 = time.monotonic()
         body = _post_json_with_tier(
             OPENAI_CHAT_COMPLETIONS_URL,
             payload,
             headers,
             timeout=DEFAULT_TIMEOUT_SECONDS,
         )
-        _log_usage("summary", model_name, _extract_usage_details(body), service_tier=tier)
+        _log_usage(
+            "summary",
+            model_name,
+            _extract_usage_details(body),
+            service_tier=tier,
+            latency_ms=int((time.monotonic() - t0) * 1000),
+        )
         return _extract_message_text(body)
 
     return _with_model_fallback(_ask, small=small, reasoning=reasoning)
@@ -515,13 +621,17 @@ def generate_structured_answer(
                 },
             },
         }
-        if _supports_prompt_cache_key(model_name):
-            payload["prompt_cache_key"] = _resolve_prompt_cache_key(
-                prompt_cache_key, kind="ans", system_seed=system
-            )
+        _apply_cache_and_privacy(
+            payload,
+            model_name=model_name,
+            kind="ans",
+            system_seed=system,
+            prompt_cache_key=prompt_cache_key,
+        )
         tier = _resolve_service_tier(service_tier, model_name)
         if tier:
             payload["service_tier"] = tier
+        t0 = time.monotonic()
         body = _post_json_with_tier(
             OPENAI_CHAT_COMPLETIONS_URL,
             payload,
@@ -533,6 +643,7 @@ def generate_structured_answer(
             model_name,
             _extract_usage_details(body),
             service_tier=tier,
+            latency_ms=int((time.monotonic() - t0) * 1000),
         )
         content = _extract_message_text(body)
         parsed = json.loads(content)  # JSONDecodeError handled below
@@ -638,20 +749,30 @@ def generate_json(
         }
         if effective_effort and _supports_reasoning_effort(model_name):
             payload["reasoning_effort"] = effective_effort
-        if _supports_prompt_cache_key(model_name):
-            payload["prompt_cache_key"] = _resolve_prompt_cache_key(
-                prompt_cache_key, kind="json", system_seed=system
-            )
+        _apply_cache_and_privacy(
+            payload,
+            model_name=model_name,
+            kind="json",
+            system_seed=system,
+            prompt_cache_key=prompt_cache_key,
+        )
         tier = _resolve_service_tier(service_tier, model_name)
         if tier:
             payload["service_tier"] = tier
+        t0 = time.monotonic()
         body = _post_json_with_tier(
             OPENAI_CHAT_COMPLETIONS_URL,
             payload,
             headers,
             timeout=timeout or DEFAULT_TIMEOUT_SECONDS,
         )
-        _log_usage("json", model_name, _extract_usage_details(body), service_tier=tier)
+        _log_usage(
+            "json",
+            model_name,
+            _extract_usage_details(body),
+            service_tier=tier,
+            latency_ms=int((time.monotonic() - t0) * 1000),
+        )
         content = _extract_message_text(body)
         parsed = json.loads(content)  # JSONDecodeError caught below
         if not isinstance(parsed, dict):
@@ -764,13 +885,17 @@ def generate_vision_json(
         }
         if effective_effort and _supports_reasoning_effort(model_name):
             payload["reasoning_effort"] = effective_effort
-        if _supports_prompt_cache_key(model_name):
-            payload["prompt_cache_key"] = _resolve_prompt_cache_key(
-                prompt_cache_key, kind="vis", system_seed=system
-            )
+        _apply_cache_and_privacy(
+            payload,
+            model_name=model_name,
+            kind="vis",
+            system_seed=system,
+            prompt_cache_key=prompt_cache_key,
+        )
         tier = _resolve_service_tier(service_tier, model_name)
         if tier:
             payload["service_tier"] = tier
+        t0 = time.monotonic()
         body = _post_json_with_tier(
             OPENAI_CHAT_COMPLETIONS_URL,
             payload,
@@ -778,7 +903,13 @@ def generate_vision_json(
             timeout=attempt_timeout,
         )
         details = _extract_usage_details(body)
-        _log_usage("vision", model_name, details, service_tier=tier)
+        _log_usage(
+            "vision",
+            model_name,
+            details,
+            service_tier=tier,
+            latency_ms=int((time.monotonic() - t0) * 1000),
+        )
         if meta is not None:
             usage = body.get("usage") if isinstance(body, dict) else None
             usage = usage if isinstance(usage, dict) else {}
@@ -1112,11 +1243,14 @@ def chat_with_tools(
         )
         if effort and _supports_reasoning_effort(model):
             payload["reasoning_effort"] = effort
-        if _supports_prompt_cache_key(model):
-            sys_seed = str((convo[0].get("content") if convo else "") or "")
-            payload["prompt_cache_key"] = _resolve_prompt_cache_key(
-                prompt_cache_key, kind="chat", system_seed=sys_seed
-            )
+        sys_seed = str((convo[0].get("content") if convo else "") or "")
+        _apply_cache_and_privacy(
+            payload,
+            model_name=model,
+            kind="chat",
+            system_seed=sys_seed,
+            prompt_cache_key=prompt_cache_key,
+        )
         tier = _resolve_service_tier(service_tier, model)
         if tier:
             payload["service_tier"] = tier
@@ -1323,13 +1457,17 @@ def generate_web_search_json(
         }
         if reasoning_effort and _supports_reasoning_effort(model_name):
             payload["reasoning"] = {"effort": reasoning_effort}
-        if _supports_prompt_cache_key(model_name):
-            payload["prompt_cache_key"] = _resolve_prompt_cache_key(
-                prompt_cache_key, kind="web", system_seed=system
-            )
+        _apply_cache_and_privacy(
+            payload,
+            model_name=model_name,
+            kind="web",
+            system_seed=system,
+            prompt_cache_key=prompt_cache_key,
+        )
         tier = _resolve_service_tier(service_tier, model_name)
         if tier:
             payload["service_tier"] = tier
+        t0 = time.monotonic()
         body = _post_json_with_tier(
             OPENAI_RESPONSES_URL,
             payload,
@@ -1337,7 +1475,11 @@ def generate_web_search_json(
             timeout=timeout,
         )
         _log_usage(
-            "web_search", model_name, _extract_usage_details(body), service_tier=tier
+            "web_search",
+            model_name,
+            _extract_usage_details(body),
+            service_tier=tier,
+            latency_ms=int((time.monotonic() - t0) * 1000),
         )
         output_text, _calls, citations = _extract_responses_output(body)
         if not output_text:
@@ -1515,6 +1657,9 @@ def iter_responses_chat_with_tools(
             payload["prompt_cache_key"] = _resolve_prompt_cache_key(
                 prompt_cache_key, kind="resp", system_seed=instructions
             )
+            retention = _resolve_prompt_cache_retention(model_name)
+            if retention:
+                payload["prompt_cache_retention"] = retention
 
         completed_resp: dict | None = None
         streamed_chunks: list[str] = []
@@ -1897,27 +2042,38 @@ def embed_texts(
     texts: list[str],
     *,
     model: str | None = None,
+    dimensions: int | None = None,
     timeout: float = 15.0,
 ) -> tuple[list[list[float]], str]:
     """Generate OpenAI semantic embeddings for ``texts`` (``text-embedding-3-small``).
 
-    Returns ``(vectors, model_name)`` in the exact input order. Raises
-    :class:`AiUnavailable` when ``OPENAI_API_KEY`` is unset or the request fails.
+    When ``dimensions`` is provided (e.g. ``512``) on a ``text-embedding-3-*``
+    model, requests compact Matryoshka vectors. Keeps ``dimensions=None`` by
+    default so existing 1536-dim stored vectors stay compatible.
     """
     cleaned = [" ".join((t or "").split())[:6000] for t in texts]
     if not cleaned:
         return [], (model or _embedding_model())
     headers = _auth_headers()
     chosen_model = (model or _embedding_model()).strip() or DEFAULT_EMBEDDING_MODEL
-    payload = {
+    payload: dict = {
         "model": chosen_model,
         "input": cleaned,
     }
+    if dimensions is not None and chosen_model.lower().startswith("text-embedding-3-"):
+        payload["dimensions"] = max(64, min(3072, int(dimensions)))
+    t0 = time.monotonic()
     body = _post_json(
         OPENAI_EMBEDDINGS_URL,
         payload,
         headers,
         timeout=timeout,
+    )
+    _log_usage(
+        "embeddings",
+        chosen_model,
+        _extract_usage_details(body),
+        latency_ms=int((time.monotonic() - t0) * 1000),
     )
     if not isinstance(body, dict):
         raise AiUnavailable("AI embeddings service returned an unexpected response.")
@@ -1942,6 +2098,7 @@ def embed_text(
     text: str,
     *,
     model: str | None = None,
+    dimensions: int | None = None,
     timeout: float = 12.0,
 ) -> tuple[list[float] | None, str]:
     """Best-effort single-text embedding; returns ``(None, model)`` on any error."""
@@ -1949,7 +2106,10 @@ def embed_text(
     if not cleaned:
         return None, (model or _embedding_model())
     try:
-        vectors, used_model = embed_texts([cleaned], model=model, timeout=timeout)
+        kwargs: dict = {"model": model, "timeout": timeout}
+        if dimensions is not None:
+            kwargs["dimensions"] = dimensions
+        vectors, used_model = embed_texts([cleaned], **kwargs)
         return (vectors[0] if vectors else None), used_model
     except AiUnavailable:
         return None, (model or _embedding_model())
@@ -1973,3 +2133,513 @@ def cosine_similarity(a: list[float] | None, b: list[float] | None) -> float:
     if norm_a <= 0.0 or norm_b <= 0.0:
         return 0.0
     return dot / (math.sqrt(norm_a) * math.sqrt(norm_b))
+
+
+# ─── Track E/F Unified Responses, Multi-Vision, PDF, Moderation & Batch APIs ───
+
+
+def generate_responses_json(
+    system: str,
+    user: str,
+    *,
+    schema: dict,
+    max_tokens: int = 2000,
+    small: bool = False,
+    reasoning: bool = False,
+    reasoning_effort: str | None = None,
+    service_tier: str | None = None,
+    prompt_cache_key: str | None = None,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    store: bool | None = None,
+) -> dict | None:
+    """Unified ``/v1/responses`` structured JSON helper with ``store=False`` privacy
+    default and 24h prompt cache retention."""
+    headers = _auth_headers()
+    effective_effort = reasoning_effort or ("low" if small else None)
+
+    def _ask(model_name: str) -> dict:
+        payload: dict = {
+            "model": model_name,
+            "instructions": system,
+            "input": user,
+            "max_output_tokens": _completion_cap(max_tokens),
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "responses_json",
+                    "strict": True,
+                    "schema": schema,
+                }
+            },
+        }
+        if effective_effort and _supports_reasoning_effort(model_name):
+            payload["reasoning"] = {"effort": effective_effort}
+        _apply_cache_and_privacy(
+            payload,
+            model_name=model_name,
+            kind="resp_json",
+            system_seed=system,
+            prompt_cache_key=prompt_cache_key,
+            store=store,
+        )
+        tier = _resolve_service_tier(service_tier, model_name)
+        if tier:
+            payload["service_tier"] = tier
+        t0 = time.monotonic()
+        body = _post_json_with_tier(
+            OPENAI_RESPONSES_URL, payload, headers, timeout=timeout
+        )
+        _log_usage(
+            "responses_json",
+            model_name,
+            _extract_usage_details(body),
+            service_tier=tier,
+            latency_ms=int((time.monotonic() - t0) * 1000),
+        )
+        output_text, _calls, _cites = _extract_responses_output(body)
+        if not output_text:
+            raise AiUnavailable("AI responses call returned an empty response.")
+        parsed = json.loads(output_text)
+        if not isinstance(parsed, dict):
+            raise ValueError("responses JSON was not an object")
+        return parsed
+
+    try:
+        return _with_model_fallback(_ask, small=small, reasoning=reasoning)
+    except Exception:
+        return None
+
+
+def generate_multi_vision_json(
+    system: str,
+    user: str,
+    *,
+    images: Sequence[tuple[bytes, str]],
+    schema: dict,
+    max_tokens: int = 900,
+    small: bool = False,
+    detail: str = "low",
+    reasoning_effort: str | None = None,
+    service_tier: str | None = None,
+    prompt_cache_key: str | None = None,
+    timeout: float = 35.0,
+    max_images: int = 6,
+) -> dict | None:
+    """Analyze multiple images together in ONE OpenAI Responses API call
+    (multi-page receipts, holistic recap QA, cross-photo consistency)."""
+    headers = _auth_headers()
+    valid_images = [
+        (raw, ct if (ct or "").startswith("image/") else "image/jpeg")
+        for raw, ct in images
+        if raw
+    ][: max(1, min(8, int(max_images or 6)))]
+    if not valid_images:
+        return None
+    clean_detail = (detail or "low").strip().lower()
+    if clean_detail not in _VALID_VISION_DETAILS:
+        clean_detail = "low"
+    content: list[dict] = [{"type": "input_text", "text": user}]
+    for raw, mime in valid_images:
+        data_url = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+        content.append(
+            {
+                "type": "input_image",
+                "image_url": data_url,
+                "detail": clean_detail,
+            }
+        )
+    effective_effort = reasoning_effort or ("low" if small else None)
+
+    def _ask(model_name: str) -> dict:
+        payload: dict = {
+            "model": model_name,
+            "instructions": system,
+            "input": [{"role": "user", "content": content}],
+            "max_output_tokens": _completion_cap(max_tokens),
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "multi_vision_json",
+                    "strict": True,
+                    "schema": schema,
+                }
+            },
+        }
+        if effective_effort and _supports_reasoning_effort(model_name):
+            payload["reasoning"] = {"effort": effective_effort}
+        _apply_cache_and_privacy(
+            payload,
+            model_name=model_name,
+            kind="multi_vis",
+            system_seed=system,
+            prompt_cache_key=prompt_cache_key,
+        )
+        tier = _resolve_service_tier(service_tier, model_name)
+        if tier:
+            payload["service_tier"] = tier
+        t0 = time.monotonic()
+        body = _post_json_with_tier(
+            OPENAI_RESPONSES_URL, payload, headers, timeout=timeout
+        )
+        _log_usage(
+            "multi_vision",
+            model_name,
+            _extract_usage_details(body),
+            service_tier=tier,
+            latency_ms=int((time.monotonic() - t0) * 1000),
+        )
+        output_text, _calls, _cites = _extract_responses_output(body)
+        if not output_text:
+            raise AiUnavailable("AI multi-vision returned an empty response.")
+        parsed = json.loads(output_text)
+        if not isinstance(parsed, dict):
+            raise ValueError("multi-vision JSON was not an object")
+        return parsed
+
+    try:
+        return _with_model_fallback(_ask, small=small)
+    except Exception:
+        return None
+
+
+def generate_document_json(
+    system: str,
+    user: str,
+    *,
+    file_bytes: bytes,
+    filename: str = "document.pdf",
+    content_type: str = "application/pdf",
+    schema: dict,
+    max_tokens: int = 800,
+    small: bool = False,
+    detail: str = "high",
+    reasoning_effort: str | None = "low",
+    service_tier: str | None = None,
+    prompt_cache_key: str | None = None,
+    timeout: float = 35.0,
+) -> dict | None:
+    """Analyze either a native PDF (via Responses ``input_file``) or an image
+    (via ``input_image``) with strict JSON schema output & ``store=False``."""
+    headers = _auth_headers()
+    if not file_bytes:
+        return None
+    ct = (content_type or "").split(";")[0].strip().lower()
+    is_pdf = ct == "application/pdf" or file_bytes[:5] == b"%PDF-" or (filename or "").lower().endswith(".pdf")
+    b64 = base64.b64encode(file_bytes).decode("ascii")
+    if is_pdf:
+        safe_name = (filename or "document.pdf").strip()[:120] or "document.pdf"
+        if not safe_name.lower().endswith(".pdf"):
+            safe_name += ".pdf"
+        media_block: dict = {
+            "type": "input_file",
+            "filename": safe_name,
+            "file_data": f"data:application/pdf;base64,{b64}",
+        }
+    else:
+        mime = ct if ct.startswith("image/") else "image/jpeg"
+        clean_detail = detail if detail in _VALID_VISION_DETAILS else "high"
+        media_block = {
+            "type": "input_image",
+            "image_url": f"data:{mime};base64,{b64}",
+            "detail": clean_detail,
+        }
+
+    def _ask(model_name: str) -> dict:
+        payload: dict = {
+            "model": model_name,
+            "instructions": system,
+            "input": [
+                {
+                    "role": "user",
+                    "content": [
+                        media_block,
+                        {"type": "input_text", "text": user},
+                    ],
+                }
+            ],
+            "max_output_tokens": _completion_cap(max_tokens),
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "document_json",
+                    "strict": True,
+                    "schema": schema,
+                }
+            },
+        }
+        if reasoning_effort and _supports_reasoning_effort(model_name):
+            payload["reasoning"] = {"effort": reasoning_effort}
+        _apply_cache_and_privacy(
+            payload,
+            model_name=model_name,
+            kind="doc_vis",
+            system_seed=system,
+            prompt_cache_key=prompt_cache_key,
+        )
+        tier = _resolve_service_tier(service_tier, model_name)
+        if tier:
+            payload["service_tier"] = tier
+        t0 = time.monotonic()
+        body = _post_json_with_tier(
+            OPENAI_RESPONSES_URL, payload, headers, timeout=timeout
+        )
+        _log_usage(
+            "document_vision",
+            model_name,
+            _extract_usage_details(body),
+            service_tier=tier,
+            latency_ms=int((time.monotonic() - t0) * 1000),
+        )
+        output_text, _calls, _cites = _extract_responses_output(body)
+        if not output_text:
+            raise AiUnavailable("AI document vision returned an empty response.")
+        parsed = json.loads(output_text)
+        if not isinstance(parsed, dict):
+            raise ValueError("document vision JSON was not an object")
+        return parsed
+
+    try:
+        return _with_model_fallback(_ask, small=small)
+    except Exception:
+        return None
+
+
+def extract_pdf_text_responses(
+    pdf_bytes: bytes,
+    *,
+    filename: str = "document.pdf",
+    max_tokens: int = 4000,
+    service_tier: str | None = "flex",
+    timeout: float = 45.0,
+) -> str:
+    """Extract structured plain text, tables, nutrition panels, and talking points
+    from visual/scanned brand PDFs via Responses API ``input_file``."""
+    if not pdf_bytes or len(pdf_bytes) > 10 * 1024 * 1024:
+        return ""
+    if not (getattr(settings, "OPENAI_API_KEY", "") or "").strip():
+        return ""
+    headers = _auth_headers()
+    safe_name = (filename or "document.pdf").strip()[:120] or "document.pdf"
+    if not safe_name.lower().endswith(".pdf"):
+        safe_name += ".pdf"
+    b64 = base64.b64encode(pdf_bytes).decode("ascii")
+    system = (
+        "Extract all readable product information from this brand PDF document "
+        "into clean, factual plain text. Preserve product names, flavors, nutrition "
+        "facts, ingredients, allergens, caffeine/sugar/calorie counts, pricing/MSRP, "
+        "talking points, and tables as concise readable lines. Do not invent facts."
+    )
+
+    def _ask(model_name: str) -> str:
+        payload: dict = {
+            "model": model_name,
+            "instructions": system,
+            "input": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_file",
+                            "filename": safe_name,
+                            "file_data": f"data:application/pdf;base64,{b64}",
+                        },
+                        {
+                            "type": "input_text",
+                            "text": "Extract the full readable text and tables from this PDF.",
+                        },
+                    ],
+                }
+            ],
+            "max_output_tokens": _completion_cap(max_tokens),
+        }
+        if _supports_reasoning_effort(model_name):
+            payload["reasoning"] = {"effort": "low"}
+        _apply_cache_and_privacy(
+            payload, model_name=model_name, kind="pdf_extract", system_seed=system
+        )
+        tier = _resolve_service_tier(service_tier, model_name)
+        if tier:
+            payload["service_tier"] = tier
+        t0 = time.monotonic()
+        body = _post_json_with_tier(
+            OPENAI_RESPONSES_URL, payload, headers, timeout=timeout
+        )
+        _log_usage(
+            "pdf_extract",
+            model_name,
+            _extract_usage_details(body),
+            service_tier=tier,
+            latency_ms=int((time.monotonic() - t0) * 1000),
+        )
+        text, _calls, _cites = _extract_responses_output(body)
+        return text.strip()
+
+    try:
+        return _with_model_fallback(_ask, small=True)
+    except Exception:
+        return ""
+
+
+def moderate_content(
+    *,
+    text: str | None = None,
+    image_bytes: bytes | None = None,
+    content_type: str = "image/jpeg",
+    timeout: float = 10.0,
+) -> dict:
+    """Free multimodal safety gate via OpenAI ``omni-moderation-latest``.
+
+    Fail-open: returns ``{"flagged": False, "categories": [], "checked": False}``
+    when disabled, unconfigured, or on upstream error so legitimate uploads never fail.
+    """
+    unscreened = {"flagged": False, "categories": [], "checked": False}
+    if not bool(getattr(settings, "OPENAI_MODERATION_ENABLED", True)):
+        return unscreened
+    if not (getattr(settings, "OPENAI_API_KEY", "") or "").strip():
+        return unscreened
+
+    inputs: list[dict] = []
+    clean_text = (text or "").strip()
+    if clean_text:
+        inputs.append({"type": "text", "text": clean_text[:4000]})
+    if image_bytes:
+        mime = content_type if (content_type or "").startswith("image/") else "image/jpeg"
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        inputs.append(
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:{mime};base64,{b64}"},
+            }
+        )
+    if not inputs:
+        return unscreened
+
+    try:
+        headers = _auth_headers()
+        t0 = time.monotonic()
+        body = _post_json(
+            OPENAI_MODERATIONS_URL,
+            {"model": DEFAULT_MODERATION_MODEL, "input": inputs},
+            headers,
+            timeout=timeout,
+        )
+        _log_usage(
+            "moderation",
+            DEFAULT_MODERATION_MODEL,
+            {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "reasoning_tokens": 0},
+            latency_ms=int((time.monotonic() - t0) * 1000),
+        )
+        results = body.get("results") if isinstance(body, dict) else None
+        if not isinstance(results, list) or not results:
+            return unscreened
+        first = results[0] if isinstance(results[0], dict) else {}
+        flagged = bool(first.get("flagged"))
+        cats_obj = first.get("categories") if isinstance(first.get("categories"), dict) else {}
+        cats = sorted(str(k) for k, v in cats_obj.items() if v)
+        return {"flagged": flagged, "categories": cats, "checked": True}
+    except Exception:  # noqa: BLE001 — fail open
+        logger.debug("openai moderation skipped", exc_info=True)
+        return unscreened
+
+
+# ─── OpenAI Batch API (/v1/batches) — 50% off overnight bulk backfills ───
+
+
+def build_batch_jsonl(requests_list: Sequence[dict]) -> bytes:
+    """Serialize OpenAI Batch API request envelopes into UTF-8 JSONL bytes.
+
+    Each item should contain ``custom_id``, ``method`` (default ``POST``),
+    ``url`` (default ``/v1/chat/completions``), and ``body`` (payload dict).
+    """
+    lines: list[str] = []
+    for idx, item in enumerate(requests_list):
+        envelope = {
+            "custom_id": str(item.get("custom_id") or f"req-{idx}"),
+            "method": str(item.get("method") or "POST"),
+            "url": str(item.get("url") or "/v1/chat/completions"),
+            "body": dict(item.get("body") or {}),
+        }
+        lines.append(json.dumps(envelope, separators=(",", ":")))
+    return ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
+
+
+def upload_batch_file(
+    jsonl_bytes: bytes,
+    *,
+    filename: str = "spark-batch.jsonl",
+    timeout: float = 30.0,
+) -> str:
+    """Upload a JSONL batch file via ``POST /v1/files`` (purpose=``batch``)."""
+    headers = _auth_headers()
+    auth_only = {"Authorization": headers["Authorization"]}
+    body = _post_multipart(
+        OPENAI_FILES_URL,
+        {"purpose": "batch"},
+        ("file", filename, jsonl_bytes, "application/jsonl"),
+        auth_only,
+        timeout=timeout,
+    )
+    file_id = str(body.get("id") or "").strip() if isinstance(body, dict) else ""
+    if not file_id:
+        raise AiUnavailable("OpenAI Files API did not return a file id.")
+    return file_id
+
+
+def create_batch(
+    input_file_id: str,
+    *,
+    endpoint: str = "/v1/chat/completions",
+    completion_window: str = "24h",
+    metadata: dict[str, str] | None = None,
+    timeout: float = 20.0,
+) -> dict:
+    """Submit an asynchronous 24h OpenAI Batch job (50% cost reduction)."""
+    headers = _auth_headers()
+    payload: dict = {
+        "input_file_id": input_file_id,
+        "endpoint": endpoint,
+        "completion_window": completion_window,
+    }
+    if metadata:
+        payload["metadata"] = {str(k)[:64]: str(v)[:512] for k, v in list(metadata.items())[:16]}
+    return _post_json(OPENAI_BATCHES_URL, payload, headers, timeout=timeout)
+
+
+def get_batch(batch_id: str, *, timeout: float = 15.0) -> dict:
+    """Fetch current OpenAI Batch job status via ``GET /v1/batches/{id}``."""
+    headers = _auth_headers()
+    session = _http_session()
+    try:
+        resp = session.get(
+            f"{OPENAI_BATCHES_URL}/{batch_id}",
+            headers=headers,
+            timeout=timeout,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise AiUnavailable("AI batch status request failed.", retryable=True) from exc
+    if resp.status_code >= 400:
+        raise AiUnavailable(
+            _http_error_reason(resp.status_code, resp.text),
+            status_code=resp.status_code,
+        )
+    return resp.json()
+
+
+def download_file_content(file_id: str, *, timeout: float = 30.0) -> bytes:
+    """Download completed batch output JSONL via ``GET /v1/files/{id}/content``."""
+    headers = _auth_headers()
+    session = _http_session()
+    try:
+        resp = session.get(
+            f"{OPENAI_FILES_URL}/{file_id}/content",
+            headers={"Authorization": headers["Authorization"]},
+            timeout=timeout,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise AiUnavailable("AI file download failed.", retryable=True) from exc
+    if resp.status_code >= 400:
+        raise AiUnavailable(
+            _http_error_reason(resp.status_code, resp.text),
+            status_code=resp.status_code,
+        )
+    return resp.content

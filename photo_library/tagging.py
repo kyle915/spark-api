@@ -388,6 +388,33 @@ def tag_photo(recap_file, *, budget: Budget, report: dict, state: dict, dry_run:
         names = state["names"][recap_file.custom_recap_id] = _ba_names([recap_file.custom_recap])
 
     small = downscale_image_bytes(data, max_dim=VISION_MAX_DIM, quality=VISION_QUALITY)
+    # Zero-cost multimodal safety gate (omni-moderation-latest, fail-open).
+    try:
+        from utils.ai_text import moderate_content
+
+        mod = moderate_content(image_bytes=small or data, content_type="image/jpeg")
+        if mod.get("flagged"):
+            save_tags(
+                recap_file,
+                {
+                    "excluded": True,
+                    "excluded_reason": "moderation",
+                    "shows": [],
+                    "products": [],
+                    "issues": ["moderation_flagged"],
+                    "caption": "",
+                },
+                origin=ORIGIN_VISION,
+                vision={"moderation": mod},
+                width=width,
+                height=height,
+                dhash=dhash,
+            )
+            report["excluded"] += 1
+            return
+    except Exception:  # noqa: BLE001
+        pass
+
     budget.used += 1
     report["model_calls"] += 1
     try:
