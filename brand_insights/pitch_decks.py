@@ -60,6 +60,7 @@ DEFAULT_SLIDE_KEYS: tuple[str, ...] = (
     "pos_halo",
     "winning_skus",
     "shelf_compliance",
+    "merchandising_lift",
     "shopper_voice",
     "retailer_breakdown",
     "top_store_wins",
@@ -67,6 +68,19 @@ DEFAULT_SLIDE_KEYS: tuple[str, ...] = (
 )
 VALID_SLIDE_KEYS = frozenset(DEFAULT_SLIDE_KEYS)
 VALID_DECK_TYPES = frozenset({"qbr", "post_wave_followup"})
+_SLIDE_KEY_ALIASES: dict[str, str] = {
+    "halo": "pos_halo",
+    "shelf": "shelf_compliance",
+    "merchandising": "merchandising_lift",
+    "stores": "top_store_wins",
+    "skus": "winning_skus",
+    "voice": "shopper_voice",
+}
+
+
+def _canonical_slide_key(raw_key: Any) -> str:
+    k = str(raw_key or "").strip()
+    return _SLIDE_KEY_ALIASES.get(k, k)
 
 
 def sanitize_slide_config(raw: Any) -> dict[str, Any]:
@@ -79,16 +93,31 @@ def sanitize_slide_config(raw: Any) -> dict[str, Any]:
             "skuFilter": [],
         }
     raw_enabled = raw.get("enabledSlides")
+    raw_order = raw.get("slideOrder")
+    known_in_saved_order = (
+        {_canonical_slide_key(k) for k in raw_order}
+        if isinstance(raw_order, list) and raw_order
+        else set()
+    )
     if isinstance(raw_enabled, list) and raw_enabled:
-        enabled = [str(k) for k in raw_enabled if str(k) in VALID_SLIDE_KEYS]
+        enabled: list[str] = []
+        for k in raw_enabled:
+            ck = _canonical_slide_key(k)
+            if ck in VALID_SLIDE_KEYS and ck not in enabled:
+                enabled.append(ck)
+        # Auto-enable newly introduced slides (e.g. merchandising_lift) on older
+        # saved slideConfigs whose slideOrder predated that slide key.
+        if known_in_saved_order:
+            for k in DEFAULT_SLIDE_KEYS:
+                if k not in known_in_saved_order and k not in enabled:
+                    enabled.append(k)
     else:
         enabled = list(DEFAULT_SLIDE_KEYS)
-    raw_order = raw.get("slideOrder")
     if isinstance(raw_order, list) and raw_order:
         seen: set[str] = set()
         order: list[str] = []
         for k in raw_order:
-            sk = str(k)
+            sk = _canonical_slide_key(k)
             if sk in VALID_SLIDE_KEYS and sk not in seen:
                 seen.add(sk)
                 order.append(sk)
@@ -102,7 +131,7 @@ def sanitize_slide_config(raw: Any) -> dict[str, Any]:
     raw_notes = raw.get("slideNotes")
     if isinstance(raw_notes, dict):
         for k, v in raw_notes.items():
-            sk = str(k)
+            sk = _canonical_slide_key(k)
             if sk in VALID_SLIDE_KEYS and v is not None:
                 clean_v = str(v).strip()[:400]
                 if clean_v:
@@ -110,6 +139,8 @@ def sanitize_slide_config(raw: Any) -> dict[str, Any]:
 
     sku_filter: list[str] = []
     raw_skus = raw.get("skuFilter")
+    if not isinstance(raw_skus, list):
+        raw_skus = raw.get("skuFocus")
     if isinstance(raw_skus, list):
         for s in raw_skus[:20]:
             cs = str(s).strip()[:120]
@@ -496,6 +527,13 @@ def _build_deck_snapshot(
         retailer_filter=retailer_filter,
         market_filter=market_filter,
     )
+    merchandising_lift = build_pitch_merchandising_lift(
+        access.tenant.id,
+        period_start=eff_start,
+        period_end=eff_end,
+        retailer_filter=retailer_filter,
+        market_filter=market_filter,
+    )
 
     snapshot = {
         "brand": _tenant_brand_snapshot(access.tenant),
@@ -511,6 +549,7 @@ def _build_deck_snapshot(
         "footprint": footprint,
         "posHalo": pos_halo,
         "shelfCompliance": shelf_compliance,
+        "merchandisingLift": merchandising_lift,
         "shopperVoice": shopper_voice,
         "photos": photos,
     }
@@ -839,6 +878,10 @@ def _sanitize_public_deck_payload(deck: BuyerPitchDeck) -> dict[str, Any]:
         for s in (snap.get("winningSkus") or [])
         if isinstance(s, dict)
     ]
+    merchandising_lift = refresh_pitch_merchandising_lift(
+        deck,
+        snapshot_lift=snap.get("merchandisingLift"),
+    )
 
     return {
         "title": deck.title,
@@ -866,6 +909,7 @@ def _sanitize_public_deck_payload(deck: BuyerPitchDeck) -> dict[str, Any]:
         "footprint": footprint,
         "posHalo": pos_halo,
         "shelfCompliance": shelf_compliance,
+        "merchandisingLift": merchandising_lift,
         "shopperVoice": shopper_voice,
         "photos": photos,
     }
@@ -1083,3 +1127,398 @@ def locked_pitch_deck_preview(deck: BuyerPitchDeck) -> dict[str, Any]:
 def unlocked_pitch_deck_payload(deck: BuyerPitchDeck) -> dict[str, Any]:
     record_pitch_deck_view(deck)
     return _sanitize_public_deck_payload(deck)
+
+
+def _empty_merchandising_lift() -> dict[str, Any]:
+    return {
+        "available": False,
+        "auditedVisits": 0,
+        "aisleAvgUnits": None,
+        "secondaryDisplayMultiplier": None,
+        "placements": [],
+        "promoTag": None,
+        "priceElasticity": None,
+        "beforeAfterPairs": [],
+    }
+
+
+def build_pitch_merchandising_lift(
+    tenant_id: int,
+    *,
+    period_start: date,
+    period_end: date,
+    retailer_filter: str = "",
+    market_filter: str = "",
+) -> dict[str, Any]:
+    """Compute Cooler/Endcap vs. Main Aisle lift, Promo-Tag conversion lift,
+    and Repeat-Visit Before/After Shelf Facings photo pairs for Buyer Decks."""
+    if not tenant_id:
+        return _empty_merchandising_lift()
+    try:
+        from recaps.program_dashboard_insights import compute_program_dashboard_insights
+
+        clean_ret = (retailer_filter or "").strip()
+        clean_mkt = (market_filter or "").strip()
+        states = [clean_mkt.upper()] if len(clean_mkt) == 2 and clean_mkt.isalpha() else None
+        chains = [clean_ret] if clean_ret else None
+        insights = compute_program_dashboard_insights(
+            int(tenant_id),
+            period_start,
+            period_end,
+            states=states,
+            chains=chains,
+        )
+    except Exception:  # noqa: BLE001
+        logger.debug("pitch merchandising lift build skipped tenant=%s", tenant_id, exc_info=True)
+        return _empty_merchandising_lift()
+
+    spl = insights.get("shelf_placement_lift") or {}
+    pe = insights.get("price_elasticity") or {}
+    raw_pairs = insights.get("shelf_before_after") or []
+
+    placements_out = [
+        {
+            "level": str(p.get("level") or ""),
+            "label": str(p.get("label") or ""),
+            "visits": int(p.get("visits") or 0),
+            "unitsSold": int(p.get("units_sold") or 0),
+            "avgUnitsPerDemo": p.get("avg_units_per_demo"),
+            "conversionPct": p.get("conversion_pct"),
+            "liftVsAislePct": p.get("lift_vs_aisle_pct"),
+        }
+        for p in (spl.get("placements") or [])
+        if isinstance(p, dict) and int(p.get("visits") or 0) > 0
+    ]
+
+    promo_raw = spl.get("promo_tag")
+    promo_out = None
+    if isinstance(promo_raw, dict) and (
+        int(promo_raw.get("promo_visits") or 0) > 0
+        or int(promo_raw.get("regular_visits") or 0) > 0
+    ):
+        promo_out = {
+            "promoVisits": int(promo_raw.get("promo_visits") or 0),
+            "promoAvgUnits": promo_raw.get("promo_avg_units"),
+            "promoConversionPct": promo_raw.get("promo_conversion_pct"),
+            "regularVisits": int(promo_raw.get("regular_visits") or 0),
+            "regularAvgUnits": promo_raw.get("regular_avg_units"),
+            "regularConversionPct": promo_raw.get("regular_conversion_pct"),
+            "unitsMultiplier": promo_raw.get("units_multiplier"),
+            "conversionDeltaPts": promo_raw.get("conversion_delta_pts"),
+        }
+
+    pe_out = None
+    pe_tiers = [
+        {
+            "tierKey": str(t.get("tier_key") or ""),
+            "label": str(t.get("label") or ""),
+            "visits": int(t.get("visits") or 0),
+            "avgPrice": t.get("avg_price"),
+            "avgUnitsPerDemo": t.get("avg_units_per_demo"),
+            "conversionPct": t.get("conversion_pct"),
+            "volumeMultiplier": t.get("volume_multiplier"),
+        }
+        for t in (pe.get("tiers") or [])
+        if isinstance(t, dict) and int(t.get("visits") or 0) > 0
+    ]
+    if pe_tiers:
+        pe_out = {
+            "referencePrice": pe.get("reference_price"),
+            "optimalTierLabel": pe.get("optimal_tier_label") or "",
+            "promoVsPremiumMultiplier": pe.get("promo_vs_premium_multiplier"),
+            "tiers": pe_tiers,
+        }
+
+    pairs_out = []
+    for pair in raw_pairs[:4]:
+        if not isinstance(pair, dict):
+            continue
+        b_url = pair.get("before_photo_url")
+        a_url = pair.get("after_photo_url")
+        if not b_url and not a_url and pair.get("first_facings") is None and pair.get("latest_facings") is None:
+            continue
+        pairs_out.append(
+            {
+                "storeName": str(pair.get("store_name") or ""),
+                "chain": str(pair.get("chain") or ""),
+                "state": str(pair.get("state") or ""),
+                "visitCount": int(pair.get("visit_count") or 0),
+                "firstDate": str(pair.get("first_date") or ""),
+                "latestDate": str(pair.get("latest_date") or ""),
+                "firstFacings": pair.get("first_facings"),
+                "latestFacings": pair.get("latest_facings"),
+                "facingsDelta": pair.get("facings_delta"),
+                "beforePhotoUrl": b_url,
+                "afterPhotoUrl": a_url,
+                "beforePhotoDate": pair.get("before_photo_date") or pair.get("first_date") or "",
+                "afterPhotoDate": pair.get("after_photo_date") or pair.get("latest_date") or "",
+            }
+        )
+
+    available = bool(placements_out or promo_out or pairs_out)
+    return {
+        "available": available,
+        "auditedVisits": int(spl.get("audited_visits") or 0),
+        "aisleAvgUnits": spl.get("aisle_avg_units"),
+        "secondaryDisplayMultiplier": spl.get("secondary_display_multiplier"),
+        "placements": placements_out,
+        "promoTag": promo_out,
+        "priceElasticity": pe_out,
+        "beforeAfterPairs": pairs_out,
+    }
+
+
+def refresh_pitch_merchandising_lift(
+    deck: BuyerPitchDeck,
+    *,
+    snapshot_lift: Any = None,
+) -> dict[str, Any]:
+    """Return fresh merchandising lift + non-expired Before/After photo URLs for
+    `/pitch/:token` reads (cached 10m per deck scope)."""
+    cache_key = (
+        f"pitch_merch_lift:v1:{deck.tenant_id}:"
+        f"{deck.period_start.isoformat()}:{deck.period_end.isoformat()}:"
+        f"{(deck.retailer_filter or '').strip().lower()}:"
+        f"{(deck.market_filter or '').strip().lower()}"
+    )
+    try:
+        from django.core.cache import cache
+
+        cached = cache.get(cache_key)
+        if isinstance(cached, dict):
+            return cached
+    except Exception:  # noqa: BLE001
+        cache = None  # type: ignore[assignment]
+
+    fresh = build_pitch_merchandising_lift(
+        deck.tenant_id,
+        period_start=deck.period_start,
+        period_end=deck.period_end,
+        retailer_filter=deck.retailer_filter or "",
+        market_filter=deck.market_filter or "",
+    )
+    if not fresh.get("available") and isinstance(snapshot_lift, dict) and snapshot_lift.get("available"):
+        fresh = dict(snapshot_lift)
+
+    try:
+        if cache is not None:
+            cache.set(cache_key, fresh, timeout=600)
+    except Exception:  # noqa: BLE001
+        pass
+    return fresh
+
+
+BUYER_INQUIRY_INTENT_LABELS: dict[str, str] = {
+    "sample_cases": "Request sample cases",
+    "expansion_doors": "Discuss door expansion",
+    "buyer_call": "Schedule a buyer call",
+    "general": "Follow up on program",
+}
+_SYNTHETIC_SYSTEM_EMAILS = frozenset({"system@spark.local", "admin@spark.local"})
+
+
+def record_public_buyer_inquiry(
+    *,
+    tenant: Tenant,
+    source_kind: str,
+    token: str,
+    name: str,
+    email: str,
+    company: str = "",
+    intent: str = "sample_cases",
+    stores_count: str = "",
+    note: str = "",
+    deck: BuyerPitchDeck | None = None,
+) -> Any:
+    """Persist a public buyer inquiry in WorkspaceAuditLog(category='buyer_inquiry')
+    and fan out an instant PushNotification to brand + Ignite ops inboxes."""
+    from django.db.models import Q
+
+    from ambassadors.models import PushNotification
+    from pilot.models import WorkspaceAuditLog, WorkspaceMembership
+    from tenants.models import TenantedUser, User
+
+    intent_key = (intent or "general").strip().lower()
+    if intent_key not in BUYER_INQUIRY_INTENT_LABELS:
+        intent_key = "general"
+    intent_label = BUYER_INQUIRY_INTENT_LABELS[intent_key]
+
+    deck_uuid = str(deck.uuid) if deck is not None else ""
+    deck_title = (
+        (deck.title or "Buyer Proof Pack").strip()[:180]
+        if deck is not None
+        else f"Live Program Summary: {(tenant.name or 'Brand').strip()}"[:180]
+    )
+    retailer_scope = (
+        (company or "").strip()
+        or ((deck.retailer_filter or "").strip() if deck is not None else "")
+    )[:120]
+    market_scope = (
+        (deck.market_filter or "").strip() if deck is not None else ""
+    )[:80]
+
+    metadata = {
+        "sourceKind": "pitch" if source_kind == "pitch" else "program",
+        "deckUuid": deck_uuid,
+        "deckTitle": deck_title,
+        "token": (deck.token if deck is not None else token)[:120],
+        "retailer": retailer_scope,
+        "market": market_scope,
+        "buyerName": (name or "").strip()[:120],
+        "buyerEmail": (email or "").strip()[:160],
+        "company": (company or "").strip()[:120],
+        "intent": intent_key,
+        "intentLabel": intent_label,
+        "storesCount": (stores_count or "").strip()[:40],
+        "note": (note or "").strip()[:1000],
+    }
+    who_summary = f"{metadata['buyerName']} ({metadata['company'] or metadata['buyerEmail']})"
+    audit_row = WorkspaceAuditLog.objects.create(
+        tenant=tenant,
+        actor=None,
+        category="buyer_inquiry",
+        action=intent_key[:64],
+        target_type="buyer_pitch_deck" if deck is not None else "program_share",
+        target_id=(deck_uuid or f"program:{tenant.id}")[:100],
+        summary=f"{intent_label} from {who_summary}"[:500],
+        metadata=metadata,
+    )
+
+    try:
+        recipient_ids: set[int] = set()
+        if deck is not None and deck.created_by_id:
+            if User.objects.filter(pk=deck.created_by_id, is_active=True).exists():
+                recipient_ids.add(int(deck.created_by_id))
+
+        member_ids = TenantedUser.objects.filter(
+            tenant_id=tenant.id,
+            is_active=True,
+            user__is_active=True,
+        ).exclude(user__email__in=_SYNTHETIC_SYSTEM_EMAILS).values_list("user_id", flat=True)[:30]
+        recipient_ids.update(int(uid) for uid in member_ids if uid)
+
+        ws_ids = WorkspaceMembership.objects.filter(
+            tenant_id=tenant.id,
+            status=WorkspaceMembership.STATUS_ACTIVE,
+            provider__isnull=True,
+            workspace_role__in=list(WorkspaceMembership.BRAND_ROLES),
+            user__is_active=True,
+        ).exclude(user__email__in=_SYNTHETIC_SYSTEM_EMAILS).values_list("user_id", flat=True)[:30]
+        recipient_ids.update(int(uid) for uid in ws_ids if uid)
+
+        ops_ids = (
+            User.objects.filter(is_active=True)
+            .filter(
+                Q(is_staff=True)
+                | Q(is_superuser=True)
+                | Q(role__slug="spark-admin")
+            )
+            .exclude(username="system")
+            .exclude(email__in=_SYNTHETIC_SYSTEM_EMAILS)
+            .values_list("id", flat=True)[:30]
+        )
+        recipient_ids.update(int(uid) for uid in ops_ids if uid)
+
+        if recipient_ids:
+            brand_label = (tenant.name or "Brand").strip()
+            title = f"Buyer inquiry · {brand_label}: {intent_label}"[:255]
+            doors_bit = f" · {metadata['storesCount']} doors" if metadata["storesCount"] else ""
+            co_bit = f" ({metadata['company']})" if metadata["company"] else ""
+            note_bit = f" — {metadata['note'][:140]}" if metadata["note"] else ""
+            body = f"{metadata['buyerName']}{co_bit} · {metadata['buyerEmail']}{doors_bit}{note_bit}"
+            notif_data = {
+                "screen": "client-dashboard",
+                "inquiryUuid": str(audit_row.uuid),
+                "sourceKind": metadata["sourceKind"],
+                "deckUuid": deck_uuid,
+                "retailer": retailer_scope,
+                "intent": intent_key,
+                "storesCount": metadata["storesCount"],
+                "buyerEmail": metadata["buyerEmail"],
+            }
+            PushNotification.objects.bulk_create(
+                [
+                    PushNotification(
+                        user_id=uid,
+                        kind="buyer_inquiry",
+                        title=title,
+                        body=body,
+                        data=notif_data,
+                    )
+                    for uid in sorted(recipient_ids)
+                ]
+            )
+    except Exception:  # noqa: BLE001
+        logger.warning("buyer inquiry push notification failed tenant=%s", tenant.id, exc_info=True)
+
+    return audit_row
+
+
+def list_buyer_inquiries(
+    access: ResolvedWorkspaceAccess,
+    *,
+    limit: int = 25,
+) -> list[dict[str, Any]]:
+    """Return recent buyer inquiries logged via `/pitch/:token` or `/program/:token`."""
+    from pilot.models import WorkspaceAuditLog
+
+    cap = max(1, min(int(limit or 25), 100))
+    rows = list(
+        WorkspaceAuditLog.objects.filter(
+            tenant=access.tenant,
+            category="buyer_inquiry",
+        ).order_by("-created_at", "-id")[:cap]
+    )
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        meta = row.metadata if isinstance(row.metadata, dict) else {}
+        intent_key = str(meta.get("intent") or row.action or "general")
+        out.append(
+            {
+                "uuid": str(row.uuid),
+                "source_kind": str(meta.get("sourceKind") or "pitch"),
+                "deck_uuid": str(meta.get("deckUuid") or ""),
+                "deck_title": str(meta.get("deckTitle") or row.summary or "Buyer Proof Pack"),
+                "token": str(meta.get("token") or ""),
+                "retailer": str(meta.get("retailer") or meta.get("company") or ""),
+                "market": str(meta.get("market") or ""),
+                "buyer_name": str(meta.get("buyerName") or ""),
+                "buyer_email": str(meta.get("buyerEmail") or ""),
+                "company": str(meta.get("company") or ""),
+                "intent": intent_key,
+                "intent_label": str(
+                    meta.get("intentLabel")
+                    or BUYER_INQUIRY_INTENT_LABELS.get(intent_key, "Follow up on program")
+                ),
+                "stores_count": str(meta.get("storesCount") or ""),
+                "note": str(meta.get("note") or ""),
+                "created_at": row.created_at.isoformat(),
+            }
+        )
+    return out
+
+
+def inquiry_stats_by_deck_uuid(tenant_id: int) -> dict[str, tuple[int, str | None]]:
+    """Batch-load `(inquiry_count, last_inquiry_at_iso)` keyed by `deck.uuid`."""
+    from pilot.models import WorkspaceAuditLog
+
+    stats: dict[str, tuple[int, str | None]] = {}
+    rows = (
+        WorkspaceAuditLog.objects.filter(
+            tenant_id=tenant_id,
+            category="buyer_inquiry",
+            target_type="buyer_pitch_deck",
+        )
+        .exclude(target_id="")
+        .order_by("-created_at", "-id")
+        .values_list("target_id", "created_at")[:500]
+    )
+    for target_id, created_at in rows:
+        key = str(target_id)
+        prev = stats.get(key)
+        iso = created_at.isoformat() if created_at else None
+        if prev is None:
+            stats[key] = (1, iso)
+        else:
+            stats[key] = (prev[0] + 1, prev[1] or iso)
+    return stats

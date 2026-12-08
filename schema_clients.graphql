@@ -2302,6 +2302,24 @@ input BulkWalkupShiftsInput {
   clientMutationId: ID = null
 }
 
+type BuyerInquiryItem {
+  uuid: String!
+  sourceKind: String!
+  deckUuid: String!
+  deckTitle: String!
+  token: String!
+  retailer: String!
+  market: String!
+  buyerName: String!
+  buyerEmail: String!
+  company: String!
+  intent: String!
+  intentLabel: String!
+  storesCount: String!
+  note: String!
+  createdAt: String!
+}
+
 type BuyerPitchDeckCreateResult {
   ok: Boolean!
   error: String
@@ -2334,6 +2352,8 @@ type BuyerPitchDeckSummary {
   createdAt: String!
   createdByEmail: String
   deckType: String!
+  inquiryCount: Int!
+  lastInquiryAt: String
 }
 
 type CalloutLink {
@@ -2835,6 +2855,7 @@ type ClientLiveSummary {
   states: [String!]!
   activations: [ClientLiveActivation!]!
   photos: [ClientLivePhoto!]!
+  lowStockAlerts: [UpcomingLowStockShift!]!
 }
 
 type ClientRecapBar {
@@ -5074,6 +5095,9 @@ type DemoBudgetPacingAndLeaderboard {
   groupBy: String!
   sortBy: String!
   monthlyTrend: [MonthlyPacingPoint!]!
+  ntbConsumers: Int!
+  ntbSharePct: Float
+  costPerNtbTrier: String
 }
 
 type DemoBudgetTargetItem {
@@ -8488,6 +8512,14 @@ type NotifyNoteMentionResponse {
   failedEmails: [String!]
 }
 
+type NtbRetailerShareRow {
+  retailer: String!
+  visitsCount: Int!
+  firstTimeConsumers: Int!
+  sampledBase: Int!
+  ntbSharePct: Float!
+}
+
 input NudgeAmbassadorForRecapInput {
   clientMutationId: ID = null
   ambassadorEventUuid: ID!
@@ -8591,6 +8623,20 @@ type OnboardingVisitItem {
   repObservedUnits: Int
   completedAt: String
   submissionCount: Int!
+}
+
+type OneVisitWinnerStore {
+  storeKey: String!
+  storeName: String!
+  address: String!
+  city: String!
+  state: String!
+  retailer: String!
+  visits: Int!
+  lastVisitDate: String!
+  consumers: Int!
+  unitsSold: Int!
+  conversionPct: Float
 }
 
 input OpenChatThreadInput {
@@ -9644,6 +9690,7 @@ type Query {
   sheetShifts(date: String = null, tenantId: ID = null): [SheetShiftRow!]!
   liveShiftBoard(date: String = null, tenantId: ID = null): [LiveBoardShift!]!
   clientLiveActivations(tenantId: ID = null, date: String = null, states: [String!] = null, chains: [String!] = null): ClientLiveSummary!
+  upcomingLowStockShifts(tenantId: ID = null, hours: Int! = 72, states: [String!] = null, chains: [String!] = null): [UpcomingLowStockShift!]!
   accountListEntries(tenantId: ID!): [AccountListEntryType!]!
   accountMapPlaceIntel(storeKey: String!, name: String!, address: String!, lat: Float!, lng: Float!, tenantId: ID = null): AccountMapPlaceIntelType!
   accountMapNearbyProspects(lat: Float!, lng: Float!, radiusMiles: Float! = 8, category: String! = "all", tenantId: ID = null): [AccountMapProspectType!]!
@@ -9819,6 +9866,7 @@ type Query {
   todayAttentionQueue(tenantId: ID = null): TodayAttentionQueue
   photoWall(tenantId: ID = null, startDate: String = null, endDate: String = null, retailer: String = null, market: String = null, sku: String = null, category: String = null, search: String = null, pinnedOnly: Boolean! = false, first: Int! = 60, offset: Int! = 0): PhotoWallResult!
   buyerPitchDecks(tenantId: ID = null): [BuyerPitchDeckSummary!]!
+  buyerInquiries(tenantId: ID = null, limit: Int! = 25): [BuyerInquiryItem!]!
   brandChat(tenantId: ID!, conversationId: ID = null): BrandChatView!
   sparkHelpKnowledge(audience: String = null, search: String = null, gapStatus: String = "open"): SparkHelpKnowledgePayload!
   recapFlagExplanation(recapId: ID!, isCustom: Boolean! = false): RecapFlagExplanation
@@ -11229,8 +11277,10 @@ type RepeatVisitCurveResult {
   repeatStoreCount: Int!
   headline: String!
   recommendedCadence: String!
+  sweetSpotCallout: String!
   byVisitOrdinal: [RepeatVisitBucket!]!
   byCadence: [RepeatVisitBucket!]!
+  oneVisitWinners: [OneVisitWinnerStore!]!
 }
 
 """
@@ -11900,6 +11950,9 @@ type RoiLeaderboardRow {
   unitsPerDollar: String
   revenuePerDollar: String
   note: String!
+  ntbConsumers: Int
+  ntbSharePct: Float
+  costPerNtbTrier: String
 }
 
 enum RoleFilterEnum {
@@ -12705,6 +12758,7 @@ type SkuQuadrantItem {
   samplesCount: Int!
   unitsSold: Int!
   conversionPct: Float
+  firstTimePct: Float
   quadrant: String!
 }
 
@@ -13224,6 +13278,20 @@ type StoreComment {
   recapKind: String
 }
 
+type StoreFieldSignals {
+  hasSignals: Boolean!
+  managerContact: String!
+  managerNote: String!
+  managerDate: String!
+  reorderDetail: String!
+  reorderDate: String!
+  competitorBrand: String!
+  competitorDetail: String!
+  competitorDate: String!
+  stockoutDetail: String!
+  stockoutDate: String!
+}
+
 type StoreFlag {
   recapUuid: String!
   recapKind: String!
@@ -13422,6 +13490,8 @@ type StoreProfile {
   rebates: StoreRebateSummary
   benchmark: StoreBenchmark
   shelfAudit: StoreShelfAuditSummary
+  shelfBeforeAfter: StoreShelfBeforeAfter
+  fieldSignals: StoreFieldSignals
   posHalo: StorePosHalo
   shareToken: String!
 }
@@ -13449,6 +13519,17 @@ type StoreShelfAuditSummary {
   recentChecks: [StoreShelfCheckItem!]!
 }
 
+type StoreShelfBeforeAfter {
+  beforePhotoUrl: String!
+  afterPhotoUrl: String!
+  beforeDate: String!
+  afterDate: String!
+  firstFacings: Int
+  latestFacings: Int
+  facingsDelta: Int
+  visitCount: Int!
+}
+
 type StoreShelfCheckItem {
   eventDate: String!
   recapUuid: String!
@@ -13457,6 +13538,7 @@ type StoreShelfCheckItem {
   outOfStockGap: String!
   facings: Int
   price: String
+  photoUrl: String
 }
 
 type StoreSignalItem {
@@ -14283,6 +14365,11 @@ type TrialToSaleFunnel {
   brandSpend: Float
   costPerTrial: Float
   costPerUnit: Float
+  firstTimeConsumers: Int!
+  firstTimeBase: Int!
+  ntbSharePct: Float
+  costPerNtbTrier: Float
+  topNtbRetailers: [NtbRetailerShareRow!]!
 }
 
 input TriggerNoShowCascadeInput {
@@ -14359,6 +14446,26 @@ type UnmatchedPosRowItem {
   registerUnits: Int
   matchStatus: String!
   matchNote: String!
+}
+
+type UpcomingLowStockShift {
+  eventUuid: String!
+  brandName: String!
+  storeKey: String!
+  store: String!
+  retailerName: String
+  address: String!
+  city: String
+  state: String
+  startTime: String
+  startLocal: String
+  localDate: String
+  hoursUntilStart: Float!
+  riskSource: String!
+  riskDetail: String!
+  lastAuditDate: String!
+  latestFacings: Int
+  distributorName: String!
 }
 
 type UpcomingShift {

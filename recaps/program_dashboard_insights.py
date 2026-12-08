@@ -215,6 +215,7 @@ def build_sku_quadrant(sku_rows: list[dict[str, Any]]) -> dict[str, Any]:
                 "samples_count": samples,
                 "units_sold": int(r.get("units_sold") or 0),
                 "conversion_pct": conv,
+                "first_time_pct": _round1(r.get("first_time_pct")),
                 "quadrant": quadrant,
             }
         )
@@ -231,6 +232,95 @@ def build_sku_quadrant(sku_rows: list[dict[str, Any]]) -> dict[str, Any]:
         "median_conversion_pct": med_conv,
         "items": out[:MAX_QUADRANT_SKUS],
     }
+
+
+def build_top_ntb_retailers(
+    retailer_buckets: dict[str, dict[str, int]],
+    *,
+    limit: int = 6,
+) -> list[dict[str, Any]]:
+    """Rank retailer banners by New-to-Brand shopper recruitment share."""
+    rows: list[dict[str, Any]] = []
+    for retailer, bucket in retailer_buckets.items():
+        name = (retailer or "").strip()
+        ft_num = max(0, int(bucket.get("ft_num") or 0))
+        ft_den = max(0, int(bucket.get("ft_den") or 0))
+        visits = max(0, int(bucket.get("visits") or 0))
+        if not name or ft_den <= 0:
+            continue
+        share = _round1((min(ft_num, ft_den) / ft_den) * 100.0) or 0.0
+        rows.append(
+            {
+                "retailer": name,
+                "visits_count": visits,
+                "first_time_consumers": min(ft_num, ft_den),
+                "sampled_base": ft_den,
+                "ntb_share_pct": share,
+            }
+        )
+    rows.sort(
+        key=lambda r: (
+            -(r["ntb_share_pct"] or 0.0),
+            -(r["first_time_consumers"] or 0),
+            r["retailer"].casefold(),
+        )
+    )
+    return rows[:limit]
+
+
+def load_ntb_by_recap(
+    custom_ids: list[int],
+    legacy_ids: list[int],
+    consumers_by_key: dict[str, int] | None = None,
+) -> dict[str, tuple[int, int]]:
+    """Return ``{"C<id>"|"L<id>": (first_time_consumers, sampled_base)}``."""
+    from recaps.models import ConsumerEngagements, CustomFieldValue
+    from recaps.tenant_overview import (
+        _add_audience_from_pairs,
+        _asks_first_time,
+        _leading_int,
+    )
+
+    raw_map: dict[str, tuple[int, int]] = {}
+    if custom_ids:
+        pairs_by_recap: dict[int, list[tuple[str, str]]] = {}
+        for rid, fname, val in (
+            CustomFieldValue.objects.filter(
+                custom_recap_id__in=custom_ids,
+                custom_field__name__icontains="first",
+            )
+            .values_list("custom_recap_id", "custom_field__name", "value")
+            .iterator()
+        ):
+            if fname and _asks_first_time(fname) and _leading_int(val) is not None:
+                pairs_by_recap.setdefault(int(rid), []).append((fname, val))
+        for rid, pairs in pairs_by_recap.items():
+            aud = {
+                "first_time_consumers": 0,
+                "brand_aware_consumers": 0,
+                "willing_to_purchase": 0,
+            }
+            _add_audience_from_pairs(pairs, aud)
+            raw_map[f"C{rid}"] = (max(0, int(aud["first_time_consumers"])), 0)
+
+    if legacy_ids:
+        for rid, total_c, ft_c in ConsumerEngagements.objects.filter(
+            recap_id__in=legacy_ids
+        ).values_list("recap_id", "total_consumer", "first_time_consumers"):
+            if total_c and int(total_c) > 0:
+                prev_ft, prev_tot = raw_map.get(f"L{rid}", (0, 0))
+                raw_map[f"L{rid}"] = (
+                    prev_ft + max(0, int(ft_c or 0)),
+                    prev_tot + max(0, int(total_c or 0)),
+                )
+
+    out: dict[str, tuple[int, int]] = {}
+    c_lookup = consumers_by_key or {}
+    for rkey, (ft_n, ft_d) in raw_map.items():
+        denom = ft_d if ft_d > 0 else max(0, int(c_lookup.get(rkey) or 0))
+        if denom > 0 and 0 <= ft_n <= denom:
+            out[rkey] = (ft_n, denom)
+    return out
 
 
 def build_store_action_matrix(store_buckets: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1329,6 +1419,38 @@ def compute_program_dashboard_insights(
             brand_spend_total += float(cost)
             has_brand_spend = True
 
+    # New-to-Brand shopper economics across filtered window recaps.
+    custom_fact_ids = [
+        int(f["id"]) for f, _ in filtered if f.get("kind") == "custom"
+    ]
+    legacy_fact_ids = [
+        int(f["id"]) for f, _ in filtered if f.get("kind") != "custom"
+    ]
+    consumers_by_rkey: dict[str, int] = {}
+    for f, _ in filtered:
+        rkey = f"{'C' if f.get('kind') == 'custom' else 'L'}{f['id']}"
+        consumers_by_rkey[rkey] = int(f.get("consumers") or f.get("base") or 0)
+    ntb_map = load_ntb_by_recap(
+        custom_fact_ids, legacy_fact_ids, consumers_by_rkey
+    )
+    tot_ft_num = 0
+    tot_ft_den = 0
+    retailer_ntb_buckets: dict[str, dict[str, int]] = {}
+    for f, banner in filtered:
+        rkey = f"{'C' if f.get('kind') == 'custom' else 'L'}{f['id']}"
+        entry = ntb_map.get(rkey)
+        if not entry:
+            continue
+        ft_n, ft_d = entry
+        tot_ft_num += ft_n
+        tot_ft_den += ft_d
+        rb = retailer_ntb_buckets.setdefault(
+            banner, {"visits": 0, "ft_num": 0, "ft_den": 0}
+        )
+        rb["visits"] += 1
+        rb["ft_num"] += ft_n
+        rb["ft_den"] += ft_d
+
     # SKU scorecard (fast cached path, zero LLM calls).
     scorecard = _compute_scorecard_sync(
         tenant_id=tenant_id,
@@ -1350,6 +1472,7 @@ def compute_program_dashboard_insights(
             "samples_count": item.samples_count,
             "units_sold": item.units_sold,
             "conversion_pct": item.conversion_pct,
+            "first_time_pct": getattr(item, "first_time_pct", None),
         }
         for item in (scorecard.items or [])
     ]
@@ -1376,6 +1499,17 @@ def compute_program_dashboard_insights(
         if spend_out is not None and tot_units > 0
         else None
     )
+    ntb_share_pct = (
+        _round1((tot_ft_num / tot_ft_den) * 100.0)
+        if tot_ft_den > 0
+        else None
+    )
+    cost_per_ntb_trier = (
+        _round2(spend_out / tot_ft_num)
+        if spend_out is not None and tot_ft_num > 0
+        else None
+    )
+    top_ntb_retailers = build_top_ntb_retailers(retailer_ntb_buckets)
 
     store_buckets_for_matrix: list[dict[str, Any]] = []
     store_timelines: list[dict[str, Any]] = []
@@ -1440,6 +1574,11 @@ def compute_program_dashboard_insights(
             "brand_spend": spend_out,
             "cost_per_trial": cost_per_trial,
             "cost_per_unit": cost_per_unit,
+            "first_time_consumers": tot_ft_num,
+            "first_time_base": tot_ft_den,
+            "ntb_share_pct": ntb_share_pct,
+            "cost_per_ntb_trier": cost_per_ntb_trier,
+            "top_ntb_retailers": top_ntb_retailers,
         },
         "sku_quadrant": build_sku_quadrant(sku_rows),
         "store_action_matrix": build_store_action_matrix(store_buckets_for_matrix),
@@ -1485,6 +1624,15 @@ class MsrpDispersionResult:
 
 
 @strawberry.type
+class NtbRetailerShareRow:
+    retailer: str
+    visits_count: int = 0
+    first_time_consumers: int = 0
+    sampled_base: int = 0
+    ntb_share_pct: float = 0.0
+
+
+@strawberry.type
 class TrialToSaleFunnel:
     visits_count: int = 0
     consumers_sampled: int = 0
@@ -1495,6 +1643,13 @@ class TrialToSaleFunnel:
     brand_spend: float | None = None
     cost_per_trial: float | None = None
     cost_per_unit: float | None = None
+    first_time_consumers: int = 0
+    first_time_base: int = 0
+    ntb_share_pct: float | None = None
+    cost_per_ntb_trier: float | None = None
+    top_ntb_retailers: list[NtbRetailerShareRow] = strawberry.field(
+        default_factory=list
+    )
 
 
 @strawberry.type
@@ -1506,6 +1661,7 @@ class SkuQuadrantItem:
     samples_count: int = 0
     units_sold: int = 0
     conversion_pct: float | None = None
+    first_time_pct: float | None = None
     quadrant: str = "slow_mover"
 
 
@@ -1721,7 +1877,17 @@ def _hydrate_result(data: dict[str, Any]) -> ProgramDashboardInsightsResult:
             total_missing_price_tags=msrp["total_missing_price_tags"],
             chains=[MsrpDispersionChainRow(**r) for r in msrp["chains"]],
         ),
-        funnel=TrialToSaleFunnel(**data["funnel"]),
+        funnel=TrialToSaleFunnel(
+            **{
+                k: v
+                for k, v in data["funnel"].items()
+                if k != "top_ntb_retailers"
+            },
+            top_ntb_retailers=[
+                NtbRetailerShareRow(**r)
+                for r in (data["funnel"].get("top_ntb_retailers") or [])
+            ],
+        ),
         sku_quadrant=SkuQuadrantResult(
             median_samples=quad["median_samples"],
             median_conversion_pct=quad["median_conversion_pct"],
@@ -1734,6 +1900,7 @@ def _hydrate_result(data: dict[str, Any]) -> ProgramDashboardInsightsResult:
                     samples_count=i["samples_count"],
                     units_sold=i["units_sold"],
                     conversion_pct=i["conversion_pct"],
+                    first_time_pct=i.get("first_time_pct"),
                     quadrant=i["quadrant"],
                 )
                 for i in quad["items"]

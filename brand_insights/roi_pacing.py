@@ -82,6 +82,10 @@ class PacingSummary:
     incomplete_cost_visits: int
     can_edit_budget: bool
     targets: list[ScopeTarget]
+    ntb_consumers: int = 0
+    ntb_base: int = 0
+    ntb_share_pct: float | None = None
+    cost_per_ntb_trier: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -95,6 +99,107 @@ class LeaderboardRow:
     units_per_dollar: Decimal | None
     revenue_per_dollar: Decimal | None
     note: str
+    ntb_consumers: int | None = None
+    ntb_share_pct: float | None = None
+    cost_per_ntb_trier: Decimal | None = None
+
+
+def compute_ntb_economics(
+    *,
+    ft_num: int,
+    ft_den: int,
+    spend: Decimal,
+) -> tuple[int | None, float | None, Decimal | None]:
+    """Pure NTB metrics calculator: ``(ntb_consumers, ntb_share_pct, cost_per_ntb_trier)``."""
+    if ft_den <= 0:
+        return None, None, None
+    clean_num = max(0, min(int(ft_num), int(ft_den)))
+    share_pct = round((clean_num / int(ft_den)) * 100.0, 1)
+    cost_per_ntb = (
+        quantize_money(spend / Decimal(clean_num))
+        if spend > ZERO and clean_num > 0
+        else None
+    )
+    return clean_num, share_pct, cost_per_ntb
+
+
+def _load_ntb_maps_for_window(
+    tenant_id: int,
+    start: date,
+    end: date,
+) -> tuple[dict[int, tuple[int, int]], dict[str, tuple[int, int]]]:
+    """Return ``(by_event_id, by_store_key)`` mapping to ``(ft_num, ft_den)``."""
+    try:
+        from recaps.explain_facts import recap_facts
+        from recaps.program_dashboard_insights import load_ntb_by_recap
+        from recaps.store_places import tenant_places
+
+        facts = recap_facts(tenant_id, start, end)
+        if not facts:
+            return {}, {}
+        custom_ids = [int(f["id"]) for f in facts if f.get("kind") == "custom"]
+        legacy_ids = [int(f["id"]) for f in facts if f.get("kind") != "custom"]
+        consumers_by_key = {
+            f"{'C' if f.get('kind') == 'custom' else 'L'}{f['id']}": int(
+                f.get("consumers") or f.get("base") or 0
+            )
+            for f in facts
+        }
+        ntb_by_rkey = load_ntb_by_recap(custom_ids, legacy_ids, consumers_by_key)
+        if not ntb_by_rkey:
+            return {}, {}
+
+        event_ids = {int(f["event_id"]) for f in facts if f.get("event_id")}
+        places = tenant_places(tenant_id)
+        event_store_map = places.for_event_ids(event_ids) if event_ids else {}
+
+        by_event: dict[int, tuple[int, int]] = {}
+        by_store: dict[str, tuple[int, int]] = {}
+        for f in facts:
+            rkey = f"{'C' if f.get('kind') == 'custom' else 'L'}{f['id']}"
+            entry = ntb_by_rkey.get(rkey)
+            if not entry:
+                continue
+            ft_n, ft_d = entry
+            ev_id = int(f["event_id"]) if f.get("event_id") else None
+            if ev_id is not None:
+                prev_n, prev_d = by_event.get(ev_id, (0, 0))
+                by_event[ev_id] = (prev_n + ft_n, prev_d + ft_d)
+                sk = event_store_map.get(ev_id) or ""
+            else:
+                sk = (f.get("place") or "").strip()
+            if sk:
+                prev_sn, prev_sd = by_store.get(sk, (0, 0))
+                by_store[sk] = (prev_sn + ft_n, prev_sd + ft_d)
+        return by_event, by_store
+    except Exception:  # noqa: BLE001
+        return {}, {}
+
+
+def _sum_ntb_for_visits(
+    visits: list[CanonicalVisit],
+    by_event: dict[int, tuple[int, int]],
+    by_store: dict[str, tuple[int, int]],
+) -> tuple[int, int]:
+    seen_events: set[int] = set()
+    fallback_stores: set[str] = set()
+    ft_num = 0
+    ft_den = 0
+    for v in visits:
+        if v.event_id and int(v.event_id) in by_event:
+            ev_id = int(v.event_id)
+            if ev_id not in seen_events:
+                seen_events.add(ev_id)
+                n, d = by_event[ev_id]
+                ft_num += n
+                ft_den += d
+        elif not v.event_id and v.store_key and v.store_key in by_store:
+            if v.store_key not in fallback_stores:
+                fallback_stores.add(v.store_key)
+                n, d = by_store[v.store_key]
+                ft_num += n
+                ft_den += d
+    return ft_num, ft_den
 
 
 def _can_edit(access: ResolvedWorkspaceAccess) -> bool:
@@ -320,7 +425,8 @@ def compute_budget_pacing(
     elapsed_pct = quantize_money(Decimal(elapsed_days) / Decimal(days_in_month))
 
     visits = _visits_qs(access, start, end, states=states, chains=chains)
-    visit_count = visits.count()
+    visits_list = list(visits)
+    visit_count = len(visits_list)
     spent, incomplete = _spent_for_visits(visits, today=today)
     committed = _committed_amount(
         access, start, end, today, states=states, chains=chains
@@ -328,6 +434,16 @@ def compute_budget_pacing(
     # Spent = known costs (past + complete). Committed = incomplete future
     # estimates + open rebook budgets. No overlap between the two.
     projected = quantize_money(spent + committed)
+
+    ntb_by_ev, ntb_by_sk = (
+        _load_ntb_maps_for_window(access.tenant.id, start, end)
+        if visit_count > 0
+        else ({}, {})
+    )
+    ft_num, ft_den = _sum_ntb_for_visits(visits_list, ntb_by_ev, ntb_by_sk)
+    ntb_c, ntb_pct, cost_ntb = compute_ntb_economics(
+        ft_num=ft_num, ft_den=ft_den, spend=spent
+    )
 
     targets = load_targets(access.tenant.id, month_start)
     target = workspace_target(targets)
@@ -358,6 +474,10 @@ def compute_budget_pacing(
         incomplete_cost_visits=incomplete,
         can_edit_budget=_can_edit(access),
         targets=targets,
+        ntb_consumers=ntb_c or 0,
+        ntb_base=ft_den,
+        ntb_share_pct=ntb_pct,
+        cost_per_ntb_trier=cost_ntb,
     )
 
 
@@ -477,6 +597,7 @@ def compute_roi_leaderboard(
                 bucket["dollars"] += dollars
 
     buckets: dict[str, dict[str, Any]] = {}
+    ntb_by_ev, ntb_by_sk = _load_ntb_maps_for_window(access.tenant.id, start, end)
 
     for visit in visits:
         if group_by == "sku":
@@ -510,9 +631,11 @@ def compute_roi_leaderboard(
                 "has_sales": False,
                 "cost_known": True,
                 "store_keys": set(),
+                "visit_objs": [],
             },
         )
         b["visits"] += 1
+        b["visit_objs"].append(visit)
         if cost_known:
             b["cost"] += cost
         else:
@@ -526,13 +649,43 @@ def compute_roi_leaderboard(
             b["store_keys"].add(visit.store_key)
 
     if group_by == "sku":
+        sku_ntb_by_key: dict[str, tuple[int, float]] = {}
+        sku_ntb_by_name: dict[str, tuple[int, float]] = {}
+        scorecard_items: list[Any] = []
+        if not access.is_provider_scoped:
+            try:
+                from recaps.sku_scorecard import _compute_scorecard_sync
+
+                sc = _compute_scorecard_sync(
+                    tenant_id=access.tenant.id,
+                    tenant_name=access.tenant.name or "",
+                    start_d=start,
+                    end_d=end,
+                    states=states,
+                    chains=chains,
+                    product_ids=None,
+                    limit=48,
+                    skip_ai_themes=True,
+                )
+                scorecard_items = list(sc.items or [])
+                for item in scorecard_items:
+                    ft_pct = getattr(item, "first_time_pct", None)
+                    if ft_pct is None:
+                        continue
+                    samples_n = max(0, int(getattr(item, "samples_count", 0) or 0))
+                    est_ntb = round(samples_n * (float(ft_pct) / 100.0)) if samples_n > 0 else 0
+                    sku_ntb_by_key[f"product:{item.product_id}"] = (est_ntb, round(float(ft_pct), 1))
+                    pname = (getattr(item, "product_name", "") or "").strip().casefold()
+                    if pname:
+                        sku_ntb_by_name[pname] = (est_ntb, round(float(ft_pct), 1))
+            except Exception:  # noqa: BLE001
+                scorecard_items = []
+
         # Build from POS SKU buckets; attach proportional demo dollars from
         # visits sharing the same store_key as the POS row's store.
         visit_cost_by_store: dict[str, Decimal] = {}
+        total_visit_demo_dollars = ZERO
         for visit in visits:
-            sk = visit.store_key or ""
-            if not sk:
-                continue
             v_lines = lines_by_visit.get(visit.id, [])
             cost = ZERO
             if v_lines:
@@ -542,7 +695,10 @@ def compute_roi_leaderboard(
                         cost += amt
             elif visit.cached_supported_cost:
                 cost = quantize_money(visit.cached_supported_cost)
-            visit_cost_by_store[sk] = visit_cost_by_store.get(sk, ZERO) + cost
+            total_visit_demo_dollars += cost
+            sk = visit.store_key or ""
+            if sk:
+                visit_cost_by_store[sk] = visit_cost_by_store.get(sk, ZERO) + cost
 
         # Re-query sales with product for SKU buckets (already in sales_by_sku
         # but without store linkage for cost share). Rebuild with store.
@@ -567,6 +723,65 @@ def compute_roi_leaderboard(
                 bucket["dollars"] += quantize_money(row.sales_dollars)
             if row.store_key:
                 bucket["store_keys"].add(row.store_key)
+
+        if not sales_by_sku_store and scorecard_items:
+            total_sku_demos = sum(
+                max(0, int(getattr(i, "demos_count", 0) or 0)) for i in scorecard_items
+            )
+            fallback_rows: list[LeaderboardRow] = []
+            for item in scorecard_items:
+                demos_n = max(0, int(getattr(item, "demos_count", 0) or 0))
+                units_n = int(getattr(item, "units_sold", 0) or 0)
+                samples_n = int(getattr(item, "samples_count", 0) or 0)
+                if demos_n <= 0 and units_n <= 0 and samples_n <= 0:
+                    continue
+                demo = (
+                    quantize_money(
+                        total_visit_demo_dollars * (Decimal(demos_n) / Decimal(total_sku_demos))
+                    )
+                    if total_visit_demo_dollars > ZERO and total_sku_demos > 0 and demos_n > 0
+                    else ZERO
+                )
+                units_opt = units_n if units_n > 0 else None
+                upd = (
+                    quantize_money(Decimal(units_opt) / demo)
+                    if units_opt is not None and demo > ZERO
+                    else None
+                )
+                key = f"product:{item.product_id}"
+                ntb_pair = sku_ntb_by_key.get(key)
+                ntb_c = ntb_pair[0] if ntb_pair else None
+                ntb_pct = ntb_pair[1] if ntb_pair else None
+                cost_ntb = (
+                    quantize_money(demo / Decimal(ntb_c))
+                    if demo > ZERO and ntb_c and ntb_c > 0
+                    else None
+                )
+                fallback_rows.append(
+                    LeaderboardRow(
+                        group_key=key,
+                        group_label=item.product_name or key,
+                        visit_count=demos_n,
+                        demo_dollars=demo,
+                        units=units_opt,
+                        sales_dollars=None,
+                        units_per_dollar=upd,
+                        revenue_per_dollar=None,
+                        note="Field recap SKU attribution (upload POS CSV for register revenue/$).",
+                        ntb_consumers=ntb_c,
+                        ntb_share_pct=ntb_pct,
+                        cost_per_ntb_trier=cost_ntb,
+                    )
+                )
+            fallback_rows.sort(
+                key=lambda r: (
+                    (r.units_per_dollar or ZERO),
+                    Decimal(str(r.ntb_share_pct or 0)),
+                    r.demo_dollars,
+                ),
+                reverse=True,
+            )
+            return fallback_rows
 
         # Count visits per store for visit_count attribution.
         visits_by_store: dict[str, int] = {}
@@ -614,6 +829,16 @@ def compute_roi_leaderboard(
                 note = "Demo dollars incomplete — rate withheld."
             elif sales is None and units is None:
                 note = "No matched retailer sales for this SKU."
+            ntb_pair = sku_ntb_by_key.get(key) or sku_ntb_by_name.get(
+                (data["label"] or "").strip().casefold()
+            )
+            ntb_c = ntb_pair[0] if ntb_pair else None
+            ntb_pct = ntb_pair[1] if ntb_pair else None
+            cost_ntb = (
+                quantize_money(demo / Decimal(ntb_c))
+                if demo > ZERO and ntb_c and ntb_c > 0
+                else None
+            )
             rows.append(
                 LeaderboardRow(
                     group_key=key,
@@ -625,6 +850,9 @@ def compute_roi_leaderboard(
                     units_per_dollar=upd,
                     revenue_per_dollar=rpd,
                     note=note,
+                    ntb_consumers=ntb_c,
+                    ntb_share_pct=ntb_pct,
+                    cost_per_ntb_trier=cost_ntb,
                 )
             )
         reverse = True
@@ -690,6 +918,13 @@ def compute_roi_leaderboard(
         elif sales is None:
             note = "Revenue/dollar withheld — retailer sales unavailable."
 
+        b_ft_num, b_ft_den = _sum_ntb_for_visits(
+            data.get("visit_objs") or [], ntb_by_ev, ntb_by_sk
+        )
+        ntb_c, ntb_pct, cost_ntb = compute_ntb_economics(
+            ft_num=b_ft_num, ft_den=b_ft_den, spend=demo
+        )
+
         rows.append(
             LeaderboardRow(
                 group_key=key,
@@ -701,6 +936,9 @@ def compute_roi_leaderboard(
                 units_per_dollar=upd,
                 revenue_per_dollar=rpd,
                 note=note,
+                ntb_consumers=ntb_c,
+                ntb_share_pct=ntb_pct,
+                cost_per_ntb_trier=cost_ntb,
             )
         )
 

@@ -97,6 +97,21 @@ class RepeatVisitBucket:
 
 
 @strawberry.type
+class OneVisitWinnerStore:
+    store_key: str
+    store_name: str
+    address: str = ""
+    city: str = ""
+    state: str = ""
+    retailer: str = ""
+    visits: int = 1
+    last_visit_date: str = ""
+    consumers: int = 0
+    units_sold: int = 0
+    conversion_pct: float | None = None
+
+
+@strawberry.type
 class RepeatVisitCurveResult:
     start_date: str | None = None
     end_date: str | None = None
@@ -104,8 +119,10 @@ class RepeatVisitCurveResult:
     repeat_store_count: int = 0
     headline: str = ""
     recommended_cadence: str = ""
+    sweet_spot_callout: str = ""
     by_visit_ordinal: list[RepeatVisitBucket] = strawberry.field(default_factory=list)
     by_cadence: list[RepeatVisitBucket] = strawberry.field(default_factory=list)
+    one_visit_winners: list[OneVisitWinnerStore] = strawberry.field(default_factory=list)
 
 
 def _banner_for_fact(fact: dict[str, Any], aliases: dict[str, str]) -> str:
@@ -221,6 +238,7 @@ def compute_repeat_visit_curve_from_rows(rows: list[dict[str, Any]]) -> dict[str
     ord_buckets = {k: _empty_bucket() for k, _ in ordinal_order}
     cad_buckets = {k: _empty_bucket() for k, _ in cadence_order}
     repeat_stores_in_window: set[str] = set()
+    single_visit_candidates: list[dict[str, Any]] = []
     total_visits = 0
 
     def _add(b: dict[str, Any], sk: str, r: dict[str, Any]) -> None:
@@ -242,6 +260,29 @@ def compute_repeat_visit_curve_from_rows(rows: list[dict[str, Any]]) -> dict[str
 
     for sk, store_rows in by_store.items():
         store_rows.sort(key=lambda r: (r["day"], str(r.get("recap_key") or "")))
+        if len(store_rows) == 1 and store_rows[0].get("in_window", True):
+            r0 = store_rows[0]
+            u0 = int(r0.get("units") or 0)
+            b0 = int(r0.get("base") or r0.get("consumers") or 0)
+            c0 = int(r0.get("consumers") or b0 or 0)
+            conv0 = _round1((u0 / b0) * 100.0) if b0 > 0 and u0 > 0 else None
+            if u0 > 0 or (conv0 is not None and conv0 > 0):
+                single_visit_candidates.append(
+                    {
+                        "store_key": sk,
+                        "store_name": str(r0.get("store") or r0.get("banner") or "Retail Store").strip()
+                        or "Retail Store",
+                        "address": str(r0.get("address") or "").strip(),
+                        "city": str(r0.get("city") or "").strip(),
+                        "state": str(r0.get("state") or "").strip().upper(),
+                        "retailer": str(r0.get("banner") or "").strip(),
+                        "visits": 1,
+                        "last_visit_date": r0["day"].isoformat() if isinstance(r0["day"], date) else "",
+                        "consumers": c0,
+                        "units_sold": u0,
+                        "conversion_pct": conv0,
+                    }
+                )
         prev_day: date | None = None
         for idx, r in enumerate(store_rows, start=1):
             cur_day: date = r["day"]
@@ -327,6 +368,7 @@ def compute_repeat_visit_curve_from_rows(rows: list[dict[str, Any]]) -> dict[str
             )
 
     recommended_cadence = ""
+    best_cad: dict[str, Any] | None = None
     solid_cadence = [b for b in by_cadence if b["visits"] >= 2 and (b["conversion_pct"] is not None or b["avg_units_sold"] is not None)]
     if solid_cadence:
         best_cad = max(
@@ -347,13 +389,59 @@ def compute_repeat_visit_curve_from_rows(rows: list[dict[str, Any]]) -> dict[str
                 f"({best_cad['avg_units_sold']} avg units/demo across {best_cad['visits']} revisits)."
             )
 
+    # Filter & rank high-converting 1-visit winners ready for Visit #2.
+    v1_conv_floor = (
+        float(v1["conversion_pct"])
+        if v1 and v1.get("conversion_pct") is not None
+        else 20.0
+    )
+    above_floor = [
+        c
+        for c in single_visit_candidates
+        if (c["conversion_pct"] is not None and c["conversion_pct"] >= min(v1_conv_floor, 30.0))
+        or (c["conversion_pct"] is None and c["units_sold"] >= 10)
+    ]
+    winner_pool = above_floor if above_floor else single_visit_candidates
+    winner_pool.sort(
+        key=lambda c: (
+            -(c["conversion_pct"] if c["conversion_pct"] is not None else -1.0),
+            -int(c["units_sold"]),
+            -int(c["consumers"]),
+            c["store_name"].casefold(),
+        )
+    )
+    one_visit_winners = winner_pool[:15]
+
+    sweet_spot_callout = ""
+    if best_cad and one_visit_winners:
+        cad_metric = (
+            f"convert at {best_cad['conversion_pct']}%"
+            if best_cad["conversion_pct"] is not None
+            else f"average {best_cad['avg_units_sold']} units/demo"
+        )
+        sweet_spot_callout = (
+            f"Doors rebooked on a {best_cad['label']} cadence {cad_metric} — "
+            f"{len(one_visit_winners)} high-performing 1-visit "
+            f"door{'s are' if len(one_visit_winners) != 1 else ' is'} ready for Visit #2."
+        )
+    elif one_visit_winners:
+        sweet_spot_callout = (
+            f"{len(one_visit_winners)} high-converting 1-visit "
+            f"door{'s have' if len(one_visit_winners) != 1 else ' has'} not been rebooked yet — "
+            f"schedule Visit #2 within 3–5 wks to compound velocity."
+        )
+    elif best_cad:
+        sweet_spot_callout = recommended_cadence
+
     return {
         "total_visits": total_visits,
         "repeat_store_count": len(repeat_stores_in_window),
         "headline": headline,
         "recommended_cadence": recommended_cadence,
+        "sweet_spot_callout": sweet_spot_callout,
         "by_visit_ordinal": by_ordinal,
         "by_cadence": by_cadence,
+        "one_visit_winners": one_visit_winners,
     }
 
 
@@ -769,6 +857,10 @@ def _build_repeat_visit_curve_uncached(
             {
                 "recap_key": rkey,
                 "store_key": skey,
+                "store": (f.get("store") or f.get("title_place") or "").strip(),
+                "banner": banner,
+                "city": (f.get("city") or "").strip(),
+                "state": (f.get("state") or "").strip().upper(),
                 "day": day,
                 "in_window": in_window,
                 "consumers": f.get("consumers"),
@@ -823,10 +915,33 @@ def _build_repeat_visit_curve_uncached(
                 row["ft_den"] = ft_d
 
     res = compute_repeat_visit_curve_from_rows(staged)
+    winners = list(res.get("one_visit_winners") or [])
+    if winners:
+        from recaps.store_places import store_headers_bulk, valid_key
+
+        canonical_keys = [
+            w["store_key"] for w in winners if valid_key(w.get("store_key"))
+        ]
+        if canonical_keys:
+            headers = store_headers_bulk(
+                tenant_id, places, canonical_keys, aliases=aliases
+            )
+            for w in winners:
+                hdr = headers.get(w["store_key"])
+                if hdr:
+                    if hdr.get("name"):
+                        w["store_name"] = hdr["name"]
+                    if hdr.get("address"):
+                        w["address"] = hdr["address"]
+                    if hdr.get("city"):
+                        w["city"] = hdr["city"]
+                    if hdr.get("state"):
+                        w["state"] = hdr["state"]
     return {
         "start_date": start.isoformat() if start else None,
         "end_date": end.isoformat() if end else None,
         **res,
+        "one_visit_winners": winners,
     }
 
 
@@ -907,8 +1022,13 @@ class CohortAnalyticsQueries:
                 repeat_store_count=data["repeat_store_count"],
                 headline=data["headline"],
                 recommended_cadence=data["recommended_cadence"],
+                sweet_spot_callout=data.get("sweet_spot_callout") or "",
                 by_visit_ordinal=[RepeatVisitBucket(**b) for b in data["by_visit_ordinal"]],
                 by_cadence=[RepeatVisitBucket(**b) for b in data["by_cadence"]],
+                one_visit_winners=[
+                    OneVisitWinnerStore(**w)
+                    for w in (data.get("one_visit_winners") or [])
+                ],
             )
 
         try:

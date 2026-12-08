@@ -108,6 +108,8 @@ def public_store_dossier_view(request: HttpRequest, token: str) -> JsonResponse:
 
     bm = profile.benchmark
     sa = profile.shelf_audit
+    sba = getattr(profile, "shelf_before_after", None)
+    fs = getattr(profile, "field_signals", None)
     ph = profile.pos_halo
     rb = profile.rebates
 
@@ -167,11 +169,43 @@ def public_store_dossier_view(request: HttpRequest, token: str) -> JsonResponse:
                                 "outOfStockGap": c.out_of_stock_gap,
                                 "facings": c.facings,
                                 "price": c.price,
+                                "photoUrl": getattr(c, "photo_url", None),
                             }
                             for c in sa.recent_checks
                         ],
                     }
                     if sa is not None
+                    else None
+                ),
+                "shelfBeforeAfter": (
+                    {
+                        "beforePhotoUrl": sba.before_photo_url,
+                        "afterPhotoUrl": sba.after_photo_url,
+                        "beforeDate": sba.before_date,
+                        "afterDate": sba.after_date,
+                        "firstFacings": sba.first_facings,
+                        "latestFacings": sba.latest_facings,
+                        "facingsDelta": sba.facings_delta,
+                        "visitCount": sba.visit_count,
+                    }
+                    if sba is not None
+                    else None
+                ),
+                "fieldSignals": (
+                    {
+                        "hasSignals": fs.has_signals,
+                        "managerContact": fs.manager_contact,
+                        "managerNote": fs.manager_note,
+                        "managerDate": fs.manager_date,
+                        "reorderDetail": fs.reorder_detail,
+                        "reorderDate": fs.reorder_date,
+                        "competitorBrand": fs.competitor_brand,
+                        "competitorDetail": fs.competitor_detail,
+                        "competitorDate": fs.competitor_date,
+                        "stockoutDetail": fs.stockout_detail,
+                        "stockoutDate": fs.stockout_date,
+                    }
+                    if fs is not None and fs.has_signals
                     else None
                 ),
                 "posHalo": (

@@ -316,6 +316,30 @@ class ClientLivePhoto:
 
 
 @strawberry.type
+class UpcomingLowStockShift:
+    """72-hour pre-shift low-stock / out-of-stock guardrail alert (zero BA PII)."""
+
+    event_uuid: str
+    brand_name: str
+    store_key: str
+    store: str
+    retailer_name: str | None = None
+    address: str = ""
+    city: str | None = None
+    state: str | None = None
+    start_time: str | None = None
+    start_local: str | None = None
+    local_date: str | None = None
+    hours_until_start: float = 0.0
+    # "oos_shelf" | "stockout_signal"
+    risk_source: str = "oos_shelf"
+    risk_detail: str = ""
+    last_audit_date: str = ""
+    latest_facings: int | None = None
+    distributor_name: str = ""
+
+
+@strawberry.type
 class ClientLiveSummary:
     """Tenant-scoped live weekend/today summary for brand client users."""
 
@@ -327,6 +351,359 @@ class ClientLiveSummary:
     states: list[str]
     activations: list[ClientLiveActivation]
     photos: list[ClientLivePhoto]
+    low_stock_alerts: list[UpcomingLowStockShift] = strawberry.field(
+        default_factory=list
+    )
+
+
+def classify_latest_store_stock_risk(
+    *,
+    shelf_answers: list[dict] | None,
+    shelf_date: str = "",
+    stockout_detail: str = "",
+    signal_date: str = "",
+) -> dict | None:
+    """Pure 72h pre-shift stock risk rule from a store's latest shelf audit & recap signals."""
+    from recaps.shelf_check import NO, YES, visit_answer
+
+    clean_shelf_date = (shelf_date or "").strip()
+    clean_signal_date = (signal_date or "").strip()
+    clean_detail = (stockout_detail or "").strip()
+
+    latest_facings: int | None = None
+    shelf_clean_and_stocked = False
+
+    if shelf_answers:
+        facings_vals: list[int] = []
+        for ans in shelf_answers:
+            if ans.get("facings") is not None:
+                try:
+                    facings_vals.append(int(ans["facings"]))
+                except (TypeError, ValueError):
+                    pass
+        if facings_vals:
+            latest_facings = max(facings_vals)
+
+        v_ans = visit_answer(shelf_answers)
+        has_gap = any(a.get("out_of_stock_gap") == YES for a in shelf_answers)
+        if v_ans.get("product_on_shelf") == NO:
+            return {
+                "risk_source": "oos_shelf",
+                "risk_detail": (
+                    f"Latest shelf photo ({clean_shelf_date or 'prior visit'}) showed product off shelf (out of stock)."
+                ),
+                "last_audit_date": clean_shelf_date,
+                "latest_facings": latest_facings,
+            }
+        if has_gap:
+            facings_note = (
+                f" · {latest_facings} facing{'s' if latest_facings != 1 else ''} remaining"
+                if latest_facings is not None
+                else ""
+            )
+            return {
+                "risk_source": "oos_shelf",
+                "risk_detail": (
+                    f"Latest shelf photo ({clean_shelf_date or 'prior visit'}) flagged an out-of-stock gap{facings_note}."
+                ),
+                "last_audit_date": clean_shelf_date,
+                "latest_facings": latest_facings,
+            }
+        if v_ans.get("product_on_shelf") == YES and not has_gap:
+            shelf_clean_and_stocked = True
+
+    if clean_detail:
+        # If a newer shelf photo proved the shelf was restocked cleanly, skip older note warnings.
+        if (
+            shelf_clean_and_stocked
+            and clean_shelf_date
+            and clean_signal_date
+            and clean_shelf_date > clean_signal_date
+        ):
+            return None
+        return {
+            "risk_source": "stockout_signal",
+            "risk_detail": clean_detail,
+            "last_audit_date": clean_signal_date or clean_shelf_date,
+            "latest_facings": latest_facings,
+        }
+
+    return None
+
+
+def compute_upcoming_low_stock_shifts(
+    target_tids: list[int] | None,
+    *,
+    now=None,
+    hours: int = 72,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    include_unapproved: bool = False,
+) -> list[UpcomingLowStockShift]:
+    """Cross-check shifts in the next ``hours`` against each store's latest shelf reading & signals."""
+    from django.db.models import Q
+    from django.db.models.functions import Coalesce
+    from django.utils import timezone
+
+    from events.venue_day import venue_local_date
+    from recaps.models import CustomFieldValue, CustomRecap, CustomRecapFile
+    from recaps.shelf_check import SHELF_CATEGORY_IREGEX, _image_q, effective_answers
+    from recaps.store_places import store_headers_bulk, tenant_places
+    from recaps.store_signals import (
+        heuristic_extract_store_signals,
+        normalize_store_signals,
+    )
+    from recaps.tenant_overview import _approved_only
+
+    ref_now = now or timezone.now()
+    safe_hours = max(1, min(int(hours or 72), 168))
+    window_start = ref_now - timedelta(minutes=30)
+    window_end = ref_now + timedelta(hours=safe_hours)
+
+    ev_qs = (
+        Event.objects.filter(
+            Q(request__isnull=True) | Q(request__deleted_at__isnull=True)
+        )
+        .annotate(_eff_start=Coalesce("start_time", "date"))
+        .filter(_eff_start__gte=window_start, _eff_start__lte=window_end)
+    )
+    if target_tids is not None:
+        if not target_tids:
+            return []
+        ev_qs = ev_qs.filter(tenant_id__in=target_tids)
+    st_q = event_states_q(states)
+    if st_q is not None:
+        ev_qs = ev_qs.filter(st_q)
+    ch_q = event_chains_q(chains)
+    if ch_q is not None:
+        ev_qs = ev_qs.filter(ch_q)
+
+    upcoming_events = list(
+        ev_qs.select_related(
+            "tenant",
+            "request",
+            "request__distributor",
+            "request__location",
+            "request__location__state",
+            "request__state",
+            "retailer",
+            "retailer__location",
+            "retailer__location__state",
+            "location",
+            "location__state",
+            "state",
+            "timezone",
+        ).order_by("_eff_start", "id")[:250]
+    )
+    if not upcoming_events:
+        return []
+
+    by_tenant_events: dict[int, list[Event]] = {}
+    for ev in upcoming_events:
+        if ev.tenant_id:
+            by_tenant_events.setdefault(int(ev.tenant_id), []).append(ev)
+
+    lookback_cutoff = ref_now - timedelta(days=120)
+    alerts: list[UpcomingLowStockShift] = []
+
+    for tid, t_events in by_tenant_events.items():
+        try:
+            places = tenant_places(tid)
+            ev_to_skey = places.for_event_ids([ev.id for ev in t_events])
+            wanted_skeys = {sk for sk in ev_to_skey.values() if sk}
+            if not wanted_skeys:
+                continue
+
+            req_ids = [
+                int(rpk)
+                for rpk, sk in places.index.by_request.items()
+                if sk in wanted_skeys
+            ]
+            direct_ev_ids = [
+                int(epk)
+                for epk, sk in places.index.by_event.items()
+                if sk in wanted_skeys
+            ]
+            hist_ev_qs = Event.objects.filter(tenant_id=tid).filter(
+                Q(id__in=direct_ev_ids)
+                | (Q(request_id__in=req_ids) if req_ids else Q(pk__in=[]))
+            )
+            hist_ev_to_skey: dict[int, str] = {}
+            for epk, rpk in hist_ev_qs.values_list("id", "request_id"):
+                sk = (
+                    places.index.by_request.get(int(rpk))
+                    if rpk
+                    else None
+                ) or places.index.by_event.get(int(epk))
+                if sk in wanted_skeys:
+                    hist_ev_to_skey[int(epk)] = sk
+            if not hist_ev_to_skey:
+                continue
+
+            recap_qs = CustomRecap.objects.filter(
+                tenant_id=tid,
+                event_id__in=list(hist_ev_to_skey.keys()),
+                archived_at__isnull=True,
+                created_at__gte=lookback_cutoff,
+            )
+            if not include_unapproved:
+                recap_qs = _approved_only(recap_qs, "")
+            recent_recaps = list(
+                recap_qs.select_related("event")
+                .order_by("-event__date", "-created_at", "-id")[:400]
+            )
+            if not recent_recaps:
+                continue
+
+            recap_ids = [r.id for r in recent_recaps]
+            missing_sig_ids = [r.id for r in recent_recaps if r.store_signals is None]
+            text_by_rid: dict[int, list[str]] = {}
+            if missing_sig_ids:
+                for rid, fname, val in CustomFieldValue.objects.filter(
+                    custom_recap_id__in=missing_sig_ids
+                ).values_list("custom_recap_id", "custom_field__name", "value"):
+                    v = (val or "").strip()
+                    if len(v) >= 8 and not v.startswith("data:image/"):
+                        text_by_rid.setdefault(int(rid), []).append(
+                            f"{fname}: {v}" if fname else v
+                        )
+
+            shelf_by_rid: dict[int, list[dict]] = {}
+            for rf in (
+                CustomRecapFile.objects.filter(
+                    custom_recap_id__in=recap_ids,
+                    file_recap_category__name__iregex=SHELF_CATEGORY_IREGEX,
+                )
+                .filter(_image_q())
+                .select_related("shelf_reading", "shelf_correction")
+            ):
+                ans = effective_answers(
+                    getattr(rf, "shelf_reading", None),
+                    getattr(rf, "shelf_correction", None),
+                )
+                if ans is not None:
+                    shelf_by_rid.setdefault(int(rf.custom_recap_id), []).append(ans)
+
+            latest_shelf_by_store: dict[str, tuple[list[dict], str]] = {}
+            latest_signal_by_store: dict[str, tuple[str, str]] = {}
+            inspected_signal_store: set[str] = set()
+
+            for recap in recent_recaps:
+                sk = hist_ev_to_skey.get(int(recap.event_id or 0))
+                if not sk:
+                    continue
+                ev_obj = getattr(recap, "event", None)
+                when = (
+                    getattr(ev_obj, "date", None)
+                    or getattr(ev_obj, "start_time", None)
+                    or recap.created_at
+                )
+                day_iso = (
+                    when.date().isoformat()
+                    if hasattr(when, "date")
+                    else (str(when)[:10] if when else "")
+                )
+
+                if sk not in latest_shelf_by_store and recap.id in shelf_by_rid:
+                    latest_shelf_by_store[sk] = (shelf_by_rid[recap.id], day_iso)
+
+                if sk not in inspected_signal_store:
+                    inspected_signal_store.add(sk)
+                    sig = (
+                        normalize_store_signals(recap.store_signals)
+                        if isinstance(recap.store_signals, dict)
+                        else heuristic_extract_store_signals(
+                            "\n".join(text_by_rid.get(recap.id, []))
+                        )
+                    )
+                    stock_b = sig.get("stockout_risk") or {}
+                    if stock_b.get("flagged") and stock_b.get("detail"):
+                        latest_signal_by_store[sk] = (
+                            str(stock_b["detail"]).strip(),
+                            day_iso,
+                        )
+
+            risk_by_store: dict[str, dict] = {}
+            for sk in wanted_skeys:
+                s_ans, s_date = latest_shelf_by_store.get(sk, (None, ""))
+                sig_det, sig_date = latest_signal_by_store.get(sk, ("", ""))
+                risk = classify_latest_store_stock_risk(
+                    shelf_answers=s_ans,
+                    shelf_date=s_date,
+                    stockout_detail=sig_det,
+                    signal_date=sig_date,
+                )
+                if risk is not None:
+                    risk_by_store[sk] = risk
+
+            if not risk_by_store:
+                continue
+
+            headers = store_headers_bulk(tid, places, list(risk_by_store.keys()))
+            for ev in t_events:
+                sk = ev_to_skey.get(ev.id)
+                if not sk or sk not in risk_by_store:
+                    continue
+                risk = risk_by_store[sk]
+                hdr = headers.get(sk) or {}
+                eff_start = getattr(ev, "start_time", None) or getattr(ev, "date", None)
+                hrs_until = (
+                    round(max(0.0, (eff_start - ref_now).total_seconds() / 3600.0), 1)
+                    if eff_start is not None
+                    else 0.0
+                )
+                retailer_name = None
+                if ev.retailer_id and getattr(ev, "retailer", None):
+                    retailer_name = ev.retailer.name
+                elif ev.request_id and getattr(ev, "request", None):
+                    retailer_name = getattr(ev.request, "retailer_name", None)
+                store_label = hdr.get("name") or retailer_name or ev.name or "Retail Store"
+                addr = (hdr.get("address") or getattr(ev, "address", None) or "").strip()
+                city = (
+                    hdr.get("city")
+                    or getattr(getattr(ev, "location", None), "name", None)
+                    or None
+                )
+                state_code = (
+                    hdr.get("state")
+                    or getattr(getattr(ev, "state", None), "code", None)
+                    or ""
+                ).strip().upper() or None
+                dist_name = (
+                    getattr(
+                        getattr(getattr(ev, "request", None), "distributor", None),
+                        "name",
+                        "",
+                    )
+                    or ""
+                ).strip()
+                loc_d = venue_local_date(ev)
+                alerts.append(
+                    UpcomingLowStockShift(
+                        event_uuid=str(ev.uuid),
+                        brand_name=ev.tenant.name if ev.tenant_id and ev.tenant else "",
+                        store_key=sk,
+                        store=store_label,
+                        retailer_name=retailer_name,
+                        address=addr,
+                        city=city,
+                        state=state_code,
+                        start_time=_iso(eff_start),
+                        start_local=_venue_local(ev, eff_start),
+                        local_date=loc_d.isoformat() if loc_d else None,
+                        hours_until_start=hrs_until,
+                        risk_source=risk["risk_source"],
+                        risk_detail=risk["risk_detail"],
+                        last_audit_date=risk["last_audit_date"],
+                        latest_facings=risk["latest_facings"],
+                        distributor_name=dist_name,
+                    )
+                )
+        except Exception:  # noqa: BLE001 — guardrail never blocks live board
+            continue
+
+    alerts.sort(key=lambda a: (a.hours_until_start, a.store.casefold()))
+    return alerts[:20]
 
 
 @strawberry.type
@@ -943,6 +1320,15 @@ class LiveBoardQueries:
                     )
                 )
 
+            low_stock_alerts = compute_upcoming_low_stock_shifts(
+                target_tids,
+                now=now,
+                hours=72,
+                states=states,
+                chains=chains,
+                include_unapproved=False,
+            )
+
             return ClientLiveSummary(
                 date=day_iso,
                 total_today=len(activations),
@@ -952,6 +1338,49 @@ class LiveBoardQueries:
                 states=states_present,
                 activations=activations,
                 photos=photos,
+                low_stock_alerts=low_stock_alerts,
             )
 
         return await sync_to_async(_go, thread_sensitive=True)()
+
+    @strawberry.field(permission_classes=[IsClientOrSparkAdmin])
+    async def upcoming_low_stock_shifts(
+        self,
+        info: strawberry.Info,
+        tenant_id: strawberry.ID | None = None,
+        hours: int = 72,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
+    ) -> list[UpcomingLowStockShift]:
+        """72-hour pre-shift low-stock / out-of-stock guardrail across upcoming demos."""
+        user = info.context.request.user
+        is_admin, allowed = await _accessible_tenants(user)
+        resolved_tid: int | None = None
+        if tenant_id is not None:
+            try:
+                resolved_tid = resolve_id_to_int(tenant_id)
+            except Exception:  # noqa: BLE001
+                return []
+
+        if not is_admin:
+            allowed_set = set(allowed or set())
+            if not allowed_set:
+                return []
+            if resolved_tid is not None and resolved_tid not in allowed_set:
+                return []
+            target_tids: list[int] | None = (
+                [resolved_tid] if resolved_tid is not None else sorted(allowed_set)
+            )
+        else:
+            target_tids = [resolved_tid] if resolved_tid is not None else None
+
+        return await sync_to_async(
+            lambda: compute_upcoming_low_stock_shifts(
+                target_tids,
+                hours=hours,
+                states=states,
+                chains=chains,
+                include_unapproved=bool(is_admin),
+            ),
+            thread_sensitive=True,
+        )()

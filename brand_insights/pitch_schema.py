@@ -76,6 +76,27 @@ class BuyerPitchDeckSummary:
     created_at: str
     created_by_email: str | None
     deck_type: str = "qbr"
+    inquiry_count: int = 0
+    last_inquiry_at: str | None = None
+
+
+@strawberry.type
+class BuyerInquiryItem:
+    uuid: str
+    source_kind: str
+    deck_uuid: str
+    deck_title: str
+    token: str
+    retailer: str
+    market: str
+    buyer_name: str
+    buyer_email: str
+    company: str
+    intent: str
+    intent_label: str
+    stores_count: str
+    note: str
+    created_at: str
 
 
 @strawberry.type
@@ -92,10 +113,16 @@ class BuyerPitchDeckRevokeResult:
     deck: BuyerPitchDeckSummary | None = None
 
 
-def _deck_summary(deck) -> BuyerPitchDeckSummary:
+def _deck_summary(
+    deck,
+    *,
+    inquiry_stats: dict[str, tuple[int, str | None]] | None = None,
+) -> BuyerPitchDeckSummary:
     photos = deck.pinned_photo_ids or []
+    uuid_str = str(deck.uuid)
+    inq_count, last_inq = (inquiry_stats or {}).get(uuid_str, (0, None))
     return BuyerPitchDeckSummary(
-        uuid=str(deck.uuid),
+        uuid=uuid_str,
         token=deck.token,
         title=deck.title,
         subtitle=deck.subtitle or "",
@@ -118,6 +145,8 @@ def _deck_summary(deck) -> BuyerPitchDeckSummary:
             deck.created_by.email if getattr(deck, "created_by", None) else None
         ),
         deck_type=str((deck.snapshot_payload or {}).get("deckType") or "qbr"),
+        inquiry_count=int(inq_count or 0),
+        last_inquiry_at=last_inq,
     )
 
 
@@ -194,10 +223,30 @@ class PitchDeckQueries:
         tenant_id: strawberry.ID | None = None,
     ) -> list[BuyerPitchDeckSummary]:
         def _run():
-            from brand_insights.pitch_decks import list_buyer_pitch_decks
+            from brand_insights.pitch_decks import (
+                inquiry_stats_by_deck_uuid,
+                list_buyer_pitch_decks,
+            )
 
             access = _access_for_info(info, tenant_id=tenant_id)
-            return [_deck_summary(d) for d in list_buyer_pitch_decks(access)]
+            decks = list_buyer_pitch_decks(access)
+            stats = inquiry_stats_by_deck_uuid(access.tenant.id) if decks else {}
+            return [_deck_summary(d, inquiry_stats=stats) for d in decks]
+
+        return await sync_to_async(_run, thread_sensitive=True)()
+
+    @strawberry.field(permission_classes=[StrictIsAuthenticated])
+    async def buyer_inquiries(
+        self,
+        info: strawberry.Info,
+        tenant_id: strawberry.ID | None = None,
+        limit: int = 25,
+    ) -> list[BuyerInquiryItem]:
+        def _run():
+            from brand_insights.pitch_decks import list_buyer_inquiries
+
+            access = _access_for_info(info, tenant_id=tenant_id)
+            return [BuyerInquiryItem(**row) for row in list_buyer_inquiries(access, limit=limit)]
 
         return await sync_to_async(_run, thread_sensitive=True)()
 

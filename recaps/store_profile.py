@@ -173,6 +173,34 @@ class StoreShelfCheckItem:
     out_of_stock_gap: str
     facings: int | None = None
     price: str | None = None
+    photo_url: str | None = None
+
+
+@strawberry.type
+class StoreShelfBeforeAfter:
+    before_photo_url: str
+    after_photo_url: str
+    before_date: str
+    after_date: str
+    first_facings: int | None = None
+    latest_facings: int | None = None
+    facings_delta: int | None = None
+    visit_count: int = 0
+
+
+@strawberry.type
+class StoreFieldSignals:
+    has_signals: bool = False
+    manager_contact: str = ""
+    manager_note: str = ""
+    manager_date: str = ""
+    reorder_detail: str = ""
+    reorder_date: str = ""
+    competitor_brand: str = ""
+    competitor_detail: str = ""
+    competitor_date: str = ""
+    stockout_detail: str = ""
+    stockout_date: str = ""
 
 
 @strawberry.type
@@ -233,8 +261,119 @@ class StoreProfile:
     rebates: StoreRebateSummary | None = None
     benchmark: StoreBenchmark | None = None
     shelf_audit: StoreShelfAuditSummary | None = None
+    shelf_before_after: StoreShelfBeforeAfter | None = None
+    field_signals: StoreFieldSignals | None = None
     pos_halo: StorePosHalo | None = None
     share_token: str = ""
+
+
+def build_store_shelf_before_after(
+    dated_visits: list[dict],
+) -> StoreShelfBeforeAfter | None:
+    """Build earliest-vs-latest shelf photo comparison when >=2 visits have photos."""
+    with_photos = [
+        v
+        for v in dated_visits
+        if v.get("photo_url") and v.get("event_date")
+    ]
+    if len(with_photos) < 2:
+        return None
+    ordered = sorted(
+        with_photos,
+        key=lambda v: (str(v["event_date"]), int(v.get("cid") or 0)),
+    )
+    first = ordered[0]
+    latest = ordered[-1]
+    if first["photo_url"] == latest["photo_url"] and first["event_date"] == latest["event_date"]:
+        return None
+    f_first = first.get("facings")
+    f_latest = latest.get("facings")
+    if f_first is None:
+        f_first = next(
+            (v.get("facings") for v in ordered if v.get("facings") is not None),
+            None,
+        )
+    if f_latest is None:
+        f_latest = next(
+            (v.get("facings") for v in reversed(ordered) if v.get("facings") is not None),
+            None,
+        )
+    delta = (
+        int(f_latest) - int(f_first)
+        if f_first is not None and f_latest is not None
+        else None
+    )
+    return StoreShelfBeforeAfter(
+        before_photo_url=str(first["photo_url"]),
+        after_photo_url=str(latest["photo_url"]),
+        before_date=str(first["event_date"]),
+        after_date=str(latest["event_date"]),
+        first_facings=int(f_first) if f_first is not None else None,
+        latest_facings=int(f_latest) if f_latest is not None else None,
+        facings_delta=delta,
+        visit_count=len(ordered),
+    )
+
+
+def aggregate_store_field_signals(
+    dated_signals: list[tuple[str, dict]],
+) -> StoreFieldSignals | None:
+    """Pick the most recent client-safe field signal across each of the 4 categories."""
+    if not dated_signals:
+        return None
+    mgr_contact = ""
+    mgr_note = ""
+    mgr_date = ""
+    reorder_det = ""
+    reorder_dt = ""
+    comp_brand = ""
+    comp_det = ""
+    comp_dt = ""
+    stock_det = ""
+    stock_dt = ""
+
+    for day_str, sig in dated_signals:
+        if not isinstance(sig, dict) or not sig.get("has_signal"):
+            continue
+        if not mgr_note and not mgr_contact:
+            mc = sig.get("manager_contact") or {}
+            if mc.get("flagged") and (mc.get("contact") or mc.get("detail")):
+                mgr_contact = str(mc.get("contact") or "").strip()
+                mgr_note = str(mc.get("detail") or "").strip()
+                mgr_date = day_str
+        if not reorder_det:
+            ro = sig.get("reorder_opportunity") or {}
+            if ro.get("flagged") and ro.get("detail"):
+                reorder_det = str(ro.get("detail") or "").strip()
+                reorder_dt = day_str
+        if not comp_det:
+            cp = sig.get("competitor_promo") or {}
+            if cp.get("flagged") and cp.get("detail"):
+                comp_brand = str(cp.get("competitor") or "").strip()
+                comp_det = str(cp.get("detail") or "").strip()
+                comp_dt = day_str
+        if not stock_det:
+            sr = sig.get("stockout_risk") or {}
+            if sr.get("flagged") and sr.get("detail"):
+                stock_det = str(sr.get("detail") or "").strip()
+                stock_dt = day_str
+
+    has_any = bool(mgr_contact or mgr_note or reorder_det or comp_det or stock_det)
+    if not has_any:
+        return None
+    return StoreFieldSignals(
+        has_signals=True,
+        manager_contact=mgr_contact,
+        manager_note=mgr_note,
+        manager_date=mgr_date,
+        reorder_detail=reorder_det,
+        reorder_date=reorder_dt,
+        competitor_brand=comp_brand,
+        competitor_detail=comp_det,
+        competitor_date=comp_dt,
+        stockout_detail=stock_det,
+        stockout_date=stock_dt,
+    )
 
 
 @strawberry.type
@@ -883,11 +1022,17 @@ def _build_store_profile_uncached(
     except Exception:  # noqa: BLE001
         benchmark = None
 
-    # Store-level Shelf Audit & MSRP drift history (client-safe, zero staff notes)
+    # Store-level Shelf Audit, Before/After Shelf Photos & Field Signals (client-safe)
     shelf_audit: StoreShelfAuditSummary | None = None
+    shelf_before_after: StoreShelfBeforeAfter | None = None
+    field_signals: StoreFieldSignals | None = None
     if custom_ids:
+        fact_by_cid = {
+            int(f["id"]): f for f in facts if f["kind"] == "custom"
+        }
         try:
             from recaps.models import CustomRecapFile
+            from recaps.photo_gallery import _image_url
             from recaps.shelf_check import (
                 SHELF_CATEGORY_IREGEX,
                 YES,
@@ -904,15 +1049,22 @@ def _build_store_profile_uncached(
             target_msrp_f = float(msrp_dec) if msrp_dec is not None and msrp_dec > 0 else None
 
             by_recap_ans: dict[int, list[dict]] = {}
+            by_recap_photo_url: dict[int, str] = {}
             recap_files = (
                 CustomRecapFile.objects.filter(
                     custom_recap_id__in=custom_ids,
                     file_recap_category__name__iregex=SHELF_CATEGORY_IREGEX,
                 )
+                .exclude(library_tag__status="excluded")
                 .filter(_image_q())
                 .select_related("shelf_reading", "shelf_correction")
+                .order_by("id")
             )
             for rf in recap_files:
+                if rf.custom_recap_id not in by_recap_photo_url:
+                    p_url = _image_url(rf)
+                    if p_url:
+                        by_recap_photo_url[rf.custom_recap_id] = p_url
                 ans = effective_answers(
                     getattr(rf, "shelf_reading", None),
                     getattr(rf, "shelf_correction", None),
@@ -920,10 +1072,27 @@ def _build_store_profile_uncached(
                 if ans is not None:
                     by_recap_ans.setdefault(rf.custom_recap_id, []).append(ans)
 
+            if by_recap_photo_url:
+                dated_photo_visits: list[dict] = []
+                for cid, p_url in by_recap_photo_url.items():
+                    day_val = fact_by_cid.get(cid, {}).get("day")
+                    if not day_val:
+                        continue
+                    ans_list = by_recap_ans.get(cid) or []
+                    c_facings = [
+                        int(a["facings"]) for a in ans_list if a.get("facings") is not None
+                    ]
+                    dated_photo_visits.append(
+                        {
+                            "cid": cid,
+                            "event_date": day_val.isoformat(),
+                            "photo_url": p_url,
+                            "facings": max(c_facings) if c_facings else None,
+                        }
+                    )
+                shelf_before_after = build_store_shelf_before_after(dated_photo_visits)
+
             if by_recap_ans:
-                fact_by_cid = {
-                    int(f["id"]): f for f in facts if f["kind"] == "custom"
-                }
                 checks: list[StoreShelfCheckItem] = []
                 on_shelf_v = 0
                 tag_v = 0
@@ -969,6 +1138,7 @@ def _build_store_profile_uncached(
                             out_of_stock_gap="yes" if has_oos else "no",
                             facings=c_facings[-1] if c_facings else None,
                             price=f"{c_prices[-1]:.2f}" if c_prices else None,
+                            photo_url=by_recap_photo_url.get(cid),
                         )
                     )
 
@@ -996,6 +1166,54 @@ def _build_store_profile_uncached(
                 )
         except Exception:  # noqa: BLE001
             shelf_audit = None
+
+        try:
+            from recaps.models import CustomFieldValue, CustomRecap
+            from recaps.store_signals import (
+                heuristic_extract_store_signals,
+                normalize_store_signals,
+            )
+
+            sig_rows = list(
+                CustomRecap.objects.filter(
+                    id__in=custom_ids, archived_at__isnull=True
+                ).values_list("id", "store_signals")
+            )
+            missing_sig_cids = [cid for cid, raw in sig_rows if raw is None]
+            fallback_text: dict[int, list[str]] = {}
+            if missing_sig_cids:
+                for rid, fname, val in CustomFieldValue.objects.filter(
+                    custom_recap_id__in=missing_sig_cids
+                ).values_list("custom_recap_id", "custom_field__name", "value"):
+                    v = (val or "").strip()
+                    if len(v) >= 8 and not v.startswith("data:image/"):
+                        fallback_text.setdefault(int(rid), []).append(
+                            f"{fname}: {v}" if fname else v
+                        )
+
+            sig_rows.sort(
+                key=lambda item: (
+                    fact_by_cid.get(int(item[0]), {}).get("day") or date.min,
+                    int(item[0]),
+                ),
+                reverse=True,
+            )
+            dated_sigs: list[tuple[str, dict]] = []
+            for cid, raw_sig in sig_rows:
+                day_obj = fact_by_cid.get(int(cid), {}).get("day")
+                day_str = day_obj.isoformat() if isinstance(day_obj, date) else ""
+                sig = (
+                    normalize_store_signals(raw_sig)
+                    if isinstance(raw_sig, dict)
+                    else heuristic_extract_store_signals(
+                        "\n".join(fallback_text.get(int(cid), []))
+                    )
+                )
+                if sig.get("has_signal"):
+                    dated_sigs.append((day_str, sig))
+            field_signals = aggregate_store_field_signals(dated_sigs)
+        except Exception:  # noqa: BLE001
+            field_signals = None
 
     # Store-level live 2–4 week POS halo trajectory
     pos_halo: StorePosHalo | None = None
@@ -1080,6 +1298,8 @@ def _build_store_profile_uncached(
         rebates=rebate_summary,
         benchmark=benchmark,
         shelf_audit=shelf_audit,
+        shelf_before_after=shelf_before_after,
+        field_signals=field_signals,
         pos_halo=pos_halo,
         share_token=share_token,
     )

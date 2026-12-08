@@ -460,6 +460,9 @@ class RoiLeaderboardRow:
     units_per_dollar: str | None
     revenue_per_dollar: str | None
     note: str
+    ntb_consumers: int | None = None
+    ntb_share_pct: float | None = None
+    cost_per_ntb_trier: str | None = None
 
 
 @strawberry.type
@@ -495,6 +498,9 @@ class DemoBudgetPacingAndLeaderboard:
     group_by: str
     sort_by: str
     monthly_trend: list[MonthlyPacingPoint] = strawberry.field(default_factory=list)
+    ntb_consumers: int = 0
+    ntb_share_pct: float | None = None
+    cost_per_ntb_trier: str | None = None
 
 
 @strawberry.type
@@ -643,12 +649,26 @@ def _pacing_payload(
                     else None
                 ),
                 note=r.note,
+                ntb_consumers=r.ntb_consumers,
+                ntb_share_pct=r.ntb_share_pct,
+                cost_per_ntb_trier=(
+                    str(r.cost_per_ntb_trier)
+                    if r.cost_per_ntb_trier is not None
+                    else None
+                ),
             )
             for r in board
         ],
         group_by=gb,
         sort_by=sb,
         monthly_trend=[MonthlyPacingPoint(**pt) for pt in trend],
+        ntb_consumers=pacing.ntb_consumers,
+        ntb_share_pct=pacing.ntb_share_pct,
+        cost_per_ntb_trier=(
+            str(pacing.cost_per_ntb_trier)
+            if pacing.cost_per_ntb_trier is not None
+            else None
+        ),
     )
 
 

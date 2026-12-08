@@ -1,7 +1,8 @@
 from django.conf import settings
 
-from utils.deep_links import with_tenant
+from utils.deep_links import client_frontend_base_url, with_tenant
 from utils.mailer import Envelope, Mailer
+from .exec_services import ExecutiveSummary
 from .services import TenantDigest
 
 
@@ -63,8 +64,6 @@ class AdminDigestMailer(Mailer):
 
 # ─── Executive summary (weekly) ─────────────────────────────────
 
-from .exec_services import ExecutiveSummary
-
 
 class ExecutiveSummaryMailer(Mailer):
     """Weekly top-line stats email for tenant admins.
@@ -87,7 +86,12 @@ class ExecutiveSummaryMailer(Mailer):
         # Off by default: anything a client receives carries no ambassador
         # names. The cron turns it on only for an all-Ignite-staff send.
         self.include_ba_names = include_ba_names
-        self.web_app_base_url = (web_app_base_url or _admin_frontend_url()).rstrip("/")
+        default_base = (
+            _admin_frontend_url()
+            if include_ba_names
+            else client_frontend_base_url()
+        )
+        self.web_app_base_url = (web_app_base_url or default_base).rstrip("/")
 
     def _link(self, path: str) -> str:
         return with_tenant(
@@ -103,6 +107,8 @@ class ExecutiveSummaryMailer(Mailer):
         chip = f"{s.recap_count} recap{'s' if s.recap_count != 1 else ''}"
         if s.consumer_reach:
             chip += f", {s.consumer_reach:,} consumers"
+        if getattr(s, "units_sold", 0):
+            chip += f", {s.units_sold:,} units sold"
         subject = f"Spark · {s.tenant_name} · {chip}"
         return Envelope(
             subject=subject,
@@ -112,8 +118,10 @@ class ExecutiveSummaryMailer(Mailer):
                 "summary": s,
                 "include_ba_names": self.include_ba_names,
                 "web_app_base_url": self.web_app_base_url,
+                "dashboard_url": self._link("/"),
                 "tracker_url": self._link("/requests/list"),
                 "recaps_url": self._link("/recaps/list"),
                 "reports_url": self._link("/reports"),
+                "program_report_url": self._link("/reports"),
             },
         )

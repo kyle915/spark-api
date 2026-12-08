@@ -61,6 +61,24 @@ class TopRow:
 
 
 @dataclass
+class ExecutivePhotoThumbnail:
+    """Clickable approved field photo thumbnail for the weekly email."""
+
+    url: str
+    store: str
+    event_date: str = ""
+
+
+@dataclass
+class ExecutiveFieldLead:
+    """Reorder opportunity or stockout alert captured in field recaps."""
+
+    store: str
+    kind: str  # "Reorder" | "Low stock"
+    detail: str
+
+
+@dataclass
 class ExecutiveSummary:
     """One tenant's weekly rollup. Rendered straight into the
     executive_summary.html template — no further computation in the
@@ -73,19 +91,26 @@ class ExecutiveSummary:
     recap_count: int
     consumer_reach: int
     samples_distributed: int
+    units_sold: int = 0
+    conversion_pct: float | None = None
     top_stores: list[TopRow] = field(default_factory=list)
     top_bas: list[TopRow] = field(default_factory=list)
+    photo_thumbnails: list[ExecutivePhotoThumbnail] = field(default_factory=list)
+    field_leads: list[ExecutiveFieldLead] = field(default_factory=list)
     # Week-over-week deltas. Positive means up vs previous period;
     # None means no comparison available (e.g. tenant is brand new).
     recap_count_delta: int | None = None
     consumer_reach_delta: int | None = None
+    samples_distributed_delta: int | None = None
+    units_sold_delta: int | None = None
+    conversion_pct_delta: float | None = None
 
     @property
     def is_empty(self) -> bool:
         return self.recap_count == 0
 
     # Django templates cannot call a method with an argument, so the
-    # template reads these two properties. Writing
+    # template reads these zero-arg properties. Writing
     # ``summary.delta_chip:"recaps"`` in the template is a
     # TemplateSyntaxError at compile time -- it crashed every send.
     @property
@@ -96,6 +121,21 @@ class ExecutiveSummary:
     def reach_delta_chip(self) -> str | None:
         return self.delta_chip("reach")
 
+    @property
+    def samples_delta_chip(self) -> str | None:
+        return self.delta_chip("samples")
+
+    @property
+    def units_delta_chip(self) -> str | None:
+        return self.delta_chip("units")
+
+    @property
+    def conversion_delta_chip(self) -> str | None:
+        if self.conversion_pct_delta is None:
+            return None
+        arrow = "↑" if self.conversion_pct_delta >= 0 else "↓"
+        return f"{arrow} {abs(self.conversion_pct_delta):.1f} pp vs prior week"
+
     def delta_chip(self, kind: str) -> str | None:
         """Human-readable chip text like '↑ 12% vs last week' or
         '↓ 3' for the email template to render alongside each
@@ -105,6 +145,10 @@ class ExecutiveSummary:
             cur, delta = self.recap_count, self.recap_count_delta
         elif kind == "reach":
             cur, delta = self.consumer_reach, self.consumer_reach_delta
+        elif kind == "samples":
+            cur, delta = self.samples_distributed, self.samples_distributed_delta
+        elif kind == "units":
+            cur, delta = self.units_sold, self.units_sold_delta
         else:
             return None
         if delta is None:
@@ -112,7 +156,7 @@ class ExecutiveSummary:
         prev = cur - delta
         if prev <= 0:
             if delta > 0:
-                return f"new this week"
+                return "new this week"
             return None
         pct = round((delta / prev) * 100)
         arrow = "↑" if delta >= 0 else "↓"
@@ -142,8 +186,10 @@ def _ranked(
     """
     triples = [t for t in rows if t[0]]  # drop unlabeled rows
     triples.sort(key=lambda t: (-t[1], t[0].lower()))
-    return [TopRow(label=l, primary_metric=p, secondary_metric=s)
-            for (l, p, s) in triples[:top_n]]
+    return [
+        TopRow(label=lbl, primary_metric=p, secondary_metric=s)
+        for (lbl, p, s) in triples[:top_n]
+    ]
 
 
 def _legacy_recaps(tenant: Tenant, start: datetime, end: datetime):
@@ -175,14 +221,20 @@ def _custom_recaps(tenant: Tenant, start: datetime, end: datetime):
     )
 
 
-def _custom_reach_by_recap(recap_ids: list[int]) -> dict[int, int]:
-    """Consumers sampled per custom recap, via the shared matcher."""
+def _custom_metrics_by_recap(
+    recap_ids: list[int],
+) -> tuple[dict[int, int], dict[int, int]]:
+    """(consumers_sampled_by_recap, units_sold_by_recap) via shared matchers."""
+    if not recap_ids:
+        return {}, {}
     # Local import: recaps.types pulls in the GraphQL layer.
-    from recaps.types import _consumers_sampled_from_fields
+    from recaps import metric_mapping
+    from recaps.types import (
+        _consumers_sampled_from_fields,
+        _sold_units_from_fields,
+    )
 
     by_recap: dict[int, list[tuple[str | None, str | None]]] = {}
-    from recaps import metric_mapping
-
     rows = list(
         CustomFieldValue.objects.filter(custom_recap_id__in=recap_ids)
         .order_by("custom_field__order", "custom_field_id", "id")
@@ -194,16 +246,177 @@ def _custom_reach_by_recap(recap_ids: list[int]) -> dict[int, int]:
         by_recap.setdefault(recap_id, []).append(
             (metric_mapping.tag_name(name, field_id, confirmed), value)
         )
-    out: dict[int, int] = {}
+    reach_out: dict[int, int] = {}
+    units_out: dict[int, int] = {}
     for recap_id, pairs in by_recap.items():
         reach = _consumers_sampled_from_fields(pairs)
         if reach is not None:
-            out[recap_id] = int(reach)
-    return out
+            reach_out[recap_id] = int(reach)
+        sold = _sold_units_from_fields(pairs)
+        if sold is not None:
+            units_out[recap_id] = max(0, int(sold))
+    return reach_out, units_out
+
+
+def _custom_reach_by_recap(recap_ids: list[int]) -> dict[int, int]:
+    """Consumers sampled per custom recap, via the shared matcher."""
+    reach_out, _units_out = _custom_metrics_by_recap(recap_ids)
+    return reach_out
 
 
 def _ba_label(first: str | None, last: str | None, email: str | None) -> str:
     return " ".join(filter(None, [first, last])).strip() or email or "(unassigned)"
+
+
+def _durable_email_photo_url(recap_file) -> str | None:
+    """Durable image URL so private-media tokens never expire in email inboxes."""
+    from recaps.heic_conversion import display_blob_name, is_heic_blob
+    from recaps.types import _is_image_url
+    from utils.gcs import extract_blob_name_from_url
+    from utils.private_media import media_url
+
+    field_file = getattr(recap_file, "url", None)
+    blob = getattr(field_file, "name", None) or (str(field_file) if field_file else "")
+    blob_name = extract_blob_name_from_url(blob)
+    if not blob_name:
+        return None
+    target_blob = display_blob_name(blob_name) if is_heic_blob(blob_name) else blob_name
+    url = media_url(target_blob, durable=True)
+    return url if _is_image_url(url) else None
+
+
+def _weekly_photo_thumbnails(
+    tenant: Tenant, start: datetime, end: datetime, *, limit: int = 3
+) -> list[ExecutivePhotoThumbnail]:
+    """Up to ``limit`` approved, non-paperwork field photos from the window."""
+    try:
+        from django.db.models import Q
+        from recaps.models import CustomRecapFile
+        from recaps.photo_gallery import _IMAGE_SUFFIXES
+        from recaps.tenant_overview import _approved_only
+        from recaps.types import _PAPERWORK_CATEGORY_RE
+
+        qs = CustomRecapFile.objects.filter(
+            custom_recap__event__tenant=tenant,
+            custom_recap__created_at__gte=start,
+            custom_recap__created_at__lt=end,
+            custom_recap__archived_at__isnull=True,
+            custom_recap__exclude_from_aggregates=False,
+        ).exclude(custom_recap__event__request__deleted_at__isnull=False)
+        qs = _approved_only(qs, "custom_recap__")
+        img_q = Q()
+        for suffix in _IMAGE_SUFFIXES:
+            img_q |= Q(url__iendswith=suffix)
+        qs = (
+            qs.filter(img_q)
+            .exclude(library_tag__status="excluded")
+            .exclude(file_recap_category__name__iregex=_PAPERWORK_CATEGORY_RE.pattern)
+            .exclude(receipt_reading__status="read")
+            .exclude(photo_score__kind__in=["receipt", "screenshot"])
+            .select_related(
+                "custom_recap",
+                "custom_recap__event",
+                "custom_recap__event__retailer",
+                "custom_recap__retailer",
+            )
+            .order_by("-custom_recap__created_at", "-id")[:24]
+        )
+        thumbs: list[ExecutivePhotoThumbnail] = []
+        seen_urls: set[str] = set()
+        for rf in qs:
+            url = _durable_email_photo_url(rf)
+            if not url or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            recap = rf.custom_recap
+            ev = getattr(recap, "event", None)
+            store = (
+                getattr(getattr(ev, "retailer", None), "name", None)
+                or getattr(getattr(recap, "retailer", None), "name", None)
+                or getattr(ev, "name", None)
+                or recap.name
+                or "Field Store"
+            )
+            when = getattr(ev, "date", None) or getattr(ev, "start_time", None) or recap.created_at
+            ev_date = when.strftime("%b %d") if hasattr(when, "strftime") else ""
+            thumbs.append(
+                ExecutivePhotoThumbnail(url=url, store=str(store).strip(), event_date=ev_date)
+            )
+            if len(thumbs) >= limit:
+                break
+        return thumbs
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _weekly_field_leads(
+    tenant: Tenant, start: datetime, end: datetime, *, limit: int = 5
+) -> list[ExecutiveFieldLead]:
+    """Approved Reorder / Low-stock store signals captured during the window."""
+    try:
+        from recaps.store_signals import (
+            heuristic_extract_store_signals,
+            normalize_store_signals,
+        )
+        from recaps.tenant_overview import _approved_only
+
+        qs = _approved_only(_custom_recaps(tenant, start, end), "").select_related(
+            "event",
+            "event__retailer",
+            "retailer",
+        ).order_by("-created_at", "-id")[:120]
+        recaps = list(qs)
+        if not recaps:
+            return []
+
+        missing_ids = [r.id for r in recaps if r.store_signals is None]
+        text_by_id: dict[int, list[str]] = {}
+        if missing_ids:
+            for rid, fname, val in CustomFieldValue.objects.filter(
+                custom_recap_id__in=missing_ids
+            ).values_list("custom_recap_id", "custom_field__name", "value"):
+                v = (val or "").strip()
+                if len(v) >= 10 and not v.startswith("data:image/"):
+                    text_by_id.setdefault(int(rid), []).append(
+                        f"{fname}: {v}" if fname else v
+                    )
+
+        leads: list[ExecutiveFieldLead] = []
+        seen_pairs: set[tuple[str, str]] = set()
+        for recap in recaps:
+            sig = (
+                normalize_store_signals(recap.store_signals)
+                if isinstance(recap.store_signals, dict)
+                else heuristic_extract_store_signals("\n".join(text_by_id.get(recap.id, [])))
+            )
+            if not sig.get("has_signal"):
+                continue
+            ev = getattr(recap, "event", None)
+            store = (
+                getattr(getattr(ev, "retailer", None), "name", None)
+                or getattr(getattr(recap, "retailer", None), "name", None)
+                or getattr(ev, "name", None)
+                or "Store"
+            ).strip()
+            for key, label in (
+                ("reorder_opportunity", "Reorder"),
+                ("stockout_risk", "Low stock"),
+            ):
+                bucket = sig.get(key) or {}
+                detail = str(bucket.get("detail") or "").strip()
+                if bucket.get("flagged") and detail:
+                    dedupe = (store.casefold(), label)
+                    if dedupe in seen_pairs:
+                        continue
+                    seen_pairs.add(dedupe)
+                    leads.append(
+                        ExecutiveFieldLead(store=store, kind=label, detail=detail)
+                    )
+                    if len(leads) >= limit:
+                        return leads
+        return leads
+    except Exception:  # noqa: BLE001
+        return []
 
 
 @dataclass
@@ -211,6 +424,7 @@ class _WindowStats:
     recap_count: int = 0
     consumer_reach: int = 0
     samples_distributed: int = 0
+    units_sold: int = 0
     # store name -> [reach, samplings]
     stores: dict[str, list[int]] = field(default_factory=dict)
     # ambassador id -> [label, recaps filed]
@@ -241,6 +455,9 @@ def _window_stats(tenant: Tenant, start: datetime, end: datetime) -> _WindowStat
     )
     stats.samples_distributed += int(
         legacy.aggregate(total=Sum("product_samples__quantity"))["total"] or 0
+    )
+    stats.units_sold += max(
+        0, int(legacy.aggregate(total=Sum("products_sold"))["total"] or 0)
     )
     for row in legacy.values("event__retailer__name").annotate(
         reach=Sum("consumer_engagements__total_consumer"),
@@ -275,9 +492,10 @@ def _window_stats(tenant: Tenant, start: datetime, end: datetime) -> _WindowStat
     )
     if custom_rows:
         custom_ids = [row[0] for row in custom_rows]
-        reach_by_recap = _custom_reach_by_recap(custom_ids)
+        reach_by_recap, units_by_recap = _custom_metrics_by_recap(custom_ids)
         stats.recap_count += len(custom_rows)
         stats.consumer_reach += sum(reach_by_recap.values())
+        stats.units_sold += sum(units_by_recap.values())
         stats.samples_distributed += int(
             CustomRecapProductSample.objects.filter(
                 custom_recap_id__in=custom_ids
@@ -327,6 +545,20 @@ def build_executive_summary(
         top_n=3,
     )
 
+    conv_cur = (
+        round((stats.units_sold / stats.consumer_reach) * 100.0, 1)
+        if stats.consumer_reach > 0 and stats.units_sold > 0
+        else None
+    )
+    conv_prev = (
+        round((prev.units_sold / prev.consumer_reach) * 100.0, 1)
+        if prev.consumer_reach > 0 and prev.units_sold > 0
+        else None
+    )
+
+    photo_thumbnails = _weekly_photo_thumbnails(tenant, start, end, limit=3)
+    field_leads = _weekly_field_leads(tenant, start, end, limit=5)
+
     # Week-over-week deltas. Skip if the prior window is empty —
     # "↑ ∞%" is not a useful chip.
     return ExecutiveSummary(
@@ -336,14 +568,31 @@ def build_executive_summary(
         recap_count=stats.recap_count,
         consumer_reach=stats.consumer_reach,
         samples_distributed=stats.samples_distributed,
+        units_sold=stats.units_sold,
+        conversion_pct=conv_cur,
         top_stores=top_stores,
         top_bas=top_bas,
+        photo_thumbnails=photo_thumbnails,
+        field_leads=field_leads,
         recap_count_delta=(
             (stats.recap_count - prev.recap_count) if prev.recap_count > 0 else None
         ),
         consumer_reach_delta=(
             (stats.consumer_reach - prev.consumer_reach)
             if prev.consumer_reach > 0
+            else None
+        ),
+        samples_distributed_delta=(
+            (stats.samples_distributed - prev.samples_distributed)
+            if prev.samples_distributed > 0
+            else None
+        ),
+        units_sold_delta=(
+            (stats.units_sold - prev.units_sold) if prev.units_sold > 0 else None
+        ),
+        conversion_pct_delta=(
+            round(conv_cur - conv_prev, 1)
+            if conv_cur is not None and conv_prev is not None
             else None
         ),
     )

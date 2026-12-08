@@ -301,13 +301,29 @@ def public_pitch_inquiry_view(request: HttpRequest, token: str) -> JsonResponse:
         recipients.extend(str(e) for e in extra if e)
 
     brand_name = getattr(tenant, "name", None) or deck.title or "Spark Brand"
+    persisted = False
+    if tenant is not None:
+        try:
+            from brand_insights.pitch_decks import record_public_buyer_inquiry
+
+            record_public_buyer_inquiry(
+                tenant=tenant,
+                source_kind="pitch",
+                token=token,
+                deck=deck,
+                **parsed,
+            )
+            persisted = True
+        except Exception:  # noqa: BLE001
+            logger.exception("buyer inquiry audit persist failed deck=%s", deck.pk)
+
     sent = send_public_buyer_inquiry(
         brand_name=brand_name,
         source_label=f"Buyer Pitch Deck: {deck.title}",
         recipients=recipients,
         **parsed,
     )
-    if not sent:
+    if not sent and not persisted:
         return _json_error(
             "send_failed",
             "We couldn't send your inquiry right now. Please try again in a moment.",

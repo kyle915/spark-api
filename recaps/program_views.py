@@ -137,13 +137,28 @@ def public_program_inquiry_view(request: HttpRequest, token: str) -> JsonRespons
     if isinstance(extra, (list, tuple)):
         recipients.extend(str(e) for e in extra if e)
 
+    persisted = False
+    try:
+        from brand_insights.pitch_decks import record_public_buyer_inquiry
+
+        record_public_buyer_inquiry(
+            tenant=tenant,
+            source_kind="program",
+            token=token,
+            deck=None,
+            **parsed,
+        )
+        persisted = True
+    except Exception:  # noqa: BLE001
+        logger.exception("program buyer inquiry audit persist failed tenant=%s", tenant.id)
+
     sent = send_public_buyer_inquiry(
         brand_name=tenant.name or "Spark Brand",
         source_label=f"Live Program Summary: {tenant.name}",
         recipients=recipients,
         **parsed,
     )
-    if not sent:
+    if not sent and not persisted:
         return JsonResponse(
             {
                 "error": "send_failed",
