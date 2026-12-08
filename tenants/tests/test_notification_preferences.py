@@ -171,6 +171,7 @@ class TestNotificationPreferences(BaseGraphQLTestCase):
         assert [i["category"] for i in items] == [
             "request_updates",
             "approved_recaps",
+            "low_stock_alerts",
             "digests",
         ]
         assert all(i["emailEnabled"] for i in items)
@@ -188,6 +189,7 @@ class TestNotificationPreferences(BaseGraphQLTestCase):
         assert [i["category"] for i in forced.data["myNotificationPreferences"]] == [
             "request_updates",
             "approved_recaps",
+            "low_stock_alerts",
             "digests",
         ]
 
@@ -249,6 +251,7 @@ class TestNotificationPreferences(BaseGraphQLTestCase):
         assert [i["category"] for i in items] == [c.key for c in STAFF_CATEGORIES]
         assert [i["category"] for i in items] == [
             "request_updates",
+            "low_stock_alerts",
             "recap_review",
             "digests",
             "mentions",
@@ -277,6 +280,7 @@ class TestNotificationPreferences(BaseGraphQLTestCase):
         assert [i["category"] for i in preview.data["myNotificationPreferences"]] == [
             "request_updates",
             "approved_recaps",
+            "low_stock_alerts",
             "digests",
         ]
 
