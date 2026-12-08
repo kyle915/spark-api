@@ -356,19 +356,30 @@ def trigger_noshow_cascade_for_event(
         for ba in Ambassador.objects.filter(id__in=ba_ids).select_related("user")
     }
 
-    backup_snapshots = [
-        {
-            "baId": m["ba_id"],
-            "baUuid": m["ba_uuid"],
-            "name": m["name"],
-            "score": m["score"],
-            "reasons": m["reasons"],
-            "summaryReason": m["summary_reason"],
-            "email": m["email"] or "",
-            "phone": m["phone"] or "",
-        }
-        for m in matches
-    ]
+    from staffing.rescue import mint_rescue_token, rescue_claim_url
+
+    assert reserved is not None
+    backup_snapshots = []
+    for m in matches:
+        ba_num_id = int(m.get("ba_numeric_id") or 0)
+        claim_url = (
+            rescue_claim_url(mint_rescue_token(reserved.id, ba_num_id))
+            if ba_num_id > 0
+            else ""
+        )
+        backup_snapshots.append(
+            {
+                "baId": m["ba_id"],
+                "baUuid": m["ba_uuid"],
+                "name": m["name"],
+                "score": m["score"],
+                "reasons": m["reasons"],
+                "summaryReason": m["summary_reason"],
+                "email": m["email"] or "",
+                "phone": m["phone"] or "",
+                "rescueUrl": claim_url,
+            }
+        )
 
     brand_name = getattr(getattr(event, "tenant", None), "name", "Spark")
     venue = (getattr(event, "name", "") or "Upcoming shift").strip()
@@ -377,11 +388,17 @@ def trigger_noshow_cascade_for_event(
     )
 
     delivery_audit: list[dict[str, Any]] = []
-    for ba in matches:
+    for ba, snap in zip(matches, backup_snapshots, strict=False):
         amb = ambassadors_by_id.get(int(ba.get("ba_numeric_id") or 0))
+        claim_url = snap.get("rescueUrl") or ""
         sms_text = (
             f"Spark Backup Alert: {brand_name} needs backup coverage at {venue}. "
-            f"Match: {ba['summary_reason']}. Reply or open Spark if you can cover."
+            f"Match: {ba['summary_reason']}. "
+            + (
+                f"Tap to claim in 1 click: {claim_url}"
+                if claim_url
+                else "Reply or open Spark if you can cover."
+            )
         )
         delivery_audit.append(
             _send_sms_fail_open(
@@ -404,6 +421,11 @@ def trigger_noshow_cascade_for_event(
                         f"A shift at {venue} ({brand_name}) needs immediate backup coverage "
                         f"({reason_label}).\n"
                         f"Why you were selected: {ba['summary_reason']}.\n"
+                        + (
+                            f"\nClaim this shift in 1 tap: {claim_url}\n"
+                            if claim_url
+                            else ""
+                        )
                     ),
                     role="backup_ba",
                     now_iso=now_iso,

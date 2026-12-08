@@ -85,6 +85,7 @@ EXPECTED_MAX_HOURS: dict[str, float] = {
     "generate-brand-insights": 30,
     "generate-weekly-client-summaries": 30,
     "geocode-account-map": 30,
+    "inventory-ops-alerts": 30,
     "link-walkin-recaps-to-requests": 30,
     "reconcile-tracker-rows": 30,
     "send-admin-digest": 30,

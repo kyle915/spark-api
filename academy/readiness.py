@@ -287,6 +287,7 @@ def cert_status_for_ba(
         "missingCredentials": missing_creds,
         "certified": certified,
         "needsRecert": needs_recert,
+        "certificationId": str(latest_cert.id) if latest_cert else None,
         "status": (
             "certified"
             if certified

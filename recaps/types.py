@@ -1531,6 +1531,7 @@ class BulkRecapsResponse:
     message: str
     client_mutation_id: strawberry.ID | None = None
     updated_count: int = 0
+    skipped_count: int = 0
 
 
 @strawberry.type

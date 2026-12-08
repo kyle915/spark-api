@@ -61,6 +61,15 @@ class CreateSupportTicketInput(SparkGraphQLInput):
     category: str | None = None
 
 
+@strawberry.input
+class UpdateSupportTicketStatusInput(SparkGraphQLInput):
+    """Admin-only triage action on a captured support ticket (zero migrations)."""
+
+    ticket_id: strawberry.ID
+    status: str
+    reply_message: str | None = None
+
+
 @strawberry.type
 class CreateSupportTicketResponse:
     success: bool
@@ -187,6 +196,49 @@ class SupportTicketQueries:
         except Exception:  # noqa: BLE001
             return []
 
+    @strawberry.field(permission_classes=[StrictIsAuthenticated])
+    async def support_tickets_queue(
+        self,
+        info: strawberry.Info,
+        status: str | None = None,
+        category: str | None = None,
+        tenant_id: strawberry.ID | None = None,
+        limit: int = 100,
+    ) -> list[SupportTicketType]:
+        """Ignite staff cross-tenant support ticket triage queue (newest first)."""
+        user = getattr(getattr(info.context, "request", None), "user", None)
+        if user is None or not getattr(user, "is_authenticated", False):
+            return []
+        role_slug, is_staff, is_super, email = await resolve_request_user_access(user)
+        if not _is_admin_access(role_slug, is_staff, is_super, email):
+            return []
+
+        cap = max(1, min(int(limit or 100), 250))
+        resolved_tid: int | None = None
+        if tenant_id is not None:
+            try:
+                resolved_tid = resolve_id_to_int(tenant_id)
+            except Exception:  # noqa: BLE001
+                return []
+
+        @sync_to_async
+        def _load() -> list[SupportTicket]:
+            qs = SupportTicket.objects.select_related("tenant", "created_by").order_by(
+                "-created_at"
+            )
+            if status and status.strip().lower() not in ("all", ""):
+                qs = qs.filter(status=status.strip().lower())
+            if category and category.strip().lower() not in ("all", ""):
+                qs = qs.filter(category=category.strip().lower())
+            if resolved_tid is not None:
+                qs = qs.filter(tenant_id=resolved_tid)
+            return list(qs[:cap])
+
+        try:
+            return await _load()
+        except Exception:  # noqa: BLE001
+            return []
+
 
 @strawberry.type
 class SupportTicketMutations:
@@ -291,6 +343,126 @@ class SupportTicketMutations:
         return CreateSupportTicketResponse(
             success=True,
             message="Your support request has been submitted.",
+            ticket=ticket,
+            client_mutation_id=input.client_mutation_id,
+        )
+
+    @strawberry.mutation(permission_classes=[StrictIsAuthenticated])
+    async def update_support_ticket_status(
+        self,
+        info: strawberry.Info,
+        input: UpdateSupportTicketStatusInput,
+    ) -> CreateSupportTicketResponse:
+        """Admin-only triage mutation: change ticket status and optionally email a reply."""
+        user = getattr(getattr(info.context, "request", None), "user", None)
+        if user is None or not getattr(user, "is_authenticated", False):
+            return CreateSupportTicketResponse(
+                success=False,
+                message="Authentication required.",
+                client_mutation_id=input.client_mutation_id,
+            )
+        role_slug, is_staff, is_super, email = await resolve_request_user_access(user)
+        if not _is_admin_access(role_slug, is_staff, is_super, email):
+            return CreateSupportTicketResponse(
+                success=False,
+                message="Only Ignite staff can update support tickets.",
+                client_mutation_id=input.client_mutation_id,
+            )
+
+        clean_status = (input.status or "").strip().lower()
+        allowed_statuses = {"open", "in_progress", "resolved", "closed"}
+        if clean_status not in allowed_statuses:
+            return CreateSupportTicketResponse(
+                success=False,
+                message="Status must be open, in_progress, resolved, or closed.",
+                client_mutation_id=input.client_mutation_id,
+            )
+
+        try:
+            ticket_pk = resolve_id_to_int(input.ticket_id)
+        except Exception:  # noqa: BLE001
+            return CreateSupportTicketResponse(
+                success=False,
+                message="Support ticket not found.",
+                client_mutation_id=input.client_mutation_id,
+            )
+
+        reply_clean = (input.reply_message or "").strip()
+
+        def _update():
+            ticket = (
+                SupportTicket.objects.select_related("tenant", "created_by")
+                .filter(id=ticket_pk)
+                .first()
+            )
+            if ticket is None:
+                return None, False
+            ticket.status = clean_status
+            ticket.save(update_fields=["status", "updated_at"])
+
+            replied = False
+            submitter = getattr(ticket, "created_by", None)
+            to_email = (getattr(submitter, "email", "") or "").strip()
+            if reply_clean and to_email:
+                try:
+                    from utils.mailer import (
+                        Envelope,
+                        Mailer,
+                        is_placeholder_recipient_email,
+                    )
+                    from utils.outbound import block_if_suppressed
+
+                    if not is_placeholder_recipient_email(
+                        to_email
+                    ) and not block_if_suppressed(
+                        "email", to_email, context="support_ticket_reply"
+                    ):
+                        brand = (
+                            getattr(getattr(ticket, "tenant", None), "name", "")
+                            or "Spark"
+                        )
+                        staff_name = (
+                            (user.get_full_name() or "").strip()
+                            if hasattr(user, "get_full_name")
+                            else ""
+                        ) or "Ignite Support"
+                        Mailer().send_now(
+                            Envelope(
+                                to_emails=[to_email],
+                                subject=f"Re: [Spark Support] {ticket.subject}",
+                                text_body=(
+                                    f"Hi,\n\n"
+                                    f"{reply_clean}\n\n"
+                                    f"— {staff_name} ({brand} Support)\n"
+                                    f"Ticket status: {clean_status.replace('_', ' ').title()}\n"
+                                ),
+                                template="tenants.support_ticket_reply",
+                            )
+                        )
+                        replied = True
+                except Exception:  # noqa: BLE001
+                    logger.warning(
+                        "support ticket reply email failed ticket=%s",
+                        ticket.id,
+                        exc_info=True,
+                    )
+            return ticket, replied
+
+        ticket, replied = await sync_to_async(_update, thread_sensitive=True)()
+        if ticket is None:
+            return CreateSupportTicketResponse(
+                success=False,
+                message="Support ticket not found.",
+                client_mutation_id=input.client_mutation_id,
+            )
+        msg = (
+            f"Ticket marked {clean_status.replace('_', ' ')} and reply emailed."
+            if replied
+            else f"Ticket marked {clean_status.replace('_', ' ')}."
+        )
+        return CreateSupportTicketResponse(
+            success=True,
+            message=msg,
             ticket=ticket,
             client_mutation_id=input.client_mutation_id,
         )

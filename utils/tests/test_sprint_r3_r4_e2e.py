@@ -75,6 +75,7 @@ EXPECTED_SCHEDULED_CRON_SLUGS = frozenset({
     "generate-brand-insights",
     "generate-weekly-client-summaries",
     "geocode-account-map",
+    "inventory-ops-alerts",
     "link-walkin-recaps-to-requests",
     "prebuild-feedback-themes",
     "process-pos-feed-drops",
@@ -767,12 +768,12 @@ class TestCloudSchedulerSyncScript(SimpleTestCase):
             self.assertIn(
                 "Cloud Scheduler sync [DRY-RUN] project=spark-479222 location=us-central1 "
                 "base_url=https://spark-api-new-490085168610.us-central1.run.app "
-                "jobs=45 existing=0",
+                "jobs=46 existing=0",
                 out,
             )
-            self.assertIn("Summary [DRY-RUN]: total=45 create=45 update=0", out)
+            self.assertIn("Summary [DRY-RUN]: total=46 create=46 update=0", out)
             create_lines = [ln for ln in out.splitlines() if ln.startswith("[CREATE] ")]
-            self.assertEqual(len(create_lines), 45)
+            self.assertEqual(len(create_lines), 46)
 
             self.assertIn("monthly-client-drafts", out)
             self.assertIn("period=month&dry_run=false", out)

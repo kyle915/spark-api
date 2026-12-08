@@ -1,0 +1,56 @@
+name: Inventory ops alerts
+
+# Fires `/internal/cron/inventory-ops-alerts` on Cloud Run once a day (16:00 UTC).
+# Sends overdue Demo Kit return reminders (email + SMS) to BAs and proactive
+# low-runway sample stock alerts (<= 2 weeks of supply ahead of upcoming waves).
+
+on:
+  schedule:
+    - cron: "0 16 * * *"
+  workflow_dispatch:
+    inputs:
+      days_ahead:
+        description: "Include kits due within N days (0 = overdue/due today only)"
+        required: false
+        default: "0"
+      max_weeks:
+        description: "Alert when projected runway <= N weeks"
+        required: false
+        default: "2.0"
+      dry_run:
+        description: "Log counts without sending emails/SMS (manual runs default to dry run)"
+        required: false
+        default: "true"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+jobs:
+  fire-inventory-ops-alerts:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fire inventory ops alerts cron endpoint
+        env:
+          CRON_URL: https://spark-api-new-490085168610.us-central1.run.app/internal/cron/inventory-ops-alerts
+          CRON_SECRET: ${{ secrets.INTERNAL_CRON_SECRET }}
+          DAYS_AHEAD: ${{ github.event.inputs.days_ahead || '0' }}
+          MAX_WEEKS: ${{ github.event.inputs.max_weeks || '2.0' }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CRON_SECRET" ]; then
+            echo "::error::INTERNAL_CRON_SECRET is not set in repo secrets."
+            exit 1
+          fi
+
+          QS="dry_run=$DRY_RUN&days_ahead=$DAYS_AHEAD&max_weeks=$MAX_WEEKS"
+          STATUS=$(curl -sS -o /tmp/cron-response.json -w '%{http_code}' \
+            -X POST "$CRON_URL?$QS" \
+            -H "X-Cron-Secret: $CRON_SECRET")
+          echo "HTTP $STATUS"
+          cat /tmp/cron-response.json
+          if [ "$STATUS" != "200" ]; then
+            echo "::error::Cron endpoint returned $STATUS — see body above."
+            exit 1
+          fi

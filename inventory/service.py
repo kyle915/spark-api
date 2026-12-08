@@ -421,6 +421,22 @@ def record_stock_movement(
 
     if item.is_low_stock and (not was_low or delta < 0):
         _send_low_stock_alert(item)
+    elif delta < 0:
+        # Proactive runway check: alert even before hitting static threshold if
+        # scheduled waves will exhaust remaining stock within 2 weeks.
+        try:
+            runway_map = compute_stock_runway(tenant, [item])
+            r_info = runway_map.get(item.id)
+            wks = r_info.get("estimated_weeks_of_supply") if r_info else None
+            if (
+                r_info
+                and r_info.get("upcoming_demos_in_market", 0) > 0
+                and wks is not None
+                and float(wks) <= 2.0
+            ):
+                _send_low_stock_alert(item)
+        except Exception:  # noqa: BLE001
+            pass
     return item, movement
 
 
@@ -902,3 +918,166 @@ def build_inventory_workspace(tenant: Tenant) -> dict[str, Any]:
         "active_ba_kits": active_ba_kits,
         "return_pending_kits": return_pending_kits,
     }
+
+
+def decrement_stock_for_case_drop(req) -> int:
+    """Idempotently decrement market sample stock when a store confirms a Case Drop QR.
+
+    Uses `reference_key = f"case_drop:{req.id}:stock:{item.id}"` so duplicate
+    confirmations never double-decrement. Returns the count of stock items updated.
+    """
+    try:
+        tenant = getattr(req, "tenant", None)
+        if tenant is None:
+            return 0
+        items = list(
+            StorageStockItem.objects.filter(tenant=tenant).select_related("product")
+        )
+        if not items:
+            return 0
+
+        # Determine requested cases (default 1 when confirmed without explicit count).
+        cases_qty = 1
+        raw_cases = getattr(req, "cases_to_be_shipped", None)
+        if raw_cases is not None and str(raw_cases).strip():
+            try:
+                from events.activation_plans import _parse_int_cases
+
+                parsed = _parse_int_cases(raw_cases)
+                if parsed and parsed > 0:
+                    cases_qty = int(parsed)
+            except Exception:  # noqa: BLE001
+                try:
+                    cases_qty = max(1, int(str(raw_cases).strip().split()[0]))
+                except Exception:  # noqa: BLE001
+                    cases_qty = 1
+
+        # Narrow by market / state if matching rows exist.
+        loc = getattr(req, "location", None)
+        state = getattr(req, "state", None)
+        hints = [
+            (getattr(loc, "name", "") or "").strip().lower(),
+            (getattr(state, "code", "") or "").strip().lower(),
+            (getattr(state, "name", "") or "").strip().lower(),
+            (getattr(req, "address", "") or "").strip().lower(),
+        ]
+        hints = [h for h in hints if h]
+
+        matched_market = [
+            it
+            for it in items
+            if it.market
+            and any(it.market.strip().lower() in h or h in it.market.strip().lower() for h in hints)
+        ]
+        candidates = matched_market or (items if len(items) == 1 else [])
+        if not candidates:
+            return 0
+
+        req_prod_ids = set(
+            req.request_product.values_list("id", flat=True)
+            if hasattr(req, "request_product")
+            else []
+        )
+        if req_prod_ids:
+            prod_matched = [it for it in candidates if it.product_id in req_prod_ids]
+            if prod_matched:
+                candidates = prod_matched
+
+        store_label = (
+            (req.retailer.name if getattr(req, "retailer_id", None) and req.retailer else "")
+            or getattr(req, "retailer_name", "")
+            or getattr(req, "name", "")
+            or "store"
+        )
+        decremented = 0
+        for item in candidates:
+            delta = (
+                -cases_qty
+                if item.unit_type == StorageStockItem.UNIT_CASES
+                else -(cases_qty * max(1, int(item.units_per_case or 12)))
+            )
+            ref_key = f"case_drop:{req.id}:stock:{item.id}"
+            try:
+                _, mov = record_stock_movement(
+                    tenant=tenant,
+                    stock_item_uuid=str(item.uuid),
+                    movement_type=InventoryMovement.TYPE_CASE_DROP,
+                    quantity_delta=delta,
+                    reference_key=ref_key,
+                    note=f"Auto-decremented from Case Drop delivery at {store_label} ({cases_qty} case{'s' if cases_qty != 1 else ''})",
+                )
+                if mov.quantity_delta < 0:
+                    decremented += 1
+            except IntegrityError:
+                continue
+        return decremented
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "case drop stock decrement skipped request=%s",
+            getattr(req, "id", None),
+            exc_info=True,
+        )
+        return 0
+
+
+def send_overdue_kit_return_reminders(
+    *, days_ahead: int = 0, dry_run: bool = False
+) -> dict[str, int]:
+    """Notify BAs holding demo kits whose `return_due_at` is past due (or due within `days_ahead`)."""
+    today = timezone.localdate()
+    cutoff = today + timedelta(days=max(0, int(days_ahead)))
+    kits = list(
+        DemoKitCustody.objects.select_related("tenant", "ambassador", "ambassador__user")
+        .filter(
+            status__in=DemoKitCustody.ACTIVE_BA_HOLD_STATUSES,
+            return_due_at__isnull=False,
+            return_due_at__lte=cutoff,
+            ambassador__isnull=False,
+        )
+        .order_by("return_due_at", "id")
+    )
+    notified = 0
+    for kit in kits:
+        if dry_run:
+            notified += 1
+            continue
+        if _send_kit_return_notice(kit):
+            notified += 1
+    return {"checked": len(kits), "notified": notified}
+
+
+def send_low_runway_stock_alerts(
+    *, max_weeks: float = 2.0, dry_run: bool = False
+) -> dict[str, int]:
+    """Proactively alert brands/ops when projected stock runway falls to `<= max_weeks`
+    ahead of upcoming scheduled demos (respects 24h cooldown per item)."""
+    stock_items = list(
+        StorageStockItem.objects.select_related("tenant", "product").order_by(
+            "tenant_id", "market", "id"
+        )
+    )
+    by_tenant: dict[int, list[StorageStockItem]] = {}
+    for item in stock_items:
+        by_tenant.setdefault(item.tenant_id, []).append(item)
+
+    checked = 0
+    alerted = 0
+    for _tid, items in by_tenant.items():
+        tenant = items[0].tenant
+        runway_map = compute_stock_runway(tenant, items)
+        for item in items:
+            checked += 1
+            r_info = runway_map.get(item.id) or {}
+            wks = r_info.get("estimated_weeks_of_supply")
+            upcoming = int(r_info.get("upcoming_demos_in_market") or 0)
+            at_risk = item.is_low_stock or (
+                upcoming > 0 and wks is not None and float(wks) <= float(max_weeks)
+            )
+            if not at_risk:
+                continue
+            if dry_run:
+                alerted += 1
+                continue
+            if _send_low_stock_alert(item):
+                alerted += 1
+    return {"checked": checked, "alerted": alerted}

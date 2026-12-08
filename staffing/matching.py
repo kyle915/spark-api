@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from django.db.models import Count, Exists, OuterRef, Prefetch
+from django.db.models import Count, Exists, OuterRef, Prefetch, Q
 from django.utils import timezone
 from strawberry.relay import to_base64
 
@@ -605,6 +605,13 @@ def compute_smart_ba_matches(
         or ""
     ).strip().lower()
 
+    avail_qs = (
+        AmbassadorAvailability.objects.filter(
+            Q(is_recurring=True) | Q(is_recurring=False, date=on_date)
+        )
+        if on_date is not None
+        else AmbassadorAvailability.objects.filter(is_recurring=True)
+    )
     candidates = list(
         Ambassador.objects.filter(
             user__tenanted_users__tenant_id=tenant_id,
@@ -615,7 +622,7 @@ def compute_smart_ba_matches(
         .prefetch_related(
             Prefetch(
                 "availability",
-                queryset=AmbassadorAvailability.objects.filter(is_recurring=True),
+                queryset=avail_qs,
                 to_attr="_recurring_availability",
             )
         )
@@ -730,7 +737,20 @@ def compute_smart_ba_matches(
         same_state = bool(target_state and ba_state and target_state == ba_state)
 
         slots = getattr(ba, "_recurring_availability", []) or []
-        available = _ba_is_available(slots, on_date, start_t, end_t)
+        date_overrides = [
+            s for s in slots if not getattr(s, "is_recurring", True) and getattr(s, "date", None) == on_date
+        ]
+        if date_overrides:
+            # One-off date overrides take precedence over recurring weekday slots;
+            # a blackout row (start_time == end_time) explicitly returns False.
+            non_blackout = [s for s in date_overrides if s.start_time < s.end_time]
+            available = (
+                _ba_is_available(non_blackout, on_date, start_t, end_t)
+                if non_blackout
+                else False
+            )
+        else:
+            available = _ba_is_available(slots, on_date, start_t, end_t)
 
         rel_rate, on_time, tracked = rel_map.get(ba_id, (None, 0, 0))
         user = getattr(ba, "user", None)

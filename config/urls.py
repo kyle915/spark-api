@@ -114,6 +114,8 @@ urlpatterns = [
     # Public BA job board: `/jobs/<token>` lists a brand's open plan gigs
     # and books BAs onto them. See `jobboard/views.py`.
     path("api/public/", include("jobboard.urls")),
+    # Public 1-tap No-Show Rescue claim (`/api/public/rescue/<token>`).
+    path("api/public/", include("staffing.urls")),
     # Generic public clock in/out: `/clock/<token>` (name, email, market,
     # address + one GPS fix per punch, mirrored to a Google Sheet). See
     # `timeclock/views.py`.

@@ -122,16 +122,16 @@ class TestCloudSchedulerSyncParity(SimpleTestCase):
             for k, v in all_workflows.items()
             if k not in self.GHA_ORCHESTRATED_WORKFLOWS
         }
-        self.assertEqual(len(workflows), 45)
+        self.assertEqual(len(workflows), 46)
 
         by_workflow = {job.workflow_file: job for job in sync_cloud_scheduler.SCHEDULED_JOBS}
-        self.assertEqual(len(sync_cloud_scheduler.SCHEDULED_JOBS), 45)
+        self.assertEqual(len(sync_cloud_scheduler.SCHEDULED_JOBS), 46)
         self.assertEqual(set(by_workflow.keys()), set(workflows.keys()))
 
-        # 44 unique /internal/cron/* endpoints across the 45 single-URI scheduled workflows.
+        # 45 unique /internal/cron/* endpoints across the 46 single-URI scheduled workflows.
         workflow_slugs = {s for info in workflows.values() for s in info["slugs"]}
         spec_slugs = {job.slug for job in sync_cloud_scheduler.SCHEDULED_JOBS}
-        self.assertEqual(len(workflow_slugs), 44)
+        self.assertEqual(len(workflow_slugs), 45)
         self.assertEqual(spec_slugs, workflow_slugs)
 
         for wf_name, info in workflows.items():
@@ -433,7 +433,7 @@ class TestCloudSchedulerSyncCLI(SimpleTestCase):
 
             self.assertEqual(p1.returncode, 0, p1.stderr)
             self.assertEqual(p1.stdout, p2.stdout)
-            self.assertIn("Summary [DRY-RUN]: total=45 create=45 update=0", p1.stdout)
+            self.assertIn("Summary [DRY-RUN]: total=46 create=46 update=0", p1.stdout)
             calls = [json.loads(line) for line in log_path.read_text().splitlines()]
             self.assertTrue(all(c[:3] == ["scheduler", "jobs", "list"] for c in calls))
 
@@ -475,7 +475,7 @@ class TestCloudSchedulerSyncCLI(SimpleTestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertIn("Summary [APPLY]: total=45 create=43 update=2", proc.stdout)
+            self.assertIn("Summary [APPLY]: total=46 create=44 update=2", proc.stdout)
             self.assertNotIn("top-secret-cron-token-xyz", proc.stdout)
             self.assertNotIn("top-secret-cron-token-xyz", proc.stderr)
             self.assertIn("X-Cron-Secret=<REDACTED>", proc.stdout)
@@ -483,7 +483,7 @@ class TestCloudSchedulerSyncCLI(SimpleTestCase):
             calls = [json.loads(line) for line in log_path.read_text().splitlines()]
             create_calls = [c for c in calls if c[:3] == ["scheduler", "jobs", "create"]]
             update_calls = [c for c in calls if c[:3] == ["scheduler", "jobs", "update"]]
-            self.assertEqual(len(create_calls), 43)
+            self.assertEqual(len(create_calls), 44)
             self.assertEqual(len(update_calls), 2)
             self.assertTrue(
                 any("--headers=X-Cron-Secret=top-secret-cron-token-xyz" in c for c in create_calls)
@@ -542,7 +542,7 @@ class TestCloudSchedulerSyncCLI(SimpleTestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertIn("Summary [APPLY]: total=45 create=44 update=1", proc.stdout)
+            self.assertIn("Summary [APPLY]: total=46 create=45 update=1", proc.stdout)
             self.assertNotIn(secret, proc.stdout)
             self.assertNotIn(secret, proc.stderr)
             self.assertIn("^@^X-Cron-Secret=<REDACTED>", proc.stdout)
@@ -550,7 +550,7 @@ class TestCloudSchedulerSyncCLI(SimpleTestCase):
             calls = [json.loads(line) for line in log_path.read_text().splitlines()]
             create_calls = [c for c in calls if c[:3] == ["scheduler", "jobs", "create"]]
             update_calls = [c for c in calls if c[:3] == ["scheduler", "jobs", "update"]]
-            self.assertEqual(len(create_calls), 44)
+            self.assertEqual(len(create_calls), 45)
             self.assertEqual(len(update_calls), 1)
             self.assertTrue(
                 all(f"--headers=^@^X-Cron-Secret={secret}" in c for c in create_calls)

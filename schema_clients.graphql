@@ -568,6 +568,19 @@ type Ambassador implements Node {
   isFavorited: Boolean!
 }
 
+type AmbassadorAvailabilitySlotDto {
+  id: ID!
+  uuid: String!
+  isRecurring: Boolean!
+  weekday: Int
+  weekdayLabel: String!
+  date: String
+  startTime: String!
+  endTime: String!
+  isBlackout: Boolean!
+  note: String!
+}
+
 type AmbassadorBrandCertType {
   id: ID!
   tenantId: ID!
@@ -1502,6 +1515,12 @@ type AttendanceTypeDetailResponse {
   attendanceType: AttendanceType
 }
 
+type AvailabilityMutationResponse {
+  success: Boolean!
+  message: String!
+  slots: [AmbassadorAvailabilitySlotDto!]!
+}
+
 type BaActivationRow {
   ambassadorUuid: ID!
   name: String!
@@ -2064,6 +2083,12 @@ type BulkAddPlanActivationsResponse {
   activationPlan: ActivationPlanType
 }
 
+input BulkApproveCleanRecapsInput {
+  clientMutationId: ID = null
+  tenantId: ID!
+  limit: Int! = 50
+}
+
 input BulkApproveCleanReceiptsInput {
   clientMutationId: ID = null
   tenantId: ID = null
@@ -2085,6 +2110,7 @@ input BulkApproveRecapsInput {
   recapIds: [ID!] = null
   customRecapIds: [ID!] = null
   approved: Boolean! = true
+  onlyClean: Boolean! = false
 }
 
 input BulkAssignAmbassadorInput {
@@ -2160,6 +2186,7 @@ type BulkRecapsResponse {
   message: String!
   clientMutationId: ID
   updatedCount: Int!
+  skippedCount: Int!
 }
 
 type BulkResolvePosAliasesOutcome {
@@ -3203,6 +3230,13 @@ type ComplianceDocumentDto {
   verifiedAt: String
   rejectionReason: String!
   createdAt: String!
+}
+
+type ComplianceQueueSummaryDto {
+  pendingCount: Int!
+  expiringSoonCount: Int!
+  expiredCount: Int!
+  totalAttentionCount: Int!
 }
 
 input ConfirmPasswordResetInput {
@@ -4711,6 +4745,9 @@ input DeclineAmbassadorJobInput {
 input DeclineCustomRecapInput {
   clientMutationId: ID = null
   id: ID!
+  reason: String = null
+  notifyBa: Boolean! = false
+  requestRetake: Boolean! = false
 }
 
 input DeclineEventInput {
@@ -7824,6 +7861,7 @@ type Mutation {
   mapCustomRecapStore(input: MapCustomRecapStoreInput!): CustomRecapDetailResponse!
   suggestCustomRecapStore(input: SuggestCustomRecapStoreInput!): CustomRecapDetailResponse!
   bulkApproveRecaps(input: BulkApproveRecapsInput!): BulkRecapsResponse!
+  bulkApproveCleanRecaps(input: BulkApproveCleanRecapsInput!): BulkRecapsResponse!
   markRecapsShared(input: MarkRecapsSharedInput!): BulkRecapsResponse!
   shareRecapByEmail(input: ShareRecapByEmailInput!): ShareRecapByEmailResponse!
   shareRecapsByEmail(input: ShareRecapsByEmailInput!): ShareRecapsByEmailResponse!
@@ -7932,6 +7970,7 @@ type Mutation {
   updateForm(input: UpdateFormInput!): SaveFormResponse!
   deleteForm(input: DeleteFormInput!): DeleteFormResponse!
   createSupportTicket(input: CreateSupportTicketInput!): CreateSupportTicketResponse!
+  updateSupportTicketStatus(input: UpdateSupportTicketStatusInput!): CreateSupportTicketResponse!
   previewTenantLaunch(input: TenantLaunchInput!): TenantLaunchResponse!
   launchTenant(input: TenantLaunchInput!): TenantLaunchResponse!
 
@@ -8097,6 +8136,9 @@ type Mutation {
   revokeBrandCertification(certificationId: ID!): TrainingStudioMutationResponse!
   verifyAmbassadorDocument(input: VerifyAmbassadorDocumentInput!): VerifyDocumentResponse!
   deleteAmbassadorDocumentAdmin(documentId: ID!): VerifyDocumentResponse!
+  setAmbassadorWeeklyAvailability(ambassadorId: ID!, slots: [WeeklyAvailabilitySlotInput!]!): AvailabilityMutationResponse!
+  upsertAmbassadorDateOverride(ambassadorId: ID!, dateStr: String!, startTime: String = null, endTime: String = null, isBlackout: Boolean! = false, note: String = null): AvailabilityMutationResponse!
+  deleteAmbassadorAvailabilitySlot(slotId: ID!): AvailabilityMutationResponse!
   openChatThread(input: OpenChatThreadInput!): ChatThread!
   sendChatMessage(input: SendChatMessageInput!): ChatMessage!
   broadcastChatMessage(input: BroadcastChatMessageInput!): BroadcastChatMessageResult!
@@ -8212,6 +8254,7 @@ type Mutation {
   upsertDemoKit(tenantId: ID!, kitName: String!, kitUuid: String = null, kitCode: String! = "", contents: String! = "", market: String! = "", status: String! = "in_storage", ambassadorId: ID = null, trackingNumber: String! = "", returnDueAt: String = null, notes: String! = ""): InventoryActionPayload!
   updateDemoKitCustody(tenantId: ID!, kitUuid: String!, status: String!, ambassadorId: ID = null, trackingNumber: String = null, returnDueAt: String = null, notes: String = null): InventoryActionPayload!
   deleteDemoKit(tenantId: ID!, kitUuid: String!): InventoryActionPayload!
+  nudgeOverdueDemoKit(tenantId: ID!, kitUuid: String!): InventoryActionPayload!
 }
 
 type MutationNormalOutput {
@@ -9650,6 +9693,7 @@ type Query {
   tenantForms(tenantId: ID!): [CustomFormType!]!
   tenantForm(id: ID!): CustomFormType
   tenantSupportTickets(tenantId: ID!): [SupportTicketType!]!
+  supportTicketsQueue(status: String = null, category: String = null, tenantId: ID = null, limit: Int! = 100): [SupportTicketType!]!
   tenantLaunchDonors: [DonorTemplateOption!]!
   systemHealth: SystemHealthType
   adminClientDirectory: AdminClientDirectoryPayload!
@@ -9736,6 +9780,8 @@ type Query {
   brandReadinessRoster(tenantId: ID!, daysAhead: Int! = 30): BrandReadinessRosterDto!
   ambassadorDocuments(ambassadorId: ID!, includeArchived: Boolean! = false): [ComplianceDocumentDto!]!
   complianceDocumentsQueue(verificationStatus: String = null, docType: String = null, expiringWithinDays: Int = null, limit: Int! = 80): [ComplianceDocumentDto!]!
+  complianceDocumentsSummary(expiringWithinDays: Int! = 30): ComplianceQueueSummaryDto!
+  ambassadorAvailability(ambassadorId: ID!): [AmbassadorAvailabilitySlotDto!]!
   wingspanStatus: WingspanStatus!
   wingspanPayrollPeriods(limit: Int! = 12): [WingspanPayrollPeriod!]!
   wingspanPayments(periodId: ID = null, limit: Int! = 50): [WingspanPayment!]!
@@ -9997,6 +10043,7 @@ type ReadinessRosterRowDto {
   status: String!
   certified: Boolean!
   needsRecert: Boolean!
+  certificationId: ID
   certifiedAt: String
   quizVersion: Int
   currentVersion: Int!
@@ -14783,6 +14830,13 @@ input UpdateStatusInput {
   id: ID!
 }
 
+input UpdateSupportTicketStatusInput {
+  clientMutationId: ID = null
+  ticketId: ID!
+  status: String!
+  replyMessage: String = null
+}
+
 input UpdateTenantInput {
   clientMutationId: ID = null
   id: ID!
@@ -15124,6 +15178,13 @@ type WebhooksWorkspaceView {
   canManage: Boolean!
   supportedEvents: [WebhookCatalogEventItem!]!
   endpoints: [WebhookEndpointItem!]!
+}
+
+input WeeklyAvailabilitySlotInput {
+  weekday: Int!
+  startTime: String!
+  endTime: String!
+  note: String = null
 }
 
 type WeeklyBuyerReport {

@@ -12927,7 +12927,44 @@ def _registered_views() -> dict[str, Any]:
         "export-ld-recaps": ExportLdRecapsView,
         "check-cron-health": CheckCronHealthView,
         "shift-ops-tick": ShiftOpsTickView,
+        "inventory-ops-alerts": InventoryOpsAlertsCronView,
     }
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class InventoryOpsAlertsCronView(View):
+    """POST `/internal/cron/inventory-ops-alerts`."""
+
+    def post(self, request: HttpRequest) -> HttpResponse:
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+        dry_run = (request.GET.get("dry_run") or request.POST.get("dry_run") or "").lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        days_ahead = (request.GET.get("days_ahead") or request.POST.get("days_ahead") or "0").strip()
+        max_weeks = (request.GET.get("max_weeks") or request.POST.get("max_weeks") or "2.0").strip()
+        cmd_args = ["--days-ahead", days_ahead, "--max-weeks", max_weeks]
+        if dry_run:
+            cmd_args.append("--dry-run")
+        out = io.StringIO()
+        try:
+            call_command("send_inventory_ops_alerts", *cmd_args, stdout=out)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("inventory-ops-alerts cron failed")
+            return JsonResponse(
+                {"ok": False, "error": _concise_exc(exc), "log": out.getvalue()},
+                status=500,
+            )
+        return JsonResponse({"ok": True, "dry_run": dry_run, "log": out.getvalue()})
+
+    def get(self, request: HttpRequest) -> HttpResponse:
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+        return JsonResponse({"ok": True, "endpoint": "inventory-ops-alerts"})
 
 
 @method_decorator(csrf_exempt, name="dispatch")

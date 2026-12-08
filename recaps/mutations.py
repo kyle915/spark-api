@@ -4535,16 +4535,32 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         if not isinstance(self.input, inputs.BulkApproveRecapsInput):
             raise GraphQLError("Invalid input type.")
         approved = bool(self.input.approved)
+        only_clean = bool(getattr(self.input, "only_clean", False))
         count = 0
+        skipped = 0
         errors: list[str] = []
         targets = [
-            (inputs.ApproveRecapInput, "approve_recap", rid)
+            (inputs.ApproveRecapInput, "approve_recap", rid, False)
             for rid in self.input.recap_ids or []
         ] + [
-            (inputs.ApproveCustomRecapInput, "approve_custom_recap", rid)
+            (inputs.ApproveCustomRecapInput, "approve_custom_recap", rid, True)
             for rid in self.input.custom_recap_ids or []
         ]
-        for input_cls, method, rid in targets:
+        for input_cls, method, rid, is_custom in targets:
+            if approved and only_clean:
+                from recaps.review_triage import LABEL_CLEAN, recap_review_triage
+
+                try:
+                    pk = resolve_id_to_int(rid)
+                    triage = await sync_to_async(
+                        recap_review_triage, thread_sensitive=True
+                    )(pk, is_custom=is_custom)
+                    if triage.get("label") != LABEL_CLEAN:
+                        skipped += 1
+                        continue
+                except Exception:  # noqa: BLE001
+                    skipped += 1
+                    continue
             svc = RecapMutationService.with_input(input_cls(id=rid, approved=approved))
             svc.user = self.user
             try:
@@ -4553,7 +4569,92 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 errors.append(str(exc) or "Could not be approved.")
                 continue
             count += 1
+        self._last_bulk_skipped = skipped
         return count, errors
+
+    async def bulk_approve_clean_recaps(self) -> tuple[int, int, list[str]]:
+        """Ops-only confidence-gated bulk approval: approves ONLY pending
+        unarchived recaps for a tenant whose triage label is strictly `clean`
+        (zero open RecapFlags, zero review checks, zero quality/photo/shelf flags)."""
+        if not isinstance(self.input, inputs.BulkApproveCleanRecapsInput):
+            raise GraphQLError("Invalid input type.")
+
+        tenant_id = resolve_id_to_int(self.input.tenant_id)
+        await self._assert_caller_authorized_for_recap_tenant(
+            tenant_id,
+            action="approve",
+            block_ambassadors=True,
+            record_label="Recap",
+        )
+        cap = max(1, min(int(self.input.limit or 50), 100))
+
+        def _select_candidates():
+            from recaps.review_triage import LABEL_CLEAN, recap_review_triage
+
+            custom_pks = list(
+                models.CustomRecap.objects.filter(
+                    tenant_id=tenant_id,
+                    approved=False,
+                    archived_at__isnull=True,
+                )
+                .order_by("created_at")
+                .values_list("id", flat=True)[:cap]
+            )
+            legacy_pks = list(
+                models.Recap.objects.filter(
+                    event__tenant_id=tenant_id,
+                    approved=False,
+                    archived_at__isnull=True,
+                )
+                .order_by("created_at")
+                .values_list("id", flat=True)[:cap]
+            )
+            clean_custom: list[int] = []
+            clean_legacy: list[int] = []
+            skipped_n = 0
+            for pk in custom_pks:
+                if recap_review_triage(pk, is_custom=True).get("label") == LABEL_CLEAN:
+                    clean_custom.append(pk)
+                else:
+                    skipped_n += 1
+            for pk in legacy_pks:
+                if recap_review_triage(pk, is_custom=False).get("label") == LABEL_CLEAN:
+                    clean_legacy.append(pk)
+                else:
+                    skipped_n += 1
+            return clean_custom, clean_legacy, skipped_n
+
+        clean_custom, clean_legacy, skipped_count = await sync_to_async(
+            _select_candidates, thread_sensitive=True
+        )()
+
+        approved_count = 0
+        errors: list[str] = []
+        for pk in clean_custom:
+            svc = RecapMutationService.with_input(
+                inputs.ApproveCustomRecapInput(id=strawberry.ID(str(pk)), approved=True)
+            )
+            svc.user = self.user
+            try:
+                await svc.approve_custom_recap()
+            except GraphQLError as exc:
+                errors.append(str(exc) or "Could not approve recap.")
+                continue
+            approved_count += 1
+
+        for pk in clean_legacy:
+            svc = RecapMutationService.with_input(
+                inputs.ApproveRecapInput(id=strawberry.ID(str(pk)), approved=True)
+            )
+            svc.user = self.user
+            try:
+                await svc.approve_recap()
+            except GraphQLError as exc:
+                errors.append(str(exc) or "Could not approve recap.")
+                continue
+            approved_count += 1
+
+        return approved_count, skipped_count, errors
 
     async def mark_recaps_shared(self) -> int:
         """Stamp shared_at so the pipeline can show Shared."""
@@ -5045,7 +5146,122 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                     row.save()
                 return next(r for r in siblings if r.id == custom_recap.id)
 
-        return await decline_custom_recap_transaction()
+        declined = await decline_custom_recap_transaction()
+
+        reason_clean = (getattr(self.input, "reason", None) or "").strip()
+        notify_ba = bool(getattr(self.input, "notify_ba", False))
+        request_retake = bool(getattr(self.input, "request_retake", False))
+
+        if notify_ba or request_retake:
+            def _notify_declined_ba():
+                from ambassadors.draft_reminders import standing_checkin_url
+                from ambassadors.shift_sms import (
+                    normalize_us_phone,
+                    quo_says_opted_out,
+                    send_quo_sms,
+                    sms_configured,
+                )
+                from tenants.launch import checkin_url, ensure_checkin_code
+                from utils.mailer import Envelope, Mailer, is_placeholder_recipient_email
+                from utils.outbound import block_if_suppressed
+
+                rec = (
+                    models.CustomRecap.objects.select_related(
+                        "tenant", "event", "ambassador", "ambassador__user"
+                    )
+                    .filter(id=declined.id)
+                    .first()
+                )
+                if rec is None:
+                    return
+                amb = getattr(rec, "ambassador", None)
+                amb_user = getattr(amb, "user", None) if amb is not None else None
+                email = (
+                    (getattr(amb_user, "email", "") if amb_user else "")
+                    or (getattr(rec, "external_ba_email", "") or "")
+                ).strip()
+                phone = (
+                    (getattr(amb, "phone", "") if amb else "")
+                    or (getattr(rec, "external_ba_phone", "") or "")
+                ).strip()
+                ba_name = (
+                    f"{getattr(amb_user, 'first_name', '') or ''} {getattr(amb_user, 'last_name', '') or ''}"
+                ).strip() or "there"
+                brand_name = getattr(getattr(rec, "tenant", None), "name", "Spark")
+                venue = (
+                    getattr(getattr(rec, "event", None), "name", None)
+                    or getattr(rec, "store_name", None)
+                    or "your recent shift"
+                )
+                link = ""
+                if getattr(rec, "event", None) is not None:
+                    link = standing_checkin_url(rec.event) or ""
+                if not link and getattr(rec, "tenant", None) is not None:
+                    code = ensure_checkin_code(rec.tenant)
+                    if code:
+                        link = checkin_url(code)
+                if link and request_retake:
+                    sep = "&" if "?" in link else "?"
+                    link = f"{link}{sep}retake=1"
+
+                action_phrase = (
+                    "needs a quick photo retake or recap update"
+                    if request_retake
+                    else "needs a quick update before approval"
+                )
+                note_line = f"\nReviewer note: {reason_clean}" if reason_clean else ""
+                link_line = f"\nOpen your shift check-in link: {link}" if link else ""
+
+                if email and not is_placeholder_recipient_email(email):
+                    if not block_if_suppressed("email", email, context="recap_decline_retake"):
+                        try:
+                            Mailer().send_now(
+                                Envelope(
+                                    to_emails=[email],
+                                    subject=f"[Spark] Action needed on your {brand_name} recap — {venue}",
+                                    text_body=(
+                                        f"Hi {ba_name},\n\n"
+                                        f"Your {brand_name} recap for {venue} {action_phrase}."
+                                        f"{note_line}{link_line}\n\n"
+                                        "Thanks for getting this updated quickly!\n"
+                                    ),
+                                    template="recaps.declined_retake",
+                                )
+                            )
+                        except Exception:  # noqa: BLE001
+                            logger.warning(
+                                "decline_custom_recap email failed recap=%s",
+                                rec.id,
+                                exc_info=True,
+                            )
+                if phone and sms_configured() and not getattr(amb, "sms_opt_out", False):
+                    e164 = normalize_us_phone(phone)
+                    if e164 and not block_if_suppressed(
+                        "sms", e164, context="recap_decline_retake"
+                    ):
+                        sms_parts = [
+                            f"Spark ({brand_name}): Your recap for {venue} {action_phrase}."
+                        ]
+                        if reason_clean:
+                            sms_parts.append(f"Note: {reason_clean[:120]}")
+                        if link:
+                            sms_parts.append(f"Update here: {link}")
+                        try:
+                            res = send_quo_sms(e164, " ".join(sms_parts))
+                            if not res.ok and quo_says_opted_out(res.detail or ""):
+                                if amb is not None and not amb.sms_opt_out:
+                                    amb.sms_opt_out = True
+                                    amb.save(update_fields=["sms_opt_out"])
+                        except Exception:  # noqa: BLE001
+                            logger.warning(
+                                "decline_custom_recap sms failed recap=%s",
+                                rec.id,
+                                exc_info=True,
+                            )
+
+            await sync_to_async(_notify_declined_ba, thread_sensitive=True)()
+
+        return declined
 
     async def generate_recap_pdf(self) -> models.RecapFile:
         """Generate a PDF with recap details and images, upload it, and return the file."""
@@ -7256,6 +7472,7 @@ class RecapMutations:
             service = RecapMutationService.with_input(input)
             await service.set_user(info)
             updated, errors = await service.bulk_approve_recaps()
+            skipped = int(getattr(service, "_last_bulk_skipped", 0) or 0)
             if errors:
                 # updated_count is what actually moved; the message is the
                 # first reason (the web app says "Approved X of Y" itself).
@@ -7268,13 +7485,19 @@ class RecapMutations:
                     message=reason,
                     input_obj=input,
                     updated_count=updated,
+                    skipped_count=skipped,
                 )
             return build_mutation_response(
                 types.BulkRecapsResponse,
                 success=True,
-                message=f"Updated {updated} recap(s).",
+                message=(
+                    f"Updated {updated} recap(s) ({skipped} flagged skipped)."
+                    if skipped
+                    else f"Updated {updated} recap(s)."
+                ),
                 input_obj=input,
                 updated_count=updated,
+                skipped_count=skipped,
             )
         except GraphQLError as e:
             return build_mutation_response(
@@ -7283,6 +7506,57 @@ class RecapMutations:
                 message=str(e),
                 input_obj=input,
                 updated_count=0,
+                skipped_count=0,
+            )
+
+    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    async def bulk_approve_clean_recaps(
+        self,
+        info: strawberry.Info,
+        input: inputs.BulkApproveCleanRecapsInput,
+    ) -> types.BulkRecapsResponse:
+        """Confidence-gated ops bulk approve: approves ONLY recaps whose
+        deterministic triage label is strictly `clean` (zero open flags)."""
+        try:
+            service = RecapMutationService.with_input(input)
+            await service.set_user(info)
+            approved_count, skipped_count, errors = (
+                await service.bulk_approve_clean_recaps()
+            )
+            if errors and approved_count == 0:
+                return build_mutation_response(
+                    types.BulkRecapsResponse,
+                    success=False,
+                    message=errors[0],
+                    input_obj=input,
+                    updated_count=0,
+                    skipped_count=skipped_count,
+                )
+            msg = (
+                f"Approved {approved_count} clean recap"
+                f"{'' if approved_count == 1 else 's'}"
+                + (
+                    f" ({skipped_count} needing review skipped)."
+                    if skipped_count
+                    else "."
+                )
+            )
+            return build_mutation_response(
+                types.BulkRecapsResponse,
+                success=True,
+                message=msg,
+                input_obj=input,
+                updated_count=approved_count,
+                skipped_count=skipped_count,
+            )
+        except GraphQLError as e:
+            return build_mutation_response(
+                types.BulkRecapsResponse,
+                success=False,
+                message=str(e),
+                input_obj=input,
+                updated_count=0,
+                skipped_count=0,
             )
 
     @relay.mutation(permission_classes=[StrictIsAuthenticated])
@@ -7438,10 +7712,18 @@ class RecapMutations:
             service = RecapMutationService.with_input(input)
             await service.set_user(info)
             custom_recap = await service.decline_custom_recap()
+            notified_suffix = (
+                " and notified the ambassador."
+                if (
+                    getattr(input, "notify_ba", False)
+                    or getattr(input, "request_retake", False)
+                )
+                else "."
+            )
             return build_mutation_response(
                 types.CustomRecapDetailResponse,
                 success=True,
-                message="Custom recap declined successfully.",
+                message=f"Custom recap sent back for revision{notified_suffix}",
                 input_obj=input,
                 custom_recap=custom_recap,
             )

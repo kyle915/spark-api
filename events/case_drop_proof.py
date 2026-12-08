@@ -541,14 +541,27 @@ def public_case_drop_confirm_view(request: HttpRequest, token: str) -> HttpRespo
     req.save(update_fields=update_fields)
 
     try:
+        from inventory.service import decrement_stock_for_case_drop
+
+        decrement_stock_for_case_drop(req)
+    except Exception:  # noqa: BLE001
+        logger.debug("case_drop inventory decrement skipped request=%s", req.id)
+
+    try:
         from pilot.webhooks import dispatch_webhook_event
 
+        store_name = (
+            (req.retailer.name if getattr(req, "retailer_id", None) and req.retailer else "")
+            or getattr(req, "retailer_name", "")
+            or req.name
+            or ""
+        )
         dispatch_webhook_event(
             tenant_id=req.tenant_id,
             event_type="case_drop.delivered",
             data={
                 "requestUuid": str(req.uuid),
-                "storeName": req.store_name or req.name or "",
+                "storeName": store_name,
                 "recipientName": final_recipient or "",
                 "confirmedAt": confirmed_at,
                 "hasPhoto": bool(photo_blob or photo_url),

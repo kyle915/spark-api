@@ -335,6 +335,13 @@ class BulkApproveRecapsInput(SparkGraphQLInput):
     recap_ids: List[strawberry.ID] | None = None
     custom_recap_ids: List[strawberry.ID] | None = None
     approved: bool = True
+    only_clean: bool = False
+
+
+@strawberry.input
+class BulkApproveCleanRecapsInput(SparkGraphQLInput):
+    tenant_id: strawberry.ID
+    limit: int = 50
 
 
 @strawberry.input
@@ -398,6 +405,9 @@ class ResolveRecapClientFeedbackInput(SparkGraphQLInput):
 @strawberry.input
 class DeclineCustomRecapInput(SparkGraphQLInput):
     id: strawberry.ID
+    reason: str | None = None
+    notify_ba: bool = False
+    request_retake: bool = False
 
 
 @strawberry.input

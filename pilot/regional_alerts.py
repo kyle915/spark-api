@@ -15,7 +15,6 @@ Security & reliability invariants:
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 import threading
@@ -447,7 +446,9 @@ def _deliver_alert_webhook(
             "isTest": is_test,
         },
     }
-    raw_body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    from pilot.webhook_cards import format_wire_payload
+
+    raw_body = format_wire_payload(sub.webhook_url, payload)
     secret = sub.webhook_secret or generate_webhook_secret()
     signature = sign_webhook_payload(secret, ts, raw_body)
 

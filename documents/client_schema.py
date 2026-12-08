@@ -55,6 +55,14 @@ class ComplianceDocumentDto:
 
 
 @strawberry.type
+class ComplianceQueueSummaryDto:
+    pending_count: int = 0
+    expiring_soon_count: int = 0
+    expired_count: int = 0
+    total_attention_count: int = 0
+
+
+@strawberry.type
 class VerifyDocumentResponse:
     success: bool
     message: str
@@ -178,6 +186,49 @@ class DocumentQueryClient:
             return [serialize_compliance_document(d) for d in qs.order_by("-created_at")[:cap]]
 
         return await sync_to_async(_fetch, thread_sensitive=True)()
+
+    @strawberry.field(permission_classes=[IsSparkAdminAccess])
+    async def compliance_documents_summary(
+        self,
+        info: strawberry.Info,
+        expiring_within_days: int = 30,
+    ) -> ComplianceQueueSummaryDto:
+        """Fast count summary for the Compliance Review Queue sidebar badge & KPIs."""
+        await _require_admin(info)
+        days = max(1, min(90, int(expiring_within_days or 30)))
+
+        def _count() -> ComplianceQueueSummaryDto:
+            today = timezone.now().date()
+            cutoff = today + timedelta(days=days)
+            base = AmbassadorDocument.objects.exclude(status=DocumentStatus.ARCHIVED)
+            pending_count = base.filter(
+                verification_status=VerificationStatus.PENDING
+            ).count()
+            expired_count = base.filter(
+                expires_on__isnull=False, expires_on__lt=today
+            ).count()
+            expiring_soon_count = base.filter(
+                expires_on__isnull=False,
+                expires_on__gte=today,
+                expires_on__lte=cutoff,
+            ).count()
+            attention_ids = set(
+                base.filter(
+                    verification_status=VerificationStatus.PENDING
+                ).values_list("id", flat=True)
+            ) | set(
+                base.filter(
+                    expires_on__isnull=False, expires_on__lte=cutoff
+                ).values_list("id", flat=True)
+            )
+            return ComplianceQueueSummaryDto(
+                pending_count=pending_count,
+                expiring_soon_count=expiring_soon_count,
+                expired_count=expired_count,
+                total_attention_count=len(attention_ids),
+            )
+
+        return await sync_to_async(_count, thread_sensitive=True)()
 
 
 @strawberry.type

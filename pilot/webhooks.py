@@ -15,7 +15,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import ipaddress
-import json
 import logging
 import secrets
 import socket
@@ -449,7 +448,9 @@ def _deliver_once(
         "attempt": int(attempt),
         "data": data,
     }
-    raw_body = json.dumps(envelope, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    from pilot.webhook_cards import format_wire_payload
+
+    raw_body = format_wire_payload(endpoint.url, envelope)
     signature = sign_webhook_payload(endpoint.signing_secret, ts, raw_body)
 
     status = WebhookDelivery.STATUS_FAILED

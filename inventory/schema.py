@@ -571,3 +571,46 @@ class InventoryMutations:
             return InventoryActionPayload(ok=True, message="Demo kit deleted.")
 
         return await sync_to_async(_run, thread_sensitive=True)()
+
+    @strawberry.mutation(permission_classes=[StrictIsAuthenticated])
+    async def nudge_overdue_demo_kit(
+        self,
+        info: strawberry.Info,
+        tenant_id: strawberry.ID,
+        kit_uuid: str,
+    ) -> InventoryActionPayload:
+        """Admin-only 1-click return reminder (Email + SMS) to the BA holding a kit."""
+        from inventory.service import _send_kit_return_notice
+
+        target, is_staff = await _scope(info, tenant_id)
+        if target is None or not is_staff:
+            return InventoryActionPayload(
+                ok=False, message="Only Ignite staff can nudge kit returns."
+            )
+
+        def _run():
+            kit = (
+                DemoKitCustody.objects.select_related(
+                    "tenant", "ambassador", "ambassador__user"
+                )
+                .filter(tenant_id=target, uuid=kit_uuid)
+                .first()
+            )
+            if kit is None:
+                return InventoryActionPayload(ok=False, message="Demo kit not found.")
+            if kit.ambassador is None:
+                return InventoryActionPayload(
+                    ok=False, message="This kit is not currently assigned to an ambassador."
+                )
+            sent = _send_kit_return_notice(kit)
+            return InventoryActionPayload(
+                ok=sent,
+                message=(
+                    "Sent demo kit return reminder (email/SMS) to ambassador."
+                    if sent
+                    else "Could not deliver reminder — check ambassador email/phone or opt-out."
+                ),
+                kit=_kit_dto(kit),
+            )
+
+        return await sync_to_async(_run, thread_sensitive=True)()

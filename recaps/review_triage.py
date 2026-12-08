@@ -197,6 +197,34 @@ def _shelf_reasons(recap_id: int, is_custom: bool) -> list[dict]:
     return out
 
 
+def _staff_flag_reasons(recap_id: int, is_custom: bool) -> list[dict]:
+    """Unresolved staff-only RecapFlag rows (fraud/duplicate/short-clock/etc.)."""
+    if not is_custom:
+        return []
+    from recaps.models import RecapFlag
+
+    out: list[dict] = []
+    for kind, explanation in (
+        RecapFlag.objects.filter(
+            custom_recap_id=recap_id,
+            resolved_at__isnull=True,
+        )
+        .values_list("kind", "explanation")
+        .order_by("id")[:10]
+    ):
+        label = (explanation or kind.replace("_", " ").title()).strip()
+        if len(label) > 90:
+            label = label[:87] + "..."
+        out.append(
+            {
+                "code": f"staff_flag:{kind}",
+                "label": label,
+                "source": "staff_flag",
+            }
+        )
+    return out
+
+
 def _dedupe_reasons(reasons: list[dict]) -> list[dict]:
     """Keep first occurrence per code (review checks win over quality)."""
     seen: set[str] = set()
@@ -227,7 +255,8 @@ def recap_review_triage(recap_id, is_custom: bool = False) -> dict:
 
     try:
         reasons = _dedupe_reasons(
-            _review_reasons(rid, is_custom)
+            _staff_flag_reasons(rid, is_custom)
+            + _review_reasons(rid, is_custom)
             + _quality_reasons(rid, is_custom)
             + _photo_score_reasons(rid, is_custom)
             + _shelf_reasons(rid, is_custom)

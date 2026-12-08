@@ -154,6 +154,7 @@ class ReadinessRosterRowDto:
     status: str = "uncertified"
     certified: bool = False
     needs_recert: bool = False
+    certification_id: strawberry.ID | None = None
     certified_at: str | None = None
     quiz_version: int | None = None
     current_version: int = 1
@@ -491,6 +492,11 @@ def _build_readiness_roster_sync(
                 status=st["status"],
                 certified=bool(st["certified"]),
                 needs_recert=bool(st["needsRecert"]),
+                certification_id=(
+                    strawberry.ID(str(st["certificationId"]))
+                    if st.get("certificationId")
+                    else None
+                ),
                 certified_at=st["certifiedAt"],
                 quiz_version=st["quizVersion"],
                 current_version=int(st["currentVersion"]),
