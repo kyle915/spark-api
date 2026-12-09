@@ -58,24 +58,41 @@ def detect_msrp_price_drift(
     start = today - timedelta(days=30)
     hub = build_shelf_voice_hub(tenant_id, start, today)
     target = effective_target_msrp(tenant)
-    baseline = float(target) if target is not None else hub.get("median_price")
-    if not baseline or baseline <= 0:
+    raw_baseline = target if target is not None else hub.get("median_price")
+    try:
+        baseline = (
+            float(raw_baseline)
+            if raw_baseline is not None and str(raw_baseline).strip() != ""
+            else 0.0
+        )
+    except (TypeError, ValueError):
+        baseline = 0.0
+    if baseline <= 0:
         return []
 
     drifts: list[tuple[float, dict]] = []
     for st in hub.get("stores") or []:
         latest = st.get("latest_price")
-        if latest is None:
+        if latest is None or str(latest).strip() == "":
             continue
-        pct_diff = classify_price_drift_pct(float(latest), float(baseline))
+        try:
+            latest_f = float(latest)
+        except (TypeError, ValueError):
+            continue
+        pct_diff = classify_price_drift_pct(latest_f, baseline)
         if pct_diff is None or abs(pct_diff) < MSRP_DRIFT_MIN_PCT:
             continue
-        drifts.append((abs(pct_diff), {**st, "drift_pct": pct_diff}))
+        drifts.append((abs(pct_diff), {**st, "latest_price": latest_f, "drift_pct": pct_diff}))
 
     drifts.sort(key=lambda x: -x[0])
     out: list[tuple[Finding, date, date]] = []
     for idx, (_abs_pct, st) in enumerate(drifts[:MSRP_DRIFT_MAX_FINDINGS], start=1):
-        store_label = str(st.get("store_label") or st.get("retailer") or "Store").strip()
+        store_label = str(
+            st.get("store_name")
+            or st.get("store_label")
+            or st.get("retailer")
+            or "Store"
+        ).strip()
         store_key = str(st.get("store_key") or _slug(store_label))
         latest_price = float(st["latest_price"])
         drift_pct = round(float(st["drift_pct"]), 1)
@@ -192,7 +209,11 @@ def detect_store_fatigue_rebook(
 
     start = today - timedelta(days=180)
     curve = build_repeat_visit_curve(tenant_id, start, today)
-    ordinals = {row["bucket"]: row for row in (curve.get("by_visit_ordinal") or [])}
+    ordinals = {
+        str(row.get("key") or row.get("bucket")): row
+        for row in (curve.get("by_visit_ordinal") or [])
+        if isinstance(row, dict) and (row.get("key") or row.get("bucket"))
+    }
     v1 = ordinals.get("visit_1")
     v4 = ordinals.get("visit_4_plus") or ordinals.get("visit_3")
     if not v1 or not v4:
@@ -209,13 +230,18 @@ def detect_store_fatigue_rebook(
     v4_label = "4th+ visits" if ordinals.get("visit_4_plus") else "3rd visits"
     v4_count = int(v4.get("visits") or 0)
     v1_count = int(v1.get("visits") or 0)
-    rec_cadence = str(curve.get("recommended_cadence") or "").strip()
+    rec_cadence = str(curve.get("recommended_cadence") or "").strip().rstrip(".")
+
+    def _cadence_suffix(prefix: str) -> str:
+        if not rec_cadence:
+            return ""
+        if rec_cadence.lower().startswith("best rebook cadence:"):
+            return f" {rec_cadence}."
+        return f" {prefix}: {rec_cadence}."
 
     if c4_f <= c1_f * 0.85:
         drop_pts = round(c1_f - c4_f, 1)
-        cadence_clause = (
-            f" Best repeat cadence so far: {rec_cadence}." if rec_cadence else ""
-        )
+        cadence_clause = _cadence_suffix("Best repeat cadence so far")
         template = (
             f"Repeat-store conversion cools from {c1_f:.1f}% on Visit 1 ({v1_count} demos) "
             f"to {c4_f:.1f}% on {v4_label} ({v4_count} demos, -{drop_pts:.1f} pts) — rotate "
@@ -247,9 +273,7 @@ def detect_store_fatigue_rebook(
 
     if c4_f >= c1_f * 1.15:
         lift_pts = round(c4_f - c1_f, 1)
-        cadence_clause = (
-            f" Sweet spot cadence: {rec_cadence}." if rec_cadence else ""
-        )
+        cadence_clause = _cadence_suffix("Sweet spot cadence")
         template = (
             f"Repeat visits compound strongly: conversion climbs from {c1_f:.1f}% on Visit 1 "
             f"({v1_count} demos) to {c4_f:.1f}% on {v4_label} ({v4_count} demos, +{lift_pts:.1f} pts).{cadence_clause}"
@@ -319,7 +343,22 @@ def detect_sku_retailer_mismatch(
         return []
 
     lead_banner = best.top_retailers[0]
-    lead_name = getattr(lead_banner, "name", "") or "top retailer"
+    if isinstance(lead_banner, str):
+        lead_name = lead_banner.strip() or "top retailer"
+    elif isinstance(lead_banner, dict):
+        lead_name = (
+            str(lead_banner.get("retailer_name") or lead_banner.get("name") or "").strip()
+            or "top retailer"
+        )
+    else:
+        lead_name = (
+            str(
+                getattr(lead_banner, "retailer_name", "")
+                or getattr(lead_banner, "name", "")
+                or ""
+            ).strip()
+            or "top retailer"
+        )
     template = (
         f"{best.product_name} is a breakout SKU at {best_conv:.1f}% conversion across "
         f"{best.demos_count} demos (vs. {avg_conv_r:.1f}% brand SKU avg), led by {lead_name} — "
