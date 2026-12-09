@@ -1541,12 +1541,35 @@ if not _IS_SQLITE:
             assert "Alpha Store 2" in sent_emails[0].html
 
             # 3) Recurring shift series creates Request + Event occurrences
+            location = em.Location.objects.create(
+                name="Austin", code="AUS", zip="78701", created_by=sys_user,
+            )
+            retailer_a = self.create_retailer(
+                name="Whole Foods Lamar",
+                address="100 Main St",
+                store_contact="Mgr",
+                location=location,
+                tenant=brand_a,
+            )
+            client_row_a = self.create_client(
+                name="Alpha Brand", email="alpha@client.test", tenant=brand_a,
+            )
+            distributor_a = self.create_distributor(
+                name="Alpha Dist",
+                email="dist@client.test",
+                location=location,
+                tenant=brand_a,
+            )
+            self.create_event_type("Demo", brand_a)
             src_req = self.create_request(
                 name="Recurring Demo",
                 date=datetime.combine(base_day, time(0, 0), tzinfo=LA),
                 start_time=s1,
                 end_time=e1,
                 address="100 Main St",
+                client=client_row_a,
+                distributor=distributor_a,
+                retailer=retailer_a,
                 request_type=req_type_a,
                 tenant=brand_a,
                 status=req_status_a,
