@@ -1453,7 +1453,7 @@ if not _IS_SQLITE:
             brand_a = self.create_tenant(name="Brand Alpha")
             brand_b = self.create_tenant(name="Brand Beta")
             pacific = em.TimeZone.objects.create(
-                name="Pacific", code="America/Los_Angeles", offset=-480
+                name="Pacific", code="PST", offset=-480
             )
             ev_status_a = self.create_event_status("Approved", brand_a, slug="approved")
             req_status_a = self.create_request_status("Approved", brand_a, slug="approved")
