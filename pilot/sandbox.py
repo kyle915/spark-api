@@ -11,68 +11,6 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 from typing import Any
-from urllib.parse import quote
-
-
-def _svg_data_uri(
-    *,
-    title: str,
-    subtitle: str,
-    badge: str,
-    accent: str,
-    bg: str,
-    cans: int = 5,
-    gap_index: int | None = None,
-    price_tag: str | None = "$2.49",
-) -> str:
-    """Generate a crisp, reliable inline SVG shelf / activation visual card."""
-    can_elems: list[str] = []
-    start_x = 76
-    step = 76
-    for idx in range(min(cans, 6)):
-        x = start_x + idx * step
-        if gap_index is not None and idx == gap_index:
-            can_elems.append(
-                f'<rect x="{x}" y="118" width="54" height="128" rx="10" '
-                f'fill="none" stroke="#c2410c" stroke-width="2.5" stroke-dasharray="6 5"/>'
-                f'<text x="{x + 27}" y="186" text-anchor="middle" '
-                f'font-family="system-ui,sans-serif" font-size="11" font-weight="700" fill="#a8340f">OOS</text>'
-            )
-        else:
-            can_elems.append(
-                f'<rect x="{x}" y="112" width="54" height="134" rx="10" fill="{accent}" opacity="0.92"/>'
-                f'<rect x="{x + 6}" y="122" width="42" height="10" rx="3" fill="#ffffff" opacity="0.35"/>'
-                f'<text x="{x + 27}" y="176" text-anchor="middle" '
-                f'font-family="system-ui,sans-serif" font-size="8.5" font-weight="700" fill="#ffffff">MEADOWLARK</text>'
-                f'<text x="{x + 27}" y="192" text-anchor="middle" '
-                f'font-family="system-ui,sans-serif" font-size="8.5" fill="#f6f6f2" opacity="0.9">12oz</text>'
-            )
-
-    tag_elem = (
-        f'<rect x="448" y="254" width="84" height="32" rx="6" fill="#ffffff" stroke="#14160f" stroke-width="1.5"/>'
-        f'<text x="490" y="275" text-anchor="middle" font-family="ui-monospace,monospace" '
-        f'font-size="15" font-weight="700" fill="#14160f">{price_tag}</text>'
-        if price_tag
-        else '<rect x="424" y="254" width="108" height="32" rx="6" fill="#fff1ec" stroke="#c2410c" stroke-width="1.5"/>'
-        '<text x="478" y="274" text-anchor="middle" font-family="system-ui,sans-serif" '
-        'font-size="11" font-weight="700" fill="#a8340f">MISSING TAG</text>'
-    )
-
-    svg = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 360" width="600" height="360">'
-        f'<rect width="600" height="360" fill="{bg}"/>'
-        f'<rect x="28" y="24" width="544" height="312" rx="18" fill="#ffffff" stroke="#dcddd5" stroke-width="1.5"/>'
-        f'<rect x="48" y="44" width="160" height="24" rx="12" fill="#f2f3ee" stroke="#dcddd5"/>'
-        f'<text x="128" y="60" text-anchor="middle" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700" fill="#14160f">{badge}</text>'
-        f'<text x="48" y="92" font-family="system-ui,sans-serif" font-size="16" font-weight="700" fill="#14160f">{title}</text>'
-        f'<rect x="48" y="246" width="504" height="10" rx="4" fill="#d6d7ce"/>'
-        f'{"".join(can_elems)}'
-        f'{tag_elem}'
-        f'<text x="48" y="276" font-family="system-ui,sans-serif" font-size="12" fill="#5b6052">{subtitle}</text>'
-        f'<text x="48" y="314" font-family="ui-monospace,monospace" font-size="10" fill="#7c8270">SPARK VERIFIED FIELD PROOF · ADMIN SANDBOX PREVIEW</text>'
-        f"</svg>"
-    )
-    return "data:image/svg+xml;charset=utf-8," + quote(svg)
 
 
 def build_sandbox_sample_brand(*, today: date | None = None) -> dict[str, Any]:
@@ -367,15 +305,7 @@ def build_sandbox_sample_brand(*, today: date | None = None) -> dict[str, Any]:
             "priceTagVisible": "yes",
             "price": "2.49",
             "outOfStockGap": "no",
-            "photoUrl": _svg_data_uri(
-                title="Greenway Barton Creek · Cold Box",
-                subtitle="6 front facings · clean eye-level block · $2.49 verified",
-                badge="ON SHELF · 6 FACINGS",
-                accent="#3b6e4c",
-                bg="#f6f6f2",
-                cans=6,
-                price_tag="$2.49",
-            ),
+            "photoUrl": "/sandbox-media/greenway-barton-after.jpg",
         },
         {
             "fileId": "sb-p2",
@@ -390,16 +320,7 @@ def build_sandbox_sample_brand(*, today: date | None = None) -> dict[str, Any]:
             "priceTagVisible": "no",
             "price": "2.89",
             "outOfStockGap": "yes",
-            "photoUrl": _svg_data_uri(
-                title="Greenway Northgate · Shelf Gap",
-                subtitle="OOS gap detected · missing shelf tag · +16% price drift",
-                badge="OOS GAP · MISSING TAG",
-                accent="#c2410c",
-                bg="#fff8f5",
-                cans=4,
-                gap_index=2,
-                price_tag=None,
-            ),
+            "photoUrl": "/sandbox-media/greenway-northgate-oos.jpg",
         },
         {
             "fileId": "sb-p3",
@@ -414,16 +335,7 @@ def build_sandbox_sample_brand(*, today: date | None = None) -> dict[str, Any]:
             "priceTagVisible": "yes",
             "price": "2.79",
             "outOfStockGap": "yes",
-            "photoUrl": _svg_data_uri(
-                title="Sunbelt #218 Oakridge · Earlier Visit",
-                subtitle="2 facings with 1 OOS slot before distributor restock",
-                badge="BEFORE · 2 FACINGS",
-                accent="#8b5e34",
-                bg="#faf8f3",
-                cans=3,
-                gap_index=1,
-                price_tag="$2.79",
-            ),
+            "photoUrl": "/sandbox-media/sunbelt-oakridge-before.jpg",
         },
         {
             "fileId": "sb-p4",
@@ -438,15 +350,7 @@ def build_sandbox_sample_brand(*, today: date | None = None) -> dict[str, Any]:
             "priceTagVisible": "yes",
             "price": "2.79",
             "outOfStockGap": "no",
-            "photoUrl": _svg_data_uri(
-                title="Sunbelt #218 Oakridge · Latest Visit",
-                subtitle="Expanded to 4 facings post-restock · +31.2% POS lift",
-                badge="AFTER · 4 FACINGS",
-                accent="#2d6a4f",
-                bg="#f4f8f5",
-                cans=4,
-                price_tag="$2.79",
-            ),
+            "photoUrl": "/sandbox-media/sunbelt-oakridge-after.jpg",
         },
         {
             "fileId": "sb-p5",
@@ -461,15 +365,7 @@ def build_sandbox_sample_brand(*, today: date | None = None) -> dict[str, Any]:
             "priceTagVisible": "yes",
             "price": "2.99",
             "outOfStockGap": "no",
-            "photoUrl": _svg_data_uri(
-                title="Alder & Pine Westside · Chilled Set",
-                subtitle="5 facings · 37.8% demo conversion · $2.99 premium retail",
-                badge="TOP DOOR · 37.8% CONV",
-                accent="#1d4e89",
-                bg="#f4f7fa",
-                cans=5,
-                price_tag="$2.99",
-            ),
+            "photoUrl": "/sandbox-media/alder-westside-tasting.jpg",
         },
         {
             "fileId": "sb-p6",
@@ -484,15 +380,7 @@ def build_sandbox_sample_brand(*, today: date | None = None) -> dict[str, Any]:
             "priceTagVisible": "no",
             "price": "2.49",
             "outOfStockGap": "no",
-            "photoUrl": _svg_data_uri(
-                title="Harvest Table Parkview · Missing Tag Flag",
-                subtitle="2 facings on shelf · price tag missing on lower tier",
-                badge="MISSING TAG · 2 FACINGS",
-                accent="#b45309",
-                bg="#fffbf2",
-                cans=2,
-                price_tag=None,
-            ),
+            "photoUrl": "/sandbox-media/harvest-parkview-missing-tag.jpg",
         },
         {
             "fileId": "sb-p7",
@@ -507,15 +395,7 @@ def build_sandbox_sample_brand(*, today: date | None = None) -> dict[str, Any]:
             "priceTagVisible": "yes",
             "price": "2.49",
             "outOfStockGap": "no",
-            "photoUrl": _svg_data_uri(
-                title="Greenway Barton Creek · Initial Audit",
-                subtitle="Started with 3 facings before Q4 velocity pitch",
-                badge="BEFORE · 3 FACINGS",
-                accent="#5c7a67",
-                bg="#f6f6f2",
-                cans=3,
-                price_tag="$2.49",
-            ),
+            "photoUrl": "/sandbox-media/greenway-barton-before.jpg",
         },
         {
             "fileId": "sb-p8",
@@ -530,15 +410,7 @@ def build_sandbox_sample_brand(*, today: date | None = None) -> dict[str, Any]:
             "priceTagVisible": "yes",
             "price": "2.59",
             "outOfStockGap": "no",
-            "photoUrl": _svg_data_uri(
-                title="Greenway Riverfront · Endcap",
-                subtitle="5 facings · Blood Orange Hibiscus lead SKU",
-                badge="ON SHELF · 5 FACINGS",
-                accent="#9d174d",
-                bg="#fdf5f8",
-                cans=5,
-                price_tag="$2.59",
-            ),
+            "photoUrl": "/sandbox-media/greenway-riverfront-endcap.jpg",
         },
     ]
 

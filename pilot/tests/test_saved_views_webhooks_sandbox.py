@@ -130,9 +130,10 @@ def test_sandbox_brand_payload_and_model_sql_compilation():
     assert len(payload["beforeAfterPairs"]) >= 2
     assert len(payload["competitorMarkets"]) >= 4
     assert all(
-        p["photoUrl"].startswith("data:image/svg+xml")
+        p["photoUrl"].startswith("/sandbox-media/") and p["photoUrl"].endswith(".jpg")
         for p in payload["shelfPhotos"]
     )
+    assert len({p["photoUrl"] for p in payload["shelfPhotos"]}) == len(payload["shelfPhotos"])
 
     # Confirm zero real brands, real retailers, or real street addresses appear.
     serialized = json.dumps(payload).lower()
