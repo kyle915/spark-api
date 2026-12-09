@@ -83,6 +83,7 @@ class PayrollTimesheetRow:
     qualified_referrals_count: int = 0
     referral_bonus: float = 0.0
     high_hours_check_warnings: int = 0
+    geofence_mismatch_miles: float | None = None
     total_payout: float | None = None
 
 
@@ -138,6 +139,7 @@ class PayrollShiftRow:
     extension_pay: float = 0.0
     mileage_miles: float = 0.0
     mileage_reimbursement: float = 0.0
+    geofence_mismatch_miles: float | None = None
 
 
 def _ambassador_label(amb) -> tuple[str, str | None, str | None]:
@@ -459,20 +461,25 @@ def _shift_rows_for_bookings(bookings, *, with_ambassador: bool = False) -> list
         )
     }
 
-    # First clock-in / last clock-out attendance uuid per (event, BA).
+    # First clock-in / last clock-out attendance uuid + first clock-in GPS per (event, BA).
+    from ambassadors.geofence import geofence_mismatch_miles as _calc_geofence_mismatch
+
     in_uuid: dict[tuple[int, int], str] = {}
     out_uuid: dict[tuple[int, int], str] = {}
-    for ev_id, a_id, src, att_uuid in (
+    in_coords: dict[tuple[int, int], list[float]] = {}
+    for ev_id, a_id, src, att_uuid, coords in (
         Attendance.objects.filter(
             event_id__in=event_ids,
             ambassador_id__in=amb_ids,
             source__name__in=["clock_in", "clock_out"],
         )
         .order_by("clock_time", "id")
-        .values_list("event_id", "ambassador_id", "source__name", "uuid")
+        .values_list("event_id", "ambassador_id", "source__name", "uuid", "coordinates")
     ):
         if src == "clock_in":
             in_uuid.setdefault((ev_id, a_id), str(att_uuid))
+            if coords and (ev_id, a_id) not in in_coords:
+                in_coords[(ev_id, a_id)] = list(coords)
         else:
             out_uuid[(ev_id, a_id)] = str(att_uuid)
 
@@ -542,6 +549,7 @@ def _shift_rows_for_bookings(bookings, *, with_ambassador: bool = False) -> list
             extension_pay=ext_pay,
             mileage_miles=round(shift_miles, 2),
             mileage_reimbursement=round(shift_mreimb, 2),
+            geofence_mismatch_miles=_calc_geofence_mismatch(in_coords.get(key), ev),
         )
         if with_ambassador and b.ambassador is not None:
             name, _email, phone = _ambassador_label(b.ambassador)
@@ -597,7 +605,7 @@ class PayrollQueries:
                 Event.objects.filter(
                     date__date__gte=start, date__date__lte=end
                 )
-                .select_related("tenant")
+                .select_related("tenant", "request")
                 .prefetch_related("ambassadors_events__ambassador__user")
                 .order_by("date")
             )
@@ -611,12 +619,30 @@ class PayrollQueries:
             facts = clock_facts(event_ids)
             rates = rate_map(event_ids)
 
+            from ambassadors.geofence import geofence_mismatch_miles as _calc_geofence_mismatch
+            from ambassadors.models import Attendance
+
+            in_coords: dict[tuple[int, int], list[float]] = {}
+            if event_ids:
+                for ev_id, a_id, coords in (
+                    Attendance.objects.filter(
+                        event_id__in=event_ids,
+                        source__name="clock_in",
+                        coordinates__isnull=False,
+                    )
+                    .order_by("clock_time", "id")
+                    .values_list("event_id", "ambassador_id", "coordinates")
+                ):
+                    if ev_id is not None and a_id is not None and coords:
+                        in_coords.setdefault((int(ev_id), int(a_id)), list(coords))
+
             # ambassador_id -> aggregate dict
             agg: dict[int, dict] = defaultdict(
                 lambda: {
                     "uuid": None, "name": "", "email": None, "phone": None,
                     "shifts": 0, "hours": 0.0, "estimated_shifts": 0,
                     "pay": 0.0, "any_pay": False, "missing_rate": 0,
+                    "geofence_mismatch_miles": None,
                 }
             )
             user_to_amb: dict[int, int] = {}
@@ -655,6 +681,12 @@ class PayrollQueries:
                         a["any_pay"] = True
                     else:
                         a["missing_rate"] += 1
+                    shift_mismatch = _calc_geofence_mismatch(in_coords.get(key), ev)
+                    if shift_mismatch is not None and (
+                        a["geofence_mismatch_miles"] is None
+                        or shift_mismatch > a["geofence_mismatch_miles"]
+                    ):
+                        a["geofence_mismatch_miles"] = shift_mismatch
 
             extras_by_amb = compute_payroll_extras(
                 events=events,
@@ -735,6 +767,8 @@ class PayrollQueries:
                     flags.append("unverified_hours")
                 if hi_warnings > 0:
                     flags.append("high_hours_check")
+                if a["geofence_mismatch_miles"] is not None:
+                    flags.append("geofence_mismatch")
                 if flags:
                     flagged += 1
                 rows.append(
@@ -763,6 +797,7 @@ class PayrollQueries:
                         qualified_referrals_count=ref_count,
                         referral_bonus=ref_bonus,
                         high_hours_check_warnings=hi_warnings,
+                        geofence_mismatch_miles=a["geofence_mismatch_miles"],
                         total_payout=row_payout,
                     )
                 )
@@ -822,7 +857,7 @@ class PayrollQueries:
                 is_approved=True,
                 event__date__date__gte=start,
                 event__date__date__lte=end,
-            ).select_related("event", "event__tenant", "event__timezone")
+            ).select_related("event", "event__tenant", "event__timezone", "event__request")
             if not is_admin:
                 qs = qs.filter(event__tenant_id__in=(allowed or set()))
             elif resolved_tid is not None:
@@ -871,7 +906,7 @@ class PayrollQueries:
                 event__date__date__gte=start,
                 event__date__date__lte=end,
             ).select_related(
-                "event", "event__tenant", "event__timezone", "ambassador__user"
+                "event", "event__tenant", "event__timezone", "event__request", "ambassador__user"
             )
             if not is_admin:
                 qs = qs.filter(event__tenant_id__in=(allowed or set()))

@@ -362,9 +362,9 @@ class AmbassadorMutations:
 
         try:
             resolved_event_id = resolve_id_to_int(input.event_id)
-            event = await Event.objects.select_related("tenant").aget(
-                id=resolved_event_id
-            )
+            event = await Event.objects.select_related(
+                "tenant", "request", "timezone"
+            ).aget(id=resolved_event_id)
         except (Event.DoesNotExist, ValueError, TypeError, GraphQLError):
             return InviteAmbassadorToShiftResponse(
                 success=False,
@@ -379,6 +379,41 @@ class AmbassadorMutations:
                 client_mutation_id=input.client_mutation_id,
             )
 
+        # Cross-tenant double-booking guard: prevent overlapping assignments
+        # unless the staff caller explicitly opts in with forceOverlap=true.
+        target_start = getattr(event, "start_time", None) or getattr(
+            event, "date", None
+        )
+        target_end = getattr(event, "new_end_time", None) or getattr(
+            event, "end_time", None
+        )
+        if target_start is not None and not bool(
+            getattr(input, "force_overlap", False)
+        ):
+            from ambassadors.geofence import event_venue_coords
+            from staffing.conflicts import find_ba_shift_conflicts
+
+            venue_coords = event_venue_coords(event)
+            conflicts = await sync_to_async(find_ba_shift_conflicts)(
+                [int(ambassador.id)],
+                target_start,
+                target_end,
+                exclude_event_id=int(event.id),
+                target_lat=venue_coords[0] if venue_coords else None,
+                target_lng=venue_coords[1] if venue_coords else None,
+                target_address=getattr(event, "address", None),
+            )
+            conflict = conflicts.get(int(ambassador.id))
+            if conflict is not None and conflict.has_time_conflict:
+                return InviteAmbassadorToShiftResponse(
+                    success=False,
+                    message=(
+                        f"Double-booking conflict: {conflict.conflict_summary}. "
+                        "Pass forceOverlap to assign anyway."
+                    ),
+                    client_mutation_id=input.client_mutation_id,
+                )
+
         # "Assign" — book the BA directly (approved) instead of sending an
         # offer. Routes through the shared _ensure_approved_booking helper so
         # it matches every other hire/approve path AND idempotently flips an
@@ -386,8 +421,6 @@ class AmbassadorMutations:
         # The shift then shows up instantly on the BA's Today / My Shifts
         # screens with a clock-in entry point — no BA acceptance needed.
         if getattr(input, "approved", False):
-            from asgiref.sync import sync_to_async
-
             from jobs.mutations import _ensure_approved_booking
 
             try:
@@ -511,7 +544,6 @@ class AmbassadorMutations:
         # spawned this event so the activity timeline on the request
         # detail page picks it up. Best-effort; never raises.
         try:
-            from asgiref.sync import sync_to_async
             from events.models import Request, RequestActivityLog
 
             req = None
@@ -1758,6 +1790,7 @@ class ClockInToShiftInput:
     event_uuid: strawberry.ID | None = None
     latitude: float | None = None
     longitude: float | None = None
+    confirm_far: bool | None = False
     client_mutation_id: strawberry.ID | None = None
 
 
@@ -1799,6 +1832,8 @@ class ShiftAttendanceResponse:
     attendance_uuid: str | None = None
     clock_time: str | None = None
     kind: str | None = None  # "arrived" | "clock_in" | "clock_out"
+    geofence_warning: bool = False
+    geofence_mismatch_miles: float | None = None
 
 
 @strawberry.input
@@ -1956,7 +1991,7 @@ def _resolve_amb_event_by_uuid(uuid: str):
     from ambassadors.models import AmbassadorEvent
     try:
         return AmbassadorEvent.objects.select_related(
-            "ambassador", "ambassador__user", "event"
+            "ambassador", "ambassador__user", "event", "event__request"
         ).get(uuid=uuid)
     except AmbassadorEvent.DoesNotExist:
         return None
@@ -1975,7 +2010,7 @@ def _resolve_amb_event_for_actor_by_event(event_uuid: str, actor):
         return None
     return (
         AmbassadorEvent.objects.select_related(
-            "ambassador", "ambassador__user", "event"
+            "ambassador", "ambassador__user", "event", "event__request"
         )
         .filter(event__uuid=event_uuid, ambassador__user_id=actor_id)
         .order_by("-id")
@@ -2828,6 +2863,7 @@ def _auto_confirm_on_attendance(amb_event, kind: str) -> None:
 
 async def _do_attendance(info, input, *, kind: str) -> "ShiftAttendanceResponse":
     actor = info.context.request.user
+    client_mutation_id = getattr(input, "client_mutation_id", None)
 
     def _go():
         amb_event = None
@@ -2838,36 +2874,65 @@ async def _do_attendance(info, input, *, kind: str) -> "ShiftAttendanceResponse"
                 str(input.event_uuid), actor
             )
         if not amb_event:
-            return None, "Shift not found."
+            return None, "Shift not found.", False, None
         # Authz — BA can only clock themselves
         own_user_id = (
             amb_event.ambassador.user_id if amb_event.ambassador else None
         )
         if own_user_id and getattr(actor, "id", None) != own_user_id:
-            return None, "Not your shift."
+            return None, "Not your shift.", False, None
         if kind == "clock_in":
             from ambassadors.checkin_web import clock_in_is_for_a_past_day
 
             if clock_in_is_for_a_past_day(amb_event.event):
-                return None, (
-                    "That shift's day is over, so there's no clock to start. "
-                    "Ask your lead to add the hours."
+                return (
+                    None,
+                    (
+                        "That shift's day is over, so there's no clock to start. "
+                        "Ask your lead to add the hours."
+                    ),
+                    False,
+                    None,
                 )
         coords = None
         if input.latitude is not None and input.longitude is not None:
             coords = [float(input.latitude), float(input.longitude)]
+        mismatch = None
+        if kind == "clock_in" and coords is not None:
+            from ambassadors.geofence import geofence_mismatch_miles
+
+            mismatch = geofence_mismatch_miles(coords, amb_event.event)
+            if mismatch is not None and not bool(
+                getattr(input, "confirm_far", False)
+            ):
+                venue_name = (
+                    getattr(amb_event.event, "name", None) or "the venue"
+                ).strip() or "the venue"
+                return (
+                    None,
+                    (
+                        f"You appear to be {mismatch:.1f} mi from {venue_name}. "
+                        "Confirm you are at the venue to clock in."
+                    ),
+                    True,
+                    mismatch,
+                )
         att = _record_attendance(
             amb_event=amb_event, source_name=kind,
             coordinates=coords, actor=actor,
         )
         _auto_confirm_on_attendance(amb_event, kind)
-        return att, "OK"
+        return att, "OK", False, mismatch
 
-    att, msg = await sync_to_async(_go)()
+    att, msg, geofence_warning, geofence_mismatch = await sync_to_async(_go)()
     if att is None:
         return ShiftAttendanceResponse(
-            success=False, message=msg,
-            client_mutation_id=None, kind=None,
+            success=False,
+            message=msg,
+            client_mutation_id=client_mutation_id,
+            kind=None,
+            geofence_warning=geofence_warning,
+            geofence_mismatch_miles=geofence_mismatch,
         )
 
     # BA referral program — a clock-out is the "completed a shift" signal.
@@ -2916,10 +2981,12 @@ async def _do_attendance(info, input, *, kind: str) -> "ShiftAttendanceResponse"
     return ShiftAttendanceResponse(
         success=True,
         message=msg,
-        client_mutation_id=None,
+        client_mutation_id=client_mutation_id,
         attendance_uuid=str(att.uuid),
         clock_time=att.clock_time.isoformat(),
         kind=kind,
+        geofence_warning=False,
+        geofence_mismatch_miles=geofence_mismatch,
     )
 
 

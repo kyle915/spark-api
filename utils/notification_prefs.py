@@ -26,6 +26,12 @@ logger = logging.getLogger(__name__)
 
 AUDIENCE_CLIENT = "client"
 AUDIENCE_STAFF = "staff"
+DIGEST_SCOPE_PREF_KEY = "digest_scope"
+TERRITORY_SCOPED_CATEGORIES: frozenset[str] = frozenset(
+    {"approved_recaps", "digests", "request_updates"}
+)
+_MAX_SCOPE_ITEMS = 50
+_MAX_RETAILER_LEN = 120
 
 
 @dataclass(frozen=True)
@@ -207,8 +213,208 @@ def _muted_lower_any_context(category: str, emails: list[str]) -> set[str]:
         return pool.submit(_in_thread).result(timeout=10)
 
 
-def drop_muted_recipients(envelope) -> None:
-    """Remove recipients who muted this email's category, in place.
+def normalize_digest_territory_scope(
+    states: list[str] | None = None,
+    retailers: list[str] | None = None,
+) -> dict[str, list[str]]:
+    """Normalize ``digest_scope`` to uppercase 2-letter states & trimmed retailers."""
+    from utils.graphql.territory import normalize_chains, normalize_states
+
+    clean_states = normalize_states(states)[:_MAX_SCOPE_ITEMS]
+    clean_retailers = [
+        item[:_MAX_RETAILER_LEN]
+        for item in normalize_chains(retailers)[:_MAX_SCOPE_ITEMS]
+        if item[:_MAX_RETAILER_LEN].strip()
+    ]
+    return {"states": clean_states, "retailers": clean_retailers}
+
+
+def get_user_digest_territory_scope(user_id: int) -> dict[str, list[str]]:
+    """Read ``UserPreference.prefs["digest_scope"]`` for ``user_id`` (fails open)."""
+    if not user_id:
+        return {"states": [], "retailers": []}
+    try:
+        from tenants.models import UserPreference
+
+        prefs = (
+            UserPreference.objects.filter(user_id=int(user_id))
+            .values_list("prefs", flat=True)
+            .first()
+        )
+    except Exception as exc:  # noqa: BLE001 - fail open on read error
+        logger.warning("digest territory scope lookup failed user=%s: %s", user_id, exc)
+        return {"states": [], "retailers": []}
+    raw = prefs.get(DIGEST_SCOPE_PREF_KEY) if isinstance(prefs, dict) else None
+    if not isinstance(raw, dict):
+        return {"states": [], "retailers": []}
+    return normalize_digest_territory_scope(
+        raw.get("states") if isinstance(raw.get("states"), list) else None,
+        raw.get("retailers") if isinstance(raw.get("retailers"), list) else None,
+    )
+
+
+def set_user_digest_territory_scope(
+    user_id: int,
+    *,
+    states: list[str] | None = None,
+    retailers: list[str] | None = None,
+) -> dict[str, list[str]]:
+    """Persist ``UserPreference.prefs["digest_scope"]`` without clobbering other keys."""
+    from tenants.models import UserPreference
+
+    normalized = normalize_digest_territory_scope(states, retailers)
+    pref, _ = UserPreference.objects.get_or_create(user_id=int(user_id))
+    current = dict(pref.prefs) if isinstance(pref.prefs, dict) else {}
+    current[DIGEST_SCOPE_PREF_KEY] = normalized
+    pref.prefs = current
+    pref.save(update_fields=["prefs", "updated_at"])
+    return normalized
+
+
+def _scope_matches(
+    scope: dict[str, list[str]],
+    *,
+    state: str | None = None,
+    retailer: str | None = None,
+) -> bool:
+    """Return True if ``(state, retailer)`` passes ``scope`` (fails open when unset)."""
+    cfg_states = scope.get("states") or []
+    cfg_retailers = scope.get("retailers") or []
+    if not cfg_states and not cfg_retailers:
+        return True
+
+    clean_state = (state or "").strip().upper()
+    clean_retailer = " ".join(str(retailer or "").split()).casefold()
+    if not clean_state and not clean_retailer:
+        return True
+
+    if clean_state and clean_state in cfg_states:
+        return True
+    if clean_retailer and any(
+        needle.casefold() in clean_retailer for needle in cfg_retailers if needle
+    ):
+        return True
+    return False
+
+
+def recipient_matches_territory_scope(
+    user_id: int,
+    *,
+    state: str | None = None,
+    retailer: str | None = None,
+) -> bool:
+    """True if ``user_id``'s personal digest territory filter allows ``(state, retailer)``.
+
+    Fails OPEN when ``digest_scope`` is unset/empty, when no territory context
+    is supplied, or on any lookup failure. Returns True if either ``state``
+    matches a configured 2-letter state code OR ``retailer`` matches any
+    configured retailer substring (case-insensitive).
+    """
+    if not user_id:
+        return True
+    try:
+        scope = get_user_digest_territory_scope(int(user_id))
+        return _scope_matches(scope, state=state, retailer=retailer)
+    except Exception as exc:  # noqa: BLE001 - fail open
+        logger.warning(
+            "recipient_matches_territory_scope failed user=%s: %s", user_id, exc
+        )
+        return True
+
+
+def _territory_excluded_lower(
+    emails: list[str],
+    *,
+    state: str | None = None,
+    retailer: str | None = None,
+) -> set[str]:
+    """Lower-cased emails whose owner's ``digest_scope`` excludes ``(state, retailer)``."""
+    from django.db.models import Q
+
+    from tenants.models import UserPreference
+
+    wanted = {e.strip().lower() for e in emails if e and e.strip()}
+    if not wanted:
+        return set()
+    match = Q()
+    for e in wanted:
+        match |= Q(user__email__iexact=e)
+    rows = UserPreference.objects.filter(match).values_list("user__email", "prefs")
+    excluded: set[str] = set()
+    for email, prefs in rows:
+        addr = (email or "").strip().lower()
+        if addr not in wanted or not isinstance(prefs, dict):
+            continue
+        raw = prefs.get(DIGEST_SCOPE_PREF_KEY)
+        if not isinstance(raw, dict):
+            continue
+        scope = normalize_digest_territory_scope(
+            raw.get("states") if isinstance(raw.get("states"), list) else None,
+            raw.get("retailers") if isinstance(raw.get("retailers"), list) else None,
+        )
+        if not _scope_matches(scope, state=state, retailer=retailer):
+            excluded.add(addr)
+    return excluded
+
+
+def _territory_excluded_lower_any_context(
+    emails: list[str],
+    *,
+    state: str | None = None,
+    retailer: str | None = None,
+) -> set[str]:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return _territory_excluded_lower(emails, state=state, retailer=retailer)
+
+    def _in_thread() -> set[str]:
+        from django.db import close_old_connections, connections
+
+        close_old_connections()
+        try:
+            return _territory_excluded_lower(emails, state=state, retailer=retailer)
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(_in_thread).result(timeout=10)
+
+
+def _envelope_territory_context(
+    envelope,
+    *,
+    state: str | None = None,
+    retailer: str | None = None,
+) -> tuple[str | None, str | None]:
+    ctx = getattr(envelope, "context", None)
+    ctx_dict = ctx if isinstance(ctx, dict) else {}
+    eff_state = (
+        state
+        or getattr(envelope, "territory_state", None)
+        or ctx_dict.get("territory_state")
+        or ctx_dict.get("state_code")
+    )
+    eff_retailer = (
+        retailer
+        or getattr(envelope, "territory_retailer", None)
+        or ctx_dict.get("territory_retailer")
+        or ctx_dict.get("retailer_name")
+    )
+    return (
+        str(eff_state).strip() if eff_state else None,
+        str(eff_retailer).strip() if eff_retailer else None,
+    )
+
+
+def drop_muted_recipients(
+    envelope,
+    *,
+    state: str | None = None,
+    retailer: str | None = None,
+) -> None:
+    """Remove recipients who muted this email's category (or whose personal
+    territory filter excludes it), in place.
 
     No-op for emails outside every category. Never raises.
     """
@@ -219,11 +425,27 @@ def drop_muted_recipients(envelope) -> None:
     cc_emails = list(getattr(envelope, "cc_emails", None) or [])
     if not to_emails and not cc_emails:
         return
+    all_emails = to_emails + cc_emails
+    muted: set[str] = set()
     try:
-        muted = _muted_lower_any_context(category, to_emails + cc_emails)
+        muted |= _muted_lower_any_context(category, all_emails)
     except Exception as exc:  # noqa: BLE001 - never block mail on a lookup
         logger.warning("notification preference lookup failed (%s): %s", category, exc)
-        return
+
+    if category in TERRITORY_SCOPED_CATEGORIES:
+        eff_state, eff_retailer = _envelope_territory_context(
+            envelope, state=state, retailer=retailer
+        )
+        if eff_state or eff_retailer:
+            try:
+                muted |= _territory_excluded_lower_any_context(
+                    all_emails, state=eff_state, retailer=eff_retailer
+                )
+            except Exception as exc:  # noqa: BLE001 - fail open on territory lookup
+                logger.warning(
+                    "territory scope lookup failed (%s): %s", category, exc
+                )
+
     if not muted:
         return
     keep = lambda emails: [  # noqa: E731

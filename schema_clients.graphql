@@ -1455,6 +1455,7 @@ type Attendance implements Node {
   createdAt: String!
   updatedAt: String!
   ambassador: Ambassador
+  geofenceMismatchMiles: Float
 }
 
 type AttendanceCountableConnection {
@@ -1897,6 +1898,19 @@ type BrandGroupCompare {
   notes: [String!]!
 }
 
+type BrandGroupPortfolio {
+  groupPk: Int!
+  groupName: String!
+  startDate: Date
+  endDate: Date
+  compare: BrandGroupCompare!
+  brandFinancials: [BrandPortfolioFinancialRow!]!
+  upcomingEvents: [BrandPortfolioEventRow!]!
+  mapStores: [BrandPortfolioStoreRow!]!
+  recentPhotos: [BrandPortfolioPhotoRow!]!
+  qbrHighlights: [String!]!
+}
+
 type BrandGroupType {
   pk: Int!
   name: String!
@@ -2034,6 +2048,54 @@ type BrandKitWebsiteDraftResponse {
   suggestedSkus: [String!]!
   competitors: [String!]!
   citations: [BrandKitWebsiteDraftCitationType!]!
+}
+
+type BrandPortfolioEventRow {
+  eventUuid: String!
+  tenantPk: Int!
+  brandName: String!
+  name: String!
+  address: String!
+  city: String!
+  state: String!
+  startsAt: String
+  endsAt: String
+  status: String!
+  latitude: Float
+  longitude: Float
+}
+
+type BrandPortfolioFinancialRow {
+  tenantPk: Int!
+  name: String!
+  openRequests: Int!
+  upcomingEvents: Int!
+  invoicedCents: Int!
+  outstandingCents: Int!
+  overdueCents: Int!
+}
+
+type BrandPortfolioPhotoRow {
+  url: String!
+  thumbUrl: String!
+  brandName: String!
+  storeName: String!
+  eventDate: String!
+  caption: String!
+}
+
+type BrandPortfolioStoreRow {
+  storeName: String!
+  address: String!
+  city: String!
+  state: String!
+  latitude: Float!
+  longitude: Float!
+  brandNames: [String!]!
+  eventsCount: Int!
+  unitsSold: Int!
+  consumersSampled: Int!
+  conversionPct: Float
 }
 
 type BrandReadinessRosterDto {
@@ -2255,6 +2317,24 @@ type BulkRecapsResponse {
   skippedCount: Int!
 }
 
+input BulkRescheduleEventsInput {
+  clientMutationId: ID = null
+  eventIds: [ID!]!
+  deltaDays: Int = null
+  targetDate: String = null
+  reason: String = null
+}
+
+type BulkRescheduleEventsResponse {
+  success: Boolean!
+  message: String!
+  movedCount: Int!
+  skippedCount: Int!
+  movedEventIds: [ID!]!
+  skippedReasons: [String!]!
+  clientMutationId: ID
+}
+
 type BulkResolvePosAliasesOutcome {
   ok: Boolean!
   resolvedRows: Int!
@@ -2363,6 +2443,14 @@ type BuyerPitchDeckSummary {
   deckType: String!
   inquiryCount: Int!
   lastInquiryAt: String
+}
+
+type CalendarFeedInfo {
+  icsUrl: String!
+  webcalUrl: String!
+  googleCalendarUrl: String!
+  scope: String!
+  tokenVersion: Int!
 }
 
 type CalloutLink {
@@ -2775,6 +2863,27 @@ type Client implements Node {
   tenantId: ID!
   createdAt: String!
   updatedAt: String!
+}
+
+type ClientChannelWebhook {
+  uuid: String!
+  name: String!
+  provider: String!
+  url: String!
+  urlPreview: String!
+  events: [String!]!
+  isActive: Boolean!
+  lastDeliveryAt: String
+  lastStatusCode: Int
+  consecutiveFailures: Int!
+}
+
+type ClientChannelWebhookResponse {
+  success: Boolean!
+  message: String!
+  webhook: ClientChannelWebhook
+  httpStatus: Int
+  clientMutationId: ID
 }
 
 type ClientCountableConnection {
@@ -4234,6 +4343,22 @@ input CreateReceiptCampaignInput {
   productImage: String = null
 }
 
+input CreateRecurringRequestSeriesInput {
+  clientMutationId: ID = null
+  sourceRequestId: ID!
+  cadence: String!
+  occurrences: Int!
+}
+
+type CreateRecurringRequestSeriesResponse {
+  success: Boolean!
+  message: String!
+  createdCount: Int!
+  createdRequestUuids: [String!]!
+  createdDates: [String!]!
+  clientMutationId: ID
+}
+
 input CreateRequestDetailInput {
   clientMutationId: ID = null
   isTableNeeded: Boolean! = false
@@ -5161,6 +5286,18 @@ type DemoKitCustodyDto {
 input DetachRequestsFromPlanInput {
   clientMutationId: ID = null
   requestIds: [ID!]!
+}
+
+type DigestTerritoryScope {
+  states: [String!]!
+  retailers: [String!]!
+}
+
+type DigestTerritoryScopeResponse {
+  success: Boolean!
+  message: String!
+  scope: DigestTerritoryScope!
+  clientMutationId: ID
 }
 
 input DisableAmbassadorInput {
@@ -6679,6 +6816,7 @@ input InviteAmbassadorToShiftInput {
   ambassadorId: ID!
   eventId: ID!
   approved: Boolean! = false
+  forceOverlap: Boolean = false
 }
 
 type InviteAmbassadorToShiftResponse {
@@ -7554,6 +7692,7 @@ type LiveBoardBA {
   phone: String
   brandCertified: Boolean!
   certStatus: String!
+  geofenceMismatchMiles: Float
 }
 
 type LiveBoardShift {
@@ -7578,6 +7717,7 @@ type LiveBoardShift {
   lng: Float
   locationSource: String
   checkinCode: String
+  geofenceMismatchMiles: Float
 }
 
 """
@@ -7966,6 +8106,7 @@ type Mutation {
   updateEvent(input: UpdateEventInput!): EventDetailResponse!
   rescheduleEvent(input: RescheduleEventInput!): RescheduleEventResponse!
   rescheduleRequest(input: RescheduleRequestInput!): RescheduleRequestResponse!
+  bulkRescheduleEvents(input: BulkRescheduleEventsInput!): BulkRescheduleEventsResponse!
   suspendEvent(input: SuspendEventInput!): EventDetailResponse!
   archiveEvent(input: ArchiveEventInput!): EventDetailResponse!
   approveEvent(input: ApproveEventInput!): EventDetailResponse!
@@ -8021,6 +8162,7 @@ type Mutation {
   importRequestsBatch(input: ImportRequestsBatchInput!): RequestBatchImportResponse!
   createRequest(input: CreateRequestInput!): RequestDetailResponse!
   bulkCloneRequest(input: BulkCloneRequestInput!): BulkCloneRequestResponse!
+  createRecurringRequestSeries(input: CreateRecurringRequestSeriesInput!): CreateRecurringRequestSeriesResponse!
   updateRequest(input: UpdateRequestInput!): RequestDetailResponse!
   approveRequest(input: ApproveRequestInput!): ApproveRequestResponse!
   declineRequest(input: DeclineRequestInput!): DeclineRequestResponse!
@@ -8158,6 +8300,11 @@ type Mutation {
   sendTestClientReport(input: SendTestClientReportInput!): SendTestClientReportResponse!
   updateStandingCheckinConfig(input: UpdateStandingCheckinConfigInput!): UpdateStandingCheckinConfigResponse!
   setMyNotificationPreference(input: SetMyNotificationPreferenceInput!): SetMyNotificationPreferenceResponse!
+  setMyDigestTerritoryScope(input: SetMyDigestTerritoryScopeInput!): DigestTerritoryScopeResponse!
+  upsertClientChannelWebhook(input: UpsertClientChannelWebhookInput!): ClientChannelWebhookResponse!
+  deleteClientChannelWebhook(tenantId: ID!, webhookUuid: String!): ClientChannelWebhookResponse!
+  testClientChannelWebhook(tenantId: ID!, webhookUuid: String!): ClientChannelWebhookResponse!
+  rotateCalendarFeedToken(tenantId: ID = null, scope: String! = "tenant"): CalendarFeedInfo!
   generateFieldSamplingCalloutSummary(tenantId: ID!, startDate: String!, endDate: String!, eventTypeId: ID = null, market: String = null): FieldSamplingCalloutSummary!
   setRecapPhotoPick(fileId: ID!, choice: String!): RecapPhotoPicksResult!
   createClientRecapDraft(tenantId: ID!, startDate: String!, endDate: String!): ClientRecapDraftResult!
@@ -8915,6 +9062,7 @@ type PayrollShiftRow {
   extensionPay: Float!
   mileageMiles: Float!
   mileageReimbursement: Float!
+  geofenceMismatchMiles: Float
 }
 
 type PayrollTimesheet {
@@ -8955,6 +9103,7 @@ type PayrollTimesheetRow {
   qualifiedReferralsCount: Int!
   referralBonus: Float!
   highHoursCheckWarnings: Int!
+  geofenceMismatchMiles: Float
   totalPayout: Float
 }
 
@@ -9965,6 +10114,10 @@ type Query {
   clientSheetSyncConfig(tenantId: ID!): ClientSheetSyncConfig
   monthHighlight(tenantId: ID!, month: String!): MonthHighlight
   myNotificationPreferences(audience: String = null): [NotificationPreferenceItem!]!
+  myDigestTerritoryScope: DigestTerritoryScope!
+  clientChannelWebhooks(tenantId: ID!): [ClientChannelWebhook!]!
+  calendarFeedInfo(tenantId: ID = null, scope: String! = "tenant"): CalendarFeedInfo!
+  eventIcsUrl(eventId: ID!): String
   recapReviewerSummary(recapId: ID!, isCustom: Boolean! = false, generateIfMissing: Boolean! = false): RecapReviewerSummary
   tenantFeedbackThemes(tenantId: ID!, startDate: String = null, endDate: String = null): TenantFeedbackThemes!
   tenantCompetitorMentions(tenantId: ID!, startDate: String = null, endDate: String = null): TenantCompetitorMentions!
@@ -10132,6 +10285,7 @@ type Query {
   goalsList(tenantId: ID!, year: Int = null, userId: ID = null): [Goal!]!
   canCompareBrands(tenantId: ID!): Boolean!
   brandGroupCompare(tenantId: ID!, startDate: Date = null, endDate: Date = null, coActivationsOnly: Boolean! = false): BrandGroupCompare
+  brandGroupPortfolio(tenantId: ID!, startDate: Date = null, endDate: Date = null, coActivationsOnly: Boolean! = false): BrandGroupPortfolio
   brandGroupAccess(tenantId: ID!): [BrandGroupAccessGrant!]!
   getUploadUrl(filePath: String!, contentType: String! = "image/jpeg"): UploadUrlResponse!
   getDownloadUrl(filePath: String!): String!
@@ -12419,6 +12573,12 @@ input SetLinkedSheetInput {
   sheetUrl: String = null
 }
 
+input SetMyDigestTerritoryScopeInput {
+  clientMutationId: ID = null
+  states: [String!]! = []
+  retailers: [String!]! = []
+}
+
 input SetMyNotificationPreferenceInput {
   clientMutationId: ID = null
   category: String!
@@ -12956,6 +13116,10 @@ type SmartBaMatch {
   heldKitLabel: String
   email: String
   phone: String
+  hasTimeConflict: Boolean!
+  hasTravelWarning: Boolean!
+  travelBufferMinutes: Int
+  conflictSummary: String
   reasons: [String!]!
   summaryReason: String!
 }
@@ -15499,6 +15663,16 @@ type UpsertAmbassadorProfileResponse {
   profile: AmbassadorProfile
 }
 
+input UpsertClientChannelWebhookInput {
+  clientMutationId: ID = null
+  tenantId: ID!
+  name: String!
+  webhookUuid: String = null
+  url: String = null
+  events: [String!] = null
+  isActive: Boolean = null
+}
+
 input UpsertRequestReviewedInput {
   clientMutationId: ID = null
   id: ID!
@@ -15616,9 +15790,9 @@ type UserType {
   """Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only."""
   username: String!
   lastName: String
-  firstName: String
   email: String!
   id: ID!
+  firstName: String
   archived: Boolean!
   verified: Boolean!
 }

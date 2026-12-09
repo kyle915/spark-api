@@ -1168,6 +1168,18 @@ class BulkCloneRequestResponse:
 
 
 @strawberry.type
+class CreateRecurringRequestSeriesResponse:
+    """Result of ``createRecurringRequestSeries``."""
+
+    success: bool
+    message: str
+    created_count: int = 0
+    created_request_uuids: list[str] = strawberry.field(default_factory=list)
+    created_dates: list[str] = strawberry.field(default_factory=list)
+    client_mutation_id: strawberry.ID | None = None
+
+
+@strawberry.type
 class RequestBatchRowResult:
     row_number: int
     success: bool
@@ -1660,6 +1672,17 @@ class RescheduleRequestResponse:
     message: str
     client_mutation_id: strawberry.ID | None = None
     request: Request | None = None
+
+
+@strawberry.type
+class BulkRescheduleEventsResponse:
+    success: bool
+    message: str
+    moved_count: int = 0
+    skipped_count: int = 0
+    moved_event_ids: list[strawberry.ID] = strawberry.field(default_factory=list)
+    skipped_reasons: list[str] = strawberry.field(default_factory=list)
+    client_mutation_id: strawberry.ID | None = None
 
 
 @strawberry.type

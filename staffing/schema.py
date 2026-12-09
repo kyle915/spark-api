@@ -438,6 +438,10 @@ class SmartBaMatch:
     held_kit_label: str | None = None
     email: str | None = None
     phone: str | None = None
+    has_time_conflict: bool = False
+    has_travel_warning: bool = False
+    travel_buffer_minutes: int | None = None
+    conflict_summary: str | None = None
     reasons: List[str] = strawberry.field(default_factory=list)
     summary_reason: str = ""
 
@@ -590,6 +594,10 @@ def _match_type(row: dict) -> SmartBaMatch:
         held_kit_label=row.get("held_kit_label"),
         email=row.get("email"),
         phone=row.get("phone"),
+        has_time_conflict=bool(row.get("has_time_conflict")),
+        has_travel_warning=bool(row.get("has_travel_warning")),
+        travel_buffer_minutes=row.get("travel_buffer_minutes"),
+        conflict_summary=row.get("conflict_summary"),
         reasons=list(row.get("reasons") or []),
         summary_reason=str(row.get("summary_reason") or ""),
     )

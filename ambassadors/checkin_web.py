@@ -976,6 +976,37 @@ def record_attendance(
     return att
 
 
+def check_clock_in_geofence(
+    event,
+    coordinates,
+    *,
+    confirm_far: bool = False,
+) -> tuple[float | None, dict | None]:
+    """Validate web check-in clock-in GPS against ``event`` venue coordinates.
+
+    Returns ``(mismatch_miles, error_payload_or_none)``. When ``mismatch_miles``
+    exceeds the geofence threshold and ``confirm_far`` is False, callers should
+    respond HTTP 409 with ``error_payload`` so the BA gets a 1-tap confirmation.
+    """
+    if coordinates is None or event is None:
+        return None, None
+    from ambassadors.geofence import geofence_mismatch_miles
+
+    mismatch = geofence_mismatch_miles(coordinates, event)
+    if mismatch is not None and not confirm_far:
+        venue_name = (getattr(event, "name", None) or "the venue").strip() or "the venue"
+        return mismatch, {
+            "error": "geofence_mismatch",
+            "code": "geofence_mismatch",
+            "geofenceMismatchMiles": mismatch,
+            "message": (
+                f"You appear to be {mismatch:.1f} mi from {venue_name}. "
+                "Confirm you are at the venue to clock in."
+            ),
+        }
+    return mismatch, None
+
+
 def walkin_event_name(
     *, store_name: str, address: str, on_date, program: str = ""
 ) -> str:

@@ -28,6 +28,7 @@ from jobboard.services import (
     ApplyError,
     apply_to_gigs,
     clean_applicant,
+    event_ics_download_url,
     join_gig_waitlist,
 )
 
@@ -101,6 +102,18 @@ def public_job_board_apply(request: HttpRequest, token: str) -> HttpResponse:
         )
     except ApplyError as exc:
         return _err(exc.message, code=exc.code)
+    for row in results:
+        if row.get("status") in ("booked", "already"):
+            shift = row.get("shift")
+            ics_url = (
+                shift.get("icsDownloadUrl")
+                if isinstance(shift, dict) and shift.get("icsDownloadUrl")
+                else event_ics_download_url(row.get("id", ""), request=request)
+            )
+            row["icsDownloadUrl"] = ics_url
+            if isinstance(shift, dict) and not shift.get("icsDownloadUrl"):
+                shift["icsDownloadUrl"] = ics_url
+
     logger.info(
         "job board apply board=%s gigs=%s booked=%s",
         board.id,

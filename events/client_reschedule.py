@@ -63,6 +63,30 @@ class RescheduleOutcome:
     other_event_ids: list[int] = field(default_factory=list)
 
 
+@dataclass
+class BulkRescheduleResult:
+    moved_outcomes: list[RescheduleOutcome] = field(default_factory=list)
+    skipped_reasons: list[str] = field(default_factory=list)
+    notified_tenants: int = 0
+
+    @property
+    def moved_count(self) -> int:
+        return len(self.moved_outcomes)
+
+    @property
+    def skipped_count(self) -> int:
+        return len(self.skipped_reasons)
+
+    @property
+    def moved_event_ids(self) -> list[str]:
+        return [str(o.event.uuid) for o in self.moved_outcomes]
+
+
+MAX_BULK_RESCHEDULE_EVENTS = 50
+MIN_BULK_DELTA_DAYS = -180
+MAX_BULK_DELTA_DAYS = 365
+
+
 # ── Parsing ──────────────────────────────────────────────────────────────
 
 
@@ -229,6 +253,8 @@ def reschedule_event_sync(
     start_time: str | None = None,
     end_time: str | None = None,
     now: _dt.datetime | None = None,
+    send_email: bool = True,
+    reason: str = "",
 ) -> RescheduleOutcome:
     """Validate and move one event (+ its request). Raises RescheduleError."""
     from django.utils import timezone as dj_tz
@@ -346,6 +372,21 @@ def reschedule_event_sync(
 
             old_label = window_label(old_start, old_end, zone, with_zone=True)
             new_label = window_label(new_start, new_end, zone, with_zone=True)
+            meta = {
+                "fields": ["date", "start_time", "end_time"],
+                "source": "reschedule_event",
+                "event_id": event.id,
+                "by_client": not is_admin,
+                "from": {
+                    "start": old_start.isoformat() if old_start else None,
+                    "end": old_end.isoformat() if old_end else None,
+                },
+                "to": {"start": new_start.isoformat(), "end": new_end.isoformat()},
+                "request_moved": request_moved,
+            }
+            clean_reason = (reason or "").strip()
+            if clean_reason:
+                meta["reason"] = clean_reason[:500]
             try:
                 models.RequestActivityLog.objects.create(
                     tenant_id=request.tenant_id,
@@ -353,23 +394,12 @@ def reschedule_event_sync(
                     kind=models.RequestActivityLog.KIND_UPDATED,
                     actor_user=actor if getattr(actor, "id", None) else None,
                     summary=f"Date changed: {old_label} → {new_label}"[:512],
-                    metadata={
-                        "fields": ["date", "start_time", "end_time"],
-                        "source": "reschedule_event",
-                        "event_id": event.id,
-                        "by_client": not is_admin,
-                        "from": {
-                            "start": old_start.isoformat() if old_start else None,
-                            "end": old_end.isoformat() if old_end else None,
-                        },
-                        "to": {"start": new_start.isoformat(), "end": new_end.isoformat()},
-                        "request_moved": request_moved,
-                    },
+                    metadata=meta,
                 )
             except Exception:
                 logger.exception("reschedule activity log failed for event %s", event.id)
 
-    return RescheduleOutcome(
+    outcome = RescheduleOutcome(
         event=event,
         request=request,
         zone=zone,
@@ -381,6 +411,22 @@ def reschedule_event_sync(
         request_moved=request_moved,
         other_event_ids=other_event_ids,
     )
+    if send_email and not is_admin:
+        outcome.notified = notify_admins_of_client_reschedule(
+            actor=actor,
+            tenant=event.tenant,
+            zone=zone,
+            old_start=old_start,
+            old_end=old_end,
+            new_start=new_start,
+            new_end=new_end,
+            event=event,
+            request=request,
+            booked_count=outcome.booked_count,
+            source="event",
+            unmoved_events=len(other_event_ids),
+        )
+    return outcome
 
 
 def load_request(raw_id) -> models.Request | None:
@@ -448,6 +494,7 @@ def reschedule_request_sync(
             start_time=start_time,
             end_time=end_time,
             now=now,
+            send_email=False,
         )
         req.refresh_from_db()
         return req, outcome.zone, outcome.old_start, outcome.old_end, outcome.new_start, outcome.new_end
@@ -811,3 +858,255 @@ def notify_admins_of_client_reschedule(
     except Exception:
         logger.exception("client reschedule notify failed")
         return False
+
+
+def _is_admin_user_sync(user: Any) -> bool:
+    """Synchronous equivalent of ``resolve_request_user_access`` + ``_is_admin_access``."""
+    from django.contrib.auth import get_user_model
+    from utils.graphql.permissions import _is_admin_access
+
+    if user is None or not getattr(user, "is_authenticated", True):
+        return False
+
+    UserModel = get_user_model()
+    pk = getattr(user, "pk", None)
+    db_user = None
+    if pk is not None:
+        db_user = (
+            UserModel.objects.select_related("role", "status")
+            .filter(pk=pk)
+            .first()
+        )
+    target = db_user or user
+    role_obj = getattr(target, "role", None)
+    role_slug = (getattr(role_obj, "slug", None) or "").strip().lower()
+    if not role_slug:
+        role_slug = _role_slug(target)
+    is_staff = bool(getattr(target, "is_staff", False))
+    is_super = bool(getattr(target, "is_superuser", False))
+    email = (getattr(target, "email", None) or "").strip()
+    return _is_admin_access(role_slug, is_staff, is_super, email)
+
+
+def notify_admins_of_bulk_client_reschedule(
+    *,
+    actor: Any,
+    tenant: Any,
+    outcomes: list[RescheduleOutcome],
+    reason: str = "",
+) -> bool:
+    """Send ONE consolidated reschedule summary email per tenant to the request CC list."""
+    if not outcomes:
+        return False
+    try:
+        from events.mutations import _get_request_cc_emails
+        from utils.mailer import Envelope, Mailer
+
+        recipients = _get_request_cc_emails(tenant=tenant)
+        if not recipients:
+            return False
+
+        brand = (getattr(tenant, "name", None) or "").strip() or "A brand"
+        who, actor_email = _actor_label(actor)
+        count = len(outcomes)
+        noun = "event" if count == 1 else "events"
+        subject = f"{brand} rescheduled {count} {noun}"[:200]
+        base = _admin_base_url()
+
+        rows_html: list[str] = []
+        total_booked = 0
+        for o in outcomes:
+            total_booked += int(o.booked_count or 0)
+            ev = o.event
+            title = (getattr(ev, "name", None) or "").strip() or _store_label(ev, o.request)
+            store = _store_label(ev, o.request)
+            old_lbl = window_label(o.old_start, o.old_end, o.zone, with_zone=True)
+            new_lbl = window_label(o.new_start, o.new_end, o.zone, with_zone=True)
+            link = (
+                f'<a href="{_esc(f"{base}/event/view/{ev.uuid}")}">{_esc(title)}</a>'
+                if getattr(ev, "uuid", None)
+                else _esc(title)
+            )
+            rows_html.append(
+                "<tr>"
+                f"<td style='padding:6px 10px 6px 0;border-bottom:1px solid #eee'>{link}</td>"
+                f"<td style='padding:6px 10px 6px 0;border-bottom:1px solid #eee'>{_esc(store)}</td>"
+                f"<td style='padding:6px 10px 6px 0;border-bottom:1px solid #eee'><s>{_esc(old_lbl)}</s></td>"
+                f"<td style='padding:6px 10px 6px 0;border-bottom:1px solid #eee'><strong>{_esc(new_lbl)}</strong></td>"
+                f"<td style='padding:6px 0;border-bottom:1px solid #eee'>{int(o.booked_count or 0)}</td>"
+                "</tr>"
+            )
+
+        reason_html = (
+            f"<p><strong>Reason:</strong> {_esc(reason.strip()[:500])}</p>"
+            if (reason or "").strip()
+            else ""
+        )
+        staffing_html = (
+            f"<p style='padding:10px 12px;background:#fff7e6;border-radius:6px'>"
+            f"<strong>{total_booked} booked ambassador slot"
+            f"{'s' if total_booked != 1 else ''} affected — confirm coverage for the new times.</strong> "
+            "Spark has not messaged them about this change.</p>"
+            if total_booked > 0
+            else "<p>No ambassadors are booked yet on the moved shifts.</p>"
+        )
+
+        html = (
+            "<div style='font-family:sans-serif;font-size:14px;line-height:1.45'>"
+            f"<p><strong>{_esc(brand)}</strong> bulk-rescheduled <strong>{count} {noun}</strong> "
+            f"(changed by {_esc(who)}).</p>"
+            + reason_html
+            + "<table style='border-collapse:collapse;margin:12px 0;width:100%'>"
+            "<thead><tr>"
+            "<th align='left' style='padding:6px 10px 6px 0;border-bottom:2px solid #ddd'>Event</th>"
+            "<th align='left' style='padding:6px 10px 6px 0;border-bottom:2px solid #ddd'>Store</th>"
+            "<th align='left' style='padding:6px 10px 6px 0;border-bottom:2px solid #ddd'>Was</th>"
+            "<th align='left' style='padding:6px 10px 6px 0;border-bottom:2px solid #ddd'>Now</th>"
+            "<th align='left' style='padding:6px 0;border-bottom:2px solid #ddd'>Booked</th>"
+            "</tr></thead><tbody>"
+            + "".join(rows_html)
+            + "</tbody></table>"
+            + staffing_html
+            + "</div>"
+        )
+
+        class _BulkRescheduleMailer(Mailer):
+            def envelope(self) -> Envelope:
+                return Envelope(
+                    subject=subject,
+                    html=html,
+                    to_emails=recipients,
+                    headers={"Reply-To": actor_email or "staffing@igniteproductions.co"},
+                )
+
+        _BulkRescheduleMailer().send_now()
+        return True
+    except Exception:
+        logger.exception("bulk client reschedule notify failed")
+        return False
+
+
+def bulk_reschedule_events_sync(
+    raw_event_ids: list[str],
+    *,
+    delta_days: int | None = None,
+    target_date: str | None = None,
+    reason: str = "",
+    user: Any,
+    is_admin: bool | None = None,
+    now: _dt.datetime | None = None,
+) -> BulkRescheduleResult:
+    """Shift up to 50 events by ``delta_days`` OR onto ``target_date``, preserving local wall-clock times.
+
+    Per-event refusals (cancelled, clocked-in, recap-filed, no-access, past date)
+    are collected in ``skipped_reasons`` without aborting valid moves.
+    Non-admin bulk moves send ONE consolidated summary email per tenant.
+    """
+    clean_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for raw in raw_event_ids or []:
+        s = str(raw or "").strip()
+        if s and s not in seen_ids:
+            seen_ids.add(s)
+            clean_ids.append(s)
+
+    if not clean_ids:
+        raise RescheduleError("Select at least one event to reschedule.")
+    if len(clean_ids) > MAX_BULK_RESCHEDULE_EVENTS:
+        raise RescheduleError(
+            f"Bulk reschedule is limited to {MAX_BULK_RESCHEDULE_EVENTS} events per call."
+        )
+
+    clean_target = (target_date or "").strip()
+    if delta_days is not None and clean_target:
+        raise RescheduleError("Provide either deltaDays or targetDate, not both.")
+
+    parsed_target: _dt.date | None = None
+    if delta_days is not None:
+        if (
+            isinstance(delta_days, bool)
+            or not isinstance(delta_days, int)
+            or delta_days == 0
+            or delta_days < MIN_BULK_DELTA_DAYS
+            or delta_days > MAX_BULK_DELTA_DAYS
+        ):
+            raise RescheduleError(
+                f"deltaDays must be a non-zero integer between {MIN_BULK_DELTA_DAYS} and {MAX_BULK_DELTA_DAYS}."
+            )
+    elif clean_target:
+        parsed_target = parse_day(clean_target)
+    else:
+        raise RescheduleError("Provide either deltaDays or targetDate.")
+
+    actor_is_admin = (
+        bool(is_admin) if is_admin is not None else _is_admin_user_sync(user)
+    )
+    clean_reason = (reason or "").strip()[:500]
+
+    moved_outcomes: list[RescheduleOutcome] = []
+    skipped_reasons: list[str] = []
+
+    for raw_id in clean_ids:
+        event = load_event(raw_id)
+        if event is None:
+            skipped_reasons.append(f"{raw_id}: Event not found.")
+            continue
+
+        # Never leak another tenant's event title in skipped_reasons.
+        if not actor_is_admin and (
+            _is_ambassador(user) or not _is_member(user, event.tenant_id)
+        ):
+            skipped_reasons.append(f"{raw_id}: Event not found.")
+            continue
+
+        ev_label = (getattr(event, "name", None) or "").strip() or str(event.uuid)
+        if parsed_target is not None:
+            new_day = parsed_target
+        else:
+            zone = zone_for(event)
+            source_dt = getattr(event, "start_time", None) or getattr(event, "date", None)
+            if source_dt is None:
+                skipped_reasons.append(f"{ev_label}: Event has no scheduled date.")
+                continue
+            old_day = _aware(source_dt).astimezone(zone).date()
+            new_day = old_day + _dt.timedelta(days=delta_days)
+
+        try:
+            outcome = reschedule_event_sync(
+                event_id=event.id,
+                actor=user,
+                is_admin=actor_is_admin,
+                date=new_day.isoformat(),
+                start_time=None,
+                end_time=None,
+                now=now,
+                send_email=False,
+                reason=clean_reason,
+            )
+            moved_outcomes.append(outcome)
+        except RescheduleError as exc:
+            skipped_reasons.append(f"{ev_label}: {exc}")
+
+    notified_tenants = 0
+    if not actor_is_admin and moved_outcomes:
+        by_tenant: dict[int, list[RescheduleOutcome]] = {}
+        for o in moved_outcomes:
+            by_tenant.setdefault(int(o.event.tenant_id), []).append(o)
+        for tenant_outcomes in by_tenant.values():
+            tenant = tenant_outcomes[0].event.tenant
+            sent = notify_admins_of_bulk_client_reschedule(
+                actor=user,
+                tenant=tenant,
+                outcomes=tenant_outcomes,
+                reason=clean_reason,
+            )
+            if sent:
+                notified_tenants += 1
+                for o in tenant_outcomes:
+                    o.notified = True
+
+    return BulkRescheduleResult(
+        moved_outcomes=moved_outcomes,
+        skipped_reasons=skipped_reasons,
+        notified_tenants=notified_tenants,
+    )

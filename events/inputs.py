@@ -264,6 +264,16 @@ class RescheduleRequestInput(SparkGraphQLInput):
 
 
 @strawberry.input
+class BulkRescheduleEventsInput(SparkGraphQLInput):
+    """Move up to 50 events by ``delta_days`` or onto a single ``target_date``."""
+
+    event_ids: list[strawberry.ID]
+    delta_days: int | None = None
+    target_date: str | None = None
+    reason: str | None = None
+
+
+@strawberry.input
 class ArchiveEventInput(SparkGraphQLInput):
     id: strawberry.ID
 
@@ -491,6 +501,15 @@ class BulkCloneRequestInput(SparkGraphQLInput):
 
     source_request_id: strawberry.ID
     copies: list[BulkCloneRequestCopyInput]
+
+
+@strawberry.input
+class CreateRecurringRequestSeriesInput(SparkGraphQLInput):
+    """Generate a weekly (+7d) or biweekly (+14d) recurring shift series from a source request."""
+
+    source_request_id: strawberry.ID
+    cadence: str  # "weekly" | "biweekly"
+    occurrences: int  # 2..12 total occurrences (creates occurrences - 1 additional requests)
 
 
 @strawberry.input

@@ -83,6 +83,10 @@ from tenants.notification_pref_schema import (
     NotificationPreferenceMutations,
     NotificationPreferenceQueries,
 )
+from tenants.calendar.ical_schema import (
+    CalendarFeedMutations,
+    CalendarFeedQueries,
+)
 from spark_mcp.schema import AiConnectionMutations, AiConnectionQueries
 from sales_assist.schema import SalesAssistMutations, SalesAssistQueries
 from staffing.schema import IgniteStaffingMutations, IgniteStaffingQueries
@@ -121,6 +125,7 @@ QueryClients = merge_types(
         DataPortabilityQueries,
         MonthHighlightQueries,
         NotificationPreferenceQueries,
+        CalendarFeedQueries,
         RecapAiQueries,
         FeedbackThemeQueries,
         CommentInsightQueries,
@@ -181,6 +186,7 @@ MutationClients = merge_types(
         ScheduledReportMutations,
         StandingCheckinMutations,
         NotificationPreferenceMutations,
+        CalendarFeedMutations,
         FieldSamplingReportMutations,
         BestPhotoMutations,
         ClientRecapDraftMutations,

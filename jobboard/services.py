@@ -22,7 +22,8 @@ from django.db.models import Q
 from django.utils import timezone
 
 from ambassadors.checkin_web import get_or_create_checkin_ambassador
-from ambassadors.models import AmbassadorEvent, Attendance, OpenShift
+from ambassadors.models import Ambassador, AmbassadorEvent, Attendance, OpenShift
+from events.cancelled import active_event_q
 from events.event_confirmations import training_url_for
 from events.models import (
     Event,
@@ -116,10 +117,66 @@ def _window(start: datetime, end: datetime | None) -> tuple[datetime, datetime]:
     return start, (end if end and end > start else start + ASSUMED_SHIFT)
 
 
-def _conflicting_booking(applicant: Applicant, gig: Gig) -> JobBoardBooking | None:
+def event_ics_download_url(event_or_id, *, request=None) -> str:
+    """Build a signed public .ics download URL for one shift.
+
+    Uses ``tenants.calendar.ical.build_event_ics_url`` (taking numeric ``event.id``)
+    when available, falling back to ``make_event_ics_url`` / ``make_event_ics_token``
+    or a local ``Signer(salt="spark.ical.event.v1")``.
+    """
+    from urllib.parse import quote
+
+    raw_pk = getattr(event_or_id, "id", None)
+    event_pk: int | None = None
+    for candidate in (raw_pk, event_or_id):
+        if candidate is None or isinstance(candidate, bool):
+            continue
+        try:
+            parsed = int(candidate)
+            if parsed > 0:
+                event_pk = parsed
+                break
+        except (TypeError, ValueError):
+            continue
+
+    if event_pk is not None:
+        try:
+            from tenants.calendar.ical import build_event_ics_url
+
+            return str(build_event_ics_url(event_pk, request=request))
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from tenants.calendar.ical import make_event_ics_url
+
+            return str(make_event_ics_url(event_pk))
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from tenants.calendar.ical import make_event_ics_token
+
+            token = str(make_event_ics_token(event_pk))
+            return f"/api/public/calendar/event/{quote(token, safe=':.-_~')}.ics"
+        except Exception:  # noqa: BLE001
+            pass
+
+    raw_id = str(
+        event_pk
+        if event_pk is not None
+        else (getattr(event_or_id, "uuid", None) or event_or_id)
+    )
+    from django.core.signing import Signer
+
+    token = Signer(salt="spark.ical.event.v1").sign(raw_id)
+    return f"/api/public/calendar/event/{quote(token, safe=':.-_~')}.ics"
+
+
+def _conflicting_booking(
+    applicant: Applicant, gig: Gig
+) -> JobBoardBooking | AmbassadorEvent | None:
     start, end = _window(gig.starts_at, gig.ends_at)
     others = (
-        JobBoardBooking.objects.filter(cancelled_at__isnull=True)
+        JobBoardBooking.objects.filter(active_event_q(), cancelled_at__isnull=True)
         .filter(Q(phone=applicant.phone) | Q(email__iexact=applicant.email))
         .exclude(event_id=gig.event.id)
         .select_related("event")
@@ -131,6 +188,47 @@ def _conflicting_booking(applicant: Applicant, gig: Gig) -> JobBoardBooking | No
         o_start, o_end = _window(o_start, other.event.end_time)
         if o_start < end and start < o_end:
             return other
+
+    # Cross-tenant check across ALL active AmbassadorEvent rows for any
+    # Ambassador matching the applicant's normalized phone or email.
+    amb_ids: set[int] = set()
+    if applicant.email:
+        amb_ids.update(
+            int(aid)
+            for aid in Ambassador.objects.filter(
+                user__email__iexact=applicant.email
+            ).values_list("id", flat=True)
+        )
+    if applicant.phone:
+        last4 = applicant.phone[-4:]
+        for aid, raw_phone in Ambassador.objects.filter(
+            Q(phone=applicant.phone) | Q(phone__icontains=last4)
+        ).values_list("id", "phone"):
+            if us_phone_digits(raw_phone or "") == applicant.phone:
+                amb_ids.add(int(aid))
+
+    if amb_ids:
+        from staffing.conflicts import find_ba_shift_conflicts
+
+        conflicts = find_ba_shift_conflicts(
+            list(amb_ids),
+            start,
+            end,
+            exclude_event_id=int(gig.event.id),
+        )
+        for conflict in conflicts.values():
+            if conflict.has_time_conflict and conflict.conflicting_event_id is not None:
+                ae = (
+                    AmbassadorEvent.objects.select_related("event")
+                    .filter(
+                        ambassador_id__in=list(amb_ids),
+                        event_id=conflict.conflicting_event_id,
+                        is_approved=True,
+                    )
+                    .first()
+                )
+                if ae is not None:
+                    return ae
     return None
 
 
@@ -240,6 +338,7 @@ def _booked_shift_payload(
         "trainingUrl": resolved_training_url,
         "releaseToken": release_token,
         "releaseUrl": release_url,
+        "icsDownloadUrl": event_ics_download_url(gig.event),
         "skus": list(gig.skus or []),
         "brandReadiness": readiness,
         "hourlyRate": float(rate) if rate is not None else None,

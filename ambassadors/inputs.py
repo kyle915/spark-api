@@ -644,6 +644,7 @@ class InviteAmbassadorToShiftInput(SparkGraphQLInput):
     ambassador_id: strawberry.ID
     event_id: strawberry.ID
     approved: bool = False
+    force_overlap: bool | None = False
 
 
 @strawberry.input

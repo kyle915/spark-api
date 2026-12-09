@@ -111,6 +111,9 @@ urlpatterns = [
     # one campaign and get a link by text — so `/training/<code>` is
     # read-only and needs no login. See `academy/training_views.py`.
     path("api/public/", include("academy.urls")),
+    # Public, token-authenticated iCal (.ics) calendar feeds & single-shift downloads.
+    # See `tenants/calendar/ical.py`.
+    path("api/public/", include("tenants.calendar.urls")),
     # Public BA job board: `/jobs/<token>` lists a brand's open plan gigs
     # and books BAs onto them. See `jobboard/views.py`.
     path("api/public/", include("jobboard.urls")),

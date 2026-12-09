@@ -51,6 +51,7 @@ from jobs.models import TenantFavoriteAmbassador
 from recaps.models import CustomFieldValue, CustomRecap, Recap
 from recaps.store_places import tenant_places
 from recaps.types import _sold_units_from_fields
+from staffing.conflicts import ShiftConflict, find_ba_shift_conflicts
 from staffing.models import NoShowCascadeAlert
 from store_logistics.service import resolve_non_request_store
 from tenants.models import Tenant
@@ -118,6 +119,10 @@ class SmartBaSignalInput:
     rating_count: int = 0
     avg_photo_quality: float | None = None
     photo_tag_count: int = 0
+    has_time_conflict: bool = False
+    has_travel_warning: bool = False
+    travel_buffer_minutes: int | None = None
+    conflict_summary: str | None = None
 
 
 def score_smart_ba_candidate(sig: SmartBaSignalInput) -> dict[str, Any]:
@@ -216,6 +221,13 @@ def score_smart_ba_candidate(sig: SmartBaSignalInput) -> dict[str, Any]:
 
     score = int(round(max(0.0, min(1.0, composite01)) * 100))
 
+    if sig.has_time_conflict:
+        score = max(0, score - 45)
+        reasons.append(sig.conflict_summary or "Schedule overlap")
+    elif sig.has_travel_warning:
+        score = max(0, score - 15)
+        reasons.append(sig.conflict_summary or "Tight turnaround")
+
     if not reasons:
         reasons.append("Eligible BA")
 
@@ -256,6 +268,10 @@ def score_smart_ba_candidate(sig: SmartBaSignalInput) -> dict[str, Any]:
             round(clamped_photo_q, 1) if clamped_photo_q is not None else None
         ),
         "photo_tag_count": int(sig.photo_tag_count),
+        "has_time_conflict": bool(sig.has_time_conflict),
+        "has_travel_warning": bool(sig.has_travel_warning),
+        "travel_buffer_minutes": sig.travel_buffer_minutes,
+        "conflict_summary": sig.conflict_summary,
         "reasons": reasons,
         "summary_reason": " · ".join(reasons),
     }
@@ -700,6 +716,7 @@ def compute_smart_ba_matches(
         return []
 
     target_coords: list[float] | None = None
+    target_event: Event | None = None
     target_state = (state_code or "").strip().upper()
     on_date, start_t, end_t = (None, None, None)
     excluded: set[int] = set(exclude_ambassador_ids or set())
@@ -712,6 +729,7 @@ def compute_smart_ba_matches(
         )
         if event is None:
             return []
+        target_event = event
         if _valid_coords(getattr(event, "coordinates", None)):
             target_coords = list(event.coordinates)
         elif event.request and _valid_coords(
@@ -851,6 +869,25 @@ def compute_smart_ba_matches(
     ratings_map = _ratings_by_ambassador(ba_ids)
     photo_quality_map = _photo_quality_by_ambassador(ba_ids)
 
+    conflicts_map: dict[int, ShiftConflict] = {}
+    if target_event is not None:
+        ev_start = getattr(target_event, "start_time", None) or getattr(
+            target_event, "date", None
+        )
+        ev_end = getattr(target_event, "new_end_time", None) or getattr(
+            target_event, "end_time", None
+        )
+        if ev_start is not None:
+            conflicts_map = find_ba_shift_conflicts(
+                ba_ids,
+                ev_start,
+                ev_end,
+                exclude_event_id=int(target_event.id),
+                target_lat=target_coords[0] if target_coords else None,
+                target_lng=target_coords[1] if target_coords else None,
+                target_address=getattr(target_event, "address", None),
+            )
+
     scored: list[dict[str, Any]] = []
     for ba in candidates:
         ba_id = int(ba.id)
@@ -901,6 +938,7 @@ def compute_smart_ba_matches(
         rel_rate, on_time, tracked = rel_map.get(ba_id, (None, 0, 0))
         avg_rating, rating_count = ratings_map.get(ba_id, (None, 0))
         avg_photo_q, photo_tag_count = photo_quality_map.get(ba_id, (None, 0))
+        conflict = conflicts_map.get(ba_id)
         user = getattr(ba, "user", None)
 
         scored.append(
@@ -932,6 +970,18 @@ def compute_smart_ba_matches(
                     rating_count=rating_count,
                     avg_photo_quality=avg_photo_q,
                     photo_tag_count=photo_tag_count,
+                    has_time_conflict=(
+                        bool(conflict.has_time_conflict) if conflict else False
+                    ),
+                    has_travel_warning=(
+                        bool(conflict.has_travel_warning) if conflict else False
+                    ),
+                    travel_buffer_minutes=(
+                        conflict.travel_buffer_minutes if conflict else None
+                    ),
+                    conflict_summary=(
+                        conflict.conflict_summary if conflict else None
+                    ),
                 )
             )
         )

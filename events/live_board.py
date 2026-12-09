@@ -162,6 +162,31 @@ def _latest_locations(event_ids) -> dict[tuple[int, int], dict]:
     return out
 
 
+def _first_clock_in_coords(event_ids) -> dict[tuple[int, int], list[float]]:
+    """{(event_id, ambassador_id): [lat, lng]} for the earliest GPS clock-in punch."""
+    from ambassadors.models import Attendance
+
+    if not event_ids:
+        return {}
+    out: dict[tuple[int, int], list[float]] = {}
+    rows = (
+        Attendance.objects.filter(
+            event_id__in=list(event_ids),
+            source__name="clock_in",
+            coordinates__isnull=False,
+        )
+        .values_list("event_id", "ambassador_id", "coordinates")
+        .order_by("clock_time", "id")
+    )
+    for ev_id, amb_id, coords in rows:
+        if ev_id is None or amb_id is None or not coords:
+            continue
+        key = (int(ev_id), int(amb_id))
+        if key not in out:
+            out[key] = list(coords)
+    return out
+
+
 def _last_clock_in_taps(event_ids) -> dict:
     """event id → when Clock in was last pressed on the check-in page."""
     from django.db.models import Max
@@ -220,6 +245,7 @@ class LiveBoardBA:
     phone: str | None = None
     brand_certified: bool = False
     cert_status: str = "not_required"
+    geofence_mismatch_miles: float | None = None
 
 
 @strawberry.type
@@ -260,6 +286,8 @@ class LiveBoardShift:
     location_source: str | None = None
     # Event walk-up or standing tenant check-in code so ops can copy `/checkin/<code>` in 1 click.
     checkin_code: str | None = None
+    # Max clock-in GPS geofence mismatch (miles) across assigned BAs, or None when clean.
+    geofence_mismatch_miles: float | None = None
 
 
 @strawberry.type
@@ -867,10 +895,12 @@ class LiveBoardQueries:
             event_ids = [ev.id for ev in events]
             facts = clock_facts(event_ids)
             locs = _latest_locations(event_ids)
+            clock_in_coords = _first_clock_in_coords(event_ids)
             taps = _last_clock_in_taps(event_ids)
             points = event_map_points(events)  # one query for the board
 
             from academy.readiness import certified_ambassador_ids_for_tenant
+            from ambassadors.geofence import geofence_mismatch_miles as _calc_geofence_mismatch
 
             amb_ids_by_tenant: dict[int, set[int]] = {}
             for ev in events:
@@ -900,6 +930,7 @@ class LiveBoardQueries:
                 on_clock = 0
                 no_shows = 0
                 pending = 0
+                shift_max_mismatch: float | None = None
                 for ae in ev.ambassadors_events.all():
                     amb = ae.ambassador
                     if amb is None:
@@ -955,6 +986,13 @@ class LiveBoardQueries:
                             else ("uncertified" if has_quiz else "not_required")
                         )
                     )
+                    ba_mismatch = _calc_geofence_mismatch(
+                        clock_in_coords.get((ev.id, amb.id)), ev
+                    )
+                    if ba_mismatch is not None and (
+                        shift_max_mismatch is None or ba_mismatch > shift_max_mismatch
+                    ):
+                        shift_max_mismatch = ba_mismatch
                     assigned.append(
                         LiveBoardBA(
                             ambassador_uuid=str(amb.uuid),
@@ -974,6 +1012,7 @@ class LiveBoardQueries:
                             phone=raw_phone or None,
                             brand_certified=is_cert,
                             cert_status=c_status,
+                            geofence_mismatch_miles=ba_mismatch,
                         )
                     )
 
@@ -1027,6 +1066,7 @@ class LiveBoardQueries:
                         lng=point[1] if point else None,
                         location_source=point[2] if point else None,
                         checkin_code=shift_checkin_code,
+                        geofence_mismatch_miles=shift_max_mismatch,
                     )
                 )
             return shifts

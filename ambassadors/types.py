@@ -924,6 +924,17 @@ class Attendance(Node):
         """Return the ambassador who submitted the attendance."""
         return await sync_to_async(lambda obj: obj.ambassador)(self)
 
+    @strawberry.field
+    async def geofence_mismatch_miles(self) -> float | None:
+        """Miles beyond the venue geofence threshold when clocked in out of bounds."""
+        def _calc(obj):
+            from ambassadors.geofence import geofence_mismatch_miles as _calc_mismatch
+
+            ev = getattr(obj, "event", None) if getattr(obj, "event_id", None) else None
+            return _calc_mismatch(getattr(obj, "coordinates", None), ev)
+
+        return await sync_to_async(_calc)(self)
+
 
 @strawberry.type
 class AttendanceDetailResponse:

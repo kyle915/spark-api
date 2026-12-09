@@ -4,10 +4,9 @@ import re
 
 import strawberry
 from strawberry import relay
-from strawberry.extensions import MaxTokensLimiter
 from graphql import GraphQLError
 from asgiref.sync import sync_to_async
-from typing import Any, Type, TypeVar, Union
+from typing import Any, Union
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import AnonymousUser
@@ -24,7 +23,6 @@ from pilot.entitlements import PlanEntitlementError, require_new_visit_capacity
 from utils.graphql.inputs import SparkGraphQLInput
 from utils.graphql.permissions import StrictIsAuthenticated
 from utils.graphql.relay import ensure_relay_mutation
-from utils.graphql.types import SparkGraphQLErrorResponse
 from utils.graphql.mixins import SparkGraphQLMixin, resolve_id_to_int
 from utils.utils import ROLE_ID, build_mutation_response
 from .envelopes import (
@@ -43,7 +41,6 @@ from .routing import (
     extract_state_code,
     ignite_review_cc,
     ROUTED_TENANT_SLUGS,
-    merge_always_include_internal,
     suppress_cc,
 )
 from .co_brands import replace_request_co_brands
@@ -71,7 +68,6 @@ from utils.gcs import (
     delete_blob,
     download_blob_bytes,
     extract_blob_name_from_url,
-    generate_download_url,
     upload_bytes,
 )
 from tenants.models import Tenant
@@ -1325,7 +1321,7 @@ class EventMutations:
                 start_time=input.start_time,
                 end_time=input.end_time,
             )
-            if not is_admin:
+            if not is_admin and not outcome.notified:
                 outcome.notified = await sync_to_async(
                     notify_admins_of_client_reschedule
                 )(
@@ -1428,6 +1424,66 @@ class EventMutations:
         except (RescheduleError, GraphQLError) as e:
             return build_mutation_response(
                 types.RescheduleRequestResponse,
+                success=False,
+                message=str(e),
+                input_obj=input,
+            )
+
+    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    async def bulk_reschedule_events(
+        self,
+        info: strawberry.Info,
+        input: inputs.BulkRescheduleEventsInput,
+    ) -> types.BulkRescheduleEventsResponse:
+        """Move up to 50 events by deltaDays or onto targetDate, preserving venue wall-clock times."""
+        from events.client_reschedule import (
+            RescheduleError,
+            bulk_reschedule_events_sync,
+        )
+        from utils.graphql.permissions import (
+            _is_admin_access,
+            resolve_request_user_access,
+        )
+
+        try:
+            actor = await EventMutationService().get_user(info)
+            is_admin = _is_admin_access(*await resolve_request_user_access(actor))
+            result = await sync_to_async(bulk_reschedule_events_sync)(
+                [str(eid) for eid in (input.event_ids or [])],
+                delta_days=input.delta_days,
+                target_date=input.target_date,
+                reason=input.reason or "",
+                user=actor,
+                is_admin=is_admin,
+            )
+            moved = result.moved_count
+            skipped = result.skipped_count
+            if moved == 0:
+                msg = (
+                    f"No events were rescheduled ({skipped} skipped)."
+                    if skipped
+                    else "No events were rescheduled."
+                )
+            else:
+                noun = "event" if moved == 1 else "events"
+                msg = f"Rescheduled {moved} {noun}."
+                if skipped:
+                    msg += f" {skipped} skipped."
+                if not is_admin and result.notified_tenants > 0:
+                    msg += " Ignite has been notified."
+            return build_mutation_response(
+                types.BulkRescheduleEventsResponse,
+                success=moved > 0,
+                message=msg,
+                input_obj=input,
+                moved_count=moved,
+                skipped_count=skipped,
+                moved_event_ids=[strawberry.ID(eid) for eid in result.moved_event_ids],
+                skipped_reasons=list(result.skipped_reasons),
+            )
+        except (RescheduleError, GraphQLError) as e:
+            return build_mutation_response(
+                types.BulkRescheduleEventsResponse,
                 success=False,
                 message=str(e),
                 input_obj=input,
@@ -4809,6 +4865,274 @@ class RequestMutations:
             input_obj=input,
             created_count=len(created_uuids),
             created_uuids=created_uuids,
+        )
+
+    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    async def create_recurring_request_series(
+        self,
+        info: strawberry.Info,
+        input: inputs.CreateRecurringRequestSeriesInput,
+    ) -> types.CreateRecurringRequestSeriesResponse:
+        """Generate a weekly (+7d) or biweekly (+14d) recurring series from a source request.
+
+        Reuses ``bulk_clone_request`` permission checks, tenant scoping, and
+        DST-safe venue wall-clock arithmetic so each occurrence creates its
+        linked Request + Event cleanly.
+        """
+        from datetime import datetime as _dt, time as _time, timedelta as _td
+        from events import models as _evm
+        from events.client_reschedule import _aware, load_request, zone_for
+        from events.distributor_scope import is_distributor_scoped_user
+
+        cadence_steps = {"weekly": 7, "biweekly": 14}
+        cadence_norm = (input.cadence or "").strip().lower()
+        step_days = cadence_steps.get(cadence_norm)
+        if step_days is None:
+            return build_mutation_response(
+                types.CreateRecurringRequestSeriesResponse,
+                success=False,
+                message="Cadence must be 'weekly' or 'biweekly'.",
+                input_obj=input,
+            )
+
+        try:
+            occurrences = int(input.occurrences)
+        except (TypeError, ValueError):
+            occurrences = 0
+        if occurrences < 2 or occurrences > 12:
+            return build_mutation_response(
+                types.CreateRecurringRequestSeriesResponse,
+                success=False,
+                message="Occurrences must be between 2 and 12.",
+                input_obj=input,
+            )
+
+        try:
+            _service = EventMutationService()
+            actor_user = await _service.get_user(info)
+        except Exception:
+            actor_user = None
+
+        source_ref = await sync_to_async(load_request)(input.source_request_id)
+        if source_ref is None or getattr(source_ref, "deleted_at", None) is not None:
+            return build_mutation_response(
+                types.CreateRecurringRequestSeriesResponse,
+                success=False,
+                message="Source request not found.",
+                input_obj=input,
+            )
+
+        refusal = await _bulk_clone_refusal(actor_user, source_ref.pk)
+        if refusal:
+            return build_mutation_response(
+                types.CreateRecurringRequestSeriesResponse,
+                success=False,
+                message=refusal,
+                input_obj=input,
+            )
+
+        if await sync_to_async(is_distributor_scoped_user)(
+            actor_user, source_ref.tenant_id
+        ):
+            return build_mutation_response(
+                types.CreateRecurringRequestSeriesResponse,
+                success=False,
+                message=(
+                    "Distributor accounts have read-only access and cannot "
+                    "create recurring series."
+                ),
+                input_obj=input,
+            )
+
+        @sync_to_async
+        def _create_series_requests():
+            source = (
+                _evm.Request.objects.select_related(
+                    "request_type",
+                    "distributor",
+                    "retailer",
+                    "timezone",
+                    "tenant",
+                    "client",
+                    "billing_entity",
+                    "rmm_asigned",
+                    "location",
+                    "state",
+                    "status",
+                )
+                .filter(pk=source_ref.pk, deleted_at__isnull=True)
+                .first()
+            )
+            if source is None:
+                raise GraphQLError("Source request not found.")
+
+            base_dt = source.start_time or source.date
+            if base_dt is None:
+                raise GraphQLError("Source request has no scheduled date.")
+
+            zone = zone_for(source)
+            base_day = _aware(base_dt).astimezone(zone).date()
+            start_clock = (
+                _aware(source.start_time).astimezone(zone).time()
+                if source.start_time is not None
+                else None
+            )
+            end_clock = (
+                _aware(source.end_time).astimezone(zone).time()
+                if source.end_time is not None
+                else None
+            )
+            end_day_offset = 0
+            if source.start_time is not None and source.end_time is not None:
+                end_day_offset = max(
+                    0,
+                    (
+                        _aware(source.end_time).astimezone(zone).date()
+                        - _aware(source.start_time).astimezone(zone).date()
+                    ).days,
+                )
+
+            status_slug = (
+                getattr(getattr(source, "status", None), "slug", None) or ""
+            ).strip().lower()
+            source_is_approved = status_slug in ("approved", "scheduled")
+
+            clones: list[_evm.Request] = []
+            created_dates: list[str] = []
+
+            with transaction.atomic():
+                for i in range(1, occurrences):
+                    occ_day = base_day + _td(days=i * step_days)
+                    occ_date = _dt.combine(occ_day, _time(0, 0), tzinfo=zone)
+                    occ_start = (
+                        _dt.combine(occ_day, start_clock, tzinfo=zone)
+                        if start_clock is not None
+                        else None
+                    )
+                    occ_end = (
+                        _dt.combine(
+                            occ_day + _td(days=end_day_offset),
+                            end_clock,
+                            tzinfo=zone,
+                        )
+                        if end_clock is not None
+                        else None
+                    )
+
+                    clone = _evm.Request(
+                        name=source.name,
+                        date=occ_date,
+                        start_time=occ_start,
+                        end_time=occ_end,
+                        address=source.address,
+                        notes=source.notes,
+                        store_number=source.store_number,
+                        ba_count=source.ba_count,
+                        coordinates=list(source.coordinates or []),
+                        client_name=source.client_name,
+                        client_email=source.client_email,
+                        distributor_name=source.distributor_name,
+                        distributor_email=source.distributor_email,
+                        retailer_name=source.retailer_name,
+                        retailer_address=source.retailer_address,
+                        retailer_store_contact=source.retailer_store_contact,
+                        store_manager_name=source.store_manager_name,
+                        store_manager_phone=source.store_manager_phone,
+                        timezone=source.timezone,
+                        client=source.client,
+                        distributor=source.distributor,
+                        retailer=source.retailer,
+                        request_type=source.request_type,
+                        tenant=source.tenant,
+                        billing_entity=source.billing_entity,
+                        rmm_asigned=source.rmm_asigned,
+                        location=source.location,
+                        state=source.state,
+                        created_by=actor_user
+                        if getattr(actor_user, "id", None)
+                        else source.created_by,
+                        requestor_email=source.requestor_email,
+                    )
+                    if source_is_approved:
+                        clone.status = source.status
+                        clone.approved_by = (
+                            actor_user
+                            if getattr(actor_user, "id", None)
+                            else source.approved_by
+                        )
+                    _localize_model_times_to_own_tz(clone)
+                    clone.save()
+                    clones.append(clone)
+                    created_dates.append(occ_day.isoformat())
+                    try:
+                        _evm.RequestActivityLog.objects.create(
+                            tenant=clone.tenant,
+                            request=clone,
+                            kind=_evm.RequestActivityLog.KIND_CLONED_FROM,
+                            actor_user=actor_user
+                            if getattr(actor_user, "id", None)
+                            else None,
+                            summary=(
+                                f"Recurring ({cadence_norm} #{i + 1}/{occurrences}) "
+                                f"from {str(source.uuid)[:8]}"
+                            ),
+                            metadata={
+                                "source_request_uuid": str(source.uuid),
+                                "cadence": cadence_norm,
+                                "occurrence_index": i + 1,
+                                "total_occurrences": occurrences,
+                            },
+                        )
+                    except Exception:
+                        pass
+
+            return clones, created_dates, source_is_approved, source.created_by
+
+        try:
+            clones, created_dates, source_is_approved, source_creator = (
+                await _create_series_requests()
+            )
+        except GraphQLError as e:
+            return build_mutation_response(
+                types.CreateRecurringRequestSeriesResponse,
+                success=False,
+                message=str(e),
+                input_obj=input,
+            )
+
+        # Materialize each occurrence's linked Event cleanly.
+        event_creator = (
+            actor_user if getattr(actor_user, "id", None) else source_creator
+        )
+        for clone in clones:
+            if source_is_approved:
+                await _materialize_approved_event_for_request(clone, event_creator)
+            else:
+                try:
+                    await models.Event.objects.from_request(
+                        request=clone,
+                        created_by=event_creator,
+                        event_type=await sync_to_async(event_type_for_request)(clone),
+                    )
+                except Exception:  # noqa: BLE001 — fail open if tenant lacks EventStatus
+                    logger.warning(
+                        "create_recurring_request_series: event materialization skipped for request_id=%s",
+                        clone.id,
+                        exc_info=True,
+                    )
+
+        created_uuids = [str(c.uuid) for c in clones]
+        noun = "occurrence" if len(created_uuids) == 1 else "occurrences"
+        return build_mutation_response(
+            types.CreateRecurringRequestSeriesResponse,
+            success=True,
+            message=(
+                f"Created {len(created_uuids)} {cadence_norm} {noun}."
+            ),
+            input_obj=input,
+            created_count=len(created_uuids),
+            created_request_uuids=created_uuids,
+            created_dates=created_dates,
         )
 
     @relay.mutation(permission_classes=[StrictIsAuthenticated])

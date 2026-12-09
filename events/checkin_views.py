@@ -1051,6 +1051,15 @@ def public_checkin_clock(request: HttpRequest, code: str) -> HttpResponse:
     ):
         return JsonResponse({"clock": state, "alreadyIn": True, "replayed": True})
 
+    geofence_mismatch = None
+    if source_name == "clock_in" and coordinates is not None:
+        confirm_far = bool(data.get("confirmFar") or data.get("confirm_far"))
+        geofence_mismatch, geofence_err = checkin_web.check_clock_in_geofence(
+            event, coordinates, confirm_far=confirm_far
+        )
+        if geofence_err is not None:
+            return JsonResponse(geofence_err, status=409)
+
     try:
         amb_event, _created = checkin_web.ensure_walkup_booking(
             event, ambassador, actor=ambassador.user
@@ -1081,7 +1090,10 @@ def public_checkin_clock(request: HttpRequest, code: str) -> HttpResponse:
     except Exception:  # noqa: BLE001
         logger.exception("checkin clock failed code=%s kind=%s", code, source_name)
         return _err("Couldn't record that. Try again.", status=500, code="server")
-    return JsonResponse({"clock": state})
+    resp_payload: dict = {"clock": state}
+    if geofence_mismatch is not None:
+        resp_payload["geofenceMismatchMiles"] = geofence_mismatch
+    return JsonResponse(resp_payload)
 
 
 # --------------------------------------------------------------------------
