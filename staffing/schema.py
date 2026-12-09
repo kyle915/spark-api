@@ -248,16 +248,17 @@ def _notify_brand_staffing_request_updated(
 
     try:
         if row.requested_by_id:
-            req_user = (
+            req_pair = (
                 User.objects.filter(pk=row.requested_by_id, is_active=True)
                 .exclude(email__in=_SYNTHETIC_SYSTEM_EMAILS)
-                .only("id", "email")
+                .values_list("id", "email")
                 .first()
             )
-            if req_user is not None:
-                recipient_ids.add(int(req_user.id))
-                if req_user.email:
-                    recipient_emails.append(req_user.email)
+            if req_pair is not None:
+                req_uid, req_email = req_pair
+                recipient_ids.add(int(req_uid))
+                if req_email:
+                    recipient_emails.append(req_email)
 
         admin_members = list(
             WorkspaceMembership.objects.filter(

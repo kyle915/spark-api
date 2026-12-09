@@ -20,7 +20,7 @@ import pytest
 
 from ambassadors.models import PushNotification
 from brand_insights.pitch_decks import record_public_buyer_inquiry
-from events.models import Event, Location, Product, ProductType, Retailer, State
+from events.models import Event, EventType, Location, Product, ProductType, Retailer, State
 from pilot.ingest import upsert_pos_feed_config
 from pilot.models import (
     CrewPurchaseAdjustment,
@@ -50,7 +50,13 @@ from pilot.webhooks import (
     normalize_webhook_events,
 )
 from pilot.workspaces import ensure_workspace_profile, upsert_workspace_membership
-from recaps.models import CustomRecap, CustomRecapFile, ReceiptReading
+from recaps.models import (
+    CustomRecap,
+    CustomRecapFile,
+    CustomRecapTemplate,
+    FileType,
+    ReceiptReading,
+)
 from recaps.receipt_audit import (
     OCR_CREW_ADJUSTMENT_REF_PREFIX,
     stage_crew_purchase_adjustments_from_reading,
@@ -483,6 +489,9 @@ def test_new_orm_queries_compile_cleanly():
             user__is_active=True,
         ),
         TenantedUser.objects.filter(tenant_id=1, is_active=True, user__is_active=True),
+        User.objects.filter(pk=1, is_active=True)
+        .exclude(email__in=["system@igniteproductions.co"])
+        .values_list("id", "email"),
         PushNotification.objects.filter(kind="pos_alias_review"),
         IgniteStaffingRequest.objects.select_related(
             "tenant", "requested_by", "assigned_ops_owner"
@@ -831,8 +840,9 @@ def test_staffing_brand_kit_and_buyer_notification_helpers_unit():
     staff_row.requested_by_id = 21
     upd_pushes: list[PushNotification] = []
     fake_req_user_qs = MagicMock()
-    fake_req_user_qs.filter.return_value.exclude.return_value.only.return_value.first.return_value = (
-        SimpleNamespace(id=21, email="maya@handoff.co")
+    fake_req_user_qs.filter.return_value.exclude.return_value.values_list.return_value.first.return_value = (
+        21,
+        "maya@handoff.co",
     )
     fake_ws_qs = MagicMock()
     (
@@ -964,6 +974,13 @@ def test_stage_crew_purchase_adjustments_from_reading_idempotent_and_deduped():
         tenant=tenant, name="Fizz Grape 12oz", product_type=ptype, created_by=staff
     )
 
+    event_type = EventType.objects.create(
+        name="Retail Sampling", slug="crew-retail", tenant=tenant, created_by=staff
+    )
+    template = CustomRecapTemplate.objects.create(
+        name="Crew Retail", event_type=event_type, tenant=tenant, created_by=staff
+    )
+    file_type = FileType.objects.create(name="image", created_by=staff)
     event_dt = datetime(2026, 11, 5, 16, 0, tzinfo=dt_tz.utc)  # Thursday -> Monday 2026-11-02
     event = Event.objects.create(
         name="H-E-B Demo",
@@ -974,12 +991,23 @@ def test_stage_crew_purchase_adjustments_from_reading_idempotent_and_deduped():
         address="1000 E 41st St",
         date=event_dt,
         start_time=event_dt,
+        event_type=event_type,
+        created_by=staff,
+        updated_by=staff,
     )
-    recap = CustomRecap.objects.create(tenant=tenant, event=event)
+    recap = CustomRecap.objects.create(
+        name="H-E-B Demo Recap",
+        tenant=tenant,
+        event=event,
+        custom_recap_template=template,
+        created_by=staff,
+    )
     recap_file = CustomRecapFile.objects.create(
         custom_recap=recap,
         name="receipt.jpg",
         url="recaps/receipt.jpg",
+        file_type=file_type,
+        created_by=staff,
     )
     reading = ReceiptReading.objects.create(
         custom_recap_file=recap_file,

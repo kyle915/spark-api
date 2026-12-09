@@ -839,9 +839,23 @@ class TestJobBoard(EventsGraphQLTestCase):
             f"https://client.igniteproductions.co/jobs/{self.board.token}?release="
         )
 
-        # Booking email carries the signed self-serve release link on client.igniteproductions.co.
+        # Booking email carries a valid signed self-serve release link on client.igniteproductions.co.
+        # Note: email and response sign independently with TimestampSigner; if a 1s tick occurs
+        # between them the signatures differ while both resolve to the exact same shift booking.
         [booked_mail] = _of(sent, JobBoardBookedMailer)
-        assert shift["releaseUrl"] in booked_mail.render_template()
+        mail_release_url = booked_mail.context["release_url"]
+        assert mail_release_url.startswith(
+            f"https://client.igniteproductions.co/jobs/{self.board.token}?release="
+        )
+        assert mail_release_url in booked_mail.render_template()
+        from urllib.parse import parse_qs, urlparse
+        from jobboard.release import resolve_release_target
+
+        mail_token = parse_qs(urlparse(mail_release_url).query)["release"][0]
+        mail_target = resolve_release_target(mail_token)
+        resp_target = resolve_release_target(shift["releaseToken"])
+        assert mail_target is not None and resp_target is not None
+        assert mail_target.cache_id == resp_target.cache_id
 
         # Partial phone/email collision ("already") must NOT leak shift address to a stranger.
         from events.checkin_views import reset_checkin_rate_limits
