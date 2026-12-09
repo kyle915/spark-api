@@ -24,6 +24,7 @@ from pilot.permissions import ResolvedWorkspaceAccess, log_workspace_audit
 from pilot.pos import system_workspace_access
 from tenants.models import Tenant, parse_recipient_emails
 
+SURFACE_RETAILER_POS = SavedReportView.SURFACE_RETAILER_POS
 SURFACE_SKU_SCORECARD = "sku_scorecard"
 SURFACE_ROI_PACING = "roi_pacing"
 
@@ -31,7 +32,7 @@ VALID_SURFACES = {
     SavedReportView.SURFACE_BUYER_REPORT,
     SavedReportView.SURFACE_PROGRAM_REPORT,
     SavedReportView.SURFACE_SHELF_VOICE,
-    SavedReportView.SURFACE_RETAILER_POS,
+    SURFACE_RETAILER_POS,
     SURFACE_SKU_SCORECARD,
     SURFACE_ROI_PACING,
 }
@@ -60,14 +61,18 @@ def sanitize_saved_view_filters(raw: dict[str, Any] | None) -> dict[str, Any]:
         "range",
         "customStart",
         "customEnd",
+        "customFrom",
+        "customTo",
         "retailerFilter",
         "marketFilter",
         "providerUuid",
         "storeFilter",
         "storeQuery",
+        "storeKey",
         "targetMsrp",
         "states",
         "chains",
+        "productIds",
         "groupBy",
         "sortBy",
         "month",
@@ -82,7 +87,10 @@ def sanitize_saved_view_filters(raw: dict[str, Any] | None) -> dict[str, Any]:
         v = raw.get(k)
         if v is None:
             continue
-        s = str(v).strip()[:120]
+        if isinstance(v, (list, tuple)):
+            s = ",".join(str(item).strip() for item in v if str(item).strip())[:120]
+        else:
+            s = str(v).strip()[:120]
         if s:
             out[k] = s
     return out
@@ -114,8 +122,8 @@ def resolve_saved_view_window(
     if rng == "all":
         return None, None, "All time"
     if rng == "custom":
-        cs = str(filters.get("customStart") or "").strip()[:10]
-        ce = str(filters.get("customEnd") or "").strip()[:10]
+        cs = str(filters.get("customStart") or filters.get("customFrom") or "").strip()[:10]
+        ce = str(filters.get("customEnd") or filters.get("customTo") or "").strip()[:10]
         try:
             d1 = date.fromisoformat(cs) if cs else None
             d2 = date.fromisoformat(ce) if ce else None
@@ -127,12 +135,109 @@ def resolve_saved_view_window(
     return start, ref, f"{start.isoformat()} → {ref.isoformat()} (Last 90d)"
 
 
+def _parse_filter_list(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        items = [str(x).strip() for x in raw]
+    else:
+        items = [s.strip() for s in re.split(r"[,;]+", str(raw))]
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if not item:
+            continue
+        key = item.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(item)
+    return out
+
+
+def _extract_state_code(raw: str) -> str | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if len(text) == 2 and text.isalpha():
+        return text.upper()
+    m = re.search(r",\s*([A-Za-z]{2})\b", text)
+    if m:
+        return m.group(1).upper()
+    return None
+
+
+def _resolve_territory_filters(
+    filters: dict[str, Any],
+) -> tuple[list[str] | None, list[str] | None]:
+    states: list[str] = []
+    seen_states: set[str] = set()
+    for st in _parse_filter_list(filters.get("states")):
+        code = st.strip().upper()
+        if len(code) == 2 and code.isalpha() and code not in seen_states:
+            seen_states.add(code)
+            states.append(code)
+    market_raw = str(filters.get("marketFilter") or "").strip()
+    if market_raw:
+        market_state = _extract_state_code(market_raw)
+        if market_state and market_state not in seen_states:
+            seen_states.add(market_state)
+            states.append(market_state)
+
+    chains: list[str] = []
+    seen_chains: set[str] = set()
+    for ch in _parse_filter_list(filters.get("chains")):
+        key = ch.casefold()
+        if key not in seen_chains:
+            seen_chains.add(key)
+            chains.append(ch)
+    retailer_raw = str(filters.get("retailerFilter") or "").strip()
+    if retailer_raw:
+        key = retailer_raw.casefold()
+        if key not in seen_chains:
+            seen_chains.add(key)
+            chains.append(retailer_raw)
+
+    return (states or None), (chains or None)
+
+
+def _parse_product_ids(filters: dict[str, Any]) -> list[int] | None:
+    raw = filters.get("productIds")
+    if not raw:
+        return None
+    from utils.graphql.mixins import resolve_id_to_int
+
+    out: list[int] = []
+    seen: set[int] = set()
+    for token in _parse_filter_list(raw):
+        pid: int | None = None
+        if token.isdigit():
+            pid = int(token)
+        else:
+            try:
+                pid = int(resolve_id_to_int(token))
+            except Exception:  # noqa: BLE001
+                pid = None
+        if pid is not None and pid > 0 and pid not in seen:
+            seen.add(pid)
+            out.append(pid)
+    return out or None
+
+
 def describe_saved_view_filters(filters: dict[str, Any]) -> str:
     parts: list[str] = []
     if filters.get("retailerFilter"):
         parts.append(f"Retailer: {filters['retailerFilter']}")
     if filters.get("marketFilter"):
         parts.append(f"Market: {filters['marketFilter']}")
+    if filters.get("states"):
+        states_str = ", ".join(_parse_filter_list(filters["states"]))
+        if states_str:
+            parts.append(f"States: {states_str}")
+    if filters.get("chains"):
+        chains_str = ", ".join(_parse_filter_list(filters["chains"]))
+        if chains_str:
+            parts.append(f"Chains: {chains_str}")
     if filters.get("storeFilter") and filters["storeFilter"] != "all":
         parts.append(f"Status: {filters['storeFilter']}")
     if filters.get("targetMsrp"):
@@ -326,6 +431,57 @@ def _build_shelf_voice_csv(hub: dict[str, Any]) -> str:
     return buf.getvalue()
 
 
+def _build_retailer_pos_csv(pos: dict[str, Any]) -> str:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "Store",
+            "Week Start",
+            "Week End",
+            "Demos",
+            "Rep Observed Units",
+            "Register Units",
+            "Crew Purchased Units",
+            "Adjusted Register Units",
+            "Baseline Diff",
+            "Incremental Lift Units",
+            "Eligible Brand Cost",
+            "Incremental Contribution",
+            "ROI",
+            "ROI Note",
+        ]
+    )
+    for row in pos.get("store_weeks") or []:
+        writer.writerow(
+            [
+                row.get("store_label") or "",
+                row.get("week_start") or "",
+                row.get("week_end") or "",
+                row.get("demo_count") or 0,
+                row.get("rep_observed_units") or 0,
+                row.get("register_units") if row.get("register_units") is not None else "",
+                row.get("crew_purchased_units") or 0,
+                (
+                    row.get("adjusted_register_units")
+                    if row.get("adjusted_register_units") is not None
+                    else ""
+                ),
+                row.get("observed_vs_baseline_diff") or "",
+                row.get("incremental_lift_units") or "",
+                f"${row['eligible_brand_cost']}" if row.get("eligible_brand_cost") else "",
+                (
+                    f"${row['incremental_contribution']}"
+                    if row.get("incremental_contribution")
+                    else ""
+                ),
+                row.get("roi") or "",
+                row.get("roi_withheld_reason") or "",
+            ]
+        )
+    return buf.getvalue()
+
+
 def send_saved_report_view_digest(
     view: SavedReportView,
     *,
@@ -357,7 +513,14 @@ def send_saved_report_view_digest(
     if view.surface == SavedReportView.SURFACE_SHELF_VOICE:
         from recaps.shelf_voice_hub import build_shelf_voice_hub
 
-        hub = build_shelf_voice_hub(tenant.id, period_start, period_end)
+        states, chains = _resolve_territory_filters(filters)
+        hub = build_shelf_voice_hub(
+            tenant.id,
+            period_start,
+            period_end,
+            states=states,
+            chains=chains,
+        )
         stores = hub.get("stores") or []
         row_count = len(stores)
         metrics = [
@@ -390,14 +553,16 @@ def send_saved_report_view_digest(
     elif view.surface == SURFACE_SKU_SCORECARD:
         from recaps.sku_scorecard import _compute_scorecard_sync
 
+        states, chains = _resolve_territory_filters(filters)
+        product_ids = _parse_product_ids(filters)
         sc = _compute_scorecard_sync(
             tenant_id=tenant.id,
             tenant_name=tenant.name or "",
             start_d=period_start,
             end_d=period_end,
-            states=None,
-            chains=None,
-            product_ids=None,
+            states=states,
+            chains=chains,
+            product_ids=product_ids,
             limit=50,
         )
         row_count = len(sc.items)
@@ -424,6 +589,62 @@ def send_saved_report_view_digest(
                 ])
             csv_text = buf.getvalue()
         has_content = bool(sc.items)
+    elif view.surface == SURFACE_RETAILER_POS:
+        from pilot.pos import build_retailer_pos_measurement
+
+        pos = build_retailer_pos_measurement(
+            access,
+            period_start=period_start,
+            period_end=period_end,
+            store_key=filters.get("storeKey") or None,
+        )
+        cov = pos.get("coverage") or {}
+        totals = pos.get("totals") or {}
+        store_weeks = pos.get("store_weeks") or []
+        row_count = len(store_weeks)
+        matched_cells = int(cov.get("matched_store_sku_weeks") or 0)
+        eligible_cells = int(cov.get("eligible_store_sku_weeks") or 0)
+        cov_ratio_raw = cov.get("coverage_ratio")
+        if cov_ratio_raw is not None and eligible_cells > 0:
+            cov_pct = round(float(cov_ratio_raw) * 100.0, 1)
+            cov_display = f"{matched_cells}/{eligible_cells} ({cov_pct}%)"
+        elif eligible_cells > 0:
+            cov_display = f"{matched_cells}/{eligible_cells}"
+        else:
+            cov_display = "—"
+        roi_raw = totals.get("roi")
+        roi_display = (
+            f"{round(float(roi_raw) * 100.0, 1)}%"
+            if roi_raw is not None
+            else (totals.get("roi_withheld_reason") or "Withheld")
+        )
+        lift_raw = totals.get("incremental_lift_units")
+        lift_display = (
+            f"{lift_raw} units"
+            if lift_raw is not None
+            else (totals.get("lift_withheld_reason") or "Withheld")
+        )
+        metrics = [
+            ("POS coverage", cov_display),
+            ("Store-weeks in slice", str(row_count)),
+            (
+                "Adjusted register units",
+                str(totals["adjusted_register_units"])
+                if totals.get("adjusted_register_units") is not None
+                else "—",
+            ),
+            ("Incremental lift", lift_display),
+            (
+                "Incremental contribution",
+                f"${totals['incremental_contribution']}"
+                if totals.get("incremental_contribution") is not None
+                else "—",
+            ),
+            ("Demo ROI", roi_display),
+        ]
+        if view.export_format == SavedReportView.FORMAT_CSV:
+            csv_text = _build_retailer_pos_csv(pos)
+        has_content = bool(pos.get("available") and (row_count > 0 or matched_cells > 0))
     elif view.surface == SURFACE_ROI_PACING:
         from brand_insights.roi_pacing import (
             compute_budget_pacing,

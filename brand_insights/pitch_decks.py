@@ -1461,6 +1461,36 @@ def record_public_buyer_inquiry(
     except Exception:  # noqa: BLE001
         logger.warning("buyer inquiry push notification failed tenant=%s", tenant.id, exc_info=True)
 
+    try:
+        from pilot.webhooks import dispatch_webhook_event
+
+        dispatch_webhook_event(
+            tenant_id=tenant.id,
+            event_type="buyer.inquiry_received",
+            data={
+                "inquiryUuid": str(audit_row.uuid),
+                "sourceKind": metadata["sourceKind"],
+                "deckUuid": deck_uuid,
+                "deckTitle": deck_title,
+                "retailer": retailer_scope,
+                "market": market_scope,
+                "buyerName": metadata["buyerName"],
+                "company": metadata["company"],
+                "intent": intent_key,
+                "intentLabel": intent_label,
+                "storesCount": metadata["storesCount"],
+                "summary": (
+                    f"{intent_label} from {metadata['buyerName']}"
+                    + (f" ({metadata['company']})" if metadata["company"] else "")
+                )[:300],
+                "actionUrl": "https://client.igniteproductions.co/",
+            },
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "buyer inquiry webhook dispatch failed tenant=%s", tenant.id, exc_info=True
+        )
+
     return audit_row
 
 

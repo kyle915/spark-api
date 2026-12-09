@@ -70,8 +70,9 @@ def ops_unstaffed_weekend_shifts(
 ) -> tuple[dict, int]:
     """Cross-brand unstaffed upcoming weekend (or next N days) shifts."""
     from ambassadors.models import AmbassadorEvent
-    from events.cancelled import CANCELLED_EVENT_SLUGS
+    from events.cancelled import active_event_q
     from events.models import Event
+    from tenants.models import Tenant
 
     today = mcp._ops_today()
     days_ahead = args.get("days_ahead")
@@ -96,13 +97,12 @@ def ops_unstaffed_weekend_shifts(
     )
     qs = (
         Event.objects.filter(
+            active_event_q(""),
             start_time__gte=start_dt,
             start_time__lte=end_dt,
             co_activation_host__isnull=True,
-            tenant__deleted_at__isnull=True,
+            tenant_id__in=Tenant.active().values("id"),
         )
-        .exclude(request__deleted_at__isnull=False)
-        .exclude(status__slug__in=CANCELLED_EVENT_SLUGS)
         .annotate(_has_ba=Exists(has_approved_ba))
         .filter(_has_ba=False)
         .select_related("tenant", "retailer", "state")
@@ -151,17 +151,19 @@ def ops_recap_sla_breaches(ctx: mcp.ToolContext, args: dict) -> tuple[dict, int]
     from events.models import Request
     from recaps.filed import missing_recap_events_queryset
     from recaps.models import CustomRecap, Recap
+    from tenants.models import Tenant
 
     now = timezone.now()
     sla_hours = max(12, min(336, int(args.get("sla_hours") or 72)))
     cutoff = now - timedelta(hours=sla_hours)
     tenant_only = bool(args.get("current_brand_only"))
     opt_tid = ctx.tenant_id if tenant_only else None
+    active_tenant_ids = Tenant.active().values("id")
 
     # 1. Pending approval requests older than sla_hours
     req_qs = Request.objects.filter(
         deleted_at__isnull=True,
-        tenant__deleted_at__isnull=True,
+        tenant_id__in=active_tenant_ids,
         status__slug__in=("pending", "queue"),
         created_at__lte=cutoff,
     ).select_related("tenant", "retailer")
@@ -183,9 +185,11 @@ def ops_recap_sla_breaches(ctx: mcp.ToolContext, args: dict) -> tuple[dict, int]
         )
 
     # 2. Completed shifts missing a filed recap > sla_hours
-    missing_qs = missing_recap_events_queryset(
-        lookback_days=30, tenant_id=opt_tid
-    ).filter(end_time__lte=cutoff).select_related("tenant", "retailer")
+    missing_qs = (
+        missing_recap_events_queryset(lookback_days=30, tenant_id=opt_tid)
+        .filter(end_time__lte=cutoff, tenant_id__in=active_tenant_ids)
+        .select_related("tenant", "retailer")
+    )
     missing_rows = []
     missing_by_brand: dict[str, int] = {}
     for ev in missing_qs.order_by("end_time")[:40]:
@@ -207,15 +211,13 @@ def ops_recap_sla_breaches(ctx: mcp.ToolContext, args: dict) -> tuple[dict, int]
     custom_unapp = CustomRecap.objects.filter(
         approved=False,
         archived_at__isnull=True,
-        deleted_at__isnull=True,
-        tenant__deleted_at__isnull=True,
+        tenant_id__in=active_tenant_ids,
         created_at__lte=cutoff,
     )
     legacy_unapp = Recap.objects.filter(
         approved=False,
         archived_at__isnull=True,
-        deleted_at__isnull=True,
-        event__tenant__deleted_at__isnull=True,
+        event__tenant_id__in=active_tenant_ids,
         created_at__lte=cutoff,
     )
     if opt_tid is not None:
@@ -259,7 +261,7 @@ def ops_low_stock_runway_portfolio(
     tenant_only = bool(args.get("current_brand_only"))
 
     qs = StorageStockItem.objects.filter(
-        tenant__deleted_at__isnull=True
+        tenant_id__in=Tenant.active().values("id")
     ).select_related("tenant", "product")
     if tenant_only:
         qs = qs.filter(tenant_id=ctx.tenant_id)
@@ -321,6 +323,7 @@ def ops_overdue_kits_and_compliance_queue(
     """Cross-brand overdue BA demo kits + compliance credential review queue summary."""
     from documents.models import AmbassadorDocument, DocumentStatus, VerificationStatus
     from inventory.models import DemoKitCustody
+    from tenants.models import Tenant
 
     today = mcp._ops_today()
     expiring_cutoff = today + timedelta(days=30)
@@ -330,7 +333,7 @@ def ops_overdue_kits_and_compliance_queue(
         status__in=DemoKitCustody.ACTIVE_BA_HOLD_STATUSES,
         return_due_at__isnull=False,
         return_due_at__lte=today,
-        tenant__deleted_at__isnull=True,
+        tenant_id__in=Tenant.active().values("id"),
     ).select_related("tenant", "ambassador__user")
     if tenant_only:
         kits_qs = kits_qs.filter(tenant_id=ctx.tenant_id)

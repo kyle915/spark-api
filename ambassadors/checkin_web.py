@@ -898,16 +898,72 @@ def parse_client_clock_time(raw, *, now=None):
     return parsed
 
 
-def record_attendance(*, amb_event, kind: str, coordinates, actor, clock_time=None):
+def complete_referral_on_clock_out(ambassador, *, actor=None):
+    """Stamp a referred BA's first completed shift on web check-in clock-out.
+
+    Mirrors ``ambassadors.mutations._do_attendance`` so referrals convert to
+    qualified on web check-in clock-outs too, not just mobile app clock-outs.
+    Fail-open: referral or push errors never affect clock-out.
+    """
+    try:
+        from ambassadors.referrals import complete_first_shift_if_referred
+
+        target_user = getattr(ambassador, "user", None) or actor or ambassador
+        if target_user is None or not getattr(target_user, "id", None):
+            return None
+        referral = complete_first_shift_if_referred(target_user)
+        if referral is not None:
+            try:
+                from ambassadors.push import enqueue_push
+
+                friend = (
+                    (getattr(target_user, "first_name", "") or "").strip()
+                    or "Your friend"
+                )
+                enqueue_push(
+                    referral.referrer_id,
+                    title="Referral complete 🎉",
+                    body=(
+                        f"{friend} just completed their first shift — "
+                        "your referral bonus is unlocked."
+                    ),
+                    data={"type": "referral_first_shift"},
+                )
+            except Exception:  # noqa: BLE001 — push errors never break clock-out
+                logger.debug(
+                    "Web clock-out referral push failed for referral=%s",
+                    getattr(referral, "id", None),
+                    exc_info=True,
+                )
+        return referral
+    except Exception:  # noqa: BLE001 — never break clock-out
+        logger.exception(
+            "Web check-in referral first-shift hook failed (clock-out unaffected)."
+        )
+        return None
+
+
+def record_attendance(
+    *,
+    amb_event,
+    kind: str,
+    coordinates,
+    actor,
+    clock_time=None,
+    complete_referral: bool = True,
+):
     """Insert one clock ``Attendance`` row (kind = ``"clock_in"``/``"clock_out"``).
     Mirrors ``ambassadors/mutations._record_attendance``.
 
     ``clock_time`` is the moment the BA meant — tap time on an offline queue
     flush — and falls back to server now when the client didn't send one.
+    On ``clock_out``, stamps ``AmbassadorReferral.first_shift_completed_at``
+    (best-effort, fail-open) unless ``complete_referral=False`` (stale-punch
+    abandon clear).
     """
     from ambassadors.models import Attendance
 
-    return Attendance.objects.create(
+    att = Attendance.objects.create(
         clock_time=clock_time or dj_tz.now(),
         coordinates=coordinates,
         ambassador=amb_event.ambassador,
@@ -915,6 +971,9 @@ def record_attendance(*, amb_event, kind: str, coordinates, actor, clock_time=No
         event=amb_event.event,
         source=_ensure_source(kind),
     )
+    if kind == "clock_out" and complete_referral:
+        complete_referral_on_clock_out(amb_event.ambassador, actor=actor)
+    return att
 
 
 def walkin_event_name(
@@ -1085,6 +1144,7 @@ def abandon_open_clock(*, ambassador, event) -> dict:
         kind="clock_out",
         coordinates=None,
         actor=ambassador.user,
+        complete_referral=False,
     )
     try:
         from ambassadors.models import MileageSession

@@ -50,6 +50,177 @@ logger = logging.getLogger(__name__)
 TALKING_POINTS_MAX_CHARS = 8000
 PREP_LINK_URL_MAX_CHARS = 500
 MAX_TARGET_MSRP = Decimal("100000.00")
+_SYNTHETIC_SYSTEM_EMAILS = frozenset({"system@spark.local", "admin@spark.local"})
+
+
+def _brand_kit_proposal_fields_changed(proposal: BrandKitProposal) -> list[str]:
+    fields: list[str] = []
+    if proposal.proposed_talking_points is not None:
+        fields.append("talking points")
+    if proposal.proposed_shopper_faqs is not None:
+        fields.append("shopper FAQs")
+    if proposal.clear_target_msrp or proposal.proposed_target_msrp is not None:
+        fields.append("target MSRP")
+    if proposal.proposed_prep_links is not None:
+        fields.append("BA prep links")
+    return fields or ["Brand Kit details"]
+
+
+def _notify_brand_kit_proposal_submitted(
+    proposal: BrandKitProposal, tenant: Tenant, actor: object
+) -> dict[str, int]:
+    """Fail-open PushNotification + outbound webhook when a Brand Kit update is proposed."""
+    from django.db.models import Q
+
+    from ambassadors.models import PushNotification
+    from pilot.models import WorkspaceMembership
+    from tenants.models import User
+
+    brand_name = (getattr(tenant, "name", "") or "Workspace").strip()
+    author_name = _user_display_name(actor) or "A teammate"
+    fields_changed = _brand_kit_proposal_fields_changed(proposal)
+    fields_label = ", ".join(fields_changed)
+    title_text = f"Brand Kit update proposed · {brand_name}"[:255]
+    body_text = (
+        f"{author_name} proposed updates to {fields_label}."
+        + (f" Note: {proposal.summary_note[:140]}" if proposal.summary_note else "")
+    )
+    push_count = 0
+    webhook_count = 0
+
+    try:
+        recipient_ids: set[int] = set()
+        staff_ids = (
+            User.objects.filter(is_active=True)
+            .filter(
+                Q(is_staff=True)
+                | Q(is_superuser=True)
+                | Q(role__slug="spark-admin")
+            )
+            .exclude(username="system")
+            .exclude(email__in=_SYNTHETIC_SYSTEM_EMAILS)
+            .values_list("id", flat=True)[:40]
+        )
+        recipient_ids.update(int(uid) for uid in staff_ids if uid)
+
+        ws_ids = (
+            WorkspaceMembership.objects.filter(
+                tenant_id=tenant.id,
+                status=WorkspaceMembership.STATUS_ACTIVE,
+                provider__isnull=True,
+                workspace_role__in=[
+                    WorkspaceMembership.ROLE_BRAND_ADMIN,
+                    WorkspaceMembership.ROLE_BRAND_REVIEWER,
+                ],
+                user__is_active=True,
+            )
+            .exclude(user__email__in=_SYNTHETIC_SYSTEM_EMAILS)
+            .values_list("user_id", flat=True)[:30]
+        )
+        recipient_ids.update(int(uid) for uid in ws_ids if uid)
+
+        actor_id = getattr(actor, "pk", None) or getattr(actor, "id", None)
+        if actor_id and len(recipient_ids) > 1:
+            recipient_ids.discard(int(actor_id))
+
+        if recipient_ids:
+            notif_data = {
+                "screen": "brand-kit",
+                "proposalId": str(proposal.id),
+                "proposalUuid": str(proposal.uuid),
+                "tenantId": str(tenant.id),
+                "status": proposal.status,
+                "fieldsChanged": fields_changed,
+            }
+            PushNotification.objects.bulk_create(
+                [
+                    PushNotification(
+                        user_id=uid,
+                        kind="brand_kit_proposal",
+                        title=title_text,
+                        body=body_text,
+                        data=notif_data,
+                    )
+                    for uid in sorted(recipient_ids)
+                ]
+            )
+            push_count = len(recipient_ids)
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "brand kit proposal push failed proposal=%s", proposal.id, exc_info=True
+        )
+
+    try:
+        from pilot.webhooks import dispatch_webhook_event
+
+        webhook_count = dispatch_webhook_event(
+            tenant_id=tenant.id,
+            event_type="brand_kit.proposal_submitted",
+            data={
+                "proposalId": str(proposal.id),
+                "proposalUuid": str(proposal.uuid),
+                "tenantId": str(tenant.id),
+                "fieldsChanged": fields_changed,
+                "summary": body_text[:300],
+                "summaryNote": proposal.summary_note or "",
+                "actionUrl": "https://admin.igniteproductions.co/brand-kit",
+            },
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "brand kit proposal webhook failed proposal=%s", proposal.id, exc_info=True
+        )
+
+    return {"push_count": push_count, "webhook_count": webhook_count}
+
+
+def _notify_brand_kit_proposal_reviewed(
+    proposal: BrandKitProposal, decision: str
+) -> int:
+    """Fail-open PushNotification to the proposal author when reviewed."""
+    from ambassadors.models import PushNotification
+    from tenants.models import User
+
+    author_id = getattr(proposal, "created_by_id", None)
+    if not author_id:
+        return 0
+    try:
+        active_author = (
+            User.objects.filter(pk=author_id, is_active=True)
+            .exclude(email__in=_SYNTHETIC_SYSTEM_EMAILS)
+            .exists()
+        )
+        if not active_author:
+            return 0
+        brand_name = (getattr(proposal.tenant, "name", "") or "Workspace").strip()
+        is_approved = decision.upper() == "APPROVE"
+        outcome = "approved" if is_approved else "declined"
+        verb = "approved and published" if is_approved else "declined"
+        title_text = f"Brand Kit proposal {outcome} · {brand_name}"[:255]
+        body_text = (
+            f"Your Brand Kit update proposal was {verb}."
+            + (f" Note: {proposal.review_note[:180]}" if proposal.review_note else "")
+        )
+        PushNotification.objects.create(
+            user_id=author_id,
+            kind="brand_kit_proposal_reviewed",
+            title=title_text,
+            body=body_text,
+            data={
+                "screen": "brand-kit",
+                "proposalId": str(proposal.id),
+                "proposalUuid": str(proposal.uuid),
+                "tenantId": str(proposal.tenant_id),
+                "decision": decision.upper(),
+                "status": proposal.status,
+            },
+        )
+        return 1
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "brand kit review push failed proposal=%s", proposal.id, exc_info=True
+        )
+        return 0
 
 
 @strawberry.type
@@ -656,7 +827,7 @@ class BrandKitMutations:
 
         summary_note = " ".join((input.summary_note or "").split())[:500]
 
-        def _create() -> tuple[BrandKitProposalType, BrandKitType]:
+        def _create() -> tuple[BrandKitProposal, BrandKitProposalType, BrandKitType]:
             proposal = BrandKitProposal.objects.create(
                 tenant=tenant,
                 status=BrandKitProposal.STATUS_PENDING,
@@ -673,9 +844,21 @@ class BrandKitMutations:
                 "created_by", "created_by__role", "reviewed_by", "reviewed_by__role"
             ).get(pk=proposal.pk)
             kit = _build_brand_kit_sync(tenant, can_review=is_admin)
-            return _serialize_proposal(proposal, can_review=is_admin), kit
+            return proposal, _serialize_proposal(proposal, can_review=is_admin), kit
 
-        proposal_dto, kit_dto = await sync_to_async(_create, thread_sensitive=True)()
+        proposal_obj, proposal_dto, kit_dto = await sync_to_async(
+            _create, thread_sensitive=True
+        )()
+        try:
+            await sync_to_async(
+                _notify_brand_kit_proposal_submitted, thread_sensitive=True
+            )(proposal_obj, tenant, user)
+        except Exception:  # noqa: BLE001 — fail open
+            logger.warning(
+                "brand kit proposal notification hook failed proposal=%s",
+                proposal_obj.id,
+                exc_info=True,
+            )
         return BrandKitMutationResponse(
             success=True,
             message="Proposal submitted for Ignite review.",
@@ -720,7 +903,13 @@ class BrandKitMutations:
 
         review_note = " ".join((input.review_note or "").split())[:500]
 
-        def _apply() -> tuple[bool, str, BrandKitProposalType | None, BrandKitType | None]:
+        def _apply() -> tuple[
+            bool,
+            str,
+            BrandKitProposal | None,
+            BrandKitProposalType | None,
+            BrandKitType | None,
+        ]:
             from pilot.models import ExecutiveSnapshotConfig
             from tenants.standing_checkin import apply_resources
 
@@ -738,11 +927,12 @@ class BrandKitMutations:
                     .first()
                 )
                 if proposal is None:
-                    return False, "Proposal not found.", None, None
+                    return False, "Proposal not found.", None, None, None
                 if proposal.status != BrandKitProposal.STATUS_PENDING:
                     return (
                         False,
                         f"Proposal has already been {proposal.status}.",
+                        None,
                         _serialize_proposal(proposal),
                         None,
                     )
@@ -762,7 +952,13 @@ class BrandKitMutations:
                         ]
                     )
                     kit = _build_brand_kit_sync(proposal.tenant, can_review=True)
-                    return True, "Proposal declined.", _serialize_proposal(proposal), kit
+                    return (
+                        True,
+                        "Proposal declined.",
+                        proposal,
+                        _serialize_proposal(proposal),
+                        kit,
+                    )
 
                 # APPROVE: lock tenant and atomically publish all proposed fields.
                 tenant = Tenant.objects.select_for_update().get(pk=proposal.tenant_id)
@@ -832,13 +1028,25 @@ class BrandKitMutations:
                 return (
                     True,
                     "Brand Kit proposal approved and published.",
+                    proposal,
                     _serialize_proposal(proposal),
                     kit,
                 )
 
-        ok, msg, proposal_dto, kit_dto = await sync_to_async(
+        ok, msg, reviewed_proposal, proposal_dto, kit_dto = await sync_to_async(
             _apply, thread_sensitive=True
         )()
+        if ok and reviewed_proposal is not None:
+            try:
+                await sync_to_async(
+                    _notify_brand_kit_proposal_reviewed, thread_sensitive=True
+                )(reviewed_proposal, decision)
+            except Exception:  # noqa: BLE001 — fail open
+                logger.warning(
+                    "brand kit review notification hook failed proposal=%s",
+                    reviewed_proposal.id,
+                    exc_info=True,
+                )
         return BrandKitMutationResponse(
             success=ok,
             message=msg,

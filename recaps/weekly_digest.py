@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 
 from django.utils import timezone
 
+from events.cancelled import active_event_q
 from events.models import Event, Request
 from recaps.tenant_overview import (
     TenantKpiTotals,
@@ -145,16 +146,22 @@ def build_weekly_digest(
     # ran". Deliberately distinct from the created_at-anchored recap count
     # above (a recap can be filed days after the event).
     completed_activations = Event.objects.filter(
+        active_event_q(""),
         tenant_id=tenant_id,
         start_time__gte=start,
         start_time__lt=now,
+        co_activation_host__isnull=True,
+        exclude_from_dashboard=False,
     ).count()
 
     # Section 2 — coming up in the next 7 days, soonest first.
     upcoming_qs = Event.objects.filter(
+        active_event_q(""),
         tenant_id=tenant_id,
         start_time__gte=now,
         start_time__lt=horizon,
+        co_activation_host__isnull=True,
+        exclude_from_dashboard=False,
     ).order_by("start_time")
     upcoming_total = upcoming_qs.count()
     upcoming = [

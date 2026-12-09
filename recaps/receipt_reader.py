@@ -1182,6 +1182,16 @@ def read_pending_receipts(
             logger.exception(
                 "auto-match sync for receipt reading %s failed", reading_row.id
             )
+        try:
+            from recaps.receipt_audit import (
+                stage_crew_purchase_adjustments_from_reading,
+            )
+
+            stage_crew_purchase_adjustments_from_reading(reading_row)
+        except Exception:  # noqa: BLE001 — OCR cron must not fail on POS crew staging
+            logger.exception(
+                "crew purchase staging for receipt reading %s failed", reading_row.id
+            )
     report_extra["capped"] = budget < limit and pending.count() > 0
     return {**counts, **report_extra, "ai_unavailable": False, "recap_ids": sorted(touched)}
 
@@ -1292,6 +1302,16 @@ def reconcile_stored_readings(
             sync_auto_match_after_ocr(row)
         except Exception:  # noqa: BLE001
             logger.exception("auto-match sync for reconciled reading %s failed", row.id)
+        try:
+            from recaps.receipt_audit import (
+                stage_crew_purchase_adjustments_from_reading,
+            )
+
+            stage_crew_purchase_adjustments_from_reading(row)
+        except Exception:  # noqa: BLE001
+            logger.exception(
+                "crew purchase staging for reconciled reading %s failed", row.id
+            )
 
     return {
         "scanned": scanned,

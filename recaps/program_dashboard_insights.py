@@ -1557,6 +1557,21 @@ def compute_program_dashboard_insights(
                 }
             )
 
+    vision_telemetry_data: dict[str, Any] | None = None
+    try:
+        from photo_library.vision_insights import build_vision_telemetry
+
+        vision_telemetry_data = build_vision_telemetry(
+            tenant_id,
+            start,
+            end,
+            states=clean_states or None,
+            chains=clean_chains or None,
+        )
+    except Exception:  # noqa: BLE001 — fail-open so insights never crash on empty/untagged tenants
+        logger.debug("vision telemetry build skipped tenant=%s", tenant_id, exc_info=True)
+        vision_telemetry_data = None
+
     return {
         "start_date": start.isoformat() if start else None,
         "end_date": end.isoformat() if end else None,
@@ -1593,6 +1608,7 @@ def compute_program_dashboard_insights(
             store_demo_weeks=store_demo_weeks,
             pos_rows=pos_rows_raw,
         ),
+        "vision_telemetry": vision_telemetry_data,
     }
 
 
@@ -1831,6 +1847,52 @@ class PosHaloCurveResult:
 
 
 @strawberry.type
+class VisionIssueCounts:
+    blurry: int = 0
+    dark: int = 0
+    overexposed: int = 0
+    obstructed: int = 0
+    low_resolution: int = 0
+
+
+@strawberry.type
+class VisionSettingLiftRow:
+    setting: str
+    label: str
+    photo_count: int = 0
+    demos_count: int = 0
+    units_sold: int = 0
+    avg_units_per_demo: float | None = None
+    conversion_pct: float | None = None
+
+
+@strawberry.type
+class VisionCrowdBucketRow:
+    bucket: str
+    label: str
+    photo_count: int = 0
+    demos_count: int = 0
+    avg_units_per_demo: float | None = None
+    conversion_pct: float | None = None
+
+
+@strawberry.type
+class VisionTelemetry:
+    tagged_photo_count: int = 0
+    avg_quality_score: float | None = None
+    issue_counts: VisionIssueCounts = strawberry.field(
+        default_factory=VisionIssueCounts
+    )
+    setting_lift: list[VisionSettingLiftRow] = strawberry.field(default_factory=list)
+    crowd_size_breakdown: list[VisionCrowdBucketRow] = strawberry.field(
+        default_factory=list
+    )
+    sku_visual_match_rate_pct: float | None = None
+    sku_matched_recaps: int = 0
+    sku_evaluated_recaps: int = 0
+
+
+@strawberry.type
 class ProgramDashboardInsightsResult:
     start_date: str | None = None
     end_date: str | None = None
@@ -1857,6 +1919,7 @@ class ProgramDashboardInsightsResult:
     pos_halo_curve: PosHaloCurveResult = strawberry.field(
         default_factory=PosHaloCurveResult
     )
+    vision_telemetry: VisionTelemetry | None = None
 
 
 def _hydrate_result(data: dict[str, Any]) -> ProgramDashboardInsightsResult:
@@ -1982,6 +2045,34 @@ def _hydrate_result(data: dict[str, Any]) -> ProgramDashboardInsightsResult:
                 PosHaloCurvePoint(**pt) for pt in (pos.get("points") or [])
             ],
         ),
+        vision_telemetry=_hydrate_vision_telemetry(data.get("vision_telemetry")),
+    )
+
+
+def _hydrate_vision_telemetry(raw: dict[str, Any] | None) -> VisionTelemetry | None:
+    if not isinstance(raw, dict):
+        return None
+    issues_raw = raw.get("issue_counts") or {}
+    return VisionTelemetry(
+        tagged_photo_count=int(raw.get("tagged_photo_count") or 0),
+        avg_quality_score=raw.get("avg_quality_score"),
+        issue_counts=VisionIssueCounts(
+            blurry=int(issues_raw.get("blurry") or 0),
+            dark=int(issues_raw.get("dark") or 0),
+            overexposed=int(issues_raw.get("overexposed") or 0),
+            obstructed=int(issues_raw.get("obstructed") or 0),
+            low_resolution=int(issues_raw.get("low_resolution") or 0),
+        ),
+        setting_lift=[
+            VisionSettingLiftRow(**row) for row in (raw.get("setting_lift") or [])
+        ],
+        crowd_size_breakdown=[
+            VisionCrowdBucketRow(**row)
+            for row in (raw.get("crowd_size_breakdown") or [])
+        ],
+        sku_visual_match_rate_pct=raw.get("sku_visual_match_rate_pct"),
+        sku_matched_recaps=int(raw.get("sku_matched_recaps") or 0),
+        sku_evaluated_recaps=int(raw.get("sku_evaluated_recaps") or 0),
     )
 
 

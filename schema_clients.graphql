@@ -6209,6 +6209,15 @@ input GenerateCustomRecapPdfInput {
   id: ID!
 }
 
+input GenerateDraftInvoiceInput {
+  clientMutationId: ID = null
+  tenantId: ID!
+  startDate: String!
+  endDate: String!
+  dueInDays: Int = 30
+  notes: String = null
+}
+
 type GenerateInsightsPayload {
   success: Boolean!
   enqueued: Boolean!
@@ -8310,6 +8319,7 @@ type Mutation {
   updateInvoice(input: UpdateInvoiceInput!): InvoiceResponse!
   setInvoiceStatus(input: SetInvoiceStatusInput!): InvoiceResponse!
   deleteInvoice(input: DeleteInvoiceInput!): InvoiceResponse!
+  generateDraftInvoiceFromEvents(input: GenerateDraftInvoiceInput!): InvoiceResponse!
   postJobBoardPlan(input: PostJobBoardPlanInput!): JobBoardPostPlanResponse!
   setJobBoardGig(input: SetJobBoardGigInput!): JobBoardGigResponse!
   cancelJobBoardBooking(input: CancelJobBoardBookingInput!): JobBoardCancelResponse!
@@ -8816,6 +8826,10 @@ type PayrollShiftRow {
   ambassadorUuid: String
   ambassadorName: String
   ambassadorPhone: String
+  extensionMinutes: Int!
+  extensionPay: Float!
+  mileageMiles: Float!
+  mileageReimbursement: Float!
 }
 
 type PayrollTimesheet {
@@ -8825,6 +8839,12 @@ type PayrollTimesheet {
   totalHours: Float!
   totalEstimatedPay: Float
   flaggedRows: Int!
+  totalMileageReimbursement: Float!
+  totalExtensionPay: Float!
+  totalExpenseReimbursement: Float!
+  totalReferralBonus: Float!
+  totalPayout: Float
+  totalHighHoursCheckWarnings: Int!
 }
 
 type PayrollTimesheetRow {
@@ -8842,6 +8862,15 @@ type PayrollTimesheetRow {
   approved: Boolean!
   approvedAt: String
   paidAt: String
+  mileageMiles: Float!
+  mileageReimbursement: Float!
+  extensionMinutes: Int!
+  extensionPay: Float!
+  expenseReimbursement: Float!
+  qualifiedReferralsCount: Int!
+  referralBonus: Float!
+  highHoursCheckWarnings: Int!
+  totalPayout: Float
 }
 
 type PendingExtensionItem {
@@ -9539,6 +9568,7 @@ type ProgramDashboardInsightsResult {
   shelfPlacementLift: ShelfPlacementLiftResult!
   priceElasticity: PriceElasticityResult!
   posHaloCurve: PosHaloCurveResult!
+  visionTelemetry: VisionTelemetry
 }
 
 type ProgramPacingType {
@@ -15477,13 +15507,13 @@ type UserType {
   isActive: Boolean!
   dateJoined: DateTime!
   status: UserStatusType!
-  email: String!
-  id: ID!
-  firstName: String
-  lastName: String
 
   """Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only."""
   username: String!
+  lastName: String
+  email: String!
+  firstName: String
+  id: ID!
   archived: Boolean!
   verified: Boolean!
 }
@@ -15516,6 +15546,44 @@ type VerifyTokenType implements OutputInterface {
   errors: ExpectedError
   token: TokenType
   user: UserType
+}
+
+type VisionCrowdBucketRow {
+  bucket: String!
+  label: String!
+  photoCount: Int!
+  demosCount: Int!
+  avgUnitsPerDemo: Float
+  conversionPct: Float
+}
+
+type VisionIssueCounts {
+  blurry: Int!
+  dark: Int!
+  overexposed: Int!
+  obstructed: Int!
+  lowResolution: Int!
+}
+
+type VisionSettingLiftRow {
+  setting: String!
+  label: String!
+  photoCount: Int!
+  demosCount: Int!
+  unitsSold: Int!
+  avgUnitsPerDemo: Float
+  conversionPct: Float
+}
+
+type VisionTelemetry {
+  taggedPhotoCount: Int!
+  avgQualityScore: Float
+  issueCounts: VisionIssueCounts!
+  settingLift: [VisionSettingLiftRow!]!
+  crowdSizeBreakdown: [VisionCrowdBucketRow!]!
+  skuVisualMatchRatePct: Float
+  skuMatchedRecaps: Int!
+  skuEvaluatedRecaps: Int!
 }
 
 type VisitSubmissionItem {

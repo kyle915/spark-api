@@ -1,4 +1,4 @@
-"""5 additional weekly BrandInsight detectors (zero DB migrations).
+"""6 additional weekly BrandInsight detectors (zero DB migrations).
 
 1. ``msrp_price_drift`` (alert, ``store:<key>``): shelf price drifting >= 8%
    from target MSRP (or brand median) across audited stores in the last 30d.
@@ -9,7 +9,9 @@
 4. ``sku_retailer_mismatch`` (recommendation, ``sku:<id>``): breakout SKU
    converting >= 1.25x brand SKU average at a lead retailer banner.
 5. ``rebate_budget_cap`` (alert, ``rebate:<id>``): active consumer rebate
-   campaign >= 80% through its budget cap.
+   campaign >= 80% through its budget cap (also fires throttled webhook).
+6. ``goal_plan_off_pace`` (alert, ``plan:<id>`` / ``goal:<year>:<metric>``):
+   active ActivationPlan or annual TenantGoal lagging elapsed window by >= 20 pts.
 
 Every number printed in ``Finding.template`` also appears in ``facts_text`` so
 ``recaps.explain_text.accept`` validates cleanly.
@@ -32,12 +34,17 @@ CODE_MARKET_STOCK_RUNWAY = "market_stock_runway"
 CODE_STORE_FATIGUE_REBOOK = "store_fatigue_rebook"
 CODE_SKU_RETAILER_MISMATCH = "sku_retailer_mismatch"
 CODE_REBATE_BUDGET_CAP = "rebate_budget_cap"
+CODE_GOAL_PLAN_OFF_PACE = "goal_plan_off_pace"
 
 MSRP_DRIFT_MIN_PCT = 8.0
 MSRP_DRIFT_MAX_FINDINGS = 3
 RUNWAY_MAX_WEEKS = 2.0
 RUNWAY_MAX_FINDINGS = 3
 REBATE_WARN_PCT = 80.0
+REBATE_WEBHOOK_THROTTLE_SECONDS = 86400
+PLAN_MIN_ELAPSED_PCT = 35.0
+PLAN_OFF_PACE_GAP_PTS = 20.0
+GOAL_PLAN_MAX_FINDINGS = 3
 
 
 def _slug(raw: str) -> str:
@@ -453,6 +460,220 @@ def detect_rebate_budget_cap(
             directions={"spend": "up"},
         )
         out.append((finding, week_start, week_end))
+
+        # Best-effort, 24h-throttled outbound webhook on budget threshold crossing.
+        try:
+            from django.core.cache import cache
+            from pilot.webhooks import dispatch_webhook_event
+
+            throttle_key = f"rebate:budget_threshold:v1:{tenant_id}:{camp.id}"
+            if cache.add(throttle_key, 1, timeout=REBATE_WEBHOOK_THROTTLE_SECONDS):
+                dispatch_webhook_event(
+                    tenant_id=tenant_id,
+                    event_type="rebate.budget_threshold",
+                    data={
+                        "campaign_id": camp.id,
+                        "campaign_uuid": str(getattr(camp, "uuid", "") or ""),
+                        "campaign_name": camp.name,
+                        "spent_usd": round(spent, 2),
+                        "budget_cap_usd": round(cap, 2),
+                        "burn_pct": burn_pct,
+                        "threshold_pct": REBATE_WARN_PCT,
+                        "reached_cap": burn_pct >= 100.0,
+                    },
+                )
+        except Exception:  # noqa: BLE001 — fail-open; never drop insight on webhook error
+            logger.debug(
+                "rebate.budget_threshold webhook dispatch skipped tenant=%s campaign=%s",
+                tenant_id,
+                camp.id,
+                exc_info=True,
+            )
+    return out
+
+
+def detect_goal_plan_off_pace(
+    tenant_id: int, today: date, week_start: date, week_end: date
+) -> list[tuple[Finding, date, date]]:
+    """Flag active ActivationPlans and annual TenantGoals lagging elapsed time by >= 20 pts."""
+    from events.activation_plans import _outcomes_by_plan_ids, _pipeline_for_plan
+    from events.models import ActivationPlan
+    from recaps.report_types import _TENANT_GOAL_METRICS
+    from recaps.tenant_overview import tenant_kpi_totals
+    from tenants.models import TenantGoal
+
+    candidates: list[tuple[float, Finding]] = []
+
+    # 1) Active ActivationPlan pacing checks
+    active_plans = list(
+        ActivationPlan.objects.filter(
+            tenant_id=tenant_id,
+            stage="active",
+            start_date__isnull=False,
+            end_date__isnull=False,
+            start_date__lte=today,
+            end_date__gte=week_start,
+        ).order_by("end_date", "id")[:20]
+    )
+    if active_plans:
+        outcomes_map = _outcomes_by_plan_ids(
+            [p.id for p in active_plans], approved_only=True
+        )
+        for plan in active_plans:
+            if plan.start_date is None or plan.end_date is None or plan.end_date < plan.start_date:
+                continue
+            total_days = (plan.end_date - plan.start_date).days + 1
+            if total_days <= 0:
+                continue
+            elapsed_days = max(0, min(total_days, (today - plan.start_date).days + 1))
+            elapsed_pct = round((elapsed_days / total_days) * 100.0, 1)
+            if elapsed_pct < PLAN_MIN_ELAPSED_PCT:
+                continue
+
+            pipe = _pipeline_for_plan(plan.id)
+            out_summary = outcomes_map.get(plan.id)
+            metric_checks: list[tuple[str, str, int, int]] = []
+            if plan.target_count and int(plan.target_count) > 0:
+                metric_checks.append(
+                    ("target_count", "activations", int(pipe.verified), int(plan.target_count))
+                )
+            if plan.target_units_sold and int(plan.target_units_sold) > 0:
+                units_actual = int(getattr(out_summary, "units_sold", 0) or 0)
+                metric_checks.append(
+                    (
+                        "target_units_sold",
+                        "units sold",
+                        units_actual,
+                        int(plan.target_units_sold),
+                    )
+                )
+
+            worst: tuple[float, str, str, int, int, float] | None = None
+            for m_key, m_label, actual, target in metric_checks:
+                comp_pct = round((actual / target) * 100.0, 1)
+                gap_pts = round(elapsed_pct - comp_pct, 1)
+                if gap_pts >= PLAN_OFF_PACE_GAP_PTS:
+                    if worst is None or gap_pts > worst[0]:
+                        worst = (gap_pts, m_key, m_label, actual, target, comp_pct)
+
+            if worst is None:
+                continue
+
+            gap_pts, m_key, m_label, actual, target, comp_pct = worst
+            plan_name = (plan.name or f"Plan #{plan.id}").strip()
+            template = (
+                f"Activation plan {plan_name} is behind pace on {m_label}: "
+                f"{actual:,} of {target:,} ({comp_pct:.1f}%) with "
+                f"{elapsed_pct:.1f}% of the window elapsed ({gap_pts:.1f} pts behind)."
+            )
+            facts_text = (
+                f"Plan: {plan_name}\n"
+                f"Metric: {m_label}\n"
+                f"Actual: {actual:,}\n"
+                f"Target: {target:,}\n"
+                f"Completion: {comp_pct:.1f}%\n"
+                f"Window elapsed: {elapsed_pct:.1f}%\n"
+                f"Gap behind schedule: {gap_pts:.1f} pts"
+            )
+            candidates.append(
+                (
+                    gap_pts,
+                    Finding(
+                        kind=detectors.KIND_ALERT,
+                        code=CODE_GOAL_PLAN_OFF_PACE,
+                        scope_key=f"plan:{plan.id}",
+                        subject=f"Plan Pacing · {plan_name}"[:200],
+                        rank=0,
+                        template=template,
+                        facts_text=facts_text,
+                        facts={
+                            "source": "activation_plan",
+                            "plan_id": plan.id,
+                            "plan_name": plan_name,
+                            "metric": m_key,
+                            "actual": actual,
+                            "target": target,
+                            "completion_pct": comp_pct,
+                            "time_elapsed_pct": elapsed_pct,
+                            "gap_pts": gap_pts,
+                        },
+                        directions={"pace": "down"},
+                    ),
+                )
+            )
+
+    # 2) Annual TenantGoal pacing checks
+    year_start = date(today.year, 1, 1)
+    year_end = date(today.year, 12, 31)
+    year_days = (year_end - year_start).days + 1
+    year_elapsed_pct = round(
+        min(100.0, (max(1, (today - year_start).days + 1) / year_days) * 100.0), 1
+    )
+    if year_elapsed_pct >= PLAN_MIN_ELAPSED_PCT:
+        goal = TenantGoal.objects.filter(tenant_id=tenant_id, year=today.year).first()
+        if goal is not None:
+            has_any_target = any(
+                int(getattr(goal, tf, 0) or 0) > 0
+                for _, _, tf, _ in _TENANT_GOAL_METRICS
+            )
+            if has_any_target:
+                totals = tenant_kpi_totals(tenant_id, year=today.year)
+                for metric_key, label, target_field, current_field in _TENANT_GOAL_METRICS:
+                    target = int(getattr(goal, target_field, 0) or 0)
+                    if target <= 0:
+                        continue
+                    current = int(getattr(totals, current_field, 0) or 0)
+                    comp_pct = round((current / target) * 100.0, 1)
+                    gap_pts = round(year_elapsed_pct - comp_pct, 1)
+                    if gap_pts < PLAN_OFF_PACE_GAP_PTS:
+                        continue
+                    template = (
+                        f"{today.year} annual goal for {label} is behind pace: "
+                        f"{current:,} of {target:,} ({comp_pct:.1f}%) with "
+                        f"{year_elapsed_pct:.1f}% of {today.year} elapsed "
+                        f"({gap_pts:.1f} pts behind)."
+                    )
+                    facts_text = (
+                        f"Year: {today.year}\n"
+                        f"Goal metric: {label}\n"
+                        f"Actual: {current:,}\n"
+                        f"Annual target: {target:,}\n"
+                        f"Completion: {comp_pct:.1f}%\n"
+                        f"Year elapsed: {year_elapsed_pct:.1f}%\n"
+                        f"Gap behind schedule: {gap_pts:.1f} pts"
+                    )
+                    candidates.append(
+                        (
+                            gap_pts,
+                            Finding(
+                                kind=detectors.KIND_ALERT,
+                                code=CODE_GOAL_PLAN_OFF_PACE,
+                                scope_key=f"goal:{today.year}:{metric_key}",
+                                subject=f"{today.year} Goal · {label}"[:200],
+                                rank=0,
+                                template=template,
+                                facts_text=facts_text,
+                                facts={
+                                    "source": "tenant_goal",
+                                    "year": today.year,
+                                    "metric": metric_key,
+                                    "label": label,
+                                    "actual": current,
+                                    "target": target,
+                                    "completion_pct": comp_pct,
+                                    "time_elapsed_pct": year_elapsed_pct,
+                                    "gap_pts": gap_pts,
+                                },
+                                directions={"pace": "down"},
+                            ),
+                        )
+                    )
+
+    candidates.sort(key=lambda pair: (-pair[0], pair[1].scope_key))
+    out: list[tuple[Finding, date, date]] = []
+    for idx, (_gap, finding) in enumerate(candidates[:GOAL_PLAN_MAX_FINDINGS], start=1):
+        finding.rank = idx
+        out.append((finding, week_start, week_end))
     return out
 
 
@@ -462,7 +683,7 @@ def run_weekly_intelligence_detectors(
     rec_period: tuple[date, date],
     alert_period: tuple[date, date],
 ) -> list[tuple[Finding, date, date]]:
-    """Run all 5 fail-isolated weekly intelligence detectors for ``tenant_id``."""
+    """Run all 6 fail-isolated weekly intelligence detectors for ``tenant_id``."""
     rec_start, rec_end = rec_period
     week_start, week_end = alert_period
     out: list[tuple[Finding, date, date]] = []
@@ -472,6 +693,7 @@ def run_weekly_intelligence_detectors(
         ("store_fatigue_rebook", lambda: detect_store_fatigue_rebook(tenant_id, today, rec_start, rec_end)),
         ("sku_retailer_mismatch", lambda: detect_sku_retailer_mismatch(tenant_id, today, rec_start, rec_end)),
         ("rebate_budget_cap", lambda: detect_rebate_budget_cap(tenant_id, today, week_start, week_end)),
+        ("goal_plan_off_pace", lambda: detect_goal_plan_off_pace(tenant_id, today, week_start, week_end)),
     ):
         try:
             out.extend(fn())

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Idempotently sync Spark's 46 scheduled cron jobs to Google Cloud Scheduler.
+"""Idempotently sync Spark's 48 scheduled cron jobs to Google Cloud Scheduler.
 
-Targets the 45 unique `/internal/cron/*` endpoints across the 46 single-URI
-scheduled GitHub Actions workflows (`weekly-client-summaries` and `monthly-client-drafts`
+Targets the 47 unique `/internal/cron/*` endpoints across all 48 scheduled
+GitHub Actions workflows (`weekly-client-summaries` and `monthly-client-drafts`
 share `/internal/cron/generate-weekly-client-summaries` with different schedules
 and query params; `daily-retail-rollup` consolidates its 19:00, 20:00, and 21:00
 UTC triggers into `0 19,20,21 * * *`).
@@ -415,6 +415,24 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
         attempt_deadline_s=540,
         description="Every 30m additive request tracker sheet row reconciliation",
         workflow_file="reconcile-tracker-rows.yml",
+    ),
+    CronJobSpec(
+        job_id="refresh-product-knowledge",
+        slug="refresh-product-knowledge",
+        schedule="0 9 * * 1",
+        query_params=(("action", "list"),),
+        attempt_deadline_s=600,
+        description="Weekly Monday BA product knowledge refresh",
+        workflow_file="refresh-product-knowledge.yml",
+    ),
+    CronJobSpec(
+        job_id="sales-assist",
+        slug="sales-assist",
+        schedule="17 15-23/2 * * 1-5",
+        query_params=(("action", "prospects"), ("apply", "true")),
+        attempt_deadline_s=900,
+        description="Weekday Close CRM sales-assist prospect & renewal draft sweep",
+        workflow_file="sales-assist.yml",
     ),
     CronJobSpec(
         job_id="saved-view-digests",

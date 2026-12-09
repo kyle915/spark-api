@@ -25,11 +25,17 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from django.db.models import Count, Exists, OuterRef, Prefetch, Q
+from django.db.models import Avg, Count, Exists, OuterRef, Prefetch, Q
 from django.utils import timezone
 from strawberry.relay import to_base64
 
-from ambassadors.models import Ambassador, AmbassadorEvent, Attendance, OpenShift
+from ambassadors.models import (
+    Ambassador,
+    AmbassadorEvent,
+    AmbassadorRating,
+    Attendance,
+    OpenShift,
+)
 from ambassadors.staffing_suggestions import (
     _ba_display_name,
     _ba_is_available,
@@ -69,6 +75,13 @@ NEUTRAL_RELIABILITY_NORM = 0.70
 NEUTRAL_PROXIMITY_NORM = 0.35
 STATE_MATCH_PROXIMITY_NORM = 0.65
 
+# Quality-signal adjustments (centered on neutral anchors so unproven BAs with
+# no ratings or photo tags keep their exact base score).
+RATING_NEUTRAL = 3.5
+RATING_MAX_ADJUST = 0.08
+PHOTO_QUALITY_NEUTRAL = 60.0
+PHOTO_QUALITY_MAX_ADJUST = 0.06
+
 CERT_DOC_TYPES = frozenset(
     {
         DocumentType.CERTIFICATION,
@@ -100,6 +113,10 @@ class SmartBaSignalInput:
     is_available: bool | None
     holds_brand_kit: bool = False
     held_kit_label: str | None = None
+    avg_rating: float | None = None
+    rating_count: int = 0
+    avg_photo_quality: float | None = None
+    photo_tag_count: int = 0
 
 
 def score_smart_ba_candidate(sig: SmartBaSignalInput) -> dict[str, Any]:
@@ -156,6 +173,16 @@ def score_smart_ba_candidate(sig: SmartBaSignalInput) -> dict[str, Any]:
     if sig.holds_brand_kit:
         reasons.append("Holds brand kit")
 
+    clamped_rating: float | None = None
+    if sig.avg_rating is not None:
+        clamped_rating = max(1.0, min(5.0, float(sig.avg_rating)))
+        reasons.append(f"{clamped_rating:.1f}★ rating")
+
+    clamped_photo_q: float | None = None
+    if sig.avg_photo_quality is not None:
+        clamped_photo_q = max(0.0, min(100.0, float(sig.avg_photo_quality)))
+        reasons.append(f"{int(round(clamped_photo_q))}% photo quality")
+
     composite01 = (
         WEIGHT_UNITS_PER_HOUR * uph_norm
         + WEIGHT_RELIABILITY * rel_norm
@@ -171,6 +198,20 @@ def score_smart_ba_candidate(sig: SmartBaSignalInput) -> dict[str, Any]:
     # for this brand (saves shipping cost and eliminates kit-delivery risk).
     if sig.holds_brand_kit:
         composite01 = min(1.0, composite01 + 0.06)
+    # Client / staff rating lift (1–5 stars, centered at 3.5★ neutral anchor).
+    if clamped_rating is not None:
+        rating_delta = max(-1.0, min(1.0, (clamped_rating - RATING_NEUTRAL) / 1.5))
+        composite01 = max(
+            0.0, min(1.0, composite01 + rating_delta * RATING_MAX_ADJUST)
+        )
+    # Recap photo quality lift (0–100 vision score, centered at 60 neutral anchor).
+    if clamped_photo_q is not None:
+        photo_delta = max(
+            -1.0, min(1.0, (clamped_photo_q - PHOTO_QUALITY_NEUTRAL) / 40.0)
+        )
+        composite01 = max(
+            0.0, min(1.0, composite01 + photo_delta * PHOTO_QUALITY_MAX_ADJUST)
+        )
 
     score = int(round(max(0.0, min(1.0, composite01)) * 100))
 
@@ -208,6 +249,12 @@ def score_smart_ba_candidate(sig: SmartBaSignalInput) -> dict[str, Any]:
         "is_favorited": bool(sig.is_favorited),
         "holds_brand_kit": bool(sig.holds_brand_kit),
         "held_kit_label": sig.held_kit_label,
+        "avg_rating": round(clamped_rating, 2) if clamped_rating is not None else None,
+        "rating_count": int(sig.rating_count),
+        "avg_photo_quality": (
+            round(clamped_photo_q, 1) if clamped_photo_q is not None else None
+        ),
+        "photo_tag_count": int(sig.photo_tag_count),
         "reasons": reasons,
         "summary_reason": " · ".join(reasons),
     }
@@ -529,6 +576,63 @@ def _checkin_reliability_by_ambassador(
     return out
 
 
+def _ratings_by_ambassador(
+    ambassador_ids: list[int],
+) -> dict[int, tuple[float, int]]:
+    """Return ``{ba_id: (avg_score_1_to_5, rating_count)}`` from ``AmbassadorRating``."""
+    if not ambassador_ids:
+        return {}
+    try:
+        out: dict[int, tuple[float, int]] = {}
+        for row in (
+            AmbassadorRating.objects.filter(ambassador_id__in=ambassador_ids)
+            .values("ambassador_id")
+            .annotate(avg_score=Avg("score"), c=Count("id"))
+        ):
+            amb_id = row["ambassador_id"]
+            if amb_id is not None and row["avg_score"] is not None:
+                out[int(amb_id)] = (
+                    round(float(row["avg_score"]), 2),
+                    int(row["c"] or 0),
+                )
+        return out
+    except Exception:  # noqa: BLE001 — degrade gracefully
+        logger.debug("smart_ba_matches: rating lookup failed", exc_info=True)
+        return {}
+
+
+def _photo_quality_by_ambassador(
+    ambassador_ids: list[int],
+) -> dict[int, tuple[float, int]]:
+    """Return ``{ba_id: (avg_quality_0_to_100, tag_count)}`` from ``RecapPhotoTag``."""
+    if not ambassador_ids:
+        return {}
+    try:
+        from photo_library.models import RecapPhotoTag
+
+        out: dict[int, tuple[float, int]] = {}
+        for row in (
+            RecapPhotoTag.objects.filter(
+                status=RecapPhotoTag.STATUS_TAGGED,
+                quality_score__isnull=False,
+                custom_recap_file__custom_recap__ambassador_id__in=ambassador_ids,
+                custom_recap_file__custom_recap__archived_at__isnull=True,
+            )
+            .values("custom_recap_file__custom_recap__ambassador_id")
+            .annotate(avg_q=Avg("quality_score"), c=Count("id"))
+        ):
+            amb_id = row["custom_recap_file__custom_recap__ambassador_id"]
+            if amb_id is not None and row["avg_q"] is not None:
+                out[int(amb_id)] = (
+                    round(float(row["avg_q"]), 1),
+                    int(row["c"] or 0),
+                )
+        return out
+    except Exception:  # noqa: BLE001 — degrade gracefully
+        logger.debug("smart_ba_matches: photo quality lookup failed", exc_info=True)
+        return {}
+
+
 def compute_smart_ba_matches(
     *,
     tenant_id: int,
@@ -704,6 +808,8 @@ def compute_smart_ba_matches(
 
     uph_map = _units_per_hour_by_ambassador(tenant_id, ba_ids)
     rel_map = _checkin_reliability_by_ambassador(candidates, now)
+    ratings_map = _ratings_by_ambassador(ba_ids)
+    photo_quality_map = _photo_quality_by_ambassador(ba_ids)
 
     scored: list[dict[str, Any]] = []
     for ba in candidates:
@@ -753,6 +859,8 @@ def compute_smart_ba_matches(
             available = _ba_is_available(slots, on_date, start_t, end_t)
 
         rel_rate, on_time, tracked = rel_map.get(ba_id, (None, 0, 0))
+        avg_rating, rating_count = ratings_map.get(ba_id, (None, 0))
+        avg_photo_q, photo_tag_count = photo_quality_map.get(ba_id, (None, 0))
         user = getattr(ba, "user", None)
 
         scored.append(
@@ -780,6 +888,10 @@ def compute_smart_ba_matches(
                         if kit_holders_map.get(ba_id)
                         else None
                     ),
+                    avg_rating=avg_rating,
+                    rating_count=rating_count,
+                    avg_photo_quality=avg_photo_q,
+                    photo_tag_count=photo_tag_count,
                 )
             )
         )

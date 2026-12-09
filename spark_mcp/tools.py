@@ -1346,6 +1346,7 @@ def get_sample_stock_runway(ctx: ToolContext, args: dict) -> tuple[dict, int]:
 def get_rebates_summary(ctx: ToolContext, args: dict) -> tuple[dict, int]:
     """Anonymized consumer rebate campaigns, verified redemptions & budget burn (zero shopper PII)."""
     from django.db.models import Count, Q, Sum
+    from django.db.models.functions import Coalesce
     from receipts.models import ReceiptCampaign
 
     # Agency isolation: outside field agencies cannot read brand-consolidated rebates.
@@ -1368,7 +1369,7 @@ def get_rebates_summary(ctx: ToolContext, args: dict) -> tuple[dict, int]:
                 filter=Q(receipts__status="validated", receipts__paid_at__isnull=True),
             ),
             verified_retail_spend_usd=Sum(
-                "receipts__receipt_total",
+                Coalesce("receipts__amount", "receipts__ocr_amount"),
                 filter=Q(receipts__status="validated"),
             ),
         )
@@ -1407,6 +1408,259 @@ def get_rebates_summary(ctx: ToolContext, args: dict) -> tuple[dict, int]:
             "campaigns": rows,
         },
         len(rows),
+    )
+
+
+def get_voice_intelligence(ctx: ToolContext, args: dict) -> tuple[dict, int]:
+    """Deterministic shopper objections, purchase-intent signals & competitor mentions."""
+    from recaps.voice_intelligence import build_voice_intelligence
+
+    start, end = date_range(args, default_days=90)
+    limit = _int_arg(args, "limit", 8, 1, 15)
+    raw_state = args.get("state")
+    if raw_state is not None and (
+        not isinstance(raw_state, str) or len(raw_state.strip()) != 2
+    ):
+        raise ToolInputError("state must be a two-letter state code.")
+    state = raw_state.strip().upper() if isinstance(raw_state, str) and raw_state.strip() else None
+
+    raw_chain = args.get("chain")
+    if raw_chain is not None and not isinstance(raw_chain, str):
+        raise ToolInputError("chain must be text.")
+    chain = raw_chain.strip() if isinstance(raw_chain, str) and raw_chain.strip() else None
+
+    payload = build_voice_intelligence(
+        ctx.tenant_id,
+        start=start,
+        end=end,
+        states=[state] if state else None,
+        chains=[chain] if chain else None,
+    )
+    top_objections = list(payload.get("top_objections") or [])[:limit]
+    top_competitors = list(payload.get("top_competitors") or [])[:limit]
+    top_themes = list(payload.get("top_themes") or [])[:limit]
+    return (
+        {
+            "brand": ctx.tenant_name,
+            "start_date": start.isoformat(),
+            "end_date": end.isoformat(),
+            "state": state,
+            "chain": chain,
+            "basis": (
+                "Deterministic aggregation of stored shopper feedback extracts across "
+                "approved recaps by SKU, retailer, and market. Ambassador names are scrubbed."
+            ),
+            "recaps_analyzed": int(payload.get("recaps_analyzed") or 0),
+            "purchase_intent": payload.get("purchase_intent") or {},
+            "top_objections": top_objections,
+            "top_competitors": top_competitors,
+            "top_themes": top_themes,
+            "by_sku": list(payload.get("by_sku") or [])[:limit],
+            "by_retailer": list(payload.get("by_retailer") or [])[:limit],
+            "by_market": list(payload.get("by_market") or [])[:limit],
+            "quote_clusters": list(payload.get("quote_clusters") or [])[:5],
+            "verbatim_quotes": list(payload.get("verbatim_quotes") or [])[:8],
+        },
+        len(top_objections) + len(top_competitors) + len(top_themes),
+    )
+
+
+def _plan_time_elapsed_pct(
+    start_d: date | None, end_d: date | None, today: date
+) -> float | None:
+    if start_d is None or end_d is None or end_d < start_d:
+        return None
+    total_days = (end_d - start_d).days + 1
+    if total_days <= 0:
+        return None
+    elapsed_days = max(0, min(total_days, (today - start_d).days + 1))
+    return round((elapsed_days / total_days) * 100.0, 1)
+
+
+def _year_elapsed_pct(year: int, today: date) -> float:
+    if today.year < year:
+        return 0.0
+    if today.year > year:
+        return 100.0
+    start_d = date(year, 1, 1)
+    end_d = date(year, 12, 31)
+    total_days = (end_d - start_d).days + 1
+    elapsed_days = max(1, (today - start_d).days + 1)
+    return round(min(100.0, (elapsed_days / total_days) * 100.0), 1)
+
+
+def get_activation_plan_pacing(ctx: ToolContext, args: dict) -> tuple[dict, int]:
+    """Active ActivationPlan progress, PlanRecapLink counts, and annual TenantGoal pacing."""
+    from events.activation_plans import _outcomes_by_plan_ids, _pipeline_for_plan
+    from events.models import ActivationPlan
+    from recaps.models import PlanRecapLink
+    from recaps.report_types import _build_tenant_goals
+
+    today = _ops_today()
+    raw_stage = str(args.get("stage") or "active").strip().lower()
+    allowed_stages = {"active", "all", "draft", "proposed", "completed"}
+    if raw_stage not in allowed_stages:
+        raise ToolInputError(
+            "stage must be one of: active, all, draft, proposed, completed."
+        )
+    year = _int_arg(args, "year", today.year, 2020, 2100)
+
+    plan_qs = ActivationPlan.objects.filter(tenant_id=ctx.tenant_id)
+    if raw_stage != "all":
+        plan_qs = plan_qs.filter(stage=raw_stage)
+    plans = list(plan_qs.order_by("-start_date", "-created_at")[:20])
+    plan_ids = [p.id for p in plans]
+
+    outcomes_map = (
+        _outcomes_by_plan_ids(plan_ids, approved_only=True) if plan_ids else {}
+    )
+
+    # Count approved, non-archived PlanRecapLink rows tied to this tenant's field plans
+    # (and map any whose parent request sits on an ActivationPlan).
+    approved_link_q = Q(
+        custom_recap__approved=True,
+        custom_recap__archived_at__isnull=True,
+        custom_recap__exclude_from_aggregates=False,
+    ) | Q(
+        recap__approved=True,
+        recap__archived_at__isnull=True,
+    )
+    links_by_activation_plan: dict[int, int] = {}
+    if plan_ids:
+        for row in (
+            PlanRecapLink.objects.filter(
+                plan__tenant_id=ctx.tenant_id,
+                plan__request__activation_plan_id__in=plan_ids,
+            )
+            .filter(approved_link_q)
+            .values("plan__request__activation_plan_id")
+            .annotate(cnt=Count("id"))
+        ):
+            ap_id = row.get("plan__request__activation_plan_id")
+            if ap_id is not None:
+                links_by_activation_plan[int(ap_id)] = int(row["cnt"] or 0)
+
+    tenant_field_plan_links = (
+        PlanRecapLink.objects.filter(plan__tenant_id=ctx.tenant_id)
+        .filter(approved_link_q)
+        .count()
+    )
+
+    def _ratio_pct(actual: float | int, target: float | int | None) -> float | None:
+        if target is None or float(target) <= 0:
+            return None
+        return round((float(actual) / float(target)) * 100.0, 1)
+
+    plan_rows: list[dict] = []
+    for p in plans:
+        pipe = _pipeline_for_plan(p.id)
+        out = outcomes_map.get(p.id)
+        elapsed_pct = _plan_time_elapsed_pct(p.start_date, p.end_date, today)
+        samples_actual = int(getattr(out, "samples_distributed", 0) or 0)
+        consumers_actual = int(getattr(out, "consumers_sampled", 0) or 0)
+        units_actual = int(getattr(out, "units_sold", 0) or 0)
+        cases_actual = int(getattr(out, "cases_committed", 0) or 0)
+        spend_actual = round(float(getattr(out, "actual_spend", 0.0) or 0.0), 2)
+        budget_target = float(p.budget_dollars) if p.budget_dollars is not None else None
+
+        count_pct = _ratio_pct(pipe.verified, p.target_count)
+        samples_pct = _ratio_pct(samples_actual, p.target_samples)
+        units_pct = _ratio_pct(units_actual, p.target_units_sold)
+        cases_pct = _ratio_pct(cases_actual, p.target_cases)
+        budget_pct = _ratio_pct(spend_actual, budget_target)
+
+        tracked = [v for v in (count_pct, units_pct) if v is not None]
+        if elapsed_pct is None or not tracked:
+            pacing_status = "unscheduled"
+        elif elapsed_pct >= 35.0 and any((elapsed_pct - v) >= 20.0 for v in tracked):
+            pacing_status = "off_pace"
+        elif all((v - elapsed_pct) >= 10.0 for v in tracked):
+            pacing_status = "ahead"
+        else:
+            pacing_status = "on_track"
+
+        plan_rows.append(
+            {
+                "plan_name": p.name,
+                "stage": p.stage or "active",
+                "start_date": p.start_date.isoformat() if p.start_date else None,
+                "end_date": p.end_date.isoformat() if p.end_date else None,
+                "markets": list(p.markets or []),
+                "activation_types": list(p.activation_types or []),
+                "time_elapsed_pct": elapsed_pct,
+                "pacing_status": pacing_status,
+                "pipeline": {
+                    "planned": pipe.planned,
+                    "approved": pipe.approved,
+                    "staffed": pipe.staffed,
+                    "executed": pipe.executed,
+                    "verified": pipe.verified,
+                    "linked_field_recaps": links_by_activation_plan.get(p.id, 0),
+                },
+                "targets": {
+                    "target_count": p.target_count,
+                    "target_samples": p.target_samples,
+                    "target_units_sold": p.target_units_sold,
+                    "target_cases": p.target_cases,
+                    "budget_dollars": budget_target,
+                },
+                "actuals": {
+                    "activations_verified": pipe.verified,
+                    "activations_executed": pipe.executed,
+                    "samples_distributed": samples_actual,
+                    "consumers_sampled": consumers_actual,
+                    "units_sold": units_actual,
+                    "cases_committed": cases_actual,
+                    "actual_spend_usd": spend_actual,
+                    "conversion_pct": getattr(out, "conversion_pct", None),
+                },
+                "completion_pct": {
+                    "count_pct": count_pct,
+                    "samples_pct": samples_pct,
+                    "units_sold_pct": units_pct,
+                    "cases_pct": cases_pct,
+                    "budget_utilization_pct": budget_pct,
+                },
+            }
+        )
+
+    tenant_goals = _build_tenant_goals(ctx.tenant_id, year)
+    yr_elapsed = _year_elapsed_pct(year, today)
+    goal_items = [
+        {
+            "metric": item.metric,
+            "label": item.label,
+            "target": item.target,
+            "current": item.current,
+            "pace_pct": item.pace_pct,
+            "last_7_days": item.last_7,
+            "gap_vs_year_elapsed_pts": (
+                round(item.pace_pct - yr_elapsed, 1) if item.target > 0 else None
+            ),
+        }
+        for item in (tenant_goals.items or [])
+    ]
+    has_goal_targets = any(g["target"] > 0 for g in goal_items)
+
+    return (
+        {
+            "brand": ctx.tenant_name,
+            "stage_filter": raw_stage,
+            "as_of": today.isoformat(),
+            "plan_count": len(plan_rows),
+            "off_pace_plan_count": sum(
+                1 for r in plan_rows if r["pacing_status"] == "off_pace"
+            ),
+            "field_plan_recap_links_count": tenant_field_plan_links,
+            "plans": plan_rows,
+            "annual_goals": {
+                "year": year,
+                "year_elapsed_pct": yr_elapsed,
+                "has_targets": has_goal_targets,
+                "items": goal_items,
+            },
+        },
+        len(plan_rows) + (len(goal_items) if has_goal_targets else 0),
     )
 
 
@@ -1672,6 +1926,60 @@ TOOLS: dict[str, Tool] = {
             "Zero shopper PII. Outside field agencies cannot call this tool.",
             {"type": "object", "properties": {}, "additionalProperties": False},
             get_rebates_summary,
+        ),
+        Tool(
+            "get_voice_intelligence",
+            "Shopper voice intelligence",
+            "Deterministic shopper objections, purchase-intent breakdown (likely / mixed / "
+            "unlikely), top themes, competitor mentions, and verbatim quote clusters across "
+            "approved recaps by SKU, retailer, and market (default last 90 days).",
+            {
+                "type": "object",
+                "properties": {
+                    **_DATE_PROPS,
+                    "state": {
+                        "type": "string",
+                        "description": "Optional two-letter state code (e.g. CA, TX).",
+                    },
+                    "chain": {
+                        "type": "string",
+                        "description": "Optional retailer banner name filter.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 15,
+                        "description": "Max items per ranked list (1-15, default 8).",
+                    },
+                },
+                "additionalProperties": False,
+            },
+            get_voice_intelligence,
+        ),
+        Tool(
+            "get_activation_plan_pacing",
+            "Activation plan & goal pacing",
+            "Active ActivationPlan progress against target_count, target_samples, "
+            "target_units_sold, target_cases, and budget_dollars alongside window "
+            "time-elapsed %, linked field-plan recaps, and annual TenantGoal progress.",
+            {
+                "type": "object",
+                "properties": {
+                    "stage": {
+                        "type": "string",
+                        "enum": ["active", "all", "draft", "proposed", "completed"],
+                        "description": "Plan lifecycle stage filter (default active).",
+                    },
+                    "year": {
+                        "type": "integer",
+                        "minimum": 2020,
+                        "maximum": 2100,
+                        "description": "Calendar year for annual TenantGoal progress (default current year).",
+                    },
+                },
+                "additionalProperties": False,
+            },
+            get_activation_plan_pacing,
         ),
     ]
 }

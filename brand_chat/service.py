@@ -180,7 +180,7 @@ def resolve_tenant(user, requested, *, allow_admin_default: bool = False):
             return Tenant.objects.filter(id=wanted).first()
         if allow_admin_default:
             return (
-                Tenant.objects.filter(is_active=True).order_by("id").first()
+                Tenant.active().order_by("id").first()
                 or Tenant.objects.order_by("id").first()
             )
         return None
@@ -302,15 +302,17 @@ def _span(run_args: dict, payload: dict) -> str:
     return ""
 
 
-def build_sources(runs: list[dict], used_names: list[str]) -> list[dict]:
+def build_sources(
+    runs: list[dict], used_names: list[str], *, is_admin: bool = False
+) -> list[dict]:
     from .tools import get_tool
 
     ok = [r for r in runs if r["ok"]]
-    wanted = {n for n in used_names if get_tool(n) is not None}
+    wanted = {n for n in used_names if get_tool(n, is_admin=is_admin) is not None}
     chosen = [r for r in ok if r["name"] in wanted] or ok
     out: dict[str, dict] = {}
     for run in chosen:
-        tool = get_tool(run["name"])
+        tool = get_tool(run["name"], is_admin=is_admin)
         if tool is None:
             continue
         payload = run["payload"] if isinstance(run.get("payload"), dict) else {}
@@ -439,21 +441,34 @@ def store_links(tenant_id: int, answer: str, runs: list[dict]) -> list[dict]:
         for run in runs:
             if not run.get("ok") or run.get("name") != "list_recaps":
                 continue
-            data = run.get("data")
+            data = (
+                run.get("payload")
+                if isinstance(run.get("payload"), dict)
+                else run.get("data")
+            )
             rows = data.get("recaps") if isinstance(data, dict) else None
             if not isinstance(rows, list):
                 continue
             for row in rows:
                 if not isinstance(row, dict):
                     continue
-                ruuid = str(row.get("uuid") or "").strip()
+                rid = str(row.get("recap_id") or row.get("uuid") or "").strip()
                 rname = str(row.get("store") or row.get("name") or "").strip()
-                if not ruuid or len(rname) < 4:
+                if not rid or len(rname) < 4:
                     continue
                 if re.search(
                     r"(?<!\w)" + re.escape(rname.casefold()) + r"(?!\w)", lowered
                 ):
-                    _add(rname, f"/recaps/view/{quote(ruuid, safe='')}")
+                    is_custom = row.get("kind") == "custom" or (
+                        not row.get("kind")
+                        and "/recap/view-custom/" in str(row.get("url") or "")
+                    )
+                    recap_path = (
+                        f"/recap/view-custom/{quote(rid, safe='')}"
+                        if is_custom
+                        else f"/recap/view/{quote(rid, safe='')}"
+                    )
+                    _add(rname, recap_path)
                 if len(out) >= MAX_STORE_LINKS:
                     return out
 
@@ -645,7 +660,7 @@ def ask(
     cleaned_answer = strip_links(answer)
     answer = (cleaned_answer if admin_ops else scrubber.text(cleaned_answer))[:MAX_ANSWER_CHARS]
     if status == BrandChatTurn.STATUS_ANSWERED:
-        turn.sources = build_sources(runs, used)
+        turn.sources = build_sources(runs, used, is_admin=admin_ops)
         turn.links = store_links(tenant.id, answer, runs)
     turn.answer = answer
     turn.status = status
@@ -878,7 +893,7 @@ def ask_stream(
                             },
                         )
                     else:
-                        tool_spec = chat_tools.get_tool(t_name)
+                        tool_spec = chat_tools.get_tool(t_name, is_admin=admin_ops)
                         label = tool_spec.label if tool_spec else t_name.replace("_", " ")
                         yield (
                             "status",
@@ -991,7 +1006,7 @@ def ask_stream(
         cleaned_stream_answer if admin_ops else scrubber.text(cleaned_stream_answer)
     )[:MAX_ANSWER_CHARS]
     if status == BrandChatTurn.STATUS_ANSWERED:
-        turn.sources = build_sources(runs, used)
+        turn.sources = build_sources(runs, used, is_admin=admin_ops)
         turn.links = store_links(tenant.id, answer, runs)
     turn.answer = answer
     turn.status = status

@@ -19,11 +19,16 @@ from datetime import date as _date
 import strawberry
 from strawberry import relay
 from asgiref.sync import sync_to_async
+from django.conf import settings
+from django.db.models import Sum
 
 from events.models import Event
 from utils.graphql.permissions import IsSparkAdminAccess
 from utils.graphql.mixins import resolve_id_to_int
 from events.staffing_board import _accessible_tenants
+
+# Default bonus payout per qualified BA referral (overridable via settings).
+DEFAULT_REFERRAL_BONUS_AMOUNT = 50.0
 
 
 @strawberry.type
@@ -56,6 +61,18 @@ class PayrollTimesheetRow:
     approved: bool = False
     approved_at: str | None = None
     paid_at: str | None = None
+    # Enriched close-out extras (mileage, approved extensions, out-of-pocket
+    # product spend reimbursements, qualified unpaid referral bonuses, and
+    # unresolved HIGH hours_check warnings).
+    mileage_miles: float = 0.0
+    mileage_reimbursement: float = 0.0
+    extension_minutes: int = 0
+    extension_pay: float = 0.0
+    expense_reimbursement: float = 0.0
+    qualified_referrals_count: int = 0
+    referral_bonus: float = 0.0
+    high_hours_check_warnings: int = 0
+    total_payout: float | None = None
 
 
 @strawberry.type
@@ -67,6 +84,12 @@ class PayrollTimesheet:
     total_estimated_pay: float | None = None
     # How many rows carry at least one flag.
     flagged_rows: int = 0
+    total_mileage_reimbursement: float = 0.0
+    total_extension_pay: float = 0.0
+    total_expense_reimbursement: float = 0.0
+    total_referral_bonus: float = 0.0
+    total_payout: float | None = None
+    total_high_hours_check_warnings: int = 0
 
 
 @strawberry.type
@@ -100,6 +123,10 @@ class PayrollShiftRow:
     ambassador_uuid: str | None = None
     ambassador_name: str | None = None
     ambassador_phone: str | None = None
+    extension_minutes: int = 0
+    extension_pay: float = 0.0
+    mileage_miles: float = 0.0
+    mileage_reimbursement: float = 0.0
 
 
 def _ambassador_label(amb) -> tuple[str, str | None, str | None]:
@@ -115,6 +142,237 @@ def _ambassador_label(amb) -> tuple[str, str | None, str | None]:
     return name, email, phone
 
 
+def compute_payroll_extras(
+    *,
+    events: list,
+    amb_ids: set[int],
+    user_to_amb: dict[int, int],
+    rates: dict[tuple[int, int], float],
+    shift_hours_meta: dict[tuple[int, int], tuple[float | None, float | None, bool]],
+    start: _date,
+    end: _date,
+    tenant_ids: set[int],
+) -> dict[int, dict]:
+    """Compute per-ambassador payroll close-out extras for a pay period:
+
+      * mileage_miles / mileage_reimbursement (``PayableMileageClaim`` / ``MileageSession``)
+      * extension_minutes / extension_pay / incremental_extension_pay (``ShiftExtensionRequest``)
+      * expense_reimbursement (BA out-of-pocket recap spend where ``used_corpo_card=False``)
+      * qualified_referrals_count / referral_bonus (qualified unpaid ``AmbassadorReferral``)
+      * high_hours_check_warnings (unresolved HIGH severity ``hours_check`` flags)
+    """
+    from ambassadors.models import (
+        AmbassadorReferral,
+        MileageSession,
+        PayableMileageClaim,
+        ShiftExtensionRequest,
+    )
+    from events.models import PayrollApproval
+    from recaps.models import CustomFieldValue, CustomRecap, Recap
+    from recaps.receipts_export import _AMOUNT_FIELD_RE, _parse_money
+
+    out: dict[int, dict] = {
+        aid: {
+            "mileage_miles": 0.0,
+            "mileage_reimbursement": 0.0,
+            "extension_minutes": 0,
+            "extension_pay": 0.0,
+            "incremental_extension_pay": 0.0,
+            "expense_reimbursement": 0.0,
+            "qualified_referrals_count": 0,
+            "referral_bonus": 0.0,
+            "high_hours_check_warnings": 0,
+        }
+        for aid in amb_ids
+    }
+    if not amb_ids:
+        return out
+
+    event_ids = [ev.id for ev in events]
+
+    # 1) Approved/payable mileage reimbursement
+    if event_ids:
+        event_mileage_rate: dict[int, float] = {}
+        for ev in events:
+            raw_rate = getattr(ev, "mileage_rate", None)
+            if raw_rate is None:
+                tenant = getattr(ev, "tenant", None)
+                raw_rate = getattr(tenant, "default_mileage_rate", None) if tenant else None
+            if raw_rate is not None:
+                try:
+                    event_mileage_rate[ev.id] = float(raw_rate)
+                except (TypeError, ValueError):
+                    pass
+
+        claim_by_pair: dict[tuple[int, int], float] = {}
+        for row in (
+            PayableMileageClaim.objects.filter(
+                event_id__in=event_ids, ambassador_id__in=amb_ids
+            )
+            .values("event_id", "ambassador_id")
+            .annotate(m=Sum("payable_miles"))
+        ):
+            if row["m"] is not None:
+                claim_by_pair[(row["event_id"], row["ambassador_id"])] = float(row["m"])
+
+        session_by_pair: dict[tuple[int, int], tuple[float, float]] = {}
+        for row in (
+            MileageSession.objects.filter(
+                event_id__in=event_ids,
+                ambassador_id__in=amb_ids,
+                status=MileageSession.STATUS_COMPLETED,
+            )
+            .values("event_id", "ambassador_id")
+            .annotate(m=Sum("total_miles"), r=Sum("reimbursement_amount"))
+        ):
+            session_by_pair[(row["event_id"], row["ambassador_id"])] = (
+                float(row["m"] or 0.0),
+                float(row["r"] or 0.0),
+            )
+
+        for key in set(claim_by_pair) | set(session_by_pair):
+            ev_id, amb_id = key
+            if amb_id not in out:
+                continue
+            rate_pm = event_mileage_rate.get(ev_id)
+            claim_m = claim_by_pair.get(key, 0.0)
+            sess_m, sess_r = session_by_pair.get(key, (0.0, 0.0))
+            if claim_m > 0.0:
+                miles = claim_m
+                reimb = (miles * rate_pm) if rate_pm is not None else sess_r
+            else:
+                miles = sess_m
+                if sess_r > 0.0:
+                    reimb = sess_r
+                elif miles > 0.0 and rate_pm is not None:
+                    reimb = miles * rate_pm
+                else:
+                    reimb = 0.0
+            out[amb_id]["mileage_miles"] += miles
+            out[amb_id]["mileage_reimbursement"] += reimb
+
+        # 2) Approved shift extension pay
+        for row in (
+            ShiftExtensionRequest.objects.filter(
+                event_id__in=event_ids,
+                ambassador_id__in=amb_ids,
+                status=ShiftExtensionRequest.STATUS_APPROVED,
+            )
+            .values("event_id", "ambassador_id")
+            .annotate(mins=Sum("approved_minutes"))
+        ):
+            ev_id, amb_id = row["event_id"], row["ambassador_id"]
+            mins = int(row["mins"] or 0)
+            if amb_id not in out or mins <= 0:
+                continue
+            out[amb_id]["extension_minutes"] += mins
+            rate = rates.get((ev_id, amb_id))
+            if rate is not None:
+                ext_h = mins / 60.0
+                ext_dollars = ext_h * rate
+                out[amb_id]["extension_pay"] += ext_dollars
+                wh, sched, est = shift_hours_meta.get((ev_id, amb_id), (None, None, True))
+                if est or wh is None:
+                    inc_dollars = ext_dollars
+                elif sched is not None:
+                    already_over = max(0.0, wh - sched)
+                    inc_dollars = max(0.0, ext_h - already_over) * rate
+                else:
+                    inc_dollars = 0.0
+                out[amb_id]["incremental_extension_pay"] += inc_dollars
+
+        # 3) BA out-of-pocket product spend reimbursements (used_corpo_card=False)
+        oop_custom = list(
+            CustomRecap.objects.filter(
+                event_id__in=event_ids,
+                ambassador_id__in=amb_ids,
+                archived_at__isnull=True,
+                used_corpo_card=False,
+            ).values_list("id", "ambassador_id")
+        )
+        if oop_custom:
+            recap_to_amb = {rid: aid for rid, aid in oop_custom}
+            seen_recaps: set[int] = set()
+            for recap_id, raw_val in CustomFieldValue.objects.filter(
+                custom_recap_id__in=list(recap_to_amb.keys()),
+                custom_field__name__iregex=_AMOUNT_FIELD_RE.pattern,
+            ).values_list("custom_recap_id", "value"):
+                if recap_id in seen_recaps:
+                    continue
+                parsed = _parse_money(raw_val)
+                if parsed is not None and parsed > 0:
+                    seen_recaps.add(recap_id)
+                    aid = recap_to_amb[recap_id]
+                    if aid in out:
+                        out[aid]["expense_reimbursement"] += float(parsed)
+
+        for amb_id, amt in Recap.objects.filter(
+            event_id__in=event_ids,
+            ambassador_id__in=amb_ids,
+            archived_at__isnull=True,
+            account_spend_amount__gt=0,
+        ).values_list("ambassador_id", "account_spend_amount"):
+            if amb_id in out and amt is not None:
+                out[amb_id]["expense_reimbursement"] += float(amt)
+
+    # 4) Qualified unpaid AmbassadorReferral bonuses
+    if user_to_amb:
+        bonus_per_ref = float(
+            getattr(
+                settings,
+                "AMBASSADOR_REFERRAL_BONUS_AMOUNT",
+                DEFAULT_REFERRAL_BONUS_AMOUNT,
+            )
+        )
+        paid_windows_by_amb: dict[int, list[tuple]] = defaultdict(list)
+        for amb_id, p_end, p_at in PayrollApproval.objects.filter(
+            ambassador_id__in=amb_ids, paid_at__isnull=False
+        ).values_list("ambassador_id", "period_end", "paid_at"):
+            paid_windows_by_amb[amb_id].append((p_end, p_at))
+
+        for referrer_uid, completed_at in AmbassadorReferral.objects.filter(
+            referrer_id__in=list(user_to_amb.keys()),
+            first_shift_completed_at__isnull=False,
+            first_shift_completed_at__date__lte=end,
+        ).values_list("referrer_id", "first_shift_completed_at"):
+            amb_id = user_to_amb.get(referrer_uid)
+            if amb_id is None or amb_id not in out or completed_at is None:
+                continue
+            comp_date = completed_at.date()
+            already_paid = any(
+                (p_at is not None and p_at >= completed_at)
+                or (p_end is not None and p_end >= comp_date)
+                for p_end, p_at in paid_windows_by_amb.get(amb_id, ())
+            )
+            if not already_paid:
+                out[amb_id]["qualified_referrals_count"] += 1
+                out[amb_id]["referral_bonus"] += bonus_per_ref
+
+    # 5) Unresolved HIGH hours_check warnings (best-effort, fail-open)
+    if tenant_ids and event_ids:
+        try:
+            from hours_check.rules import HIGH as HC_HIGH
+            from hours_check.service import run_check
+
+            for tid in sorted(tenant_ids):
+                report = run_check(tid, start, end)
+                for checked_shift in report.shifts:
+                    aid = checked_shift.facts.ambassador_id
+                    if aid not in out:
+                        continue
+                    hi_unresolved = sum(
+                        1
+                        for cf in checked_shift.flags
+                        if cf.flag.severity == HC_HIGH and not cf.reviewed
+                    )
+                    if hi_unresolved > 0:
+                        out[aid]["high_hours_check_warnings"] += hi_unresolved
+        except Exception:  # noqa: BLE001 — never fail payroll over hours_check
+            pass
+
+    return out
+
+
 def _shift_rows_for_bookings(bookings, *, with_ambassador: bool = False) -> list:
     """One PayrollShiftRow per (event, ambassador) booking, oldest first.
 
@@ -128,7 +386,12 @@ def _shift_rows_for_bookings(bookings, *, with_ambassador: bool = False) -> list
         scheduled_hours,
         worked_hours,
     )
-    from ambassadors.models import Attendance
+    from ambassadors.models import (
+        Attendance,
+        MileageSession,
+        PayableMileageClaim,
+        ShiftExtensionRequest,
+    )
     from events.venue_day import venue_local_date, venue_zone
 
     if not bookings:
@@ -137,6 +400,44 @@ def _shift_rows_for_bookings(bookings, *, with_ambassador: bool = False) -> list
     amb_ids = list({b.ambassador_id for b in bookings})
     facts = clock_facts(event_ids)
     rates = rate_map(event_ids)
+
+    ext_mins_by_pair: dict[tuple[int, int], int] = {
+        (row["event_id"], row["ambassador_id"]): int(row["mins"] or 0)
+        for row in (
+            ShiftExtensionRequest.objects.filter(
+                event_id__in=event_ids,
+                ambassador_id__in=amb_ids,
+                status=ShiftExtensionRequest.STATUS_APPROVED,
+            )
+            .values("event_id", "ambassador_id")
+            .annotate(mins=Sum("approved_minutes"))
+        )
+    }
+    claim_miles_by_pair: dict[tuple[int, int], float] = {
+        (row["event_id"], row["ambassador_id"]): float(row["m"] or 0.0)
+        for row in (
+            PayableMileageClaim.objects.filter(
+                event_id__in=event_ids, ambassador_id__in=amb_ids
+            )
+            .values("event_id", "ambassador_id")
+            .annotate(m=Sum("payable_miles"))
+        )
+    }
+    sess_mileage_by_pair: dict[tuple[int, int], tuple[float, float]] = {
+        (row["event_id"], row["ambassador_id"]): (
+            float(row["m"] or 0.0),
+            float(row["r"] or 0.0),
+        )
+        for row in (
+            MileageSession.objects.filter(
+                event_id__in=event_ids,
+                ambassador_id__in=amb_ids,
+                status=MileageSession.STATUS_COMPLETED,
+            )
+            .values("event_id", "ambassador_id")
+            .annotate(m=Sum("total_miles"), r=Sum("reimbursement_amount"))
+        )
+    }
 
     # First clock-in / last clock-out attendance uuid per (event, BA).
     in_uuid: dict[tuple[int, int], str] = {}
@@ -173,6 +474,29 @@ def _shift_rows_for_bookings(bookings, *, with_ambassador: bool = False) -> list
         rate = rates.get(key)
         on_clock = f.get("latest_kind") == "clock_in"
         t_in, t_out = f.get("first_in"), f.get("last_out")
+        ext_mins = ext_mins_by_pair.get(key, 0)
+        ext_pay = (
+            round((ext_mins / 60.0) * rate, 2)
+            if (ext_mins > 0 and rate is not None)
+            else 0.0
+        )
+        raw_mrate = getattr(ev, "mileage_rate", None)
+        if raw_mrate is None and getattr(ev, "tenant", None) is not None:
+            raw_mrate = getattr(ev.tenant, "default_mileage_rate", None)
+        mrate = float(raw_mrate) if raw_mrate is not None else None
+        claim_m = claim_miles_by_pair.get(key, 0.0)
+        sess_m, sess_r = sess_mileage_by_pair.get(key, (0.0, 0.0))
+        if claim_m > 0.0:
+            shift_miles = claim_m
+            shift_mreimb = (claim_m * mrate) if mrate is not None else sess_r
+        else:
+            shift_miles = sess_m
+            shift_mreimb = (
+                sess_r
+                if sess_r > 0.0
+                else ((sess_m * mrate) if (sess_m > 0.0 and mrate is not None) else 0.0)
+            )
+
         row = PayrollShiftRow(
             event_uuid=str(ev.uuid),
             event_name=ev.name or "",
@@ -194,6 +518,10 @@ def _shift_rows_for_bookings(bookings, *, with_ambassador: bool = False) -> list
                 if wh is not None and rate is not None
                 else None
             ),
+            extension_minutes=ext_mins,
+            extension_pay=ext_pay,
+            mileage_miles=round(shift_miles, 2),
+            mileage_reimbursement=round(shift_mreimb, 2),
         )
         if with_ambassador and b.ambassador is not None:
             name, _email, phone = _ambassador_label(b.ambassador)
@@ -249,6 +577,7 @@ class PayrollQueries:
                 Event.objects.filter(
                     date__date__gte=start, date__date__lte=end
                 )
+                .select_related("tenant")
                 .prefetch_related("ambassadors_events__ambassador__user")
                 .order_by("date")
             )
@@ -270,7 +599,12 @@ class PayrollQueries:
                     "pay": 0.0, "any_pay": False, "missing_rate": 0,
                 }
             )
+            user_to_amb: dict[int, int] = {}
+            shift_hours_meta: dict[tuple[int, int], tuple[float | None, float | None, bool]] = {}
+            event_tenant_ids: set[int] = set()
             for ev in events:
+                if ev.tenant_id:
+                    event_tenant_ids.add(ev.tenant_id)
                 sched = scheduled_hours(
                     getattr(ev, "start_time", None),
                     getattr(ev, "end_time", None),
@@ -283,11 +617,14 @@ class PayrollQueries:
                         continue
                     key = (ev.id, amb.id)
                     wh, est = worked_hours(facts.get(key), sched)
+                    shift_hours_meta[key] = (wh, sched, bool(est))
                     rate = rates.get(key)
                     a = agg[amb.id]
                     if a["uuid"] is None:
                         a["uuid"] = str(amb.uuid)
                         a["name"], a["email"], a["phone"] = _ambassador_label(amb)
+                    if getattr(amb, "user_id", None):
+                        user_to_amb[int(amb.user_id)] = amb.id
                     a["shifts"] += 1
                     if wh is not None:
                         a["hours"] += wh
@@ -298,6 +635,17 @@ class PayrollQueries:
                         a["any_pay"] = True
                     else:
                         a["missing_rate"] += 1
+
+            extras_by_amb = compute_payroll_extras(
+                events=events,
+                amb_ids=set(agg.keys()),
+                user_to_amb=user_to_amb,
+                rates=rates,
+                shift_hours_meta=shift_hours_meta,
+                start=start,
+                end=end,
+                tenant_ids=event_tenant_ids,
+            )
 
             # Close-out state: approvals for this exact period within the same
             # tenant scope, keyed by ambassador.
@@ -319,18 +667,54 @@ class PayrollQueries:
             total_hours = 0.0
             total_pay = 0.0
             any_pay_total = False
+            total_mileage_reimb = 0.0
+            total_ext_pay = 0.0
+            total_expense_reimb = 0.0
+            total_ref_bonus = 0.0
+            total_payout_sum = 0.0
+            any_payout_total = False
+            total_hi_warnings = 0
             flagged = 0
             for amb_id, a in agg.items():
                 ap = approvals_by_amb.get(amb_id)
+                ex = extras_by_amb.get(amb_id) or {}
+                mileage_miles = round(float(ex.get("mileage_miles") or 0.0), 2)
+                mileage_reimb = round(float(ex.get("mileage_reimbursement") or 0.0), 2)
+                ext_mins = int(ex.get("extension_minutes") or 0)
+                ext_pay = round(float(ex.get("extension_pay") or 0.0), 2)
+                inc_ext_pay = round(float(ex.get("incremental_extension_pay") or 0.0), 2)
+                expense_reimb = round(float(ex.get("expense_reimbursement") or 0.0), 2)
+                ref_count = int(ex.get("qualified_referrals_count") or 0)
+                ref_bonus = round(float(ex.get("referral_bonus") or 0.0), 2)
+                hi_warnings = int(ex.get("high_hours_check_warnings") or 0)
+
                 total_hours += a["hours"]
                 if a["any_pay"]:
                     total_pay += a["pay"]
                     any_pay_total = True
+                total_mileage_reimb += mileage_reimb
+                total_ext_pay += ext_pay
+                total_expense_reimb += expense_reimb
+                total_ref_bonus += ref_bonus
+                total_hi_warnings += hi_warnings
+
+                extras_cash = inc_ext_pay + mileage_reimb + expense_reimb + ref_bonus
+                if a["any_pay"] or extras_cash > 0.0:
+                    row_payout = round(
+                        (a["pay"] if a["any_pay"] else 0.0) + extras_cash, 2
+                    )
+                    total_payout_sum += row_payout
+                    any_payout_total = True
+                else:
+                    row_payout = None
+
                 flags: list[str] = []
                 if a["missing_rate"] > 0:
                     flags.append("no_rate")
                 if a["estimated_shifts"] > 0:
                     flags.append("unverified_hours")
+                if hi_warnings > 0:
+                    flags.append("high_hours_check")
                 if flags:
                     flagged += 1
                 rows.append(
@@ -351,6 +735,15 @@ class PayrollQueries:
                         paid_at=(
                             ap.paid_at.isoformat() if ap and ap.paid_at else None
                         ),
+                        mileage_miles=mileage_miles,
+                        mileage_reimbursement=mileage_reimb,
+                        extension_minutes=ext_mins,
+                        extension_pay=ext_pay,
+                        expense_reimbursement=expense_reimb,
+                        qualified_referrals_count=ref_count,
+                        referral_bonus=ref_bonus,
+                        high_hours_check_warnings=hi_warnings,
+                        total_payout=row_payout,
                     )
                 )
             # Flagged rows first (they need attention), then alphabetical.
@@ -362,6 +755,12 @@ class PayrollQueries:
                 total_hours=round(total_hours, 2),
                 total_estimated_pay=round(total_pay, 2) if any_pay_total else None,
                 flagged_rows=flagged,
+                total_mileage_reimbursement=round(total_mileage_reimb, 2),
+                total_extension_pay=round(total_ext_pay, 2),
+                total_expense_reimbursement=round(total_expense_reimb, 2),
+                total_referral_bonus=round(total_ref_bonus, 2),
+                total_payout=round(total_payout_sum, 2) if any_payout_total else None,
+                total_high_hours_check_warnings=total_hi_warnings,
             )
 
         return await sync_to_async(_go)()

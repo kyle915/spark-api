@@ -35,8 +35,21 @@ _IGNORED_SIGNAL_MODELS = frozenset(
         "CronRun",
         "BackendErrorEvent",
         "UsageBucket",
-        "AbuseAuditEvent",
+        "AuditLogEntry",
+        "RateLimitCounter",
         "Session",
+        "WorkspaceAuditLog",
+        "LocationPing",
+        "PushNotification",
+        "WebhookDelivery",
+        "McpToolCall",
+        "McpThrottle",
+        "WalkupRecapDraft",
+        "ShiftSms",
+        "RegionalAlertDelivery",
+        "CheckinFieldIssue",
+        "BrandChatTurn",
+        "AmbassadorReadLog",
     }
 )
 

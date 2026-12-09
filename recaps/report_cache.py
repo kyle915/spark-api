@@ -16,9 +16,13 @@ import copy
 import hashlib
 import json
 import logging
+import os
+import sys
 import threading
+import time
 from typing import Any, Callable, TypeVar
 
+from django.conf import settings
 from django.core.cache import cache
 from django.db import connection
 from django.db.models.signals import post_delete, post_save
@@ -26,21 +30,36 @@ from django.db.models.signals import post_delete, post_save
 logger = logging.getLogger(__name__)
 
 REPORT_CACHE_TTL_SECONDS = 300
+REPORT_STAMP_TTL_SECONDS = 5.0
+_STAMP_MEMO_MAX_ENTRIES = 256
 T = TypeVar("T")
 
 _LOCK = threading.Lock()
 _REPORT_MUTATION_EPOCH = 0
 _SIGNALS_CONNECTED = False
+# Maps (tenant_id, mutation_epoch) -> (expires_at_monotonic, stamp_str)
+_STAMP_MEMO: dict[tuple[int, int], tuple[float, str]] = {}
 
 _IGNORED_SIGNAL_MODELS = frozenset(
     {
         "CronRun",
         "BackendErrorEvent",
         "UsageBucket",
-        "AbuseAuditEvent",
+        "AuditLogEntry",
+        "RateLimitCounter",
         "Session",
-        "AmbassadorReadLog",
+        "WorkspaceAuditLog",
+        "LocationPing",
+        "PushNotification",
+        "WebhookDelivery",
+        "McpToolCall",
+        "McpThrottle",
+        "WalkupRecapDraft",
+        "ShiftSms",
+        "RegionalAlertDelivery",
+        "CheckinFieldIssue",
         "BrandChatTurn",
+        "AmbassadorReadLog",
     }
 )
 
@@ -186,6 +205,21 @@ SELECT
 _STAMP_PARAM_COUNT = _STAMP_SQL.count("%s")
 
 
+def _stamp_memo_ttl_seconds() -> float:
+    """In-process stamp grace window (default 5s in prod, 0s under tests)."""
+    explicit = getattr(settings, "REPORT_CACHE_STAMP_TTL_SECONDS", None)
+    if explicit is not None:
+        return max(0.0, float(explicit))
+    if (
+        getattr(settings, "TESTING", False)
+        or "pytest" in sys.modules
+        or "PYTEST_CURRENT_TEST" in os.environ
+        or connection.vendor == "sqlite"
+    ):
+        return 0.0
+    return REPORT_STAMP_TTL_SECONDS
+
+
 def _on_any_model_mutation(*_args: Any, **kwargs: Any) -> None:
     sender = kwargs.get("sender")
     if sender is not None and getattr(sender, "__name__", "") in _IGNORED_SIGNAL_MODELS:
@@ -193,6 +227,7 @@ def _on_any_model_mutation(*_args: Any, **kwargs: Any) -> None:
     global _REPORT_MUTATION_EPOCH
     with _LOCK:
         _REPORT_MUTATION_EPOCH += 1
+        _STAMP_MEMO.clear()
     instance = kwargs.get("instance")
     tid = None
     if instance is not None:
@@ -230,6 +265,13 @@ def bump_tenant_report_cache(tenant_id: int | None) -> None:
         invalidate_sidebar_counts()
     except Exception:  # noqa: BLE001
         pass
+    with _LOCK:
+        if tenant_id:
+            tid_int = int(tenant_id)
+            for memo_key in [k for k in _STAMP_MEMO if k[0] == tid_int]:
+                _STAMP_MEMO.pop(memo_key, None)
+        else:
+            _STAMP_MEMO.clear()
     if not tenant_id:
         return
     tid = int(tenant_id)
@@ -241,17 +283,35 @@ def bump_tenant_report_cache(tenant_id: int | None) -> None:
         logger.debug("report_cache version bump skipped for tenant=%s", tid)
 
 
+invalidate_tenant_reports = bump_tenant_report_cache
+
+
 def _tenant_db_stamp(tenant_id: int) -> str:
     tid = int(tenant_id)
+    ttl = _stamp_memo_ttl_seconds()
+    epoch = _REPORT_MUTATION_EPOCH
+    if ttl > 0:
+        now = time.monotonic()
+        with _LOCK:
+            epoch = _REPORT_MUTATION_EPOCH
+            hit = _STAMP_MEMO.get((tid, epoch))
+            if hit is not None and now < hit[0]:
+                return hit[1]
     try:
         with connection.cursor() as cur:
             cur.execute(_STAMP_SQL, [tid] * _STAMP_PARAM_COUNT)
             row = cur.fetchone()
-        if not row:
-            return "0"
-        return "|".join(str(col or "") for col in row)
+        stamp = "|".join(str(col or "") for col in row) if row else "0"
     except Exception:  # noqa: BLE001
         return "nostamp"
+    if ttl > 0:
+        now_after = time.monotonic()
+        with _LOCK:
+            if _REPORT_MUTATION_EPOCH == epoch:
+                if len(_STAMP_MEMO) >= _STAMP_MEMO_MAX_ENTRIES:
+                    _STAMP_MEMO.clear()
+                _STAMP_MEMO[(tid, epoch)] = (now_after + ttl, stamp)
+    return stamp
 
 
 def build_tenant_report_cache_key(

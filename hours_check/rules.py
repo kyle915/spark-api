@@ -43,6 +43,8 @@ RULE_TITLES: dict[str, str] = {
     "round_times": "Punch times look typed in",
     "long_shift": "Very long shift",
     "mileage_mismatch": "Mileage claim above GPS miles",
+    "store_change_far_override": "Store changed with far-GPS override",
+    "store_change_created_retailer": "BA created a new retailer",
 }
 
 
@@ -435,6 +437,160 @@ def mileage_mismatch(sf: ShiftFacts, th) -> Flag | None:
     )
 
 
+def _sc_field(row, name: str, default=None):
+    """Read an attribute or dict key from a CheckinStoreChange row."""
+    if isinstance(row, dict):
+        return row.get(name, default)
+    return getattr(row, name, default)
+
+
+def _store_changes_for_shift(sf: ShiftFacts) -> list:
+    """Return ``CheckinStoreChange`` rows for ``sf`` (cached on ``sf``).
+
+    Honors pre-attached ``sf.store_changes`` when present (pure unit tests),
+    and otherwise queries ``ambassadors.models.CheckinStoreChange`` lazily
+    when a database connection is available.
+    """
+    attached = getattr(sf, "store_changes", None)
+    if attached is not None:
+        return list(attached)
+    cached = getattr(sf, "_store_changes_cache", None)
+    if cached is not None:
+        return cached
+    if not getattr(sf, "event_id", None) or not getattr(sf, "ambassador_id", None):
+        return []
+    try:
+        from django.db import connection
+
+        # Do not trigger pytest-django's no-DB blocker in pure unit tests.
+        ensure_conn = getattr(connection, "ensure_connection", None)
+        if getattr(ensure_conn, "__name__", "") == "_blocking_wrapper" or (
+            "pytest_django" in getattr(ensure_conn, "__module__", "")
+        ):
+            return []
+
+        from ambassadors.models import CheckinStoreChange
+
+        rows = list(
+            CheckinStoreChange.objects.filter(
+                event_id=sf.event_id,
+                ambassador_id=sf.ambassador_id,
+            ).order_by("-created_at", "-id")
+        )
+    except Exception:  # noqa: BLE001 — fail-open when DB is unavailable
+        rows = []
+    try:
+        setattr(sf, "_store_changes_cache", rows)
+    except Exception:  # noqa: BLE001
+        pass
+    return rows
+
+
+def _format_store_label(store_name: str, address: str, store_number: str = "") -> str:
+    name = (store_name or "").strip()
+    addr = (address or "").strip()
+    num = (store_number or "").strip()
+    if name and num and f"#{num}" not in name and num not in name:
+        name = f"{name} #{num}"
+    if name and addr and name.lower() not in addr.lower():
+        return f"{name} ({addr})"
+    return name or addr or "another store"
+
+
+def store_change_far_override(sf: ShiftFacts, th) -> Flag | None:
+    """HIGH flag when the BA moved their walk-in shift and overrode the far-GPS
+    distance warning (``CheckinStoreChange(far_override=True)``)."""
+    overrides = [
+        r for r in _store_changes_for_shift(sf) if bool(_sc_field(r, "far_override", False))
+    ]
+    if not overrides:
+        return None
+    # Highlight the farthest override (falling back to the latest row).
+    hit = max(
+        overrides,
+        key=lambda r: (
+            float(_sc_field(r, "distance_km"))
+            if _sc_field(r, "distance_km") is not None
+            else -1.0
+        ),
+    )
+    raw_km = _sc_field(hit, "distance_km")
+    dist_km = float(raw_km) if raw_km is not None else None
+    to_store = (_sc_field(hit, "to_store_name", "") or "").strip()
+    to_addr = (_sc_field(hit, "to_address", "") or "").strip()
+    from_store = (_sc_field(hit, "from_store_name", "") or "").strip()
+    from_addr = (_sc_field(hit, "from_address", "") or "").strip()
+    store_num = (_sc_field(hit, "store_number", "") or "").strip()
+
+    overridden_store = _format_store_label(to_store, to_addr, store_num)
+    if dist_km is not None:
+        summary = (
+            f"BA overrode the far-GPS warning ({dist_km:.1f} km away) to move "
+            f"this shift to {overridden_store}."
+        )
+    else:
+        summary = (
+            f"BA overrode the far-GPS warning to move this shift to {overridden_store}."
+        )
+
+    facts: list[tuple[str, str]] = [("Overridden store", overridden_store)]
+    if dist_km is not None:
+        facts.append(("Distance", f"{dist_km:.1f} km ({dist_km * 0.621371:.1f} mi)"))
+    if from_store or from_addr:
+        facts.append(("Original store", _format_store_label(from_store, from_addr)))
+    if len(overrides) > 1:
+        facts.append(("Far overrides", str(len(overrides))))
+
+    km_fp = f"{dist_km:.1f}" if dist_km is not None else "na"
+    return Flag(
+        "store_change_far_override",
+        HIGH,
+        summary,
+        "Verify the BA actually worked at the overridden store (check recap "
+        "photos and GPS pings) before approving payroll.",
+        facts,
+        f"far_override={len(overrides)};km={km_fp};to={overridden_store[:60]}",
+        uses_location=True,
+    )
+
+
+def store_change_created_retailer(sf: ShiftFacts, th) -> Flag | None:
+    """MEDIUM flag when a BA's store change created a new unverified retailer
+    (``CheckinStoreChange(created_retailer=True)``) so ops can deduplicate it
+    before payroll close-out."""
+    created_rows = [
+        r
+        for r in _store_changes_for_shift(sf)
+        if bool(_sc_field(r, "created_retailer", False))
+    ]
+    if not created_rows:
+        return None
+    hit = created_rows[0]
+    to_store = (_sc_field(hit, "to_store_name", "") or "").strip()
+    to_addr = (_sc_field(hit, "to_address", "") or "").strip()
+    store_num = (_sc_field(hit, "store_number", "") or "").strip()
+    to_retailer_id = _sc_field(hit, "to_retailer_id")
+    store_label = _format_store_label(to_store, to_addr, store_num)
+
+    facts: list[tuple[str, str]] = [("Created retailer", store_label)]
+    if to_addr:
+        facts.append(("Address", to_addr))
+    if store_num:
+        facts.append(("Store #", store_num))
+    if len(created_rows) > 1:
+        facts.append(("New retailers created", str(len(created_rows))))
+
+    return Flag(
+        "store_change_created_retailer",
+        MEDIUM,
+        f"BA created a new unverified retailer ({store_label}) during check-in.",
+        "Review and deduplicate or merge this BA-created retailer before "
+        "payroll close-out so store records stay clean.",
+        facts,
+        f"created_retailer={len(created_rows)};rid={to_retailer_id or ''};to={store_label[:60]}",
+    )
+
+
 # ---------------------------------------------------------------------------
 # Cross-shift rules (the same BA on other events, any client)
 # ---------------------------------------------------------------------------
@@ -524,6 +680,8 @@ ALL_RULES = (
     round_times,
     long_shift,
     mileage_mismatch,
+    store_change_far_override,
+    store_change_created_retailer,
 )
 
 

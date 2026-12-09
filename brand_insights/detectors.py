@@ -82,6 +82,7 @@ CODE_MARKET_STOCK_RUNWAY = "market_stock_runway"
 CODE_STORE_FATIGUE_REBOOK = "store_fatigue_rebook"
 CODE_SKU_RETAILER_MISMATCH = "sku_retailer_mismatch"
 CODE_REBATE_BUDGET_CAP = "rebate_budget_cap"
+CODE_GOAL_PLAN_OFF_PACE = "goal_plan_off_pace"
 
 # Recommendations the card lists under "Go back" and under "Fix".
 GO_BACK_CODES = (CODE_TOP_STORE, CODE_SKU_RETAILER_MISMATCH, CODE_STORE_FATIGUE_REBOOK)

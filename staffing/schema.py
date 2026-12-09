@@ -13,11 +13,16 @@ may triage across workspaces.
 
 from __future__ import annotations
 
+import html as html_lib
+import logging
+from urllib.parse import urlparse
 import uuid as uuid_lib
-from typing import List
+from typing import Any, List
 
 import strawberry
 from asgiref.sync import sync_to_async
+from django.conf import settings
+from django.db.models import Q
 from django.utils import timezone
 from graphql import GraphQLError
 from strawberry.scalars import JSON
@@ -35,6 +40,317 @@ from utils.graphql.permissions import (
     resolve_request_user_access,
 )
 from utils.utils import build_mutation_response
+
+logger = logging.getLogger(__name__)
+_SYNTHETIC_SYSTEM_EMAILS = frozenset({"system@spark.local", "admin@spark.local"})
+
+
+def _public_portal_url(setting_name: str, default: str) -> str:
+    raw = str(getattr(settings, setting_name, "") or "").strip().rstrip("/")
+    if not raw.startswith("https://"):
+        return default
+    host = (urlparse(raw).hostname or "").strip().lower()
+    if not host or host in ("localhost", "127.0.0.1") or host.endswith((".local", ".internal")):
+        return default
+    return raw
+
+
+def _staffing_email_configured() -> bool:
+    backend = (getattr(settings, "EMAIL_BACKEND", "") or "").lower()
+    if "locmem" in backend:
+        return True
+    driver = (getattr(settings, "MAIL_DRIVER", "") or "").lower()
+    if driver == "resend":
+        return bool((getattr(settings, "RESEND_API_KEY", "") or "").strip())
+    return driver in {"mailpit", "smtp", ""}
+
+
+def _send_staffing_email_fail_open(
+    *, recipients: list[str], subject: str, html_body: str
+) -> bool:
+    """Best-effort email dispatch via house Mailer; never raises."""
+    if not recipients or not _staffing_email_configured():
+        return False
+    try:
+        from utils.mailer import Envelope, Mailer, valid_recipient_emails
+
+        clean_to = [
+            addr
+            for addr in valid_recipient_emails(recipients)
+            if addr.lower() not in _SYNTHETIC_SYSTEM_EMAILS
+        ]
+        if not clean_to:
+            return False
+
+        class _StaffingNotificationMailer(Mailer):
+            def envelope(self) -> Envelope:
+                return Envelope(
+                    subject=subject[:240],
+                    html=html_body,
+                    to_emails=clean_to,
+                )
+
+        result = _StaffingNotificationMailer().send_now()
+        return bool(result)
+    except Exception:  # noqa: BLE001 — fail open
+        logger.warning("staffing notification email skipped subject=%s", subject, exc_info=True)
+        return False
+
+
+def _notify_ops_staffing_request_created(row: IgniteStaffingRequest) -> dict[str, Any]:
+    """Fail-open instant ops alerts (PushNotification + email + webhook) when a brand requests Ignite staffing."""
+    from ambassadors.models import PushNotification
+    from tenants.models import User
+
+    brand_name = (getattr(row.tenant, "name", "") or "Workspace").strip()
+    requester = _person_name(getattr(row, "requested_by", None)) or "Workspace user"
+    shift_label = f"{row.requested_shift_count} shift{'s' if row.requested_shift_count != 1 else ''}"
+    ba_label = f"{row.requested_ba_count} BA{'s' if row.requested_ba_count != 1 else ''}"
+    title_text = f"Ignite staffing request · {brand_name}"[:255]
+    body_text = (
+        f"{row.title or 'Staffing request'} — {shift_label}, {ba_label} (by {requester})"
+        + (f" · {row.notes[:140]}" if row.notes else "")
+    )
+    push_count = 0
+    email_sent = False
+    webhook_count = 0
+
+    ops_users: list[tuple[int, str]] = []
+    try:
+        ops_users = list(
+            User.objects.filter(is_active=True)
+            .filter(
+                Q(is_staff=True)
+                | Q(is_superuser=True)
+                | Q(role__slug="spark-admin")
+            )
+            .exclude(username="system")
+            .exclude(email__in=_SYNTHETIC_SYSTEM_EMAILS)
+            .values_list("id", "email")[:40]
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning("staffing ops recipient lookup failed request=%s", row.uuid, exc_info=True)
+
+    try:
+        staff_ids = sorted({int(uid) for uid, _em in ops_users if uid})
+        if staff_ids:
+            notif_data = {
+                "screen": "staffing",
+                "requestUuid": str(row.uuid),
+                "tenantId": str(row.tenant_id),
+                "status": row.status,
+                "source": row.source,
+                "requestedShiftCount": int(row.requested_shift_count or 0),
+                "requestedBaCount": int(row.requested_ba_count or 0),
+            }
+            PushNotification.objects.bulk_create(
+                [
+                    PushNotification(
+                        user_id=uid,
+                        kind="staffing_request",
+                        title=title_text,
+                        body=body_text,
+                        data=notif_data,
+                    )
+                    for uid in staff_ids
+                ]
+            )
+            push_count = len(staff_ids)
+    except Exception:  # noqa: BLE001
+        logger.warning("staffing ops push failed request=%s", row.uuid, exc_info=True)
+
+    try:
+        email_targets: list[str] = list(
+            getattr(settings, "CHECKIN_HOURS_NOTIFY_EMAILS", []) or []
+        )
+        for _uid, em in ops_users:
+            if em and "@" in em:
+                email_targets.append(em)
+        dates_str = ", ".join(str(d) for d in (row.requested_dates or [])[:10]) or "TBD"
+        stores_str = ", ".join(str(s) for s in (row.requested_stores or [])[:10]) or "TBD"
+        admin_base = _public_portal_url(
+            "ADMIN_FRONTEND_URL", "https://admin.igniteproductions.co"
+        )
+        email_html = (
+            f"<p><strong>New Ignite Staffing Request</strong></p>"
+            f"<p><strong>Brand:</strong> {html_lib.escape(brand_name)}<br/>"
+            f"<strong>Title:</strong> {html_lib.escape(row.title or '')}<br/>"
+            f"<strong>Requested By:</strong> {html_lib.escape(requester)}<br/>"
+            f"<strong>Coverage:</strong> {html_lib.escape(shift_label)} · {html_lib.escape(ba_label)}<br/>"
+            f"<strong>Dates:</strong> {html_lib.escape(dates_str)}<br/>"
+            f"<strong>Stores:</strong> {html_lib.escape(stores_str)}</p>"
+            + (
+                f"<p><strong>Notes:</strong> {html_lib.escape(row.notes[:1000])}</p>"
+                if row.notes
+                else ""
+            )
+            + f'<p><a href="{html_lib.escape(admin_base)}/staffing">Open Staffing Queue in Spark Admin</a></p>'
+        )
+        email_sent = _send_staffing_email_fail_open(
+            recipients=email_targets[:25],
+            subject=f"[Spark Staffing] {brand_name}: {row.title or 'New Staffing Request'}",
+            html_body=email_html,
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning("staffing ops email failed request=%s", row.uuid, exc_info=True)
+
+    try:
+        from pilot.webhooks import dispatch_webhook_event
+
+        admin_base = _public_portal_url(
+            "ADMIN_FRONTEND_URL", "https://admin.igniteproductions.co"
+        )
+        webhook_count = dispatch_webhook_event(
+            tenant_id=row.tenant_id,
+            event_type="staffing.request_created",
+            data={
+                "requestUuid": str(row.uuid),
+                "title": row.title or "",
+                "status": row.status,
+                "source": row.source,
+                "activationType": row.activation_type or "",
+                "requestedShiftCount": int(row.requested_shift_count or 0),
+                "requestedBaCount": int(row.requested_ba_count or 0),
+                "requestedDates": [str(d) for d in (row.requested_dates or [])[:15]],
+                "requestedStores": [str(s) for s in (row.requested_stores or [])[:15]],
+                "summary": body_text[:300],
+                "actionUrl": f"{admin_base}/staffing",
+            },
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning("staffing webhook dispatch failed request=%s", row.uuid, exc_info=True)
+
+    return {
+        "push_count": push_count,
+        "email_sent": email_sent,
+        "webhook_count": webhook_count,
+    }
+
+
+def _notify_brand_staffing_request_updated(
+    row: IgniteStaffingRequest, *, previous_status: str = ""
+) -> dict[str, Any]:
+    """Fail-open brand workspace owner/admin notification (PushNotification + email) when Ignite updates status."""
+    from ambassadors.models import PushNotification
+    from pilot.models import WorkspaceMembership
+    from tenants.models import TenantedUser, User
+
+    brand_name = (getattr(row.tenant, "name", "") or "Workspace").strip()
+    status_label = (row.status or "").replace("_", " ").title() or "Updated"
+    title_text = f"Staffing request {status_label}: {row.title or brand_name}"[:255]
+    body_text = (
+        f"Ignite ops updated your staffing request to {status_label}."
+        + (f" Note: {row.ops_notes[:180]}" if row.ops_notes else "")
+    )
+
+    recipient_ids: set[int] = set()
+    recipient_emails: list[str] = []
+
+    try:
+        if row.requested_by_id:
+            req_user = (
+                User.objects.filter(pk=row.requested_by_id, is_active=True)
+                .exclude(email__in=_SYNTHETIC_SYSTEM_EMAILS)
+                .only("id", "email")
+                .first()
+            )
+            if req_user is not None:
+                recipient_ids.add(int(req_user.id))
+                if req_user.email:
+                    recipient_emails.append(req_user.email)
+
+        admin_members = list(
+            WorkspaceMembership.objects.filter(
+                tenant_id=row.tenant_id,
+                status=WorkspaceMembership.STATUS_ACTIVE,
+                provider__isnull=True,
+                workspace_role=WorkspaceMembership.ROLE_BRAND_ADMIN,
+                user__is_active=True,
+            )
+            .exclude(user__email__in=_SYNTHETIC_SYSTEM_EMAILS)
+            .values_list("user_id", "user__email")[:30]
+        )
+        for uid, em in admin_members:
+            if uid:
+                recipient_ids.add(int(uid))
+            if em:
+                recipient_emails.append(em)
+
+        if not admin_members:
+            tu_members = list(
+                TenantedUser.objects.filter(
+                    tenant_id=row.tenant_id,
+                    is_active=True,
+                    user__is_active=True,
+                )
+                .exclude(user__email__in=_SYNTHETIC_SYSTEM_EMAILS)
+                .values_list("user_id", "user__email")[:25]
+            )
+            for uid, em in tu_members:
+                if uid:
+                    recipient_ids.add(int(uid))
+                if em:
+                    recipient_emails.append(em)
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "staffing status update recipient lookup failed request=%s",
+            row.uuid,
+            exc_info=True,
+        )
+
+    push_count = 0
+    email_sent = False
+
+    try:
+        if recipient_ids:
+            notif_data = {
+                "screen": "staffing",
+                "requestUuid": str(row.uuid),
+                "tenantId": str(row.tenant_id),
+                "status": row.status,
+                "previousStatus": previous_status,
+            }
+            PushNotification.objects.bulk_create(
+                [
+                    PushNotification(
+                        user_id=uid,
+                        kind="staffing_request_update",
+                        title=title_text,
+                        body=body_text,
+                        data=notif_data,
+                    )
+                    for uid in sorted(recipient_ids)
+                ]
+            )
+            push_count = len(recipient_ids)
+    except Exception:  # noqa: BLE001
+        logger.warning("staffing update push failed request=%s", row.uuid, exc_info=True)
+
+    try:
+        client_base = _public_portal_url(
+            "CLIENT_PORTAL_URL", "https://client.igniteproductions.co"
+        )
+        email_html = (
+            f"<p><strong>Ignite Staffing Request {html_lib.escape(status_label)}</strong></p>"
+            f"<p><strong>Brand:</strong> {html_lib.escape(brand_name)}<br/>"
+            f"<strong>Request:</strong> {html_lib.escape(row.title or '')}<br/>"
+            f"<strong>New Status:</strong> {html_lib.escape(status_label)}</p>"
+            + (
+                f"<p><strong>Ignite Ops Note:</strong> {html_lib.escape(row.ops_notes[:1000])}</p>"
+                if row.ops_notes
+                else ""
+            )
+            + f'<p><a href="{html_lib.escape(client_base)}/staffing">View in Spark</a></p>'
+        )
+        email_sent = _send_staffing_email_fail_open(
+            recipients=recipient_emails[:25],
+            subject=f"[Spark] Staffing Request {status_label}: {row.title or brand_name}",
+            html_body=email_html,
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning("staffing update email failed request=%s", row.uuid, exc_info=True)
+
+    return {"push_count": push_count, "email_sent": email_sent}
 
 
 # ---------------------------------------------------------------------------
@@ -492,6 +808,16 @@ class IgniteStaffingMutations:
             ).get(id=row.id),
             thread_sensitive=True,
         )()
+        try:
+            await sync_to_async(
+                _notify_ops_staffing_request_created, thread_sensitive=True
+            )(row)
+        except Exception:  # noqa: BLE001 — fail open
+            logger.warning(
+                "staffing request ops notification hook failed request=%s",
+                row.uuid,
+                exc_info=True,
+            )
         return build_mutation_response(
             RequestIgniteStaffingResult,
             success=True,
@@ -526,7 +852,7 @@ class IgniteStaffingMutations:
                 input_obj=input,
             )
 
-        def _update() -> IgniteStaffingRequest | None:
+        def _update() -> tuple[IgniteStaffingRequest | None, str]:
             row = (
                 IgniteStaffingRequest.objects.select_related(
                     "tenant", "requested_by", "assigned_ops_owner"
@@ -535,7 +861,8 @@ class IgniteStaffingMutations:
                 .first()
             )
             if row is None:
-                return None
+                return None, ""
+            previous_status = row.status
             now = timezone.now()
             row.status = status
             if input.ops_notes is not None:
@@ -555,15 +882,25 @@ class IgniteStaffingMutations:
                 if row.accepted_at is None:
                     row.accepted_at = now
             row.save()
-            return row
+            return row, previous_status
 
-        row = await sync_to_async(_update, thread_sensitive=True)()
+        row, previous_status = await sync_to_async(_update, thread_sensitive=True)()
         if row is None:
             return build_mutation_response(
                 UpdateIgniteStaffingRequestResult,
                 success=False,
                 message="Staffing request not found.",
                 input_obj=input,
+            )
+        try:
+            await sync_to_async(
+                _notify_brand_staffing_request_updated, thread_sensitive=True
+            )(row, previous_status=previous_status)
+        except Exception:  # noqa: BLE001 — fail open
+            logger.warning(
+                "staffing update brand notification hook failed request=%s",
+                row.uuid,
+                exc_info=True,
             )
         return build_mutation_response(
             UpdateIgniteStaffingRequestResult,

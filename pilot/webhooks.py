@@ -79,6 +79,36 @@ SUPPORTED_WEBHOOK_EVENTS: tuple[dict[str, str], ...] = (
         "label": "POS Import Completed",
         "description": "Fires after a manual or automated retailer POS CSV import finishes processing.",
     },
+    {
+        "event": "buyer.inquiry_received",
+        "label": "Buyer Inquiry Received",
+        "description": "Fires when a retail buyer submits an inquiry from a shared Buyer Proof Pack or Live Program link.",
+    },
+    {
+        "event": "inventory.low_stock_72h",
+        "label": "72-Hour Pre-Shift Low-Stock Alert",
+        "description": "Fires when an upcoming activation within 72 hours faces a low-stock or out-of-stock risk.",
+    },
+    {
+        "event": "staffing.request_created",
+        "label": "Ignite Staffing Request Submitted",
+        "description": "Fires when a brand workspace submits an Ignite staffing overflow request.",
+    },
+    {
+        "event": "rebate.budget_threshold",
+        "label": "Rebate Campaign Budget Alert",
+        "description": "Fires when a consumer rebate campaign crosses a configured budget threshold.",
+    },
+    {
+        "event": "recap.client_feedback",
+        "label": "Client Recap Feedback Posted",
+        "description": "Fires when a client posts feedback or sign-off notes on an activation recap.",
+    },
+    {
+        "event": "brand_kit.proposal_submitted",
+        "label": "Brand Kit Update Proposal",
+        "description": "Fires when a workspace submits a Brand Kit update proposal for review.",
+    },
 )
 SUPPORTED_EVENT_SET = {item["event"] for item in SUPPORTED_WEBHOOK_EVENTS}
 

@@ -12924,6 +12924,9 @@ def _registered_views() -> dict[str, Any]:
         "check-cron-health": CheckCronHealthView,
         "shift-ops-tick": ShiftOpsTickView,
         "inventory-ops-alerts": InventoryOpsAlertsCronView,
+        "send-overdue-invoice-reminders": SendOverdueInvoiceRemindersView,
+        "generate-faq-proposals": GenerateFaqProposalsView,
+        "check-pilot-lifecycle": CheckPilotLifecycleView,
     }
 
 
@@ -13075,3 +13078,188 @@ class ShiftOpsTickView(View):
         if deny is not None:
             return deny
         return JsonResponse({"ok": True, "endpoint": "shift-ops-tick"})
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class SendOverdueInvoiceRemindersView(View):
+    """POST `/internal/cron/send-overdue-invoice-reminders`."""
+
+    def post(self, request: HttpRequest) -> HttpResponse:
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+
+        import inspect
+
+        raw_dry = (
+            request.GET.get("dry_run") or request.POST.get("dry_run") or ""
+        ).strip().lower()
+        dry_run = raw_dry in ("1", "true", "yes", "on")
+
+        raw_tenant = (
+            request.GET.get("tenant_id")
+            or request.POST.get("tenant_id")
+            or request.GET.get("tenant")
+            or request.POST.get("tenant")
+            or ""
+        ).strip()
+        tenant_id: int | None = None
+        if raw_tenant:
+            try:
+                tenant_id = int(raw_tenant)
+            except ValueError:
+                return JsonResponse(
+                    {"ok": False, "error": "invalid-tenant_id"}, status=400
+                )
+
+        try:
+            from billing.email_service import send_overdue_invoice_reminders
+
+            sig = inspect.signature(send_overdue_invoice_reminders)
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            )
+            kwargs: dict[str, Any] = {}
+            if has_var_kw or "dry_run" in sig.parameters:
+                kwargs["dry_run"] = dry_run
+            if tenant_id is not None and (has_var_kw or "tenant_id" in sig.parameters):
+                kwargs["tenant_id"] = tenant_id
+            result = send_overdue_invoice_reminders(**kwargs)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("send-overdue-invoice-reminders cron failed")
+            return JsonResponse(
+                {"ok": False, "error": _concise_exc(exc)},
+                status=500,
+            )
+
+        if isinstance(result, dict):
+            return JsonResponse({"ok": True, "dry_run": dry_run, **result})
+        return JsonResponse({"ok": True, "dry_run": dry_run, "result": result})
+
+    def get(self, request: HttpRequest) -> HttpResponse:
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+        return JsonResponse(
+            {"ok": True, "endpoint": "send-overdue-invoice-reminders"}
+        )
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class GenerateFaqProposalsView(View):
+    """POST `/internal/cron/generate-faq-proposals`."""
+
+    def post(self, request: HttpRequest) -> HttpResponse:
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+
+        raw_dry = (
+            request.GET.get("dry_run") or request.POST.get("dry_run") or ""
+        ).strip().lower()
+        dry_run = raw_dry in ("1", "true", "yes", "on")
+
+        raw_tenant = (
+            request.GET.get("tenant_id")
+            or request.POST.get("tenant_id")
+            or request.GET.get("tenant")
+            or request.POST.get("tenant")
+            or ""
+        ).strip()
+        tenant_id: int | None = None
+        if raw_tenant:
+            try:
+                tenant_id = int(raw_tenant)
+            except ValueError:
+                return JsonResponse(
+                    {"ok": False, "error": "invalid-tenant_id"}, status=400
+                )
+
+        raw_days = (
+            request.GET.get("lookback_days")
+            or request.POST.get("lookback_days")
+            or ""
+        ).strip()
+        lookback_days = 14
+        if raw_days:
+            try:
+                lookback_days = int(raw_days)
+            except ValueError:
+                return JsonResponse(
+                    {"ok": False, "error": "invalid-lookback_days"}, status=400
+                )
+
+        try:
+            from tenants.faq_proposals import generate_faq_proposals_from_ba_questions
+
+            result = generate_faq_proposals_from_ba_questions(
+                dry_run=dry_run,
+                tenant_id=tenant_id,
+                lookback_days=lookback_days,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("generate-faq-proposals cron failed")
+            return JsonResponse(
+                {"ok": False, "error": _concise_exc(exc)},
+                status=500,
+            )
+        return JsonResponse({"ok": True, **result})
+
+    def get(self, request: HttpRequest) -> HttpResponse:
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+        return JsonResponse({"ok": True, "endpoint": "generate-faq-proposals"})
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class CheckPilotLifecycleView(View):
+    """POST `/internal/cron/check-pilot-lifecycle`."""
+
+    def post(self, request: HttpRequest) -> HttpResponse:
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+
+        raw_dry = (
+            request.GET.get("dry_run") or request.POST.get("dry_run") or ""
+        ).strip().lower()
+        dry_run = raw_dry in ("1", "true", "yes", "on")
+
+        raw_tenant = (
+            request.GET.get("tenant_id")
+            or request.POST.get("tenant_id")
+            or request.GET.get("tenant")
+            or request.POST.get("tenant")
+            or ""
+        ).strip()
+        tenant_id: int | None = None
+        if raw_tenant:
+            try:
+                tenant_id = int(raw_tenant)
+            except ValueError:
+                return JsonResponse(
+                    {"ok": False, "error": "invalid-tenant_id"}, status=400
+                )
+
+        try:
+            from pilot.lifecycle import check_pilot_and_onboarding_lifecycle
+
+            result = check_pilot_and_onboarding_lifecycle(
+                dry_run=dry_run,
+                tenant_id=tenant_id,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("check-pilot-lifecycle cron failed")
+            return JsonResponse(
+                {"ok": False, "error": _concise_exc(exc)},
+                status=500,
+            )
+        return JsonResponse({"ok": True, **result})
+
+    def get(self, request: HttpRequest) -> HttpResponse:
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+        return JsonResponse({"ok": True, "endpoint": "check-pilot-lifecycle"})

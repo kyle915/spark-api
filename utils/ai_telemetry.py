@@ -19,6 +19,8 @@ from typing import Any, Iterator
 
 from django.conf import settings
 from django.core.cache import cache
+from django.db import IntegrityError, connection, transaction
+from django.db.models import F, Sum
 from django.utils import timezone
 
 logger = logging.getLogger(__name__)
@@ -26,6 +28,21 @@ logger = logging.getLogger(__name__)
 _CACHE_PREFIX = "ai:tel:v1:h:"
 _BUCKET_TTL_SECONDS = 8 * 86400  # keep 8 days so 7d rollups never lose tail hours
 _MAX_DIMENSIONS = 64
+# Zero-migration DB mirror inside `abuse_usagebucket` (is_admin=True so abuse
+# detection ignores it, user_id=0 with db_constraint=False). `response_bytes`
+# (BigIntegerField) stores cumulative micro-USD spend per UTC hour so daily
+# cap enforcement survives Cloud Run scale-to-zero restarts cleanly.
+_DB_SYNTHETIC_USER_ID = 0
+_DB_SPEND_OPERATION = "__ai_spend_micro_usd__"
+_DB_UPSERT_PG_SQL = """
+INSERT INTO abuse_usagebucket
+    (hour, user_id, tenant_id, is_admin, operation, request_count, error_count,
+     throttled_count, paged_count, response_bytes, ips, user_agents)
+VALUES (%s, %s, NULL, TRUE, %s, 1, 0, 0, 0, %s, '[]'::jsonb, '[]'::jsonb)
+ON CONFLICT (hour, user_id, operation) DO UPDATE SET
+    request_count = abuse_usagebucket.request_count + 1,
+    response_bytes = abuse_usagebucket.response_bytes + EXCLUDED.response_bytes
+"""
 
 _CTX_FEATURE: contextvars.ContextVar[str] = contextvars.ContextVar(
     "spark_ai_feature", default=""
@@ -100,6 +117,94 @@ def estimate_cost_usd(
     if (service_tier or "").strip().lower() == "flex":
         usd *= 0.5
     return round(usd, 6)
+
+
+def _hour_dt(when: dt.datetime | None = None) -> dt.datetime:
+    now = when or timezone.now()
+    return now.astimezone(dt.timezone.utc).replace(minute=0, second=0, microsecond=0)
+
+
+def _db_access_available() -> bool:
+    """Return False when pytest-django blocks DB access in non-DB unit tests."""
+    ensure = getattr(connection, "ensure_connection", None)
+    return getattr(ensure, "__name__", "") != "_blocking_wrapper"
+
+
+def _persist_spend_to_db(usd: float, *, when: dt.datetime | None = None) -> None:
+    """Fail-open hourly DB mirror for OpenAI spend in ``abuse_usagebucket``."""
+    if usd <= 0 or not _db_access_available():
+        return
+    micro_usd = max(1, int(round(float(usd) * 1_000_000)))
+    hour = _hour_dt(when)
+    try:
+        from utils.abuse.models import UsageBucket
+
+        ctx_mgr = transaction.atomic() if connection.in_atomic_block else contextlib.nullcontext()
+        with ctx_mgr:
+            if connection.vendor == "postgresql":
+                with connection.cursor() as cur:
+                    cur.execute(
+                        _DB_UPSERT_PG_SQL,
+                        [hour, _DB_SYNTHETIC_USER_ID, _DB_SPEND_OPERATION, micro_usd],
+                    )
+            else:
+                updated = UsageBucket.objects.filter(
+                    hour=hour,
+                    user_id=_DB_SYNTHETIC_USER_ID,
+                    operation=_DB_SPEND_OPERATION,
+                ).update(
+                    request_count=F("request_count") + 1,
+                    response_bytes=F("response_bytes") + micro_usd,
+                )
+                if not updated:
+                    try:
+                        UsageBucket.objects.create(
+                            hour=hour,
+                            user_id=_DB_SYNTHETIC_USER_ID,
+                            tenant_id=None,
+                            is_admin=True,
+                            operation=_DB_SPEND_OPERATION,
+                            request_count=1,
+                            response_bytes=micro_usd,
+                            ips=[],
+                            user_agents=[],
+                        )
+                    except IntegrityError:
+                        UsageBucket.objects.filter(
+                            hour=hour,
+                            user_id=_DB_SYNTHETIC_USER_ID,
+                            operation=_DB_SPEND_OPERATION,
+                        ).update(
+                            request_count=F("request_count") + 1,
+                            response_bytes=F("response_bytes") + micro_usd,
+                        )
+    except Exception:  # noqa: BLE001 — spend mirror must never break AI calls
+        logger.debug("ai telemetry DB spend mirror write skipped", exc_info=True)
+
+
+def _read_db_spend_usd(
+    *, hours: int = 24, now: dt.datetime | None = None
+) -> tuple[float, int]:
+    """Fail-open read of rolling ``hours`` spend (USD) & calls from DB mirror."""
+    if not _db_access_available():
+        return 0.0, 0
+    end_hour = _hour_dt(now)
+    start_hour = end_hour - dt.timedelta(hours=max(1, int(hours)) - 1)
+    try:
+        from utils.abuse.models import UsageBucket
+
+        agg = UsageBucket.objects.filter(
+            user_id=_DB_SYNTHETIC_USER_ID,
+            operation=_DB_SPEND_OPERATION,
+            hour__gte=start_hour,
+            hour__lte=end_hour,
+        ).aggregate(micro=Sum("response_bytes"), calls=Sum("request_count"))
+        micro = int(agg.get("micro") or 0)
+        calls = int(agg.get("calls") or 0)
+        return round(micro / 1_000_000.0, 6), calls
+    except Exception:  # noqa: BLE001 — fail open when DB is unavailable
+        logger.debug("ai telemetry DB spend mirror read skipped", exc_info=True)
+        return 0.0, 0
 
 
 def _hour_key(when: dt.datetime | None = None) -> str:
@@ -236,6 +341,7 @@ def record_ai_usage(
         cache.set(key, bucket, timeout=_BUCKET_TTL_SECONDS)
     except Exception:  # noqa: BLE001 — telemetry must never break AI calls
         logger.debug("ai telemetry record skipped", exc_info=True)
+    _persist_spend_to_db(usd)
     return usd
 
 
@@ -365,12 +471,14 @@ def get_ai_telemetry_snapshot(*, hours: int = 24) -> dict[str, Any]:
         _merge_dims(by_tenant, b.get("by_tenant"))
 
     in_tok = total["input_tokens"]
-    calls = total["calls"]
+    cache_calls = total["calls"]
+    db_spend_usd, db_calls = _read_db_spend_usd(hours=hours, now=now)
+    calls = max(cache_calls, db_calls)
     cache_hit_rate_pct = round((total["cached_tokens"] / in_tok) * 100.0, 1) if in_tok > 0 else 0.0
-    flex_share_pct = round((total["flex_calls"] / calls) * 100.0, 1) if calls > 0 else 0.0
-    avg_latency_ms = round(total["latency_ms"] / calls) if calls > 0 else 0
+    flex_share_pct = round((total["flex_calls"] / cache_calls) * 100.0, 1) if cache_calls > 0 else 0.0
+    avg_latency_ms = round(total["latency_ms"] / cache_calls) if cache_calls > 0 else 0
     daily_cap = float(getattr(settings, "OPENAI_DAILY_SPEND_CAP_USD", 50.0) or 50.0)
-    spend_usd = round(total["spend_usd"], 4)
+    spend_usd = round(max(float(total["spend_usd"]), db_spend_usd), 4)
 
     return {
         "windowHours": hours,

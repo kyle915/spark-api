@@ -721,6 +721,18 @@ CHAT_TOOLS: dict[str, ChatTool] = {
             "/reports/rebates",
             "Rebates",
         ),
+        _from_mcp(
+            "get_voice_intelligence",
+            "Shopper voice intelligence",
+            "/reports",
+            "Voice & Insights",
+        ),
+        _from_mcp(
+            "get_activation_plan_pacing",
+            "Plan & goal pacing",
+            "/plans",
+            "Activation Plans",
+        ),
         ChatTool(
             "get_store_performance",
             "Store performance",

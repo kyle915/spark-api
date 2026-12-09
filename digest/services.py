@@ -11,15 +11,16 @@ from __future__ import annotations
 
 import datetime
 from dataclasses import dataclass, field
-from typing import Iterable
 
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
 from ambassadors.models import AmbassadorEvent
+from events.cancelled import active_event_q
+from events.missing_recaps_gate import missing_recaps_disabled_for_tenant
 from events.models import Event, Request
 from events.outbound_policy import apply_outbound_policy
-from recaps.models import Recap
+from recaps.models import CustomRecap, Recap
 from tenants.models import Tenant, TenantedUser, Role
 
 
@@ -103,7 +104,11 @@ def build_pending_approvals(tenant: Tenant) -> DigestSection:
     """Requests still pending past the SLA cutoff (default: 24h)."""
     cutoff = timezone.now() - datetime.timedelta(hours=PENDING_AGE_HOURS)
     qs = (
-        Request.objects.filter(tenant=tenant, status__slug="pending")
+        Request.objects.filter(
+            tenant=tenant,
+            status__slug="pending",
+            deleted_at__isnull=True,
+        )
         .filter(created_at__lte=cutoff)
         .select_related("retailer", "retailer__location", "retailer__location__state", "status")
         .order_by("created_at")
@@ -140,6 +145,7 @@ def build_upcoming_shifts(tenant: Tenant, *, days: int = UPCOMING_WINDOW_DAYS) -
     cutoff = now + datetime.timedelta(days=days)
     qs = (
         AmbassadorEvent.objects.filter(
+            active_event_q("event__"),
             tenant=tenant,
             is_approved=True,
             event__start_time__gte=now,
@@ -198,19 +204,35 @@ def build_upcoming_shifts(tenant: Tenant, *, days: int = UPCOMING_WINDOW_DAYS) -
 
 def build_unfiled_recaps(tenant: Tenant) -> DigestSection:
     """Events whose end_time has passed by ≥ grace hours but no
-    Recap has been submitted yet.
+    Recap or CustomRecap has been submitted yet.
     """
+    label = f"UNFILED RECAPS · >{UNFILED_RECAP_GRACE_HOURS}H PAST END"
+    if missing_recaps_disabled_for_tenant(tenant):
+        return DigestSection(label=label, tone="gold", count=0, rows=[])
+
     cutoff = timezone.now() - datetime.timedelta(hours=UNFILED_RECAP_GRACE_HOURS)
+    has_legacy = Exists(
+        Recap.objects.filter(
+            event_id=OuterRef("pk"),
+            submited_at__isnull=False,
+        )
+    )
+    has_custom = Exists(
+        CustomRecap.objects.filter(
+            event_id=OuterRef("pk"),
+            submitted_at__isnull=False,
+            archived_at__isnull=True,
+        )
+    )
     qs = (
         Event.objects.filter(
+            active_event_q(""),
             tenant=tenant,
             end_time__lte=cutoff,
+            co_activation_host__isnull=True,
         )
-        .exclude(
-            id__in=Recap.objects.filter(
-                event__tenant=tenant, submited_at__isnull=False
-            ).values_list("event_id", flat=True)
-        )
+        .annotate(_has_legacy_recap=has_legacy, _has_custom_recap=has_custom)
+        .filter(_has_legacy_recap=False, _has_custom_recap=False)
         .select_related("retailer", "retailer__location", "retailer__location__state")
         .order_by("-end_time")
     )
@@ -242,7 +264,7 @@ def build_unfiled_recaps(tenant: Tenant) -> DigestSection:
             }
         )
     return DigestSection(
-        label=f"UNFILED RECAPS · >{UNFILED_RECAP_GRACE_HOURS}H PAST END",
+        label=label,
         tone="gold",
         count=qs.count(),
         rows=rows,

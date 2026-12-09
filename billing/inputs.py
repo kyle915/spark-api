@@ -89,3 +89,19 @@ class DeleteInvoiceInput(SparkGraphQLInput):
     """Input for ``deleteInvoice`` — soft delete (stamps ``deleted_at``)."""
 
     id: strawberry.ID
+
+
+@strawberry.input
+class GenerateDraftInvoiceInput(SparkGraphQLInput):
+    """Input for ``generateDraftInvoiceFromEvents`` (Spark admin only).
+
+    Generates a draft invoice from completed/approved active events for
+    ``tenant_id`` in ``[start_date, end_date]`` that are not already linked to
+    a non-void invoice line item.
+    """
+
+    tenant_id: strawberry.ID
+    start_date: str
+    end_date: str
+    due_in_days: int | None = 30
+    notes: str | None = None
