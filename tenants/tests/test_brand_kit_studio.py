@@ -93,11 +93,15 @@ class TestBrandKitStudioEndpoints:
         import uuid
 
         uid = uuid.uuid4().hex[:8]
-        self.client_role, _ = Role.objects.get_or_create(
-            slug="client", defaults={"name": "Client"}
+        self.client_role = (
+            Role.objects.filter(slug="client").first()
+            or Role.objects.filter(name="Client").first()
+            or Role.objects.create(slug="client", name=f"Client {uid}")
         )
-        self.admin_role, _ = Role.objects.get_or_create(
-            slug="spark-admin", defaults={"name": "Spark Admin"}
+        self.admin_role = (
+            Role.objects.filter(slug="spark-admin").first()
+            or Role.objects.filter(name="Spark Admin").first()
+            or Role.objects.create(slug="spark-admin", name=f"Spark Admin {uid}")
         )
         self.admin_user = User.objects.create_user(
             username=f"ignite_admin_studio_{uid}",
