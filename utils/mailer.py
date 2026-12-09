@@ -22,6 +22,7 @@ from django_rq import job
 from django.core.mail import EmailMultiAlternatives
 from rq import Retry
 
+from utils.email_suppression import filter_suppressed_recipients
 from utils.notification_prefs import drop_muted_recipients
 from utils.outbound import block_if_suppressed
 from utils.queues import Queues, rq_is_enabled
@@ -313,9 +314,27 @@ class Envelope:
         )
 
 
+def _deliverable_recipient_emails(
+    emails: list[str] | None, *, field: str = "to"
+) -> list[str]:
+    """Valid, non-placeholder, non-suppressed recipient addresses."""
+    valid = valid_recipient_emails(emails)
+    if not valid:
+        return []
+    kept, dropped = filter_suppressed_recipients(valid)
+    if dropped:
+        logger.info(
+            "Mail %s recipients dropped as suppressed domains=%s count=%s",
+            field,
+            _recipient_domains(dropped),
+            len(dropped),
+        )
+    return kept
+
+
 def _skip_if_no_recipients(envelope: Envelope) -> bool:
     """True when there is nobody to send to — caller should no-op."""
-    if valid_recipient_emails(envelope.to_emails):
+    if _deliverable_recipient_emails(envelope.to_emails, field="to"):
         return False
     logger.info(
         "Mail send skipped — no valid recipients for subject=%r",
@@ -376,7 +395,7 @@ class ResendMailDriver(MailDriver):
     """
 
     def send(self, envelope: Envelope) -> bool | None:
-        to_emails = valid_recipient_emails(envelope.to_emails)
+        to_emails = _deliverable_recipient_emails(envelope.to_emails, field="to")
         if not to_emails:
             logger.info(
                 "Resend send skipped — no valid recipients for subject=%r",
@@ -393,7 +412,7 @@ class ResendMailDriver(MailDriver):
             "text": envelope.render_text(),
             "headers": envelope.delivery_headers(),
         }
-        cc_emails = valid_recipient_emails(envelope.cc_emails)
+        cc_emails = _deliverable_recipient_emails(envelope.cc_emails, field="cc")
         if cc_emails:
             params["cc"] = cc_emails
         if envelope.attachments:
@@ -431,7 +450,7 @@ class MailpitMailDriver(MailDriver):
     """
 
     def send(self, envelope: Envelope) -> bool | None:
-        to_emails = valid_recipient_emails(envelope.to_emails)
+        to_emails = _deliverable_recipient_emails(envelope.to_emails, field="to")
         if not to_emails:
             logger.info(
                 "Mailpit send skipped — no valid recipients for subject=%r",
@@ -445,7 +464,7 @@ class MailpitMailDriver(MailDriver):
             body=envelope.render_text(),
             from_email=envelope.from_email,
             to=to_emails,
-            cc=valid_recipient_emails(envelope.cc_emails),
+            cc=_deliverable_recipient_emails(envelope.cc_emails, field="cc"),
             headers=envelope.delivery_headers(),
         )
         email.attach_alternative(html_content, "text/html")

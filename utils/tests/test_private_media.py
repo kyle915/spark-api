@@ -347,7 +347,7 @@ class TestAuditCommand:
         call_command("private_media_audit", stdout=out)
         text = out.getvalue()
         assert "4 objects listed" in text
-        lines = {l.split()[0]: l.split() for l in text.splitlines() if l[:1].isalpha() and "/" in l.split()[0]}
+        lines = {line.split()[0]: line.split() for line in text.splitlines() if line[:1].isalpha() and "/" in line.split()[0]}
         assert lines["products/"][1] == "public"
         assert lines["recaps/abc/"][1] == "private" and lines["recaps/abc/"][4] == "0"
         assert lines["recaps/"][1] == "private" and lines["recaps/"][4] == "1"

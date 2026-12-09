@@ -8,9 +8,12 @@ import strawberry_django  # noqa: F401
 import pytest
 from django.core.cache import cache
 
-# Import conftest from tenants to reuse database configuration
+# Import conftest fixtures from tenants to reuse database configuration
 # This ensures we use the same PostgreSQL spark_tests database
-from tenants.tests.conftest import *
+from tenants.tests.conftest import (  # noqa: F401
+    _apply_migrations_for_reused_db,
+    enable_db_access_for_all_tests,
+)
 
 
 @pytest.fixture(autouse=True)

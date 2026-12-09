@@ -73,7 +73,7 @@ class NewAmbassadorAlertMailer(Mailer):
                 "provider": self.provider,
                 "admin_url": (
                     getattr(settings, "ADMIN_FRONTEND_URL", "")
-                    + f"/people/pending"
+                    + "/people/pending"
                 ),
             },
         )

@@ -79,7 +79,7 @@ class TestCheckinRecapSubmittedMailer(AmbassadorsGraphQLTestCase):
         assert url == f"{CLIENT_HOST}/recap/view-custom/{recap.uuid}"
         for host in RETIRED:
             assert host not in url
-        assert url.endswith(f"/recaps") is False
+        assert url.endswith("/recaps") is False
 
     def test_open_url_rewrites_spark_and_admin_bases(self, settings):
         recap = self._custom_recap()

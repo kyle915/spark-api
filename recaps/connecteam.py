@@ -519,8 +519,8 @@ def route_single_label_images(image_blobs, image_fields) -> dict:
         {custom_field_id: blob_path} for fields with exactly one label match.
     """
     routing: dict = {}
-    for field in image_fields:
-        fnorm = _normalize(getattr(field, "name", "") or "")
+    for img_field in image_fields:
+        fnorm = _normalize(getattr(img_field, "name", "") or "")
         if not fnorm:
             continue
         matches = [
@@ -529,7 +529,7 @@ def route_single_label_images(image_blobs, image_fields) -> dict:
             if img.preceding_label and _normalize(img.preceding_label) == fnorm
         ]
         if len(matches) == 1:
-            routing[int(field.id)] = matches[0]
+            routing[int(img_field.id)] = matches[0]
     return routing
 
 

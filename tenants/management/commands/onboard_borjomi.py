@@ -217,7 +217,7 @@ class Command(BaseCommand):
             self.stdout.write(f"    - Product '{p}'")
         for rt in REQUEST_TYPES:
             self.stdout.write(f"  RequestType: '{rt}'")
-        self.stdout.write(f"  EventType: 'Retail Sampling'")
+        self.stdout.write("  EventType: 'Retail Sampling'")
         for section_name, fields in SECTIONS:
             self.stdout.write(f"  RecapSection: '{section_name}'")
             for fname, ftype, required in fields:

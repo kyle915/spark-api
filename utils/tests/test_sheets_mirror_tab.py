@@ -271,7 +271,7 @@ def test_ld_insert_dated_row_deletes_inserted_row_when_write_fails():
     try:
         _ld_insert_dated_row(svc, "sid", "MASTER_Tracker", gid=77, at_row=6,
                              row9=["NV"] * 9, uuid="u-1")
-        assert False, "expected HttpError to propagate"
+        raise AssertionError("expected HttpError to propagate")
     except HttpError:
         pass
     # Two structural batchUpdates: the insert, then the compensating delete.

@@ -123,7 +123,7 @@ class Command(BaseCommand):
 
             if skip_empty and summary.is_empty:
                 self.stdout.write(
-                    f"    ↳ skip (empty window)"
+                    "    ↳ skip (empty window)"
                 )
                 skipped += 1
                 continue
@@ -135,7 +135,7 @@ class Command(BaseCommand):
             )
             if not recipients:
                 self.stdout.write(
-                    f"    ↳ skip (no admin recipients)"
+                    "    ↳ skip (no admin recipients)"
                 )
                 skipped += 1
                 continue

@@ -115,8 +115,10 @@ class TestWebMileage(AmbassadorsGraphQLTestCase):
         assert session.reimbursement_amount == Decimal("1.74")
 
     def test_multiple_legs_sum(self):
-        self._start(); self._stop()
-        self._start(); self._stop()
+        self._start()
+        self._stop()
+        self._start()
+        self._stop()
         state = checkin_web.mileage_state(ambassador=self.ba, event=self.event)
         assert len(state["legs"]) == 2
         assert state["totalMiles"] == 4.8
@@ -195,7 +197,8 @@ class TestWebMileage(AmbassadorsGraphQLTestCase):
         assert msg is None and state["active"] is not None
 
     def test_canceled_legs_do_not_count_toward_totals(self):
-        self._start(); self._stop()
+        self._start()
+        self._stop()
         MileageSession.objects.create(
             tenant=self.tenant, ambassador=self.ba, event=self.event,
             status=MileageSession.STATUS_CANCELED, total_miles=Decimal("99.00"),

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import asyncio
+import copy
 import re
 
 import strawberry_django
 import strawberry
+from strawberry.dataloader import DataLoader
 from strawberry.relay import Node
 from typing import Iterable, List
 from strawberry.scalars import JSON
@@ -706,6 +709,146 @@ class RetailerProposalType:
     is_new_retailer: bool
 
 
+async def _request_is_admin(info: strawberry.Info) -> bool:
+    """Resolve and cache admin status once per GraphQL request + user.
+
+    Shares one in-flight asyncio Task per (event loop, user) on ``request`` so
+    concurrent field resolvers across N recap rows resolve admin access once
+    and wake up in the same event-loop tick (enabling DataLoader batching).
+    """
+    request = getattr(getattr(info, "context", None), "request", None)
+    user = getattr(request, "user", None)
+    if user is None or not getattr(user, "is_authenticated", False):
+        return False
+
+    cache_key = (
+        getattr(user, "pk", None),
+        (getattr(user, "email", "") or "").strip().lower(),
+    )
+    if request is not None:
+        result_cache = getattr(request, "_spark_recap_is_admin_cache", None)
+        if isinstance(result_cache, dict) and cache_key in result_cache:
+            return bool(result_cache[cache_key])
+
+    async def _compute() -> bool:
+        role_slug, is_staff, is_super, email = await resolve_request_user_access(
+            user, request=request
+        )
+        return bool(_is_admin_access(role_slug, is_staff, is_super, email))
+
+    if request is None:
+        return await _compute()
+
+    loop = asyncio.get_running_loop()
+    task_key = (id(loop), cache_key)
+    task_cache = getattr(request, "_spark_recap_is_admin_tasks", None)
+    if not isinstance(task_cache, dict):
+        task_cache = {}
+        try:
+            setattr(request, "_spark_recap_is_admin_tasks", task_cache)
+        except Exception:
+            return await _compute()
+
+    task = task_cache.get(task_key)
+    if task is None or task.done():
+        task = asyncio.ensure_future(_compute())
+        task_cache[task_key] = task
+
+    try:
+        is_admin = await task
+    finally:
+        if task_cache.get(task_key) is task:
+            task_cache.pop(task_key, None)
+
+    result_cache = getattr(request, "_spark_recap_is_admin_cache", None)
+    if not isinstance(result_cache, dict):
+        result_cache = {}
+        try:
+            setattr(request, "_spark_recap_is_admin_cache", result_cache)
+        except Exception:
+            result_cache = None
+    if isinstance(result_cache, dict):
+        result_cache[cache_key] = is_admin
+    return is_admin
+
+
+def _get_request_dataloader(
+    info: strawberry.Info, attr_name: str, load_fn
+) -> DataLoader | None:
+    """Return a request-scoped Strawberry DataLoader bound to the running loop."""
+    request = getattr(getattr(info, "context", None), "request", None)
+    if request is None:
+        return None
+    loop = asyncio.get_running_loop()
+    cached = getattr(request, attr_name, None)
+    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] is loop:
+        return cached[1]
+    loader = DataLoader(load_fn=load_fn, loop=loop)
+    try:
+        setattr(request, attr_name, (loop, loader))
+    except Exception:
+        return None
+    return loader
+
+
+async def _batch_load_retailer_proposals(
+    event_ids: list[int],
+) -> list[RetailerProposalType | None]:
+    """Batch-load pending retailer proposals for a page of events (<=2 queries)."""
+    unique_ids = list({eid for eid in event_ids if eid})
+    if not unique_ids:
+        return [None] * len(event_ids)
+
+    def _load() -> list[RetailerProposalType | None]:
+        from events.models import Event
+
+        from .retailer_proposals import SOURCE_LABELS, event_has_retailer
+
+        proposals_by_event_id: dict[int, models.RetailerProposal] = {}
+        for row in (
+            models.RetailerProposal.objects.filter(
+                event_id__in=unique_ids,
+                status=models.RetailerProposal.STATUS_PENDING,
+            ).order_by("id")
+        ):
+            proposals_by_event_id.setdefault(row.event_id, row)
+
+        if not proposals_by_event_id:
+            return [None] * len(event_ids)
+
+        events_by_id = {
+            ev.id: ev
+            for ev in Event.objects.select_related("request").filter(
+                id__in=list(proposals_by_event_id.keys())
+            )
+        }
+
+        out: list[RetailerProposalType | None] = []
+        for eid in event_ids:
+            row = proposals_by_event_id.get(eid)
+            if row is None:
+                out.append(None)
+                continue
+            event = events_by_id.get(eid)
+            if event is None or event_has_retailer(event):
+                out.append(None)
+                continue
+            out.append(
+                RetailerProposalType(
+                    id=strawberry.ID(str(row.uuid)),
+                    name=row.proposed_name,
+                    confidence=row.confidence,
+                    source=row.source,
+                    source_label=SOURCE_LABELS.get(row.source, row.source),
+                    reason=row.reason,
+                    is_new_retailer=row.retailer_id is None,
+                )
+            )
+        return out
+
+    return await sync_to_async(_load, thread_sensitive=True)()
+
+
 async def _retailer_proposal_for_admin(
     info: strawberry.Info, event_id: int | None
 ) -> RetailerProposalType | None:
@@ -713,77 +856,105 @@ async def _retailer_proposal_for_admin(
     anonymous share views, and once the event has a retailer."""
     if not event_id:
         return None
-    user = getattr(getattr(info.context, "request", None), "user", None)
-    if user is None or not getattr(user, "is_authenticated", False):
-        return None
-    role_slug, is_staff, is_super, email = await resolve_request_user_access(user)
-    if not _is_admin_access(role_slug, is_staff, is_super, email):
+    if not await _request_is_admin(info):
         return None
 
-    def _load() -> RetailerProposalType | None:
-        from .retailer_proposals import (
-            SOURCE_LABELS,
-            event_has_retailer,
-            pending_proposal_for_event,
+    try:
+        key = int(event_id)
+    except (TypeError, ValueError):
+        return None
+
+    loader = _get_request_dataloader(
+        info, "_spark_retailer_proposal_loader", _batch_load_retailer_proposals
+    )
+    if loader is not None:
+        return await loader.load(key)
+    return (await _batch_load_retailer_proposals([key]))[0]
+
+
+def _serialize_metric_edit(row) -> RecapMetricEditType:
+    editor = row.edited_by
+    name = None
+    if editor is not None:
+        name = (
+            f"{editor.first_name or ''} {editor.last_name or ''}".strip()
+            or editor.email
         )
+    return RecapMetricEditType(
+        id=strawberry.ID(str(row.id)),
+        batch=str(row.batch),
+        field_key=row.field_key,
+        field_label=row.field_label,
+        old_value=row.old_value,
+        new_value=row.new_value,
+        reason=row.reason,
+        edited_by_name=name,
+        edited_at=row.edited_at.isoformat(),
+    )
 
-        row = pending_proposal_for_event(event_id)
-        if row is None:
-            return None
-        from events.models import Event
 
-        event = Event.objects.select_related("request").filter(id=event_id).first()
-        if event is None or event_has_retailer(event):
-            return None
-        return RetailerProposalType(
-            id=strawberry.ID(str(row.uuid)),
-            name=row.proposed_name,
-            confidence=row.confidence,
-            source=row.source,
-            source_label=SOURCE_LABELS.get(row.source, row.source),
-            reason=row.reason,
-            is_new_retailer=row.retailer_id is None,
-        )
+async def _batch_load_metric_edits(
+    keys: list[tuple[str, int]],
+) -> list[list[RecapMetricEditType]]:
+    """Batch-load RecapMetricEdit rows by ('recap_id', pk) / ('custom_recap_id', pk)."""
+    recap_ids = sorted({pk for field_name, pk in keys if field_name == "recap_id"})
+    custom_recap_ids = sorted(
+        {pk for field_name, pk in keys if field_name == "custom_recap_id"}
+    )
+    if not recap_ids and not custom_recap_ids:
+        return [[] for _ in keys]
 
-    return await sync_to_async(_load)()
+    def _load() -> list[list[RecapMetricEditType]]:
+        grouped: dict[tuple[str, int], list[RecapMetricEditType]] = {}
+        if recap_ids:
+            for row in models.RecapMetricEdit.objects.filter(
+                recap_id__in=recap_ids
+            ).select_related("edited_by"):
+                grouped.setdefault(("recap_id", row.recap_id), []).append(
+                    _serialize_metric_edit(row)
+                )
+        if custom_recap_ids:
+            for row in models.RecapMetricEdit.objects.filter(
+                custom_recap_id__in=custom_recap_ids
+            ).select_related("edited_by"):
+                grouped.setdefault(
+                    ("custom_recap_id", row.custom_recap_id), []
+                ).append(_serialize_metric_edit(row))
+        return [list(grouped.get(k, ())) for k in keys]
+
+    return await sync_to_async(_load, thread_sensitive=True)()
+
 
 async def _metric_edits_for_admin(
     info: strawberry.Info, **recap_filter
 ) -> List[RecapMetricEditType]:
     """Staff edit history; empty for clients, BAs and anonymous share views."""
-    user = getattr(getattr(info.context, "request", None), "user", None)
-    if user is None or not getattr(user, "is_authenticated", False):
-        return []
-    role_slug, is_staff, is_super, email = await resolve_request_user_access(user)
-    if not _is_admin_access(role_slug, is_staff, is_super, email):
+    if not await _request_is_admin(info):
         return []
 
-    def _load() -> List[RecapMetricEditType]:
-        out = []
-        for row in models.RecapMetricEdit.objects.filter(**recap_filter).select_related(
-            "edited_by"
-        ):
-            editor = row.edited_by
-            name = None
-            if editor is not None:
-                name = (
-                    f"{editor.first_name or ''} {editor.last_name or ''}".strip()
-                    or editor.email
-                )
-            out.append(
-                RecapMetricEditType(
-                    id=strawberry.ID(str(row.id)),
-                    batch=str(row.batch),
-                    field_key=row.field_key,
-                    field_label=row.field_label,
-                    old_value=row.old_value,
-                    new_value=row.new_value,
-                    reason=row.reason,
-                    edited_by_name=name,
-                    edited_at=row.edited_at.isoformat(),
-                )
+    if len(recap_filter) == 1:
+        ((filter_key, filter_val),) = recap_filter.items()
+        if filter_key in ("recap_id", "custom_recap_id"):
+            if filter_val is None:
+                return []
+            try:
+                key = (filter_key, int(filter_val))
+            except (TypeError, ValueError):
+                return []
+            loader = _get_request_dataloader(
+                info, "_spark_metric_edits_loader", _batch_load_metric_edits
             )
-        return out
+            if loader is not None:
+                return await loader.load(key)
+            return (await _batch_load_metric_edits([key]))[0]
+
+    def _load() -> List[RecapMetricEditType]:
+        return [
+            _serialize_metric_edit(row)
+            for row in models.RecapMetricEdit.objects.filter(
+                **recap_filter
+            ).select_related("edited_by")
+        ]
 
     return await sync_to_async(_load, thread_sensitive=True)()
 
@@ -1652,29 +1823,76 @@ class CustomRecap(Node):
         return (res or {}).get("by") or ""
 
     @strawberry.field
-    def custom_field(self) -> List["CustomField"]:
+    async def custom_field(self) -> List["CustomField"]:
         """
         Return template fields enriched with the value submitted in this custom recap.
         Value source: CustomFieldValue table.
+
+        Reads directly from ``_prefetched_objects_cache`` when populated so
+        list queries do not issue fresh per-row manager queries, and shallow-
+        copies each ``CustomField`` before attaching per-recap values so
+        sibling recaps sharing a prefetched template never overwrite each other.
         """
-        value_by_field_id = {
-            item.custom_field_id: item for item in self.custom_field_value.all()
-        }
-        fields: list[CustomField] = []
-        for custom_field in self.custom_recap_template.custom_field.all():
-            custom_field_value = value_by_field_id.get(custom_field.id)
-            setattr(
-                custom_field,
-                "_custom_recap_value",
-                custom_field_value.value if custom_field_value else None,
+        def _enrich(values, template_fields) -> list["CustomField"]:
+            value_by_field_id = {
+                item.custom_field_id: item for item in values
+            }
+            fields: list[CustomField] = []
+            for raw_field in template_fields:
+                custom_field = (
+                    copy.copy(raw_field)
+                    if hasattr(raw_field, "_state")
+                    else raw_field
+                )
+                custom_field_value = value_by_field_id.get(custom_field.id)
+                setattr(
+                    custom_field,
+                    "_custom_recap_value",
+                    custom_field_value.value if custom_field_value else None,
+                )
+                setattr(
+                    custom_field,
+                    "_custom_field_value_id",
+                    custom_field_value.id if custom_field_value else None,
+                )
+                fields.append(custom_field)
+            return fields
+
+        cached_values = _prefetched(self, "custom_field_value")
+        state = getattr(self, "_state", None)
+        fields_cache = getattr(state, "fields_cache", None) or {}
+        template = fields_cache.get("custom_recap_template")
+        if template is None and not hasattr(self, "_state"):
+            template = getattr(self, "custom_recap_template", None)
+        cached_fields = (
+            _prefetched(template, "custom_field") if template is not None else None
+        )
+        if cached_values is not None and cached_fields is not None:
+            return _enrich(cached_values, cached_fields)
+
+        def _load_fallback() -> list["CustomField"]:
+            vals = (
+                cached_values
+                if cached_values is not None
+                else list(self.custom_field_value.all())
             )
-            setattr(
-                custom_field,
-                "_custom_field_value_id",
-                custom_field_value.id if custom_field_value else None,
+            tpl = (
+                template
+                if template is not None
+                else getattr(self, "custom_recap_template", None)
             )
-            fields.append(custom_field)
-        return fields
+            if tpl is None:
+                return []
+            tpl_fields = (
+                cached_fields
+                if cached_fields is not None
+                else _prefetched(tpl, "custom_field")
+            )
+            if tpl_fields is None:
+                tpl_fields = list(tpl.custom_field.all())
+            return _enrich(vals, tpl_fields)
+
+        return await sync_to_async(_load_fallback, thread_sensitive=True)()
 
     @strawberry.field
     async def metric_edits(self, info: strawberry.Info) -> List[RecapMetricEditType]:

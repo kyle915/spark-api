@@ -534,7 +534,8 @@ class Command(BaseCommand):
                 cur = str(row[2]).strip() if len(row) > 2 else ""
                 m = _END_ROW_RE.search(cur)
                 if m:
-                    end_row = int(m.group(1)); break
+                    end_row = int(m.group(1))
+                    break
             month_cols = _month_cols_for(rows[0] if rows else [])
             skipped_cols = [c for c in MONTH_COLS if c not in month_cols]
             if skipped_cols:
@@ -594,7 +595,8 @@ class Command(BaseCommand):
             donor = None
             for dtab, dmap in annual_donors.items():
                 if dtab != tab and label in dmap:
-                    donor = (dtab, dmap[label]); break
+                    donor = (dtab, dmap[label])
+                    break
             if donor is None:
                 self.stdout.write(self.style.ERROR(
                     f"[{tab}] C{r} ({label}) is a hardcode {was!r} — no donor "

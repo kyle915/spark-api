@@ -1876,7 +1876,7 @@ def cancel_from_sheet_row(payload: SheetRowPayload) -> ActionResult:
         action="cancel",
         status=STATUS_CANCELLED,
         message=(
-            f"Cancelled"
+            "Cancelled"
             + (f" and emailed {payload.ba_email}" if emailed else f" ({email_note})")
         ),
         confirmation_uuid=uuid_str,

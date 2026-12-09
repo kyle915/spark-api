@@ -127,7 +127,7 @@ class Command(BaseCommand):
             f"TENANT : "
             + (f"[{tenant.id}] {tenant.name!r}" if tenant else "(all — admin)")
             + "\n"
-            f"EXISTS : "
+            "EXISTS : "
             + (
                 f"yes — id={existing.id}, active={existing.is_active}, "
                 f"role_id={existing.role_id} (role NOT overwritten)"

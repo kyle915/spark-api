@@ -118,7 +118,7 @@ class Command(BaseCommand):
             else "all time"
         )
         self.stdout.write(f"  window:  {span}  (scoped by EVENT date)")
-        self.stdout.write(f"  grain:   one row per RECAP")
+        self.stdout.write("  grain:   one row per RECAP")
         self.stdout.write(
             f"  rows:    {meta['row_count']}  "
             f"(of {diag['recaps_total_for_tenant']} recaps for this tenant)"
@@ -221,7 +221,7 @@ class Command(BaseCommand):
         if diag["duplicate_field_names_collapsed"]:
             self.stdout.write(
                 self.style.WARNING(
-                    f"\n  collapsed duplicate field names across templates: "
+                    "\n  collapsed duplicate field names across templates: "
                     + ", ".join(diag["duplicate_field_names_collapsed"][:10])
                 )
             )

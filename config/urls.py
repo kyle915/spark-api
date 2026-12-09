@@ -135,6 +135,8 @@ urlpatterns = [
     # background. Fails closed (403) when the secret is unset. See
     # `tasks/views.py`.
     path("api/tasks/", include("tasks.urls")),
+    # Resend bounce/complaint webhook (Svix HMAC-SHA256 verified, fails closed).
+    path("api/webhooks/", include("utils.resend_urls")),
     # Retail-schedule Sheet → Event Confirmation / cancel (Apps Script).
     # X-Cron-Secret gated; sheet id allowlisted (Torch, Liquid Death,
     # Famus / Alcohol Armor / Wook / Pivot, and Long Drink on EVENT CALENDAR).

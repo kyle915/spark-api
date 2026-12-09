@@ -957,7 +957,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                                 price=sale.price,
                             )
                         except (TypeError, ValueError, GraphQLError):
-                            raise GraphQLError(f"Invalid product or type of good ID")
+                            raise GraphQLError("Invalid product or type of good ID")
 
                 if self.input.consumer_feedback:
                     models.ConsumerFeedback.objects.create(

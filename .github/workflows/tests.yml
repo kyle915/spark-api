@@ -42,8 +42,8 @@ jobs:
           enable-cache: true
       - name: Install dependencies
         run: uv sync --locked
-      - name: Ruff critical checks (undefined names, shadowed defs, duplicate keys)
-        run: uv run ruff check --select F601,F811,F821
+      - name: Ruff critical checks (bugs, syntax, shadowed imports, undefined names)
+        run: uv run ruff check --select E7,E9,F402,F403,F541,F601,F63,F7,F811,F82,B006,B011,B015,B018 .
       - name: Check for missing Django migrations
         run: uv run python manage.py makemigrations --check --dry-run
       - name: Check GraphQL schema drift (schema_clients.graphql)
