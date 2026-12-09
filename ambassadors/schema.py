@@ -2,6 +2,10 @@ import strawberry
 
 from ambassadors import queries, mutations, walkup, admin_attendance
 from ambassadors.staffing import StaffingQueries, StaffingSuggestionQueries
+from documents.readiness_schema import (
+    TalentReadinessMutations,
+    TalentReadinessQueries,
+)
 
 
 @strawberry.type
@@ -25,6 +29,7 @@ class AmbassadorQuerySpark(
     # shift-extension requests with inline approve/decline.
     queries.NotificationQueries,
     queries.ShiftExtensionAdminQueries,
+    TalentReadinessQueries,
 ):
     pass
 
@@ -53,6 +58,7 @@ class AmbassadorQueryClient(
     # per-user push log + pending shift-extension requests.
     queries.NotificationQueries,
     queries.ShiftExtensionAdminQueries,
+    TalentReadinessQueries,
 ):
     pass
 
@@ -111,6 +117,7 @@ class AmbassadorMutationsClient(
     # notifications read + resolve (approve/decline) a shift-extension request.
     mutations.NotificationMutations,
     mutations.ShiftExtensionAdminMutations,
+    TalentReadinessMutations,
 ):
     pass
 

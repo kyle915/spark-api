@@ -24,6 +24,7 @@ from events.event_confirmation_schema import (
     EventConfirmationQueries,
 )
 from events.staffing_board import StaffingBoardQueries
+from events.calendar_staffing import CalendarStaffingQueries
 from events.account_list import AccountListMutations, AccountListQueries
 from events.account_map_intel import AccountMapIntelMutations, AccountMapIntelQueries
 from events.staffing_search import StaffingSearchQueries
@@ -59,6 +60,7 @@ class EventQueryAmbassadors(
 class EventQueryClient(
     queries.EventQueries,
     StaffingBoardQueries,
+    CalendarStaffingQueries,
     StaffingSearchQueries,
     LiveBoardQueries,
     # Uploaded account lists (Account Map): staff, or a brand's own users.

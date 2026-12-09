@@ -1047,6 +1047,16 @@ type AmbassadorRatingType implements Node {
   raterName: String!
 }
 
+type AmbassadorReadinessType {
+  ambassadorId: ID!
+  ambassadorNumericId: Int!
+  isComplianceReady: Boolean!
+  missingIca: Boolean!
+  missingWingspan: Boolean!
+  missingBrandCert: Boolean!
+  readinessMissing: [String!]!
+}
+
 input AmbassadorReviewFiltersInput {
   ambassadorId: ID = null
   clientId: ID = null
@@ -2309,6 +2319,13 @@ type BulkMarkReceiptsPaidResponse {
   totalAmount: Float!
 }
 
+type BulkReadinessNudgeResponse {
+  success: Boolean!
+  message: String!
+  sentCount: Int!
+  skippedCount: Int!
+}
+
 type BulkRecapsResponse {
   success: Boolean!
   message: String!
@@ -2445,12 +2462,74 @@ type BuyerPitchDeckSummary {
   lastInquiryAt: String
 }
 
+type CalendarBaWeekRow {
+  ambassadorId: ID!
+  ambassadorUuid: String!
+  name: String!
+  phone: String
+  hourlyRate: Float!
+  totalHours: Float!
+  estimatedPay: Float!
+  isComplianceReady: Boolean!
+  readinessMissing: [String!]!
+  shifts: [CalendarStaffingShift!]!
+}
+
+type CalendarCoverRequest {
+  eventId: ID!
+  eventUuid: String!
+  eventName: String!
+  brandName: String!
+  date: String!
+  startTime: String
+  reason: String!
+  hourlyRate: Float!
+  isUrgent: Boolean!
+}
+
+type CalendarDayLaborTotal {
+  date: String!
+  shiftCount: Int!
+  openCount: Int!
+  totalHours: Float!
+  estimatedPay: Float!
+}
+
 type CalendarFeedInfo {
   icsUrl: String!
   webcalUrl: String!
   googleCalendarUrl: String!
   scope: String!
   tokenVersion: Int!
+}
+
+type CalendarStaffingShift {
+  eventId: ID!
+  eventUuid: String!
+  eventName: String!
+  brandName: String!
+  store: String
+  date: String!
+  startTime: String
+  endTime: String
+  startLocal: String
+  endLocal: String
+  hours: Float!
+  estimatedPay: Float!
+  status: String!
+  neededCount: Int!
+  assignedCount: Int!
+  isLiveNow: Boolean!
+}
+
+type CalendarStaffingWeekPayload {
+  startDate: String!
+  endDate: String!
+  openShifts: [CalendarStaffingShift!]!
+  baRows: [CalendarBaWeekRow!]!
+  dailyTotals: [CalendarDayLaborTotal!]!
+  activeShiftsNow: [CalendarStaffingShift!]!
+  openCoverRequests: [CalendarCoverRequest!]!
 }
 
 type CalloutLink {
@@ -8504,6 +8583,7 @@ type Mutation {
   dismissNotifications(uuids: [ID!] = null): Int!
   setPushPreferences(shiftOffers: Boolean = null, reminders: Boolean = null, chat: Boolean = null, pay: Boolean = null, gigs: Boolean = null): PushPreferences!
   resolveShiftExtension(input: ResolveShiftExtensionInput!): RequestExtensionResponse!
+  sendBulkReadinessNudge(ambassadorIds: [ID!]!, tenantId: ID = null): BulkReadinessNudgeResponse!
   generateInsights(tenantId: ID = null, fromDate: String = null, toDate: String = null, enqueue: Boolean! = false): GenerateInsightsPayload!
   setGoals(input: SetGoalsInput!): Goal!
   enqueueCreateGoalsForTenant(tenantId: ID!, year: Int!): EnqueueCreateGoalsForTenantPayload!
@@ -9959,6 +10039,7 @@ type Query {
   eventAttendance(eventUuid: ID!): [EventAttendanceRow!]!
   recentLocationPings(withinMinutes: Int! = 30, tenantId: ID = null): [LocationPingType!]!
   staffingBoard(startDate: String!, endDate: String!, tenantId: ID = null): [StaffingBoardShift!]!
+  calendarStaffingWeek(startDate: String!, endDate: String!, tenantId: ID = null): CalendarStaffingWeekPayload!
   staffingSearch(question: String = null, filter: StaffingSearchFilterInput = null): StaffingSearchResult
   clientLiveToken(tenantId: ID!): String!
   sheetShifts(date: String = null, tenantId: ID = null): [SheetShiftRow!]!
@@ -10210,6 +10291,7 @@ type Query {
   myUnreadNotificationCount: Int!
   myPushPreferences: PushPreferences!
   pendingShiftExtensions(limit: Int! = 50): [PendingExtensionItem!]!
+  ambassadorsReadiness(ambassadorIds: [ID!]!, tenantId: ID = null): [AmbassadorReadinessType!]!
   googleCalendarConnectionStatus: GoogleCalendarConnectionStatus!
   tenantThemePublic(requestUrlName: String!, colorScheme: ColorSchemeEnum! = DARK): TenantThemeType
   tenantTheme(tenantId: ID!, colorScheme: ColorSchemeEnum! = DARK): TenantThemeType
@@ -15816,12 +15898,12 @@ type UserType {
   dateJoined: DateTime!
   status: UserStatusType!
   lastName: String
+  id: ID!
+  firstName: String
+  email: String!
 
   """Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only."""
   username: String!
-  email: String!
-  id: ID!
-  firstName: String
   archived: Boolean!
   verified: Boolean!
 }

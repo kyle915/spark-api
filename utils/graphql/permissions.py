@@ -1,6 +1,5 @@
 import logging
 
-import strawberry
 from strawberry.permission import BasePermission
 from asgiref.sync import sync_to_async
 
@@ -329,3 +328,19 @@ class IsSparkAdminAccess(BasePermission):
             user, request=request
         )
         return _is_admin_access(role_slug, is_staff, is_super, email)
+
+
+async def require_ignite_admin(info):
+    """Explicit Ignite-admin guard for resolvers (raises PermissionDenied)."""
+    from django.core.exceptions import PermissionDenied
+
+    request = getattr(getattr(info, "context", None), "request", None)
+    user = getattr(request, "user", None)
+    if not user or not getattr(user, "is_authenticated", False):
+        raise PermissionDenied("Only Ignite admins have access to this.")
+    role_slug, is_staff, is_super, email = await resolve_request_user_access(
+        user, request=request
+    )
+    if not _is_admin_access(role_slug, is_staff, is_super, email):
+        raise PermissionDenied("Only Ignite admins have access to this.")
+    return user

@@ -570,11 +570,22 @@ class MobileGuardrails(GuardrailsExtension):
     schema_label = "mobile"
 
 
+def _make_max_tokens_limiter() -> MaxTokensLimiter:
+    return MaxTokensLimiter(max_token_count=policy.limits().max_tokens)
+
+
+def _make_query_depth_limiter() -> QueryDepthLimiter:
+    return QueryDepthLimiter(max_depth=policy.limits().max_depth)
+
+
+def _make_max_aliases_limiter() -> MaxAliasesLimiter:
+    return MaxAliasesLimiter(max_alias_count=policy.limits().max_aliases)
+
+
 def guardrail_extensions(extension_cls=ClientsGuardrails) -> list:
-    lim = policy.limits()
     return [
-        MaxTokensLimiter(max_token_count=lim.max_tokens),
-        QueryDepthLimiter(max_depth=lim.max_depth),
-        MaxAliasesLimiter(max_alias_count=lim.max_aliases),
+        _make_max_tokens_limiter,
+        _make_query_depth_limiter,
+        _make_max_aliases_limiter,
         extension_cls,
     ]

@@ -1,6 +1,13 @@
+from enum import Enum
+from typing import Any, NewType
+
 import strawberry
 from utils.graphql.inputs import SparkGraphQLInput
-from enum import Enum
+
+# Mapped in ``MonitoredJwtSchema`` via ``StrawberryConfig.scalar_map`` to the
+# ``dict`` GraphQL scalar (preserving the exact ``cssVariables: dict`` SDL
+# without using the deprecated ``strawberry.scalar(dict)`` inline syntax).
+CssVariablesDict = NewType("CssVariablesDict", dict[str, Any])
 
 
 @strawberry.enum
@@ -34,7 +41,7 @@ class CreateOrUpdateTenantThemeInput(SparkGraphQLInput):
     color_scheme: ColorSchemeEnum
     name: str | None = None
     # Arbitrary JSON-like mapping of CSS variable names to values
-    css_variables: strawberry.scalar(dict) | None = None
+    css_variables: CssVariablesDict | None = None
 
 
 @strawberry.input

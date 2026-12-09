@@ -16,17 +16,23 @@ them:
 
 from __future__ import annotations
 
+from dataclasses import replace
 import logging
 
 from graphql import GraphQLError
 from gqlauth.core.middlewares import JwtSchema
+import strawberry
 from strawberry.extensions import SchemaExtension
+from strawberry.schema.config import StrawberryConfig
 from strawberry.types.graphql import OperationType
 
+from tenants.inputs import CssVariablesDict
 from utils.sidebar_counts_cache import invalidate_sidebar_counts
 
 logger = logging.getLogger("spark.graphql")
 _expected_logger = logging.getLogger("spark.graphql.expected")
+
+_CSS_VARIABLES_DICT_SCALAR = strawberry.scalar(name="dict")
 
 
 class _InvalidateSidebarCountsOnMutation(SchemaExtension):
@@ -46,6 +52,12 @@ class MonitoredJwtSchema(JwtSchema):
         if _InvalidateSidebarCountsOnMutation not in exts:
             exts.append(_InvalidateSidebarCountsOnMutation)
         kwargs["extensions"] = exts
+        base_config = kwargs.get("config") or StrawberryConfig()
+        merged_scalar_map = {
+            CssVariablesDict: _CSS_VARIABLES_DICT_SCALAR,
+            **(base_config.scalar_map or {}),
+        }
+        kwargs["config"] = replace(base_config, scalar_map=merged_scalar_map)
         super().__init__(*args, **kwargs)
 
     def process_errors(self, errors, execution_context=None) -> None:

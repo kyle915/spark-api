@@ -1224,8 +1224,8 @@ class TestAllFourGraphQLSchemasGuardrailsDB(_DBBase):
         }
         labels = {}
         for name, (schema, _path) in _all_schemas().items():
-            exts = list(getattr(schema, "extensions", []) or [])
-            ext_types = [e if isinstance(e, type) else type(e) for e in exts]
+            exts = list(schema.get_extensions())
+            ext_types = [type(e) for e in exts]
             for required_cls in (MaxTokensLimiter, QueryDepthLimiter, MaxAliasesLimiter):
                 assert required_cls in ext_types, f"{required_cls.__name__} missing on {name} schema"
 
