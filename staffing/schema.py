@@ -442,6 +442,8 @@ class SmartBaMatch:
     has_travel_warning: bool = False
     travel_buffer_minutes: int | None = None
     conflict_summary: str | None = None
+    is_compliance_ready: bool = True
+    readiness_missing: List[str] = strawberry.field(default_factory=list)
     reasons: List[str] = strawberry.field(default_factory=list)
     summary_reason: str = ""
 
@@ -598,6 +600,8 @@ def _match_type(row: dict) -> SmartBaMatch:
         has_travel_warning=bool(row.get("has_travel_warning")),
         travel_buffer_minutes=row.get("travel_buffer_minutes"),
         conflict_summary=row.get("conflict_summary"),
+        is_compliance_ready=bool(row.get("is_compliance_ready", True)),
+        readiness_missing=list(row.get("readiness_missing") or []),
         reasons=list(row.get("reasons") or []),
         summary_reason=str(row.get("summary_reason") or ""),
     )

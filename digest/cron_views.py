@@ -570,9 +570,23 @@ class SendDocumentExpiryRemindersView(View):
             return JsonResponse(
                 {"ok": False, "error": "days must be an integer"}, status=400
             )
+        raw_readiness = (
+            request.GET.get("readiness_hours") or request.POST.get("readiness_hours")
+        )
+        readiness_hours = None
+        if raw_readiness not in (None, ""):
+            try:
+                readiness_hours = int(raw_readiness)
+            except ValueError:
+                return JsonResponse(
+                    {"ok": False, "error": "readiness_hours must be an integer"},
+                    status=400,
+                )
         dry_run = _bool("dry_run", default=False)
 
         cmd_args: list[str] = ["--days", str(days)]
+        if readiness_hours is not None:
+            cmd_args.extend(["--readiness-hours", str(readiness_hours)])
         if dry_run:
             cmd_args.append("--dry-run")
 

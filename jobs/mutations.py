@@ -3002,7 +3002,7 @@ class BriefingTemplateMutations:
 
     @relay.mutation(permission_classes=[_StrictIsAuth])
     async def create_briefing_template(
-        self, info, input: inputs.CreateBriefingTemplateInput,
+        self, info: strawberry.Info, input: inputs.CreateBriefingTemplateInput,
     ) -> types.BriefingTemplateResponse:
         # Tenant-scoped: a client always creates under their OWN tenant (any
         # supplied tenantId is ignored); an admin may target the requested
@@ -3048,7 +3048,7 @@ class BriefingTemplateMutations:
 
     @relay.mutation(permission_classes=[_StrictIsAuth])
     async def save_job_briefing_as_template(
-        self, info, input: inputs.SaveJobBriefingAsTemplateInput,
+        self, info: strawberry.Info, input: inputs.SaveJobBriefingAsTemplateInput,
     ) -> types.BriefingTemplateResponse:
         """Snapshot a Job's current briefing (title + body + attachments) into
         a new reusable BriefingTemplate under the JOB's tenant.
@@ -3112,7 +3112,7 @@ class BriefingTemplateMutations:
 
     @relay.mutation(permission_classes=[_StrictIsAuth])
     async def update_briefing_template(
-        self, info, input: inputs.UpdateBriefingTemplateInput,
+        self, info: strawberry.Info, input: inputs.UpdateBriefingTemplateInput,
     ) -> types.BriefingTemplateResponse:
         # Tenant gate: a client may only edit their OWN tenant's templates; a
         # template in another tenant is surfaced as "not found" (no
@@ -3165,7 +3165,7 @@ class BriefingTemplateMutations:
 
     @relay.mutation(permission_classes=[_StrictIsAuth])
     async def archive_briefing_template(
-        self, info, input: inputs.ArchiveBriefingTemplateInput,
+        self, info: strawberry.Info, input: inputs.ArchiveBriefingTemplateInput,
     ) -> types.BriefingTemplateResponse:
         # Tenant gate: a client may only archive their OWN tenant's templates;
         # a template in another tenant is surfaced as "not found". Admins ->
@@ -3205,7 +3205,7 @@ class GigTemplateMutations:
 
     @relay.mutation(permission_classes=[_StrictIsAuth])
     async def create_gig_template(
-        self, info, input: inputs.CreateGigTemplateInput,
+        self, info: strawberry.Info, input: inputs.CreateGigTemplateInput,
     ) -> types.GigTemplateResponse:
         # Tenant-scoped: a client always creates under their OWN tenant (any
         # supplied tenantId is ignored); an admin may target the requested
@@ -3245,7 +3245,7 @@ class GigTemplateMutations:
 
     @relay.mutation(permission_classes=[_StrictIsAuth])
     async def save_job_post_as_gig_template(
-        self, info, input: inputs.SaveJobPostAsGigTemplateInput,
+        self, info: strawberry.Info, input: inputs.SaveJobPostAsGigTemplateInput,
     ) -> types.GigTemplateResponse:
         """Snapshot a Job's current post settings (hourly_rate, total_hours,
         uniform_notes, default_open_to_all = not favorites_only) into a new
@@ -3299,7 +3299,7 @@ class GigTemplateMutations:
 
     @relay.mutation(permission_classes=[_StrictIsAuth])
     async def update_gig_template(
-        self, info, input: inputs.UpdateGigTemplateInput,
+        self, info: strawberry.Info, input: inputs.UpdateGigTemplateInput,
     ) -> types.GigTemplateResponse:
         # Tenant gate: a client may only edit their OWN tenant's templates; a
         # template in another tenant is surfaced as "not found" (no
@@ -3345,7 +3345,7 @@ class GigTemplateMutations:
 
     @relay.mutation(permission_classes=[_StrictIsAuth])
     async def archive_gig_template(
-        self, info, input: inputs.ArchiveGigTemplateInput,
+        self, info: strawberry.Info, input: inputs.ArchiveGigTemplateInput,
     ) -> types.GigTemplateResponse:
         # Tenant gate: a client may only archive their OWN tenant's templates;
         # a template in another tenant is surfaced as "not found". Admins ->
@@ -3385,7 +3385,7 @@ class JobBriefingMutations:
 
     @relay.mutation(permission_classes=[_StrictIsAuth])
     async def set_job_briefing(
-        self, info, input: inputs.SetJobBriefingInput,
+        self, info: strawberry.Info, input: inputs.SetJobBriefingInput,
     ) -> types.JobBriefingResponse:
         # Tenant gate: a client may only brief their OWN tenant's jobs; a job
         # in another tenant is surfaced as "not found" (no cross-tenant
@@ -3448,7 +3448,7 @@ class JobBriefingMutations:
 
     @relay.mutation(permission_classes=[_StrictIsAuth])
     async def apply_briefing_template(
-        self, info, input: inputs.ApplyBriefingTemplateInput,
+        self, info: strawberry.Info, input: inputs.ApplyBriefingTemplateInput,
     ) -> types.JobBriefingResponse:
         # Tenant gate: a client may only apply their OWN tenant's template to
         # their OWN tenant's job. Either resource living in another tenant is

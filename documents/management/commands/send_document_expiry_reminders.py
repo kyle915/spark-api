@@ -1,5 +1,5 @@
 """
-Daily multi-channel compliance & brand-certification expiry watchdog for ambassadors.
+Daily multi-channel compliance, brand-certification & pre-shift readiness watchdog.
 
 1. Flips active `AmbassadorDocument` rows past `expires_on` to `status=expired`.
 2. Finds every active `AmbassadorDocument` expiring within N days (default 14)
@@ -8,46 +8,94 @@ Daily multi-channel compliance & brand-certification expiry watchdog for ambassa
 3. Finds every active `BrandCertification` expiring within N days OR needing
    re-certification (`quiz_version < hub.quiz_version` for an upcoming booked shift)
    and emails/SMSes the BA with their direct `/training/<code>` renewal link.
+4. Scans approved `AmbassadorEvent` rows for upcoming non-cancelled events
+   starting within `--readiness-hours` (default 72, `0` to skip), runs batched
+   `compute_ba_shift_readiness` per tenant, deduplicates per `(ambassador_id, event_id)`
+   via `AuditLogEntry(kind="readiness_nudge")` + cache, and sends one concise
+   Email + Quo SMS listing exact missing items and the link to complete onboarding.
 
 Zero DB migrations. Best-effort per recipient so one bad contact never aborts the run.
 """
 
 from __future__ import annotations
 
+import html as html_lib
 import logging
 from datetime import timedelta
+from urllib.parse import urlparse
 
+from django.conf import settings
+from django.core.cache import cache
 from django.core.management.base import BaseCommand
+from django.db.models import Q
 from django.utils import timezone
 
 logger = logging.getLogger(__name__)
 
 
-def _send_expiry_email(to_email: str, subject: str, body: str) -> bool:
+def _ba_onboarding_url() -> str:
+    """Public HTTPS BA onboarding / profile URL (never mints localhost in prod emails)."""
+    for setting_name in ("AMBASSADOR_FRONTEND_URL", "PUBLIC_CHECKIN_BASE_URL", "CLIENT_FRONTEND_URL"):
+        raw = str(getattr(settings, setting_name, "") or "").strip().rstrip("/")
+        if not raw.startswith("https://"):
+            continue
+        host = (urlparse(raw).hostname or "").strip().lower()
+        if host and host not in ("localhost", "127.0.0.1") and not host.endswith((".local", ".internal")):
+            return f"{raw}/onboarding"
+    return "https://client.igniteproductions.co/onboarding"
+
+
+def _plain_to_html(body: str) -> str:
+    paragraphs = [p.strip() for p in (body or "").split("\n\n") if p.strip()]
+    if not paragraphs:
+        return "<p></p>"
+    return "".join(
+        f"<p>{html_lib.escape(p).replace(chr(10), '<br/>')}</p>" for p in paragraphs
+    )
+
+
+def _send_expiry_email(
+    to_email: str,
+    subject: str,
+    body: str,
+    *,
+    context: str = "document_expiry",
+) -> bool:
+    from utils.email_suppression import is_email_suppressed
     from utils.mailer import Envelope, Mailer, is_placeholder_recipient_email
     from utils.outbound import block_if_suppressed
 
     clean = (to_email or "").strip()
     if not clean or is_placeholder_recipient_email(clean):
         return False
-    if block_if_suppressed("email", clean, context="document_expiry"):
+    if is_email_suppressed(clean):
         return False
-    try:
-        Mailer().send_now(
-            Envelope(
+    if block_if_suppressed("email", f"{context}:{clean}"):
+        return False
+
+    class _ComplianceNoticeMailer(Mailer):
+        def envelope(self) -> Envelope:
+            return Envelope(
                 to_emails=[clean],
-                subject=subject,
-                text_body=body,
-                template="documents.expiry_reminder",
+                subject=subject[:240],
+                html=_plain_to_html(body),
             )
-        )
-        return True
+
+    try:
+        res = _ComplianceNoticeMailer().send_now()
+        return res is not False and res is not None
     except Exception:  # noqa: BLE001
-        logger.warning("document expiry email failed to=%s", clean, exc_info=True)
+        logger.warning("%s email failed to=%s", context, clean, exc_info=True)
         return False
 
 
-def _send_expiry_sms(phone: str, body: str, *, ambassador=None) -> bool:
+def _send_expiry_sms(
+    phone: str,
+    body: str,
+    *,
+    ambassador=None,
+    context: str = "document_expiry",
+) -> bool:
     from ambassadors.shift_sms import (
         normalize_us_phone,
         quo_says_opted_out,
@@ -63,7 +111,7 @@ def _send_expiry_sms(phone: str, body: str, *, ambassador=None) -> bool:
     e164 = normalize_us_phone(phone or "")
     if not e164:
         return False
-    if block_if_suppressed("sms", e164, context="document_expiry"):
+    if block_if_suppressed("sms", f"{context}:{e164}"):
         return False
     try:
         res = send_quo_sms(e164, body)
@@ -73,14 +121,15 @@ def _send_expiry_sms(phone: str, body: str, *, ambassador=None) -> bool:
                 ambassador.save(update_fields=["sms_opt_out"])
         return bool(res.ok)
     except Exception:  # noqa: BLE001
-        logger.warning("document expiry sms failed to=%s", e164, exc_info=True)
+        logger.warning("%s sms failed to=%s", context, e164, exc_info=True)
         return False
 
 
 class Command(BaseCommand):
     help = (
         "Notify BAs (Push + Email + SMS) about compliance documents and brand "
-        "certifications expiring within N days. Best-effort; run once daily."
+        "certifications expiring within N days, plus pre-shift missing readiness "
+        "nudges for upcoming shifts. Best-effort; run once daily."
     )
 
     def add_arguments(self, parser):
@@ -89,6 +138,15 @@ class Command(BaseCommand):
             type=int,
             default=14,
             help="Look-ahead window in days (default 14).",
+        )
+        parser.add_argument(
+            "--readiness-hours",
+            type=int,
+            default=72,
+            help=(
+                "Look-ahead window in hours for pre-shift missing W-9 / ICA / "
+                "cert readiness nudges (default 72; 0 to skip)."
+            ),
         )
         parser.add_argument(
             "--dry-run",
@@ -104,8 +162,10 @@ class Command(BaseCommand):
         from documents import models as dm
 
         days = max(1, int(opts["days"]))
+        readiness_hours = max(0, int(opts.get("readiness_hours", 72)))
         dry = bool(opts["dry_run"])
-        today = timezone.now().date()
+        now = timezone.now()
+        today = now.date()
         horizon = today + timedelta(days=days)
 
         # 1) Mark already-expired active docs as expired (housekeeping).
@@ -180,178 +240,404 @@ class Command(BaseCommand):
                         stale_certs.append(c)
                         seen_cert_ids.add(c.id)
 
-        if not expiring_docs and not expiring_certs and not stale_certs:
-            self.stdout.write(
-                f"No documents or certifications expiring in the next {days}d. "
-                f"(marked {expired_count} expired)"
+        doc_sent = 0
+        cert_sent = 0
+        if expiring_docs or expiring_certs or stale_certs:
+            device_user_ids = set(
+                PushDevice.objects.filter(is_active=True).values_list("user_id", flat=True)
             )
-            return
 
-        device_user_ids = set(
-            PushDevice.objects.filter(is_active=True).values_list("user_id", flat=True)
+            # Group expiring compliance docs by ambassador id so web/walk-up BAs
+            # without mobile push devices still receive Email + SMS reminders.
+            by_amb: dict[int, tuple[object, list]] = {}
+            for doc in expiring_docs:
+                amb = getattr(doc, "ambassador", None)
+                if amb is None:
+                    continue
+                bucket = by_amb.get(amb.id)
+                if bucket is None:
+                    by_amb[amb.id] = (amb, [doc])
+                else:
+                    bucket[1].append(doc)
+
+            for amb_id, (amb, docs) in by_amb.items():
+                try:
+                    title, body = self._compose(docs, today)
+                    user = getattr(amb, "user", None)
+                    uid = getattr(user, "id", None) if user is not None else None
+                    email = (getattr(user, "email", "") or "").strip()
+                    phone = (getattr(amb, "phone", "") or "").strip()
+                    ba_name = (
+                        f"{getattr(user, 'first_name', '') or ''} {getattr(user, 'last_name', '') or ''}"
+                    ).strip() or "there"
+
+                    if dry:
+                        self.stdout.write(
+                            f"[dry-run] doc amb={amb_id} user={uid} docs={len(docs)} :: {body}"
+                        )
+                        doc_sent += 1
+                        continue
+
+                    delivered = False
+                    if uid and uid in device_user_ids:
+                        try:
+                            _send_push_to_user_sync(
+                                uid,
+                                title=title,
+                                body=body,
+                                data={
+                                    "screen": "profile",
+                                    "type": "document_expiry",
+                                    "count": len(docs),
+                                },
+                            )
+                            delivered = True
+                        except Exception:  # noqa: BLE001
+                            logger.warning(
+                                "document expiry push failed user=%s", uid, exc_info=True
+                            )
+
+                    if _send_expiry_email(
+                        email,
+                        f"[Spark] {title}",
+                        (
+                            f"Hi {ba_name},\n\n"
+                            f"{body}\n\n"
+                            "Please upload your renewed credential in Spark before your next shift "
+                            "so your eligibility stays active.\n"
+                        ),
+                    ):
+                        delivered = True
+
+                    if _send_expiry_sms(
+                        phone,
+                        f"Spark Compliance Reminder: {body}",
+                        ambassador=amb,
+                    ):
+                        delivered = True
+
+                    if delivered:
+                        doc_sent += 1
+                except Exception:  # noqa: BLE001
+                    logger.warning(
+                        "document expiry notify failed amb=%s", amb_id, exc_info=True
+                    )
+
+            # Notify BAs for expiring or outdated BrandCertifications with direct /training/<code> link.
+            for cert in expiring_certs + stale_certs:
+                try:
+                    amb = getattr(cert, "ambassador", None)
+                    user = getattr(amb, "user", None) if amb is not None else None
+                    uid = getattr(user, "id", None) if user is not None else None
+                    email = (
+                        (getattr(user, "email", "") if user else "") or cert.ba_email or ""
+                    ).strip()
+                    phone = ((getattr(amb, "phone", "") if amb else "") or cert.ba_phone or "").strip()
+                    ba_name = (
+                        (
+                            f"{getattr(user, 'first_name', '') or ''} {getattr(user, 'last_name', '') or ''}"
+                        ).strip()
+                        if user
+                        else ""
+                    ) or (cert.ba_name or "there")
+                    brand_name = getattr(getattr(cert, "tenant", None), "name", "Spark Brand")
+                    hub = getattr(cert, "hub", None) or active_hubs.get(cert.tenant_id)
+                    train_url = (
+                        public_training_url_for_code(hub.code)
+                        if hub is not None and getattr(hub, "code", "")
+                        else ""
+                    )
+                    is_stale = cert in stale_certs
+                    if is_stale:
+                        msg = (
+                            f"{brand_name} updated its Brand Readiness quiz. "
+                            f"Take the quick refresher before your upcoming shift"
+                            f"{f': {train_url}' if train_url else '.'}"
+                        )
+                        subj = f"[Spark] {brand_name} readiness refresher needed"
+                    else:
+                        dleft = (cert.expires_at.date() - today).days if cert.expires_at else 0
+                        when = (
+                            "today"
+                            if dleft <= 0
+                            else f"in {dleft} day{'s' if dleft != 1 else ''}"
+                        )
+                        msg = (
+                            f"Your {brand_name} certification expires {when}. "
+                            f"Complete the quick renewal check here"
+                            f"{f': {train_url}' if train_url else '.'}"
+                        )
+                        subj = f"[Spark] Your {brand_name} certification expires {when}"
+
+                    if dry:
+                        self.stdout.write(
+                            f"[dry-run] cert id={cert.id} brand={brand_name} :: {msg}"
+                        )
+                        cert_sent += 1
+                        continue
+
+                    delivered = False
+                    if uid and uid in device_user_ids:
+                        try:
+                            _send_push_to_user_sync(
+                                uid,
+                                title=f"{brand_name} certification",
+                                body=msg,
+                                data={"screen": "profile", "type": "brand_cert_expiry"},
+                            )
+                            delivered = True
+                        except Exception:  # noqa: BLE001
+                            logger.warning(
+                                "brand cert expiry push failed user=%s", uid, exc_info=True
+                            )
+                    if _send_expiry_email(email, subj, f"Hi {ba_name},\n\n{msg}\n"):
+                        delivered = True
+                    if _send_expiry_sms(phone, f"Spark: {msg}", ambassador=amb):
+                        delivered = True
+                    if delivered:
+                        cert_sent += 1
+                except Exception:  # noqa: BLE001
+                    logger.warning(
+                        "brand cert expiry notify failed cert=%s", cert.id, exc_info=True
+                    )
+
+        # 4) Pre-shift missing W-9 / ICA / brand cert readiness nudges (deduped per shift).
+        readiness_sent = self._send_readiness_nudges(
+            readiness_hours=readiness_hours,
+            dry=dry,
+            now=now,
         )
 
-        # Group expiring compliance docs by ambassador id so web/walk-up BAs
-        # without mobile push devices still receive Email + SMS reminders.
-        by_amb: dict[int, tuple[object, list]] = {}
-        for doc in expiring_docs:
-            amb = getattr(doc, "ambassador", None)
-            if amb is None:
-                continue
-            bucket = by_amb.get(amb.id)
-            if bucket is None:
-                by_amb[amb.id] = (amb, [doc])
-            else:
-                bucket[1].append(doc)
+        self.stdout.write(
+            f"document expiry: notified {doc_sent} BA(s) for compliance docs, "
+            f"{cert_sent} BA(s) for brand certifications within {days}d, and "
+            f"{readiness_sent} BA shift readiness nudge(s) within {readiness_hours}h; "
+            f"marked {expired_count} expired."
+        )
 
-        doc_sent = 0
-        for amb_id, (amb, docs) in by_amb.items():
-            try:
-                title, body = self._compose(docs, today)
+    def _send_readiness_nudges(
+        self,
+        *,
+        readiness_hours: int,
+        dry: bool,
+        now,
+    ) -> int:
+        if readiness_hours <= 0:
+            return 0
+
+        from academy.models import TrainingHub
+        from academy.readiness import public_training_url_for_code
+        from ambassadors.models import AmbassadorEvent
+        from documents.readiness import (
+            READINESS_NUDGE_KIND,
+            compute_ba_shift_readiness,
+            readiness_nudge_cache_key,
+            readiness_nudge_operation,
+        )
+        from events.cancelled import active_event_q
+        from utils.abuse.models import AuditLogEntry
+
+        horizon = now + timedelta(hours=readiness_hours)
+        upcoming_rows = list(
+            AmbassadorEvent.objects.select_related(
+                "event",
+                "event__tenant",
+                "event__state",
+                "event__request",
+                "event__request__state",
+                "ambassador",
+                "ambassador__user",
+            )
+            .filter(
+                active_event_q("event__"),
+                is_approved=True,
+                event__isnull=False,
+                ambassador__isnull=False,
+            )
+            .filter(
+                Q(event__start_time__gt=now, event__start_time__lte=horizon)
+                | Q(
+                    event__start_time__isnull=True,
+                    event__date__gt=now,
+                    event__date__lte=horizon,
+                )
+            )
+            .order_by("event__start_time", "event__date", "id")
+        )
+        if not upcoming_rows:
+            return 0
+
+        # Batch-deduplicate via cache + AuditLogEntry(kind="readiness_nudge").
+        op_by_pair: dict[tuple[int, int], str] = {}
+        cache_by_pair: dict[tuple[int, int], str] = {}
+        for ae in upcoming_rows:
+            pair = (int(ae.ambassador_id), int(ae.event_id))
+            op_by_pair[pair] = readiness_nudge_operation(*pair)
+            cache_by_pair[pair] = readiness_nudge_cache_key(*pair)
+
+        cached_hits: set[str] = set()
+        try:
+            cached_map = cache.get_many(list(cache_by_pair.values()))
+            cached_hits = {k for k, v in cached_map.items() if v}
+        except Exception:  # noqa: BLE001
+            cached_hits = set()
+
+        already_nudged_ops = set(
+            AuditLogEntry.objects.filter(
+                kind=READINESS_NUDGE_KIND,
+                operation__in=list(op_by_pair.values()),
+            ).values_list("operation", flat=True)
+        )
+
+        # Group pending rows by (tenant_id, state_code) so readiness runs in batched calls.
+        grouped: dict[tuple[int, str], list] = {}
+        tenant_ids: set[int] = set()
+        for ae in upcoming_rows:
+            pair = (int(ae.ambassador_id), int(ae.event_id))
+            if (
+                op_by_pair[pair] in already_nudged_ops
+                or cache_by_pair[pair] in cached_hits
+            ):
+                continue
+            tid = int(ae.tenant_id or getattr(ae.event, "tenant_id", 0) or 0)
+            if not tid:
+                continue
+            st_obj = getattr(ae.event, "state", None) or getattr(
+                getattr(ae.event, "request", None), "state", None
+            )
+            st_code = (getattr(st_obj, "code", "") or "").strip().upper()
+            grouped.setdefault((tid, st_code), []).append(ae)
+            tenant_ids.add(tid)
+
+        if not grouped:
+            return 0
+
+        # Batch-fetch active TrainingHub codes for direct training links.
+        hub_code_by_tenant: dict[int, str] = {}
+        for tid, code in (
+            TrainingHub.objects.filter(tenant_id__in=sorted(tenant_ids), is_active=True)
+            .order_by("id")
+            .values_list("tenant_id", "code")
+        ):
+            if tid and code:
+                hub_code_by_tenant.setdefault(int(tid), str(code))
+
+        onboarding_url = _ba_onboarding_url()
+        nudged = 0
+        seen_pairs: set[tuple[int, int]] = set()
+
+        for (tid, st_code), rows in grouped.items():
+            amb_ids = sorted({int(ae.ambassador_id) for ae in rows if ae.ambassador_id})
+            readiness_map = compute_ba_shift_readiness(
+                amb_ids,
+                tenant_id=tid,
+                event_state=st_code or None,
+            )
+            hub_code = hub_code_by_tenant.get(tid, "")
+            training_url = public_training_url_for_code(hub_code) if hub_code else ""
+
+            for ae in rows:
+                pair = (int(ae.ambassador_id), int(ae.event_id))
+                if pair in seen_pairs:
+                    continue
+                seen_pairs.add(pair)
+
+                rd = readiness_map.get(int(ae.ambassador_id))
+                if rd is None or not rd.missing_items:
+                    continue
+
+                amb = ae.ambassador
                 user = getattr(amb, "user", None)
-                uid = getattr(user, "id", None) if user is not None else None
                 email = (getattr(user, "email", "") or "").strip()
                 phone = (getattr(amb, "phone", "") or "").strip()
                 ba_name = (
                     f"{getattr(user, 'first_name', '') or ''} {getattr(user, 'last_name', '') or ''}"
                 ).strip() or "there"
+                brand_name = (
+                    getattr(getattr(ae.event, "tenant", None), "name", None)
+                    or "Spark"
+                ).strip()
+                shift_name = (getattr(ae.event, "name", None) or "your upcoming shift").strip()[:100]
+                missing_list = ", ".join(rd.missing_items)
+
+                action_url = (
+                    training_url
+                    if (
+                        training_url
+                        and not rd.missing_ica
+                        and not rd.missing_wingspan
+                        and (rd.missing_brand_cert or rd.missing_docs)
+                    )
+                    else onboarding_url
+                )
+                extra_training = (
+                    f"\nBrand readiness hub: {training_url}"
+                    if training_url and action_url != training_url and (rd.missing_brand_cert or rd.missing_docs)
+                    else ""
+                )
+
+                email_subject = f"[Spark] Action needed before your {brand_name} shift"
+                email_body = (
+                    f"Hi {ba_name},\n\n"
+                    f"Before your upcoming {brand_name} shift ({shift_name}), please complete:\n"
+                    f"- " + "\n- ".join(rd.missing_items) + "\n\n"
+                    f"Complete onboarding here: {action_url}{extra_training}\n"
+                )
+                sms_body = (
+                    f"Spark Shift Readiness ({brand_name} - {shift_name}): "
+                    f"Please finish before your shift: {missing_list}. "
+                    f"Complete here: {action_url}"
+                )
 
                 if dry:
                     self.stdout.write(
-                        f"[dry-run] doc amb={amb_id} user={uid} docs={len(docs)} :: {body}"
+                        f"[dry-run] readiness amb={ae.ambassador_id} event={ae.event_id} "
+                        f"missing=[{missing_list}] url={action_url}"
                     )
-                    doc_sent += 1
+                    nudged += 1
                     continue
 
-                delivered = False
-                if uid and uid in device_user_ids:
-                    try:
-                        _send_push_to_user_sync(
-                            uid,
-                            title=title,
-                            body=body,
-                            data={
-                                "screen": "profile",
-                                "type": "document_expiry",
-                                "count": len(docs),
-                            },
-                        )
-                        delivered = True
-                    except Exception:  # noqa: BLE001
-                        logger.warning(
-                            "document expiry push failed user=%s", uid, exc_info=True
-                        )
-
+                channels: list[str] = []
                 if _send_expiry_email(
                     email,
-                    f"[Spark] {title}",
-                    (
-                        f"Hi {ba_name},\n\n"
-                        f"{body}\n\n"
-                        "Please upload your renewed credential in Spark before your next shift "
-                        "so your eligibility stays active.\n"
-                    ),
+                    email_subject,
+                    email_body,
+                    context="readiness_nudge",
                 ):
-                    delivered = True
-
+                    channels.append("email")
                 if _send_expiry_sms(
                     phone,
-                    f"Spark Compliance Reminder: {body}",
+                    sms_body,
                     ambassador=amb,
+                    context="readiness_nudge",
                 ):
-                    delivered = True
+                    channels.append("sms")
 
-                if delivered:
-                    doc_sent += 1
-            except Exception:  # noqa: BLE001
-                logger.warning(
-                    "document expiry notify failed amb=%s", amb_id, exc_info=True
-                )
-
-        # Notify BAs for expiring or outdated BrandCertifications with direct /training/<code> link.
-        cert_sent = 0
-        for cert in expiring_certs + stale_certs:
-            try:
-                amb = getattr(cert, "ambassador", None)
-                user = getattr(amb, "user", None) if amb is not None else None
-                uid = getattr(user, "id", None) if user is not None else None
-                email = (
-                    (getattr(user, "email", "") if user else "") or cert.ba_email or ""
-                ).strip()
-                phone = ((getattr(amb, "phone", "") if amb else "") or cert.ba_phone or "").strip()
-                ba_name = (
-                    (
-                        f"{getattr(user, 'first_name', '') or ''} {getattr(user, 'last_name', '') or ''}"
-                    ).strip()
-                    if user
-                    else ""
-                ) or (cert.ba_name or "there")
-                brand_name = getattr(getattr(cert, "tenant", None), "name", "Spark Brand")
-                hub = getattr(cert, "hub", None) or active_hubs.get(cert.tenant_id)
-                train_url = (
-                    public_training_url_for_code(hub.code)
-                    if hub is not None and getattr(hub, "code", "")
-                    else ""
-                )
-                is_stale = cert in stale_certs
-                if is_stale:
-                    msg = (
-                        f"{brand_name} updated its Brand Readiness quiz. "
-                        f"Take the quick refresher before your upcoming shift"
-                        f"{f': {train_url}' if train_url else '.'}"
+                if channels:
+                    op_key = op_by_pair[pair]
+                    AuditLogEntry.objects.create(
+                        tenant_id=tid,
+                        user=user if getattr(user, "pk", None) else None,
+                        user_email=email[:254],
+                        is_admin=False,
+                        kind=READINESS_NUDGE_KIND,
+                        operation=op_key,
+                        params={
+                            "ambassador_id": int(ae.ambassador_id),
+                            "event_id": int(ae.event_id),
+                            "missing_items": list(rd.missing_items),
+                            "channels": channels,
+                        },
+                        success=True,
+                        detail=missing_list[:500],
                     )
-                    subj = f"[Spark] {brand_name} readiness refresher needed"
-                else:
-                    dleft = (cert.expires_at.date() - today).days if cert.expires_at else 0
-                    when = (
-                        "today"
-                        if dleft <= 0
-                        else f"in {dleft} day{'s' if dleft != 1 else ''}"
-                    )
-                    msg = (
-                        f"Your {brand_name} certification expires {when}. "
-                        f"Complete the quick renewal check here"
-                        f"{f': {train_url}' if train_url else '.'}"
-                    )
-                    subj = f"[Spark] Your {brand_name} certification expires {when}"
-
-                if dry:
-                    self.stdout.write(
-                        f"[dry-run] cert id={cert.id} brand={brand_name} :: {msg}"
-                    )
-                    cert_sent += 1
-                    continue
-
-                delivered = False
-                if uid and uid in device_user_ids:
                     try:
-                        _send_push_to_user_sync(
-                            uid,
-                            title=f"{brand_name} certification",
-                            body=msg,
-                            data={"screen": "profile", "type": "brand_cert_expiry"},
-                        )
-                        delivered = True
+                        cache.set(cache_by_pair[pair], True, timeout=7 * 24 * 3600)
                     except Exception:  # noqa: BLE001
-                        logger.warning(
-                            "brand cert expiry push failed user=%s", uid, exc_info=True
-                        )
-                if _send_expiry_email(email, subj, f"Hi {ba_name},\n\n{msg}\n"):
-                    delivered = True
-                if _send_expiry_sms(phone, f"Spark: {msg}", ambassador=amb):
-                    delivered = True
-                if delivered:
-                    cert_sent += 1
-            except Exception:  # noqa: BLE001
-                logger.warning(
-                    "brand cert expiry notify failed cert=%s", cert.id, exc_info=True
-                )
+                        pass
+                    nudged += 1
 
-        self.stdout.write(
-            f"document expiry: notified {doc_sent} BA(s) for compliance docs and "
-            f"{cert_sent} BA(s) for brand certifications within {days}d; "
-            f"marked {expired_count} expired."
-        )
+        return nudged
 
     @staticmethod
     def _compose(docs: list, today) -> tuple[str, str]:

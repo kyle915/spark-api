@@ -123,6 +123,8 @@ class SmartBaSignalInput:
     has_travel_warning: bool = False
     travel_buffer_minutes: int | None = None
     conflict_summary: str | None = None
+    is_compliance_ready: bool = True
+    readiness_missing: tuple[str, ...] = ()
 
 
 def score_smart_ba_candidate(sig: SmartBaSignalInput) -> dict[str, Any]:
@@ -272,6 +274,8 @@ def score_smart_ba_candidate(sig: SmartBaSignalInput) -> dict[str, Any]:
         "has_travel_warning": bool(sig.has_travel_warning),
         "travel_buffer_minutes": sig.travel_buffer_minutes,
         "conflict_summary": sig.conflict_summary,
+        "is_compliance_ready": bool(sig.is_compliance_ready),
+        "readiness_missing": list(sig.readiness_missing),
         "reasons": reasons,
         "summary_reason": " · ".join(reasons),
     }
@@ -856,6 +860,15 @@ def compute_smart_ba_matches(
         certified_ambassador_ids_for_tenant(tenant_id, ba_ids)
     )
 
+    # Batched shift compliance readiness (ICA, Wingspan/W-9, brand cert & required docs).
+    from documents.readiness import compute_ba_shift_readiness
+
+    readiness_map = compute_ba_shift_readiness(
+        ba_ids,
+        tenant_id=tenant_id,
+        event_state=target_state or None,
+    )
+
     # Active reusable demo kit custody for this brand (single batch query).
     try:
         from inventory.service import active_kit_holders_for_tenant
@@ -939,6 +952,7 @@ def compute_smart_ba_matches(
         avg_rating, rating_count = ratings_map.get(ba_id, (None, 0))
         avg_photo_q, photo_tag_count = photo_quality_map.get(ba_id, (None, 0))
         conflict = conflicts_map.get(ba_id)
+        rd = readiness_map.get(ba_id)
         user = getattr(ba, "user", None)
 
         scored.append(
@@ -981,6 +995,10 @@ def compute_smart_ba_matches(
                     ),
                     conflict_summary=(
                         conflict.conflict_summary if conflict else None
+                    ),
+                    is_compliance_ready=rd.is_ready if rd is not None else True,
+                    readiness_missing=(
+                        tuple(rd.missing_items) if rd is not None else ()
                     ),
                 )
             )

@@ -179,6 +179,12 @@ class Recap(models.Model):
             # ORDER BY so the final sort is an index scan rather than a
             # filesort over the (capped, up to 2000-row) result set.
             models.Index(fields=["-created_at"], name="rc_recap_created_idx"),
+            models.Index(
+                fields=["approved", "archived_at", "-created_at"],
+                name="rc_recap_app_arch_crt_idx",
+            ),
+            models.Index(fields=["submited_at"], name="rc_recap_submited_idx"),
+            models.Index(fields=["shared_at"], name="rc_recap_shared_idx"),
         ]
 
     @property
@@ -667,6 +673,18 @@ class CustomRecap(models.Model):
             models.Index(
                 fields=["tenant", "-created_at"],
                 name="rc_customrecap_t_created_idx",
+            ),
+            models.Index(
+                fields=["tenant", "approved", "archived_at", "-created_at"],
+                name="rc_crecap_t_app_arch_crt_idx",
+            ),
+            models.Index(
+                fields=["tenant", "submitted_at"],
+                name="rc_crecap_t_submitted_idx",
+            ),
+            models.Index(
+                fields=["tenant", "shared_at"],
+                name="rc_crecap_t_shared_idx",
             ),
         ]
 

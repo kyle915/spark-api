@@ -286,7 +286,9 @@ async def _require_admin(info) -> tuple[bool, object | None]:
 @strawberry.type
 class TenantLaunchQueries:
     @strawberry.field
-    async def tenant_launch_donors(self, info) -> list[DonorTemplateOption]:
+    async def tenant_launch_donors(
+        self, info: strawberry.Info
+    ) -> list[DonorTemplateOption]:
         """Every tenant's recap templates, for the wizard's donor picker."""
         allowed, _user = await _require_admin(info)
         if not allowed:
@@ -324,7 +326,7 @@ class TenantLaunchQueries:
 class TenantLaunchMutations:
     @relay.mutation
     async def preview_tenant_launch(
-        self, info, input: TenantLaunchInput
+        self, info: strawberry.Info, input: TenantLaunchInput
     ) -> TenantLaunchResponse:
         allowed, _user = await _require_admin(info)
         if not allowed:
@@ -397,7 +399,7 @@ class TenantLaunchMutations:
 
     @relay.mutation
     async def launch_tenant(
-        self, info, input: TenantLaunchInput
+        self, info: strawberry.Info, input: TenantLaunchInput
     ) -> TenantLaunchResponse:
         allowed, user = await _require_admin(info)
         if not allowed or user is None:

@@ -20,7 +20,7 @@ urlpatterns = [
         csrf_exempt(
             AsyncGraphQLView.as_view(
                 schema=schema_spark,
-                graphiql=settings.DEBUG,
+                graphql_ide="graphiql" if settings.DEBUG else None,
             )
         ),
     ),
@@ -29,7 +29,7 @@ urlpatterns = [
         csrf_exempt(
             AsyncGraphQLView.as_view(
                 schema=schema_clients,
-                graphiql=settings.DEBUG,
+                graphql_ide="graphiql" if settings.DEBUG else None,
             )
         ),
     ),
@@ -38,7 +38,7 @@ urlpatterns = [
         csrf_exempt(
             AsyncGraphQLView.as_view(
                 schema=schema_ambassador,
-                graphiql=settings.DEBUG,
+                graphql_ide="graphiql" if settings.DEBUG else None,
             )
         ),
     ),
@@ -47,7 +47,7 @@ urlpatterns = [
         csrf_exempt(
             AsyncGraphQLView.as_view(
                 schema=schema_mobile,
-                graphiql=settings.DEBUG,
+                graphql_ide="graphiql" if settings.DEBUG else None,
             )
         ),
     ),
@@ -56,7 +56,7 @@ urlpatterns = [
         csrf_exempt(
             AsyncGraphQLView.as_view(
                 schema=schema_mobile,
-                graphiql=settings.DEBUG,
+                graphql_ide="graphiql" if settings.DEBUG else None,
             )
         ),
     ),

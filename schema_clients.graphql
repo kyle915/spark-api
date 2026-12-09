@@ -5520,6 +5520,13 @@ input EmailCampaignReportInput {
   includeInternalNotes: Boolean! = false
 }
 
+type EmailDeliveryConfigHealth {
+  resendApiConfigured: Boolean!
+  resendWebhookConfigured: Boolean!
+  posInboundSecretConfigured: Boolean!
+  suppressedCount: Int!
+}
+
 input EnableJobBoardInput {
   clientMutationId: ID = null
   tenantId: ID!
@@ -7693,6 +7700,8 @@ type LiveBoardBA {
   brandCertified: Boolean!
   certStatus: String!
   geofenceMismatchMiles: Float
+  isComplianceReady: Boolean!
+  readinessMissing: [String!]!
 }
 
 type LiveBoardShift {
@@ -8349,6 +8358,7 @@ type Mutation {
   updateSupportTicketStatus(input: UpdateSupportTicketStatusInput!): CreateSupportTicketResponse!
   previewTenantLaunch(input: TenantLaunchInput!): TenantLaunchResponse!
   launchTenant(input: TenantLaunchInput!): TenantLaunchResponse!
+  unsuppressEmail(email: String!): UnsuppressEmailResponse!
 
   "### Checks if a token is not expired and correct.\n\n*Note that this is not for refresh tokens.*\n"
   verifyToken(input: VerifyTokenInput!): VerifyTokenType!
@@ -10210,6 +10220,8 @@ type Query {
   supportTicketsQueue(status: String = null, category: String = null, tenantId: ID = null, limit: Int! = 100): [SupportTicketType!]!
   tenantLaunchDonors: [DonorTemplateOption!]!
   systemHealth: SystemHealthType
+  suppressedEmails(limit: Int! = 50): [SuppressedEmailType!]!
+  emailDeliveryConfigHealth: EmailDeliveryConfigHealth!
   adminClientDirectory: AdminClientDirectoryPayload!
   healthcheck: String!
   serverInfo: ServerInfoType!
@@ -13120,6 +13132,8 @@ type SmartBaMatch {
   hasTravelWarning: Boolean!
   travelBufferMinutes: Int
   conflictSummary: String
+  isComplianceReady: Boolean!
+  readinessMissing: [String!]!
   reasons: [String!]!
   summaryReason: String!
 }
@@ -13953,6 +13967,15 @@ type SupportTicketType implements Node {
   tenant: TenantType
 }
 
+type SuppressedEmailType {
+  email: String!
+  eventType: String!
+  reason: String!
+  bounceType: String!
+  suppressedAt: String!
+  svixId: String!
+}
+
 input SuspendEventInput {
   clientMutationId: ID = null
   id: ID!
@@ -14745,6 +14768,12 @@ type UnmatchedPosRowItem {
   registerUnits: Int
   matchStatus: String!
   matchNote: String!
+}
+
+type UnsuppressEmailResponse {
+  success: Boolean!
+  message: String!
+  email: String!
 }
 
 type UpcomingLowStockShift {
@@ -15786,10 +15815,10 @@ type UserType {
   isActive: Boolean!
   dateJoined: DateTime!
   status: UserStatusType!
+  lastName: String
 
   """Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only."""
   username: String!
-  lastName: String
   email: String!
   id: ID!
   firstName: String

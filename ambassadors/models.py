@@ -349,6 +349,18 @@ class AmbassadorEvent(models.Model):
     created_at = models.DateTimeField(auto_now_add=True, editable=False)
     updated_at = models.DateTimeField(auto_now=True)
 
+    class Meta:
+        indexes = [
+            models.Index(
+                fields=["event", "is_approved"],
+                name="amb_ev_event_approved_idx",
+            ),
+            models.Index(
+                fields=["ambassador", "is_approved"],
+                name="amb_ev_amb_approved_idx",
+            ),
+        ]
+
 
 class AmbassadorFile(models.Model):
     id = models.BigAutoField(primary_key=True)

@@ -246,6 +246,8 @@ class LiveBoardBA:
     brand_certified: bool = False
     cert_status: str = "not_required"
     geofence_mismatch_miles: float | None = None
+    is_compliance_ready: bool = True
+    readiness_missing: list[str] = strawberry.field(default_factory=list)
 
 
 @strawberry.type
@@ -901,6 +903,7 @@ class LiveBoardQueries:
 
             from academy.readiness import certified_ambassador_ids_for_tenant
             from ambassadors.geofence import geofence_mismatch_miles as _calc_geofence_mismatch
+            from documents.readiness import compute_ba_shift_readiness
 
             amb_ids_by_tenant: dict[int, set[int]] = {}
             for ev in events:
@@ -914,6 +917,10 @@ class LiveBoardQueries:
                 tid: certified_ambassador_ids_for_tenant(tid, aids)
                 for tid, aids in amb_ids_by_tenant.items()
             }
+            readiness_by_tenant = {
+                tid: compute_ba_shift_readiness(sorted(aids), tenant_id=tid)
+                for tid, aids in amb_ids_by_tenant.items()
+            }
 
             grace = timedelta(minutes=NO_SHOW_GRACE_MIN)
             shifts: list[LiveBoardShift] = []
@@ -921,6 +928,7 @@ class LiveBoardQueries:
                 cert_ids, recert_ids, has_quiz = cert_by_tenant.get(
                     ev.tenant_id, (set(), set(), False)
                 )
+                readiness_map = readiness_by_tenant.get(ev.tenant_id, {})
                 start = getattr(ev, "start_time", None)
                 end = getattr(ev, "end_time", None)
                 started = bool(start and start <= now)
@@ -993,6 +1001,7 @@ class LiveBoardQueries:
                         shift_max_mismatch is None or ba_mismatch > shift_max_mismatch
                     ):
                         shift_max_mismatch = ba_mismatch
+                    rd = readiness_map.get(amb.id)
                     assigned.append(
                         LiveBoardBA(
                             ambassador_uuid=str(amb.uuid),
@@ -1013,6 +1022,10 @@ class LiveBoardQueries:
                             brand_certified=is_cert,
                             cert_status=c_status,
                             geofence_mismatch_miles=ba_mismatch,
+                            is_compliance_ready=rd.is_ready if rd is not None else True,
+                            readiness_missing=(
+                                list(rd.missing_items) if rd is not None else []
+                            ),
                         )
                     )
 

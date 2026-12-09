@@ -313,3 +313,84 @@ def filter_suppressed_recipients(
         else:
             kept.append(raw)
     return kept, dropped
+
+
+def list_suppressed_emails(limit: int = 100) -> list[dict[str, Any]]:
+    """Return currently-suppressed addresses ordered newest first.
+
+    Reads the latest ``AuditLogEntry(kind="email_suppression")`` per normalized
+    address and returns only addresses whose newest status is a bounce or
+    complaint (unsuppressed addresses are omitted).
+    """
+    try:
+        cap = int(limit)
+    except (TypeError, ValueError):
+        cap = 100
+    if cap <= 0:
+        return []
+    cap = min(cap, 500)
+
+    try:
+        from utils.abuse.models import AuditLogEntry
+
+        rows = (
+            AuditLogEntry.objects.filter(kind=SUPPRESSION_KIND)
+            .order_by("-created_at", "-id")
+            .only("id", "user_email", "operation", "params", "detail", "created_at")
+        )
+        seen: set[str] = set()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            params = row.params if isinstance(row.params, dict) else {}
+            addr = normalize_email(row.user_email or params.get("email"))
+            if not addr or addr in seen:
+                continue
+            seen.add(addr)
+            if row.operation not in _SUPPRESSING_EVENTS:
+                continue
+            created_at = getattr(row, "created_at", None)
+            suppressed_at = (
+                created_at.isoformat()
+                if hasattr(created_at, "isoformat")
+                else (str(created_at) if created_at else "")
+            )
+            results.append(
+                {
+                    "email": addr,
+                    "event_type": str(row.operation or ""),
+                    "reason": str(params.get("reason") or row.detail or ""),
+                    "bounce_type": str(params.get("bounce_type") or ""),
+                    "suppressed_at": suppressed_at,
+                    "svix_id": str(params.get("svix_id") or ""),
+                }
+            )
+            if len(results) >= cap:
+                break
+        return results
+    except Exception as exc:
+        logger.debug("list_suppressed_emails failed open: %s", exc)
+        return []
+
+
+def count_suppressed_emails() -> int:
+    """Return the total count of currently-suppressed email addresses."""
+    try:
+        from utils.abuse.models import AuditLogEntry
+
+        seen: set[str] = set()
+        count = 0
+        for row_email, row_op in (
+            AuditLogEntry.objects.filter(kind=SUPPRESSION_KIND)
+            .order_by("-created_at", "-id")
+            .values_list("user_email", "operation")
+        ):
+            addr = normalize_email(row_email)
+            if not addr or addr in seen:
+                continue
+            seen.add(addr)
+            if row_op in _SUPPRESSING_EVENTS:
+                count += 1
+        return count
+    except Exception as exc:
+        logger.debug("count_suppressed_emails failed open: %s", exc)
+        return 0

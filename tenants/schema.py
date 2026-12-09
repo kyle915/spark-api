@@ -5,9 +5,11 @@ from graphql import GraphQLError
 from django.contrib.auth import get_user_model
 from asgiref.sync import sync_to_async
 from gqlauth.user import relay as mutations
+from django.core.exceptions import PermissionDenied
 from django.db.models import Q
 from utils.gcs import extract_blob_name_from_url, public_url
 from utils.graphql.permissions import (
+    IsSparkAdminAccess,
     StrictIsAuthenticated,
     _is_admin_access,
     email_grants_ignite_admin,
@@ -76,7 +78,7 @@ class CustomUserType(Node):
             return False
 
     @strawberry.field(name="lastLogin")
-    async def last_login_iso(self, info) -> str | None:
+    async def last_login_iso(self, info: strawberry.Info) -> str | None:
         """ISO-8601 timestamp of the user's most recent sign-in.
 
         Visible to the user themselves and to Ignite/Spark admins (used on
@@ -150,7 +152,7 @@ class TenantThemingQuery:
     @strawberry.field
     async def tenant_theme_public(
         self,
-        info,
+        info: strawberry.Info,
         request_url_name: str,
         color_scheme: ColorSchemeEnum = ColorSchemeEnum.DARK,
     ) -> TenantThemeType | None:
@@ -177,7 +179,7 @@ class TenantThemingQuery:
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def tenant_theme(
         self,
-        info,
+        info: strawberry.Info,
         tenant_id: strawberry.ID,
         color_scheme: ColorSchemeEnum = ColorSchemeEnum.DARK,
     ) -> TenantThemeType | None:
@@ -602,8 +604,46 @@ def _build_system_health_sync() -> dict:
 
 
 @strawberry.type
+class SuppressedEmailType:
+    email: str
+    event_type: str
+    reason: str
+    bounce_type: str
+    suppressed_at: str
+    svix_id: str
+
+
+@strawberry.type
+class UnsuppressEmailResponse:
+    success: bool
+    message: str
+    email: str = ""
+
+
+@strawberry.type
+class EmailDeliveryConfigHealth:
+    resend_api_configured: bool
+    resend_webhook_configured: bool
+    pos_inbound_secret_configured: bool
+    suppressed_count: int
+
+
+async def _require_ignite_admin(info):
+    request = getattr(getattr(info, "context", None), "request", None)
+    user = getattr(request, "user", None)
+    if not user or not getattr(user, "is_authenticated", False):
+        raise PermissionDenied("Only Ignite admins have access to this.")
+    role_slug, is_staff, is_super, email = await resolve_request_user_access(
+        user, request=request
+    )
+    if not _is_admin_access(role_slug, is_staff, is_super, email):
+        raise PermissionDenied("Only Ignite admins have access to this.")
+    return user
+
+
+@strawberry.type
 class SystemHealthQueries:
-    """``systemHealth`` on BOTH the Spark and the Clients schema.
+    """``systemHealth`` and email delivery ops on BOTH Spark and Clients schemas.
 
     The admin web app talks to /graphql/clients, but this field used to live
     only on QuerySpark, so the System Health page got "Cannot query field
@@ -611,7 +651,7 @@ class SystemHealthQueries:
     """
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
-    async def system_health(self, info) -> SystemHealthType | None:
+    async def system_health(self, info: strawberry.Info) -> SystemHealthType | None:
         """Ignite-admin only; others get null (the FE hides the page)."""
         user = info.context.request.user
         role_slug, is_staff, is_super, email = await resolve_request_user_access(
@@ -640,6 +680,90 @@ class SystemHealthQueries:
             checkin_issue_summary=data["checkin_issue_summary"],
             recent_checkin_issues=data["recent_checkin_issues"],
             ai_telemetry=data["ai_telemetry"],
+        )
+
+    @strawberry.field(permission_classes=[IsSparkAdminAccess])
+    async def suppressed_emails(
+        self, info: strawberry.Info, limit: int = 50
+    ) -> list[SuppressedEmailType]:
+        """Ignite-admin only: currently bounce/complaint-suppressed email addresses."""
+        await _require_ignite_admin(info)
+        from utils.email_suppression import list_suppressed_emails
+
+        rows = await sync_to_async(list_suppressed_emails, thread_sensitive=True)(
+            limit=limit
+        )
+        return [
+            SuppressedEmailType(
+                email=r["email"],
+                event_type=r["event_type"],
+                reason=r["reason"],
+                bounce_type=r["bounce_type"],
+                suppressed_at=r["suppressed_at"],
+                svix_id=r["svix_id"],
+            )
+            for r in rows
+        ]
+
+    @strawberry.field(permission_classes=[IsSparkAdminAccess])
+    async def email_delivery_config_health(
+        self, info: strawberry.Info
+    ) -> EmailDeliveryConfigHealth:
+        """Ignite-admin only: safe booleans for mail/webhook secret configuration."""
+        await _require_ignite_admin(info)
+        from django.conf import settings as django_settings
+        from utils.email_suppression import count_suppressed_emails
+
+        suppressed_count = await sync_to_async(
+            count_suppressed_emails, thread_sensitive=True
+        )()
+        return EmailDeliveryConfigHealth(
+            resend_api_configured=bool(
+                (getattr(django_settings, "RESEND_API_KEY", "") or "").strip()
+            ),
+            resend_webhook_configured=bool(
+                (getattr(django_settings, "RESEND_WEBHOOK_SECRET", "") or "").strip()
+            ),
+            pos_inbound_secret_configured=bool(
+                (getattr(django_settings, "POS_INBOUND_EMAIL_SECRET", "") or "").strip()
+            ),
+            suppressed_count=int(suppressed_count),
+        )
+
+
+@strawberry.type
+class SystemHealthMutations:
+    """Ignite-admin System Health mutations on BOTH Spark and Clients schemas."""
+
+    @strawberry.mutation(permission_classes=[IsSparkAdminAccess])
+    async def unsuppress_email(
+        self, info: strawberry.Info, email: str
+    ) -> UnsuppressEmailResponse:
+        """Ignite-admin only: clear bounce/complaint suppression for an email address."""
+        user = await _require_ignite_admin(info)
+        from utils.email_suppression import (
+            normalize_email,
+            unsuppress_email as _unsuppress_email,
+        )
+
+        clean = normalize_email(email)
+        if not clean:
+            return UnsuppressEmailResponse(
+                success=False,
+                message="Enter a valid email address.",
+                email="",
+            )
+        ok = await sync_to_async(_unsuppress_email, thread_sensitive=True)(
+            clean, actor=user
+        )
+        return UnsuppressEmailResponse(
+            success=bool(ok),
+            message=(
+                f"Unsuppressed {clean}."
+                if ok
+                else "Could not unsuppress email address."
+            ),
+            email=clean,
         )
 
 
@@ -710,13 +834,13 @@ class QuerySpark(
         return await _build_server_info()
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
-    def me(self, info) -> CustomUserType:
+    def me(self, info: strawberry.Info) -> CustomUserType:
         return info.context.request.user
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def user(
         self,
-        info,
+        info: strawberry.Info,
         id: strawberry.ID | None = None,
         uuid: strawberry.ID | None = None,
     ) -> CustomUserType:
@@ -767,7 +891,7 @@ class QuerySpark(
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def tenant(
         self,
-        info,
+        info: strawberry.Info,
         id: strawberry.ID | None = None,
         uuid: strawberry.ID | None = None,
     ) -> TenantType:
@@ -793,7 +917,7 @@ class QuerySpark(
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def users(
         self,
-        info,
+        info: strawberry.Info,
         filters: UserFiltersInput | None = None,
         first: int | None = None,
         after: str | None = None,
@@ -884,7 +1008,7 @@ class QuerySpark(
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def tenants(
         self,
-        info,
+        info: strawberry.Info,
         user_uuid: strawberry.ID | None = None,
         filters: TenantFiltersInput | None = None,
         first: int | None = None,
@@ -923,6 +1047,7 @@ class MutationSpark(
     GoogleCalendarMutations,
     TenantThemeMutations,
     TenantLaunchMutations,
+    SystemHealthMutations,
 ):
     verify_token = mutations.VerifyToken.field
     token_auth = mutations.ObtainJSONWebToken.field
@@ -943,7 +1068,7 @@ class QueryAmbassadors(GoogleCalendarQueries, TenantThemingQuery):
         return await _build_server_info()
 
     @strawberry.field
-    def me(self, info) -> CustomUserType:
+    def me(self, info: strawberry.Info) -> CustomUserType:
         return info.context.request.user
 
 
@@ -987,7 +1112,7 @@ class QueryClients(
     @strawberry.field
     async def tenant_public(
         self,
-        info,
+        info: strawberry.Info,
         request_url_name: str,
     ) -> TenantType | None:
         try:
@@ -998,13 +1123,13 @@ class QueryClients(
             return None
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
-    def me(self, info) -> CustomUserType:
+    def me(self, info: strawberry.Info) -> CustomUserType:
         return info.context.request.user
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def user(
         self,
-        info,
+        info: strawberry.Info,
         id: strawberry.ID | None = None,
         uuid: strawberry.ID | None = None,
     ) -> CustomUserType:
@@ -1050,7 +1175,7 @@ class QueryClients(
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def tenant(
         self,
-        info,
+        info: strawberry.Info,
         id: strawberry.ID | None = None,
         uuid: strawberry.ID | None = None,
     ) -> TenantType:
@@ -1078,7 +1203,7 @@ class QueryClients(
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def users(
         self,
-        info,
+        info: strawberry.Info,
         filters: UserFiltersInput | None = None,
         first: int | None = None,
         after: str | None = None,
@@ -1169,7 +1294,7 @@ class QueryClients(
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def tenants(
         self,
-        info,
+        info: strawberry.Info,
         user_uuid: strawberry.ID | None = None,
         filters: TenantFiltersInput | None = None,
         first: int | None = None,
@@ -1224,6 +1349,8 @@ class MutationClients(
     # Tenant launch wizard (previewTenantLaunch / launchTenant). Admin-gated
     # inside the resolvers; the admin frontend talks to this endpoint.
     TenantLaunchMutations,
+    # System Health ops mutations (unsuppressEmail). Strictly Ignite-admin only.
+    SystemHealthMutations,
 ):
     verify_token = mutations.VerifyToken.field
     token_auth = mutations.ObtainJSONWebToken.field
@@ -1244,13 +1371,13 @@ class QueryMobile(TenantThemingQuery):
         return await _build_server_info()
 
     @strawberry.field
-    def me(self, info) -> CustomUserType:
+    def me(self, info: strawberry.Info) -> CustomUserType:
         return info.context.request.user
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def tenants(
         self,
-        info,
+        info: strawberry.Info,
         user_uuid: strawberry.ID | None = None,
         filters: TenantFiltersInput | None = None,
         first: int | None = None,
