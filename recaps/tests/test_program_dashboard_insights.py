@@ -480,19 +480,35 @@ def test_notify_pitch_deck_opened_throttles_duplicate_alerts(monkeypatch):
     created_rows: list[PushNotification] = []
 
     class _ExistsQS:
+        def filter(self, *_a, **_kw):
+            return self
+
+        def exclude(self, *_a, **_kw):
+            return self
+
         def exists(self) -> bool:
             return True
+
+    class _FakeQS:
+        def __init__(self, values: list[int]):
+            self._values = values
+
+        def filter(self, *_a, **_kw):
+            return _FakeQS([])
+
+        def values_list(self, *_a, **_k):
+            return list(self._values)
 
     monkeypatch.setattr(User.objects, "filter", lambda **_kw: _ExistsQS())
     monkeypatch.setattr(
         TenantedUser.objects,
         "filter",
-        lambda **_kw: SimpleNamespace(values_list=lambda *_a, **_k: [201]),
+        lambda **_kw: _FakeQS([201]),
     )
     monkeypatch.setattr(
         WorkspaceMembership.objects,
         "filter",
-        lambda **_kw: SimpleNamespace(values_list=lambda *_a, **_k: [201, 202]),
+        lambda **kw: _FakeQS([201, 202] if kw.get("status") == WorkspaceMembership.STATUS_ACTIVE else []),
     )
     monkeypatch.setattr(
         PushNotification.objects,

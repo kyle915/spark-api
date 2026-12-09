@@ -1272,7 +1272,7 @@ def test_pg_provider_submission_atomic_rollback_and_webhook_atomic_increment():
         provider=agency,
         scope_type=ProviderAssignment.SCOPE_PROGRAM,
         event_type=et,
-        submission_code="atomic-sub-1",
+        submission_code="PA-ATOMIC1",
     )
 
     rf = RequestFactory()

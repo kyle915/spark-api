@@ -3460,14 +3460,28 @@ class JobBriefingMutations:
             allowed = set()
 
         def _apply():
+            import uuid as _uuid
+
             try:
                 job_pk = _resolve_id(input.job_id)
-                tpl_pk = _resolve_id(input.template_id)
             except Exception:
                 return None, "Invalid id."
+            tpl_pk = None
+            tpl_uuid = None
+            try:
+                tpl_pk = _resolve_id(input.template_id)
+            except Exception:
+                try:
+                    tpl_uuid = _uuid.UUID(str(input.template_id))
+                except Exception:
+                    return None, "Invalid id."
             try:
                 job = models.Job.objects.get(id=job_pk)
-                tpl = models.BriefingTemplate.objects.get(id=tpl_pk)
+                tpl = (
+                    models.BriefingTemplate.objects.get(id=tpl_pk)
+                    if tpl_pk is not None
+                    else models.BriefingTemplate.objects.get(uuid=tpl_uuid)
+                )
             except (models.Job.DoesNotExist, models.BriefingTemplate.DoesNotExist):
                 return None, "Job or template not found."
             if allowed is not None and (

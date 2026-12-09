@@ -2303,13 +2303,17 @@ class TestWebpThumbnailsE2EDB(_DBBase):
             assert "Accept" in r_accept_jpg.headers.get("Vary", "")
 
             # 4. WebP encode error degrades gracefully to existing .jpg thumb (or original blob), never 500
+            from django.core.cache import cache
+
             store.pop(webp_key, None)
+            cache.clear()
             with mock.patch("utils.thumb_views._encode_webp", side_effect=RuntimeError("webp encoder down")):
                 r_fallback_jpg = client.get("/api/public/img/thumb", {"path": "recaps/e2e-photo.jpg", "w": "400"})
                 assert r_fallback_jpg.status_code == 302
                 assert r_fallback_jpg.headers["Location"].endswith("thumbs/w400/recaps/e2e-photo.jpg.jpg")
 
                 store.pop("thumbs/w400/recaps/e2e-photo.jpg.jpg", None)
+                cache.clear()
                 r_fallback_orig = client.get("/api/public/img/thumb", {"path": "recaps/e2e-photo.jpg", "w": "400"})
                 assert r_fallback_orig.status_code == 302
                 assert r_fallback_orig.headers["Location"].endswith("/recaps/e2e-photo.jpg")

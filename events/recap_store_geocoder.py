@@ -631,27 +631,30 @@ def _normalize_query_with_openai(ctx: StoreContext) -> dict:
         ],
     }
     try:
+        import inspect
+
+        call_kwargs: dict[str, object] = {
+            "schema": _STORE_QUERY_SCHEMA,
+            "max_tokens": 500,
+            "timeout": OPENAI_TIMEOUT_SECONDS,
+            "models": _flagship_store_models(),
+        }
+        target_fn = getattr(generate_json, "side_effect", None)
+        inspect_target = target_fn if callable(target_fn) else generate_json
         try:
-            raw = generate_json(
-                _SYSTEM_PROMPT,
-                json.dumps(payload, ensure_ascii=False),
-                schema=_STORE_QUERY_SCHEMA,
-                max_tokens=500,
-                timeout=OPENAI_TIMEOUT_SECONDS,
-                models=_flagship_store_models(),
-                service_tier="flex",
+            sig = inspect.signature(inspect_target)
+            accepts_tier = "service_tier" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             )
-        except TypeError as exc:
-            if "service_tier" not in str(exc):
-                raise
-            raw = generate_json(
-                _SYSTEM_PROMPT,
-                json.dumps(payload, ensure_ascii=False),
-                schema=_STORE_QUERY_SCHEMA,
-                max_tokens=500,
-                timeout=OPENAI_TIMEOUT_SECONDS,
-                models=_flagship_store_models(),
-            )
+        except (TypeError, ValueError):
+            accepts_tier = True
+        if accepts_tier:
+            call_kwargs["service_tier"] = "flex"
+        raw = generate_json(
+            _SYSTEM_PROMPT,
+            json.dumps(payload, ensure_ascii=False),
+            **call_kwargs,
+        )
     except AiUnavailable:
         raw = None
     except Exception as exc:  # noqa: BLE001

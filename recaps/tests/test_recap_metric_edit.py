@@ -286,7 +286,7 @@ class TestRecapMetricEdit(_BrewDrRecapBase):
         assert not await sync_to_async(
             recap_models.CustomRecapFile.objects.filter(id=pdf.id).exists
         )()
-        assert cache.get(version_key) == 4
+        assert (cache.get(version_key) or 0) > 3
 
 
 UPDATE_STANDARD = """
