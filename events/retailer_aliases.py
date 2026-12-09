@@ -514,7 +514,12 @@ def ai_groups(
         # store suggestions in recaps.retailer_proposals. What it returns is
         # checked by vet_ai_group and then by a person.
         out = generate_json(
-            _AI_SYSTEM, user, schema=_AI_SCHEMA, max_tokens=3000, small=True
+            _AI_SYSTEM,
+            user,
+            schema=_AI_SCHEMA,
+            max_tokens=3000,
+            small=True,
+            service_tier="flex",
         )
     except AiUnavailable:
         return None

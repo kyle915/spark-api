@@ -79,6 +79,7 @@ EXPECTED_MAX_HOURS: dict[str, float] = {
     "geocode-events": 12,
     # daily
     "abuse-usage-watch": 30,
+    "check-pilot-lifecycle": 30,
     "export-ld-recaps": 30,
     "export-ld-summary": 30,
     "export-recaps-to-sheet": 30,
@@ -92,6 +93,7 @@ EXPECTED_MAX_HOURS: dict[str, float] = {
     "send-daily-retail-rollup": 30,
     "send-document-expiry-reminders": 30,
     "send-new-gig-digest": 30,
+    "send-overdue-invoice-reminders": 78,  # Mon-Fri (72h weekend gap + 6h grace)
     "send-payment-notifications": 30,
     "send-recap-reminders": 30,
     "send-saved-view-digests": 30,
@@ -99,6 +101,7 @@ EXPECTED_MAX_HOURS: dict[str, float] = {
     # weekly
     "audit-brand-group-sheet-config": 8 * 24,
     "audit-tenant-onboarding": 8 * 24,
+    "generate-faq-proposals": 8 * 24,
     "recap-data-health": 8 * 24,
     "refresh-product-knowledge": 8 * 24,
     "sales-assist": 8 * 24,

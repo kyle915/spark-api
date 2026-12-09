@@ -8,6 +8,7 @@ shift shows up on the tracker, reminders fire, and walk-up clock-in finds it.
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -34,11 +35,21 @@ from events.models import (
 from events.plan_event_types import event_type_for_request
 from events.signals import create_pending_jobs_for_request
 from jobboard.config import JobBoardConfig
-from jobboard.gigs import Gig, date_label, list_gigs, time_label, waiting_reason
+from jobboard.gigs import (
+    WAITLIST_CATEGORY,
+    Gig,
+    date_label,
+    list_gigs,
+    time_label,
+    waitlist_entries_for_events,
+    waiting_reason,
+)
 from jobboard.mail import send_booking_emails, send_cancellation
 from jobboard.models import JobBoard, JobBoardBooking, JobBoardGig
 from jobboard.release import make_shift_release_token, shift_release_url_for
 from jobs.models import AmbassadorJob, Job, JobTitle, Rate, RateType, Status
+
+logger = logging.getLogger(__name__)
 
 MAX_GIGS_PER_APPLY = 10
 # Shifts without an end time block this long when checking for overlaps.
@@ -210,10 +221,13 @@ def _booked_shift_payload(
         if (readiness and readiness.get("hasQuiz") and readiness.get("trainingUrl"))
         else training_url_for(tenant)
     )
+    rate = gig.hourly_rate
+    payout = gig.estimated_payout
     payload = {
         "title": f"{config.brand_label} · {gig.type_label} — {gig.venue}",
         "brandLabel": config.brand_label,
         "typeLabel": gig.type_label,
+        "shiftKind": gig.shift_kind,
         "venue": gig.venue,
         "address": (gig.event.address or "").strip(),
         "startsAt": start.isoformat(),
@@ -228,6 +242,8 @@ def _booked_shift_payload(
         "releaseUrl": release_url,
         "skus": list(gig.skus or []),
         "brandReadiness": readiness,
+        "hourlyRate": float(rate) if rate is not None else None,
+        "estimatedPayout": float(payout) if payout is not None else None,
     }
     try:
         from recaps.store_prep_kit import build_store_prep_kit, prep_kit_is_empty
@@ -417,7 +433,29 @@ def _book_one(
         }
 
 
-def apply_to_gigs(board: JobBoard, config: JobBoardConfig, applicant: Applicant, gig_ids, *, now=None) -> list[dict]:
+def _attribute_referral_safe(referral_code: str | None, user) -> bool:
+    """Fail-open referral attribution when a BA books or waitlists via `?ref=CODE`."""
+    code = (referral_code or "").strip()
+    if not code or user is None:
+        return False
+    try:
+        from ambassadors.referrals import attribute_signup
+
+        return bool(attribute_signup(code, user))
+    except Exception:  # noqa: BLE001 — never break gig booking or waitlist
+        logger.warning("job board referral attribution failed", exc_info=True)
+        return False
+
+
+def apply_to_gigs(
+    board: JobBoard,
+    config: JobBoardConfig,
+    applicant: Applicant,
+    gig_ids,
+    *,
+    now=None,
+    referral_code: str | None = None,
+) -> list[dict]:
     ids = []
     for raw in gig_ids or []:
         value = str(raw or "").strip()
@@ -442,7 +480,118 @@ def apply_to_gigs(board: JobBoard, config: JobBoardConfig, applicant: Applicant,
             )
         except (ValueError, ValidationError):
             results.append({"id": event_uuid, "status": "unavailable", "message": "This gig is no longer open."})
+    if referral_code and any(r.get("status") == "booked" for r in results):
+        _attribute_referral_safe(referral_code, getattr(ambassador, "user", None))
     return results
+
+
+def join_gig_waitlist(
+    board: JobBoard,
+    config: JobBoardConfig,
+    applicant: Applicant,
+    gig_uuid: str,
+    *,
+    now=None,
+    referral_code: str | None = None,
+) -> dict:
+    """Join the zero-migration backup waitlist for a full gig (deduped by gig_uuid + phone)."""
+    from pilot.models import WorkspaceAuditLog
+
+    clean_uuid = str(gig_uuid or "").strip()
+    if not clean_uuid:
+        raise ApplyError("no_gigs", "Pick a gig to join its backup waitlist.")
+    now = now or timezone.now()
+
+    with transaction.atomic():
+        try:
+            locked = (
+                Event.objects.select_for_update()
+                .filter(tenant=board.tenant, uuid=clean_uuid)
+                .values_list("id", flat=True)
+                .first()
+            )
+        except (ValueError, ValidationError):
+            locked = None
+        gigs = list_gigs(board.tenant, now=now, event_ids=[locked]) if locked else []
+        if not gigs or not gigs[0].on_board:
+            raise ApplyError("unavailable", "This gig is no longer open.")
+        gig = gigs[0]
+
+        live = JobBoardBooking.objects.filter(event=gig.event, cancelled_at__isnull=True)
+        if live.filter(
+            Q(phone=applicant.phone) | Q(email__iexact=applicant.email)
+        ).exists():
+            raise ApplyError("already_booked", "You're already booked on this gig.")
+
+        if gig.spots_left > 0:
+            raise ApplyError(
+                "not_full",
+                "This gig still has open shifts — book it directly instead.",
+            )
+
+        ambassador, _ = get_or_create_checkin_ambassador(
+            first_name=applicant.first_name,
+            last_name=applicant.last_name,
+            phone=applicant.phone,
+            email=applicant.email,
+        )
+        if AmbassadorEvent.objects.filter(
+            event=gig.event, ambassador=ambassador, is_approved=True
+        ).exists():
+            raise ApplyError("already_booked", "You're already booked on this gig.")
+
+        if referral_code:
+            _attribute_referral_safe(referral_code, getattr(ambassador, "user", None))
+
+        event_uuid_str = str(gig.event.uuid)
+        existing = waitlist_entries_for_events(
+            board.tenant_id, event_uuids=[event_uuid_str]
+        ).get(event_uuid_str, [])
+        for idx, entry in enumerate(existing):
+            if entry.get("phone") == applicant.phone or (
+                applicant.email and entry.get("email", "").lower() == applicant.email.lower()
+            ):
+                return {
+                    "ok": True,
+                    "status": "already_waitlisted",
+                    "gigId": event_uuid_str,
+                    "label": f"{gig.venue} · {date_label(gig)}",
+                    "waitlistCount": len(existing),
+                    "position": idx + 1,
+                    "message": "You're already on the backup waitlist for this gig.",
+                }
+
+        WorkspaceAuditLog.objects.create(
+            tenant=board.tenant,
+            actor=ambassador.user if getattr(ambassador, "user_id", None) else None,
+            category=WAITLIST_CATEGORY,
+            action="joined",
+            target_type="jobboard_gig",
+            target_id=event_uuid_str,
+            summary=f"Waitlist: {applicant.full_name} for {gig.venue} ({date_label(gig)})"[:500],
+            metadata={
+                "gig_uuid": event_uuid_str,
+                "event_id": int(gig.event.id),
+                "ambassador_id": int(ambassador.id) if getattr(ambassador, "id", None) else None,
+                "name": applicant.full_name,
+                "phone": applicant.phone,
+                "email": applicant.email,
+                "note": applicant.note,
+                "joined_at": now.isoformat(),
+                "referral_code": (referral_code or "").strip().upper()[:32],
+                "brand_label": config.brand_label,
+            },
+        )
+        new_count = len(existing) + 1
+        return {
+            "ok": True,
+            "status": "waitlisted",
+            "gigId": event_uuid_str,
+            "label": f"{gig.venue} · {date_label(gig)}",
+            "waitlistCount": new_count,
+            "position": new_count,
+            "message": "You're on the backup waitlist. We'll reach out first if a spot opens.",
+        }
 
 
 # ── Admin ─────────────────────────────────────────────────────────────

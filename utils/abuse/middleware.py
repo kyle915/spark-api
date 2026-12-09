@@ -15,10 +15,13 @@ session/JWT database work on floods. Fails open on database errors.
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from collections.abc import Callable
 
 from asgiref.sync import iscoroutinefunction
 from django.conf import settings
+from django.core.cache import cache
 from django.db import DatabaseError
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.utils.decorators import sync_and_async_middleware
@@ -27,6 +30,7 @@ from .identity import client_ip
 from .limiter import RateLimitResult, ahit_many, hit_many
 
 logger = logging.getLogger("spark.abuse")
+_MEDIA_CACHE_LOCK = threading.Lock()
 
 _STRIPE_WEBHOOK_PATH = "/api/public/stripe-billing/webhook"
 
@@ -88,27 +92,81 @@ def _classify_path(path: str) -> str | None:
     return None
 
 
-def _rules_for_request(request: HttpRequest) -> list[tuple[str, int, int]] | None:
+def _bucket_and_rules_for_request(
+    request: HttpRequest,
+) -> tuple[str | None, list[tuple[str, int, int]] | None]:
     if not getattr(settings, "ABUSE_GUARDRAILS_ENABLED", True):
-        return None
+        return None, None
     if not getattr(settings, "ABUSE_HTTP_RATE_LIMIT_ENABLED", True):
-        return None
+        return None, None
     if request.method == "OPTIONS":
-        return None
+        return None, None
 
     path = getattr(request, "path_info", "") or getattr(request, "path", "") or ""
     bucket = _classify_path(path)
     if bucket is None:
-        return None
+        return None, None
 
     min_key, min_default, hr_key, hr_default = _TIER_SETTINGS[bucket]
     per_minute = int(getattr(settings, min_key, min_default))
     per_hour = int(getattr(settings, hr_key, hr_default))
     ip = client_ip(request)
-    return [
+    return bucket, [
         (f"http:{bucket}:ip{ip}:1m", per_minute, 60),
         (f"http:{bucket}:ip{ip}:1h", per_hour, 3600),
     ]
+
+
+def _rules_for_request(request: HttpRequest) -> list[tuple[str, int, int]] | None:
+    _, rules = _bucket_and_rules_for_request(request)
+    return rules
+
+
+def _use_cache_limiter(bucket: str | None, request: HttpRequest) -> bool:
+    """Read-only media/thumb GETs use fast cache counters instead of Postgres writes."""
+    return bucket == "media" and (request.method or "").upper() in ("GET", "HEAD")
+
+
+def _hit_many_cache(
+    rules: list[tuple[str, int, int]], *, now: float | None = None
+) -> RateLimitResult | None:
+    """Fast cache-backed fixed-window counter for high-volume read-only media GETs.
+
+    Eliminates 60+ serialized Postgres ``INSERT ... ON CONFLICT DO UPDATE``
+    writes per gallery page load while preserving real per-IP 1m / 1h
+    throttling. Fails open on cache backend errors.
+    """
+    active = [(k[:200], lim, win) for k, lim, win in rules if lim > 0]
+    if not active:
+        return None
+    ts = time.time() if now is None else now
+    worst: RateLimitResult | None = None
+    for key, limit, window in active:
+        window_idx = int(ts // window)
+        retry_after = int((window_idx + 1) * window - ts) + 1
+        cache_key = f"abuse:rl:{key}:{window_idx}"
+        try:
+            with _MEDIA_CACHE_LOCK:
+                if cache.add(cache_key, 1, timeout=window + 5):
+                    count = 1
+                else:
+                    try:
+                        count = int(cache.incr(cache_key))
+                    except ValueError:
+                        cache.set(cache_key, 1, timeout=window + 5)
+                        count = 1
+        except Exception:  # noqa: BLE001 — fail open like Postgres limiter
+            logger.warning(
+                "Cache HTTP media rate limiter failed for %s — failing open",
+                key,
+                exc_info=True,
+            )
+            continue
+        if count > limit:
+            res = RateLimitResult(False, count, limit, window, retry_after, key=key)
+            if worst is None or res.retry_after > worst.retry_after:
+                worst = res
+    return worst
 
 
 def _rate_limited_response(blocked: RateLimitResult) -> HttpResponse:
@@ -131,15 +189,18 @@ def rate_limit_middleware(get_response: Callable):
     if iscoroutinefunction(get_response):
 
         async def middleware(request: HttpRequest):
-            rules = _rules_for_request(request)
+            bucket, rules = _bucket_and_rules_for_request(request)
             if rules:
-                try:
-                    blocked = await ahit_many(rules)
-                except DatabaseError:
-                    logger.warning(
-                        "HTTP rate limiter failed — failing open", exc_info=True
-                    )
-                    blocked = None
+                if _use_cache_limiter(bucket, request):
+                    blocked = _hit_many_cache(rules)
+                else:
+                    try:
+                        blocked = await ahit_many(rules)
+                    except DatabaseError:
+                        logger.warning(
+                            "HTTP rate limiter failed — failing open", exc_info=True
+                        )
+                        blocked = None
                 if blocked is not None:
                     return _rate_limited_response(blocked)
             return await get_response(request)
@@ -147,15 +208,18 @@ def rate_limit_middleware(get_response: Callable):
     else:
 
         def middleware(request: HttpRequest):  # type: ignore[misc]
-            rules = _rules_for_request(request)
+            bucket, rules = _bucket_and_rules_for_request(request)
             if rules:
-                try:
-                    blocked = hit_many(rules)
-                except DatabaseError:
-                    logger.warning(
-                        "HTTP rate limiter failed — failing open", exc_info=True
-                    )
-                    blocked = None
+                if _use_cache_limiter(bucket, request):
+                    blocked = _hit_many_cache(rules)
+                else:
+                    try:
+                        blocked = hit_many(rules)
+                    except DatabaseError:
+                        logger.warning(
+                            "HTTP rate limiter failed — failing open", exc_info=True
+                        )
+                        blocked = None
                 if blocked is not None:
                     return _rate_limited_response(blocked)
             return get_response(request)

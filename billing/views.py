@@ -16,10 +16,15 @@ Bad / expired tokens 4xx in the SAME shape as the other public flows:
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import time
 from decimal import Decimal
 from typing import Any
 
+from django.conf import settings
+from django.core.cache import cache
+from django.db import connection
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
@@ -27,8 +32,123 @@ from django.views.decorators.http import require_http_methods
 from billing import models
 from billing.pdf import InvoicePdfError, generate_invoice_pdf
 from billing.tokens import BadSignature, SignatureExpired, verify_invoice_token
+from utils.abuse.identity import client_ip
+from utils.abuse.limiter import hit as limiter_hit
 
 logger = logging.getLogger(__name__)
+
+_PUBLIC_PDF_IP_PER_MIN = 10
+_PUBLIC_PDF_IP_PER_HOUR = 40
+_PUBLIC_PDF_CACHE_TTL_SECONDS = 600
+
+
+def _check_pdf_rate_limit(request: HttpRequest) -> HttpResponse | None:
+    """Tight per-IP rate limit on public WeasyPrint invoice PDF renders."""
+    if not getattr(settings, "ABUSE_GUARDRAILS_ENABLED", True):
+        return None
+    if not getattr(settings, "ABUSE_HTTP_RATE_LIMIT_ENABLED", True):
+        return None
+
+    ip = client_ip(request)
+    per_min = int(
+        getattr(settings, "PUBLIC_PDF_IP_PER_MINUTE", _PUBLIC_PDF_IP_PER_MIN)
+    )
+    per_hr = int(
+        getattr(settings, "PUBLIC_PDF_IP_PER_HOUR", _PUBLIC_PDF_IP_PER_HOUR)
+    )
+    active = [
+        (k[:200], lim, win)
+        for k, lim, win in (
+            (f"pub:invoice_pdf:ip:{ip}:1m", per_min, 60),
+            (f"pub:invoice_pdf:ip:{ip}:1h", per_hr, 3600),
+        )
+        if lim > 0
+    ]
+    if not active:
+        return None
+
+    def _resp_429(retry_after: int) -> JsonResponse:
+        resp = JsonResponse(
+            {
+                "error": "rate_limited",
+                "message": "Too many PDF requests — please slow down and try again shortly.",
+            },
+            status=429,
+        )
+        resp["Retry-After"] = str(max(int(retry_after), 1))
+        resp["Cache-Control"] = "no-store"
+        return resp
+
+    db_blocked = (
+        getattr(getattr(connection, "ensure_connection", None), "__name__", "")
+        == "_blocking_wrapper"
+    )
+    degraded = db_blocked
+    worst_retry = 0
+    if not db_blocked:
+        for key, lim, win in active:
+            try:
+                res = limiter_hit(key, lim, win)
+            except Exception:  # noqa: BLE001
+                degraded = True
+                break
+            if res.degraded:
+                degraded = True
+                break
+            if not res.allowed and res.retry_after > worst_retry:
+                worst_retry = res.retry_after
+        if not degraded:
+            return _resp_429(worst_retry) if worst_retry > 0 else None
+
+    now = time.time()
+    worst_retry = 0
+    try:
+        for key, lim, win in active:
+            bucket = int(now // win)
+            retry_after = int((bucket + 1) * win - now) + 1
+            ckey = f"rl:v1:{key}:{bucket}"
+            if cache.add(ckey, 1, timeout=win + 5):
+                count = 1
+            else:
+                try:
+                    count = int(cache.incr(ckey))
+                except Exception:  # noqa: BLE001
+                    count = int(cache.get(ckey) or 0) + 1
+                    cache.set(ckey, count, timeout=win + 5)
+            if count > lim and retry_after > worst_retry:
+                worst_retry = retry_after
+    except Exception:  # noqa: BLE001
+        return None
+    return _resp_429(worst_retry) if worst_retry > 0 else None
+
+
+def _invoice_pdf_cache_key(invoice_id: int, invoice) -> str:
+    """Build a versioned cache key from invoice identity + mutation stamp."""
+    items_sig = ""
+    rel = getattr(invoice, "line_items", None)
+    if rel is not None and hasattr(rel, "all"):
+        try:
+            items_sig = ";".join(
+                f"{getattr(li, 'id', '')}:{_iso_or_none(getattr(li, 'updated_at', None))}:{_money_str(getattr(li, 'amount', None))}"
+                for li in sorted(
+                    rel.all(),
+                    key=lambda i: (getattr(i, "sort_order", 0) or 0, getattr(i, "id", 0) or 0),
+                )
+            )
+        except Exception:  # noqa: BLE001
+            items_sig = ""
+    raw = "|".join(
+        [
+            str(invoice_id),
+            str(getattr(invoice, "uuid", "") or ""),
+            str(_iso_or_none(getattr(invoice, "updated_at", None)) or ""),
+            str(getattr(invoice, "status", "") or ""),
+            _money_str(getattr(invoice, "total", None)),
+            items_sig,
+        ]
+    )
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+    return f"pub_pdf:invoice:v1:{invoice_id}:{digest}"
 
 
 def _verify_or_4xx(token: str) -> int | HttpResponse:
@@ -155,10 +275,18 @@ def public_invoice_view(request: HttpRequest, token: str) -> HttpResponse:
 def public_invoice_pdf_view(request: HttpRequest, token: str) -> HttpResponse:
     """Stream the branded invoice PDF for a valid share token.
 
+    Rate-limited per IP and cached for 10 minutes keyed by invoice identity +
+    ``updated_at``/line-item signature so repeated public GETs avoid spinning
+    WeasyPrint synchronously on Cloud Run.
+
     A render failure (missing WeasyPrint native deps / a render error)
     returns a clean 500 — :func:`generate_invoice_pdf` raises
     :class:`InvoicePdfError` rather than letting the worker crash.
     """
+    limited = _check_pdf_rate_limit(request)
+    if limited is not None:
+        return limited
+
     verified = _verify_or_4xx(token)
     if isinstance(verified, HttpResponse):
         return verified
@@ -171,20 +299,38 @@ def public_invoice_pdf_view(request: HttpRequest, token: str) -> HttpResponse:
         return loaded
     invoice: models.Invoice = loaded
 
+    cache_key = _invoice_pdf_cache_key(invoice_id, invoice)
+    pdf_bytes: bytes | None = None
+    cache_hit = False
     try:
-        pdf_bytes = generate_invoice_pdf(invoice_id)
-    except InvoicePdfError as exc:
-        logger.exception(
-            "invoice_pdf: render failed for invoice_id=%s", invoice_id
-        )
-        return JsonResponse(
-            {"error": "pdf_failed", "message": str(exc)}, status=500
-        )
+        cached = cache.get(cache_key)
+        if isinstance(cached, (bytes, bytearray)) and cached:
+            pdf_bytes = bytes(cached)
+            cache_hit = True
+    except Exception:  # noqa: BLE001 — fail open if cache unavailable
+        pdf_bytes = None
+
+    if pdf_bytes is None:
+        try:
+            pdf_bytes = generate_invoice_pdf(invoice_id)
+        except InvoicePdfError as exc:
+            logger.exception(
+                "invoice_pdf: render failed for invoice_id=%s", invoice_id
+            )
+            return JsonResponse(
+                {"error": "pdf_failed", "message": str(exc)}, status=500
+            )
+        try:
+            if pdf_bytes:
+                cache.set(cache_key, pdf_bytes, timeout=_PUBLIC_PDF_CACHE_TTL_SECONDS)
+        except Exception:  # noqa: BLE001
+            pass
 
     response = HttpResponse(pdf_bytes, content_type="application/pdf")
     response["Content-Disposition"] = (
         f'inline; filename="{invoice.number or f"invoice-{invoice_id}"}.pdf"'
     )
+    response["X-PDF-Cache"] = "HIT" if cache_hit else "MISS"
     return response
 
 

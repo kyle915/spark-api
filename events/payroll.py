@@ -13,13 +13,17 @@ flags how many shifts were rate-less so the admin sees the gap.
 """
 from __future__ import annotations
 
+import logging
 from collections import defaultdict
 from datetime import date as _date
+from datetime import datetime, timedelta
+from datetime import timezone as _dt_tz
 
 import strawberry
 from strawberry import relay
 from asgiref.sync import sync_to_async
 from django.conf import settings
+from django.db import transaction
 from django.db.models import Sum
 
 from events.models import Event
@@ -27,8 +31,15 @@ from utils.graphql.permissions import IsSparkAdminAccess
 from utils.graphql.mixins import resolve_id_to_int
 from events.staffing_board import _accessible_tenants
 
+logger = logging.getLogger(__name__)
+
 # Default bonus payout per qualified BA referral (overridable via settings).
 DEFAULT_REFERRAL_BONUS_AMOUNT = 50.0
+# Wingspan payout statuses treated as settled/paid during reconciliation.
+_WINGSPAN_PAID_STATUSES = frozenset({"paid", "sent", "completed", "settled", "disbursed"})
+# Default dollar tolerance & post-period disbursement slack for Wingspan matching.
+WINGSPAN_RECONCILE_AMOUNT_TOLERANCE = 1.00
+WINGSPAN_RECONCILE_PAY_DATE_SLACK_DAYS = 14
 
 
 @strawberry.type
@@ -293,10 +304,14 @@ def compute_payroll_extras(
         if oop_custom:
             recap_to_amb = {rid: aid for rid, aid in oop_custom}
             seen_recaps: set[int] = set()
-            for recap_id, raw_val in CustomFieldValue.objects.filter(
-                custom_recap_id__in=list(recap_to_amb.keys()),
-                custom_field__name__iregex=_AMOUNT_FIELD_RE.pattern,
-            ).values_list("custom_recap_id", "value"):
+            for recap_id, raw_val in (
+                CustomFieldValue.objects.filter(
+                    custom_recap_id__in=list(recap_to_amb.keys()),
+                    custom_field__name__iregex=_AMOUNT_FIELD_RE.pattern,
+                )
+                .order_by("id")
+                .values_list("custom_recap_id", "value")
+            ):
                 if recap_id in seen_recaps:
                     continue
                 parsed = _parse_money(raw_val)
@@ -348,14 +363,14 @@ def compute_payroll_extras(
                 out[amb_id]["qualified_referrals_count"] += 1
                 out[amb_id]["referral_bonus"] += bonus_per_ref
 
-    # 5) Unresolved HIGH hours_check warnings (best-effort, fail-open)
+    # 5) Unresolved HIGH hours_check warnings (batched across all tenants, fail-open)
     if tenant_ids and event_ids:
         try:
             from hours_check.rules import HIGH as HC_HIGH
-            from hours_check.service import run_check
+            from hours_check.service import run_check_many
 
-            for tid in sorted(tenant_ids):
-                report = run_check(tid, start, end)
+            reports = run_check_many(sorted(tenant_ids), start, end)
+            for report in reports.values():
                 for checked_shift in report.shifts:
                     aid = checked_shift.facts.ambassador_id
                     if aid not in out:
@@ -368,7 +383,12 @@ def compute_payroll_extras(
                     if hi_unresolved > 0:
                         out[aid]["high_hours_check_warnings"] += hi_unresolved
         except Exception:  # noqa: BLE001 — never fail payroll over hours_check
-            pass
+            logger.exception(
+                "compute_payroll_extras: hours_check batch failed tenants=%s start=%s end=%s",
+                sorted(tenant_ids),
+                start,
+                end,
+            )
 
     return out
 
@@ -927,6 +947,264 @@ class PayrollActionResponse:
 
 
 @strawberry.type
+class WingspanReconcileMatch:
+    approval_uuid: str
+    ambassador_uuid: str
+    ambassador_email: str
+    tenant_name: str
+    payment_id: str
+    amount: float
+    expected_amount: float | None = None
+    paid_at: str | None = None
+
+
+@strawberry.type
+class WingspanReconcileResult:
+    success: bool
+    connected: bool
+    dry_run: bool
+    checked_approvals: int = 0
+    checked_payments: int = 0
+    matched_count: int = 0
+    updated_count: int = 0
+    unmatched_approvals: int = 0
+    matches: list[WingspanReconcileMatch] = strawberry.field(default_factory=list)
+    message: str = ""
+
+
+def _parse_wingspan_pay_date(raw: str | None) -> tuple[_date | None, datetime | None]:
+    """Parse a Wingspan ``payDate`` / ``createdAt`` string into (date, aware UTC datetime)."""
+    if not raw or not str(raw).strip():
+        return None, None
+    text = str(raw).strip()
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_dt_tz.utc)
+        return dt.date(), dt
+    except ValueError:
+        pass
+    try:
+        d = _date.fromisoformat(text[:10])
+        return d, datetime(d.year, d.month, d.day, tzinfo=_dt_tz.utc)
+    except ValueError:
+        return None, None
+
+
+async def reconcile_wingspan_payroll_approvals(
+    start: _date,
+    end: _date,
+    dry_run: bool = False,
+    *,
+    amount_tolerance: float = WINGSPAN_RECONCILE_AMOUNT_TOLERANCE,
+    pay_date_slack_days: int = WINGSPAN_RECONCILE_PAY_DATE_SLACK_DAYS,
+) -> dict:
+    """Reconcile paid Wingspan disbursements against approved-but-unpaid
+    ``PayrollApproval`` rows over ``[start, end]``.
+
+    Reads Wingspan payments via ``wingspan.client`` (read-only), matches by
+    normalized BA email + payout date window + amount tolerance, and stamps
+    ``PayrollApproval.paid_at`` inside ``transaction.atomic()`` unless
+    ``dry_run=True``.
+    """
+    from wingspan import client as ws_client
+
+    if not ws_client.is_connected():
+        return {
+            "success": True,
+            "connected": False,
+            "dry_run": dry_run,
+            "checked_approvals": 0,
+            "checked_payments": 0,
+            "matched_count": 0,
+            "updated_count": 0,
+            "unmatched_approvals": 0,
+            "matches": [],
+            "message": "Wingspan is not connected — set WINGSPAN_API_KEY to reconcile payouts.",
+        }
+
+    try:
+        payments = await ws_client.list_payments(limit=200)
+    except ws_client.WingspanAPIError as exc:
+        logger.warning("Wingspan reconciliation fetch failed: %s", exc)
+        return {
+            "success": False,
+            "connected": True,
+            "dry_run": dry_run,
+            "checked_approvals": 0,
+            "checked_payments": 0,
+            "matched_count": 0,
+            "updated_count": 0,
+            "unmatched_approvals": 0,
+            "matches": [],
+            "message": f"Wingspan API error: {exc}",
+        }
+
+    paid_payments: list[tuple[object, str, float, _date, datetime]] = []
+    for p in payments:
+        status = (getattr(p, "status", None) or "").strip().lower()
+        if status not in _WINGSPAN_PAID_STATUSES:
+            continue
+        email = (getattr(p, "contractor_email", None) or "").strip().lower()
+        amount = getattr(p, "amount", None)
+        if not email or amount is None:
+            continue
+        pay_d, pay_dt = _parse_wingspan_pay_date(getattr(p, "pay_date", None))
+        if pay_d is None or pay_dt is None:
+            continue
+        paid_payments.append((p, email, float(amount), pay_d, pay_dt))
+
+    slack = timedelta(days=max(0, int(pay_date_slack_days)))
+    tol = max(0.0, float(amount_tolerance))
+
+    def _match_and_stamp() -> dict:
+        from events.models import PayrollApproval
+
+        approvals = list(
+            PayrollApproval.objects.select_related(
+                "ambassador", "ambassador__user", "tenant"
+            )
+            .filter(
+                paid_at__isnull=True,
+                period_start__lte=end,
+                period_end__gte=start,
+            )
+            .order_by("period_start", "id")
+        )
+
+        # Group candidate paid Wingspan payouts by normalized email.
+        payments_by_email: dict[str, list[tuple[int, object, float, _date, datetime]]] = (
+            defaultdict(list)
+        )
+        for idx, (p, email, amt, pay_d, pay_dt) in enumerate(paid_payments):
+            payments_by_email[email].append((idx, p, amt, pay_d, pay_dt))
+
+        used_payment_indices: set[int] = set()
+        matched_approval_ids: set[int] = set()
+        matched_updates: list[tuple[int, datetime]] = []
+        match_rows: list[dict] = []
+
+        # Pass 1: 1-to-1 match per approval row (closest amount within tolerance).
+        for ap in approvals:
+            user = getattr(getattr(ap, "ambassador", None), "user", None)
+            email = (getattr(user, "email", None) or "").strip().lower()
+            if not email or email not in payments_by_email:
+                continue
+            expected = (
+                float(ap.estimated_pay) if ap.estimated_pay is not None else None
+            )
+            if expected is None:
+                continue
+            win_start = ap.period_start
+            win_end = ap.period_end + slack
+
+            best_choice = None
+            best_diff = tol + 1.0
+            for idx, p, amt, pay_d, pay_dt in payments_by_email[email]:
+                if idx in used_payment_indices:
+                    continue
+                if not (win_start <= pay_d <= win_end):
+                    continue
+                diff = abs(amt - expected)
+                if diff <= tol and diff < best_diff:
+                    best_diff = diff
+                    best_choice = (idx, p, amt, pay_d, pay_dt)
+
+            if best_choice is not None:
+                idx, p, amt, _pay_d, pay_dt = best_choice
+                used_payment_indices.add(idx)
+                matched_approval_ids.add(ap.id)
+                matched_updates.append((ap.id, pay_dt))
+                match_rows.append(
+                    {
+                        "approval_uuid": str(ap.uuid),
+                        "ambassador_uuid": str(getattr(ap.ambassador, "uuid", "")),
+                        "ambassador_email": email,
+                        "tenant_name": getattr(ap.tenant, "name", "") or "",
+                        "payment_id": str(p.id),
+                        "amount": round(amt, 2),
+                        "expected_amount": round(expected, 2),
+                        "paid_at": pay_dt.isoformat(),
+                    }
+                )
+
+        # Pass 2: combined multi-tenant payout for same BA email + pay period.
+        unmatched_groups: dict[tuple[str, _date, _date], list] = defaultdict(list)
+        for ap in approvals:
+            if ap.id in matched_approval_ids or ap.estimated_pay is None:
+                continue
+            user = getattr(getattr(ap, "ambassador", None), "user", None)
+            email = (getattr(user, "email", None) or "").strip().lower()
+            if email and email in payments_by_email:
+                unmatched_groups[(email, ap.period_start, ap.period_end)].append(ap)
+
+        for (email, p_start, p_end), group in unmatched_groups.items():
+            if len(group) < 2:
+                continue
+            combined_expected = sum(float(ap.estimated_pay) for ap in group)
+            win_start = p_start
+            win_end = p_end + slack
+            best_choice = None
+            best_diff = tol + 1.0
+            for idx, p, amt, pay_d, pay_dt in payments_by_email[email]:
+                if idx in used_payment_indices:
+                    continue
+                if not (win_start <= pay_d <= win_end):
+                    continue
+                diff = abs(amt - combined_expected)
+                if diff <= tol and diff < best_diff:
+                    best_diff = diff
+                    best_choice = (idx, p, amt, pay_d, pay_dt)
+
+            if best_choice is not None:
+                idx, p, amt, _pay_d, pay_dt = best_choice
+                used_payment_indices.add(idx)
+                for ap in group:
+                    matched_approval_ids.add(ap.id)
+                    matched_updates.append((ap.id, pay_dt))
+                    match_rows.append(
+                        {
+                            "approval_uuid": str(ap.uuid),
+                            "ambassador_uuid": str(getattr(ap.ambassador, "uuid", "")),
+                            "ambassador_email": email,
+                            "tenant_name": getattr(ap.tenant, "name", "") or "",
+                            "payment_id": str(p.id),
+                            "amount": round(amt, 2),
+                            "expected_amount": round(float(ap.estimated_pay), 2),
+                            "paid_at": pay_dt.isoformat(),
+                        }
+                    )
+
+        updated_count = 0
+        if not dry_run and matched_updates:
+            with transaction.atomic():
+                for ap_id, pay_dt in matched_updates:
+                    updated_count += PayrollApproval.objects.filter(
+                        id=ap_id, paid_at__isnull=True
+                    ).update(paid_at=pay_dt)
+
+        verb = "Would mark" if dry_run else "Marked"
+        count_display = len(matched_updates) if dry_run else updated_count
+        return {
+            "success": True,
+            "connected": True,
+            "dry_run": dry_run,
+            "checked_approvals": len(approvals),
+            "checked_payments": len(paid_payments),
+            "matched_count": len(matched_updates),
+            "updated_count": updated_count,
+            "unmatched_approvals": len(approvals) - len(matched_updates),
+            "matches": match_rows,
+            "message": (
+                f"{verb} {count_display} payroll approval(s) paid from "
+                f"{len(paid_payments)} Wingspan payout(s)."
+            ),
+        }
+
+    return await sync_to_async(_match_and_stamp)()
+
+
+@strawberry.type
 class PayrollMutations:
     # Spark admins only (IsSparkAdminAccess, DB-backed). These sign off and
     # record pay for BA hours; the only screen that calls them is the
@@ -956,11 +1234,54 @@ class PayrollMutations:
         """Undo a sign-off (removes the approval rows for the period)."""
         return await _payroll_action(info, input, kind="unapprove")
 
+    @strawberry.mutation(permission_classes=[IsSparkAdminAccess])
+    async def reconcile_wingspan_payroll_approvals(
+        self,
+        info: strawberry.Info,
+        start_date: str,
+        end_date: str,
+        dry_run: bool = False,
+    ) -> WingspanReconcileResult:
+        """Reconcile paid Wingspan disbursements against approved-but-unpaid
+        ``PayrollApproval`` rows over ``[startDate, endDate]``. Staff only."""
+        try:
+            start = _date.fromisoformat(str(start_date))
+            end = _date.fromisoformat(str(end_date))
+        except (TypeError, ValueError):
+            return WingspanReconcileResult(
+                success=False,
+                connected=False,
+                dry_run=bool(dry_run),
+                message="Invalid startDate or endDate (expected YYYY-MM-DD).",
+            )
+        if end < start:
+            return WingspanReconcileResult(
+                success=False,
+                connected=False,
+                dry_run=bool(dry_run),
+                message="endDate must be on or after startDate.",
+            )
+
+        res = await reconcile_wingspan_payroll_approvals(
+            start, end, dry_run=bool(dry_run)
+        )
+        return WingspanReconcileResult(
+            success=res["success"],
+            connected=res["connected"],
+            dry_run=res["dry_run"],
+            checked_approvals=res["checked_approvals"],
+            checked_payments=res["checked_payments"],
+            matched_count=res["matched_count"],
+            updated_count=res["updated_count"],
+            unmatched_approvals=res["unmatched_approvals"],
+            matches=[WingspanReconcileMatch(**m) for m in res["matches"]],
+            message=res["message"],
+        )
+
 
 async def _payroll_action(
     info: strawberry.Info, input: "ApprovePayrollInput", *, kind: str
 ) -> PayrollActionResponse:
-    from datetime import datetime, timezone as _tz
     from decimal import Decimal
 
     user = info.context.request.user
@@ -993,32 +1314,33 @@ async def _payroll_action(
                 tenant_id=tid, period_start=start, period_end=end,
                 ambassador_id__in=amb_ids,
             ).delete()
-            return True, f"Removed sign-off for {len(amb_ids)} BA(s).", len(amb_ids)
+            return True, f"Removed sign-off for {n} BA(s).", n
 
         if kind == "paid":
             n = PayrollApproval.objects.filter(
                 tenant_id=tid, period_start=start, period_end=end,
                 ambassador_id__in=amb_ids, paid_at__isnull=True,
-            ).update(paid_at=datetime.now(_tz.utc))
+            ).update(paid_at=datetime.now(_dt_tz.utc))
             return True, f"Marked {n} BA(s) paid.", n
 
-        # approve — snapshot hours + pay, upsert.
+        # approve — snapshot hours + pay, atomic batch upsert.
         snap = _compute_period_hours(tid, start, end, amb_ids)
         count = 0
-        for aid in amb_ids:
-            s = snap.get(aid, {"hours": 0.0, "pay": 0.0, "any": False})
-            PayrollApproval.objects.update_or_create(
-                tenant_id=tid, ambassador_id=aid,
-                period_start=start, period_end=end,
-                defaults=dict(
-                    hours=Decimal(str(round(s["hours"], 2))),
-                    estimated_pay=(
-                        Decimal(str(round(s["pay"], 2))) if s["any"] else None
+        with transaction.atomic():
+            for aid in amb_ids:
+                s = snap.get(aid, {"hours": 0.0, "pay": 0.0, "any": False})
+                PayrollApproval.objects.update_or_create(
+                    tenant_id=tid, ambassador_id=aid,
+                    period_start=start, period_end=end,
+                    defaults=dict(
+                        hours=Decimal(str(round(s["hours"], 2))),
+                        estimated_pay=(
+                            Decimal(str(round(s["pay"], 2))) if s["any"] else None
+                        ),
+                        approved_by=user if getattr(user, "id", None) else None,
                     ),
-                    approved_by=user if getattr(user, "id", None) else None,
-                ),
-            )
-            count += 1
+                )
+                count += 1
         return True, f"Approved {count} BA(s).", count
 
     ok, msg, count = await sync_to_async(_go)()

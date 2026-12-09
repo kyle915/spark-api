@@ -661,14 +661,15 @@ _FEEDBACK_QUALITY_SYSTEM_PROMPT = (
 )
 
 
-def _ai_feedback_flag(feedback_texts: list[str]) -> dict | None:
-    """Ask the model whether the feedback is low-quality; a flag dict or None.
+def _evaluate_ai_feedback(feedback_texts: list[str]) -> tuple[bool, dict | None]:
+    """Ask the model whether the feedback is low-quality.
 
-    Bounded prompt (snippet + char capped). Returns a ``low_feedback_quality``
-    flag (low severity) ONLY when the model is confident the feedback is thin;
-    returns None on a "fine" verdict, on no/empty text, on a missing key, or on
-    ANY AI/parse failure. NEVER raises — the caller treats None as "AI added
-    nothing".
+    Returns ``(definitive, flag)`` where ``definitive`` is True ONLY when the
+    model returned a valid structured boolean verdict (``low_quality`` True or
+    False). On transient errors (``AiUnavailable``, spend cap, timeout, HTTP
+    error, ``None`` / unparseable payload), returns ``(False, None)`` so
+    callers NEVER permanently poison :class:`RecapQualitySnapshot` with
+    ``low_quality=False``.
     """
     # Bound the material BEFORE composing the prompt (count + cumulative chars).
     snippets: list[str] = []
@@ -684,7 +685,7 @@ def _ai_feedback_flag(feedback_texts: list[str]) -> dict | None:
         if len(snippets) >= _AI_MAX_SNIPPETS:
             break
     if not snippets:
-        return None
+        return False, None
 
     user_prompt = "\n".join(
         ["Feedback snippets (one per line):", ""] + [f"- {s}" for s in snippets]
@@ -700,13 +701,20 @@ def _ai_feedback_flag(feedback_texts: list[str]) -> dict | None:
             user_prompt,
             schema=_FEEDBACK_QUALITY_SCHEMA,
             small=True,
+            service_tier="flex",
         )
     except Exception:
-        # AiUnavailable (no key) or anything else -> degrade silently.
-        return None
+        # AiUnavailable (no key / spend cap / timeout) or anything else ->
+        # transient failure, degrade silently without persisting a snapshot.
+        return False, None
 
-    if not isinstance(result, dict) or result.get("low_quality") is not True:
-        return None
+    if not isinstance(result, dict):
+        return False, None
+    verdict = result.get("low_quality")
+    if not isinstance(verdict, bool):
+        return False, None
+    if verdict is False:
+        return True, None
 
     reason = result.get("reason")
     label = "Feedback looks thin or low-effort."
@@ -716,17 +724,30 @@ def _ai_feedback_flag(feedback_texts: list[str]) -> dict | None:
         if len(clipped) > 120:
             clipped = clipped[:119].rstrip() + "…"
         label = f"Feedback looks thin or low-effort: {clipped}"
-    return _flag("low_feedback_quality", label, "low")
+    return True, _flag("low_feedback_quality", label, "low")
+
+
+def _ai_feedback_flag(feedback_texts: list[str]) -> dict | None:
+    """Ask the model whether the feedback is low-quality; a flag dict or None."""
+    _definitive, flag = _evaluate_ai_feedback(feedback_texts)
+    return flag
+
+
+def _flag_from_snapshot(snapshot) -> dict | None:
+    if snapshot is not None and snapshot.low_quality:
+        label = snapshot.label or "Feedback looks thin or low-effort."
+        return _flag("low_feedback_quality", label, "low")
+    return None
 
 
 def _maybe_ai_flag(recap_id: int, is_custom: bool, facts: _RecapFacts) -> dict | None:
     """Return the cached/computed AI low-quality flag, or None.
 
-    Caches the AI verdict in a :class:`recaps.models.RecapQualitySnapshot` keyed
-    by ``(recap_id, is_custom)`` so the OpenAI call fires ~once per recap. On a
-    cache hit the stored flag is rebuilt without an AI call; on a miss the AI is
-    asked and the verdict (flag-or-no-flag) is persisted. NEVER raises: any DB
-    or AI failure degrades to None (deterministic-only).
+    Caches definitive AI verdicts in :class:`recaps.models.RecapQualitySnapshot`
+    keyed by ``(recap_id, is_custom)`` so the OpenAI call fires ~once per recap.
+    Transient AI failures NEVER persist a ``low_quality=False`` row, and an
+    ``IntegrityError`` race on insert returns the winning row without making a
+    second OpenAI call. NEVER raises: any DB or AI failure degrades cleanly.
     """
     # No feedback at all -> nothing for the AI to judge (the deterministic
     # ``no_feedback`` flag already covers that case). Skip the call entirely.
@@ -734,6 +755,10 @@ def _maybe_ai_flag(recap_id: int, is_custom: bool, facts: _RecapFacts) -> dict |
         return None
 
     try:
+        import contextlib
+
+        from django.db import IntegrityError, connection, transaction
+
         from recaps.models import RecapQualitySnapshot
     except Exception:
         return None
@@ -742,32 +767,53 @@ def _maybe_ai_flag(recap_id: int, is_custom: bool, facts: _RecapFacts) -> dict |
         snapshot = RecapQualitySnapshot.objects.filter(
             recap_id=recap_id, is_custom=is_custom
         ).first()
-        if snapshot is not None:
-            # Cache hit: rebuild the flag from the stored verdict, no AI call.
-            if snapshot.low_quality:
-                label = snapshot.label or "Feedback looks thin or low-effort."
-                return _flag("low_feedback_quality", label, "low")
-            return None
-
-        # Cache miss: ask the model, then persist whatever it decided so the
-        # next read is free (we store the negative verdict too, to avoid
-        # re-asking on every hit).
-        flag = _ai_feedback_flag(facts.feedback_texts)
-        RecapQualitySnapshot.objects.create(
-            recap_id=recap_id,
-            is_custom=is_custom,
-            low_quality=flag is not None,
-            label=(flag["label"] if flag is not None else ""),
-        )
-        return flag
     except Exception:
-        # DB hiccup / race on the unique key / anything else -> just try the
-        # AI directly (still never raises) so we degrade to deterministic-only
-        # rather than dropping the signal.
+        # DB hiccup before calling AI -> run AI once directly (never raises).
         try:
             return _ai_feedback_flag(facts.feedback_texts)
         except Exception:
             return None
+
+    if snapshot is not None:
+        # Cache hit: rebuild the flag from the stored verdict, no AI call.
+        return _flag_from_snapshot(snapshot)
+
+    # Cache miss: ask the model once. Only persist definitive boolean verdicts
+    # so transient AI outages / spend-cap errors never poison Postgres.
+    definitive, flag = _evaluate_ai_feedback(facts.feedback_texts)
+    if not definitive:
+        return None
+
+    try:
+        savepoint = (
+            transaction.atomic()
+            if getattr(connection, "in_atomic_block", False)
+            else contextlib.nullcontext()
+        )
+        with savepoint:
+            RecapQualitySnapshot.objects.create(
+                recap_id=recap_id,
+                is_custom=is_custom,
+                low_quality=flag is not None,
+                label=(flag["label"] if flag is not None else ""),
+            )
+        return flag
+    except IntegrityError:
+        # Another worker won the unique-key race; return the winning stored
+        # row without making a second OpenAI call.
+        try:
+            winner = RecapQualitySnapshot.objects.filter(
+                recap_id=recap_id, is_custom=is_custom
+            ).first()
+            if winner is not None:
+                return _flag_from_snapshot(winner)
+        except Exception:
+            pass
+        return flag
+    except Exception:
+        # Persist failed for a non-race reason; return the already-computed
+        # verdict without re-calling OpenAI.
+        return flag
 
 
 # ---------------------------------------------------------------------------
@@ -866,7 +912,7 @@ def _load_facts(recap_id: int, is_custom: bool) -> _RecapFacts:
 
         custom_recap = (
             CustomRecap.objects.filter(id=recap_id)
-            .prefetch_related("custom_recap_files", "custom_field_value")
+            .prefetch_related("custom_recap_files")
             .first()
         )
         if custom_recap is None:

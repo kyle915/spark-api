@@ -1080,6 +1080,9 @@ def read_pending_receipts(
     per UTC day). ``dry_run`` reads nothing and reports what would be read.
     ``recap_ids`` lists the recaps whose receipts changed, for the flag
     checker."""
+    from contextlib import nullcontext
+
+    from digest.cron_views import cron_advisory_lock
     from recaps.heic_conversion import display_blob_name, is_heic_blob
     from recaps.models import ReceiptReading
     from recaps.pdf import downscale_image_bytes
@@ -1089,111 +1092,142 @@ def read_pending_receipts(
         "read": 0, "unreadable": 0, "not_a_receipt": 0, "failed": 0,
         "skipped": 0, "errors": 0,
     }
-    pending = pending_receipt_files(
-        tenant_id=tenant_id, since_days=since_days, reread_older=reread_older,
-        date_from=date_from, date_to=date_to, file_ids=file_ids,
+    lock_ctx = (
+        nullcontext(True)
+        if dry_run
+        else cron_advisory_lock("read-recap-receipts")
     )
-    cap = daily_cap()
-    used = model_calls_today()
-    remaining = max(0, cap - used)
-    report_extra = {
-        "daily_cap": cap, "model_calls_today": used, "capped": False,
-        "dry_run": dry_run, "recap_ids": [],
-    }
-    if dry_run:
-        waiting = pending.count()
-        out = {
-            **counts, **report_extra, "ai_unavailable": False,
-            "would_read": min(waiting, limit, remaining), "waiting": waiting,
-        }
-        if file_ids:
-            out["files"] = [_file_summary(f) for f in pending[:limit]]
-        return out
-    budget = min(limit, remaining)
-    if budget <= 0:
-        return {**counts, **report_extra, "capped": True, "ai_unavailable": False}
-
-    hints: dict[int, tuple[str, set[str]]] = {}
-    touched: set[int] = set()
-    for recap_file in pending[:budget]:
-        blob = extract_blob_name_from_url(str(recap_file.url)) or ""
-        if not blob or not _IMAGE_RE.search(blob):
-            counts["skipped"] += 1
-            continue
-        tenant = recap_file.custom_recap.tenant_id
-        if tenant not in hints:
-            try:
-                hints[tenant] = brand_hint_for_tenant(tenant)
-            except Exception:  # noqa: BLE001
-                hints[tenant] = ("", set())
-        hint, tokens = hints[tenant]
-        prior = ReceiptReading.objects.filter(custom_recap_file=recap_file).first()
-        attempts = (prior.attempts if prior else 0) + 1
-        try:
-            source = display_blob_name(blob) if is_heic_blob(blob) else blob
-            data = download_blob_bytes(source)
-            if not data:
-                counts["errors"] += 1
-                _save_failure(recap_file, attempts, "Photo could not be downloaded", called=False)
-                continue
-            data = downscale_image_bytes(data, max_dim=READ_MAX_DIM) or data
-            dhash = image_dhash(data)
-            reading = read_receipt_image(data, "image/jpeg", brand_hint=hint, tokens=tokens)
-        except AiUnavailable:
-            # No API key: nothing can be read this run; leave everything unread.
-            counts["skipped"] += 1
-            return {**counts, **report_extra, "ai_unavailable": True,
-                    "recap_ids": sorted(touched)}
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("receipt read failed for file %s: %s", recap_file.id, exc)
-            counts["errors"] += 1
-            _save_failure(recap_file, attempts, "Reading failed", called=True)
-            continue
-        status = reading.get("status") or "unreadable"
-        defaults = {
-            "status": status,
-            "total": reading.get("total"),
-            "merchant": reading.get("merchant", ""),
-            "receipt_date": reading.get("receipt_date", ""),
-            "store_number": reading.get("store_number", ""),
-            "charges": reading.get("charges", []),
-            "reader_version": READER_VERSION,
-            "image_dhash": dhash,
-            "attempts": attempts,
-            "error": str(reading.get("error") or "")[:200],
-            "model_called_at": timezone.now(),
-        }
-        for field in _SAVED_FIELDS:
-            if field in reading:
-                defaults[field] = reading[field]
-        if defaults.get("raw") is None:
-            defaults["raw"] = {}
-        reading_row, _ = ReceiptReading.objects.update_or_create(
-            custom_recap_file=recap_file, defaults=defaults
+    with lock_ctx as acquired:
+        if not acquired:
+            return {
+                **counts,
+                "daily_cap": daily_cap(),
+                "model_calls_today": 0,
+                "capped": False,
+                "dry_run": False,
+                "recap_ids": [],
+                "ai_unavailable": False,
+                "locked": True,
+                "skipped_reason": "locked",
+            }
+        pending = pending_receipt_files(
+            tenant_id=tenant_id, since_days=since_days, reread_older=reread_older,
+            date_from=date_from, date_to=date_to, file_ids=file_ids,
         )
-        counts[status if status in counts else "unreadable"] += 1
-        touched.add(recap_file.custom_recap_id)
-        # Success → auto-match; reread fail / drift → withdraw auto-links only.
-        try:
-            from pilot.finance import sync_auto_match_after_ocr
+        cap = daily_cap()
+        used = model_calls_today()
+        remaining = max(0, cap - used)
+        report_extra = {
+            "daily_cap": cap, "model_calls_today": used, "capped": False,
+            "dry_run": dry_run, "recap_ids": [],
+        }
+        if dry_run:
+            waiting = pending.count()
+            out = {
+                **counts, **report_extra, "ai_unavailable": False,
+                "would_read": min(waiting, limit, remaining), "waiting": waiting,
+            }
+            if file_ids:
+                out["files"] = [_file_summary(f) for f in pending[:limit]]
+            return out
+        budget = min(limit, remaining)
+        if budget <= 0:
+            return {**counts, **report_extra, "capped": True, "ai_unavailable": False}
 
-            sync_auto_match_after_ocr(reading_row)
-        except Exception:  # noqa: BLE001 — OCR cron must not fail on finance heal
-            logger.exception(
-                "auto-match sync for receipt reading %s failed", reading_row.id
-            )
-        try:
-            from recaps.receipt_audit import (
-                stage_crew_purchase_adjustments_from_reading,
-            )
+        batch = list(pending[:budget])
+        batch_file_ids = [rf.id for rf in batch if getattr(rf, "id", None) is not None]
+        prior_by_file_id: dict[int, ReceiptReading] = (
+            {
+                r.custom_recap_file_id: r
+                for r in ReceiptReading.objects.filter(
+                    custom_recap_file_id__in=batch_file_ids
+                ).only("id", "custom_recap_file_id", "attempts")
+            }
+            if batch_file_ids
+            else {}
+        )
 
-            stage_crew_purchase_adjustments_from_reading(reading_row)
-        except Exception:  # noqa: BLE001 — OCR cron must not fail on POS crew staging
-            logger.exception(
-                "crew purchase staging for receipt reading %s failed", reading_row.id
+        hints: dict[int, tuple[str, set[str]]] = {}
+        touched: set[int] = set()
+        for recap_file in batch:
+            blob = extract_blob_name_from_url(str(recap_file.url)) or ""
+            if not blob or not _IMAGE_RE.search(blob):
+                counts["skipped"] += 1
+                continue
+            tenant = recap_file.custom_recap.tenant_id
+            if tenant not in hints:
+                try:
+                    hints[tenant] = brand_hint_for_tenant(tenant)
+                except Exception:  # noqa: BLE001
+                    hints[tenant] = ("", set())
+            hint, tokens = hints[tenant]
+            prior = prior_by_file_id.get(recap_file.id)
+            attempts = (prior.attempts if prior else 0) + 1
+            try:
+                source = display_blob_name(blob) if is_heic_blob(blob) else blob
+                data = download_blob_bytes(source)
+                if not data:
+                    counts["errors"] += 1
+                    _save_failure(recap_file, attempts, "Photo could not be downloaded", called=False)
+                    continue
+                data = downscale_image_bytes(data, max_dim=READ_MAX_DIM) or data
+                dhash = image_dhash(data)
+                reading = read_receipt_image(data, "image/jpeg", brand_hint=hint, tokens=tokens)
+            except AiUnavailable:
+                # No API key or spend cap hit: nothing can be read this run; leave everything unread.
+                counts["skipped"] += 1
+                return {**counts, **report_extra, "ai_unavailable": True,
+                        "recap_ids": sorted(touched)}
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("receipt read failed for file %s: %s", recap_file.id, exc)
+                counts["errors"] += 1
+                _save_failure(recap_file, attempts, "Reading failed", called=True)
+                continue
+            status = reading.get("status") or "unreadable"
+            defaults = {
+                "status": status,
+                "total": reading.get("total"),
+                "merchant": reading.get("merchant", ""),
+                "receipt_date": reading.get("receipt_date", ""),
+                "store_number": reading.get("store_number", ""),
+                "charges": reading.get("charges", []),
+                "reader_version": READER_VERSION,
+                "image_dhash": dhash,
+                "attempts": attempts,
+                "error": str(reading.get("error") or "")[:200],
+                "model_called_at": timezone.now(),
+            }
+            for field in _SAVED_FIELDS:
+                if field in reading:
+                    defaults[field] = reading[field]
+            if defaults.get("raw") is None:
+                defaults["raw"] = {}
+            reading_row, _ = ReceiptReading.objects.update_or_create(
+                custom_recap_file=recap_file, defaults=defaults
             )
-    report_extra["capped"] = budget < limit and pending.count() > 0
-    return {**counts, **report_extra, "ai_unavailable": False, "recap_ids": sorted(touched)}
+            counts[status if status in counts else "unreadable"] += 1
+            touched.add(recap_file.custom_recap_id)
+            # Success → auto-match; reread fail / drift → withdraw auto-links only.
+            try:
+                from pilot.finance import sync_auto_match_after_ocr
+
+                sync_auto_match_after_ocr(reading_row)
+            except Exception:  # noqa: BLE001 — OCR cron must not fail on finance heal
+                logger.exception(
+                    "auto-match sync for receipt reading %s failed", reading_row.id
+                )
+            try:
+                from recaps.receipt_audit import (
+                    stage_crew_purchase_adjustments_from_reading,
+                )
+
+                stage_crew_purchase_adjustments_from_reading(reading_row)
+            except Exception:  # noqa: BLE001 — OCR cron must not fail on POS crew staging
+                logger.exception(
+                    "crew purchase staging for receipt reading %s failed", reading_row.id
+                )
+        report_extra["capped"] = budget < limit and pending.count() > 0
+        return {**counts, **report_extra, "ai_unavailable": False, "recap_ids": sorted(touched)}
 
 
 def reconcile_stored_readings(

@@ -26,7 +26,7 @@ from typing import Literal, assert_never
 
 import strawberry
 from asgiref.sync import sync_to_async
-from django.db import transaction
+from django.db import connection, transaction
 from django.utils import timezone
 
 from recaps import report_service
@@ -78,6 +78,7 @@ from utils.ai_text import (
     generate_structured_answer,
     generate_summary,
 )
+from utils.db import fresh_db_connection
 from utils.graphql.inputs import SparkGraphQLInput
 from utils.graphql.mixins import SparkGraphQLMixin, resolve_id_to_int
 from utils.graphql.permissions import (
@@ -88,6 +89,13 @@ from utils.graphql.permissions import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+async def _run_report_offthread(fn):
+    """Run report ORM work off Hypercorn's single ``thread_sensitive=True`` thread."""
+    if connection.vendor == "sqlite" or connection.in_atomic_block:
+        return await sync_to_async(fn, thread_sensitive=True)()
+    return await sync_to_async(fresh_db_connection(fn), thread_sensitive=False)()
 
 # System prompt for the executive-summary generator. Pins the persona +
 # the hard constraint that the model must only use the numbers we hand it
@@ -1379,20 +1387,35 @@ def _build_metro_breakdown(
     event_type_id: int | None = None,
 ) -> TenantMetroBreakdown:
     """Map :func:`tenant_metro_breakdown`'s dict shape to GraphQL rows."""
-    data = tenant_metro_breakdown(tenant_id, start, end, event_type_id)
-    weeks = [
-        MetroWeek(
-            iso_year=w["iso_year"],
-            iso_week=w["iso_week"],
-            week_start=w["week_start"].isoformat(),
-            cells=[
-                MetroWeekCell(metro=metro, **kpis)
-                for metro, kpis in w["cells"].items()
-            ],
-        )
-        for w in data["weeks"]
-    ]
-    return TenantMetroBreakdown(metros=data["metros"], weeks=weeks)
+    from recaps.report_cache import cached_tenant_report
+
+    def _compute() -> TenantMetroBreakdown:
+        data = tenant_metro_breakdown(tenant_id, start, end, event_type_id)
+        weeks = [
+            MetroWeek(
+                iso_year=w["iso_year"],
+                iso_week=w["iso_week"],
+                week_start=w["week_start"].isoformat(),
+                cells=[
+                    MetroWeekCell(metro=metro, **kpis)
+                    for metro, kpis in w["cells"].items()
+                ],
+            )
+            for w in data["weeks"]
+        ]
+        return TenantMetroBreakdown(metros=data["metros"], weeks=weeks)
+
+    return cached_tenant_report(
+        "tenantMetroBreakdown",
+        int(tenant_id),
+        {
+            "s": start.isoformat(),
+            "e": end.isoformat(),
+            "et": event_type_id,
+        },
+        _compute,
+        deepcopy_result=False,
+    )
 
 
 @strawberry.type
@@ -2528,6 +2551,9 @@ class CampaignReportQueries:
         try:
             data = await sync_to_async(_build, thread_sensitive=True)()
         except Exception:
+            logger.exception(
+                "campaign_report_ai_summary load failed request_id=%s", identifier
+            )
             return CampaignReportAiSummary(
                 ok=False,
                 summary="",
@@ -2552,6 +2578,9 @@ class CampaignReportQueries:
             # Belt-and-suspenders: generate_summary already funnels every
             # failure through AiUnavailable, but never let an unexpected
             # error escape the resolver.
+            logger.exception(
+                "campaign_report_ai_summary generate failed request_id=%s", identifier
+            )
             return CampaignReportAiSummary(
                 ok=False,
                 summary="",
@@ -2613,6 +2642,9 @@ class CampaignReportQueries:
         try:
             data = await sync_to_async(_build, thread_sensitive=True)()
         except Exception:
+            logger.exception(
+                "campaign_report_ai_answer load failed request_id=%s", identifier
+            )
             return CampaignReportAiAnswer(
                 ok=False,
                 answer="",
@@ -2637,6 +2669,9 @@ class CampaignReportQueries:
             # Belt-and-suspenders: generate_structured_answer already funnels
             # every failure through AiUnavailable (or its text fallback), but
             # never let an unexpected error escape the resolver.
+            logger.exception(
+                "campaign_report_ai_answer generate failed request_id=%s", identifier
+            )
             return CampaignReportAiAnswer(
                 ok=False,
                 answer="",
@@ -2715,6 +2750,9 @@ class CampaignReportQueries:
         try:
             kind, payload = await sync_to_async(_build, thread_sensitive=True)()
         except Exception:
+            logger.exception(
+                "tenant_ai_answer load failed tenant=%s", target_tenant_id
+            )
             return TenantAiAnswer(
                 ok=False,
                 answer="",
@@ -2774,6 +2812,9 @@ class CampaignReportQueries:
         except AiUnavailable as exc:
             return TenantAiAnswer(ok=False, answer="", reason=str(exc))
         except Exception:
+            logger.exception(
+                "tenant_ai_answer generate failed tenant=%s", target_tenant_id
+            )
             return TenantAiAnswer(
                 ok=False,
                 answer="",
@@ -2928,6 +2969,9 @@ class CampaignReportQueries:
         try:
             data = await sync_to_async(_build, thread_sensitive=True)()
         except Exception:
+            logger.exception(
+                "tenant_kpis failed tenant=%s year=%s", target_tenant_id, year
+            )
             return _zeroed_tenant_kpis()
 
         if data is None:
@@ -2980,8 +3024,11 @@ class CampaignReportQueries:
             return _build_activation_breakdown(target_tenant_id, start_d, end_d)
 
         try:
-            data = await sync_to_async(_build, thread_sensitive=True)()
+            data = await _run_report_offthread(_build)
         except Exception:
+            logger.exception(
+                "tenant_activation_breakdown failed tenant=%s", target_tenant_id
+            )
             return empty
 
         return data if data is not None else empty
@@ -3029,8 +3076,11 @@ class CampaignReportQueries:
             return _build_program_health(target_tenant_id, start_d, end_d)
 
         try:
-            data = await sync_to_async(_build, thread_sensitive=True)()
+            data = await _run_report_offthread(_build)
         except Exception:
+            logger.exception(
+                "tenant_program_health failed tenant=%s", target_tenant_id
+            )
             return empty
 
         return data if data is not None else empty
@@ -3074,6 +3124,9 @@ class CampaignReportQueries:
         try:
             data = await sync_to_async(_build, thread_sensitive=True)()
         except Exception:
+            logger.exception(
+                "tenant_conversion_kpis failed tenant=%s", target_tenant_id
+            )
             return empty
 
         return data if data is not None else empty
@@ -3118,6 +3171,7 @@ class CampaignReportQueries:
         try:
             data = await sync_to_async(_build, thread_sensitive=True)()
         except Exception:
+            logger.exception("tenant_sku_pulse failed tenant=%s", target_tenant_id)
             return empty
 
         return data if data is not None else empty
@@ -3148,6 +3202,9 @@ class CampaignReportQueries:
         try:
             data = await sync_to_async(_build, thread_sensitive=True)()
         except Exception:
+            logger.exception(
+                "tenant_field_cadence failed tenant=%s", target_tenant_id
+            )
             return empty
 
         return data if data is not None else empty
@@ -3194,6 +3251,9 @@ class CampaignReportQueries:
         try:
             data = await sync_to_async(_build, thread_sensitive=True)()
         except Exception:
+            logger.exception(
+                "client_today_completion failed tenant=%s", target_tenant_id
+            )
             return empty
 
         return data if data is not None else empty
@@ -3251,6 +3311,11 @@ class CampaignReportQueries:
         try:
             return await sync_to_async(_build, thread_sensitive=True)()
         except Exception:
+            logger.exception(
+                "tenant_kpi_comparison failed tenant=%s period=%s",
+                target_tenant_id,
+                period,
+            )
             return None
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
@@ -3316,6 +3381,9 @@ class CampaignReportQueries:
         try:
             data = await sync_to_async(_build, thread_sensitive=True)()
         except Exception:
+            logger.exception(
+                "tenant_market_performance failed tenant=%s", target_tenant_id
+            )
             return []
 
         if data is None:
@@ -3391,8 +3459,11 @@ class CampaignReportQueries:
             return _build_metro_breakdown(target_tenant_id, start_dt, end_dt, et_id)
 
         try:
-            data = await sync_to_async(_build, thread_sensitive=True)()
+            data = await _run_report_offthread(_build)
         except Exception:
+            logger.exception(
+                "tenant_metro_breakdown failed tenant=%s", target_tenant_id
+            )
             return empty
 
         return data if data is not None else empty
@@ -3470,6 +3541,9 @@ class CampaignReportQueries:
         try:
             data = await sync_to_async(_build, thread_sensitive=True)()
         except Exception:
+            logger.exception(
+                "tenant_field_sampling_report failed tenant=%s", target_tenant_id
+            )
             return _empty_field_sampling_report()
 
         return data if data is not None else _empty_field_sampling_report()
@@ -3540,6 +3614,9 @@ class CampaignReportQueries:
         try:
             data = await sync_to_async(_build, thread_sensitive=True)()
         except Exception:
+            logger.exception(
+                "tenant_ba_leaderboard failed tenant=%s", target_tenant_id
+            )
             return []
 
         if data is None:
@@ -3594,6 +3671,11 @@ class CampaignReportQueries:
         try:
             data = await sync_to_async(_build, thread_sensitive=True)()
         except Exception:
+            logger.exception(
+                "tenant_goals failed tenant=%s year=%s",
+                target_tenant_id,
+                resolved_year,
+            )
             return TenantGoals(year=resolved_year, items=[])
 
         if data is None:
@@ -3659,6 +3741,7 @@ class CampaignReportQueries:
         try:
             built = await sync_to_async(_build, thread_sensitive=True)()
         except Exception:
+            logger.exception("tenant_insights failed tenant=%s", target_tenant_id)
             return _empty_tenant_insights()
 
         if built is None:
@@ -3699,6 +3782,9 @@ class CampaignReportQueries:
         try:
             row = await sync_to_async(_load, thread_sensitive=True)()
         except Exception:
+            logger.exception(
+                "tenant_weekly_narration failed tenant=%s", target_tenant_id
+            )
             return None
         if row is None:
             return None
@@ -3783,6 +3869,9 @@ class CampaignReportQueries:
         try:
             return await sync_to_async(_build, thread_sensitive=True)()
         except Exception:
+            logger.exception(
+                "tenant_sentiment failed tenant=%s year=%s", target_tenant_id, year
+            )
             return None
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
@@ -3856,6 +3945,9 @@ class CampaignReportQueries:
         try:
             return await sync_to_async(_build, thread_sensitive=True)()
         except Exception:
+            logger.exception(
+                "recap_quality_flags failed recap_id=%s is_custom=%s", rid, is_custom
+            )
             return RecapQualityResult(score=100, flags=[])
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
@@ -3905,6 +3997,9 @@ class CampaignReportQueries:
         try:
             return await sync_to_async(_build, thread_sensitive=True)()
         except Exception:
+            logger.exception(
+                "recap_photo_reuse failed recap_id=%s is_custom=%s", rid, is_custom
+            )
             return RecapPhotoReuseResult(items=[])
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
@@ -3957,6 +4052,9 @@ class CampaignReportQueries:
         try:
             return await sync_to_async(_build, thread_sensitive=True)()
         except Exception:
+            logger.exception(
+                "recap_review_checks failed recap_id=%s is_custom=%s", rid, is_custom
+            )
             return _build_recap_review_checks(recap_review_checks(0))
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
@@ -4037,6 +4135,11 @@ class CampaignReportQueries:
         try:
             return await sync_to_async(_build, thread_sensitive=True)()
         except Exception:
+            logger.exception(
+                "recap_review_flags failed is_custom=%s count=%s",
+                is_custom,
+                len(parsed),
+            )
             return [
                 RecapReviewFlagsForRecap(
                     recap_id=strawberry.ID(raw_id), flags=[]
@@ -4124,6 +4227,11 @@ class CampaignReportQueries:
         try:
             return await sync_to_async(_build, thread_sensitive=True)()
         except Exception:
+            logger.exception(
+                "recap_review_triage failed is_custom=%s count=%s",
+                is_custom,
+                len(parsed),
+            )
             return [
                 RecapReviewTriageForRecap(
                     recap_id=strawberry.ID(raw_id),
@@ -4233,6 +4341,9 @@ class TenantGoalsMutations:
         try:
             data = await sync_to_async(_upsert, thread_sensitive=True)()
         except Exception:
+            logger.exception(
+                "set_tenant_goals failed tenant=%s year=%s", target_tenant_id, year
+            )
             return TenantGoals(year=year, items=[])
 
         if data is None:
@@ -4446,6 +4557,9 @@ class FieldSamplingReportMutations:
         try:
             summary = await sync_to_async(_build, thread_sensitive=True)()
         except Exception:
+            logger.exception(
+                "field_sampling_callout_summary failed tenant=%s", target_tenant_id
+            )
             return empty
 
         return FieldSamplingCalloutSummary(summary=summary)

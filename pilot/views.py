@@ -9,11 +9,13 @@ import json
 import logging
 import re
 import secrets
+import sys
+import urllib.parse
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+from typing import Any
 
-logger = logging.getLogger(__name__)
-
+from django.db import transaction
 from django.http import HttpRequest, JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
@@ -36,8 +38,13 @@ from pilot.models import (
 from pilot.subscriptions import process_stripe_webhook
 from pilot.workspaces import resolve_assignment_by_submission_code
 
+logger = logging.getLogger(__name__)
+
 
 _PROVIDER_UPLOAD_MAX_BYTES = 15 * 1024 * 1024
+_MAX_PROVIDER_EXPENSE_LINES = 50
+_MAX_PROVIDER_RECEIPTS = 20
+_MAX_PROVIDER_PHOTOS = 20
 _PROVIDER_ALLOWED_TYPES = {
     "image/jpeg",
     "image/jpg",
@@ -48,6 +55,37 @@ _PROVIDER_ALLOWED_TYPES = {
     "application/pdf",
     "application/octet-stream",
 }
+
+
+def _is_valid_http_proof_url(raw_url: Any) -> bool:
+    """Only accept absolute http:// or https:// URLs for user-supplied proof links."""
+    if not isinstance(raw_url, str):
+        return False
+    url = raw_url.strip()
+    if not url or len(url) > 2000:
+        return False
+    parsed = urllib.parse.urlparse(url)
+    return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
+
+
+def _parse_optional_nonneg_int(raw: Any, field_name: str) -> int | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"{field_name} must be an integer.")
+    val = int(raw)
+    if val < 0:
+        raise ValueError(f"{field_name} must be non-negative.")
+    return val
+
+
+def _pos_inbound_secret_required(settings_obj: Any) -> bool:
+    """Fail closed when POS_INBOUND_EMAIL_SECRET is unset outside DEBUG / tests."""
+    return (
+        not getattr(settings_obj, "DEBUG", False)
+        and not getattr(settings_obj, "TESTING", False)
+        and "pytest" not in sys.modules
+    )
 
 
 def _persist_provider_uploads(
@@ -218,10 +256,33 @@ def public_provider_submission_view(
         uploaded_photos = []
         uploaded_receipts = []
 
+    if not isinstance(payload, dict):
+        return JsonResponse(
+            {"error": "invalid_json", "message": "Payload must be a JSON object."},
+            status=400,
+        )
+
     # Strictly enforce assignment scope — never allow submitting to another
     # program or visit!
-    req_visit_uuid = (payload.get("visitUuid") or "").strip()
-    req_event_type_id = payload.get("eventTypeId")
+    req_visit_uuid = str(payload.get("visitUuid") or "").strip()
+    raw_event_type_id = payload.get("eventTypeId")
+    req_event_type_id: int | None = None
+    if raw_event_type_id is not None and str(raw_event_type_id).strip() != "":
+        if isinstance(raw_event_type_id, bool):
+            return JsonResponse(
+                {"error": "invalid_payload", "message": "Invalid eventTypeId."},
+                status=400,
+            )
+        try:
+            req_event_type_id = int(raw_event_type_id)
+        except (TypeError, ValueError):
+            return JsonResponse(
+                {"error": "invalid_payload", "message": "Invalid eventTypeId."},
+                status=400,
+            )
+
+    new_visit_spec: dict[str, Any] | None = None
+    visit: CanonicalVisit | None = None
 
     if assignment.scope_type == ProviderAssignment.SCOPE_VISIT:
         if assignment.canonical_visit is None:
@@ -245,7 +306,7 @@ def public_provider_submission_view(
         if (
             req_event_type_id is not None
             and assignment.event_type_id is not None
-            and int(req_event_type_id) != assignment.event_type_id
+            and req_event_type_id != assignment.event_type_id
         ):
             return JsonResponse(
                 {
@@ -267,7 +328,7 @@ def public_provider_submission_view(
         if (
             req_event_type_id is not None
             and assignment.event_type_id is not None
-            and int(req_event_type_id) != assignment.event_type_id
+            and req_event_type_id != assignment.event_type_id
         ):
             return JsonResponse(
                 {
@@ -276,25 +337,34 @@ def public_provider_submission_view(
                 },
                 status=403,
             )
-        raw_date = (
+        raw_date = str(
             payload.get("visitDate") or payload.get("visit_date") or ""
         ).strip()
-        visit_date = (
-            date.fromisoformat(raw_date)
-            if raw_date
-            else timezone.now().date()
-        )
-        store_name = (
+        try:
+            visit_date = (
+                date.fromisoformat(raw_date)
+                if raw_date
+                else timezone.now().date()
+            )
+        except (TypeError, ValueError):
+            return JsonResponse(
+                {
+                    "error": "invalid_payload",
+                    "message": "visitDate must be a valid ISO date (YYYY-MM-DD).",
+                },
+                status=400,
+            )
+        store_name = str(
             payload.get("storeName")
             or payload.get("store_banner")
             or ""
         ).strip()
-        store_num = (payload.get("store_number") or "").strip()
+        store_num = str(payload.get("store_number") or "").strip()
         if store_name and store_num and f"#{store_num}" not in store_name:
             store_name = f"{store_name} #{store_num}"
-        address = (payload.get("address") or "").strip()
-        city = (payload.get("city") or "").strip()
-        state_code = (
+        address = str(payload.get("address") or "").strip()
+        city = str(payload.get("city") or "").strip()
+        state_code = str(
             payload.get("stateCode") or payload.get("state") or ""
         ).strip().upper()
         if not store_name and not address:
@@ -308,96 +378,125 @@ def public_provider_submission_view(
         s_key, s_label, c_key, c_label = store_identity(
             store_name, address, city, state_code
         )
-        shift_label = (payload.get("shift_key") or "default").strip() or "default"
-        visit = CanonicalVisit.objects.create(
-            tenant=tenant,
-            primary_provider=provider,
-            event_type=assignment.event_type,
-            store_key=s_key,
-            store_label=s_label,
-            chain_key=c_key,
-            chain_label=c_label,
-            store_number=store_num,
-            address=address,
-            city=city,
-            state_code=state_code,
-            market=city or state_code,
-            visit_date=visit_date,
-            shift_key=f"mobile:{assignment.submission_code}:{shift_label}:{timezone.now().strftime('%H%M%S')}",
-            status=CanonicalVisit.STATUS_NEEDS_REVIEW,
+        shift_label = str(payload.get("shift_key") or "default").strip() or "default"
+        new_visit_spec = {
+            "store_key": s_key,
+            "store_label": s_label,
+            "chain_key": c_key,
+            "chain_label": c_label,
+            "store_number": store_num,
+            "address": address,
+            "city": city,
+            "state_code": state_code,
+            "market": city or state_code,
+            "visit_date": visit_date,
+            "shift_key": (
+                f"mobile:{assignment.submission_code}:{shift_label}:"
+                f"{timezone.now().strftime('%H%M%S')}"
+            ),
+        }
+
+    raw_photos = payload.get("photos")
+    if raw_photos is not None and not isinstance(raw_photos, list):
+        return JsonResponse(
+            {"error": "invalid_payload", "message": "photos must be a list."},
+            status=400,
+        )
+    raw_receipts = payload.get("receipts")
+    if raw_receipts is not None and not isinstance(raw_receipts, list):
+        return JsonResponse(
+            {"error": "invalid_payload", "message": "receipts must be a list."},
+            status=400,
         )
 
-    photos = (
-        payload.get("photos")
-        if isinstance(payload.get("photos"), list)
-        else uploaded_photos
-    )
-    receipts = (
-        payload.get("receipts")
-        if isinstance(payload.get("receipts"), list)
-        else uploaded_receipts
-    )
-    samples = (
+    photos_from_json = isinstance(raw_photos, list)
+    receipts_from_json = isinstance(raw_receipts, list)
+    photos = list(raw_photos) if photos_from_json else list(uploaded_photos)
+    receipts = list(raw_receipts) if receipts_from_json else list(uploaded_receipts)
+
+    if len(photos) > _MAX_PROVIDER_PHOTOS:
+        return JsonResponse(
+            {
+                "error": "too_many_photos",
+                "message": f"At most {_MAX_PROVIDER_PHOTOS} photos are allowed per submission.",
+            },
+            status=400,
+        )
+    if len(receipts) > _MAX_PROVIDER_RECEIPTS:
+        return JsonResponse(
+            {
+                "error": "too_many_receipts",
+                "message": f"At most {_MAX_PROVIDER_RECEIPTS} receipts are allowed per submission.",
+            },
+            status=400,
+        )
+    if photos_from_json:
+        for photo_url in photos:
+            if not _is_valid_http_proof_url(photo_url):
+                return JsonResponse(
+                    {
+                        "error": "invalid_proof_url",
+                        "message": "Photo URLs must use http:// or https://.",
+                    },
+                    status=400,
+                )
+    if receipts_from_json:
+        for rec_url in receipts:
+            if not _is_valid_http_proof_url(rec_url):
+                return JsonResponse(
+                    {
+                        "error": "invalid_proof_url",
+                        "message": "Receipt proof_url values must use http:// or https://.",
+                    },
+                    status=400,
+                )
+    else:
+        for rec_url in receipts:
+            if isinstance(rec_url, str) and ":" in rec_url and not _is_valid_http_proof_url(rec_url):
+                return JsonResponse(
+                    {
+                        "error": "invalid_proof_url",
+                        "message": "Receipt proof_url values must use http:// or https://.",
+                    },
+                    status=400,
+                )
+
+    samples_raw = (
         payload.get("samplesDistributed")
         if payload.get("samplesDistributed") is not None
         else payload.get("samples_distributed")
     )
-    consumers = (
+    consumers_raw = (
         payload.get("consumersSampled")
         if payload.get("consumersSampled") is not None
         else payload.get("consumers_sampled")
     )
-    observed_units = (
+    observed_units_raw = (
         payload.get("repObservedUnits")
         if payload.get("repObservedUnits") is not None
         else payload.get("rep_observed_units")
     )
-    notes = (payload.get("notes") or "").strip()
+    try:
+        samples_val = _parse_optional_nonneg_int(samples_raw, "samplesDistributed")
+        consumers_val = _parse_optional_nonneg_int(consumers_raw, "consumersSampled")
+        observed_units_val = _parse_optional_nonneg_int(
+            observed_units_raw, "repObservedUnits"
+        )
+    except (TypeError, ValueError) as exc:
+        return JsonResponse(
+            {"error": "invalid_payload", "message": str(exc)},
+            status=400,
+        )
 
-    rule = ProviderSourceInclusionRule.objects.filter(
-        tenant=tenant, provider=provider
-    ).first()
-    excluded = bool(rule and not rule.include_in_combined_reporting)
+    notes = str(payload.get("notes") or "").strip()
 
-    sub = VisitSubmissionSource.objects.create(
-        tenant=tenant,
-        canonical_visit=visit,
-        provider=provider,
-        source_kind=VisitSubmissionSource.KIND_WALKUP_CHECKIN,
-        recap_status=VisitSubmissionSource.RECAP_SUBMITTED,
-        exclude_from_aggregates=excluded,
-        samples_distributed=int(samples) if samples is not None else None,
-        consumers_sampled=int(consumers) if consumers is not None else None,
-        rep_observed_units=(
-            int(observed_units) if observed_units is not None else None
-        ),
-        sku_breakdown=payload.get("skuBreakdown") or [],
-        notes=notes,
-        raw_row={"photos": photos, "receipts": receipts, **payload},
-    )
-
-    # All field submissions leave approved=False / needs_review until brand/admin review!
-    visit.status = CanonicalVisit.STATUS_NEEDS_REVIEW
-    visit.samples_distributed = sub.samples_distributed
-    visit.consumers_sampled = sub.consumers_sampled
-    visit.rep_observed_units = sub.rep_observed_units
-    visit.total_engagements = sub.consumers_sampled
-    visit.save(
-        update_fields=[
-            "status",
-            "samples_distributed",
-            "consumers_sampled",
-            "rep_observed_units",
-            "total_engagements",
-            "updated_at",
-        ]
-    )
-
-    expense_lines = (
-        payload.get("expense_lines")
-        if isinstance(payload.get("expense_lines"), list)
-        else []
-    )
+    raw_expense_lines = payload.get("expense_lines")
+    if raw_expense_lines is not None and not isinstance(raw_expense_lines, list):
+        return JsonResponse(
+            {"error": "invalid_payload", "message": "expense_lines must be a list."},
+            status=400,
+        )
+    expense_lines = list(raw_expense_lines) if isinstance(raw_expense_lines, list) else []
     if payload.get("productSpend") is not None:
         expense_lines = [
             {
@@ -408,58 +507,174 @@ def public_provider_submission_view(
             },
             *expense_lines,
         ]
+    if len(expense_lines) > _MAX_PROVIDER_EXPENSE_LINES:
+        return JsonResponse(
+            {
+                "error": "too_many_expense_lines",
+                "message": (
+                    f"At most {_MAX_PROVIDER_EXPENSE_LINES} expense lines are allowed per submission."
+                ),
+            },
+            status=400,
+        )
 
+    parsed_expenses: list[dict[str, Any]] = []
     for exp in expense_lines:
-        if not isinstance(exp, dict) or exp.get("amount") is None:
+        if not isinstance(exp, dict):
+            return JsonResponse(
+                {
+                    "error": "invalid_payload",
+                    "message": "Each expense_lines entry must be an object.",
+                },
+                status=400,
+            )
+        if exp.get("amount") is None:
             continue
-        spend_amt = quantize_money(Decimal(str(exp["amount"])))
-        cat_raw = (exp.get("category") or "product").strip().lower()
+        if isinstance(exp.get("amount"), bool):
+            return JsonResponse(
+                {
+                    "error": "invalid_payload",
+                    "message": "Expense amount must be a valid decimal number.",
+                },
+                status=400,
+            )
+        try:
+            raw_dec = Decimal(str(exp["amount"]))
+            if not raw_dec.is_finite() or raw_dec < Decimal("0.00"):
+                raise ValueError("Expense amount must be a non-negative finite number.")
+            spend_amt = quantize_money(raw_dec)
+        except (ValueError, TypeError, InvalidOperation):
+            return JsonResponse(
+                {
+                    "error": "invalid_payload",
+                    "message": "Expense amount must be a valid non-negative decimal number.",
+                },
+                status=400,
+            )
+        line_proof_url = exp.get("proof_url") or exp.get("proofUrl")
+        if line_proof_url is not None and str(line_proof_url).strip() != "":
+            if not _is_valid_http_proof_url(line_proof_url):
+                return JsonResponse(
+                    {
+                        "error": "invalid_proof_url",
+                        "message": "Expense proof_url must use http:// or https://.",
+                    },
+                    status=400,
+                )
+            line_proof_url = str(line_proof_url).strip()[:500]
+        else:
+            line_proof_url = None
+        cat_raw = str(exp.get("category") or "product").strip().lower()
         cat = (
             BrandCostLine.CAT_SUPPLIES
             if cat_raw in {"supplies", "supply_kit"}
             else BrandCostLine.CAT_PRODUCT
         )
-        line = BrandCostLine.objects.create(
+        parsed_expenses.append(
+            {
+                "category": cat,
+                "cat_raw": cat_raw,
+                "amount": spend_amt,
+                "description": str(
+                    exp.get("description")
+                    or f"{provider.name} mobile field {cat_raw} spend"
+                )[:255],
+                "is_itemized": bool(exp.get("is_itemized", True)),
+                "proof_url": line_proof_url,
+            }
+        )
+
+    rule = ProviderSourceInclusionRule.objects.filter(
+        tenant=tenant, provider=provider
+    ).first()
+    excluded = bool(rule and not rule.include_in_combined_reporting)
+
+    with transaction.atomic():
+        if visit is None:
+            assert new_visit_spec is not None
+            visit = CanonicalVisit.objects.create(
+                tenant=tenant,
+                primary_provider=provider,
+                event_type=assignment.event_type,
+                status=CanonicalVisit.STATUS_NEEDS_REVIEW,
+                **new_visit_spec,
+            )
+
+        sub = VisitSubmissionSource.objects.create(
             tenant=tenant,
             canonical_visit=visit,
             provider=provider,
-            category=cat,
-            source_type=BrandCostLine.SOURCE_EXPENSE_RECEIPT,
-            description=(
-                exp.get("description")
-                or f"{provider.name} mobile field {cat_raw} spend"
-            )[:255],
-            amount=spend_amt,
-            is_confirmed_zero=spend_amt == Decimal("0.00"),
-            settlement_status=BrandCostLine.SETTLEMENT_ESTIMATED,
-            evidence_status=(
-                BrandCostLine.EVIDENCE_SUPPORTED
-                if receipts or spend_amt == Decimal("0.00")
-                else BrandCostLine.EVIDENCE_MISSING
-            ),
+            source_kind=VisitSubmissionSource.KIND_WALKUP_CHECKIN,
+            recap_status=VisitSubmissionSource.RECAP_SUBMITTED,
+            exclude_from_aggregates=excluded,
+            samples_distributed=samples_val,
+            consumers_sampled=consumers_val,
+            rep_observed_units=observed_units_val,
+            sku_breakdown=payload.get("skuBreakdown") or [],
+            notes=notes,
+            raw_row={"photos": photos, "receipts": receipts, **payload},
         )
-        for idx, rec_url in enumerate(receipts, start=1):
-            CostEvidenceLink.objects.create(
-                cost_line=line,
-                proof_url=str(rec_url)[:500],
-                label=f"Mobile receipt #{idx}",
-                verified_amount=spend_amt if len(receipts) == 1 else None,
-                is_itemized=bool(exp.get("is_itemized", True)),
-            )
-    if expense_lines:
-        recompute_visit_cost_summary(visit)
 
-    progress = BrandOnboardingProgress.objects.filter(tenant=tenant).first()
-    if progress is not None:
-        update_fields = ["updated_at"]
-        if not progress.step_mobile_link_opened:
-            progress.step_mobile_link_opened = True
-            update_fields.append("step_mobile_link_opened")
-        if progress.first_visit_id is None:
-            progress.first_visit = visit
-            update_fields.append("first_visit")
-        if len(update_fields) > 1:
-            progress.save(update_fields=update_fields)
+        # All field submissions leave approved=False / needs_review until brand/admin review!
+        visit.status = CanonicalVisit.STATUS_NEEDS_REVIEW
+        visit.samples_distributed = sub.samples_distributed
+        visit.consumers_sampled = sub.consumers_sampled
+        visit.rep_observed_units = sub.rep_observed_units
+        visit.total_engagements = sub.consumers_sampled
+        visit.save(
+            update_fields=[
+                "status",
+                "samples_distributed",
+                "consumers_sampled",
+                "rep_observed_units",
+                "total_engagements",
+                "updated_at",
+            ]
+        )
+
+        for exp in parsed_expenses:
+            spend_amt = exp["amount"]
+            line_receipts = (
+                [exp["proof_url"], *receipts] if exp["proof_url"] else receipts
+            )
+            line = BrandCostLine.objects.create(
+                tenant=tenant,
+                canonical_visit=visit,
+                provider=provider,
+                category=exp["category"],
+                source_type=BrandCostLine.SOURCE_EXPENSE_RECEIPT,
+                description=exp["description"],
+                amount=spend_amt,
+                is_confirmed_zero=spend_amt == Decimal("0.00"),
+                settlement_status=BrandCostLine.SETTLEMENT_ESTIMATED,
+                evidence_status=(
+                    BrandCostLine.EVIDENCE_SUPPORTED
+                    if line_receipts or spend_amt == Decimal("0.00")
+                    else BrandCostLine.EVIDENCE_MISSING
+                ),
+            )
+            for idx, rec_url in enumerate(line_receipts, start=1):
+                CostEvidenceLink.objects.create(
+                    cost_line=line,
+                    proof_url=str(rec_url)[:500],
+                    label=f"Mobile receipt #{idx}",
+                    verified_amount=spend_amt if len(line_receipts) == 1 else None,
+                    is_itemized=exp["is_itemized"],
+                )
+        if parsed_expenses:
+            recompute_visit_cost_summary(visit)
+
+        progress = BrandOnboardingProgress.objects.filter(tenant=tenant).first()
+        if progress is not None:
+            update_fields = ["updated_at"]
+            if not progress.step_mobile_link_opened:
+                progress.step_mobile_link_opened = True
+                update_fields.append("step_mobile_link_opened")
+            if progress.first_visit_id is None:
+                progress.first_visit = visit
+                update_fields.append("first_visit")
+            if len(update_fields) > 1:
+                progress.save(update_fields=update_fields)
 
     return JsonResponse(
         {
@@ -716,7 +931,16 @@ def public_pos_feed_inbound_email_view(request: HttpRequest) -> JsonResponse:
     configured_secret = (
         getattr(settings, "POS_INBOUND_EMAIL_SECRET", "") or ""
     ).strip()
-    if configured_secret:
+    if not configured_secret:
+        if _pos_inbound_secret_required(settings):
+            return JsonResponse(
+                {
+                    "error": "service_unavailable",
+                    "message": "POS inbound email secret is not configured.",
+                },
+                status=503,
+            )
+    else:
         supplied = (
             request.headers.get("X-Pos-Inbound-Secret")
             or request.GET.get("secret")

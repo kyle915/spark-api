@@ -4,7 +4,6 @@ from datetime import timedelta
 from typing import Annotated, List, TYPE_CHECKING
 
 import strawberry
-from enum import Enum
 from utils.date_bounds import date_range_q, exact_date_q
 from utils.graphql.permissions import StrictIsAuthenticated
 from asgiref.sync import sync_to_async
@@ -132,16 +131,77 @@ async def _ambassador_event_scope(info: strawberry.Info):
 
 class _StaffOnlyCrossTenantMixin:
     """For a brand's own business data (requests / the Master Tracker,
-    store-manager contacts, client contacts, billing entities): only staff
-    and spark-admins read across brands. Ambassadors stay unrestricted on
-    events (the BA apps open shifts across brands) but NOT here — a BA is
-    scoped to the brands they're a member of, like a client. None of these
-    queries is on the mobile or ambassador schema."""
+    store-manager contacts, client contacts, billing entities, distributors,
+    request types): only staff and spark-admins read across brands. Ambassadors
+    stay unrestricted on events (the BA apps open shifts across brands) but NOT
+    here — a BA is scoped to the brands they're a member of, like a client."""
 
     def has_unrestricted_tenant_access(self, user) -> bool:
         if getattr(user, "is_staff", False) or getattr(user, "is_superuser", False):
             return True
         return self.get_role_slug(user) == "spark-admin"
+
+
+class _StaffOrBookedAmbassadorTenantMixin(_StaffOnlyCrossTenantMixin):
+    """For catalog lookups shared with the mobile BA app (retailers, product
+    types, products): deny unrestricted cross-tenant access for ambassadors,
+    while still permitting an ambassador to query a specific tenant they are
+    actively booked to work for via an approved or recent ``AmbassadorEvent``.
+
+    A self-registered BA with no ``TenantedUser`` and no shift booking on a
+    brand can never dump another brand's retailers, product types, or SKUs.
+    """
+
+    async def resolve_tenant_id(
+        self,
+        info: strawberry.Info,
+        *,
+        tenant_id: strawberry.ID | None = None,
+        tenant_uuid: strawberry.ID | None = None,
+    ) -> int | None:
+        try:
+            return await super().resolve_tenant_id(
+                info,
+                tenant_id=tenant_id,
+                tenant_uuid=tenant_uuid,
+            )
+        except GraphQLError as exc:
+            has_explicit_tenant = tenant_id is not None or tenant_uuid is not None
+            if not has_explicit_tenant:
+                raise
+            user = await self.get_user(info)
+            if self.get_role_slug(user) != Role.AMBASSADOR_SLUG:
+                raise
+            resolved_tenant_id: int | None = None
+            if tenant_id is not None:
+                try:
+                    resolved_tenant_id = resolve_id_to_int(tenant_id)
+                except (TypeError, ValueError, GraphQLError):
+                    raise exc
+            try:
+                target_tenant = await self._get_tenant_without_membership(
+                    tenant_id=resolved_tenant_id,
+                    tenant_uuid=tenant_uuid,
+                )
+            except GraphQLError:
+                raise exc
+
+            def _has_booked_shift() -> bool:
+                from ambassadors.models import AmbassadorEvent
+
+                cutoff = timezone.now() - timedelta(days=90)
+                return (
+                    AmbassadorEvent.objects.filter(
+                        ambassador__user_id=user.pk,
+                        tenant_id=target_tenant.id,
+                    )
+                    .filter(Q(is_approved=True) | Q(event__date__gte=cutoff))
+                    .exists()
+                )
+
+            if await sync_to_async(_has_booked_shift)():
+                return target_tenant.id
+            raise GraphQLError("Tenant access denied.") from exc
 
 
 class BaseEventQueriesService(SparkGraphQLMixin):
@@ -410,6 +470,11 @@ class EventPnlRow:
     total_cost: float
     estimated: bool
     missing_rates: int
+    billable_revenue: float | None = None
+    invoiced_revenue: float | None = None
+    gross_margin: float | None = None
+    gross_margin_pct: float | None = None
+    is_billed: bool = False
 
 
 @strawberry.type
@@ -501,6 +566,11 @@ class EventQueries:
                 total_cost=r["total_cost"],
                 estimated=r["estimated"],
                 missing_rates=r["missing_rates"],
+                billable_revenue=r.get("billable_revenue"),
+                invoiced_revenue=r.get("invoiced_revenue"),
+                gross_margin=r.get("gross_margin"),
+                gross_margin_pct=r.get("gross_margin_pct"),
+                is_billed=bool(r.get("is_billed", False)),
             )
             for r in rows
         ]
@@ -2377,7 +2447,7 @@ class ClientQueries:
                 before=before,
             )
 
-        return await service.get_connection(
+        conn = await service.get_connection(
             tenant_id=tenant.id,
             q=q,
             first=first,
@@ -2385,6 +2455,11 @@ class ClientQueries:
             last=last,
             before=before,
         )
+        # Never expose client contact emails on the unauthenticated public booking query.
+        for edge in conn.edges:
+            if getattr(edge.node, "email", None):
+                edge.node.email = ""
+        return conn
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def clients(
@@ -2676,7 +2751,7 @@ class StateQueries:
             return None
 
 
-class DistributorQueriesService(BaseEventQueriesService):
+class DistributorQueriesService(_StaffOnlyCrossTenantMixin, BaseEventQueriesService):
     """Service for distributor queries."""
 
     def get_model(self) -> Model:
@@ -2725,7 +2800,7 @@ class DistributorQueries:
             state_id = _resolve_filter_id(filters.state_id, "state")
             queryset = queryset.filter(state_id=state_id)
 
-        return await service.get_connection(
+        conn = await service.get_connection(
             tenant_id=tenant.id,
             q=q,
             first=first,
@@ -2734,6 +2809,11 @@ class DistributorQueries:
             before=before,
             queryset=queryset,
         )
+        # Never expose distributor contact emails on the unauthenticated public booking query.
+        for edge in conn.edges:
+            if getattr(edge.node, "email", None):
+                edge.node.email = ""
+        return conn
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def distributors(
@@ -2793,7 +2873,7 @@ class DistributorQueries:
             return None
 
 
-class RetailerQueriesService(BaseEventQueriesService):
+class RetailerQueriesService(_StaffOrBookedAmbassadorTenantMixin, BaseEventQueriesService):
     """Service for retailer queries."""
 
     def get_model(self) -> Model:
@@ -2934,7 +3014,7 @@ class RetailerQueries:
             return None
 
 
-class RequestTypeQueriesService(BaseEventQueriesService):
+class RequestTypeQueriesService(_StaffOnlyCrossTenantMixin, BaseEventQueriesService):
     """Service for request type queries."""
 
     def get_model(self) -> Model:
@@ -3183,7 +3263,7 @@ class RequestStatusQueries:
             return None
 
 
-class ProductTypeQueriesService(BaseEventQueriesService):
+class ProductTypeQueriesService(_StaffOrBookedAmbassadorTenantMixin, BaseEventQueriesService):
     """Service for product type queries."""
 
     def get_model(self) -> Model:
@@ -3278,7 +3358,7 @@ class ProductTypeQueries:
             return None
 
 
-class ProductQueriesService(BaseEventQueriesService):
+class ProductQueriesService(_StaffOrBookedAmbassadorTenantMixin, BaseEventQueriesService):
     """Service for product queries."""
 
     def get_model(self) -> Model:

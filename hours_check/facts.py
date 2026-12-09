@@ -13,6 +13,7 @@ Reads only. A handful of bulk queries per period, never one per shift.
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date as _date
 from datetime import datetime, timedelta
@@ -205,9 +206,19 @@ def _pair_bounds(punches: list[Punch]):
     return first_in, last_out, latest == "clock_in"
 
 
-def gather(tenant_id: int, start: _date, end: _date, *, now=None) -> list[ShiftFacts]:
-    """Every approved booking for ``tenant_id`` on events dated in
-    [start, end] (inclusive, by event date — the payroll timesheet's scope)."""
+def gather_many(
+    tenant_ids: Iterable[int],
+    start: _date,
+    end: _date,
+    *,
+    now=None,
+) -> dict[int, list[ShiftFacts]]:
+    """Gather ``ShiftFacts`` for MULTIPLE tenants in one shared O(1) batch of
+    bulk DB queries instead of repeating 12+ queries per tenant.
+
+    Returns ``{tenant_id: [ShiftFacts, ...]}`` keyed by every requested
+    ``tenant_id`` (empty list when a tenant has no bookings in range).
+    """
     from django.contrib.auth import get_user_model
     from django.db.models import Sum
     from django.utils import timezone as dj_tz
@@ -215,6 +226,7 @@ def gather(tenant_id: int, start: _date, end: _date, *, now=None) -> list[ShiftF
     from ambassadors.attendance_hours import scheduled_hours, worked_hours
     from ambassadors.models import (
         AmbassadorEvent,
+        CheckinStoreChange,
         LocationPing,
         MileageSession,
         PayableMileageClaim,
@@ -223,19 +235,31 @@ def gather(tenant_id: int, start: _date, end: _date, *, now=None) -> list[ShiftF
     from events.venue_day import venue_local_date, venue_zone
     from recaps.models import CustomRecap, Recap
 
+    unique_tids = sorted({int(t) for t in tenant_ids if t is not None})
+    if not unique_tids:
+        return {}
+
     now = now or dj_tz.now()
+    result: dict[int, list[ShiftFacts]] = {tid: [] for tid in unique_tids}
+
+    limit = 5000 if len(unique_tids) == 1 else 20000
+    booking_filter = (
+        {"event__tenant_id": unique_tids[0]}
+        if len(unique_tids) == 1
+        else {"event__tenant_id__in": unique_tids}
+    )
     bookings = list(
         AmbassadorEvent.objects.filter(
-            event__tenant_id=tenant_id,
+            **booking_filter,
             event__date__date__gte=start,
             event__date__date__lte=end,
             is_approved=True,
         )
         .select_related("event", "event__timezone", "ambassador", "ambassador__user")
-        .order_by("event__date", "id")[:5000]
+        .order_by("event__date", "id")[:limit]
     )
     if not bookings:
-        return []
+        return result
 
     shifts: dict[tuple[int, int], ShiftFacts] = {}
     events = {}
@@ -434,13 +458,33 @@ def gather(tenant_id: int, start: _date, end: _date, *, now=None) -> list[ShiftF
         if sf is not None and miles is not None:
             sf.claim_miles = round(float(miles), 2)
 
+    # --- check-in store changes (single bulk query; prevents N+1 in rules) ---
+    store_changes_by_pair: dict[tuple[int, int], list] = defaultdict(list)
+    for sc in CheckinStoreChange.objects.filter(
+        event_id__in=event_ids, ambassador_id__in=amb_ids
+    ).order_by("-created_at", "-id"):
+        if sc.event_id is not None and sc.ambassador_id is not None:
+            store_changes_by_pair[(sc.event_id, sc.ambassador_id)].append(sc)
+    for sf in shifts.values():
+        sf._store_changes_cache = store_changes_by_pair.get(sf.key, [])
+
     # --- the same BAs' other shifts (any client), for overlap + travel -------
     _attach_other_shifts(shifts, amb_ids, start, end)
 
-    return sorted(
-        shifts.values(),
-        key=lambda s: (s.first_in or s.booked_start or now, s.event_id),
-    )
+    for sf in shifts.values():
+        if sf.tenant_id in result:
+            result[sf.tenant_id].append(sf)
+    for tid in result:
+        result[tid].sort(
+            key=lambda s: (s.first_in or s.booked_start or now, s.event_id)
+        )
+    return result
+
+
+def gather(tenant_id: int, start: _date, end: _date, *, now=None) -> list[ShiftFacts]:
+    """Every approved booking for ``tenant_id`` on events dated in
+    [start, end] (inclusive, by event date — the payroll timesheet's scope)."""
+    return gather_many([tenant_id], start, end, now=now).get(int(tenant_id), [])
 
 
 def _attach_other_shifts(shifts, amb_ids, start, end) -> None:

@@ -298,12 +298,33 @@ class AiUnavailable(Exception):
         self.allow_fallback = allow_fallback
 
 
-def _auth_headers() -> dict:
-    """Build the OpenAI request headers, raising if the key is unset.
+def _enforce_daily_spend_cap() -> None:
+    """Central AI daily spend circuit breaker.
 
-    Centralises the one place the API key is read so the
-    :class:`AiUnavailable` "not configured" guard is identical for every
-    caller. The Authorization header is built here and never echoed back.
+    Checks :func:`utils.ai_telemetry.is_daily_spend_cap_exceeded` before any
+    outbound AI API call. Fails open on DB / cache / telemetry errors (e.g.
+    unmigrated in-memory sqlite unit tests) so mocked tests and telemetry
+    outages never break callers.
+    """
+    try:
+        from utils.ai_telemetry import is_daily_spend_cap_exceeded
+
+        exceeded = bool(is_daily_spend_cap_exceeded())
+    except Exception:  # noqa: BLE001 — fail open when DB/cache unavailable
+        logger.debug("daily AI spend cap check skipped (fail-open)", exc_info=True)
+        return
+    if exceeded:
+        logger.warning("Daily AI spend cap exceeded — blocking outbound AI call")
+        raise AiUnavailable("Daily AI spend cap exceeded", allow_fallback=False)
+
+
+def _auth_headers(*, bypass_cap: bool = False) -> dict:
+    """Build the OpenAI request headers, raising if the key is unset or the
+    daily spend cap is exceeded.
+
+    Centralises the one place the API key is read and the spend cap is
+    enforced so every caller shares the exact same :class:`AiUnavailable`
+    guard. The Authorization header is built here and never echoed back.
     """
     api_key = (getattr(settings, "OPENAI_API_KEY", "") or "").strip()
     if not api_key:
@@ -311,6 +332,8 @@ def _auth_headers() -> dict:
             "OpenAI is not configured (set OPENAI_API_KEY).",
             allow_fallback=False,
         )
+    if not bypass_cap:
+        _enforce_daily_spend_cap()
     return {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -465,6 +488,7 @@ def generate_summary(
     reasoning_effort: str | None = None,
     service_tier: str | None = None,
     prompt_cache_key: str | None = None,
+    bypass_cap: bool = False,
 ) -> str:
     """Generate a short piece of text from a system + user prompt.
 
@@ -481,7 +505,7 @@ def generate_summary(
             response parsing fails for any reason. The message is always
             safe to show a user — it never contains the API key.
     """
-    headers = _auth_headers()
+    headers = _auth_headers(bypass_cap=bypass_cap)
     effective_effort = reasoning_effort or ("low" if small else None)
 
     def _ask(model_name: str) -> str:
@@ -574,6 +598,7 @@ def generate_structured_answer(
     reasoning: bool = False,
     service_tier: str | None = None,
     prompt_cache_key: str | None = None,
+    bypass_cap: bool = False,
 ) -> tuple[str, dict | None]:
     """Generate a text answer plus an OPTIONAL structured chart spec.
 
@@ -596,16 +621,18 @@ def generate_structured_answer(
 
     Raises:
         AiUnavailable: ONLY when the service is unconfigured (no
-            ``OPENAI_API_KEY``). Every OTHER failure — an HTTP/model error, a
-            model that doesn't support ``json_schema``, or unparseable JSON —
-            is swallowed and the call FALLS BACK to plain
-            :func:`generate_summary`, returning ``(text, None)``. The text
-            answer must always work; the chart is a bonus.
+            ``OPENAI_API_KEY``) or the daily AI spend cap is exceeded. Every
+            OTHER failure — an HTTP/model error, a model that doesn't support
+            ``json_schema``, or unparseable JSON — is swallowed and the call
+            FALLS BACK to plain :func:`generate_summary`, returning
+            ``(text, None)``. The text answer must always work; the chart is
+            a bonus.
     """
-    # Read the key up front so a genuinely-unconfigured service raises
-    # AiUnavailable *before* we attempt (and then swallow) the structured
-    # call — otherwise the fallback would just re-raise the same error.
-    headers = _auth_headers()
+    # Read the key and enforce the spend cap up front so an unconfigured /
+    # over-cap service raises AiUnavailable *before* we attempt (and then
+    # swallow) the structured call — otherwise the fallback would just
+    # re-raise the same error.
+    headers = _auth_headers(bypass_cap=bypass_cap)
 
     def _ask(model_name: str) -> tuple[str, dict | None]:
         payload = {
@@ -664,14 +691,19 @@ def generate_structured_answer(
         # answer MUST always work. AiUnavailable from the *unconfigured*
         # guard already raised above, before we got here, so it still
         # propagates; only mid-flight failures land in this fallback.
+        fallback_kwargs: dict = {
+            "max_tokens": max_tokens,
+            "reasoning": reasoning,
+            "service_tier": service_tier,
+            "prompt_cache_key": prompt_cache_key,
+        }
+        if bypass_cap:
+            fallback_kwargs["bypass_cap"] = True
         return (
             generate_summary(
                 system,
                 user,
-                max_tokens=max_tokens,
-                reasoning=reasoning,
-                service_tier=service_tier,
-                prompt_cache_key=prompt_cache_key,
+                **fallback_kwargs,
             ),
             None,
         )
@@ -690,6 +722,7 @@ def generate_json(
     reasoning_effort: str | None = None,
     service_tier: str | None = None,
     prompt_cache_key: str | None = None,
+    bypass_cap: bool = False,
 ) -> dict | None:
     """Generate a strict-JSON object matching ``schema`` (structured outputs).
 
@@ -723,14 +756,15 @@ def generate_json(
 
     Raises:
         AiUnavailable: ONLY when the service is unconfigured (no
-            ``OPENAI_API_KEY``). Every other failure returns ``None`` instead
-            of raising, so a caller can fall back to an empty result without a
-            try/except around the parse path.
+            ``OPENAI_API_KEY``) or the daily AI spend cap is exceeded. Every
+            other failure returns ``None`` instead of raising, so a caller can
+            fall back to an empty result without a try/except around the parse
+            path.
     """
-    # Read the key up front so a genuinely-unconfigured service raises
-    # AiUnavailable here (the documented "no key" contract) rather than being
-    # swallowed into the None return below.
-    headers = _auth_headers()
+    # Read the key and enforce the spend cap up front so an unconfigured /
+    # over-cap service raises AiUnavailable here rather than being swallowed
+    # into the None return below.
+    headers = _auth_headers(bypass_cap=bypass_cap)
     effective_effort = reasoning_effort or ("low" if small else None)
 
     def _ask(model_name: str) -> dict:
@@ -823,6 +857,7 @@ def generate_vision_json(
     reasoning_effort: str | None = None,
     service_tier: str | None = None,
     prompt_cache_key: str | None = None,
+    bypass_cap: bool = False,
 ) -> dict | None:
     """Classify one image with a strict JSON schema.
 
@@ -840,12 +875,13 @@ def generate_vision_json(
     ``cached_tokens``, ``reasoning_tokens``).
 
     Raises:
-        AiUnavailable: Only when ``OPENAI_API_KEY`` is unset.
+        AiUnavailable: When ``OPENAI_API_KEY`` is unset or the daily AI spend
+            cap is exceeded.
 
     Returns:
         The parsed object, or ``None`` on any mid-flight failure.
     """
-    headers = _auth_headers()
+    headers = _auth_headers(bypass_cap=bypass_cap)
     mime = content_type if content_type.startswith("image/") else "image/jpeg"
     data_url = "data:" + mime + ";base64," + base64.b64encode(image_bytes).decode("ascii")
     effective_effort = reasoning_effort or ("low" if small else None)
@@ -971,6 +1007,7 @@ def transcribe_audio(
     prompt: str = "",
     language: str = "en",
     timeout: float | None = None,
+    bypass_cap: bool = False,
 ) -> str:
     """Speech to text for one short recording. The audio is sent once and
     not kept: nothing here writes it anywhere.
@@ -982,7 +1019,7 @@ def transcribe_audio(
             OpenAI reads, the file is empty or too big, or the call fails.
             The message is safe to show.
     """
-    headers = _auth_headers()
+    headers = _auth_headers(bypass_cap=bypass_cap)
     headers.pop("Content-Type", None)  # multipart sets its own boundary
     ext = transcription_extension(content_type)
     if ext is None:
@@ -1193,6 +1230,7 @@ def chat_with_tools(
     tool_reasoning_effort: str | None = None,
     service_tier: str | None = None,
     prompt_cache_key: str | None = None,
+    bypass_cap: bool = False,
 ) -> ChatResult:
     """Run a Chat Completions conversation with function tools.
 
@@ -1216,7 +1254,7 @@ def chat_with_tools(
     """
     import time as _time
 
-    headers = _auth_headers()
+    headers = _auth_headers(bypass_cap=bypass_cap)
     result = ChatResult()
     started = _time.monotonic()
     convo = list(messages)
@@ -1431,15 +1469,16 @@ def generate_web_search_json(
     reasoning_effort: str | None = None,
     service_tier: str | None = None,
     prompt_cache_key: str | None = None,
+    bypass_cap: bool = False,
 ) -> tuple[dict | None, list[str]]:
     """Run OpenAI Responses API with built-in ``web_search`` + strict JSON
     schema output.
 
     Returns ``(parsed_dict, citation_urls)`` on success, or ``(None, [])`` on
-    any mid-flight failure. Raises :class:`AiUnavailable` ONLY when
-    ``OPENAI_API_KEY`` is unset.
+    any mid-flight failure. Raises :class:`AiUnavailable` when
+    ``OPENAI_API_KEY`` is unset or the daily AI spend cap is exceeded.
     """
-    headers = _auth_headers()
+    headers = _auth_headers(bypass_cap=bypass_cap)
 
     def _ask(model_name: str) -> tuple[dict, list[str]]:
         payload: dict = {
@@ -1613,6 +1652,7 @@ def iter_responses_chat_with_tools(
     tool_reasoning_effort: str | None = "low",
     prompt_cache_key: str | None = None,
     enable_code_interpreter: bool = False,
+    bypass_cap: bool = False,
 ) -> Iterator[tuple[str, object]]:
     """Same-thread streaming generator over OpenAI's Responses API with tools.
 
@@ -1621,7 +1661,7 @@ def iter_responses_chat_with_tools(
     ``("result", ChatResult)``. Chains multi-round tool execution via
     ``previous_response_id`` so reasoning context carries across rounds.
     """
-    headers = _auth_headers()
+    headers = _auth_headers(bypass_cap=bypass_cap)
     result = ChatResult()
     started = time.monotonic()
     per_request = timeout or DEFAULT_TIMEOUT_SECONDS
@@ -1871,6 +1911,7 @@ def stream_responses_chat_with_tools(
     prompt_cache_key: str | None = None,
     on_tool_start: Callable[[str, dict], None] | None = None,
     on_text_delta: Callable[[str], None] | None = None,
+    bypass_cap: bool = False,
 ) -> ChatResult:
     """Callback convenience wrapper around :func:`iter_responses_chat_with_tools`."""
     final_result = ChatResult()
@@ -1888,6 +1929,7 @@ def stream_responses_chat_with_tools(
         reasoning_effort=reasoning_effort,
         tool_reasoning_effort=tool_reasoning_effort,
         prompt_cache_key=prompt_cache_key,
+        bypass_cap=bypass_cap,
     ):
         if kind == "tool_start" and on_tool_start is not None and isinstance(value, dict):
             on_tool_start(str(value.get("name") or ""), dict(value.get("args") or {}))
@@ -2097,6 +2139,7 @@ def embed_texts(
     model: str | None = None,
     dimensions: int | None = None,
     timeout: float = 15.0,
+    bypass_cap: bool = False,
 ) -> tuple[list[list[float]], str]:
     """Generate OpenAI semantic embeddings for ``texts`` (``text-embedding-3-small``).
 
@@ -2107,7 +2150,7 @@ def embed_texts(
     cleaned = [" ".join((t or "").split())[:6000] for t in texts]
     if not cleaned:
         return [], (model or _embedding_model())
-    headers = _auth_headers()
+    headers = _auth_headers(bypass_cap=bypass_cap)
     chosen_model = (model or _embedding_model()).strip() or DEFAULT_EMBEDDING_MODEL
     payload: dict = {
         "model": chosen_model,
@@ -2153,6 +2196,7 @@ def embed_text(
     model: str | None = None,
     dimensions: int | None = None,
     timeout: float = 12.0,
+    bypass_cap: bool = False,
 ) -> tuple[list[float] | None, str]:
     """Best-effort single-text embedding; returns ``(None, model)`` on any error."""
     cleaned = " ".join((text or "").split())
@@ -2162,6 +2206,8 @@ def embed_text(
         kwargs: dict = {"model": model, "timeout": timeout}
         if dimensions is not None:
             kwargs["dimensions"] = dimensions
+        if bypass_cap:
+            kwargs["bypass_cap"] = True
         vectors, used_model = embed_texts([cleaned], **kwargs)
         return (vectors[0] if vectors else None), used_model
     except AiUnavailable:
@@ -2204,10 +2250,11 @@ def generate_responses_json(
     prompt_cache_key: str | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     store: bool | None = None,
+    bypass_cap: bool = False,
 ) -> dict | None:
     """Unified ``/v1/responses`` structured JSON helper with ``store=False`` privacy
     default and 24h prompt cache retention."""
-    headers = _auth_headers()
+    headers = _auth_headers(bypass_cap=bypass_cap)
     effective_effort = reasoning_effort or ("low" if small else None)
 
     def _ask(model_name: str) -> dict:
@@ -2277,10 +2324,11 @@ def generate_multi_vision_json(
     prompt_cache_key: str | None = None,
     timeout: float = 35.0,
     max_images: int = 6,
+    bypass_cap: bool = False,
 ) -> dict | None:
     """Analyze multiple images together in ONE OpenAI Responses API call
     (multi-page receipts, holistic recap QA, cross-photo consistency)."""
-    headers = _auth_headers()
+    headers = _auth_headers(bypass_cap=bypass_cap)
     valid_images = [
         (raw, ct if (ct or "").startswith("image/") else "image/jpeg")
         for raw, ct in images
@@ -2370,10 +2418,11 @@ def generate_document_json(
     service_tier: str | None = None,
     prompt_cache_key: str | None = None,
     timeout: float = 35.0,
+    bypass_cap: bool = False,
 ) -> dict | None:
     """Analyze either a native PDF (via Responses ``input_file``) or an image
     (via ``input_image``) with strict JSON schema output & ``store=False``."""
-    headers = _auth_headers()
+    headers = _auth_headers(bypass_cap=bypass_cap)
     if not file_bytes:
         return None
     ct = (content_type or "").split(";")[0].strip().lower()
@@ -2464,6 +2513,7 @@ def extract_pdf_text_responses(
     max_tokens: int = 4000,
     service_tier: str | None = "flex",
     timeout: float = 45.0,
+    bypass_cap: bool = False,
 ) -> str:
     """Extract structured plain text, tables, nutrition panels, and talking points
     from visual/scanned brand PDFs via Responses API ``input_file``."""
@@ -2471,7 +2521,7 @@ def extract_pdf_text_responses(
         return ""
     if not (getattr(settings, "OPENAI_API_KEY", "") or "").strip():
         return ""
-    headers = _auth_headers()
+    headers = _auth_headers(bypass_cap=bypass_cap)
     safe_name = (filename or "document.pdf").strip()[:120] or "document.pdf"
     if not safe_name.lower().endswith(".pdf"):
         safe_name += ".pdf"
@@ -2539,6 +2589,7 @@ def moderate_content(
     image_bytes: bytes | None = None,
     content_type: str = "image/jpeg",
     timeout: float = 10.0,
+    bypass_cap: bool = False,
 ) -> dict:
     """Free multimodal safety gate via OpenAI ``omni-moderation-latest``.
 
@@ -2568,7 +2619,7 @@ def moderate_content(
         return unscreened
 
     try:
-        headers = _auth_headers()
+        headers = _auth_headers(bypass_cap=bypass_cap)
         t0 = time.perf_counter()
         session = _http_session()
         resp = session.post(
@@ -2625,9 +2676,10 @@ def upload_batch_file(
     *,
     filename: str = "spark-batch.jsonl",
     timeout: float = 30.0,
+    bypass_cap: bool = False,
 ) -> str:
     """Upload a JSONL batch file via ``POST /v1/files`` (purpose=``batch``)."""
-    headers = _auth_headers()
+    headers = _auth_headers(bypass_cap=bypass_cap)
     auth_only = {"Authorization": headers["Authorization"]}
     body = _post_multipart(
         OPENAI_FILES_URL,
@@ -2649,9 +2701,10 @@ def create_batch(
     completion_window: str = "24h",
     metadata: dict[str, str] | None = None,
     timeout: float = 20.0,
+    bypass_cap: bool = False,
 ) -> dict:
     """Submit an asynchronous 24h OpenAI Batch job (50% cost reduction)."""
-    headers = _auth_headers()
+    headers = _auth_headers(bypass_cap=bypass_cap)
     payload: dict = {
         "input_file_id": input_file_id,
         "endpoint": endpoint,
@@ -2662,9 +2715,9 @@ def create_batch(
     return _post_json(OPENAI_BATCHES_URL, payload, headers, timeout=timeout)
 
 
-def get_batch(batch_id: str, *, timeout: float = 15.0) -> dict:
+def get_batch(batch_id: str, *, timeout: float = 15.0, bypass_cap: bool = False) -> dict:
     """Fetch current OpenAI Batch job status via ``GET /v1/batches/{id}``."""
-    headers = _auth_headers()
+    headers = _auth_headers(bypass_cap=bypass_cap)
     session = _http_session()
     try:
         resp = session.get(
@@ -2682,9 +2735,11 @@ def get_batch(batch_id: str, *, timeout: float = 15.0) -> dict:
     return resp.json()
 
 
-def download_file_content(file_id: str, *, timeout: float = 30.0) -> bytes:
+def download_file_content(
+    file_id: str, *, timeout: float = 30.0, bypass_cap: bool = False
+) -> bytes:
     """Download completed batch output JSONL via ``GET /v1/files/{id}/content``."""
-    headers = _auth_headers()
+    headers = _auth_headers(bypass_cap=bypass_cap)
     session = _http_session()
     try:
         resp = session.get(
@@ -2717,12 +2772,13 @@ def generate_speech_audio(
     instructions: str | None = None,
     response_format: str = "mp3",
     timeout: float = 30.0,
+    bypass_cap: bool = False,
 ) -> bytes:
     """Synthesize spoken MP3 audio via OpenAI ``POST /v1/audio/speech``."""
     clean = " ".join((text or "").split())[:4000]
     if not clean:
         raise AiUnavailable("No script text provided for speech synthesis.")
-    headers = _auth_headers()
+    headers = _auth_headers(bypass_cap=bypass_cap)
     chosen_model = (
         model
         or getattr(settings, "OPENAI_TTS_MODEL", "")
@@ -2799,12 +2855,13 @@ def create_realtime_client_secret(
     voice: str | None = None,
     tools: list[dict] | None = None,
     timeout: float = 15.0,
+    bypass_cap: bool = False,
 ) -> dict:
     """Mint a short-lived ephemeral client secret for browser WebRTC Realtime audio.
 
     Never exposes the server's ``OPENAI_API_KEY`` to the client.
     """
-    headers = _auth_headers()
+    headers = _auth_headers(bypass_cap=bypass_cap)
     chosen_model = (
         model
         or getattr(settings, "OPENAI_REALTIME_MODEL", "")

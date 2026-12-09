@@ -36,10 +36,14 @@ used as a generic proxy.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import logging
 import mimetypes
 
+from asgiref.sync import sync_to_async
+from django.conf import settings
+from django.core.cache import cache
 from django.http import HttpRequest, HttpResponse, HttpResponseRedirect
 from django.views.decorators.http import require_GET
 from PIL import UnidentifiedImageError
@@ -58,18 +62,61 @@ from recaps.heic_conversion import is_heic_blob, jpg_blob_name_for
 
 logger = logging.getLogger(__name__)
 
+# Sentinel reference so production uses deterministic cross-worker cache keys
+# while unit tests that monkeypatch ``blob_exists`` stay isolated per fixture.
+_DEFAULT_BLOB_EXISTS = blob_exists
+
 # Whitelisted widths — one for list/grid cells, one for larger previews.
 ALLOWED_WIDTHS = (400, 800)
 # Don't try to resize originals beyond this size (pathological uploads).
 _MAX_ORIGINAL_BYTES = 40 * 1024 * 1024
 _WEBP_QUALITY = 80
 _JPEG_QUALITY = 78
+# Positive existence cache TTL for immutable ``thumbs/w<W>/<key>`` objects (6h).
+_THUMB_EXISTS_CACHE_TTL_SECONDS = 6 * 60 * 60
 # Browsers may cache the redirect itself; the thumb object is immutable.
 _REDIRECT_CACHE = "public, max-age=86400"
 _PUBLIC_IMMUTABLE_CACHE = IMMUTABLE_CACHE_CONTROL
 _PDF_MAGIC = b"%PDF"
 # Not enough signal to skip Pillow — some uploads have no useful type.
 _UNKNOWN_CONTENT_TYPES = frozenset({"", "application/octet-stream"})
+
+
+def _thumb_exists_cache_key(thumb_blob: str) -> str:
+    digest = hashlib.sha256(thumb_blob.encode("utf-8")).hexdigest()[:32]
+    if blob_exists is _DEFAULT_BLOB_EXISTS:
+        bucket = getattr(settings, "GS_BUCKET_NAME", "") or "default"
+        return f"thumb:exists:v1:{bucket}:{digest}"
+    return f"thumb:exists:v1:m{id(blob_exists)}:{digest}"
+
+
+def _mark_thumb_exists(thumb_blob: str) -> None:
+    if not thumb_blob or not thumb_blob.startswith("thumbs/"):
+        return
+    try:
+        cache.set(
+            _thumb_exists_cache_key(thumb_blob),
+            1,
+            timeout=_THUMB_EXISTS_CACHE_TTL_SECONDS,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _cached_thumb_exists(thumb_blob: str) -> bool:
+    """Check immutable ``thumbs/`` existence with positive 6-hour cache."""
+    if not thumb_blob.startswith("thumbs/"):
+        return bool(blob_exists(thumb_blob))
+    key = _thumb_exists_cache_key(thumb_blob)
+    try:
+        if cache.get(key):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    exists = bool(blob_exists(thumb_blob))
+    if exists:
+        _mark_thumb_exists(thumb_blob)
+    return exists
 
 
 def _thumb_blob_name(blob: str, width: int, ext: str = "webp") -> str:
@@ -170,6 +217,7 @@ def _upload_thumb_bytes(thumb_blob: str, data: bytes, content_type: str) -> None
         )
     else:
         upload_bytes(thumb_blob, data, content_type=content_type)
+    _mark_thumb_exists(thumb_blob)
 
 
 def _resolve_thumb_blob(blob: str, width: int, *, prefer_webp: bool = True):
@@ -189,9 +237,9 @@ def _resolve_thumb_blob(blob: str, width: int, *, prefer_webp: bool = True):
         sibling_webp = _thumb_blob_name(sibling, width, ext="webp")
         sibling_jpg = _jpg_thumb_blob_name(sibling, width)
         try:
-            if prefer_webp and blob_exists(sibling_webp):
+            if prefer_webp and _cached_thumb_exists(sibling_webp):
                 return sibling_webp
-            if blob_exists(sibling_jpg):
+            if _cached_thumb_exists(sibling_jpg):
                 return sibling_jpg
             if blob_exists(sibling):
                 return sibling
@@ -202,7 +250,7 @@ def _resolve_thumb_blob(blob: str, width: int, *, prefer_webp: bool = True):
         return blob
 
     try:
-        if blob_exists(thumb_blob):
+        if _cached_thumb_exists(thumb_blob):
             return thumb_blob
 
         # In production (Cloud Tasks configured), never block a live Cloud Run
@@ -213,8 +261,6 @@ def _resolve_thumb_blob(blob: str, width: int, *, prefer_webp: bool = True):
 
         if cloud_tasks._is_enabled():
             try:
-                from django.core.cache import cache
-
                 enq_key = f"thumb:enq:{int(prefer_webp)}:{blob}"
                 if cache.add(enq_key, 1, timeout=120):
                     cloud_tasks.enqueue(
@@ -233,7 +279,7 @@ def _resolve_thumb_blob(blob: str, width: int, *, prefer_webp: bool = True):
                 )
             if prefer_webp:
                 try:
-                    if blob_exists(jpg_thumb):
+                    if _cached_thumb_exists(jpg_thumb):
                         return jpg_thumb
                 except Exception:  # noqa: BLE001
                     pass
@@ -241,7 +287,7 @@ def _resolve_thumb_blob(blob: str, width: int, *, prefer_webp: bool = True):
 
         data = download_blob_bytes(blob)
         if data is None or len(data) > _MAX_ORIGINAL_BYTES:
-            if prefer_webp and blob_exists(jpg_thumb):
+            if prefer_webp and _cached_thumb_exists(jpg_thumb):
                 return jpg_thumb
             return blob
         if _is_non_image_blob(blob, data):
@@ -279,7 +325,7 @@ def _resolve_thumb_blob(blob: str, width: int, *, prefer_webp: bool = True):
         logger.exception("Thumb generation failed for blob=%r", blob)
         if prefer_webp:
             try:
-                if blob_exists(jpg_thumb):
+                if _cached_thumb_exists(jpg_thumb):
                     return jpg_thumb
             except Exception:  # noqa: BLE001
                 pass
@@ -358,7 +404,7 @@ def ensure_photo_thumbs(
         missing = [
             w
             for w in widths
-            if not blob_exists(
+            if not _cached_thumb_exists(
                 _thumb_blob_name(clean, w, ext="webp")
                 if prefer_webp
                 else _jpg_thumb_blob_name(clean, w)
@@ -490,7 +536,7 @@ def resolve_requested_blob(raw_path: str) -> tuple[str | None, int]:
 
 
 @require_GET
-def thumb(request: HttpRequest) -> HttpResponse:
+async def thumb(request: HttpRequest) -> HttpResponse:
     blob, status = resolve_requested_blob(request.GET.get("path") or "")
     if blob is None:
         return HttpResponse(status=status)
@@ -499,11 +545,15 @@ def thumb(request: HttpRequest) -> HttpResponse:
 
     width = parse_width(request.GET.get("w"))
     prefer_webp = request_prefers_webp(request)
-    target = (
-        resolve_thumb_blob(blob, width)
-        if prefer_webp
-        else resolve_thumb_blob_for_format(blob, width, prefer_webp=False)
-    )
-    if target is NOT_IMAGE:
-        return _not_an_image()
-    return redirect_to_blob(target, vary_accept=True)
+
+    def _resolve_and_redirect() -> HttpResponse:
+        target = (
+            resolve_thumb_blob(blob, width)
+            if prefer_webp
+            else resolve_thumb_blob_for_format(blob, width, prefer_webp=False)
+        )
+        if target is NOT_IMAGE:
+            return _not_an_image()
+        return redirect_to_blob(target, vary_accept=True)
+
+    return await sync_to_async(_resolve_and_redirect, thread_sensitive=False)()

@@ -848,6 +848,7 @@ def _compose_summary(recap_id: int, is_custom: bool, *, generate: bool) -> dict 
             "FILED FACTS:\n" + sheet,
             schema=_SUMMARY_SCHEMA,
             max_tokens=500,
+            service_tier="flex",
         )
     except AiUnavailable:
         raw = None

@@ -24,11 +24,12 @@ on any cron runner with a curl-shaped trigger.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import io
 import json
 import logging
 import traceback
-from typing import Any
+from typing import Any, Iterator
 
 from django.conf import settings
 from django.core.management import call_command
@@ -87,6 +88,62 @@ def _check_secret(request: HttpRequest) -> JsonResponse | None:
             {"ok": False, "error": "unauthorized"}, status=401
         )
     return None
+
+
+@contextmanager
+def cron_advisory_lock(lock_name: str) -> Iterator[bool]:
+    """Acquire a non-blocking PostgreSQL session advisory lock for a cron job.
+
+    Uses ``SELECT pg_try_advisory_lock(hashtext(%s))`` and releases via
+    ``SELECT pg_advisory_unlock(hashtext(%s))`` in ``finally``. Yields ``True``
+    when this worker holds the lock (or when running on non-PostgreSQL backends
+    such as local SQLite unit tests, failing open cleanly) and ``False`` when
+    another worker already holds it.
+    """
+    from django.db import connection
+
+    clean_name = f"spark:cron:{(lock_name or '').strip()}"
+    if getattr(connection, "vendor", "") != "postgresql":
+        yield True
+        return
+
+    ensure = getattr(connection, "ensure_connection", None)
+    if getattr(ensure, "__name__", "") == "_blocking_wrapper":
+        yield True
+        return
+
+    acquired = False
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT pg_try_advisory_lock(hashtext(%s))", [clean_name])
+            row = cursor.fetchone()
+            acquired = bool(row and row[0])
+    except Exception:  # noqa: BLE001 — fail open on transient DB errors
+        logger.warning(
+            "cron_advisory_lock(%s) acquire failed — failing open",
+            clean_name,
+            exc_info=True,
+        )
+        yield True
+        return
+
+    if not acquired:
+        logger.info("cron_advisory_lock(%s) already held — skipping run", clean_name)
+        yield False
+        return
+
+    try:
+        yield True
+    finally:
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_advisory_unlock(hashtext(%s))", [clean_name])
+        except Exception:  # noqa: BLE001 — session drop releases advisory lock anyway
+            logger.debug(
+                "cron_advisory_lock(%s) unlock failed (session likely closed)",
+                clean_name,
+                exc_info=True,
+            )
 
 
 @method_decorator(csrf_exempt, name="dispatch")
@@ -3601,69 +3658,72 @@ class ReadRecapReceiptsView(View):
                     limit=max(1, min(_int("limit", 40) or 40, 200)),
                 ),
             })
-        try:
-            report = read_pending_receipts(
-                tenant_id=tenant_id,
-                since_days=max(1, min(_int("since_days", 45) or 45, 365)),
-                limit=max(1, min(_int("limit", 40) or 40, 200)),
-                reread_older=_bool("reread_older"),
-                dry_run=dry_run,
-                date_from=date_from,
-                date_to=date_to,
-                file_ids=file_ids or None,
+        with cron_advisory_lock("read-recap-receipts") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                report = read_pending_receipts(
+                    tenant_id=tenant_id,
+                    since_days=max(1, min(_int("since_days", 45) or 45, 365)),
+                    limit=max(1, min(_int("limit", 40) or 40, 200)),
+                    reread_older=_bool("reread_older"),
+                    dry_run=dry_run,
+                    date_from=date_from,
+                    date_to=date_to,
+                    file_ids=file_ids or None,
+                )
+            except Exception as exc:  # noqa: BLE001 — surface to caller
+                logger.exception("Read recap receipts cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": "read-failed", "detail": str(exc)}, status=500
+                )
+
+            reconcile_raw = _param("reconcile").lower()
+            run_reconcile = not file_ids and reconcile_raw not in ("0", "false", "no", "off")
+            reconciled: dict = {"skipped": True}
+            if run_reconcile:
+                try:
+                    reconciled = reconcile_stored_readings(
+                        tenant_id=tenant_id,
+                        date_from=date_from,
+                        date_to=date_to,
+                        dry_run=dry_run,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception("Receipt stored-reading reconciliation failed")
+                    reconciled = {"error": str(exc)[:200]}
+
+            touched_recap_ids = list(
+                dict.fromkeys([*(report.get("recap_ids") or []), *(reconciled.get("recap_ids") or [])])
             )
-        except Exception as exc:  # noqa: BLE001 — surface to caller
-            logger.exception("Read recap receipts cron failed")
+
+            flags_mode = (_param("flags") or "on").lower()
+            flag_report: dict = {"skipped": True}
+            run_flags = flags_mode != "off" and (flags_enabled() or (flags_mode == "force" and dry_run))
+            if run_flags:
+                try:
+                    flag_report = check_recaps(
+                        tenant_id=tenant_id,
+                        recap_ids=touched_recap_ids,
+                        since_hours=max(1, min(_int("flag_hours", 2) or 2, 24 * 60)),
+                        date_from=date_from,
+                        date_to=date_to,
+                        limit=max(1, min(_int("flag_limit", 300) or 300, 2000)),
+                        dry_run=dry_run,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception("Receipt flag check failed")
+                    flag_report = {"error": str(exc)[:200]}
+            elif flags_mode != "off":
+                flag_report = {"skipped": True, "reason": "RECEIPT_FLAGS_ENABLED is off"}
+            report = {**report, "recap_ids": len(report.get("recap_ids") or [])}
+            reconciled_summary = {
+                **reconciled,
+                "recap_ids": len(reconciled.get("recap_ids") or []),
+            }
             return JsonResponse(
-                {"ok": False, "error": "read-failed", "detail": str(exc)}, status=500
+                {"ok": True, "report": report, "reconciled": reconciled_summary, "flags": flag_report}
             )
-
-        reconcile_raw = _param("reconcile").lower()
-        run_reconcile = not file_ids and reconcile_raw not in ("0", "false", "no", "off")
-        reconciled: dict = {"skipped": True}
-        if run_reconcile:
-            try:
-                reconciled = reconcile_stored_readings(
-                    tenant_id=tenant_id,
-                    date_from=date_from,
-                    date_to=date_to,
-                    dry_run=dry_run,
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.exception("Receipt stored-reading reconciliation failed")
-                reconciled = {"error": str(exc)[:200]}
-
-        touched_recap_ids = list(
-            dict.fromkeys([*(report.get("recap_ids") or []), *(reconciled.get("recap_ids") or [])])
-        )
-
-        flags_mode = (_param("flags") or "on").lower()
-        flag_report: dict = {"skipped": True}
-        run_flags = flags_mode != "off" and (flags_enabled() or (flags_mode == "force" and dry_run))
-        if run_flags:
-            try:
-                flag_report = check_recaps(
-                    tenant_id=tenant_id,
-                    recap_ids=touched_recap_ids,
-                    since_hours=max(1, min(_int("flag_hours", 2) or 2, 24 * 60)),
-                    date_from=date_from,
-                    date_to=date_to,
-                    limit=max(1, min(_int("flag_limit", 300) or 300, 2000)),
-                    dry_run=dry_run,
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.exception("Receipt flag check failed")
-                flag_report = {"error": str(exc)[:200]}
-        elif flags_mode != "off":
-            flag_report = {"skipped": True, "reason": "RECEIPT_FLAGS_ENABLED is off"}
-        report = {**report, "recap_ids": len(report.get("recap_ids") or [])}
-        reconciled_summary = {
-            **reconciled,
-            "recap_ids": len(reconciled.get("recap_ids") or []),
-        }
-        return JsonResponse(
-            {"ok": True, "report": report, "reconciled": reconciled_summary, "flags": flag_report}
-        )
 
     def post(self, request: HttpRequest) -> HttpResponse:
         return self._run(request)
@@ -13112,26 +13172,43 @@ class SendOverdueInvoiceRemindersView(View):
                     {"ok": False, "error": "invalid-tenant_id"}, status=400
                 )
 
-        try:
-            from billing.email_service import send_overdue_invoice_reminders
+        raw_limit = (
+            request.GET.get("limit") or request.POST.get("limit") or ""
+        ).strip()
+        limit: int | None = None
+        if raw_limit:
+            try:
+                limit = int(raw_limit)
+            except ValueError:
+                return JsonResponse(
+                    {"ok": False, "error": "invalid-limit"}, status=400
+                )
 
-            sig = inspect.signature(send_overdue_invoice_reminders)
-            has_var_kw = any(
-                p.kind == inspect.Parameter.VAR_KEYWORD
-                for p in sig.parameters.values()
-            )
-            kwargs: dict[str, Any] = {}
-            if has_var_kw or "dry_run" in sig.parameters:
-                kwargs["dry_run"] = dry_run
-            if tenant_id is not None and (has_var_kw or "tenant_id" in sig.parameters):
-                kwargs["tenant_id"] = tenant_id
-            result = send_overdue_invoice_reminders(**kwargs)
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("send-overdue-invoice-reminders cron failed")
-            return JsonResponse(
-                {"ok": False, "error": _concise_exc(exc)},
-                status=500,
-            )
+        with cron_advisory_lock("send-overdue-invoice-reminders") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                from billing.email_service import send_overdue_invoice_reminders
+
+                sig = inspect.signature(send_overdue_invoice_reminders)
+                has_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+                kwargs: dict[str, Any] = {}
+                if has_var_kw or "dry_run" in sig.parameters:
+                    kwargs["dry_run"] = dry_run
+                if tenant_id is not None and (has_var_kw or "tenant_id" in sig.parameters):
+                    kwargs["tenant_id"] = tenant_id
+                if limit is not None and (has_var_kw or "limit" in sig.parameters):
+                    kwargs["limit"] = limit
+                result = send_overdue_invoice_reminders(**kwargs)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("send-overdue-invoice-reminders cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": _concise_exc(exc)},
+                    status=500,
+                )
 
         if isinstance(result, dict):
             return JsonResponse({"ok": True, "dry_run": dry_run, **result})
@@ -13190,20 +13267,23 @@ class GenerateFaqProposalsView(View):
                     {"ok": False, "error": "invalid-lookback_days"}, status=400
                 )
 
-        try:
-            from tenants.faq_proposals import generate_faq_proposals_from_ba_questions
+        with cron_advisory_lock("generate-faq-proposals") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                from tenants.faq_proposals import generate_faq_proposals_from_ba_questions
 
-            result = generate_faq_proposals_from_ba_questions(
-                dry_run=dry_run,
-                tenant_id=tenant_id,
-                lookback_days=lookback_days,
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("generate-faq-proposals cron failed")
-            return JsonResponse(
-                {"ok": False, "error": _concise_exc(exc)},
-                status=500,
-            )
+                result = generate_faq_proposals_from_ba_questions(
+                    dry_run=dry_run,
+                    tenant_id=tenant_id,
+                    lookback_days=lookback_days,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("generate-faq-proposals cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": _concise_exc(exc)},
+                    status=500,
+                )
         return JsonResponse({"ok": True, **result})
 
     def get(self, request: HttpRequest) -> HttpResponse:
@@ -13243,19 +13323,22 @@ class CheckPilotLifecycleView(View):
                     {"ok": False, "error": "invalid-tenant_id"}, status=400
                 )
 
-        try:
-            from pilot.lifecycle import check_pilot_and_onboarding_lifecycle
+        with cron_advisory_lock("check-pilot-lifecycle") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                from pilot.lifecycle import check_pilot_and_onboarding_lifecycle
 
-            result = check_pilot_and_onboarding_lifecycle(
-                dry_run=dry_run,
-                tenant_id=tenant_id,
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("check-pilot-lifecycle cron failed")
-            return JsonResponse(
-                {"ok": False, "error": _concise_exc(exc)},
-                status=500,
-            )
+                result = check_pilot_and_onboarding_lifecycle(
+                    dry_run=dry_run,
+                    tenant_id=tenant_id,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("check-pilot-lifecycle cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": _concise_exc(exc)},
+                    status=500,
+                )
         return JsonResponse({"ok": True, **result})
 
     def get(self, request: HttpRequest) -> HttpResponse:

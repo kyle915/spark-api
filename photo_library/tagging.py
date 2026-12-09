@@ -468,57 +468,75 @@ def tag_pending_photos(
 ) -> dict:
     """Tag up to ``max_files`` pending photos within ``max_calls`` model
     calls and ``max_seconds``. Safe to re-run: a photo whose file has not
-    changed is never looked at again."""
+    changed is never looked at again. Guarded by a Postgres advisory lock on
+    apply runs so overlapping cron ticks never double-pay OpenAI Vision."""
+    from contextlib import nullcontext
+
+    from digest.cron_views import cron_advisory_lock
+
     budget = Budget(
         calls=max(0, min(int(max_calls), MAX_RUN_CALLS)), seconds=max(0, int(max_seconds))
     )
     report = _empty_report(dry_run)
-    report["pending"] = pending_files(tenant_id=tenant_id).count()
-    state = {"catalogs": {}, "names": {}, "failed": [], "failures_in_a_row": 0, "worked": False}
-    files = (
-        pending_files(tenant_id=tenant_id)
-        .select_related(
-            "file_recap_category",
-            "photo_score",
-            "receipt_reading",
-            "custom_recap__retailer",
-            "custom_recap__location",
-            "custom_recap__state",
-            "custom_recap__event__retailer",
-            "custom_recap__event__state",
-            "custom_recap__event__request__retailer",
-            "custom_recap__ambassador__user",
-        )[: max(1, int(max_files))]
+    lock_ctx = (
+        nullcontext(True)
+        if dry_run
+        else cron_advisory_lock("tag-recap-photos")
     )
-    for recap_file in files:
-        if not dry_run and budget.spent():
-            report["stopped"] = "budget"
-            break
-        if dry_run and report["would_call"] >= budget.calls:
-            report["stopped"] = "budget"
-            break
-        try:
-            tag_photo(recap_file, budget=budget, report=report, state=state, dry_run=dry_run)
-        except _Stop as stop:
-            report["stopped"] = stop.reason
-            break
-        except Exception as exc:  # noqa: BLE001 — one bad photo must not end the run
-            logger.exception("photo library: file %s failed: %s", recap_file.id, exc)
-            report["errors"] += 1
-    if state["worked"]:
-        from photo_library.models import RecapPhotoTag
+    with lock_ctx as acquired:
+        if not acquired:
+            report["stopped"] = "locked"
+            report["locked"] = True
+            report["budget_calls"] = budget.calls
+            report["finished_at"] = timezone.now().isoformat()
+            return report
 
-        for recap_file, width, height, dhash in state["failed"]:
-            save_tags(
-                recap_file,
-                {"excluded": True, "excluded_reason": "unusable_reply"},
-                origin=ORIGIN_RULES,
-                status=RecapPhotoTag.STATUS_UNREADABLE,
-                width=width,
-                height=height,
-                dhash=dhash,
-            )
-            report["unreadable"] += 1
-    report["budget_calls"] = budget.calls
-    report["finished_at"] = timezone.now().isoformat()
-    return report
+        report["pending"] = pending_files(tenant_id=tenant_id).count()
+        state = {"catalogs": {}, "names": {}, "failed": [], "failures_in_a_row": 0, "worked": False}
+        files = (
+            pending_files(tenant_id=tenant_id)
+            .select_related(
+                "file_recap_category",
+                "photo_score",
+                "receipt_reading",
+                "custom_recap__retailer",
+                "custom_recap__location",
+                "custom_recap__state",
+                "custom_recap__event__retailer",
+                "custom_recap__event__state",
+                "custom_recap__event__request__retailer",
+                "custom_recap__ambassador__user",
+            )[: max(1, int(max_files))]
+        )
+        for recap_file in files:
+            if not dry_run and budget.spent():
+                report["stopped"] = "budget"
+                break
+            if dry_run and report["would_call"] >= budget.calls:
+                report["stopped"] = "budget"
+                break
+            try:
+                tag_photo(recap_file, budget=budget, report=report, state=state, dry_run=dry_run)
+            except _Stop as stop:
+                report["stopped"] = stop.reason
+                break
+            except Exception as exc:  # noqa: BLE001 — one bad photo must not end the run
+                logger.exception("photo library: file %s failed: %s", recap_file.id, exc)
+                report["errors"] += 1
+        if state["worked"]:
+            from photo_library.models import RecapPhotoTag
+
+            for recap_file, width, height, dhash in state["failed"]:
+                save_tags(
+                    recap_file,
+                    {"excluded": True, "excluded_reason": "unusable_reply"},
+                    origin=ORIGIN_RULES,
+                    status=RecapPhotoTag.STATUS_UNREADABLE,
+                    width=width,
+                    height=height,
+                    dhash=dhash,
+                )
+                report["unreadable"] += 1
+        report["budget_calls"] = budget.calls
+        report["finished_at"] = timezone.now().isoformat()
+        return report

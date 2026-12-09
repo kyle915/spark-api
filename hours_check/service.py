@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date as _date
 
-from hours_check.facts import ShiftFacts, gather
+from hours_check.facts import ShiftFacts, gather, gather_many
 from hours_check.rules import RULE_TITLES, SEVERITY_ORDER, Flag, check_shift
 from hours_check.thresholds import thresholds
 
@@ -72,18 +73,13 @@ def _user_label(u) -> str | None:
     return name or u.email or None
 
 
-def run_check(tenant_id: int, start: _date, end: _date) -> CheckReport:
-    from hours_check.models import HoursFlagReview
-
-    th = thresholds()
-    facts = gather(tenant_id, start, end)
-    reviews = {}
-    if facts:
-        for r in HoursFlagReview.objects.filter(
-            tenant_id=tenant_id, event_id__in={f.event_id for f in facts}
-        ).select_related("reviewed_by"):
-            reviews[(r.event_id, r.ambassador_id, r.code)] = r
-
+def _build_report(
+    facts: list[ShiftFacts],
+    reviews: dict,
+    start: _date,
+    end: _date,
+    th: dict[str, float],
+) -> CheckReport:
     shifts: list[CheckedShift] = []
     for sf in facts:
         flags = check_shift(sf, th)
@@ -114,6 +110,62 @@ def run_check(tenant_id: int, start: _date, end: _date) -> CheckReport:
         )
     )
     return CheckReport(start, end, len(facts), shifts, th)
+
+
+def run_check(tenant_id: int, start: _date, end: _date) -> CheckReport:
+    from hours_check.models import HoursFlagReview
+
+    th = thresholds()
+    facts = gather(tenant_id, start, end)
+    reviews = {}
+    if facts:
+        for r in HoursFlagReview.objects.filter(
+            tenant_id=tenant_id, event_id__in={f.event_id for f in facts}
+        ).select_related("reviewed_by"):
+            reviews[(r.event_id, r.ambassador_id, r.code)] = r
+
+    return _build_report(facts, reviews, start, end, th)
+
+
+def run_check_many(
+    tenant_ids: Iterable[int], start: _date, end: _date
+) -> dict[int, CheckReport]:
+    """Run hours_check for multiple tenants sharing one O(1) batch of DB fetches."""
+    from hours_check.models import HoursFlagReview
+
+    unique_tids = sorted({int(t) for t in tenant_ids if t is not None})
+    if not unique_tids:
+        return {}
+    if len(unique_tids) == 1:
+        tid = unique_tids[0]
+        return {tid: run_check(tid, start, end)}
+
+    th = thresholds()
+    facts_by_tenant = gather_many(unique_tids, start, end)
+    all_event_ids = {
+        sf.event_id
+        for flist in facts_by_tenant.values()
+        for sf in flist
+    }
+    reviews_by_tenant: dict[int, dict] = {tid: {} for tid in unique_tids}
+    if all_event_ids:
+        for r in HoursFlagReview.objects.filter(
+            tenant_id__in=unique_tids, event_id__in=all_event_ids
+        ).select_related("reviewed_by"):
+            reviews_by_tenant.setdefault(r.tenant_id, {})[
+                (r.event_id, r.ambassador_id, r.code)
+            ] = r
+
+    return {
+        tid: _build_report(
+            facts_by_tenant.get(tid, []),
+            reviews_by_tenant.get(tid, {}),
+            start,
+            end,
+            th,
+        )
+        for tid in unique_tids
+    }
 
 
 def current_flag(tenant_id: int, event, ambassador_id: int, code: str) -> Flag | None:

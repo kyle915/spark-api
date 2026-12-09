@@ -541,6 +541,7 @@ def evaluate_noshow_cascades(
 
     unconfirmed_rows = list(
         base_qs.filter(
+            confirmation_requested_at__isnull=False,
             confirmed_at__isnull=True,
             event__start_time__gt=now,
             event__start_time__lte=now + timedelta(minutes=lead),

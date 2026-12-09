@@ -1,6 +1,7 @@
 import strawberry
 
 from recaps.mutations import RecapMutations
+from recaps.ops_clean_queue import OpsCleanQueueQueries
 from recaps import queries
 
 
@@ -8,6 +9,7 @@ from recaps import queries
 class RecapQuerySpark(
     queries.RecapQueries,
     queries.RecapMobileQueries,
+    OpsCleanQueueQueries,
 ):
     pass
 
@@ -15,6 +17,7 @@ class RecapQuerySpark(
 @strawberry.type
 class RecapQueryClient(
     queries.RecapQueries,
+    OpsCleanQueueQueries,
 ):
     pass
 

@@ -14,7 +14,7 @@ from django.core.management import call_command
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.views import View
 
-from digest.cron_views import _check_secret
+from digest.cron_views import _check_secret, cron_advisory_lock
 
 logger = logging.getLogger(__name__)
 
@@ -40,14 +40,17 @@ class TagRecapPhotosView(View):
             if value.isdigit():
                 args += [flag, value]
         out = io.StringIO()
-        try:
-            call_command("tag_recap_photos", *args, stdout=out, stderr=out)
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("tag-recap-photos cron failed")
-            return JsonResponse(
-                {"ok": False, "error": "command-failed", "detail": str(exc), "log": out.getvalue()},
-                status=500,
-            )
+        with cron_advisory_lock("tag-recap-photos") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                call_command("tag_recap_photos", *args, stdout=out, stderr=out)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("tag-recap-photos cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": "command-failed", "detail": str(exc), "log": out.getvalue()},
+                    status=500,
+                )
         return JsonResponse({"ok": True, "dry_run": not apply, "log": out.getvalue()})
 
     def get(self, request: HttpRequest) -> HttpResponse:

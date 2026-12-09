@@ -270,19 +270,92 @@ class DashboardQueriesService(SparkGraphQLMixin):
             raise ValueError(f"Invalid quarter format: {quarter}") from e
 
     def _get_available_quarters(
-        self, years_back: int = 2
+        self,
+        years_back: int = 2,
+        *,
+        allowed_tenant_ids: set[int] | None = None,
     ) -> List[str]:
         """
-        Get available quarters from event data.
+        Get available quarters dynamically from scoped event/recap data plus
+        the current calendar year (never hardcoded to a single year).
 
         Args:
-            years_back: Number of years back to include (unused)
+            years_back: Minimum floor window if no historical data is present
+                (clamps outliers; actual event/recap years always take precedence).
+            allowed_tenant_ids: Optional tenant scope for non-admin callers.
 
         Returns:
-            List of quarter strings like ["Q1 2026", "Q2 2026", ...]
+            List of quarter strings like ["Q1 2027", "Q2 2027", ...] ordered
+            newest year first, Q1..Q4 within each year.
         """
-        year = 2026
-        return [f"Q{quarter_num} {year}" for quarter_num in range(1, 5)]
+        from django.db.models import Max, Min
+
+        current_year = timezone.localdate().year
+        years: set[int] = {current_year}
+        min_allowed_year = max(2020, current_year - max(int(years_back or 0), 5))
+        max_allowed_year = current_year + 2
+
+        try:
+            from events import models as event_models
+            from recaps import models as recap_models
+
+            events_qs = event_models.Event.objects.exclude(
+                request__deleted_at__isnull=False
+            )
+            recaps_qs = recap_models.Recap.objects.all()
+            custom_recaps_qs = recap_models.CustomRecap.objects.all()
+
+            if allowed_tenant_ids is not None:
+                if not allowed_tenant_ids:
+                    events_qs = events_qs.none()
+                    recaps_qs = recaps_qs.none()
+                    custom_recaps_qs = custom_recaps_qs.none()
+                else:
+                    events_qs = events_qs.filter(tenant_id__in=allowed_tenant_ids)
+                    recaps_qs = recaps_qs.filter(
+                        event__tenant_id__in=allowed_tenant_ids
+                    )
+                    custom_recaps_qs = custom_recaps_qs.filter(
+                        tenant_id__in=allowed_tenant_ids
+                    )
+
+            bounds = [
+                events_qs.aggregate(
+                    d_min=Min("date"),
+                    d_max=Max("date"),
+                    s_min=Min("start_time"),
+                    s_max=Max("start_time"),
+                ),
+                recaps_qs.aggregate(
+                    e_min=Min("event__date"),
+                    e_max=Max("event__date"),
+                    c_min=Min("created_at"),
+                    c_max=Max("created_at"),
+                ),
+                custom_recaps_qs.aggregate(
+                    e_min=Min("event__date"),
+                    e_max=Max("event__date"),
+                    c_min=Min("created_at"),
+                    c_max=Max("created_at"),
+                ),
+            ]
+            for row in bounds:
+                for val in row.values():
+                    if val is None:
+                        continue
+                    yr = getattr(val, "year", None)
+                    if isinstance(yr, int) and min_allowed_year <= yr <= max_allowed_year:
+                        years.add(yr)
+        except Exception:  # noqa: BLE001 — fail open to current year if DB unavailable
+            pass
+
+        lo, hi = min(years), max(years)
+        ordered_years = list(range(hi, lo - 1, -1))
+        return [
+            f"Q{quarter_num} {yr}"
+            for yr in ordered_years
+            for quarter_num in range(1, 5)
+        ]
 
     def _apply_event_dashboard_filters(
         self,

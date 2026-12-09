@@ -1,7 +1,8 @@
 """Public job board endpoints. The board token in the URL is the only auth.
 
 GET  /api/public/jobs/<token>                  brand + open gigs (no applicant data)
-POST /api/public/jobs/<token>/apply            book one or more gigs
+POST /api/public/jobs/<token>/apply            book one or more gigs (supports optional ?ref=CODE / referralCode)
+POST /api/public/jobs/<token>/waitlist         join the backup waitlist on a full gig
 GET  /api/public/jobs/release/<release_token>  inspect signed shift release window
 POST /api/public/jobs/release/<release_token>  >36h self-release or <=36h urgent escalation
 """
@@ -23,11 +24,27 @@ from jobboard.release import (
     inspect_shift_release,
     resolve_release_target,
 )
-from jobboard.services import ApplyError, apply_to_gigs, clean_applicant
+from jobboard.services import (
+    ApplyError,
+    apply_to_gigs,
+    clean_applicant,
+    join_gig_waitlist,
+)
 
 logger = logging.getLogger(__name__)
 
 _NOT_FOUND = "This job board link isn't active. Ask Ignite for a current one."
+
+
+def _extract_referral_code(request: HttpRequest, data: dict) -> str:
+    raw = (
+        data.get("referralCode")
+        or data.get("referral_code")
+        or request.GET.get("ref")
+        or request.GET.get("referralCode")
+        or ""
+    )
+    return str(raw).strip()[:32]
 
 
 @csrf_exempt
@@ -73,8 +90,15 @@ def public_job_board_apply(request: HttpRequest, token: str) -> HttpResponse:
     gig_ids = data.get("gigIds")
     if not isinstance(gig_ids, list):
         return _err("Pick at least one gig.", code="no_gigs")
+    referral_code = _extract_referral_code(request, data)
     try:
-        results = apply_to_gigs(board, config, applicant, gig_ids)
+        results = apply_to_gigs(
+            board,
+            config,
+            applicant,
+            gig_ids,
+            referral_code=referral_code or None,
+        )
     except ApplyError as exc:
         return _err(exc.message, code=exc.code)
     logger.info(
@@ -84,6 +108,56 @@ def public_job_board_apply(request: HttpRequest, token: str) -> HttpResponse:
         sum(1 for r in results if r["status"] == "booked"),
     )
     return JsonResponse({"results": results, "email": applicant.email})
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def public_job_board_waitlist(request: HttpRequest, token: str) -> HttpResponse:
+    ip = _client_ip(request)
+    if _over_limit("jobboard:waitlist:ip", ip, limit=15, window=600):
+        return _err("Too many tries. Wait a few minutes and try again.", status=429, code="rate_limited")
+    found = board_for_token(token)
+    if found is None:
+        return _err(_NOT_FOUND, status=404, code="not_found")
+    board, config = found
+    try:
+        data = json.loads(request.body.decode("utf-8") or "{}")
+    except (ValueError, UnicodeDecodeError):
+        return _err("Something went wrong. Refresh and try again.")
+    if not isinstance(data, dict):
+        return _err("Something went wrong. Refresh and try again.")
+
+    if str(data.get("website") or "").strip():
+        return JsonResponse({"ok": True, "status": "waitlisted", "waitlistCount": 0})
+
+    try:
+        applicant = clean_applicant(data)
+    except ApplyError as exc:
+        return _err(exc.message, code=exc.code)
+    if _over_limit("jobboard:waitlist:phone", applicant.phone, limit=10, window=3600):
+        return _err("Too many tries for this number. Try again later.", status=429, code="rate_limited")
+
+    gig_uuid = str(data.get("gigId") or data.get("gigUuid") or "").strip()
+    if not gig_uuid:
+        return _err("Pick a gig to join its backup waitlist.", code="no_gigs")
+    referral_code = _extract_referral_code(request, data)
+    try:
+        payload = join_gig_waitlist(
+            board,
+            config,
+            applicant,
+            gig_uuid,
+            referral_code=referral_code or None,
+        )
+    except ApplyError as exc:
+        return _err(exc.message, code=exc.code)
+    logger.info(
+        "job board waitlist board=%s gig=%s status=%s",
+        board.id,
+        gig_uuid,
+        payload.get("status"),
+    )
+    return JsonResponse(payload)
 
 
 @csrf_exempt

@@ -152,10 +152,23 @@ class TestSendShiftConfirmations(AmbassadorsGraphQLTestCase):
     def test_unreachable_ba_is_not_stamped(self):
         ae = self._shift_starting_in(20)
         PushDevice.objects.filter(user=self.ba_user).update(is_active=False)
+        self.ba_user.email = "ba-conf@walkup.spark"
+        self.ba_user.save(update_fields=["email"])
         self._run()
         self.mock_send.assert_not_called()
         ae.refresh_from_db()
         assert ae.confirmation_requested_at is None
+
+    def test_web_ba_without_push_device_is_reached_by_email(self):
+        ae = self._shift_starting_in(20)
+        PushDevice.objects.filter(user=self.ba_user).update(is_active=False)
+        self._run()
+        self.mock_send.assert_not_called()
+        assert len(mail.outbox) == 1
+        assert mail.outbox[0].to == ["ba-conf@test.com"]
+        assert "/api/public/confirm-shift/" in mail.outbox[0].body
+        ae.refresh_from_db()
+        assert ae.confirmation_requested_at is not None
 
     def test_push_failure_is_quiet_and_left_unstamped(self):
         """A failed send must NOT page the error monitor — ERROR-level logs
@@ -167,6 +180,8 @@ class TestSendShiftConfirmations(AmbassadorsGraphQLTestCase):
         from digest.models import BackendErrorEvent
 
         ae = self._shift_starting_in(20)
+        self.ba_user.email = "ba-conf@walkup.spark"
+        self.ba_user.save(update_fields=["email"])
         self.mock_send.side_effect = OperationalError("the connection is closed")
         out = self._run()
         ae.refresh_from_db()
@@ -206,10 +221,12 @@ class TestSendShiftConfirmations(AmbassadorsGraphQLTestCase):
         assert len(mail.outbox) == 0
 
     def test_never_reached_ba_alerts_immediately(self):
-        # No confirmation_requested_at at all (e.g. no push device) — the
+        # No confirmation_requested_at at all (no push device, SMS, or email) — the
         # alert must still fire and say the BA was never reached.
         ae = self._shift_starting_in(2)
         PushDevice.objects.filter(user=self.ba_user).update(is_active=False)
+        self.ba_user.email = "ba-conf@walkup.spark"
+        self.ba_user.save(update_fields=["email"])
         self._run()
         assert len(mail.outbox) == 1
         assert "was never reached" in mail.outbox[0].body

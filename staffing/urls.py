@@ -1,6 +1,10 @@
 from django.urls import path
 
-from staffing.rescue import PublicRescueClaimView, PublicRescueDetailView
+from staffing.rescue import (
+    PublicConfirmShiftView,
+    PublicRescueClaimView,
+    PublicRescueDetailView,
+)
 
 urlpatterns = [
     path(
@@ -12,5 +16,10 @@ urlpatterns = [
         "rescue/<str:token>/claim",
         PublicRescueClaimView.as_view(),
         name="public-noshow-rescue-claim",
+    ),
+    path(
+        "confirm-shift/<str:token>",
+        PublicConfirmShiftView.as_view(),
+        name="public-confirm-shift",
     ),
 ]

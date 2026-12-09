@@ -1,7 +1,7 @@
-"""Admin GraphQL for the job board: the link, per-gig shifts, and bookings.
+"""Admin GraphQL for the job board: the link, per-gig shifts, waitlist, and bookings.
 
 Ignite staff only. Brand users get ``available: false`` and no data, since
-bookings carry BA contact details.
+bookings and waitlist entries carry BA contact details.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from events.mutations import (
     _push_requestor_for_request_verdict,
     _resolve_request_location,
 )
+from jobboard.config import set_tenant_job_board_enabled
 from jobboard.gigs import (
     MARKET_LABELS,
     board_for_tenant,
@@ -35,6 +36,7 @@ from jobboard.gigs import (
     pending_plans,
     time_label,
     waiting_reason,
+    waitlist_entries_for_events,
 )
 from jobboard.models import JobBoardBooking
 from jobboard.services import (
@@ -51,6 +53,7 @@ from utils.utils import build_mutation_response
 
 logger = logging.getLogger(__name__)
 
+
 @strawberry.type(name="JobBoardBooking")
 class JobBoardBookingType:
     id: strawberry.ID
@@ -59,6 +62,20 @@ class JobBoardBookingType:
     email: str
     note: str
     created_at: str
+
+
+@strawberry.type(name="JobBoardWaitlistEntry")
+class JobBoardWaitlistEntryType:
+    id: strawberry.ID
+    gig_id: strawberry.ID
+    event_id: int | None
+    venue: str
+    name: str
+    phone: str
+    email: str
+    note: str
+    ambassador_id: strawberry.ID | None
+    joined_at: str
 
 
 @strawberry.type(name="JobBoardGig")
@@ -78,6 +95,10 @@ class JobBoardGigType:
     booked: int
     spots_left: int
     bookings: list[JobBoardBookingType]
+    shift_kind: str = "plan"
+    hourly_rate: float | None = None
+    estimated_payout: float | None = None
+    waitlist_count: int = 0
 
 
 @strawberry.type(name="JobBoardPendingPlan")
@@ -103,12 +124,16 @@ class JobBoardType:
     pending: list[JobBoardPendingPlanType] = strawberry.field(default_factory=list)
 
 
+def _format_phone(raw: str) -> str:
+    p = raw or ""
+    return f"({p[:3]}) {p[3:6]}-{p[6:]}" if len(p) == 10 else p
+
+
 def _booking_type(b: JobBoardBooking) -> JobBoardBookingType:
-    p = b.phone
     return JobBoardBookingType(
         id=strawberry.ID(str(b.uuid)),
         name=b.name,
-        phone=f"({p[:3]}) {p[3:6]}-{p[6:]}" if len(p) == 10 else p,
+        phone=_format_phone(b.phone),
         email=b.email,
         note=b.note,
         created_at=b.created_at.isoformat(),
@@ -116,7 +141,9 @@ def _booking_type(b: JobBoardBooking) -> JobBoardBookingType:
 
 
 def _gig_type(gig, bookings: list[JobBoardBooking]) -> JobBoardGigType:
-    request = gig.plan.request
+    request = gig.plan.request if gig.has_plan else getattr(gig.event, "request", None)
+    rate = gig.hourly_rate
+    payout = gig.estimated_payout
     return JobBoardGigType(
         id=strawberry.ID(str(gig.event.uuid)),
         venue=gig.venue,
@@ -124,15 +151,23 @@ def _gig_type(gig, bookings: list[JobBoardBooking]) -> JobBoardGigType:
         time_label=time_label(gig),
         market=gig.area,
         type_label=gig.type_label,
-        request_code=request_display_code(request.id),
-        request_url=_admin_request_url(request),
+        request_code=request_display_code(request.id) if request is not None else "",
+        request_url=_admin_request_url(request) if request is not None else "",
         open_shifts=gig.open_shifts,
-        default_open_shifts=default_open_shifts(gig.plan),
+        default_open_shifts=default_open_shifts(
+            gig.plan if gig.has_plan else None,
+            event=gig.event,
+            job=gig.job,
+        ),
         listed=gig.listed,
         public_notes=gig.public_notes,
         booked=gig.booked,
         spots_left=gig.spots_left,
         bookings=[_booking_type(b) for b in bookings],
+        shift_kind=gig.shift_kind,
+        hourly_rate=float(rate) if rate is not None else None,
+        estimated_payout=float(payout) if payout is not None else None,
+        waitlist_count=int(gig.waitlist_count),
     )
 
 
@@ -154,6 +189,39 @@ def build_admin_board(tenant) -> JobBoardType:
         gigs=[_gig_type(g, by_event.get(g.event.id, [])) for g in gigs],
         pending=[_pending_type(p) for p in pending_plans(tenant)],
     )
+
+
+def build_admin_waitlist(
+    tenant, *, gig_id: str | None = None
+) -> list[JobBoardWaitlistEntryType]:
+    if tenant is None or board_for_tenant(tenant) is None:
+        return []
+    gigs = list_gigs(tenant)
+    venue_by_uuid = {str(g.event.uuid): g.venue for g in gigs}
+    target_uuids = [str(gig_id).strip()] if gig_id and str(gig_id).strip() else None
+    grouped = waitlist_entries_for_events(tenant.id, event_uuids=target_uuids)
+    rows: list[JobBoardWaitlistEntryType] = []
+    for g_uuid, items in grouped.items():
+        venue = venue_by_uuid.get(g_uuid, "")
+        for item in items:
+            amb_id = item.get("ambassador_id")
+            ev_id = item.get("event_id")
+            rows.append(
+                JobBoardWaitlistEntryType(
+                    id=strawberry.ID(str(item["id"])),
+                    gig_id=strawberry.ID(g_uuid),
+                    event_id=int(ev_id) if ev_id is not None else None,
+                    venue=venue,
+                    name=item["name"],
+                    phone=_format_phone(item["phone"]),
+                    email=item["email"],
+                    note=item["note"],
+                    ambassador_id=strawberry.ID(str(amb_id)) if amb_id is not None else None,
+                    joined_at=item["joined_at"],
+                )
+            )
+    rows.sort(key=lambda r: r.joined_at)
+    return rows
 
 
 def _pending_type(plan) -> JobBoardPendingPlanType:
@@ -189,6 +257,40 @@ class JobBoardQueries:
         if tenant is None:
             return JobBoardType(available=False)
         return await sync_to_async(build_admin_board)(tenant)
+
+    @strawberry.field(permission_classes=[StrictIsAuthenticated])
+    async def job_board_waitlist(
+        self,
+        info: strawberry.Info,
+        tenant_id: strawberry.ID,
+        gig_id: strawberry.ID | None = None,
+    ) -> list[JobBoardWaitlistEntryType]:
+        """Staff-only backup waitlist roster for full gigs on a brand's job board."""
+        user = await SparkGraphQLMixin().get_user(info)
+        tenant = await sync_to_async(_admin_tenant)(user, tenant_id)
+        if tenant is None:
+            return []
+        return await sync_to_async(build_admin_waitlist)(
+            tenant, gig_id=str(gig_id) if gig_id else None
+        )
+
+
+@strawberry.input
+class EnableJobBoardInput(SparkGraphQLInput):
+    tenant_id: strawberry.ID
+    enabled: bool = True
+    brand_label: str | None = None
+    internal_emails: list[str] | None = None
+    tagline: str | None = None
+    default_hourly_rate: float | None = None
+
+
+@strawberry.type
+class EnableJobBoardResponse:
+    success: bool
+    message: str
+    client_mutation_id: strawberry.ID | None = None
+    board: JobBoardType | None = None
 
 
 @strawberry.input
@@ -232,6 +334,27 @@ class JobBoardCancelResponse:
     success: bool
     message: str
     client_mutation_id: strawberry.ID | None = None
+
+
+def _enable_board(user, input: EnableJobBoardInput) -> tuple[JobBoardType, str]:
+    tenant = _admin_tenant(user, input.tenant_id)
+    if tenant is None:
+        raise GraphQLError("Only Ignite staff can manage job boards.")
+    if input.default_hourly_rate is not None and input.default_hourly_rate < 0:
+        raise GraphQLError("Default hourly rate cannot be negative.")
+    set_tenant_job_board_enabled(
+        tenant,
+        enabled=bool(input.enabled),
+        actor=user,
+        brand_label=input.brand_label,
+        internal_emails=input.internal_emails,
+        tagline=input.tagline,
+        default_hourly_rate=input.default_hourly_rate,
+    )
+    board = build_admin_board(tenant)
+    if input.enabled and board.available:
+        return board, f"Public job board enabled for {tenant.name}."
+    return board, f"Public job board disabled for {tenant.name}."
 
 
 def _set_gig(user, input: SetJobBoardGigInput) -> JobBoardGigType:
@@ -308,6 +431,21 @@ async def _send_approval_notices(request_id: int) -> None:
 
 @strawberry.type
 class JobBoardMutations:
+    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    async def enable_job_board(
+        self, info: strawberry.Info, input: EnableJobBoardInput
+    ) -> EnableJobBoardResponse:
+        """Staff-only toggle to unlock `/jobs/:token` for any brand workspace."""
+        user = await SparkGraphQLMixin().get_user(info)
+        board, message = await sync_to_async(_enable_board)(user, input)
+        return build_mutation_response(
+            EnableJobBoardResponse,
+            success=True,
+            message=message,
+            input_obj=input,
+            board=board,
+        )
+
     @relay.mutation(permission_classes=[StrictIsAuthenticated])
     async def post_job_board_plan(
         self, info: strawberry.Info, input: PostJobBoardPlanInput

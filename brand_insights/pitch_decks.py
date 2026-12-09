@@ -1037,31 +1037,74 @@ def _notify_pitch_deck_opened(deck: BuyerPitchDeck, *, new_view_count: int) -> i
     except Exception:  # noqa: BLE001
         pass
 
+    from django.db.models import Q
+
     from ambassadors.models import PushNotification
     from pilot.models import WorkspaceMembership
     from tenants.models import TenantedUser, User
 
     recipient_ids: set[int] = set()
-    if deck.created_by_id:
-        if User.objects.filter(pk=deck.created_by_id, is_active=True).exists():
-            recipient_ids.add(int(deck.created_by_id))
+    blocked_ws_ids: set[int] = set()
+    active_brand_ws_set: set[int] = set()
 
     if deck.tenant_id:
-        member_ids = TenantedUser.objects.filter(
-            tenant_id=deck.tenant_id,
-            is_active=True,
-            user__is_active=True,
-        ).values_list("user_id", flat=True)[:25]
-        recipient_ids.update(int(uid) for uid in member_ids if uid)
-
         ws_ids = WorkspaceMembership.objects.filter(
             tenant_id=deck.tenant_id,
             status=WorkspaceMembership.STATUS_ACTIVE,
             provider__isnull=True,
             workspace_role__in=list(WorkspaceMembership.BRAND_ROLES),
             user__is_active=True,
+            user__role__slug__in=("client", "spark-admin"),
         ).values_list("user_id", flat=True)[:25]
-        recipient_ids.update(int(uid) for uid in ws_ids if uid)
+        active_brand_ws_set = {int(uid) for uid in ws_ids if isinstance(uid, int)}
+
+        provider_ws_ids = {
+            int(uid)
+            for uid in WorkspaceMembership.objects.filter(
+                tenant_id=deck.tenant_id,
+            )
+            .filter(
+                Q(workspace_role__in=list(WorkspaceMembership.PROVIDER_ROLES))
+                | Q(provider__isnull=False)
+            )
+            .values_list("user_id", flat=True)
+            if isinstance(uid, int)
+        }
+        revoked_ws_ids = {
+            int(uid)
+            for uid in WorkspaceMembership.objects.filter(
+                tenant_id=deck.tenant_id,
+                status=WorkspaceMembership.STATUS_REVOKED,
+            ).values_list("user_id", flat=True)
+            if isinstance(uid, int)
+        } - active_brand_ws_set
+        blocked_ws_ids = provider_ws_ids | revoked_ws_ids
+
+        member_ids = TenantedUser.objects.filter(
+            tenant_id=deck.tenant_id,
+            is_active=True,
+            user__is_active=True,
+            user__role__slug__in=("client", "spark-admin"),
+        ).values_list("user_id", flat=True)[:25]
+        recipient_ids.update(
+            int(uid)
+            for uid in member_ids
+            if isinstance(uid, int) and int(uid) not in blocked_ws_ids
+        )
+        recipient_ids.update(active_brand_ws_set - provider_ws_ids)
+
+    if deck.created_by_id and int(deck.created_by_id) not in blocked_ws_ids:
+        if (
+            User.objects.filter(pk=deck.created_by_id, is_active=True)
+            .filter(
+                Q(role__slug__in=("client", "spark-admin"))
+                | Q(is_staff=True)
+                | Q(is_superuser=True)
+            )
+            .exclude(role__slug="ambassador")
+            .exists()
+        ):
+            recipient_ids.add(int(deck.created_by_id))
 
     if not recipient_ids:
         return 0
@@ -1321,7 +1364,92 @@ BUYER_INQUIRY_INTENT_LABELS: dict[str, str] = {
     "buyer_call": "Schedule a buyer call",
     "general": "Follow up on program",
 }
+BUYER_INQUIRY_STATUSES: tuple[str, ...] = (
+    "new",
+    "contacted",
+    "wave_booked",
+    "won",
+)
+VALID_BUYER_INQUIRY_STATUSES = frozenset(BUYER_INQUIRY_STATUSES)
 _SYNTHETIC_SYSTEM_EMAILS = frozenset({"system@spark.local", "admin@spark.local"})
+
+
+def _sync_buyer_inquiry_to_close(
+    tenant: Tenant,
+    inquiry_payload: dict[str, Any],
+    *,
+    client: Any = None,
+) -> bool:
+    """Fail-open Close CRM note helper for retail buyer inquiries.
+
+    Checks whether ``sales_assist.models.CloseLink`` links ``tenant`` to an
+    active Close lead and, when Close credentials (or an injected test client)
+    are configured, posts a concise note about the inquiry. Never raises or
+    blocks inquiry persistence.
+    """
+    try:
+        if not tenant or getattr(tenant, "id", None) is None:
+            return False
+
+        from sales_assist.close_client import CloseClient, close_configured
+        from sales_assist.models import CloseLink
+
+        if client is None and not close_configured():
+            return False
+
+        link = (
+            CloseLink.objects.filter(tenant_id=tenant.id, active=True)
+            .exclude(close_lead_id="")
+            .first()
+        )
+        if link is None:
+            return False
+
+        brand_label = (getattr(tenant, "name", None) or "Brand").strip()
+        buyer_name = str(inquiry_payload.get("buyerName") or "").strip() or "Retail Buyer"
+        buyer_email = str(inquiry_payload.get("buyerEmail") or "").strip()
+        company = str(
+            inquiry_payload.get("company") or inquiry_payload.get("retailer") or ""
+        ).strip()
+        intent_label = str(
+            inquiry_payload.get("intentLabel")
+            or BUYER_INQUIRY_INTENT_LABELS.get(
+                str(inquiry_payload.get("intent") or "general"),
+                "Follow up on program",
+            )
+        ).strip()
+        stores_count = str(inquiry_payload.get("storesCount") or "").strip()
+        source_kind = str(inquiry_payload.get("sourceKind") or "program").strip()
+        deck_title = str(inquiry_payload.get("deckTitle") or "").strip()
+        store_name = str(inquiry_payload.get("storeName") or "").strip()
+        note_body = str(inquiry_payload.get("note") or "").strip()[:500]
+
+        lines = [
+            f"[Spark Buyer Inquiry] {brand_label} — {intent_label}",
+            f"Buyer: {buyer_name}" + (f" <{buyer_email}>" if buyer_email else ""),
+        ]
+        if company:
+            lines.append(f"Retailer / Company: {company}")
+        if stores_count:
+            lines.append(f"Door count: {stores_count}")
+        if store_name:
+            lines.append(f"Store: {store_name}")
+        lines.append(
+            f"Source: {source_kind}" + (f" ({deck_title})" if deck_title else "")
+        )
+        if note_body:
+            lines.append(f"Note: {note_body}")
+
+        close = client or CloseClient()
+        close.create_note(link.close_lead_id, "\n".join(lines))
+        return True
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "buyer inquiry Close CRM sync failed tenant=%s",
+            getattr(tenant, "id", None),
+            exc_info=True,
+        )
+        return False
 
 
 def record_public_buyer_inquiry(
@@ -1336,6 +1464,8 @@ def record_public_buyer_inquiry(
     stores_count: str = "",
     note: str = "",
     deck: BuyerPitchDeck | None = None,
+    store_key: str = "",
+    store_name: str = "",
 ) -> Any:
     """Persist a public buyer inquiry in WorkspaceAuditLog(category='buyer_inquiry')
     and fan out an instant PushNotification to brand + Ignite ops inboxes."""
@@ -1353,22 +1483,44 @@ def record_public_buyer_inquiry(
         intent_key = "general"
     intent_label = BUYER_INQUIRY_INTENT_LABELS[intent_key]
 
+    raw_source = (source_kind or "program").strip().lower()
+    if raw_source in {"pitch", "program", "store_dossier"}:
+        norm_source_kind = raw_source
+    else:
+        norm_source_kind = "program"
+
+    clean_store_key = (store_key or "").strip()[:120]
+    clean_store_name = (store_name or "").strip()[:160]
+
     deck_uuid = str(getattr(deck, "uuid", "") or "") if deck is not None else ""
-    deck_title = (
-        (getattr(deck, "title", None) or "Buyer Proof Pack").strip()[:180]
-        if deck is not None
-        else f"Live Program Summary: {(tenant.name or 'Brand').strip()}"[:180]
-    )
+    if deck is not None:
+        deck_title = (getattr(deck, "title", None) or "Buyer Proof Pack").strip()[:180]
+        target_type = "buyer_pitch_deck"
+        target_id = (deck_uuid or f"pitch:{tenant.id}")[:100]
+    elif norm_source_kind == "store_dossier":
+        deck_title = (
+            f"Store Dossier: {clean_store_name}"
+            if clean_store_name
+            else f"Store Dossier: {(tenant.name or 'Brand').strip()}"
+        )[:180]
+        target_type = "store_dossier"
+        target_id = (clean_store_key or f"store_dossier:{tenant.id}")[:100]
+    else:
+        deck_title = f"Live Program Summary: {(tenant.name or 'Brand').strip()}"[:180]
+        target_type = "program_share"
+        target_id = f"program:{tenant.id}"[:100]
+
     retailer_scope = (
         (company or "").strip()
+        or clean_store_name
         or ((getattr(deck, "retailer_filter", None) or "").strip() if deck is not None else "")
     )[:120]
     market_scope = (
         (getattr(deck, "market_filter", None) or "").strip() if deck is not None else ""
     )[:80]
 
-    metadata = {
-        "sourceKind": "pitch" if source_kind == "pitch" else "program",
+    metadata: dict[str, Any] = {
+        "sourceKind": norm_source_kind,
         "deckUuid": deck_uuid,
         "deckTitle": deck_title,
         "token": ((getattr(deck, "token", None) or token) if deck is not None else token)[:120],
@@ -1381,31 +1533,29 @@ def record_public_buyer_inquiry(
         "intentLabel": intent_label,
         "storesCount": (stores_count or "").strip()[:40],
         "note": (note or "").strip()[:1000],
+        "status": "new",
+        "statusUpdatedAt": None,
+        "statusNote": "",
     }
+    if clean_store_key:
+        metadata["storeKey"] = clean_store_key
+    if clean_store_name:
+        metadata["storeName"] = clean_store_name
+
     who_summary = f"{metadata['buyerName']} ({metadata['company'] or metadata['buyerEmail']})"
     audit_row = WorkspaceAuditLog.objects.create(
         tenant=tenant,
         actor=None,
         category="buyer_inquiry",
         action=intent_key[:64],
-        target_type="buyer_pitch_deck" if deck is not None else "program_share",
-        target_id=(deck_uuid or f"program:{tenant.id}")[:100],
+        target_type=target_type,
+        target_id=target_id,
         summary=f"{intent_label} from {who_summary}"[:500],
         metadata=metadata,
     )
 
     try:
         recipient_ids: set[int] = set()
-        if deck is not None and deck.created_by_id:
-            if User.objects.filter(pk=deck.created_by_id, is_active=True).exists():
-                recipient_ids.add(int(deck.created_by_id))
-
-        member_ids = TenantedUser.objects.filter(
-            tenant_id=tenant.id,
-            is_active=True,
-            user__is_active=True,
-        ).exclude(user__email__in=_SYNTHETIC_SYSTEM_EMAILS).values_list("user_id", flat=True)[:30]
-        recipient_ids.update(int(uid) for uid in member_ids if uid)
 
         ws_ids = WorkspaceMembership.objects.filter(
             tenant_id=tenant.id,
@@ -1413,8 +1563,57 @@ def record_public_buyer_inquiry(
             provider__isnull=True,
             workspace_role__in=list(WorkspaceMembership.BRAND_ROLES),
             user__is_active=True,
+            user__role__slug__in=("client", "spark-admin"),
         ).exclude(user__email__in=_SYNTHETIC_SYSTEM_EMAILS).values_list("user_id", flat=True)[:30]
-        recipient_ids.update(int(uid) for uid in ws_ids if uid)
+        active_brand_ws_set = {int(uid) for uid in ws_ids if isinstance(uid, int)}
+
+        # Explicitly exclude any outside agency / provider-scoped or revoked
+        # workspace members so confidential retail buyer inquiries never leak.
+        provider_ws_ids = {
+            int(uid)
+            for uid in WorkspaceMembership.objects.filter(tenant_id=tenant.id)
+            .filter(
+                Q(workspace_role__in=list(WorkspaceMembership.PROVIDER_ROLES))
+                | Q(provider__isnull=False)
+            )
+            .values_list("user_id", flat=True)
+            if isinstance(uid, int)
+        }
+        revoked_ws_ids = {
+            int(uid)
+            for uid in WorkspaceMembership.objects.filter(
+                tenant_id=tenant.id,
+                status=WorkspaceMembership.STATUS_REVOKED,
+            ).values_list("user_id", flat=True)
+            if isinstance(uid, int)
+        } - active_brand_ws_set
+        blocked_member_ids = provider_ws_ids | revoked_ws_ids
+
+        if deck is not None and deck.created_by_id and int(deck.created_by_id) not in blocked_member_ids:
+            if (
+                User.objects.filter(pk=deck.created_by_id, is_active=True)
+                .filter(
+                    Q(role__slug__in=("client", "spark-admin"))
+                    | Q(is_staff=True)
+                    | Q(is_superuser=True)
+                )
+                .exclude(role__slug="ambassador")
+                .exists()
+            ):
+                recipient_ids.add(int(deck.created_by_id))
+
+        member_ids = TenantedUser.objects.filter(
+            tenant_id=tenant.id,
+            is_active=True,
+            user__is_active=True,
+            user__role__slug__in=("client", "spark-admin"),
+        ).exclude(user__email__in=_SYNTHETIC_SYSTEM_EMAILS).values_list("user_id", flat=True)[:30]
+        recipient_ids.update(
+            int(uid)
+            for uid in member_ids
+            if isinstance(uid, int) and int(uid) not in blocked_member_ids
+        )
+        recipient_ids.update(active_brand_ws_set - provider_ws_ids)
 
         ops_ids = (
             User.objects.filter(is_active=True)
@@ -1427,7 +1626,7 @@ def record_public_buyer_inquiry(
             .exclude(email__in=_SYNTHETIC_SYSTEM_EMAILS)
             .values_list("id", flat=True)[:30]
         )
-        recipient_ids.update(int(uid) for uid in ops_ids if uid)
+        recipient_ids.update(int(uid) for uid in ops_ids if isinstance(uid, int))
 
         if recipient_ids:
             brand_label = (tenant.name or "Brand").strip()
@@ -1446,6 +1645,10 @@ def record_public_buyer_inquiry(
                 "storesCount": metadata["storesCount"],
                 "buyerEmail": metadata["buyerEmail"],
             }
+            if clean_store_key:
+                notif_data["storeKey"] = clean_store_key
+            if clean_store_name:
+                notif_data["storeName"] = clean_store_name
             PushNotification.objects.bulk_create(
                 [
                     PushNotification(
@@ -1479,6 +1682,8 @@ def record_public_buyer_inquiry(
                 "intent": intent_key,
                 "intentLabel": intent_label,
                 "storesCount": metadata["storesCount"],
+                "storeKey": clean_store_key,
+                "storeName": clean_store_name,
                 "summary": (
                     f"{intent_label} from {metadata['buyerName']}"
                     + (f" ({metadata['company']})" if metadata["company"] else "")
@@ -1491,7 +1696,69 @@ def record_public_buyer_inquiry(
             "buyer inquiry webhook dispatch failed tenant=%s", tenant.id, exc_info=True
         )
 
+    _sync_buyer_inquiry_to_close(tenant, metadata)
+
     return audit_row
+
+
+def record_store_dossier_buyer_inquiry(
+    *,
+    tenant: Tenant,
+    token: str,
+    name: str,
+    email: str,
+    store_key: str = "",
+    store_name: str = "",
+    company: str = "",
+    intent: str = "sample_cases",
+    stores_count: str = "",
+    note: str = "",
+) -> Any:
+    """Record a public buyer inquiry originating from `/store-dossier/:token`."""
+    return record_public_buyer_inquiry(
+        tenant=tenant,
+        source_kind="store_dossier",
+        token=token,
+        name=name,
+        email=email,
+        company=company,
+        intent=intent,
+        stores_count=stores_count,
+        note=note,
+        store_key=store_key,
+        store_name=store_name,
+    )
+
+
+def _serialize_buyer_inquiry_row(row: Any) -> dict[str, Any]:
+    meta = row.metadata if isinstance(row.metadata, dict) else {}
+    intent_key = str(meta.get("intent") or row.action or "general")
+    raw_status = str(meta.get("status") or "new").strip().lower()
+    status_val = raw_status if raw_status in VALID_BUYER_INQUIRY_STATUSES else "new"
+    raw_updated = meta.get("statusUpdatedAt")
+    return {
+        "uuid": str(row.uuid),
+        "source_kind": str(meta.get("sourceKind") or "pitch"),
+        "deck_uuid": str(meta.get("deckUuid") or ""),
+        "deck_title": str(meta.get("deckTitle") or row.summary or "Buyer Proof Pack"),
+        "token": str(meta.get("token") or ""),
+        "retailer": str(meta.get("retailer") or meta.get("company") or ""),
+        "market": str(meta.get("market") or ""),
+        "buyer_name": str(meta.get("buyerName") or ""),
+        "buyer_email": str(meta.get("buyerEmail") or ""),
+        "company": str(meta.get("company") or ""),
+        "intent": intent_key,
+        "intent_label": str(
+            meta.get("intentLabel")
+            or BUYER_INQUIRY_INTENT_LABELS.get(intent_key, "Follow up on program")
+        ),
+        "stores_count": str(meta.get("storesCount") or ""),
+        "note": str(meta.get("note") or ""),
+        "created_at": row.created_at.isoformat(),
+        "status": status_val,
+        "status_updated_at": str(raw_updated) if raw_updated else None,
+        "status_note": str(meta.get("statusNote") or ""),
+    }
 
 
 def list_buyer_inquiries(
@@ -1499,7 +1766,10 @@ def list_buyer_inquiries(
     *,
     limit: int = 25,
 ) -> list[dict[str, Any]]:
-    """Return recent buyer inquiries logged via `/pitch/:token` or `/program/:token`."""
+    """Return recent buyer inquiries logged via `/pitch/:token`, `/program/:token`, or `/store-dossier/:token`."""
+    if not access.can_view_brand_consolidated:
+        raise PermissionError("Outside providers cannot list brand buyer inquiries.")
+
     from pilot.models import WorkspaceAuditLog
 
     cap = max(1, min(int(limit or 25), 100))
@@ -1509,33 +1779,87 @@ def list_buyer_inquiries(
             category="buyer_inquiry",
         ).order_by("-created_at", "-id")[:cap]
     )
-    out: list[dict[str, Any]] = []
-    for row in rows:
-        meta = row.metadata if isinstance(row.metadata, dict) else {}
-        intent_key = str(meta.get("intent") or row.action or "general")
-        out.append(
-            {
-                "uuid": str(row.uuid),
-                "source_kind": str(meta.get("sourceKind") or "pitch"),
-                "deck_uuid": str(meta.get("deckUuid") or ""),
-                "deck_title": str(meta.get("deckTitle") or row.summary or "Buyer Proof Pack"),
-                "token": str(meta.get("token") or ""),
-                "retailer": str(meta.get("retailer") or meta.get("company") or ""),
-                "market": str(meta.get("market") or ""),
-                "buyer_name": str(meta.get("buyerName") or ""),
-                "buyer_email": str(meta.get("buyerEmail") or ""),
-                "company": str(meta.get("company") or ""),
-                "intent": intent_key,
-                "intent_label": str(
-                    meta.get("intentLabel")
-                    or BUYER_INQUIRY_INTENT_LABELS.get(intent_key, "Follow up on program")
-                ),
-                "stores_count": str(meta.get("storesCount") or ""),
-                "note": str(meta.get("note") or ""),
-                "created_at": row.created_at.isoformat(),
-            }
+    return [_serialize_buyer_inquiry_row(row) for row in rows]
+
+
+def update_buyer_inquiry_status(
+    actor: Any,
+    inquiry_uuid: str,
+    status: str,
+    note: str = "",
+    *,
+    request: Any = None,
+) -> dict[str, Any]:
+    """Update a buyer inquiry's workflow status in ``WorkspaceAuditLog.metadata``.
+
+    Zero DB migrations: persists ``status`` (``new``, ``contacted``,
+    ``wave_booked``, ``won``), ``statusUpdatedAt``, and ``statusNote`` directly
+    on the inquiry's audit row. Strictly restricted to Ignite staff or
+    authorized brand-side members of the inquiry's tenant.
+    """
+    from uuid import UUID
+
+    from pilot.models import WorkspaceAuditLog
+    from pilot.permissions import is_ignite_staff_user, resolve_workspace_access
+
+    clean_status = (status or "").strip().lower()
+    if clean_status not in VALID_BUYER_INQUIRY_STATUSES:
+        raise ValueError(
+            f"Invalid inquiry status {status!r}. Allowed: {', '.join(BUYER_INQUIRY_STATUSES)}."
         )
-    return out
+
+    clean_uuid = (str(inquiry_uuid) if inquiry_uuid is not None else "").strip()
+    try:
+        normalized_uuid = str(UUID(clean_uuid))
+    except (ValueError, TypeError) as exc:
+        raise ValueError("Buyer inquiry not found.") from exc
+
+    row = (
+        WorkspaceAuditLog.objects.select_related("tenant")
+        .filter(uuid=normalized_uuid, category="buyer_inquiry")
+        .first()
+    )
+    if row is None:
+        raise ValueError("Buyer inquiry not found.")
+
+    if isinstance(actor, ResolvedWorkspaceAccess):
+        access = actor
+        actor_user = actor.user
+        if not access.is_ignite_admin and access.tenant.id != row.tenant_id:
+            raise PermissionError("You do not have access to this buyer inquiry.")
+    else:
+        actor_user = actor
+        if not actor_user or not getattr(actor_user, "is_authenticated", False):
+            raise PermissionError("Authentication is required.")
+        if not is_ignite_staff_user(actor_user):
+            role_slug = (
+                getattr(getattr(actor_user, "role", None), "slug", None) or ""
+            ).strip().lower()
+            if role_slug == "ambassador":
+                raise PermissionError(
+                    "Ambassadors cannot update buyer inquiry status."
+                )
+        access = resolve_workspace_access(
+            actor_user, tenant=row.tenant, request=request
+        )
+
+    if not access.can_view_brand_consolidated or not access.can_edit_brand_ops:
+        raise PermissionError(
+            "Only brand administrators, reviewers, or Ignite staff can update buyer inquiry status."
+        )
+
+    meta = dict(row.metadata) if isinstance(row.metadata, dict) else {}
+    now_iso = timezone.now().isoformat()
+    clean_note = (note or "").strip()[:1000]
+    meta["status"] = clean_status
+    meta["statusUpdatedAt"] = now_iso
+    meta["statusNote"] = clean_note
+    meta["statusUpdatedBy"] = (getattr(actor_user, "email", "") or "").strip()[:160]
+    with transaction.atomic():
+        row.metadata = meta
+        row.save(update_fields=["metadata"])
+
+    return _serialize_buyer_inquiry_row(row)
 
 
 def inquiry_stats_by_deck_uuid(tenant_id: int) -> dict[str, tuple[int, str | None]]:

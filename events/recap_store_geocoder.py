@@ -631,14 +631,27 @@ def _normalize_query_with_openai(ctx: StoreContext) -> dict:
         ],
     }
     try:
-        raw = generate_json(
-            _SYSTEM_PROMPT,
-            json.dumps(payload, ensure_ascii=False),
-            schema=_STORE_QUERY_SCHEMA,
-            max_tokens=500,
-            timeout=OPENAI_TIMEOUT_SECONDS,
-            models=_flagship_store_models(),
-        )
+        try:
+            raw = generate_json(
+                _SYSTEM_PROMPT,
+                json.dumps(payload, ensure_ascii=False),
+                schema=_STORE_QUERY_SCHEMA,
+                max_tokens=500,
+                timeout=OPENAI_TIMEOUT_SECONDS,
+                models=_flagship_store_models(),
+                service_tier="flex",
+            )
+        except TypeError as exc:
+            if "service_tier" not in str(exc):
+                raise
+            raw = generate_json(
+                _SYSTEM_PROMPT,
+                json.dumps(payload, ensure_ascii=False),
+                schema=_STORE_QUERY_SCHEMA,
+                max_tokens=500,
+                timeout=OPENAI_TIMEOUT_SECONDS,
+                models=_flagship_store_models(),
+            )
     except AiUnavailable:
         raw = None
     except Exception as exc:  # noqa: BLE001

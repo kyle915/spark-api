@@ -62,6 +62,14 @@ class CampaignCostRow:
     total_cost: float = 0.0
     # How many events had ≥1 BA with no booked rate (labor understated).
     events_missing_rates: int = 0
+    # Live agency revenue & gross margin (invoiced actuals + ProviderAgreement
+    # rate-card estimates for unbilled events).
+    billable_revenue: float | None = None
+    invoiced_revenue: float | None = None
+    gross_margin: float | None = None
+    gross_margin_pct: float | None = None
+    unbilled_events_count: int = 0
+    unbilled_estimated_revenue: float = 0.0
     # What the program produced over the same event-date window, so cost
     # can be read per sample / per engagement / per unit sold.
     samples: int = 0
@@ -80,6 +88,12 @@ class CampaignCostReport:
     total_labor: float = 0.0
     total_spend: float = 0.0
     total_cost: float = 0.0
+    billable_revenue: float | None = None
+    invoiced_revenue: float | None = None
+    gross_margin: float | None = None
+    gross_margin_pct: float | None = None
+    unbilled_events_count: int = 0
+    unbilled_estimated_revenue: float = 0.0
 
 
 @strawberry.type
@@ -146,6 +160,10 @@ class CampaignPnlQueries:
 
             rows: list[CampaignCostRow] = []
             t_labor = t_spend = t_total = 0.0
+            t_billable = t_invoiced = 0.0
+            any_billable = any_invoiced = False
+            t_unbilled_count = 0
+            t_unbilled_est = 0.0
             for tid in tenant_ids:
                 ev_rows = event_pnl_rows(tid, start, end)
                 if not ev_rows:
@@ -156,6 +174,48 @@ class CampaignPnlQueries:
                 hours = sum(r["hours"] for r in ev_rows)
                 shifts = sum(r["ba_count"] for r in ev_rows)
                 missing = sum(1 for r in ev_rows if r.get("missing_rates"))
+
+                billable_vals = [
+                    float(r["billable_revenue"])
+                    for r in ev_rows
+                    if r.get("billable_revenue") is not None
+                ]
+                invoiced_vals = [
+                    float(r["invoiced_revenue"])
+                    for r in ev_rows
+                    if r.get("invoiced_revenue") is not None
+                ]
+                row_billable = round(sum(billable_vals), 2) if billable_vals else None
+                row_invoiced = round(sum(invoiced_vals), 2) if invoiced_vals else None
+                if row_billable is not None:
+                    row_margin = round(row_billable - total, 2)
+                    row_margin_pct = (
+                        round((row_margin / row_billable) * 100.0, 1)
+                        if row_billable > 0
+                        else None
+                    )
+                    t_billable += row_billable
+                    any_billable = True
+                else:
+                    row_margin = None
+                    row_margin_pct = None
+                if row_invoiced is not None:
+                    t_invoiced += row_invoiced
+                    any_invoiced = True
+
+                unbilled_rows = [r for r in ev_rows if not r.get("is_billed")]
+                row_unbilled_count = len(unbilled_rows)
+                row_unbilled_est = round(
+                    sum(
+                        float(r["billable_revenue"])
+                        for r in unbilled_rows
+                        if r.get("billable_revenue") is not None
+                    ),
+                    2,
+                )
+                t_unbilled_count += row_unbilled_count
+                t_unbilled_est += row_unbilled_est
+
                 t_labor += labor
                 t_spend += spend
                 t_total += total
@@ -177,9 +237,27 @@ class CampaignPnlQueries:
                         spend=round(spend, 2),
                         total_cost=round(total, 2),
                         events_missing_rates=missing,
+                        billable_revenue=row_billable,
+                        invoiced_revenue=row_invoiced,
+                        gross_margin=row_margin,
+                        gross_margin_pct=row_margin_pct,
+                        unbilled_events_count=row_unbilled_count,
+                        unbilled_estimated_revenue=row_unbilled_est,
                     )
                 )
             rows.sort(key=lambda r: r.total_cost, reverse=True)
+            rep_billable = round(t_billable, 2) if any_billable else None
+            rep_invoiced = round(t_invoiced, 2) if any_invoiced else None
+            if rep_billable is not None:
+                rep_margin = round(rep_billable - t_total, 2)
+                rep_margin_pct = (
+                    round((rep_margin / rep_billable) * 100.0, 1)
+                    if rep_billable > 0
+                    else None
+                )
+            else:
+                rep_margin = None
+                rep_margin_pct = None
             return CampaignCostReport(
                 start_date=start.isoformat(),
                 end_date=end.isoformat(),
@@ -187,6 +265,12 @@ class CampaignPnlQueries:
                 total_labor=round(t_labor, 2),
                 total_spend=round(t_spend, 2),
                 total_cost=round(t_total, 2),
+                billable_revenue=rep_billable,
+                invoiced_revenue=rep_invoiced,
+                gross_margin=rep_margin,
+                gross_margin_pct=rep_margin_pct,
+                unbilled_events_count=t_unbilled_count,
+                unbilled_estimated_revenue=round(t_unbilled_est, 2),
             )
 
         return await sync_to_async(_go)()

@@ -263,6 +263,7 @@ jobs:
             --memory 2Gi \
             --min-instances 0 \
             --max-instances 10 \
+            --timeout=900 \
             --cpu-boost \
             --set-cloudsql-instances="spark-479222:us-central1:spark-db-new" \
             --revision-suffix="gha${RUN_ID}" \

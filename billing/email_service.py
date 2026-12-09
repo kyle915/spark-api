@@ -509,116 +509,153 @@ def _record_overdue_reminder_sent(
         )
 
 
+DEFAULT_OVERDUE_BATCH_LIMIT = 30
+
+
 def send_overdue_invoice_reminders(
     dry_run: bool = True,
     tenant_id: int | None = None,
     *,
     throttle_days: int = DEFAULT_OVERDUE_THROTTLE_DAYS,
     today: date | None = None,
+    limit: int = DEFAULT_OVERDUE_BATCH_LIMIT,
 ) -> dict[str, Any]:
     """Find overdue ``sent`` invoices and send throttled AR reminder emails.
 
     Eligible rows: ``Invoice(status="sent", deleted_at__isnull=True, due_date__lt=today)``
     belonging to non-archived tenants (optionally scoped to ``tenant_id``).
     Throttled to at most once every ``throttle_days`` (default 7) per invoice
-    via Django cache + ``WorkspaceAuditLog``.
+    via Django cache + ``WorkspaceAuditLog``, capped to ``limit`` (default 30)
+    invoices per run, caches recipient resolution per tenant, and guarded by a
+    Postgres advisory lock on apply runs.
     """
+    from contextlib import nullcontext
+
+    from digest.cron_views import cron_advisory_lock
+
     ref_today = today or timezone.localdate()
     throttle = max(1, int(throttle_days))
+    batch_limit = max(1, min(int(limit or DEFAULT_OVERDUE_BATCH_LIMIT), 500))
     cutoff = timezone.now() - timedelta(days=throttle)
 
-    qs = (
-        models.Invoice.objects.filter(
-            status=models.Invoice.STATUS_SENT,
-            deleted_at__isnull=True,
-            due_date__lt=ref_today,
-        )
-        .exclude(tenant__name__istartswith=ARCHIVED_NAME_PREFIX)
-        .select_related("tenant")
-        .order_by("due_date", "id")
+    lock_ctx = (
+        nullcontext(True)
+        if dry_run
+        else cron_advisory_lock("send-overdue-invoice-reminders")
     )
-    if tenant_id is not None:
-        qs = qs.filter(tenant_id=int(tenant_id))
+    with lock_ctx as acquired:
+        if not acquired:
+            return {
+                "dry_run": False,
+                "as_of": ref_today.isoformat(),
+                "throttle_days": throttle,
+                "checked": 0,
+                "eligible": 0,
+                "sent": 0,
+                "skipped_throttled": 0,
+                "skipped_no_recipients": 0,
+                "failed": 0,
+                "invoices": [],
+                "locked": True,
+                "skipped_reason": "locked",
+            }
 
-    invoices = list(qs[:500])
-
-    checked = len(invoices)
-    eligible = 0
-    sent_count = 0
-    skipped_throttled = 0
-    skipped_no_recipients = 0
-    failed = 0
-    entries: list[dict[str, Any]] = []
-
-    for inv in invoices:
-        days_overdue = max(1, (ref_today - inv.due_date).days)
-        recipients = resolve_invoice_recipient_emails(inv.tenant)
-
-        entry: dict[str, Any] = {
-            "invoice_id": inv.id,
-            "invoice_uuid": str(inv.uuid),
-            "invoice_number": inv.number or f"Invoice #{inv.id}",
-            "tenant_id": inv.tenant_id,
-            "tenant_name": getattr(inv.tenant, "name", "") or "",
-            "due_date": inv.due_date.isoformat() if inv.due_date else None,
-            "days_overdue": days_overdue,
-            "total": f"{Decimal(str(inv.total or 0)):.2f}",
-            "recipients": recipients,
-            "status": "pending",
-        }
-
-        if _is_overdue_reminder_throttled(inv, cutoff=cutoff):
-            skipped_throttled += 1
-            entry["status"] = "throttled"
-            entries.append(entry)
-            continue
-
-        if not recipients:
-            skipped_no_recipients += 1
-            entry["status"] = "no_recipients"
-            entries.append(entry)
-            continue
-
-        eligible += 1
-        if dry_run:
-            entry["status"] = "would_send"
-            entries.append(entry)
-            continue
-
-        outcome = send_invoice_email(
-            inv,
-            recipients=recipients,
-            attach_pdf=True,
-            overdue_days=days_overdue,
-        )
-        if outcome.get("sent"):
-            sent_count += 1
-            entry["status"] = "sent"
-            entry["pdf_attached"] = bool(outcome.get("pdf_attached"))
-            _record_overdue_reminder_sent(
-                inv,
-                days_overdue=days_overdue,
-                recipients=recipients,
-                throttle_days=throttle,
+        qs = (
+            models.Invoice.objects.filter(
+                status=models.Invoice.STATUS_SENT,
+                deleted_at__isnull=True,
+                due_date__lt=ref_today,
             )
-        else:
-            failed += 1
-            entry["status"] = "failed"
-            entry["reason"] = outcome.get("reason")
-        entries.append(entry)
+            .exclude(tenant__name__istartswith=ARCHIVED_NAME_PREFIX)
+            .select_related("tenant")
+            .order_by("due_date", "id")
+        )
+        if tenant_id is not None:
+            qs = qs.filter(tenant_id=int(tenant_id))
 
-    return {
-        "dry_run": bool(dry_run),
-        "as_of": ref_today.isoformat(),
-        "throttle_days": throttle,
-        "checked": checked,
-        "eligible": eligible,
-        "sent": sent_count,
-        "skipped_throttled": skipped_throttled,
-        "skipped_no_recipients": skipped_no_recipients,
-        "failed": failed,
-        "invoices": entries,
-    }
+        invoices = list(qs[:batch_limit])
+
+        checked = len(invoices)
+        eligible = 0
+        sent_count = 0
+        skipped_throttled = 0
+        skipped_no_recipients = 0
+        failed = 0
+        entries: list[dict[str, Any]] = []
+        recipients_by_tenant: dict[int | None, list[str]] = {}
+
+        for inv in invoices:
+            days_overdue = max(1, (ref_today - inv.due_date).days)
+            tid_key = getattr(inv, "tenant_id", None)
+            if tid_key not in recipients_by_tenant:
+                recipients_by_tenant[tid_key] = resolve_invoice_recipient_emails(inv.tenant)
+            recipients = list(recipients_by_tenant[tid_key])
+
+            entry: dict[str, Any] = {
+                "invoice_id": inv.id,
+                "invoice_uuid": str(inv.uuid),
+                "invoice_number": inv.number or f"Invoice #{inv.id}",
+                "tenant_id": inv.tenant_id,
+                "tenant_name": getattr(inv.tenant, "name", "") or "",
+                "due_date": inv.due_date.isoformat() if inv.due_date else None,
+                "days_overdue": days_overdue,
+                "total": f"{Decimal(str(inv.total or 0)):.2f}",
+                "recipients": recipients,
+                "status": "pending",
+            }
+
+            if _is_overdue_reminder_throttled(inv, cutoff=cutoff):
+                skipped_throttled += 1
+                entry["status"] = "throttled"
+                entries.append(entry)
+                continue
+
+            if not recipients:
+                skipped_no_recipients += 1
+                entry["status"] = "no_recipients"
+                entries.append(entry)
+                continue
+
+            eligible += 1
+            if dry_run:
+                entry["status"] = "would_send"
+                entries.append(entry)
+                continue
+
+            outcome = send_invoice_email(
+                inv,
+                recipients=recipients,
+                attach_pdf=True,
+                overdue_days=days_overdue,
+            )
+            if outcome.get("sent"):
+                sent_count += 1
+                entry["status"] = "sent"
+                entry["pdf_attached"] = bool(outcome.get("pdf_attached"))
+                _record_overdue_reminder_sent(
+                    inv,
+                    days_overdue=days_overdue,
+                    recipients=recipients,
+                    throttle_days=throttle,
+                )
+            else:
+                failed += 1
+                entry["status"] = "failed"
+                entry["reason"] = outcome.get("reason")
+            entries.append(entry)
+
+        return {
+            "dry_run": bool(dry_run),
+            "as_of": ref_today.isoformat(),
+            "throttle_days": throttle,
+            "checked": checked,
+            "eligible": eligible,
+            "sent": sent_count,
+            "skipped_throttled": skipped_throttled,
+            "skipped_no_recipients": skipped_no_recipients,
+            "failed": failed,
+            "invoices": entries,
+        }
 
 
 __all__ = [

@@ -355,7 +355,12 @@ def ai_enrich(
     )
     try:
         out = generate_json(
-            _AI_SYSTEM, user, schema=_AI_SCHEMA, max_tokens=500, small=True
+            _AI_SYSTEM,
+            user,
+            schema=_AI_SCHEMA,
+            max_tokens=500,
+            small=True,
+            service_tier="flex",
         )
     except AiUnavailable:
         return []

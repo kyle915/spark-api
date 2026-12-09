@@ -31,10 +31,14 @@ import binascii
 import hashlib
 import json
 import logging
+import time
 import uuid
 from decimal import Decimal
 from typing import Any
 
+from django.conf import settings
+from django.core.cache import cache
+from django.db import connection
 from django.db.models import Sum
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
@@ -47,9 +51,117 @@ from receipts.tokens import (
     SignatureExpired,
     verify_event_receipt_token,
 )
+from utils.abuse.identity import client_ip
+from utils.abuse.limiter import hit as limiter_hit
 from utils.gcs import extract_blob_name_from_url, public_url, upload_bytes
 
 logger = logging.getLogger(__name__)
+
+# Per-IP and per-token/campaign upload rate limits to prevent unauthenticated
+# vision/OCR spend floods on the public receipt submit endpoints.
+_RECEIPT_IP_PER_MIN = 10
+_RECEIPT_IP_PER_HOUR = 40
+_RECEIPT_SCOPE_PER_MIN = 30
+_RECEIPT_SCOPE_PER_HOUR = 120
+
+
+def _rate_limit_429(retry_after: int) -> JsonResponse:
+    resp = JsonResponse(
+        {
+            "error": "rate_limited",
+            "message": "Too many receipt submissions — please wait a moment and try again.",
+        },
+        status=429,
+    )
+    resp["Retry-After"] = str(max(int(retry_after), 1))
+    resp["Cache-Control"] = "no-store"
+    return resp
+
+
+def _check_submit_rate_limit(
+    request: HttpRequest, *, scope_prefix: str, scope_id: str
+) -> HttpResponse | None:
+    """Enforce tight per-IP and per-token/campaign rate limits on public
+    receipt uploads (Postgres limiter primary, Django cache fallback)."""
+    if not getattr(settings, "ABUSE_GUARDRAILS_ENABLED", True):
+        return None
+    if not getattr(settings, "ABUSE_HTTP_RATE_LIMIT_ENABLED", True):
+        return None
+
+    ip = client_ip(request)
+    ip_min = int(
+        getattr(settings, "PUBLIC_RECEIPT_SUBMIT_IP_PER_MINUTE", _RECEIPT_IP_PER_MIN)
+    )
+    ip_hr = int(
+        getattr(settings, "PUBLIC_RECEIPT_SUBMIT_IP_PER_HOUR", _RECEIPT_IP_PER_HOUR)
+    )
+    sc_min = int(
+        getattr(
+            settings,
+            "PUBLIC_RECEIPT_SUBMIT_SCOPE_PER_MINUTE",
+            _RECEIPT_SCOPE_PER_MIN,
+        )
+    )
+    sc_hr = int(
+        getattr(
+            settings,
+            "PUBLIC_RECEIPT_SUBMIT_SCOPE_PER_HOUR",
+            _RECEIPT_SCOPE_PER_HOUR,
+        )
+    )
+    rules = [
+        (f"pub:{scope_prefix}:ip:{ip}:1m", ip_min, 60),
+        (f"pub:{scope_prefix}:ip:{ip}:1h", ip_hr, 3600),
+        (f"pub:{scope_prefix}:sc:{scope_id}:1m", sc_min, 60),
+        (f"pub:{scope_prefix}:sc:{scope_id}:1h", sc_hr, 3600),
+    ]
+    active = [(k[:200], lim, win) for k, lim, win in rules if lim > 0]
+    if not active:
+        return None
+
+    db_blocked = (
+        getattr(getattr(connection, "ensure_connection", None), "__name__", "")
+        == "_blocking_wrapper"
+    )
+    degraded = db_blocked
+    worst_retry = 0
+    if not db_blocked:
+        for key, lim, win in active:
+            try:
+                res = limiter_hit(key, lim, win)
+            except Exception:  # noqa: BLE001
+                degraded = True
+                break
+            if res.degraded:
+                degraded = True
+                break
+            if not res.allowed and res.retry_after > worst_retry:
+                worst_retry = res.retry_after
+        if not degraded:
+            return _rate_limit_429(worst_retry) if worst_retry > 0 else None
+
+    # Fallback fixed-window counter in Django cache (used when DB limiter table
+    # is unavailable, e.g. non-DB sqlite unit tests).
+    now = time.time()
+    worst_retry = 0
+    try:
+        for key, lim, win in active:
+            bucket = int(now // win)
+            retry_after = int((bucket + 1) * win - now) + 1
+            ckey = f"rl:v1:{key}:{bucket}"
+            if cache.add(ckey, 1, timeout=win + 5):
+                count = 1
+            else:
+                try:
+                    count = int(cache.incr(ckey))
+                except Exception:  # noqa: BLE001
+                    count = int(cache.get(ckey) or 0) + 1
+                    cache.set(ckey, count, timeout=win + 5)
+            if count > lim and retry_after > worst_retry:
+                worst_retry = retry_after
+    except Exception:  # noqa: BLE001 — fail open if cache errors
+        return None
+    return _rate_limit_429(worst_retry) if worst_retry > 0 else None
 
 # Accepted receipt image MIME types. Kept tight on purpose — a receipt is a
 # photo or a scan, so we allow the common camera/scan formats plus PDF (some
@@ -305,6 +417,13 @@ def _build_receipt_fields(request: HttpRequest) -> dict[str, Any]:
 @require_http_methods(["POST"])
 def public_receipt_submit_view(request: HttpRequest, token: str) -> HttpResponse:
     """POST — store the receipt image to GCS and create a pending receipt."""
+    token_hash = hashlib.sha256((token or "").encode("utf-8")).hexdigest()[:16]
+    limited = _check_submit_rate_limit(
+        request, scope_prefix="receipt_submit", scope_id=token_hash
+    )
+    if limited is not None:
+        return limited
+
     verified = _verify_or_4xx(token)
     if isinstance(verified, HttpResponse):
         return verified
@@ -509,6 +628,13 @@ def public_campaign_submit_view(
     request: HttpRequest, slug: str
 ) -> HttpResponse:
     """POST — store the receipt image to GCS + create a pending receipt."""
+    clean_slug = (slug or "").strip().lower()[:64] or "unknown"
+    limited = _check_submit_rate_limit(
+        request, scope_prefix="campaign_submit", scope_id=clean_slug
+    )
+    if limited is not None:
+        return limited
+
     loaded = _load_campaign_or_404(slug)
     if isinstance(loaded, HttpResponse):
         return loaded

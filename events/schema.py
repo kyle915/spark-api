@@ -29,6 +29,7 @@ from events.account_map_intel import AccountMapIntelMutations, AccountMapIntelQu
 from events.staffing_search import StaffingSearchQueries
 from events.request_intake import RequestIntakeMutations
 from events.retailer_aliases import RetailerAliasMutations, RetailerAliasQueries
+from events.retailer_merge import RetailerMergeMutations
 from events.live_board import LiveBoardQueries
 from events.payroll import PayrollQueries, PayrollMutations
 from events.campaign_pnl import CampaignPnlQueries
@@ -160,9 +161,11 @@ class EventMutationsClient(
     WaveRequestMutations,
     AccountListMutations,
     AccountMapIntelMutations,
-    # Staff only: accept / dismiss store-name suggestions, and read a pasted
-    # email or sheet row into a draft request (creates nothing).
+    # Staff only: accept / dismiss store-name suggestions, merge duplicate
+    # retailers atomically, and read a pasted email or sheet row into a draft
+    # request (creates nothing).
     RetailerAliasMutations,
+    RetailerMergeMutations,
     RequestIntakeMutations,
     # Admin-gated; on the clients schema for the same endpoint reason as
     # EventConfirmationQueries above.

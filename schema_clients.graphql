@@ -2318,6 +2318,15 @@ type BuyerInquiryItem {
   storesCount: String!
   note: String!
   createdAt: String!
+  status: String!
+  statusUpdatedAt: String
+  statusNote: String!
+}
+
+type BuyerInquiryStatusUpdateResult {
+  ok: Boolean!
+  error: String
+  inquiry: BuyerInquiryItem
 }
 
 type BuyerPitchDeckCreateResult {
@@ -2375,6 +2384,12 @@ type CampaignCostReport {
   totalLabor: Float!
   totalSpend: Float!
   totalCost: Float!
+  billableRevenue: Float
+  invoicedRevenue: Float
+  grossMargin: Float
+  grossMarginPct: Float
+  unbilledEventsCount: Int!
+  unbilledEstimatedRevenue: Float!
 }
 
 type CampaignCostRow {
@@ -2387,6 +2402,12 @@ type CampaignCostRow {
   spend: Float!
   totalCost: Float!
   eventsMissingRates: Int!
+  billableRevenue: Float
+  invoicedRevenue: Float
+  grossMargin: Float
+  grossMarginPct: Float
+  unbilledEventsCount: Int!
+  unbilledEstimatedRevenue: Float!
   samples: Int!
   engagements: Int!
   unitsSold: Int!
@@ -5362,6 +5383,23 @@ input EmailCampaignReportInput {
   includeInternalNotes: Boolean! = false
 }
 
+input EnableJobBoardInput {
+  clientMutationId: ID = null
+  tenantId: ID!
+  enabled: Boolean! = true
+  brandLabel: String = null
+  internalEmails: [String!] = null
+  tagline: String = null
+  defaultHourlyRate: Float = null
+}
+
+type EnableJobBoardResponse {
+  success: Boolean!
+  message: String!
+  clientMutationId: ID
+  board: JobBoard
+}
+
 type EnqueueCreateGoalsForAllTenantsPayload {
   success: Boolean!
   enqueued: Boolean!
@@ -5594,6 +5632,11 @@ type EventPnlRow {
   totalCost: Float!
   estimated: Boolean!
   missingRates: Int!
+  billableRevenue: Float
+  invoicedRevenue: Float
+  grossMargin: Float
+  grossMarginPct: Float
+  isBilled: Boolean!
 }
 
 type EventReceiptUploadLinkType {
@@ -6879,6 +6922,10 @@ type JobBoardGig {
   booked: Int!
   spotsLeft: Int!
   bookings: [JobBoardBooking!]!
+  shiftKind: String!
+  hourlyRate: Float
+  estimatedPayout: Float
+  waitlistCount: Int!
 }
 
 type JobBoardGigResponse {
@@ -6905,6 +6952,19 @@ type JobBoardPostPlanResponse {
   success: Boolean!
   message: String!
   clientMutationId: ID
+}
+
+type JobBoardWaitlistEntry {
+  id: ID!
+  gigId: ID!
+  eventId: Int
+  venue: String!
+  name: String!
+  phone: String!
+  email: String!
+  note: String!
+  ambassadorId: ID
+  joinedAt: String!
 }
 
 """
@@ -7722,6 +7782,16 @@ type MergeEventsResponse {
   warnings: [String!]!
 }
 
+type MergeRetailersPayload {
+  ok: Boolean!
+  message: String!
+  mergedCount: Int!
+  movedEvents: Int!
+  movedRequests: Int!
+  movedRecaps: Int!
+  targetRetailerId: ID
+}
+
 type MetroWeek {
   isoYear: Int!
   isoWeek: Int!
@@ -7903,6 +7973,7 @@ type Mutation {
   approvePayrollHours(input: ApprovePayrollInput!): PayrollActionResponse!
   markPayrollPaid(input: ApprovePayrollInput!): PayrollActionResponse!
   unapprovePayrollHours(input: ApprovePayrollInput!): PayrollActionResponse!
+  reconcileWingspanPayrollApprovals(startDate: String!, endDate: String!, dryRun: Boolean! = false): WingspanReconcileResult!
   markHoursFlagReviewed(input: MarkHoursFlagReviewedInput!): HoursFlagReviewResponse!
   saveStoreLogisticsNotes(input: SaveStoreLogisticsNotesInput!): SaveStoreLogisticsNotesPayload!
   createRequestsWave(input: CreateRequestsWaveInput!): CreateRequestsWaveResponse!
@@ -7915,6 +7986,7 @@ type Mutation {
   decideStoreNameGroup(tenantId: ID!, groupKey: String!, action: String!, canonicalName: String = null, aliasUuids: [ID!] = null): StoreNameDecision!
   undoStoreNameAlias(tenantId: ID!, aliasUuid: ID!): StoreNameDecision!
   checkStoreNames(tenantId: ID!): StoreNameCheck!
+  mergeRetailers(sourceRetailerId: ID!, targetRetailerId: ID!): MergeRetailersPayload!
   parseRequestDetails(tenantId: ID!, text: String!): RequestIntakeResult!
   parseBulkSchedulePrompt(tenantId: ID!, prompt: String!): BulkSchedulePromptResult!
   sendEventConfirmation(input: SendEventConfirmationInput!): SendEventConfirmationResponse!
@@ -8061,6 +8133,7 @@ type Mutation {
   createBuyerPitchDeck(title: String!, tenantId: ID = null, subtitle: String = null, buyerName: String = null, introNote: String = null, periodStart: String = null, periodEnd: String = null, retailerFilter: String = null, marketFilter: String = null, providerUuid: String = null, includeCosts: Boolean! = false, passcode: String = null, expiresInDays: Int = null, pinnedPhotoIds: [String!] = null, slideConfigJson: String = null, deckType: String = null): BuyerPitchDeckCreateResult!
   createPostWaveFollowupDeck(tenantId: ID = null, requestId: ID = null, retailerFilter: String = null, marketFilter: String = null, buyerName: String = null, includeCosts: Boolean! = false, slideConfigJson: String = null): BuyerPitchDeckCreateResult!
   revokeBuyerPitchDeck(deckUuid: String!, tenantId: ID = null): BuyerPitchDeckRevokeResult!
+  updateBuyerInquiryStatus(inquiryUuid: String!, status: String!, note: String = null, tenantId: ID = null): BuyerInquiryStatusUpdateResult!
   askBrandChat(tenantId: ID!, question: String!, conversationId: ID = null, currentPath: String = null): BrandChatReply!
   clearBrandChat(tenantId: ID!, conversationId: ID = null): BrandChatClearResult!
   askSparkHelp(question: String!, currentPath: String = null, tenantId: ID = null, previewAsClient: Boolean! = false): SparkHelpAnswerResult!
@@ -8089,7 +8162,7 @@ type Mutation {
   setRecapPhotoPick(fileId: ID!, choice: String!): RecapPhotoPicksResult!
   createClientRecapDraft(tenantId: ID!, startDate: String!, endDate: String!): ClientRecapDraftResult!
   updateClientRecapDraft(uuid: String!, title: String = null, summary: String = null, takeaways: [String!] = null, photoIds: [ID!] = null, nextSteps: [String!] = null, hiddenQuotes: [String!] = null, keptVisits: [String!] = null): ClientRecapDraftResult!
-  setClientRecapDeckStatus(uuid: String!, status: String!): ClientRecapDraftResult!
+  setClientRecapDeckStatus(uuid: String!, status: String!, notifyClient: Boolean! = false): ClientRecapDraftResult!
   saveClientSheetSyncUrl(tenantId: ID!, sheetUrl: String!): ClientSheetSyncResult!
   triggerClientSheetSync(tenantId: ID!, sheetUrl: String = null): ClientSheetSyncResult!
   exportFullBrandDataPack(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): BrandDataPackExportResult!
@@ -8320,6 +8393,7 @@ type Mutation {
   setInvoiceStatus(input: SetInvoiceStatusInput!): InvoiceResponse!
   deleteInvoice(input: DeleteInvoiceInput!): InvoiceResponse!
   generateDraftInvoiceFromEvents(input: GenerateDraftInvoiceInput!): InvoiceResponse!
+  enableJobBoard(input: EnableJobBoardInput!): EnableJobBoardResponse!
   postJobBoardPlan(input: PostJobBoardPlanInput!): JobBoardPostPlanResponse!
   setJobBoardGig(input: SetJobBoardGigInput!): JobBoardGigResponse!
   cancelJobBoardBooking(input: CancelJobBoardBookingInput!): JobBoardCancelResponse!
@@ -8414,6 +8488,7 @@ type Mutation {
   updateDemoKitCustody(tenantId: ID!, kitUuid: String!, status: String!, ambassadorId: ID = null, trackingNumber: String = null, returnDueAt: String = null, notes: String = null): InventoryActionPayload!
   deleteDemoKit(tenantId: ID!, kitUuid: String!): InventoryActionPayload!
   nudgeOverdueDemoKit(tenantId: ID!, kitUuid: String!): InventoryActionPayload!
+  requestRestockShipment(stockItemId: ID!, recipientEmail: String!, casesRequested: Int!, notes: String! = "", tenantId: ID = null): InventoryActionPayload!
 }
 
 type MutationNormalOutput {
@@ -8698,6 +8773,16 @@ type OperationalFieldNoticeItem {
   detail: String!
   eventId: Int
   createdAt: String!
+}
+
+type OpsCleanRecapTenantGroup {
+  tenantId: ID!
+  tenantName: String!
+  cleanCount: Int!
+  needsEyesCount: Int!
+  totalPendingCount: Int!
+  oldestPendingDays: Int!
+  sampleRecapUuids: [String!]!
 }
 
 interface OutputInterface {
@@ -9815,6 +9900,7 @@ type Query {
   missingRecapEvents(tenantId: ID = null, lookbackDays: Int! = 30): [MissingRecapEventType!]!
   dismissedMissingRecaps(tenantId: ID = null, lookbackDays: Int! = 30): [DismissedMissingRecapType!]!
   recapEventOptions(tenantId: ID = null, tenantUuid: ID = null, q: String = null, first: Int = null, after: String = null, last: Int = null, before: String = null): EventCountableConnection!
+  opsCleanRecapQueue(perTenantLimit: Int! = 50, maxTenants: Int! = 50): [OpsCleanRecapTenantGroup!]!
   campaignReport(requestId: ID!): CampaignReport
   campaignReportAiSummary(requestId: ID!): CampaignReportAiSummary!
   campaignReportAiAnswer(requestId: ID!, question: String!): CampaignReportAiAnswer!
@@ -10073,7 +10159,9 @@ type Query {
   receiptCampaignAnalytics(tenantId: ID = null, campaignId: ID = null, startDate: String = null, endDate: String = null): ReceiptCampaignAnalytics!
   invoices(filters: InvoiceFiltersInput = null): [Invoice!]!
   invoice(id: ID!): Invoice
+  unbilledRevenueRollup(startDate: String!, endDate: String!): UnbilledRevenueRollup!
   jobBoard(tenantId: ID = null): JobBoard!
+  jobBoardWaitlist(tenantId: ID!, gigId: ID = null): [JobBoardWaitlistEntry!]!
   clockLinks: ClockLinks!
   clockSessions(linkId: ID!, limit: Int! = 100): [ClockSession!]!
   myAiConnections: AiConnectorInfo!
@@ -14465,6 +14553,23 @@ input UnassignAmbassadorJobInput {
   ambassadorJobId: ID!
 }
 
+type UnbilledRevenueRollup {
+  startDate: String!
+  endDate: String!
+  rows: [UnbilledRevenueTenantRow!]!
+  totalUnbilledEvents: Int!
+  totalEstimatedRevenue: Float!
+}
+
+type UnbilledRevenueTenantRow {
+  tenantId: String!
+  tenantName: String!
+  unbilledEventsCount: Int!
+  estimatedRevenue: Float!
+  earliestDate: String
+  latestDate: String
+}
+
 type UnmatchedPosRowItem {
   uuid: String!
   rowNumber: Int!
@@ -15511,8 +15616,8 @@ type UserType {
   """Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only."""
   username: String!
   lastName: String
-  email: String!
   firstName: String
+  email: String!
   id: ID!
   archived: Boolean!
   verified: Boolean!
@@ -15887,6 +15992,30 @@ type WingspanPayrollPeriod {
   status: String
   totalAmount: Float
   contractorCount: Int
+}
+
+type WingspanReconcileMatch {
+  approvalUuid: String!
+  ambassadorUuid: String!
+  ambassadorEmail: String!
+  tenantName: String!
+  paymentId: String!
+  amount: Float!
+  expectedAmount: Float
+  paidAt: String
+}
+
+type WingspanReconcileResult {
+  success: Boolean!
+  connected: Boolean!
+  dryRun: Boolean!
+  checkedApprovals: Int!
+  checkedPayments: Int!
+  matchedCount: Int!
+  updatedCount: Int!
+  unmatchedApprovals: Int!
+  matches: [WingspanReconcileMatch!]!
+  message: String!
 }
 
 type WingspanStatus {

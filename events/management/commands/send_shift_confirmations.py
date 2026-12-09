@@ -7,13 +7,17 @@ supposed to start — far too late to staff a backup. This command moves
 that signal to the day before, in two phases per run:
 
 Phase A — confirmation request (~T-24h):
-  For every approved AmbassadorEvent whose event starts within
+  For every approved active AmbassadorEvent whose event starts within
   `--lead-hours` (default 26) that hasn't been asked or confirmed yet,
-  push "Confirm your shift" (one tap in the app stamps confirmed_at,
-  via the confirmShift mutation). Deduped via confirmation_requested_at
-  — one ask per shift. BAs without an active push device are skipped
-  WITHOUT stamping so a later run catches them if they register; either
-  way Phase B still watches them.
+  deliver a 1-tap confirmation request across every available channel:
+    * Push notification (when the BA has an active PushDevice),
+    * Quo SMS (when the BA has a valid US phone, hasn't opted out, and
+      Quo SMS is configured), with a signed 1-tap confirm link, and/or
+    * Confirmation email (via the house Resend/mailpit Mailer) with
+      1-tap "Confirm Shift" and "Need to Release" links.
+  Deduped via `confirmation_requested_at` — stamped whenever ANY channel
+  (push, SMS, or email) succeeds so web/SMS BAs are never skipped. BAs
+  with no reachable channel stay unstamped; Phase B still watches them.
 
 Phase B — unconfirmed alert (morning-of):
   For every approved row whose event starts within `--alert-hours`
@@ -88,6 +92,21 @@ class Command(BaseCommand):
     def handle(self, *args, **opts):
         from ambassadors.models import AmbassadorEvent, Attendance, PushDevice
         from ambassadors.push import _send_push_to_user_sync
+        from ambassadors.shift_sms import (
+            _record_opt_out,
+            is_opt_out_error,
+            normalize_us_phone,
+            quo_says_opted_out,
+            send_quo_sms,
+            sms_configured,
+        )
+        from events.cancelled import active_event_q
+        from events.models import EventConfirmation
+        from jobboard.models import JobBoardBooking
+        from jobboard.release import shift_release_url_for
+        from staffing.cascade import _email_configured
+        from staffing.rescue import mint_shift_confirm_token, shift_confirm_url
+        from utils.mailer import is_placeholder_recipient_email
 
         lead_hours = max(1, int(opts["lead_hours"]))
         alert_hours = max(1, int(opts["alert_hours"]))
@@ -100,10 +119,11 @@ class Command(BaseCommand):
         rosters = list(
             AmbassadorEvent.objects
             .select_related(
-                "event", "event__timezone", "event__retailer",
+                "event", "event__tenant", "event__timezone", "event__retailer",
                 "ambassador", "ambassador__user",
             )
             .filter(
+                active_event_q(),
                 is_approved=True,
                 event__isnull=False,
                 confirmation_requested_at__isnull=True,
@@ -119,58 +139,190 @@ class Command(BaseCommand):
             )
         )
 
+        # Batch-load JobBoardBooking / EventConfirmation rows so "Need to
+        # Release" links can point directly to the BA's release page (0 N+1).
+        ae_ids = [r.id for r in rosters]
+        booking_by_ae: dict[int, JobBoardBooking] = {}
+        conf_by_ae: dict[int, EventConfirmation] = {}
+        if ae_ids:
+            for b in (
+                JobBoardBooking.objects.select_related("tenant", "confirmation")
+                .filter(ambassador_event_id__in=ae_ids, cancelled_at__isnull=True)
+            ):
+                if b.ambassador_event_id and b.ambassador_event_id not in booking_by_ae:
+                    booking_by_ae[b.ambassador_event_id] = b
+            for c in (
+                EventConfirmation.objects.select_related("tenant")
+                .filter(ambassador_event_id__in=ae_ids, cancelled_at__isnull=True)
+                .order_by("-id")
+            ):
+                if c.ambassador_event_id and c.ambassador_event_id not in conf_by_ae:
+                    conf_by_ae[c.ambassador_event_id] = c
+
+        sms_ready = sms_configured()
+        email_ready = _email_configured()
+
         asked = 0
         stamped_ids: list[int] = []
         unreachable = 0
         failed = 0
         for r in rosters:
-            user_id = getattr(r.ambassador, "user_id", None)
-            if not user_id or user_id not in device_user_ids:
+            amb = r.ambassador
+            user = getattr(amb, "user", None)
+            user_id = getattr(amb, "user_id", None)
+
+            has_push = bool(user_id and user_id in device_user_ids)
+            phone = normalize_us_phone(getattr(amb, "phone", None))
+            can_sms = bool(
+                phone
+                and sms_ready
+                and not getattr(amb, "sms_opt_out", False)
+            )
+            email = (getattr(user, "email", None) or "").strip()
+            can_email = bool(
+                email
+                and email_ready
+                and not is_placeholder_recipient_email(email)
+            )
+
+            if not has_push and not can_sms and not can_email:
                 unreachable += 1
                 continue
 
+            token = mint_shift_confirm_token(r.id, r.ambassador_id)
+            confirm_url = shift_confirm_url(token)
+
+            release_url = ""
+            booking = booking_by_ae.get(r.id)
+            conf = (
+                getattr(booking, "confirmation", None) if booking is not None else None
+            ) or conf_by_ae.get(r.id)
+            if booking is not None or conf is not None:
+                try:
+                    release_url = shift_release_url_for(
+                        booking=booking, confirmation=conf
+                    )
+                except Exception:  # noqa: BLE001 — fallback below
+                    release_url = ""
+            if not release_url:
+                release_url = f"{confirm_url}?action=release"
+
             body = self._compose_body(r.event)
             if dry:
+                channels = [
+                    ch
+                    for ch, ok in (
+                        ("push", has_push),
+                        ("sms", can_sms),
+                        ("email", can_email),
+                    )
+                    if ok
+                ]
                 self.stdout.write(
                     f"[dry-run] ask amb={r.ambassador_id} user={user_id} "
-                    f"event={r.event_id} "
-                    f"start={getattr(r.event, 'start_time', None)} :: {body}"
+                    f"event={r.event_id} channels={','.join(channels)} "
+                    f"start={getattr(r.event, 'start_time', None)} :: {body} "
+                    f"confirm={confirm_url}"
                 )
                 asked += 1
                 continue
 
-            try:
-                _send_push_to_user_sync(
-                    user_id,
-                    title="Confirm your shift",
-                    body=body,
-                    # kind=shift_confirmation is deliberately NOT a mutable
-                    # preference category (ambassadors.push._push_category)
-                    # — it's transactional, like "you got booked". The
-                    # uuids let the mobile tap handler deep-link straight
-                    # to the shift detail's confirm button.
-                    data={
-                        "kind": "shift_confirmation",
-                        "screen": "shifts",
-                        "eventUuid": str(getattr(r.event, "uuid", "")),
-                        "ambassadorEventUuid": str(r.uuid),
-                    },
-                )
+            delivered = False
+            had_failure = False
+
+            # 1) Push channel (if BA has an active PushDevice)
+            if has_push:
+                try:
+                    _send_push_to_user_sync(
+                        user_id,
+                        title="Confirm your shift",
+                        body=body,
+                        # kind=shift_confirmation is deliberately NOT a mutable
+                        # preference category (ambassadors.push._push_category)
+                        # — it's transactional, like "you got booked". The
+                        # uuids let the mobile tap handler deep-link straight
+                        # to the shift detail's confirm button.
+                        data={
+                            "kind": "shift_confirmation",
+                            "screen": "shifts",
+                            "eventUuid": str(getattr(r.event, "uuid", "")),
+                            "ambassadorEventUuid": str(r.uuid),
+                            "confirmUrl": confirm_url,
+                        },
+                    )
+                    delivered = True
+                except Exception:
+                    # Best-effort, WARNING (not ERROR) so transient per-BA
+                    # failures do not page the error monitor.
+                    logger.warning(
+                        "shift confirmation push failed amb=%s event=%s",
+                        r.ambassador_id, r.event_id,
+                        exc_info=True,
+                    )
+                    had_failure = True
+
+            # 2) Quo SMS channel (primary path for field/web BAs with phones)
+            if can_sms and phone:
+                sms_opted_out = False
+                try:
+                    if quo_says_opted_out(phone):
+                        _record_opt_out(amb)
+                        sms_opted_out = True
+                except Exception:
+                    logger.warning(
+                        "shift confirmation quo opt-out check failed amb=%s event=%s",
+                        r.ambassador_id, r.event_id,
+                        exc_info=True,
+                    )
+                    sms_opted_out = True  # hold SMS when STOP cannot be checked
+
+                if not sms_opted_out:
+                    try:
+                        sms_body = self._compose_sms(
+                            r.event,
+                            ambassador=amb,
+                            confirm_url=confirm_url,
+                        )
+                        send_quo_sms(to=phone, body=sms_body)
+                        delivered = True
+                    except Exception as exc:
+                        if is_opt_out_error(exc):
+                            _record_opt_out(amb)
+                        logger.warning(
+                            "shift confirmation SMS failed amb=%s event=%s",
+                            r.ambassador_id, r.event_id,
+                            exc_info=True,
+                        )
+                        had_failure = True
+
+            # 3) Email channel with 1-tap Confirm Shift & Need to Release links
+            if can_email:
+                try:
+                    sent = self._send_confirmation_email(
+                        r,
+                        to_email=email,
+                        confirm_url=confirm_url,
+                        release_url=release_url,
+                    )
+                    if sent:
+                        delivered = True
+                    else:
+                        had_failure = True
+                except Exception:
+                    logger.warning(
+                        "shift confirmation email failed amb=%s event=%s",
+                        r.ambassador_id, r.event_id,
+                        exc_info=True,
+                    )
+                    had_failure = True
+
+            if delivered:
                 asked += 1
                 stamped_ids.append(r.id)
-            except Exception:
-                # Best-effort, same posture as ambassadors.push itself: the
-                # row stays UNSTAMPED so the next hourly run retries, and
-                # Phase B still emails the Ignite team if the BA never
-                # confirms. WARNING, not exception — a per-BA send failure
-                # must not page the error monitor once per row per run (the
-                # 2026-07 executor-thread stale-connection bug paged 215×).
-                logger.warning(
-                    "shift confirmation push failed amb=%s event=%s",
-                    r.ambassador_id, r.event_id,
-                    exc_info=True,
-                )
+            elif had_failure:
                 failed += 1
+            else:
+                unreachable += 1
 
         # One bulk stamp so a second run in the same window can't re-ask.
         if stamped_ids and not dry:
@@ -187,6 +339,7 @@ class Command(BaseCommand):
                 "ambassador", "ambassador__user",
             )
             .filter(
+                active_event_q(),
                 is_approved=True,
                 event__isnull=False,
                 confirmed_at__isnull=True,
@@ -258,6 +411,94 @@ class Command(BaseCommand):
             when = " tomorrow"
         return f"You're booked at {venue}{when}. Tap to confirm you're in."
 
+    @staticmethod
+    def _compose_sms(event, *, ambassador, confirm_url: str) -> str:
+        from ambassadors.queries import _shift_time_labels
+
+        user = getattr(ambassador, "user", None)
+        first = ((getattr(user, "first_name", "") or "").strip().split(" ")[0]) or "there"
+        brand = (getattr(getattr(event, "tenant", None), "name", "") or "").strip()
+        venue = (getattr(event, "name", None) or "your shift")[:70]
+        date_label, start_label, end_label = _shift_time_labels(event)
+        when_parts = [p for p in (date_label, start_label) if p]
+        when = ", ".join(when_parts)
+        if when and end_label:
+            when = f"{when}–{end_label}"
+        brand_prefix = f"{brand} " if brand else ""
+        return (
+            f"Ignite: Hi {first}, please confirm your {brand_prefix}shift at {venue}"
+            + (f" ({when})" if when else "")
+            + f". Tap to confirm: {confirm_url} Reply STOP to opt out."
+        )
+
+    @staticmethod
+    def _send_confirmation_email(
+        row,
+        *,
+        to_email: str,
+        confirm_url: str,
+        release_url: str,
+    ) -> bool:
+        import html as _html
+
+        from ambassadors.queries import _shift_time_labels
+        from events.event_confirmations import (
+            CONFIRMATION_FROM_EMAIL,
+            CONFIRMATION_REPLY_TO,
+            SUPPORT_PHONE,
+        )
+        from utils.mailer import Envelope, Mailer
+
+        event = row.event
+        brand = (getattr(getattr(event, "tenant", None), "name", "") or "Ignite").strip()
+        venue = (getattr(event, "name", None) or "your shift").strip()
+        address = (getattr(event, "address", None) or "").strip()
+        user = getattr(row.ambassador, "user", None)
+        first = ((getattr(user, "first_name", "") or "").strip().split(" ")[0]) or "there"
+        date_label, start_label, end_label = _shift_time_labels(event)
+        when = ", ".join(p for p in (date_label, start_label) if p)
+        if when and end_label:
+            when = f"{when}–{end_label}"
+
+        subject = f"Please confirm your {brand} shift — {venue}"
+        body_html = (
+            '<div style="font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;'
+            'max-width:520px;margin:0 auto;color:#111;line-height:1.5">'
+            f"<p>Hi {_html.escape(first)},</p>"
+            f"<p>You're scheduled for <strong>{_html.escape(brand)}</strong> at "
+            f"<strong>{_html.escape(venue)}</strong>"
+            + (f" ({_html.escape(when)})" if when else "")
+            + ".</p>"
+            + (f"<p style='color:#444'>Address: {_html.escape(address)}</p>" if address else "")
+            + "<p style='margin:22px 0'>"
+            f"<a href=\"{_html.escape(confirm_url)}\" "
+            'style="display:inline-block;padding:12px 20px;background:#11140e;color:#c5f546;'
+            'text-decoration:none;border-radius:8px;font-weight:700;margin-right:10px">'
+            "Confirm Shift</a>"
+            f"<a href=\"{_html.escape(release_url)}\" "
+            'style="display:inline-block;padding:12px 18px;border:1px solid #d0d5dd;'
+            'color:#b42318;text-decoration:none;border-radius:8px;font-weight:600">'
+            "Need to Release</a>"
+            "</p>"
+            f"<p style='font-size:13px;color:#555'>Confirm link: "
+            f"<a href=\"{_html.escape(confirm_url)}\">{_html.escape(confirm_url)}</a><br>"
+            f"Questions? Reply to this email or text/call staffing at {_html.escape(SUPPORT_PHONE)}.</p>"
+            "</div>"
+        )
+
+        class _ShiftConfirmationRequestMailer(Mailer):
+            def envelope(self) -> Envelope:
+                return Envelope(
+                    subject=subject,
+                    html=body_html,
+                    to_emails=[to_email],
+                    from_email=CONFIRMATION_FROM_EMAIL,
+                    headers={"Reply-To": CONFIRMATION_REPLY_TO},
+                )
+
+        res = _ShiftConfirmationRequestMailer().send_now()
+        return bool(res is not False and res is not None)
+
     def _send_alert(self, rows, *, dry: bool) -> bool:
         """One digest email to the Ignite team listing every unconfirmed
         row, grouped by event. Returns True when the email actually went
@@ -306,9 +547,9 @@ class Command(BaseCommand):
                     em = (user.email if user else "") or ""
                     label = nm or em or f"BA #{r.ambassador_id}"
                     why = (
-                        "no reply to the confirmation push"
+                        "no reply to the confirmation push/SMS/email"
                         if r.confirmation_requested_at
-                        else "was never reached (no push device)"
+                        else "was never reached (no push device, SMS, or email)"
                     )
                     lines.append(f"    - {label}" + (f" <{em}>" if em else "") + f" — {why}")
                 lines.append("")

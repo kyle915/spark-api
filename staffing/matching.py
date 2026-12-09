@@ -58,6 +58,7 @@ from tenants.models import Tenant
 logger = logging.getLogger(__name__)
 
 MAX_MATCH_LIMIT = 100
+MATCHING_HISTORY_LOOKBACK_DAYS = 548  # ~18 months
 
 WEIGHT_UNITS_PER_HOUR = 0.30
 WEIGHT_RELIABILITY = 0.30
@@ -355,28 +356,62 @@ def _shift_hours_for_event(
 
 
 def _units_per_hour_by_ambassador(
-    tenant_id: int, ambassador_ids: list[int]
+    tenant_id: int,
+    ambassador_ids: list[int],
+    *,
+    now: datetime | None = None,
 ) -> dict[int, float]:
-    """Tenant-scoped historical units sold per hour per BA."""
+    """Tenant-scoped historical units sold per hour per BA (18-month lookback)."""
     if not ambassador_ids:
         return {}
+
+    now = now or timezone.now()
+    cutoff = now - timedelta(days=MATCHING_HISTORY_LOOKBACK_DAYS)
+    recap_window_q = Q(event__start_time__gte=cutoff) | Q(
+        event__start_time__isnull=True, event__date__gte=cutoff
+    )
 
     units_by_ba: dict[int, float] = {}
     hours_by_ba: dict[int, float] = {}
 
     legacy_recaps = list(
         Recap.objects.filter(
+            recap_window_q,
             event__tenant_id=tenant_id,
             ambassador_id__in=ambassador_ids,
             archived_at__isnull=True,
-        ).select_related("event")
+        )
+        .select_related("event")
+        .only(
+            "id",
+            "ambassador_id",
+            "event_id",
+            "products_sold",
+            "total_cans_sold",
+            "total_packs_sold",
+            "event__id",
+            "event__start_time",
+            "event__end_time",
+            "event__new_end_time",
+        )
     )
     custom_recaps = list(
         CustomRecap.objects.filter(
+            recap_window_q,
             tenant_id=tenant_id,
             ambassador_id__in=ambassador_ids,
             archived_at__isnull=True,
-        ).select_related("event")
+        )
+        .select_related("event")
+        .only(
+            "id",
+            "ambassador_id",
+            "event_id",
+            "event__id",
+            "event__start_time",
+            "event__end_time",
+            "event__new_end_time",
+        )
     )
 
     event_ids = {
@@ -389,6 +424,7 @@ def _units_per_hour_by_ambassador(
             Attendance.objects.filter(
                 ambassador_id__in=ambassador_ids,
                 event_id__in=event_ids,
+                clock_time__gte=cutoff - timedelta(days=1),
             )
             .values_list("ambassador_id", "event_id", "source__name", "clock_time")
             .order_by("clock_time")
@@ -459,7 +495,7 @@ def _checkin_reliability_by_ambassador(
 ) -> dict[int, tuple[float | None, int, int]]:
     """Return ``{ba_id: (reliability_rate_pct | None, on_time_checkins, total_tracked)}``.
 
-    Evaluates past approved shifts:
+    Evaluates past approved shifts within the 18-month lookback window:
     - Clock-in <= start + 15m -> on-time (1.0 credit)
     - Clock-in > start + 15m  -> late (0.5 credit)
     - No clock-in with ``no_show_alerted_at`` or a ``NoShowCascadeAlert`` -> 0.0
@@ -469,6 +505,7 @@ def _checkin_reliability_by_ambassador(
     if not candidates:
         return {}
 
+    cutoff = now - timedelta(days=MATCHING_HISTORY_LOOKBACK_DAYS)
     ba_ids = [int(ba.id) for ba in candidates]
     user_to_ba = {int(ba.user_id): int(ba.id) for ba in candidates if ba.user_id}
 
@@ -477,6 +514,7 @@ def _checkin_reliability_by_ambassador(
             ambassador_id__in=ba_ids,
             is_approved=True,
             event__start_time__lt=now,
+            event__start_time__gte=cutoff,
         )
         .select_related("event")
         .only(
@@ -484,6 +522,7 @@ def _checkin_reliability_by_ambassador(
             "ambassador_id",
             "event_id",
             "no_show_alerted_at",
+            "event__id",
             "event__start_time",
         )
     )
@@ -496,6 +535,7 @@ def _checkin_reliability_by_ambassador(
             Attendance.objects.filter(
                 ambassador_id__in=ba_ids,
                 event_id__in=event_ids,
+                clock_time__gte=cutoff - timedelta(days=1),
             )
             .exclude(source__name="clock_out")
             .values_list("ambassador_id", "event_id", "clock_time")
@@ -523,7 +563,7 @@ def _checkin_reliability_by_ambassador(
     if user_to_ba:
         uids = list(user_to_ba.keys())
         for row in (
-            OpenShift.objects.filter(released_by_id__in=uids)
+            OpenShift.objects.filter(released_by_id__in=uids, created_at__gte=cutoff)
             .values("released_by_id")
             .annotate(c=Count("id"))
         ):
@@ -531,7 +571,7 @@ def _checkin_reliability_by_ambassador(
             if ba_id is not None:
                 dropped_by_ba[ba_id] = int(row["c"])
         for row in (
-            OpenShift.objects.filter(claimed_by_id__in=uids)
+            OpenShift.objects.filter(claimed_by_id__in=uids, created_at__gte=cutoff)
             .values("claimed_by_id")
             .annotate(c=Count("id"))
         ):
@@ -806,7 +846,7 @@ def compute_smart_ba_matches(
     except Exception:  # noqa: BLE001
         kit_holders_map = {}
 
-    uph_map = _units_per_hour_by_ambassador(tenant_id, ba_ids)
+    uph_map = _units_per_hour_by_ambassador(tenant_id, ba_ids, now=now)
     rel_map = _checkin_reliability_by_ambassador(candidates, now)
     ratings_map = _ratings_by_ambassador(ba_ids)
     photo_quality_map = _photo_quality_by_ambassador(ba_ids)

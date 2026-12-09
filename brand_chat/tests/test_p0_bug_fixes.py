@@ -480,11 +480,12 @@ def test_saved_views_forwards_filters_and_handles_retailer_pos_surface():
 
 def test_cloud_scheduler_includes_refresh_product_knowledge_and_sales_assist():
     by_id = {spec.job_id: spec for spec in sync_cloud_scheduler.SCHEDULED_JOBS}
-    assert len(sync_cloud_scheduler.SCHEDULED_JOBS) == 48
+    assert len(sync_cloud_scheduler.SCHEDULED_JOBS) == 53
 
     rpk = by_id["refresh-product-knowledge"]
     assert rpk.slug == "refresh-product-knowledge"
     assert rpk.schedule == "0 9 * * 1"
+    assert dict(rpk.query_params).get("action") == "refresh_all"
     assert rpk.workflow_file == "refresh-product-knowledge.yml"
     assert rpk.slug in EXPECTED_MAX_HOURS
 
@@ -493,6 +494,16 @@ def test_cloud_scheduler_includes_refresh_product_knowledge_and_sales_assist():
     assert sa.schedule == "17 15-23/2 * * 1-5"
     assert sa.workflow_file == "sales-assist.yml"
     assert sa.slug in EXPECTED_MAX_HOURS
+    assert "sales-assist-renewals-due" in by_id
+    assert "sales-assist-renewals-quarterly" in by_id
+
+    for new_cron in (
+        "send-overdue-invoice-reminders",
+        "generate-faq-proposals",
+        "check-pilot-lifecycle",
+    ):
+        assert new_cron in by_id
+        assert new_cron in EXPECTED_MAX_HOURS
 
 
 # ─── 6. utils.ai_telemetry fail-open without DB ────────────────────

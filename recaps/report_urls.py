@@ -22,6 +22,11 @@ from recaps import program_views, public_share_extras, report_views, share_views
 
 urlpatterns = [
     path(
+        "store-dossier/<str:token>/inquiry",
+        public_share_extras.public_store_dossier_inquiry_view,
+        name="recaps.public_store_dossier_inquiry",
+    ),
+    path(
         "store-dossier/<str:token>",
         public_share_extras.public_store_dossier_view,
         name="recaps.public_store_dossier",

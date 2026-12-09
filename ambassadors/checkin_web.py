@@ -2162,19 +2162,21 @@ def submit_checkin_recap(
                 custom_recap=recap
             ).delete()
 
+        # Preload all template fields once (1 query instead of 1 per submitted field).
+        template_fields_by_id = {
+            cf.id: cf
+            for cf in rmodels.CustomField.objects.select_related(
+                "custom_field_type", "recap_section"
+            ).filter(custom_recap_template_id=template.id)
+        }
+        cfv_to_create: list[rmodels.CustomFieldValue] = []
         for fv in field_values or []:
             raw_id = fv.get("customFieldId") or fv.get("custom_field_id")
             try:
                 field_id = int(str(raw_id))
             except (TypeError, ValueError):
                 continue
-            custom_field = (
-                rmodels.CustomField.objects.select_related(
-                    "custom_field_type", "recap_section"
-                )
-                .filter(id=field_id, custom_recap_template_id=template.id)
-                .first()
-            )
+            custom_field = template_fields_by_id.get(field_id)
             if not custom_field:
                 continue
             value = fv.get("value")
@@ -2192,12 +2194,16 @@ def submit_checkin_recap(
                 ),
                 enforce_required=True,
             )
-            rmodels.CustomFieldValue.objects.create(
-                custom_recap=recap,
-                custom_field=custom_field,
-                value=str(value),
-                created_by=actor,
+            cfv_to_create.append(
+                rmodels.CustomFieldValue(
+                    custom_recap=recap,
+                    custom_field=custom_field,
+                    value=str(value),
+                    created_by=actor,
+                )
             )
+        if cfv_to_create:
+            rmodels.CustomFieldValue.objects.bulk_create(cfv_to_create)
 
         # Famus clerk sign-off, when the template asks for it. Other brands
         # have no such fields, so this returns without changing them. Clock-out
@@ -2211,17 +2217,13 @@ def submit_checkin_recap(
         from recaps.types import _consumers_sampled_from_fields
 
         sampled = _consumers_sampled_from_fields(
-            [
-                (cfv.custom_field.name, cfv.value)
-                for cfv in rmodels.CustomFieldValue.objects.filter(
-                    custom_recap=recap
-                ).select_related("custom_field")
-            ]
+            [(cfv.custom_field.name, cfv.value) for cfv in cfv_to_create]
         )
         if sampled is not None:
             recap.total_engagements = sampled
             recap.save(update_fields=["total_engagements", "updated_at"])
 
+        samples_to_create: list[rmodels.CustomRecapProductSample] = []
         for sample in product_samples or []:
             raw_pid = sample.get("productId") or sample.get("product_id")
             qty = sample.get("quantity")
@@ -2240,21 +2242,26 @@ def submit_checkin_recap(
                     "checkin recap: rejected out-of-scope product %s", product_id
                 )
                 continue
-            rmodels.CustomRecapProductSample.objects.create(
-                custom_recap=recap,
-                created_by=actor,
-                product_id=product_id,
-                quantity=qty_int,
+            samples_to_create.append(
+                rmodels.CustomRecapProductSample(
+                    custom_recap=recap,
+                    created_by=actor,
+                    product_id=product_id,
+                    quantity=qty_int,
+                )
             )
+        if samples_to_create:
+            rmodels.CustomRecapProductSample.objects.bulk_create(samples_to_create)
 
         # Dynamic per-SKU sales capture (zero-migration): persist positive
         # per-product sold counts as standard "Units sold: <Product.name>"
         # CustomFieldValue rows so SKU Scorecard, Program Performance, PDF,
         # and exports attribute 100% of those units automatically.
+        sales_cfv_to_create: list[rmodels.CustomFieldValue] = []
         if product_sales:
             from events.models import Product as EventProduct
 
-            clean_sales: list[tuple[int, int]] = []
+            dedup_sales: dict[int, int] = {}
             for sale in product_sales:
                 if not isinstance(sale, dict):
                     continue
@@ -2273,28 +2280,33 @@ def submit_checkin_recap(
                         product_id,
                     )
                     continue
-                clean_sales.append((product_id, qty_int))
+                dedup_sales[product_id] = qty_int
 
-            if clean_sales:
+            if dedup_sales:
                 prods_by_id = {
                     p.id: p
                     for p in EventProduct.objects.filter(
-                        id__in=[pid for pid, _ in clean_sales]
+                        id__in=list(dedup_sales.keys())
                     ).only("id", "name")
                 }
                 num_type, _ = rmodels.CustomRecapFieldType.objects.get_or_create(
                     name="number", defaults={"created_by": actor}
                 )
-                sales_section = (
-                    rmodels.CustomField.objects.filter(
-                        custom_recap_template_id=template.id,
-                        recap_section__isnull=False,
+                fields_with_section = [
+                    cf
+                    for cf in template_fields_by_id.values()
+                    if getattr(cf, "recap_section_id", None) is not None
+                    and getattr(cf, "recap_section", None) is not None
+                ]
+                fields_with_section.sort(
+                    key=lambda cf: (
+                        getattr(cf.recap_section, "order", 0) or 0,
+                        cf.recap_section.id,
                     )
-                    .select_related("recap_section")
-                    .order_by("recap_section__order", "recap_section__id")
-                    .first()
                 )
-                target_section = getattr(sales_section, "recap_section", None)
+                target_section = (
+                    fields_with_section[0].recap_section if fields_with_section else None
+                )
                 if target_section is None:
                     target_section, _ = rmodels.RecapSection.objects.get_or_create(
                         name="Sales by Product",
@@ -2303,11 +2315,10 @@ def submit_checkin_recap(
                     )
                 existing_cf_by_lower = {
                     (cf.name or "").strip().lower(): cf
-                    for cf in rmodels.CustomField.objects.filter(
-                        custom_recap_template_id=template.id
-                    )
+                    for cf in template_fields_by_id.values()
                 }
-                for product_id, qty_int in clean_sales:
+                sales_cf_ids_to_replace: list[int] = []
+                for product_id, qty_int in dedup_sales.items():
                     prod = prods_by_id.get(product_id)
                     if not prod or not (prod.name or "").strip():
                         continue
@@ -2323,15 +2334,23 @@ def submit_checkin_recap(
                             created_by=actor,
                         )
                         existing_cf_by_lower[field_name.lower()] = cf
-                    rmodels.CustomFieldValue.objects.filter(
-                        custom_recap=recap, custom_field=cf
-                    ).delete()
-                    rmodels.CustomFieldValue.objects.create(
-                        custom_recap=recap,
-                        custom_field=cf,
-                        value=str(qty_int),
-                        created_by=actor,
+                        template_fields_by_id[cf.id] = cf
+                    sales_cf_ids_to_replace.append(cf.id)
+                    sales_cfv_to_create.append(
+                        rmodels.CustomFieldValue(
+                            custom_recap=recap,
+                            custom_field=cf,
+                            value=str(qty_int),
+                            created_by=actor,
+                        )
                     )
+                if sales_cf_ids_to_replace:
+                    rmodels.CustomFieldValue.objects.filter(
+                        custom_recap=recap,
+                        custom_field_id__in=sales_cf_ids_to_replace,
+                    ).delete()
+                if sales_cfv_to_create:
+                    rmodels.CustomFieldValue.objects.bulk_create(sales_cfv_to_create)
 
         existing_blobs = set(
             rmodels.CustomRecapFile.objects.filter(custom_recap=recap).values_list(
@@ -2352,6 +2371,7 @@ def submit_checkin_recap(
         # 20 shots across 4 buckets and the resolver hits the DB every call.
         category_cache: dict[str, object] = {}
         thumb_blobs_to_prewarm: list[str] = []
+        files_to_create: list[rmodels.CustomRecapFile] = []
         for file_input in files or []:
             raw = file_input.get("blobName") or file_input.get("blob_name") or file_input.get("file")
             blob_name = extract_blob_name_from_url(raw)
@@ -2432,15 +2452,17 @@ def submit_checkin_recap(
                 continue
             if content_sha:
                 existing_bucket_shas.add(bucket_sha_key)
-            rmodels.CustomRecapFile.objects.create(
-                name=f"Web check-in photo for {name}",
-                url=blob_name,
-                file_type=default_file_type,
-                file_recap_category=file_recap_category,
-                custom_recap=recap,
-                approved=False,
-                content_sha256=content_sha,
-                created_by=actor,
+            files_to_create.append(
+                rmodels.CustomRecapFile(
+                    name=f"Web check-in photo for {name}",
+                    url=blob_name,
+                    file_type=default_file_type,
+                    file_recap_category=file_recap_category,
+                    custom_recap=recap,
+                    approved=False,
+                    content_sha256=content_sha,
+                    created_by=actor,
+                )
             )
             if heic_conversion.is_heic_blob(blob_name):
                 # After commit, via Cloud Tasks (same path as other recap
@@ -2449,6 +2471,15 @@ def submit_checkin_recap(
                 heic_conversion.schedule_jpg_sibling_blob(blob_name)
             else:
                 thumb_blobs_to_prewarm.append(blob_name)
+
+        if files_to_create:
+            rmodels.CustomRecapFile.objects.bulk_create(files_to_create)
+
+        if cfv_to_create or samples_to_create or sales_cfv_to_create or files_to_create:
+            from recaps.report_cache import bump_tenant_report_cache
+
+            _tid = event.tenant_id
+            transaction.on_commit(lambda: bump_tenant_report_cache(_tid))
 
         if thumb_blobs_to_prewarm:
             from utils.thumb_views import schedule_photo_thumbs
@@ -3383,10 +3414,14 @@ def checkin_store_options(tenant, limit: int = 200) -> list:
         label = _store_display_name(name, addr)
         out.append({"name": label, "address": addr})
 
+    scan_limit = max(1, min(int(limit or 200), 200))
+
     req_rows = (
         Request.objects.filter(tenant=tenant, deleted_at__isnull=True)
         .exclude(address="")
+        .order_by("-id")
         .values("address", "retailer_address", "retailer_name", "retailer__name", "name")
+        [:scan_limit]
     )
     for row in req_rows:
         addr = (row.get("address") or row.get("retailer_address") or "").strip()
@@ -3397,16 +3432,24 @@ def checkin_store_options(tenant, limit: int = 200) -> list:
         )
         _add(name, addr)
 
-    for row in Retailer.objects.filter(tenant=tenant).exclude(address__isnull=True).exclude(address="").values("name", "address"):
-        _add(row.get("name") or "", row.get("address") or "")
+    if len(out) < limit:
+        for row in (
+            Retailer.objects.filter(tenant=tenant)
+            .exclude(address__isnull=True)
+            .exclude(address="")
+            .order_by("-id")
+            .values("name", "address")[:scan_limit]
+        ):
+            _add(row.get("name") or "", row.get("address") or "")
 
-    for row in (
-        Event.objects.filter(tenant=tenant)
-        .exclude(address="")
-        .order_by("-id")
-        .values("name", "address")[: limit * 4]
-    ):
-        _add(row.get("name") or "", row.get("address") or "")
+    if len(out) < limit:
+        for row in (
+            Event.objects.filter(tenant=tenant)
+            .exclude(address="")
+            .order_by("-id")
+            .values("name", "address")[:scan_limit]
+        ):
+            _add(row.get("name") or "", row.get("address") or "")
 
     out.sort(key=lambda x: ((x.get("name") or x.get("address") or "").lower()))
     return out
@@ -3418,6 +3461,7 @@ def suggest_store_matches(tenant, name: str, address: str, limit: int = 8) -> li
     Scores tenant Retailer rows (national chain vs regional store) and
     Account Map / Master Tracker Request venues. Admin confirms one.
     """
+    from django.db.models import Q
     from events.models import Request, Retailer
 
     if tenant is None:
@@ -3427,58 +3471,205 @@ def suggest_store_matches(tenant, name: str, address: str, limit: int = 8) -> li
     addr_n = normalize_place(address)
     addr_core = address_core_key(address)
     name_tokens = set(name_n.split()) if name_n else set()
+    if not name_n and not addr_n:
+        return []
+
+    # Push search filtering into SQL and bound both scans to <=200 lightweight
+    # `.values(...)` dicts instead of hydrating all-time ORM rows into Python.
+    name_search_tokens = [
+        t for t in sorted(name_tokens, key=len, reverse=True) if len(t) >= 2
+    ][:6] or sorted(name_tokens)[:4]
+    addr_search_tokens: list[str] = []
+    if addr_core:
+        core_parts = addr_core.split()
+        if core_parts:
+            addr_search_tokens.append(core_parts[0])
+        alpha_core = [p for p in core_parts[1:] if len(p) >= 3 and not p.isdigit()]
+        if alpha_core:
+            addr_search_tokens.append(max(alpha_core, key=len))
+    for tok in sorted(set(addr_n.split()), key=len, reverse=True):
+        if len(tok) >= 3 and tok not in addr_search_tokens:
+            addr_search_tokens.append(tok)
+        if len(addr_search_tokens) >= 4:
+            break
+
     scored: dict = {}
 
-    def _add(retailer, score: int, reason: str, kind: str) -> None:
-        if retailer is None or score < 35:
+    def _add(
+        retailer_uuid,
+        retailer_name: str,
+        retailer_address: str,
+        is_national: bool,
+        score: int,
+        reason: str,
+        kind: str,
+    ) -> None:
+        if retailer_uuid is None or score < 35:
             return
-        key = str(retailer.uuid)
+        key = str(retailer_uuid)
         prev = scored.get(key)
         if prev and prev["score"] >= score:
             return
         scored[key] = {
             "uuid": key,
-            "name": retailer.name or "",
-            "address": retailer.address or "",
+            "name": retailer_name or "",
+            "address": retailer_address or "",
             "kind": kind,
-            "isNational": bool(retailer.is_national),
+            "isNational": bool(is_national),
             "score": int(score),
             "reason": reason,
         }
 
-    for retailer in Retailer.objects.filter(tenant=tenant):
-        rname = normalize_place(retailer.name or "")
-        raddr = normalize_place(retailer.address or "")
-        if addr_n and raddr and addr_n == raddr:
-            _add(retailer, 95, "Maybe this store — same address", "store")
-            continue
-        if addr_core and addresses_fuzzy_match(address, retailer.address or ""):
-            _add(retailer, 82, "Maybe this store — same street", "store")
-        overlap = name_tokens & set(rname.split()) if rname else set()
-        if len(overlap) >= 2:
-            score = 50 + 10 * min(len(overlap), 4)
-            if retailer.is_national:
-                _add(retailer, min(score, 70), "Maybe the national account", "chain")
-            elif addr_n and raddr and (set(addr_n.split()) & set(raddr.split())):
-                _add(retailer, min(score + 15, 88), "Maybe this regional store", "store")
-            else:
-                _add(retailer, min(score, 65), "Maybe this regional chain", "chain")
-        elif overlap and retailer.is_national:
-            _add(retailer, 48, "Maybe the national account", "chain")
+    retailer_q = Q()
+    for tok in name_search_tokens:
+        retailer_q |= Q(name__icontains=tok)
+    for tok in addr_search_tokens:
+        retailer_q |= Q(address__icontains=tok)
 
-    for row in Request.objects.filter(
-        tenant=tenant, deleted_at__isnull=True, retailer_id__isnull=False
-    ).select_related("retailer"):
-        if row.retailer_id is None:
-            continue
-        req_addr = row.address or row.retailer_address or ""
-        req_name = row.retailer_name or getattr(row.retailer, "name", "") or ""
-        if addr_n and normalize_place(req_addr) == addr_n:
-            _add(row.retailer, 92, "On the Account Map at this address", "store")
-        elif addr_core and addresses_fuzzy_match(address, req_addr):
-            _add(row.retailer, 80, "On the Account Map — same street", "store")
-        elif name_tokens and len(name_tokens & set(normalize_place(req_name).split())) >= 2:
-            _add(row.retailer, 60, "On the Account Map / Master Tracker", "store")
+    if retailer_q:
+        retailer_rows = (
+            Retailer.objects.filter(tenant=tenant)
+            .filter(retailer_q)
+            .order_by("-is_national", "-id")
+            .values("uuid", "name", "address", "is_national")[:200]
+        )
+        for row in retailer_rows:
+            r_uuid = row.get("uuid")
+            r_name_raw = row.get("name") or ""
+            r_addr_raw = row.get("address") or ""
+            r_is_national = bool(row.get("is_national"))
+            rname = normalize_place(r_name_raw)
+            raddr = normalize_place(r_addr_raw)
+            if addr_n and raddr and addr_n == raddr:
+                _add(
+                    r_uuid,
+                    r_name_raw,
+                    r_addr_raw,
+                    r_is_national,
+                    95,
+                    "Maybe this store — same address",
+                    "store",
+                )
+                continue
+            if addr_core and addresses_fuzzy_match(address, r_addr_raw):
+                _add(
+                    r_uuid,
+                    r_name_raw,
+                    r_addr_raw,
+                    r_is_national,
+                    82,
+                    "Maybe this store — same street",
+                    "store",
+                )
+            overlap = name_tokens & set(rname.split()) if rname else set()
+            if len(overlap) >= 2:
+                score = 50 + 10 * min(len(overlap), 4)
+                if r_is_national:
+                    _add(
+                        r_uuid,
+                        r_name_raw,
+                        r_addr_raw,
+                        r_is_national,
+                        min(score, 70),
+                        "Maybe the national account",
+                        "chain",
+                    )
+                elif addr_n and raddr and (set(addr_n.split()) & set(raddr.split())):
+                    _add(
+                        r_uuid,
+                        r_name_raw,
+                        r_addr_raw,
+                        r_is_national,
+                        min(score + 15, 88),
+                        "Maybe this regional store",
+                        "store",
+                    )
+                else:
+                    _add(
+                        r_uuid,
+                        r_name_raw,
+                        r_addr_raw,
+                        r_is_national,
+                        min(score, 65),
+                        "Maybe this regional chain",
+                        "chain",
+                    )
+            elif overlap and r_is_national:
+                _add(
+                    r_uuid,
+                    r_name_raw,
+                    r_addr_raw,
+                    r_is_national,
+                    48,
+                    "Maybe the national account",
+                    "chain",
+                )
+
+    req_q = Q()
+    for tok in addr_search_tokens:
+        req_q |= Q(address__icontains=tok) | Q(retailer_address__icontains=tok)
+    for tok in name_search_tokens:
+        req_q |= Q(retailer_name__icontains=tok) | Q(retailer__name__icontains=tok)
+
+    if req_q:
+        req_rows = (
+            Request.objects.filter(
+                tenant=tenant, deleted_at__isnull=True, retailer_id__isnull=False
+            )
+            .filter(req_q)
+            .order_by("-id")
+            .values(
+                "address",
+                "retailer_address",
+                "retailer_name",
+                "retailer__uuid",
+                "retailer__name",
+                "retailer__address",
+                "retailer__is_national",
+            )[:200]
+        )
+        for row in req_rows:
+            r_uuid = row.get("retailer__uuid")
+            if r_uuid is None:
+                continue
+            r_name_raw = row.get("retailer__name") or ""
+            r_addr_raw = row.get("retailer__address") or ""
+            r_is_national = bool(row.get("retailer__is_national"))
+            req_addr = row.get("address") or row.get("retailer_address") or ""
+            req_name = row.get("retailer_name") or r_name_raw
+            if addr_n and normalize_place(req_addr) == addr_n:
+                _add(
+                    r_uuid,
+                    r_name_raw,
+                    r_addr_raw,
+                    r_is_national,
+                    92,
+                    "On the Account Map at this address",
+                    "store",
+                )
+            elif addr_core and addresses_fuzzy_match(address, req_addr):
+                _add(
+                    r_uuid,
+                    r_name_raw,
+                    r_addr_raw,
+                    r_is_national,
+                    80,
+                    "On the Account Map — same street",
+                    "store",
+                )
+            elif (
+                name_tokens
+                and len(name_tokens & set(normalize_place(req_name).split())) >= 2
+            ):
+                _add(
+                    r_uuid,
+                    r_name_raw,
+                    r_addr_raw,
+                    r_is_national,
+                    60,
+                    "On the Account Map / Master Tracker",
+                    "store",
+                )
 
     return sorted(scored.values(), key=lambda x: -x["score"])[:limit]
 

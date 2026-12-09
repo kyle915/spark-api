@@ -1074,48 +1074,61 @@ def visible_turns(user_id: int, tenant_id: int, conversation=None) -> tuple[uuid
 def list_sessions(
     user_id: int, tenant_id: int, *, limit: int = 15
 ) -> list[dict]:
-    """Recent non-cleared chat threads for this user + brand, newest first."""
+    """Recent non-cleared chat threads for this user + brand, newest first.
+
+    Aggregates the top ``limit`` conversations in SQL via ``GROUP BY`` instead
+    of hydrating all historical ``BrandChatTurn`` rows into Python, then loads
+    titles in one primary-key-indexed lookup of at most ``limit`` rows.
+    """
+    from django.db.models import Count, Max, Min, Q
+
     from .models import BrandChatTurn
 
-    rows = (
-        BrandChatTurn.objects.filter(
-            user_id=user_id, tenant_id=tenant_id, cleared_at__isnull=True
-        )
-        .order_by("created_at", "id")
-        .values_list("conversation", "question", "created_at")
+    capped_limit = max(1, min(int(limit), 30))
+    base = BrandChatTurn.objects.filter(
+        user_id=user_id, tenant_id=tenant_id, cleared_at__isnull=True
     )
-    by_convo: dict[str, dict] = {}
-    for convo, question, created_at in rows:
-        cid = str(convo)
-        entry = by_convo.get(cid)
-        q_clean = " ".join(str(question or "").split())[:72]
-        if entry is None:
-            by_convo[cid] = {
-                "conversation_id": cid,
-                "title": q_clean or "Conversation",
-                "turn_count": 1,
-                "last_at": created_at,
-            }
-        else:
-            entry["turn_count"] += 1
-            if created_at and (entry["last_at"] is None or created_at > entry["last_at"]):
-                entry["last_at"] = created_at
-            if entry["title"] == "Conversation" and q_clean:
-                entry["title"] = q_clean
-    ordered = sorted(
-        by_convo.values(),
-        key=lambda item: item["last_at"].isoformat() if item["last_at"] else "",
-        reverse=True,
-    )[: max(1, min(limit, 30))]
-    return [
-        {
-            "conversation_id": item["conversation_id"],
-            "title": item["title"],
-            "turn_count": item["turn_count"],
-            "last_at": item["last_at"].isoformat() if item["last_at"] else "",
-        }
-        for item in ordered
+    agg_rows = list(
+        base.values("conversation")
+        .annotate(
+            turn_count=Count("id"),
+            last_at=Max("created_at"),
+            first_non_empty_id=Min("id", filter=~Q(question="")),
+        )
+        .order_by("-last_at", "-first_non_empty_id")[:capped_limit]
+    )
+    if not agg_rows:
+        return []
+
+    title_ids = [
+        row["first_non_empty_id"]
+        for row in agg_rows
+        if row.get("first_non_empty_id") is not None
     ]
+    titles_by_convo: dict[str, str] = {}
+    if title_ids:
+        for convo, question in (
+            BrandChatTurn.objects.filter(id__in=title_ids)
+            .order_by()
+            .values_list("conversation", "question")
+        ):
+            q_clean = " ".join(str(question or "").split())[:72]
+            if q_clean:
+                titles_by_convo[str(convo)] = q_clean
+
+    out: list[dict] = []
+    for row in agg_rows:
+        cid = str(row["conversation"])
+        last_at = row.get("last_at")
+        out.append(
+            {
+                "conversation_id": cid,
+                "title": titles_by_convo.get(cid) or "Conversation",
+                "turn_count": int(row.get("turn_count") or 0),
+                "last_at": last_at.isoformat() if last_at else "",
+            }
+        )
+    return out
 
 
 def clear(user_id: int, tenant_id: int, conversation=None) -> int:

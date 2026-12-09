@@ -770,12 +770,12 @@ class TestCloudSchedulerSyncScript(SimpleTestCase):
             self.assertIn(
                 "Cloud Scheduler sync [DRY-RUN] project=spark-479222 location=us-central1 "
                 "base_url=https://spark-api-new-490085168610.us-central1.run.app "
-                "jobs=48 existing=0",
+                "jobs=53 existing=0",
                 out,
             )
-            self.assertIn("Summary [DRY-RUN]: total=48 create=48 update=0", out)
+            self.assertIn("Summary [DRY-RUN]: total=53 create=53 update=0", out)
             create_lines = [ln for ln in out.splitlines() if ln.startswith("[CREATE] ")]
-            self.assertEqual(len(create_lines), 48)
+            self.assertEqual(len(create_lines), 53)
 
             self.assertIn("monthly-client-drafts", out)
             self.assertIn("period=month&dry_run=false", out)
@@ -1096,8 +1096,19 @@ class TestRecapStoreGeocoderContract(SimpleTestCase):
         )
         ai_prompts: list[str] = []
 
-        def fake_gen_json(system, user, *, schema, max_tokens=2000, small=False, timeout=None, models=None):
+        def fake_gen_json(
+            system,
+            user,
+            *,
+            schema,
+            max_tokens=2000,
+            small=False,
+            timeout=None,
+            models=None,
+            service_tier=None,
+        ):
             self.assertFalse(small)
+            self.assertEqual(service_tier, "flex")
             self.assertIn("gpt-5.4", models)
             self.assertNotIn("gpt-5-mini", models)
             self.assertNotIn("gpt-4o-mini", models)

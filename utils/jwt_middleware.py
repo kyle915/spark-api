@@ -76,14 +76,14 @@ def _is_pool_timeout(exc: BaseException) -> bool:
 
 
 def _release_ephemeral_connections() -> None:
-    """Close non-persistent (``CONN_MAX_AGE == 0``) connections right after JWT load.
+    """Close non-persistent (``CONN_MAX_AGE == 0``) connections at request end.
 
-    Under Django's ``ASGIHandler``, ``jwt_middleware`` runs on the per-request
-    ``ThreadSensitiveContext`` thread at the very start of every HTTP request.
-    Without releasing when ``CONN_MAX_AGE == 0``, that connection stays open and
-    idle for the entire async request lifetime (e.g. during GCS fetches or PDF
-    rendering) until ``response.close()`` runs. When ``CONN_MAX_AGE > 0``, this
-    is a no-op so persistent connections remain open for reuse.
+    Called once in the middleware's ``finally:`` block after ``get_response``
+    completes rather than immediately after JWT user lookup, so downstream
+    GraphQL resolvers on the same thread reuse the already-open socket instead
+    of paying a second TCP/TLS/Postgres handshake mid-request. When
+    ``CONN_MAX_AGE > 0`` (or inside an atomic block), this is a no-op so
+    persistent connections remain open for reuse.
     """
     for conn in connections.all(initialized_only=True):
         try:
@@ -115,23 +115,27 @@ def django_jwt_middleware(get_response: Callable):
 
     def logic(request: HttpRequest) -> None:
         if not hasattr(request, USER_OR_ERROR_KEY):
-            try:
-                user_or_error = _get_user_or_error_resilient(request)
-            finally:
-                _release_ephemeral_connections()
+            user_or_error = _get_user_or_error_resilient(request)
             setattr(request, USER_OR_ERROR_KEY, user_or_error)
 
     if asyncio.iscoroutinefunction(get_response):
         async_logic = sync_to_async(logic)
+        async_release = sync_to_async(_release_ephemeral_connections)
 
         async def middleware(request: HttpRequest):
-            await async_logic(request)
-            return await get_response(request)
+            try:
+                await async_logic(request)
+                return await get_response(request)
+            finally:
+                await async_release()
 
     else:
 
         def middleware(request: HttpRequest):  # type: ignore[misc]
-            logic(request)
-            return get_response(request)
+            try:
+                logic(request)
+                return get_response(request)
+            finally:
+                _release_ephemeral_connections()
 
     return middleware

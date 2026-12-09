@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import html as html_lib
 import ipaddress
 import logging
 import secrets
@@ -25,6 +26,7 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+from django.db.models import Case, F, Value, When
 from django.utils import timezone
 
 from pilot.models import WebhookDelivery, WebhookEndpoint
@@ -437,21 +439,27 @@ def _notify_webhook_auto_paused(endpoint: WebhookEndpoint) -> None:
         if not recipients:
             return
 
-        brand = getattr(endpoint.tenant, "name", "Spark")
-        subject = f"[Spark Webhooks] Endpoint auto-paused after {endpoint.consecutive_failures} failures: {endpoint.name}"
-        html = (
-            f"<p><strong>Webhook endpoint paused automatically</strong></p>"
-            f"<p><strong>Brand:</strong> {brand}<br/>"
-            f"<strong>Endpoint:</strong> {endpoint.name}<br/>"
-            f"<strong>URL:</strong> {endpoint.url}<br/>"
-            f"<strong>Consecutive failures:</strong> {endpoint.consecutive_failures}<br/>"
-            f"<strong>Last HTTP status:</strong> {endpoint.last_status_code or 'Network / timeout'}</p>"
-            "<p>Check your receiver logs, fix the destination, and re-enable the endpoint in Spark AI Connector & Webhooks (you can replay failed deliveries directly from the delivery log).</p>"
+        brand = str(getattr(endpoint.tenant, "name", None) or "Spark")
+        safe_subject_name = (
+            str(endpoint.name or "").replace("\r", " ").replace("\n", " ").strip()
+        )
+        subject = (
+            f"[Spark Webhooks] Endpoint auto-paused after "
+            f"{endpoint.consecutive_failures} failures: {safe_subject_name}"
+        )
+        html_body = (
+            "<p><strong>Webhook endpoint paused automatically</strong></p>"
+            f"<p><strong>Brand:</strong> {html_lib.escape(brand)}<br/>"
+            f"<strong>Endpoint:</strong> {html_lib.escape(str(endpoint.name or ''))}<br/>"
+            f"<strong>URL:</strong> {html_lib.escape(str(endpoint.url or ''))}<br/>"
+            f"<strong>Consecutive failures:</strong> {html_lib.escape(str(endpoint.consecutive_failures))}<br/>"
+            f"<strong>Last HTTP status:</strong> {html_lib.escape(str(endpoint.last_status_code or 'Network / timeout'))}</p>"
+            "<p>Check your receiver logs, fix the destination, and re-enable the endpoint in Spark AI Connector &amp; Webhooks (you can replay failed deliveries directly from the delivery log).</p>"
         )
 
         class _WebhookPauseMailer(Mailer):
             def envelope(self) -> Envelope:
-                return Envelope(subject=subject, html=html, to_emails=recipients)
+                return Envelope(subject=subject, html=html_body, to_emails=recipients)
 
         _WebhookPauseMailer().send()
     except Exception:  # noqa: BLE001
@@ -541,31 +549,52 @@ def _deliver_once(
     )
 
     now = timezone.now()
-    endpoint.last_delivery_at = now
-    endpoint.last_status_code = http_status
     auto_paused = False
-    update_fields = [
-        "last_delivery_at",
-        "last_status_code",
-        "consecutive_failures",
-        "updated_at",
-    ]
     if status == WebhookDelivery.STATUS_DELIVERED:
+        WebhookEndpoint.objects.filter(pk=endpoint.pk).update(
+            last_delivery_at=now,
+            last_status_code=http_status,
+            consecutive_failures=0,
+            updated_at=now,
+        )
+        endpoint.last_delivery_at = now
+        endpoint.last_status_code = http_status
         endpoint.consecutive_failures = 0
+        endpoint.updated_at = now
     else:
-        endpoint.consecutive_failures = min(
-            999, int(endpoint.consecutive_failures or 0) + 1
+        # Atomic SQL increment capped at 999 prevents lost updates across
+        # concurrent retry deliveries.
+        WebhookEndpoint.objects.filter(pk=endpoint.pk).update(
+            last_delivery_at=now,
+            last_status_code=http_status,
+            consecutive_failures=Case(
+                When(consecutive_failures__gte=999, then=Value(999)),
+                default=F("consecutive_failures") + 1,
+            ),
+            updated_at=now,
+        )
+        endpoint.refresh_from_db(
+            fields=[
+                "last_delivery_at",
+                "last_status_code",
+                "consecutive_failures",
+                "is_active",
+                "updated_at",
+            ]
         )
         if (
             endpoint.is_active
             and event_type != "webhook.test"
             and endpoint.consecutive_failures >= AUTO_PAUSE_FAILURE_THRESHOLD
         ):
-            endpoint.is_active = False
-            update_fields.append("is_active")
-            auto_paused = True
-
-    endpoint.save(update_fields=update_fields)
+            paused_rows = WebhookEndpoint.objects.filter(
+                pk=endpoint.pk,
+                is_active=True,
+                consecutive_failures__gte=AUTO_PAUSE_FAILURE_THRESHOLD,
+            ).update(is_active=False, updated_at=now)
+            if paused_rows:
+                endpoint.is_active = False
+                auto_paused = True
 
     if auto_paused:
         log_workspace_audit(

@@ -222,35 +222,63 @@ def _goal_progress_to_graphql(progress_items: list[dict]) -> list[types.GoalProg
     ]
 
 
+_UNSET_SCOPE = object()
+
+
 async def _resolve_goals_progress(
-    info, service, filters, start_date: date, end_date: date
+    info,
+    service,
+    filters,
+    start_date: date,
+    end_date: date,
+    *,
+    allowed_tenant_ids: set[int] | None | object = _UNSET_SCOPE,
 ) -> list[types.GoalProgress] | None:
     """
     Resolve goals progress for a target user in the dashboard date range.
 
     By default, the target user is the authenticated user. When an RMM filter
     (rmm_asigned_id) is provided, and the requester has sufficient permissions
-    (client or spark-admin), the target user becomes the filtered RMM so that
-    the \"Goals Progress\" section matches the Event Dashboard RMM filter.
+    (client within the same authorized tenant, or spark-admin), the target user
+    becomes the filtered RMM so that the "Goals Progress" section matches the
+    Event Dashboard RMM filter.
 
-    Returns list[GoalProgress] or None if tenant/year/goal cannot be determined
-    or if the requester is not allowed to view the target user's goals.
+    Enforces ``allowed_tenant_ids`` validation on ``filters.tenant_id`` and
+    rejects foreign tenant IDs and foreign ``rmm_asigned_id`` values for
+    non-staff callers.
     """
+    from .dashboard_scope import DashboardScope
+
     user = info.context.request.user
-    resolved_tenant_id = service._resolve_filter_tenant_id(filters)
-    if resolved_tenant_id is None:
+    if allowed_tenant_ids is _UNSET_SCOPE:
+        try:
+            allowed_tenant_ids = await DashboardScope().accessible_tenant_ids(info)
+        except Exception:  # noqa: BLE001
+            allowed_tenant_ids = set()
+
+    requested_tenant_id = service._resolve_filter_tenant_id(filters)
+    if requested_tenant_id is not None:
+        if allowed_tenant_ids is not None and requested_tenant_id not in allowed_tenant_ids:
+            return None
+        resolved_tenant_id = requested_tenant_id
+    else:
         resolved_tenant_id = await sync_to_async(
             tenant_models.TenantedUser.objects.filter(
                 user=user, is_active=True
             ).values_list("tenant_id", flat=True).first
         )()
+        if (
+            resolved_tenant_id is not None
+            and allowed_tenant_ids is not None
+            and resolved_tenant_id not in allowed_tenant_ids
+        ):
+            resolved_tenant_id = next(iter(sorted(allowed_tenant_ids)), None)
     if resolved_tenant_id is None:
         return None
 
     # Determine which user's goals/current values to show.
     # Default to the authenticated user; allow overriding via RMM filter for
-    # client/spark-admin users so that dashboard filters and goals progress
-    # stay aligned.
+    # authorized same-tenant clients or spark-admins.
     target_user_id = user.id
     rmm_filter_id = getattr(filters, "rmm_asigned_id", None) if filters else None
     if rmm_filter_id is not None:
@@ -260,10 +288,32 @@ async def _resolve_goals_progress(
             filtered_rmm_id = None
 
         if filtered_rmm_id is not None and filtered_rmm_id != user.id:
-            # Only allow clients or spark-admins to view other users' goals.
-            is_spark_admin = await user.role.is_spark_admin if getattr(user, "role", None) else False
+            is_spark_admin = (
+                allowed_tenant_ids is None
+                or bool(getattr(user, "is_staff", False) or getattr(user, "is_superuser", False))
+                or (await user.role.is_spark_admin if getattr(user, "role", None) else False)
+            )
             is_client = await user.role.is_client if getattr(user, "role", None) else False
-            if is_spark_admin or is_client:
+            if is_spark_admin:
+                target_user_id = filtered_rmm_id
+            elif is_client:
+                # Non-staff clients may only inspect goals for an RMM who belongs
+                # to (or is assigned to events in) this authorized tenant.
+                def _rmm_in_tenant() -> bool:
+                    return (
+                        tenant_models.TenantedUser.objects.filter(
+                            tenant_id=resolved_tenant_id,
+                            user_id=filtered_rmm_id,
+                            is_active=True,
+                        ).exists()
+                        or event_models.Event.objects.filter(
+                            tenant_id=resolved_tenant_id,
+                            rmm_asigned_id=filtered_rmm_id,
+                        ).exists()
+                    )
+
+                if not await sync_to_async(_rmm_in_tenant)():
+                    return None
                 target_user_id = filtered_rmm_id
 
     year = getattr(filters, "year", None) if filters else None
@@ -392,8 +442,11 @@ class DashboardQueries:
                 for item in rmms_data
             ] if rmms_data else None
 
-            # Get available quarters (from all events, not tenant-specific)
-            quarters_list = service._get_available_quarters(years_back=2)
+            # Get available quarters derived dynamically from scoped events/recaps
+            quarters_list = await sync_to_async(service._get_available_quarters)(
+                years_back=2,
+                allowed_tenant_ids=allowed_tenant_ids,
+            )
             quarters = [
                 types.QuarterOption(value=q, label=q)
                 for q in quarters_list
@@ -547,7 +600,6 @@ class DashboardQueries:
             want_insights = _want("insights")
             want_global_kpis = _want("globalkpis")
             want_recent = _want("recentevents")
-            want_goals = _want("goals")
             # Heavy consumers / custom-metric fold-in — skip for recentEvents-only.
             need_consumer_agg = want_metrics or want_insights or want_global_kpis
             need_monthly = want_trends or want_insights
@@ -558,7 +610,6 @@ class DashboardQueries:
             performance_insights = _empty_performance_insights()
             recent_events = None
             global_kpis = _empty_global_kpis()
-            goals_progress = None
 
             total_events = 0
             consumers_sampled = 0
@@ -1219,18 +1270,15 @@ class DashboardQueries:
                     by_rmm=global_kpis_by_rmm
                 )
 
-            if want_goals:
-                goals_progress = await _resolve_goals_progress(
-                    info, service, filters, start_date, end_date
-                )
-
+            # Per-user goals_progress is computed outside the shared tenant cache
+            # below so User A's personal goals can never leak to User B.
             return types.EventDashboard(
                 metrics=metrics,
                 global_kpis=global_kpis,
                 monthly_trends=monthly_trends,
                 performance_insights=performance_insights,
                 recent_events=recent_events,
-                goals_progress=goals_progress,
+                goals_progress=None,
             )
 
         # Generate cache key with Event Dashboard filter extraction
@@ -1251,19 +1299,41 @@ class DashboardQueries:
         )
         ttl = service._get_cache_ttl('event_dashboard')
 
-        # Try to get from cache
+        # Try to get shared tenant dashboard payload from cache
         from django.core.cache import cache
-        cached_result = cache.get(cache_key)
-        if cached_result is not None:
-            return cached_result
+        base_result = cache.get(cache_key)
+        if base_result is None:
+            # Cache miss - execute function
+            base_result = await _execute_query()
+            # Cache only the shared tenant-level payload (goals_progress=None)
+            cache.set(cache_key, base_result, ttl)
 
-        # Cache miss - execute function
-        result = await _execute_query()
+        wanted_sections = _normalize_event_dashboard_sections(
+            getattr(filters, "sections", None) if filters else None
+        )
+        want_goals_outer = wanted_sections is None or "goals" in wanted_sections
+        if not want_goals_outer:
+            return base_result
 
-        # Cache the result
-        cache.set(cache_key, result, ttl)
-
-        return result
+        start_date_outer, end_date_outer = service._get_event_dashboard_date_range(
+            filters
+        )
+        user_goals_progress = await _resolve_goals_progress(
+            info,
+            service,
+            filters,
+            start_date_outer,
+            end_date_outer,
+            allowed_tenant_ids=allowed_tenant_ids,
+        )
+        return types.EventDashboard(
+            metrics=base_result.metrics,
+            global_kpis=base_result.global_kpis,
+            monthly_trends=base_result.monthly_trends,
+            performance_insights=base_result.performance_insights,
+            recent_events=base_result.recent_events,
+            goals_progress=user_goals_progress,
+        )
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def recap_dashboard_filter_options(
@@ -1339,8 +1409,11 @@ class DashboardQueries:
                 for item in rmms_data
             ] if rmms_data else None
 
-            # Get available quarters (from all recaps, not tenant-specific)
-            quarters_list = service._get_available_quarters(years_back=2)
+            # Get available quarters derived dynamically from scoped events/recaps
+            quarters_list = await sync_to_async(service._get_available_quarters)(
+                years_back=2,
+                allowed_tenant_ids=allowed_tenant_ids,
+            )
             quarters = [
                 types.QuarterOption(value=q, label=q)
                 for q in quarters_list

@@ -3,25 +3,36 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import List
+from html import escape
+import logging
+from typing import Any, List
+import uuid as uuid_lib
 
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
 import strawberry
 from asgiref.sync import sync_to_async
 
+from ambassadors.payable_mileage import resolve_storage_unit
 from inventory.models import DemoKitCustody, InventoryMovement, StorageStockItem
 from inventory.service import (
     _ambassador_name,
     _carrier_tracking_url,
     build_inventory_workspace,
+    compute_stock_runway,
     record_stock_movement,
     update_demo_kit_custody,
     upsert_demo_kit,
     upsert_storage_stock_item,
 )
+from pilot.models import WorkspaceAuditLog
 from recaps.explain_schema import _scope
 from tenants.models import Tenant
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import StrictIsAuthenticated
+from utils.mailer import Envelope, Mailer, is_placeholder_recipient_email
+
+logger = logging.getLogger(__name__)
 
 
 @strawberry.type
@@ -230,6 +241,206 @@ def _parse_optional_date(raw: str | None) -> date | None:
         return date.fromisoformat(str(raw).strip()[:10])
     except ValueError as exc:
         raise ValueError("Date must be YYYY-MM-DD.") from exc
+
+
+def _lookup_stock_item_for_restock(
+    stock_item_id: str, *, tenant_id: int | None = None
+) -> StorageStockItem | None:
+    raw = str(stock_item_id or "").strip()
+    if not raw:
+        return None
+    qs = StorageStockItem.objects.select_related("tenant", "product")
+    if tenant_id is not None:
+        qs = qs.filter(tenant_id=tenant_id)
+    try:
+        parsed_uuid = uuid_lib.UUID(raw)
+        return qs.filter(uuid=parsed_uuid).first()
+    except (ValueError, AttributeError):
+        pass
+    try:
+        pk = resolve_id_to_int(raw)
+    except Exception:  # noqa: BLE001
+        return None
+    return qs.filter(id=pk).first()
+
+
+def _send_restock_shipment_email(
+    *,
+    item: StorageStockItem,
+    recipient_email: str,
+    cases_requested: int,
+    storage_address: str,
+    runway: dict[str, Any],
+    notes: str,
+    actor=None,
+) -> bool:
+    brand_name = (getattr(item.tenant, "name", None) or "Spark Brand").strip()
+    unit_label = item.unit_type or StorageStockItem.UNIT_CASES
+    upcoming_demos = int(runway.get("upcoming_demos_in_market") or 0)
+    est_cases = runway.get("estimated_cases_needed")
+    est_weeks = runway.get("estimated_weeks_of_supply")
+    runout_date = runway.get("projected_runout_date")
+
+    runway_parts: list[str] = [f"{upcoming_demos} upcoming scheduled demo(s) in {item.market}"]
+    if est_cases:
+        runway_parts.append(f"~{est_cases} cases estimated demand")
+    if est_weeks is not None:
+        runway_parts.append(f"~{est_weeks} weeks of supply on hand")
+    if runout_date:
+        runway_parts.append(f"projected runout {runout_date}")
+    runway_summary = " · ".join(runway_parts)
+
+    actor_email = (getattr(actor, "email", "") or "").strip()
+    actor_name = (
+        f"{getattr(actor, 'first_name', '') or ''} {getattr(actor, 'last_name', '') or ''}".strip()
+        or actor_email
+        or "Brand team"
+    )
+    headers: dict[str, str] = {}
+    if actor_email and "@" in actor_email and not is_placeholder_recipient_email(actor_email):
+        headers["Reply-To"] = actor_email
+
+    subject = (
+        f"[Restock Shipment Request] {brand_name} — "
+        f"{cases_requested} {unit_label} of {item.sku_label} ({item.market})"
+    )
+    qty_detail = f"{cases_requested} {unit_label}"
+    if unit_label == StorageStockItem.UNIT_CASES and item.units_per_case:
+        qty_detail += f" ({item.units_per_case} units/case)"
+
+    rows = [
+        ("Brand", brand_name),
+        ("SKU / Item", item.sku_label),
+        ("Market", item.market),
+        ("Requested shipment", qty_detail),
+        (
+            "Current on-hand",
+            f"{int(item.quantity_on_hand)} {unit_label} (low-stock threshold: {int(item.low_stock_threshold)})",
+        ),
+        ("Upcoming demos & runway", runway_summary),
+        (
+            "Ship-to storage address",
+            storage_address or "Confirm ship-to storage address with Ignite Ops",
+        ),
+        ("Requested by", actor_name),
+    ]
+    rows_html = "".join(
+        f"<tr><td style='padding:6px 14px 6px 0;color:#52524e'><strong>{escape(k)}</strong></td>"
+        f"<td style='padding:6px 0'>{escape(v)}</td></tr>"
+        for k, v in rows
+    )
+    notes_html = (
+        f"<p style='margin-top:14px;padding:12px 14px;background:#f7f7f4;border-radius:8px;white-space:pre-wrap'>"
+        f"<strong>Notes:</strong><br/>{escape(notes)}</p>"
+        if notes
+        else ""
+    )
+    html = (
+        "<div style='font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;color:#14160f;line-height:1.5'>"
+        f"<h2 style='margin:0 0 8px'>Sample restock shipment request · {escape(brand_name)}</h2>"
+        "<p style='margin:0 0 14px;color:#52524e'>Please coordinate a replenishment shipment for upcoming field demos.</p>"
+        f"<table style='border-collapse:collapse;font-size:14px'>{rows_html}</table>"
+        f"{notes_html}"
+        "</div>"
+    )
+
+    class _RestockRequestMailer(Mailer):
+        def envelope(self) -> Envelope:
+            return Envelope(
+                subject=subject,
+                html=html,
+                to_emails=[recipient_email],
+                headers=headers,
+            )
+
+    try:
+        return bool(_RestockRequestMailer().send())
+    except Exception:  # noqa: BLE001 — audit log still records the request
+        logger.warning(
+            "restock shipment email failed stock_item=%s recipient=%s",
+            item.id,
+            recipient_email,
+            exc_info=True,
+        )
+        return False
+
+
+def execute_restock_shipment_request(
+    *,
+    item: StorageStockItem,
+    recipient_email: str,
+    cases_requested: int,
+    notes: str = "",
+    actor=None,
+) -> tuple[bool, str, dict[str, Any], WorkspaceAuditLog]:
+    """Validate, email the warehouse/3PL/distributor, and audit-log a restock request."""
+    clean_email = (recipient_email or "").strip()
+    try:
+        validate_email(clean_email)
+    except ValidationError as exc:
+        raise ValueError("Enter a valid warehouse, 3PL, or distributor email address.") from exc
+    if is_placeholder_recipient_email(clean_email):
+        raise ValueError("Enter a real warehouse, 3PL, or distributor email address.")
+
+    qty = int(cases_requested or 0)
+    if qty <= 0 or qty > 10000:
+        raise ValueError("Enter a positive shipment quantity (1–10,000).")
+
+    clean_notes = (notes or "").strip()[:1000]
+    runway_map = compute_stock_runway(item.tenant, [item])
+    runway = runway_map.get(item.id) or {}
+
+    storage_addr = (item.storage_address or "").strip()
+    if not storage_addr:
+        unit_info = resolve_storage_unit(item.tenant, item.market)
+        if unit_info and unit_info.get("address"):
+            storage_addr = str(unit_info["address"]).strip()
+
+    email_sent = _send_restock_shipment_email(
+        item=item,
+        recipient_email=clean_email,
+        cases_requested=qty,
+        storage_address=storage_addr,
+        runway=runway,
+        notes=clean_notes,
+        actor=actor,
+    )
+
+    audit_row = WorkspaceAuditLog.objects.create(
+        tenant=item.tenant,
+        actor=actor if getattr(actor, "is_authenticated", False) else None,
+        category="inventory_restock",
+        action="restock_requested",
+        target_type="StorageStockItem",
+        target_id=str(item.uuid),
+        summary=(
+            f"Requested {qty} {item.unit_type} of {item.sku_label} "
+            f"({item.market}) from {clean_email}"
+        )[:500],
+        metadata={
+            "stock_item_id": int(item.id),
+            "stock_item_uuid": str(item.uuid),
+            "sku_label": item.sku_label,
+            "market": item.market,
+            "storage_address": storage_addr,
+            "recipient_email": clean_email,
+            "cases_requested": qty,
+            "unit_type": item.unit_type,
+            "quantity_on_hand": int(item.quantity_on_hand),
+            "upcoming_demos_in_market": int(runway.get("upcoming_demos_in_market") or 0),
+            "estimated_cases_needed": float(runway.get("estimated_cases_needed") or 0.0),
+            "estimated_weeks_of_supply": runway.get("estimated_weeks_of_supply"),
+            "projected_runout_date": runway.get("projected_runout_date"),
+            "notes": clean_notes,
+            "email_sent": bool(email_sent),
+        },
+    )
+    msg = (
+        f"Restock request emailed to {clean_email} for {qty} {item.unit_type} of {item.sku_label}."
+        if email_sent
+        else f"Restock request logged for {qty} {item.unit_type} of {item.sku_label} (email delivery deferred)."
+    )
+    return email_sent, msg, runway, audit_row
 
 
 @strawberry.type
@@ -614,3 +825,59 @@ class InventoryMutations:
             )
 
         return await sync_to_async(_run, thread_sensitive=True)()
+
+    @strawberry.mutation(permission_classes=[StrictIsAuthenticated])
+    async def request_restock_shipment(
+        self,
+        info: strawberry.Info,
+        stock_item_id: strawberry.ID,
+        recipient_email: str,
+        cases_requested: int,
+        notes: str = "",
+        tenant_id: strawberry.ID | None = None,
+    ) -> InventoryActionPayload:
+        """1-click restock shipment email to warehouse/3PL/distributor + audit log."""
+        explicit_target: int | None = None
+        if tenant_id is not None:
+            explicit_target, _is_staff = await _scope(info, tenant_id)
+            if explicit_target is None:
+                return InventoryActionPayload(
+                    ok=False, message="Not authorized for this brand."
+                )
+
+        def _load_item() -> StorageStockItem | None:
+            return _lookup_stock_item_for_restock(
+                str(stock_item_id), tenant_id=explicit_target
+            )
+
+        item = await sync_to_async(_load_item, thread_sensitive=True)()
+        if item is None:
+            return InventoryActionPayload(ok=False, message="Stock item not found.")
+
+        if explicit_target is None:
+            scoped_target, _is_staff = await _scope(
+                info, strawberry.ID(str(item.tenant_id))
+            )
+            if scoped_target != item.tenant_id:
+                return InventoryActionPayload(ok=False, message="Stock item not found.")
+
+        actor = getattr(getattr(info.context, "request", None), "user", None)
+
+        def _execute() -> InventoryActionPayload:
+            try:
+                _sent, message, runway, _audit = execute_restock_shipment_request(
+                    item=item,
+                    recipient_email=recipient_email,
+                    cases_requested=cases_requested,
+                    notes=notes,
+                    actor=actor,
+                )
+            except ValueError as exc:
+                return InventoryActionPayload(ok=False, message=str(exc))
+            return InventoryActionPayload(
+                ok=True,
+                message=message,
+                stock_item=_stock_dto(item, runway),
+            )
+
+        return await sync_to_async(_execute, thread_sensitive=True)()

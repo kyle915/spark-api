@@ -97,6 +97,16 @@ class BuyerInquiryItem:
     stores_count: str
     note: str
     created_at: str
+    status: str = "new"
+    status_updated_at: str | None = None
+    status_note: str = ""
+
+
+@strawberry.type
+class BuyerInquiryStatusUpdateResult:
+    ok: bool
+    error: str | None = None
+    inquiry: BuyerInquiryItem | None = None
 
 
 @strawberry.type
@@ -412,6 +422,50 @@ class PitchDeckMutations:
                 return BuyerPitchDeckRevokeResult(ok=False, error=str(exc))
             except Exception as exc:  # noqa: BLE001
                 return BuyerPitchDeckRevokeResult(ok=False, error=str(exc))
+
+        return await sync_to_async(_run, thread_sensitive=True)()
+
+    @strawberry.mutation(permission_classes=[StrictIsAuthenticated])
+    async def update_buyer_inquiry_status(
+        self,
+        info: strawberry.Info,
+        inquiry_uuid: str,
+        status: str,
+        note: str | None = None,
+        tenant_id: strawberry.ID | None = None,
+    ) -> BuyerInquiryStatusUpdateResult:
+        def _run():
+            from brand_insights.pitch_decks import update_buyer_inquiry_status
+
+            try:
+                if tenant_id is not None:
+                    actor = _access_for_info(info, tenant_id=tenant_id)
+                    out = update_buyer_inquiry_status(
+                        actor,
+                        inquiry_uuid=inquiry_uuid,
+                        status=status,
+                        note=note or "",
+                    )
+                else:
+                    req = getattr(info.context, "request", None)
+                    actor = getattr(req, "user", None)
+                    out = update_buyer_inquiry_status(
+                        actor,
+                        inquiry_uuid=inquiry_uuid,
+                        status=status,
+                        note=note or "",
+                        request=req,
+                    )
+                return BuyerInquiryStatusUpdateResult(
+                    ok=True,
+                    inquiry=BuyerInquiryItem(**out),
+                )
+            except PermissionError as exc:
+                return BuyerInquiryStatusUpdateResult(ok=False, error=str(exc))
+            except ValueError as exc:
+                return BuyerInquiryStatusUpdateResult(ok=False, error=str(exc))
+            except Exception as exc:  # noqa: BLE001
+                return BuyerInquiryStatusUpdateResult(ok=False, error=str(exc))
 
         return await sync_to_async(_run, thread_sensitive=True)()
 

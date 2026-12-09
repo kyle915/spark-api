@@ -1081,6 +1081,12 @@ STRIPE_PRICE_ID_SCALE = env("STRIPE_PRICE_ID_SCALE", default="")
 STANDALONE_SUPPRESS_OUTBOUND_EMAIL = env.bool(
     "STANDALONE_SUPPRESS_OUTBOUND_EMAIL", default=DEBUG
 )
+# Inbound forwarded POS CSV email webhook (`/api/public/pos-feed/inbound-email`).
+# In production (`not DEBUG`), the endpoint fails closed with HTTP 503 if unset.
+POS_INBOUND_EMAIL_SECRET = env("POS_INBOUND_EMAIL_SECRET", default="")
+POS_INBOUND_EMAIL_DOMAIN = env(
+    "POS_INBOUND_EMAIL_DOMAIN", default="pos.igniteproductions.co"
+)
 # Rollout allowlist of tenant ids ("17,18"); "all" → every brand; empty →
 # no brand (spark_mcp.conf), so turning MCP_ENABLED on alone exposes nothing.
 MCP_ALLOWED_TENANT_IDS = env.list("MCP_ALLOWED_TENANT_IDS", default=[])

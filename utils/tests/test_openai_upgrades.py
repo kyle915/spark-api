@@ -552,13 +552,14 @@ def test_product_knowledge_hybrid_embeddings_recovers_paraphrases_and_caches():
 
 
 def test_brand_chat_stream_view_sse_frames_and_auth():
+    import asyncio
     from types import SimpleNamespace
 
-    from django.test import RequestFactory
+    from django.test import AsyncRequestFactory
 
     from brand_chat import views as bc_views
 
-    rf = RequestFactory()
+    rf = AsyncRequestFactory()
     # Unauthenticated -> 401
     req_anon = rf.post(
         "/api/brand-chat/stream",
@@ -567,7 +568,7 @@ def test_brand_chat_stream_view_sse_frames_and_auth():
     )
     req_anon.user = SimpleNamespace(is_authenticated=False)
     with patch("brand_chat.views._authenticated_user", return_value=None):
-        resp_401 = bc_views.brand_chat_stream(req_anon)
+        resp_401 = asyncio.run(bc_views.brand_chat_stream(req_anon))
     assert resp_401.status_code == 401
 
     # Authenticated -> SSE status + delta + done, gzip bypassed
@@ -603,15 +604,24 @@ def test_brand_chat_stream_view_sse_frames_and_auth():
             },
         )
 
+    async def _run_stream():
+        resp = await bc_views.brand_chat_stream(req_ok)
+        if getattr(resp, "is_async", False):
+            chunks = [part async for part in resp.streaming_content]
+            body = b"".join(chunks).decode("utf-8")
+        else:
+            body = b"".join(resp.streaming_content).decode("utf-8")
+        return resp, body
+
     with (
         patch("brand_chat.views._authenticated_user", return_value=fake_user),
         patch("brand_chat.service.resolve_tenant", return_value=fake_tenant),
         patch("brand_chat.service.ask_stream", side_effect=fake_ask_stream),
     ):
-        resp_200 = bc_views.brand_chat_stream(req_ok)
-        payload_text = b"".join(resp_200.streaming_content).decode("utf-8")
+        resp_200, payload_text = asyncio.run(_run_stream())
 
     assert resp_200.status_code == 200
+    assert resp_200.is_async is True
     assert resp_200["Content-Type"].startswith("text/event-stream")
     assert resp_200["X-Accel-Buffering"] == "no"
     assert "HTTP_ACCEPT_ENCODING" not in req_ok.META

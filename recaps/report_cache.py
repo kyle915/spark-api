@@ -36,9 +36,10 @@ T = TypeVar("T")
 
 _LOCK = threading.Lock()
 _REPORT_MUTATION_EPOCH = 0
+_TENANT_MUTATION_EPOCH: dict[int, int] = {}
 _SIGNALS_CONNECTED = False
-# Maps (tenant_id, mutation_epoch) -> (expires_at_monotonic, stamp_str)
-_STAMP_MEMO: dict[tuple[int, int], tuple[float, str]] = {}
+# Maps tenant_id -> (expires_at_monotonic, (global_epoch, tenant_epoch), stamp_str)
+_STAMP_MEMO: dict[int, tuple[float, tuple[int, int], str]] = {}
 
 _IGNORED_SIGNAL_MODELS = frozenset(
     {
@@ -60,6 +61,113 @@ _IGNORED_SIGNAL_MODELS = frozenset(
         "CheckinFieldIssue",
         "BrandChatTurn",
         "AmbassadorReadLog",
+    }
+)
+
+# Explicit allowlist of models whose writes can change tenant reports, KPIs,
+# Account Map, SKU Scorecard, Shelf Voice, POS/Finance, or Brand Insights.
+# High-churn / unrelated models (User.last_login, RefreshToken, Session,
+# PushNotification, AuditLogEntry, AbuseAuditEvent, etc.) are completely
+# ignored and never touch report caches or stamp memos.
+_REPORT_RELEVANT_MODELS = frozenset(
+    {
+        # Tenant & goals / snapshots
+        "Tenant",
+        "TenantGoal",
+        "TenantCommentInsight",
+        "TenantInsightSnapshot",
+        "TenantSentimentSnapshot",
+        "TenantWeeklyNarration",
+        "TenantWeeklySummary",
+        "TenantProgramBrief",
+        "TenantFeedbackThemes",
+        "BrandGroup",
+        "BrandGroupAccess",
+        "Goal",
+        # Events, requests, retailers, products, plans
+        "Event",
+        "EventType",
+        "EventStatus",
+        "EventMapPoint",
+        "Request",
+        "RequestType",
+        "RequestStatus",
+        "RequestDetail",
+        "RequestProduct",
+        "RequestCoBrand",
+        "RequestMapPoint",
+        "Retailer",
+        "RetailerAlias",
+        "Product",
+        "ProductType",
+        "ActivationPlan",
+        "AccountListEntry",
+        "FieldMarketingEvent",
+        "State",
+        "Location",
+        # Recaps & custom recaps & readings / tags
+        "Recap",
+        "RecapFile",
+        "ConsumerEngagements",
+        "ProductSamples",
+        "SalesPerformance",
+        "ConsumerFeedback",
+        "AccountFeedback",
+        "CustomRecapTemplate",
+        "CustomRecap",
+        "CustomField",
+        "CustomRecapSalePerformance",
+        "CustomRecapProductSample",
+        "CustomFieldValue",
+        "CustomRecapFile",
+        "RecapQualitySnapshot",
+        "RecapAiReview",
+        "PlanRecapLink",
+        "RecapMetricEdit",
+        "ReceiptReading",
+        "RecapFlag",
+        "RecapFieldMetricMapping",
+        "RecapPhotoScore",
+        "RecapPhotoStaffPick",
+        "ShelfReading",
+        "ShelfReadingCorrection",
+        "RecapPhotoTag",
+        "PhotoTag",
+        "RecapMentionTag",
+        "MentionThemeVocabulary",
+        # Store logistics
+        "StoreLogisticsNote",
+        # Pilot / POS / finance
+        "WorkspaceProfile",
+        "CanonicalVisit",
+        "ProviderAssignment",
+        "ProductAlias",
+        "ProviderSourceInclusionRule",
+        "VisitSubmissionSource",
+        "ProviderAgreement",
+        "SharedCostSource",
+        "BrandCostLine",
+        "CostEvidenceLink",
+        "FinanceException",
+        "RetailerSalesImport",
+        "RetailerSalesRow",
+        "CrewPurchaseAdjustment",
+        "StoreRecommendationAction",
+        "ExecutiveSnapshotConfig",
+        # Brand insights, receipts, billing, BA activity
+        "BrandInsight",
+        "DemoBudgetTarget",
+        "PhotoWallPin",
+        "AttentionDismissal",
+        "ConsumerReceipt",
+        "ReceiptCampaign",
+        "Invoice",
+        "InvoiceLineItem",
+        "AmbassadorEvent",
+        "AmbassadorRating",
+        "Attendance",
+        "SamplingStop",
+        "ClockSession",
     }
 )
 
@@ -220,23 +328,111 @@ def _stamp_memo_ttl_seconds() -> float:
     return REPORT_STAMP_TTL_SECONDS
 
 
+def _cached_rel(obj: Any, attr: str) -> Any:
+    """Return an already-loaded FK object without issuing a DB query."""
+    if obj is None:
+        return None
+    state = getattr(obj, "_state", None)
+    if state is not None:
+        fields_cache = getattr(state, "fields_cache", None)
+        return fields_cache.get(attr) if fields_cache else None
+    return getattr(obj, attr, None)
+
+
+def _resolve_instance_tenant_id(sender: Any, instance: Any) -> int | None:
+    """Best-effort zero-query ``tenant_id`` extraction from a model instance."""
+    if instance is None:
+        return None
+    sender_name = (
+        getattr(sender, "__name__", "")
+        if sender is not None
+        else type(instance).__name__
+    )
+    if sender_name == "Tenant":
+        pk = getattr(instance, "pk", None) or getattr(instance, "id", None)
+        return int(pk) if pk else None
+
+    tid = getattr(instance, "tenant_id", None)
+    if tid:
+        return int(tid)
+
+    tenant = _cached_rel(instance, "tenant")
+    if tenant is not None:
+        pk = getattr(tenant, "pk", None) or getattr(tenant, "id", None)
+        if pk:
+            return int(pk)
+
+    for rel_name in (
+        "custom_recap",
+        "event",
+        "request",
+        "custom_recap_template",
+        "retailer",
+        "product",
+        "invoice",
+        "campaign",
+        "sales_import",
+        "cost_line",
+        "exception",
+    ):
+        parent = _cached_rel(instance, rel_name)
+        if parent is not None:
+            parent_tid = getattr(parent, "tenant_id", None)
+            if parent_tid:
+                return int(parent_tid)
+
+    # 2-hop cached relations (zero DB queries — only inspects loaded fields_cache).
+    recap = _cached_rel(instance, "recap")
+    if recap is not None:
+        ev = _cached_rel(recap, "event")
+        if ev is not None and getattr(ev, "tenant_id", None):
+            return int(ev.tenant_id)
+
+    recap_file = _cached_rel(instance, "custom_recap_file")
+    if recap_file is not None:
+        cr = _cached_rel(recap_file, "custom_recap")
+        if cr is not None and getattr(cr, "tenant_id", None):
+            return int(cr.tenant_id)
+
+    custom_field = _cached_rel(instance, "custom_field")
+    if custom_field is not None:
+        tpl = _cached_rel(custom_field, "custom_recap_template")
+        if tpl is not None and getattr(tpl, "tenant_id", None):
+            return int(tpl.tenant_id)
+
+    return None
+
+
+def _bump_tenant_cache_version(tid: int) -> None:
+    version_key = f"report_cache:version:{tid}"
+    try:
+        current = int(cache.get(version_key, 0) or 0)
+        cache.set(version_key, current + 1, timeout=None)
+    except Exception:  # noqa: BLE001
+        logger.debug("report_cache version bump skipped for tenant=%s", tid)
+
+
 def _on_any_model_mutation(*_args: Any, **kwargs: Any) -> None:
     sender = kwargs.get("sender")
-    if sender is not None and getattr(sender, "__name__", "") in _IGNORED_SIGNAL_MODELS:
-        return
+    if sender is not None:
+        sender_name = getattr(sender, "__name__", "")
+        if (
+            sender_name in _IGNORED_SIGNAL_MODELS
+            or sender_name not in _REPORT_RELEVANT_MODELS
+        ):
+            return
+
+    tid = _resolve_instance_tenant_id(sender, kwargs.get("instance"))
     global _REPORT_MUTATION_EPOCH
-    with _LOCK:
-        _REPORT_MUTATION_EPOCH += 1
-        _STAMP_MEMO.clear()
-    instance = kwargs.get("instance")
-    tid = None
-    if instance is not None:
-        if sender is not None and getattr(sender, "__name__", "") == "Tenant":
-            tid = getattr(instance, "pk", None)
-        else:
-            tid = getattr(instance, "tenant_id", None)
-    if tid:
-        bump_tenant_report_cache(int(tid))
+    if tid is not None:
+        with _LOCK:
+            _TENANT_MUTATION_EPOCH[tid] = _TENANT_MUTATION_EPOCH.get(tid, 0) + 1
+            _STAMP_MEMO.pop(tid, None)
+        _bump_tenant_cache_version(tid)
+    else:
+        with _LOCK:
+            _REPORT_MUTATION_EPOCH += 1
+            _STAMP_MEMO.clear()
 
 
 def _ensure_signals_connected() -> None:
@@ -262,25 +458,23 @@ def bump_tenant_report_cache(tenant_id: int | None) -> None:
     try:
         from utils.sidebar_counts_cache import invalidate_sidebar_counts
 
-        invalidate_sidebar_counts()
+        invalidate_sidebar_counts(tenant_id=tenant_id)
     except Exception:  # noqa: BLE001
         pass
+    global _REPORT_MUTATION_EPOCH
     with _LOCK:
         if tenant_id:
             tid_int = int(tenant_id)
-            for memo_key in [k for k in _STAMP_MEMO if k[0] == tid_int]:
-                _STAMP_MEMO.pop(memo_key, None)
+            _TENANT_MUTATION_EPOCH[tid_int] = (
+                _TENANT_MUTATION_EPOCH.get(tid_int, 0) + 1
+            )
+            _STAMP_MEMO.pop(tid_int, None)
         else:
+            _REPORT_MUTATION_EPOCH += 1
             _STAMP_MEMO.clear()
     if not tenant_id:
         return
-    tid = int(tenant_id)
-    version_key = f"report_cache:version:{tid}"
-    try:
-        current = int(cache.get(version_key, 0) or 0)
-        cache.set(version_key, current + 1, timeout=None)
-    except Exception:  # noqa: BLE001
-        logger.debug("report_cache version bump skipped for tenant=%s", tid)
+    _bump_tenant_cache_version(int(tenant_id))
 
 
 invalidate_tenant_reports = bump_tenant_report_cache
@@ -289,14 +483,13 @@ invalidate_tenant_reports = bump_tenant_report_cache
 def _tenant_db_stamp(tenant_id: int) -> str:
     tid = int(tenant_id)
     ttl = _stamp_memo_ttl_seconds()
-    epoch = _REPORT_MUTATION_EPOCH
-    if ttl > 0:
-        now = time.monotonic()
-        with _LOCK:
-            epoch = _REPORT_MUTATION_EPOCH
-            hit = _STAMP_MEMO.get((tid, epoch))
-            if hit is not None and now < hit[0]:
-                return hit[1]
+    with _LOCK:
+        epoch = (_REPORT_MUTATION_EPOCH, _TENANT_MUTATION_EPOCH.get(tid, 0))
+        if ttl > 0:
+            now = time.monotonic()
+            hit = _STAMP_MEMO.get(tid)
+            if hit is not None and hit[1] == epoch and now < hit[0]:
+                return hit[2]
     try:
         with connection.cursor() as cur:
             cur.execute(_STAMP_SQL, [tid] * _STAMP_PARAM_COUNT)
@@ -307,10 +500,14 @@ def _tenant_db_stamp(tenant_id: int) -> str:
     if ttl > 0:
         now_after = time.monotonic()
         with _LOCK:
-            if _REPORT_MUTATION_EPOCH == epoch:
+            current_epoch = (
+                _REPORT_MUTATION_EPOCH,
+                _TENANT_MUTATION_EPOCH.get(tid, 0),
+            )
+            if current_epoch == epoch:
                 if len(_STAMP_MEMO) >= _STAMP_MEMO_MAX_ENTRIES:
                     _STAMP_MEMO.clear()
-                _STAMP_MEMO[(tid, epoch)] = (now_after + ttl, stamp)
+                _STAMP_MEMO[tid] = (now_after + ttl, epoch, stamp)
     return stamp
 
 
@@ -324,14 +521,20 @@ def build_tenant_report_cache_key(
     dash_version = cache.get(f"dashboard:version:recap_dashboard:{tid}", 0)
     sig_version = cache.get(f"report_cache:version:{tid}", 0)
     stamp = _tenant_db_stamp(tid)
+    payload_dict: dict[str, Any] = {
+        "dv": dash_version,
+        "sv": sig_version,
+        "s": stamp,
+        "p": params,
+    }
+    if stamp == "nostamp":
+        # Fallback only when DB stamp SQL is unavailable (e.g., SQLite tests):
+        # scoped to this tenant's epoch + global fallback epoch, never shared
+        # across unrelated tenants.
+        payload_dict["te"] = _TENANT_MUTATION_EPOCH.get(tid, 0)
+        payload_dict["ge"] = _REPORT_MUTATION_EPOCH
     payload = json.dumps(
-        {
-            "dv": dash_version,
-            "sv": sig_version,
-            "me": _REPORT_MUTATION_EPOCH,
-            "s": stamp,
-            "p": params,
-        },
+        payload_dict,
         sort_keys=True,
         default=str,
     )

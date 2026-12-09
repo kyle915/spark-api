@@ -1300,7 +1300,13 @@ def ask_ai(batch: list[tuple[int, list[str]]]) -> dict[int, dict] | None:
     )
     try:
         out = generate_json(
-            _AI_SYSTEM, user, schema=_AI_SCHEMA, max_tokens=2000, small=True, timeout=45
+            _AI_SYSTEM,
+            user,
+            schema=_AI_SCHEMA,
+            max_tokens=2000,
+            small=True,
+            timeout=45,
+            service_tier="flex",
         )
     except AiUnavailable:
         return None

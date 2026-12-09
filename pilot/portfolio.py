@@ -14,7 +14,7 @@ from decimal import Decimal
 import logging
 from typing import Any
 
-from django.db.models import Sum
+from django.db.models import Count, Q, Sum
 from django.utils import timezone
 
 from brand_insights.models import DemoBudgetTarget
@@ -23,15 +23,35 @@ from events.models import Event
 from pilot.models import BrandCostLine, RetailerSalesImport, WorkspaceMembership
 from pilot.permissions import is_ignite_staff_user
 from recaps.models import CustomRecap, Recap
+from recaps.report_cache import cached_tenant_report
 from recaps.tenant_overview import (
     _inclusive_dates_to_window,
     _tenant_event_recap_counts_window,
     _tenant_kpi_totals_window,
     conversion_window_totals,
 )
-from tenants.models import BrandGroupAccess, Tenant, TenantedUser
+from tenants.models import BrandGroupAccess, Role, Tenant, TenantedUser
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_user_role_slug(user) -> str:
+    role = getattr(user, "role", None)
+    slug = (getattr(role, "slug", None) or "").strip().lower()
+    if slug:
+        return slug
+    pk = getattr(user, "pk", None)
+    if pk is not None:
+        from django.contrib.auth import get_user_model
+
+        slug = (
+            get_user_model()
+            .objects.filter(pk=pk)
+            .values_list("role__slug", flat=True)
+            .first()
+            or ""
+        ).strip().lower()
+    return slug
 
 
 def accessible_portfolio_tenants(
@@ -40,7 +60,16 @@ def accessible_portfolio_tenants(
     requested_tenant_ids: list[int] | None = None,
     limit: int = 30,
 ) -> tuple[list[Tenant], bool]:
-    """Return ``(tenants, is_staff)`` accessible for executive portfolio rollups."""
+    """Return ``(tenants, is_staff)`` accessible for executive portfolio rollups.
+
+    Only Ignite staff (``is_staff`` / ``is_superuser`` / ``spark-admin``) and
+    brand-side ``client`` users without any active ``PROVIDER_ROLES`` agency
+    membership may access multi-brand portfolio rollups. Ambassadors and
+    external agency/provider users are explicitly rejected across every step.
+    """
+    if not user or not getattr(user, "is_authenticated", False):
+        return [], False
+
     is_staff = is_ignite_staff_user(user)
     base_qs = Tenant.active().order_by("name")
 
@@ -50,31 +79,59 @@ def accessible_portfolio_tenants(
             qs = qs.filter(id__in=requested_tenant_ids)
         return list(qs[:limit]), True
 
-    allowed_ids: set[int] = set()
+    # Explicitly reject ambassadors and any non-client user.
+    role_slug = _resolve_user_role_slug(user)
+    if role_slug == Role.AMBASSADOR_SLUG or role_slug != Role.CLIENT_SLUG:
+        return [], False
 
-    # 1. Active brand-side WorkspaceMemberships (never PROVIDER_ROLES)
-    for tid in WorkspaceMembership.objects.filter(
-        user=user,
-        status=WorkspaceMembership.STATUS_ACTIVE,
-        workspace_role__in=WorkspaceMembership.BRAND_ROLES,
-    ).values_list("tenant_id", flat=True):
-        if tid:
-            allowed_ids.add(int(tid))
+    # Explicitly reject external agency / provider users across both
+    # WorkspaceMembership and TenantedUser paths.
+    provider_memberships_qs = WorkspaceMembership.objects.filter(user=user).filter(
+        Q(workspace_role__in=WorkspaceMembership.PROVIDER_ROLES)
+        | Q(provider__isnull=False)
+    )
+    if provider_memberships_qs.filter(
+        status=WorkspaceMembership.STATUS_ACTIVE
+    ).exists():
+        return [], False
 
-    # 2. Active TenantedUser memberships unless explicitly revoked in WorkspaceMembership
-    revoked_ids = set(
-        WorkspaceMembership.objects.filter(
+    provider_tenant_ids = {
+        int(tid)
+        for tid in provider_memberships_qs.values_list("tenant_id", flat=True)
+        if tid
+    }
+    revoked_ids = {
+        int(tid)
+        for tid in WorkspaceMembership.objects.filter(
             user=user,
             status=WorkspaceMembership.STATUS_REVOKED,
         ).values_list("tenant_id", flat=True)
-    )
-    for tid in TenantedUser.objects.filter(
-        user=user, is_active=True
+        if tid
+    }
+    excluded_ids = provider_tenant_ids | revoked_ids
+
+    allowed_ids: set[int] = set()
+
+    # 1. Active brand-side WorkspaceMemberships (never PROVIDER_ROLES / agency)
+    for tid in WorkspaceMembership.objects.filter(
+        user=user,
+        status=WorkspaceMembership.STATUS_ACTIVE,
+        provider__isnull=True,
+        workspace_role__in=WorkspaceMembership.BRAND_ROLES,
     ).values_list("tenant_id", flat=True):
-        if tid and int(tid) not in revoked_ids:
+        if tid and int(tid) not in provider_tenant_ids:
             allowed_ids.add(int(tid))
 
-    # 3. Explicit BrandGroupAccess sibling brands
+    # 2. Active TenantedUser memberships for client users only (never revoked or provider-scoped)
+    for tid in TenantedUser.objects.filter(
+        user=user,
+        is_active=True,
+        user__role__slug=Role.CLIENT_SLUG,
+    ).values_list("tenant_id", flat=True):
+        if tid and int(tid) not in excluded_ids:
+            allowed_ids.add(int(tid))
+
+    # 3. Explicit BrandGroupAccess sibling brands (never revoked or provider-scoped)
     group_ids = list(
         BrandGroupAccess.objects.filter(user=user).values_list(
             "brand_group_id", flat=True
@@ -84,7 +141,8 @@ def accessible_portfolio_tenants(
         for tid in Tenant.active().filter(
             brand_group_id__in=group_ids
         ).values_list("id", flat=True):
-            allowed_ids.add(int(tid))
+            if tid and int(tid) not in excluded_ids:
+                allowed_ids.add(int(tid))
 
     if requested_tenant_ids:
         allowed_ids &= set(int(x) for x in requested_tenant_ids)
@@ -93,6 +151,151 @@ def accessible_portfolio_tenants(
         return [], False
 
     return list(base_qs.filter(id__in=allowed_ids)[:limit]), False
+
+
+def _bulk_budget_targets(tenant_ids: list[int], month_start: date) -> dict[int, Decimal]:
+    if not tenant_ids:
+        return {}
+    qs = DemoBudgetTarget.objects.filter(
+        tenant_id__in=tenant_ids,
+        month=month_start,
+        scope_type=DemoBudgetTarget.SCOPE_WORKSPACE,
+    ).order_by("tenant_id", "-updated_at", "-id")
+    if not hasattr(qs, "values_list"):
+        return {}
+    out: dict[int, Decimal] = {}
+    for tid, target_amount in qs.values_list("tenant_id", "target_amount"):
+        tid_int = int(tid)
+        if tid_int not in out and target_amount is not None:
+            out[tid_int] = Decimal(target_amount)
+    return out
+
+
+def _bulk_spend_by_tenant(
+    tenant_ids: list[int], eff_start: date, eff_end: date
+) -> dict[int, Decimal]:
+    if not tenant_ids:
+        return {}
+    qs = BrandCostLine.objects.filter(
+        tenant_id__in=tenant_ids,
+        canonical_visit__visit_date__gte=eff_start,
+        canonical_visit__visit_date__lte=eff_end,
+        amount__isnull=False,
+    )
+    if not hasattr(qs, "values"):
+        return {}
+    return {
+        int(row["tenant_id"]): Decimal(row["total"] or 0)
+        for row in qs.values("tenant_id").annotate(total=Sum("amount"))
+        if row.get("tenant_id") is not None
+    }
+
+
+def _bulk_upcoming_shifts(
+    tenant_ids: list[int], today: date, upcoming_end: date
+) -> dict[int, int]:
+    if not tenant_ids:
+        return {}
+    qs = Event.objects.filter(
+        active_event_q(""),
+        tenant_id__in=tenant_ids,
+        date__date__gte=today,
+        date__date__lte=upcoming_end,
+    )
+    if not hasattr(qs, "values"):
+        return {}
+    return {
+        int(row["tenant_id"]): int(row["cnt"] or 0)
+        for row in qs.values("tenant_id").annotate(cnt=Count("id"))
+        if row.get("tenant_id") is not None
+    }
+
+
+def _bulk_pending_recaps(tenant_ids: list[int]) -> dict[int, int]:
+    if not tenant_ids:
+        return {}
+    out: dict[int, int] = {}
+    legacy_qs = Recap.objects.filter(
+        event__tenant_id__in=tenant_ids,
+        approved=False,
+        archived_at__isnull=True,
+    )
+    if hasattr(legacy_qs, "values"):
+        for row in legacy_qs.values("event__tenant_id").annotate(cnt=Count("id")):
+            tid = row.get("event__tenant_id")
+            if tid is not None:
+                out[int(tid)] = out.get(int(tid), 0) + int(row["cnt"] or 0)
+
+    custom_qs = CustomRecap.objects.filter(
+        tenant_id__in=tenant_ids,
+        approved=False,
+        archived_at__isnull=True,
+    )
+    if hasattr(custom_qs, "values"):
+        for row in custom_qs.values("tenant_id").annotate(cnt=Count("id")):
+            tid = row.get("tenant_id")
+            if tid is not None:
+                out[int(tid)] = out.get(int(tid), 0) + int(row["cnt"] or 0)
+    return out
+
+
+def _bulk_pos_active_imports(tenant_ids: list[int]) -> dict[int, int]:
+    if not tenant_ids:
+        return {}
+    qs = RetailerSalesImport.objects.filter(
+        tenant_id__in=tenant_ids,
+        is_active_version=True,
+    )
+    if not hasattr(qs, "values"):
+        return {}
+    return {
+        int(row["tenant_id"]): int(row["cnt"] or 0)
+        for row in qs.values("tenant_id").annotate(cnt=Count("id"))
+        if row.get("tenant_id") is not None
+    }
+
+
+def _portfolio_tenant_rollup(
+    tid: int,
+    eff_start: date,
+    eff_end: date,
+    window: tuple | None,
+) -> dict[str, int]:
+    """Compute (and cache via ``cached_tenant_report``) per-tenant KPIs for one window."""
+    cache_params = {
+        "start": eff_start.isoformat(),
+        "end": eff_end.isoformat(),
+    }
+
+    def _compute() -> dict[str, int]:
+        kpis = _tenant_kpi_totals_window(tid, window)
+        counts = _tenant_event_recap_counts_window(tid, window)
+        conv = conversion_window_totals(tid, eff_start, eff_end)
+        if isinstance(counts, tuple) and len(counts) >= 2:
+            recaps_approved = int(counts[1] or 0)
+        elif isinstance(counts, dict):
+            recaps_approved = int(counts.get("recaps_approved", 0) or 0)
+        else:
+            recaps_approved = 0
+        conv_dict = conv if isinstance(conv, dict) else {}
+        return {
+            "recaps_approved": recaps_approved,
+            "consumers_sampled": int(kpis.consumers_reached or 0),
+            "units_sold": int(kpis.products_sold or 0),
+            "conv_base": int(
+                conv_dict.get("base") or conv_dict.get("consumers_sampled") or 0
+            ),
+            "conv_sold": int(
+                conv_dict.get("sold") or conv_dict.get("units_sold") or 0
+            ),
+        }
+
+    return cached_tenant_report(
+        "portfolio_tenant_rollup",
+        tid,
+        cache_params,
+        _compute,
+    )
 
 
 def build_multi_brand_portfolio(
@@ -116,6 +319,13 @@ def build_multi_brand_portfolio(
     month_start = date(eff_end.year, eff_end.month, 1)
     upcoming_end = today + timedelta(days=30)
 
+    tenant_ids = [int(t.id) for t in tenants]
+    budgets_by_tenant = _bulk_budget_targets(tenant_ids, month_start)
+    spend_by_tenant = _bulk_spend_by_tenant(tenant_ids, eff_start, eff_end)
+    upcoming_by_tenant = _bulk_upcoming_shifts(tenant_ids, today, upcoming_end)
+    pending_by_tenant = _bulk_pending_recaps(tenant_ids)
+    pos_by_tenant = _bulk_pos_active_imports(tenant_ids)
+
     brand_rows: list[dict[str, Any]] = []
     tot_recaps = 0
     tot_sampled = 0
@@ -130,69 +340,31 @@ def build_multi_brand_portfolio(
     for tenant in tenants:
         tid = int(tenant.id)
         try:
-            kpis = _tenant_kpi_totals_window(tid, window)
-            counts = _tenant_event_recap_counts_window(tid, window)
-            conv = conversion_window_totals(tid, eff_start, eff_end)
+            rollup = _portfolio_tenant_rollup(tid, eff_start, eff_end, window)
         except Exception:  # noqa: BLE001
             logger.warning("portfolio KPI lookup skipped tenant=%s", tid, exc_info=True)
             continue
 
-        if isinstance(counts, tuple) and len(counts) >= 2:
-            recaps_approved = int(counts[1] or 0)
-        elif isinstance(counts, dict):
-            recaps_approved = int(counts.get("recaps_approved", 0) or 0)
-        else:
-            recaps_approved = 0
-        sampled = int(kpis.consumers_reached or 0)
-        sold = int(kpis.products_sold or 0)
-        conv_dict = conv if isinstance(conv, dict) else {}
-        c_sampled = int(conv_dict.get("base") or conv_dict.get("consumers_sampled") or 0)
-        c_sold = int(conv_dict.get("sold") or conv_dict.get("units_sold") or 0)
+        recaps_approved = int(rollup.get("recaps_approved", 0) or 0)
+        sampled = int(rollup.get("consumers_sampled", 0) or 0)
+        sold = int(rollup.get("units_sold", 0) or 0)
+        c_sampled = int(rollup.get("conv_base", 0) or 0)
+        c_sold = int(rollup.get("conv_sold", 0) or 0)
         conv_pct = (
             round((c_sold / float(c_sampled)) * 100.0, 1) if c_sampled > 0 else None
         )
 
-        # Monthly workspace budget target + period spend (fail-open across plan tiers)
-        budget_row = (
-            DemoBudgetTarget.objects.filter(
-                tenant_id=tid,
-                month=month_start,
-                scope_type=DemoBudgetTarget.SCOPE_WORKSPACE,
-            )
-            .order_by("-updated_at")
-            .first()
-        )
-        budget_amt = Decimal(budget_row.target_amount) if budget_row else Decimal("0.00")
-        spend_agg = BrandCostLine.objects.filter(
-            tenant_id=tid,
-            canonical_visit__visit_date__gte=eff_start,
-            canonical_visit__visit_date__lte=eff_end,
-            amount__isnull=False,
-        ).aggregate(total=Sum("amount"))["total"]
-        spend_amt = Decimal(spend_agg or 0)
+        budget_amt = budgets_by_tenant.get(tid, Decimal("0.00"))
+        spend_amt = spend_by_tenant.get(tid, Decimal("0.00"))
         pacing_pct = (
             round(float(spend_amt / budget_amt) * 100.0, 1)
             if budget_amt > 0
             else None
         )
 
-        upcoming_shifts = Event.objects.filter(
-            active_event_q(),
-            tenant_id=tid,
-            date__date__gte=today,
-            date__date__lte=upcoming_end,
-        ).count()
-        pending_recaps = (
-            Recap.objects.filter(
-                event__tenant_id=tid, approved=False, archived_at__isnull=True
-            ).count()
-            + CustomRecap.objects.filter(
-                tenant_id=tid, approved=False, archived_at__isnull=True
-            ).count()
-        )
-        pos_active_imports = RetailerSalesImport.objects.filter(
-            tenant_id=tid, is_active_version=True
-        ).count()
+        upcoming_shifts = upcoming_by_tenant.get(tid, 0)
+        pending_recaps = pending_by_tenant.get(tid, 0)
+        pos_active_imports = pos_by_tenant.get(tid, 0)
 
         # For Ignite staff browsing all brands, skip totally dormant zero-activity brands
         # unless specifically requested.

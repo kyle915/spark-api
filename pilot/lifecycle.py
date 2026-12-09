@@ -14,7 +14,7 @@ the house Resend ``Mailer`` (never raw SMTP).
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 import html as _html
 import logging
 from typing import Any
@@ -23,6 +23,8 @@ from django.db.models import Count
 from django.utils import timezone
 
 logger = logging.getLogger(__name__)
+
+LIFECYCLE_AUDIT_CATEGORY = "pilot_lifecycle"
 
 STALL_48H_HOURS = 48.0
 STALL_7D_HOURS = 168.0
@@ -90,16 +92,81 @@ def _tenant_has_brand_kit(tenant) -> bool:
     return False
 
 
-def _try_acquire_throttle(category: str, tenant_id: int, bucket: str) -> bool:
-    """Return True if this reminder has not been emitted recently."""
-    try:
-        from django.core.cache import cache
+def _throttle_audit_action(category: str, bucket: str) -> str:
+    return f"reminder_{category}_{bucket}"[:64]
 
-        ttl = _THROTTLE_TTL_SECONDS.get(bucket, 86400)
-        key = f"pilot:lifecycle:v1:{category}:{tenant_id}:{bucket}"
-        return bool(cache.add(key, 1, timeout=ttl))
-    except Exception:  # noqa: BLE001 — fail-open when cache is unavailable
+
+def _try_acquire_throttle(
+    category: str,
+    tenant_id: int,
+    bucket: str,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Return True if this reminder has not been emitted recently.
+
+    Uses DB-backed dedupe via ``WorkspaceAuditLog`` (surviving Cloud Run
+    scale-to-zero restarts and multi-instance deployments, matching
+    ``billing.email_service``), with a fast Django cache layer and fail-open
+    fallback to cache if DB is unavailable in unit tests.
+    """
+    from django.core.cache import cache
+
+    ttl = int(_THROTTLE_TTL_SECONDS.get(bucket, 86400))
+    key = f"pilot:lifecycle:v1:{category}:{int(tenant_id)}:{bucket}"
+
+    try:
+        if cache.get(key):
+            return False
+    except Exception:  # noqa: BLE001
+        pass
+
+    ts = now or timezone.now()
+    cutoff = ts - timedelta(seconds=ttl)
+    action = _throttle_audit_action(category, bucket)
+
+    try:
+        from pilot.models import WorkspaceAuditLog
+
+        already_emitted = WorkspaceAuditLog.objects.filter(
+            tenant_id=int(tenant_id),
+            category=LIFECYCLE_AUDIT_CATEGORY,
+            action=action,
+            target_type="Tenant",
+            target_id=str(int(tenant_id)),
+            created_at__gte=cutoff,
+        ).exists()
+        if already_emitted:
+            try:
+                cache.set(key, 1, timeout=ttl)
+            except Exception:  # noqa: BLE001
+                pass
+            return False
+
+        WorkspaceAuditLog.objects.create(
+            tenant_id=int(tenant_id),
+            category=LIFECYCLE_AUDIT_CATEGORY,
+            action=action,
+            target_type="Tenant",
+            target_id=str(int(tenant_id)),
+            summary=f"Pilot lifecycle reminder ({category}/{bucket}) for tenant #{int(tenant_id)}"[:500],
+            metadata={
+                "category": category,
+                "bucket": bucket,
+                "tenant_id": int(tenant_id),
+                "ttl_seconds": ttl,
+            },
+        )
+        try:
+            cache.set(key, 1, timeout=ttl)
+        except Exception:  # noqa: BLE001
+            pass
         return True
+    except Exception:  # noqa: BLE001 — fail open to cache fallback
+        try:
+            return bool(cache.add(key, 1, timeout=ttl))
+        except Exception:  # noqa: BLE001
+            return True
 
 
 def _emit_brand_push(
@@ -311,7 +378,9 @@ def check_pilot_and_onboarding_lifecycle(
 
     if not dry_run:
         for item in stalled_onboarding:
-            if not _try_acquire_throttle("onboarding", item["tenant_id"], item["bucket"]):
+            if not _try_acquire_throttle(
+                "onboarding", item["tenant_id"], item["bucket"], now=ts
+            ):
                 reminders_throttled += 1
                 continue
             label = "7 days" if item["bucket"] == "stalled_7d" else "48 hours"
@@ -333,7 +402,9 @@ def check_pilot_and_onboarding_lifecycle(
             reminders_emitted += 1
 
         for item in expiring_pilots:
-            if not _try_acquire_throttle("pilot_expiry", item["tenant_id"], item["bucket"]):
+            if not _try_acquire_throttle(
+                "pilot_expiry", item["tenant_id"], item["bucket"], now=ts
+            ):
                 reminders_throttled += 1
                 continue
             _emit_brand_push(
@@ -354,7 +425,9 @@ def check_pilot_and_onboarding_lifecycle(
             reminders_emitted += 1
 
         for item in failed_payments:
-            if not _try_acquire_throttle("payment_failed", item["tenant_id"], "payment_failed"):
+            if not _try_acquire_throttle(
+                "payment_failed", item["tenant_id"], "payment_failed", now=ts
+            ):
                 reminders_throttled += 1
                 continue
             _emit_brand_push(

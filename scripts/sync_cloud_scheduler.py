@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Idempotently sync Spark's 48 scheduled cron jobs to Google Cloud Scheduler.
+"""Idempotently sync Spark's 53 scheduled cron jobs to Google Cloud Scheduler.
 
-Targets the 47 unique `/internal/cron/*` endpoints across all 48 scheduled
-GitHub Actions workflows (`weekly-client-summaries` and `monthly-client-drafts`
-share `/internal/cron/generate-weekly-client-summaries` with different schedules
-and query params; `daily-retail-rollup` consolidates its 19:00, 20:00, and 21:00
-UTC triggers into `0 19,20,21 * * *`).
+Targets 50 unique `/internal/cron/*` endpoints across all scheduled automations
+(`weekly-client-summaries` and `monthly-client-drafts` share
+`/internal/cron/generate-weekly-client-summaries`; `sales-assist`,
+`sales-assist-renewals-due`, and `sales-assist-renewals-quarterly` share
+`/internal/cron/sales-assist` with distinct query params; `daily-retail-rollup`
+consolidates its 19:00, 20:00, and 21:00 UTC triggers into `0 19,20,21 * * *`;
+plus the Cloud Scheduler-native `check-pilot-lifecycle`,
+`generate-faq-proposals`, and `send-overdue-invoice-reminders` crons).
 
 Defaults to `--dry-run` (safe offline/unauthenticated preview). Pass `--apply`
 with `INTERNAL_CRON_SECRET` (or `--secret-name`) to create/update live Cloud
@@ -149,6 +152,15 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
         workflow_file="check-cron-health.yml",
     ),
     CronJobSpec(
+        job_id="check-pilot-lifecycle",
+        slug="check-pilot-lifecycle",
+        schedule="15 15 * * *",
+        query_params=(("dry_run", "false"),),
+        attempt_deadline_s=300,
+        description="Daily stalled onboarding, expiring pilot, and failed payment lifecycle monitor",
+        workflow_file="",
+    ),
+    CronJobSpec(
         job_id="client-weekly-digest",
         slug="send-client-weekly-digest",
         schedule="30 14 * * 1",
@@ -271,6 +283,15 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
         attempt_deadline_s=300,
         description="Daily retail rollup email gated to 12:00-13:59 Pacific",
         workflow_file="daily-retail-rollup.yml",
+    ),
+    CronJobSpec(
+        job_id="generate-faq-proposals",
+        slug="generate-faq-proposals",
+        schedule="30 14 * * 1",
+        query_params=(("dry_run", "false"),),
+        attempt_deadline_s=540,
+        description="Weekly Monday BA product-question FAQ proposal generator",
+        workflow_file="",
     ),
     CronJobSpec(
         job_id="geocode-account-map",
@@ -420,9 +441,9 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
         job_id="refresh-product-knowledge",
         slug="refresh-product-knowledge",
         schedule="0 9 * * 1",
-        query_params=(("action", "list"),),
+        query_params=(("action", "refresh_all"), ("limit", "5")),
         attempt_deadline_s=600,
-        description="Weekly Monday BA product knowledge refresh",
+        description="Weekly Monday BA product knowledge refresh (bounded batch)",
         workflow_file="refresh-product-knowledge.yml",
     ),
     CronJobSpec(
@@ -431,7 +452,25 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
         schedule="17 15-23/2 * * 1-5",
         query_params=(("action", "prospects"), ("apply", "true")),
         attempt_deadline_s=900,
-        description="Weekday Close CRM sales-assist prospect & renewal draft sweep",
+        description="Weekday Close CRM sales-assist prospect draft sweep",
+        workflow_file="sales-assist.yml",
+    ),
+    CronJobSpec(
+        job_id="sales-assist-renewals-due",
+        slug="sales-assist",
+        schedule="17 15-23/2 * * 1-5",
+        query_params=(("action", "renewals"), ("mode", "due"), ("apply", "true")),
+        attempt_deadline_s=900,
+        description="Weekday Close CRM sales-assist due-soon renewal draft sweep",
+        workflow_file="sales-assist.yml",
+    ),
+    CronJobSpec(
+        job_id="sales-assist-renewals-quarterly",
+        slug="sales-assist",
+        schedule="37 15 3 1,4,7,10 *",
+        query_params=(("action", "renewals"), ("mode", "quarterly"), ("apply", "true")),
+        attempt_deadline_s=900,
+        description="Quarterly Close CRM sales-assist client results renewal draft sweep",
         workflow_file="sales-assist.yml",
     ),
     CronJobSpec(
@@ -455,6 +494,15 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
         attempt_deadline_s=900,
         description="Hourly approved recap photo scorer",
         workflow_file="score-recap-photos.yml",
+    ),
+    CronJobSpec(
+        job_id="send-overdue-invoice-reminders",
+        slug="send-overdue-invoice-reminders",
+        schedule="0 15 * * 1-5",
+        query_params=(("dry_run", "false"),),
+        attempt_deadline_s=300,
+        description="Weekday morning overdue invoice AR reminder sweep",
+        workflow_file="",
     ),
     CronJobSpec(
         job_id="send-scheduled-client-reports",
