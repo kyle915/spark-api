@@ -80,6 +80,9 @@ urlpatterns = [
     # Authenticated Ask Spark SSE streaming endpoint (same JWT auth + tenant
     # isolation as /api/v615204/graphql/clients). See brand_chat/views.py.
     path("api/brand-chat/", include("brand_chat.urls")),
+    # Authenticated Brand Kit Nano Banana Studio endpoints (1-click SKU studio
+    # packshots & Ideal Tasting Table Setup reference card). Zero DB migrations.
+    path("api/brand-kit/studio/", include("tenants.brand_kit_studio_urls")),
     # Authenticated read-only BI CSV feeds (/api/exports/v1/<dataset>.csv)
     path("api/exports/v1/", include("recaps.bi_export_urls")),
     # Public, token-authenticated endpoints (no JWT). These power the

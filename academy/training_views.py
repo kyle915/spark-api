@@ -122,6 +122,7 @@ def _resource_payload(res) -> dict:
 def _brand_kit_payload(tenant) -> dict:
     from events.models import Product
     from tenants.brand_kit import _format_msrp, effective_target_msrp
+    from tenants.brand_kit_studio import extract_ideal_setup_from_tenant
     from tenants.models import normalize_shopper_faqs
     from utils.gcs import extract_blob_name_from_url, public_url
 
@@ -144,11 +145,15 @@ def _brand_kit_payload(tenant) -> dict:
             }
         )
 
+    ideal_setup_url, ideal_setup_note = extract_ideal_setup_from_tenant(tenant)
+
     return {
         "talkingPoints": (getattr(tenant, "ba_product_notes", "") or "").strip(),
         "targetMsrp": _format_msrp(effective_target_msrp(tenant)),
         "shopperFaqs": normalize_shopper_faqs(getattr(tenant, "shopper_faqs", None)),
         "activeSkus": skus,
+        "idealSetupImageUrl": ideal_setup_url,
+        "idealSetupNote": ideal_setup_note,
     }
 
 

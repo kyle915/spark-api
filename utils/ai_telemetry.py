@@ -67,6 +67,9 @@ _MODEL_PRICING_PER_M: dict[str, tuple[float, float, float]] = {
     "text-embedding-3-large": (0.13, 0.13, 0.0),
     "gpt-4o-transcribe": (2.50, 2.50, 10.00),
     "gpt-4o-mini-tts": (0.60, 0.60, 12.00),
+    "gemini-nano-banana-2.1": (0.50, 0.50, 30.00),
+    "gemini-3.1-flash-lite-image": (0.30, 0.30, 20.00),
+    "gemini-3-pro-image": (2.00, 2.00, 120.00),
 }
 _DEFAULT_PRICING = (1.00, 0.10, 4.00)
 
@@ -282,15 +285,19 @@ def record_ai_usage(
     latency_ms: int = 0,
     tenant_id: int | None = None,
     tenant_name: str | None = None,
+    cost_override_usd: float | None = None,
 ) -> float:
-    """Record one successful OpenAI call in the rolling hourly cache bucket."""
-    usd = estimate_cost_usd(
-        model,
-        input_tokens=input_tokens,
-        cached_tokens=cached_tokens,
-        output_tokens=output_tokens,
-        service_tier=service_tier,
-    )
+    """Record one successful AI call in the rolling hourly cache bucket."""
+    if cost_override_usd is not None:
+        usd = round(max(0.0, float(cost_override_usd)), 6)
+    else:
+        usd = estimate_cost_usd(
+            model,
+            input_tokens=input_tokens,
+            cached_tokens=cached_tokens,
+            output_tokens=output_tokens,
+            service_tier=service_tier,
+        )
     feature = (_CTX_FEATURE.get() or kind or "unknown").strip()[:64]
     tid = tenant_id if tenant_id is not None else _CTX_TENANT_ID.get()
     tname = (tenant_name or _CTX_TENANT_NAME.get() or "").strip()

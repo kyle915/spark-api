@@ -797,6 +797,17 @@ OPENAI_STORE_GEOCODE_MODEL = env("OPENAI_STORE_GEOCODE_MODEL", default="")
 # this id is not available on the account.
 OPENAI_TRANSCRIBE_MODEL = env("OPENAI_TRANSCRIBE_MODEL", default="gpt-4o-transcribe")
 
+# Gemini Interactions API (Nano Banana) for live in-app Brand Kit visual tools
+# (1-click SKU Studio Packshots & Ideal Tasting Table Setup reference cards).
+# Defaults to "" so the app boots cleanly when unset; shares the daily AI
+# spend cap in utils/ai_telemetry.py.
+GEMINI_API_KEY = env("GEMINI_API_KEY", default="")
+GEMINI_IMAGE_MODEL = env("GEMINI_IMAGE_MODEL", default="gemini-nano-banana-2.1")
+GEMINI_API_BASE_URL = env(
+    "GEMINI_API_BASE_URL",
+    default="https://generativelanguage.googleapis.com/v1",
+)
+
 # Receipt reading + fraud flags (recaps/receipt_reader.py, recaps/receipt_flags.py).
 # The reader runs from the "Read recap receipts" cron; this caps model calls
 # per UTC day across all tenants. RECEIPT_READER_USE_SMALL_MODEL reads with

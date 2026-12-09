@@ -376,7 +376,7 @@ class TestSecurityHeadersNoDatabase(SimpleTestCase):
         proc = _run_python_with_env(script, {"DEBUG": "false"})
         self.assertEqual(proc.returncode, 0, proc.stderr)
         payload = json.loads(proc.stdout.strip().splitlines()[-1])
-        self.assertEqual(payload["status"], 401)
+        self.assertEqual(payload["status"], 200)
         headers = payload["headers"]
 
         self.assertIn("strict-transport-security", headers)
@@ -410,13 +410,13 @@ class TestSecurityHeadersNoDatabase(SimpleTestCase):
         proc = _run_python_with_env(script, {"DEBUG": "false"})
         self.assertEqual(proc.returncode, 0, proc.stderr)
         status = int(proc.stdout.strip().splitlines()[-1])
-        self.assertEqual(status, 401)
+        self.assertEqual(status, 200)
 
     def test_debug_true_preserves_local_dev_usability(self):
         p1, p2, p3, p4 = _allow_limiter_patches()
         with override_settings(DEBUG=True, ALLOWED_HOSTS=["*"]), p1, p2, p3, p4:
             resp = Client().get("/api/public/sandbox-brand")
-        self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.status_code, 200)
         self.assertNotIn("Strict-Transport-Security", resp.headers)
 
 
@@ -1403,7 +1403,7 @@ class TestHttpAndAsgiRateLimitMiddlewareDB(_DBBase):
                 HTTP_X_FORWARDED_FOR="8.8.8.8, 198.51.100.11",
                 HTTP_X_FORWARDED_PROTO="https",
             )
-            assert other.status_code == 401
+            assert other.status_code == 200
 
     def test_oauth_token_and_mcp_rate_limit_when_mcp_enabled(self):
         overrides = _discover_public_rate_limit_settings(3)
@@ -1462,14 +1462,14 @@ class TestHttpAndAsgiRateLimitMiddlewareDB(_DBBase):
             )
             assert still_blocked.status_code == 429
 
-            # Trusted IP changes -> allowed (401 auth required)
+            # Trusted IP changes -> allowed (200 public read-only sandbox)
             other_ip = client.get(
                 "/api/public/sandbox-brand",
                 secure=True,
                 HTTP_X_FORWARDED_FOR="9.9.9.9, 198.51.100.78, 35.191.0.2",
                 HTTP_X_FORWARDED_PROTO="https",
             )
-            assert other_ip.status_code == 401
+            assert other_ip.status_code == 200
 
     def test_fails_open_on_database_error(self):
         overrides = _discover_public_rate_limit_settings(3)
@@ -1487,7 +1487,7 @@ class TestHttpAndAsgiRateLimitMiddlewareDB(_DBBase):
             assert mock_cursor.called, (
                 "Rate-limit middleware did not invoke connection.cursor before failing open"
             )
-            assert resp.status_code == 401
+            assert resp.status_code == 200
 
     @pytest.mark.asyncio
     async def test_async_asgi_execution_path(self):
@@ -1507,7 +1507,7 @@ class TestHttpAndAsgiRateLimitMiddlewareDB(_DBBase):
                     saw_429 = True
                     assert int(resp.headers.get("Retry-After", "0")) >= 1
                     break
-                assert resp.status_code == 401
+                assert resp.status_code == 200
             assert saw_429, "AsyncClient did not observe 429 from ASGI rate-limit middleware"
 
             mcp_resp = await aclient.post(

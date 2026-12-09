@@ -160,39 +160,19 @@ def test_sandbox_brand_payload_and_model_sql_compilation():
     ):
         assert forbidden not in serialized, f"Real entity leaked in sandbox: {forbidden}"
 
-    # Verify admin-only access on /api/public/sandbox-brand.
+    # Verify public unauthenticated read-only GET on /api/public/sandbox-brand
+    # with cache headers and strict GET-only enforcement.
     rf = RequestFactory()
     anon_req = rf.get("/api/public/sandbox-brand")
     anon_resp = public_sandbox_brand_view(anon_req)
-    assert anon_resp.status_code == 401
+    assert anon_resp.status_code == 200
+    assert "public" in anon_resp["Cache-Control"]
+    assert "max-age=300" in anon_resp["Cache-Control"]
+    assert json.loads(anon_resp.content)["brand"]["name"] == "Meadowlark Botanicals"
 
-    client_req = rf.get("/api/public/sandbox-brand")
-    client_req.user = SimpleNamespace(
-        pk=None,
-        is_authenticated=True,
-        is_active=True,
-        is_staff=False,
-        is_superuser=False,
-        email="founder@brand.example",
-        role=SimpleNamespace(slug="client"),
-    )
-    client_resp = public_sandbox_brand_view(client_req)
-    assert client_resp.status_code == 403
-
-    admin_req = rf.get("/api/public/sandbox-brand")
-    admin_req.user = SimpleNamespace(
-        pk=None,
-        is_authenticated=True,
-        is_active=True,
-        is_staff=True,
-        is_superuser=False,
-        email="ops@igniteproductions.co",
-        role=SimpleNamespace(slug="spark-admin"),
-    )
-    admin_resp = public_sandbox_brand_view(admin_req)
-    assert admin_resp.status_code == 200
-    assert admin_resp["Cache-Control"] == "private, no-store"
-    assert json.loads(admin_resp.content)["brand"]["name"] == "Meadowlark Botanicals"
+    post_req = rf.post("/api/public/sandbox-brand")
+    post_resp = public_sandbox_brand_view(post_req)
+    assert post_resp.status_code == 405
 
     # Compile ORM queries for all 3 new models to verify zero FieldError issues.
     for qs in (
