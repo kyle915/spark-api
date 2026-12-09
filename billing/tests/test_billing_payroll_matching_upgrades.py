@@ -1032,6 +1032,7 @@ def test_compute_smart_ba_matches_ranks_rated_high_photo_ba_above_unrated_peer()
             "staffing.matching._photo_quality_by_ambassador",
             return_value={1: (94.0, 10)},
         ),
+        patch("documents.readiness.compute_ba_shift_readiness", return_value={}),
     ):
         matches = compute_smart_ba_matches(
             tenant_id=1,

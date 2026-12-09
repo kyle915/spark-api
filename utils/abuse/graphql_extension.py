@@ -455,7 +455,8 @@ class GuardrailsExtension(SchemaExtension):
                 if isinstance(node, IntValueNode):
                     try:
                         if int(node.value) > field_cap:
-                            node.value = str(field_cap)
+                            # graphql-core 3.3+ AST nodes are frozen dataclasses.
+                            object.__setattr__(node, "value", str(field_cap))
                     except ValueError:
                         pass
                 elif isinstance(node, VariableNode):
@@ -471,7 +472,11 @@ class GuardrailsExtension(SchemaExtension):
                         ):
                             try:
                                 if int(var_def.default_value.value) > field_cap:
-                                    var_def.default_value.value = str(field_cap)
+                                    object.__setattr__(
+                                        var_def.default_value,
+                                        "value",
+                                        str(field_cap),
+                                    )
                             except ValueError:
                                 pass
 

@@ -399,11 +399,11 @@ jobs:
             -H "Content-Type: application/json" \
             -d '{"query":"{ serverInfo { revision databaseOk } }"}')
           echo "$RESPONSE"
-          if ! echo "$RESPONSE" | grep -q '"databaseOk": true'; then
+          if ! echo "$RESPONSE" | grep -Eq '"databaseOk":[[:space:]]*true'; then
             echo "::error::serverInfo.databaseOk is false — DB unreachable on the new revision."
             exit 1
           fi
-          if ! echo "$RESPONSE" | grep -q "\"revision\": \"$LIVE\""; then
+          if ! echo "$RESPONSE" | grep -Eq "\"revision\":[[:space:]]*\"$LIVE\""; then
             echo "::error::serverInfo.revision does not match live revision $LIVE."
             exit 1
           fi

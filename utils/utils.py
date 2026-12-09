@@ -43,7 +43,7 @@ class BlockIntrospectionForAnonymous(SchemaExtension):
         "AcceptAmbassadorInvitation",
     ]
 
-    def on_request_start(self):
+    def on_operation(self):
         ctx = self.execution_context.context
         request = ctx.get("request") if isinstance(ctx, dict) else getattr(ctx, "request", None)
         user = getattr(request, "user", None)
@@ -57,6 +57,7 @@ class BlockIntrospectionForAnonymous(SchemaExtension):
             if _has_introspection_field(raw_query):
                 raise GraphQLError(
                     "Introspection is disabled for unauthenticated users.")
+        yield
 
 
 class ROLE_ID:

@@ -506,6 +506,7 @@ def test_compute_smart_ba_matches_batches_conflict_lookup_once():
             "staffing.matching.find_ba_shift_conflicts",
             return_value={1: conflict_for_ba1},
         ) as mock_conflicts,
+        patch("documents.readiness.compute_ba_shift_readiness", return_value={}),
     ):
         rows = compute_smart_ba_matches(tenant_id=1, event_id=55, limit=10)
 
@@ -1031,6 +1032,7 @@ def test_ops_visibility_live_board_payroll_and_attendance_surface_geofence_misma
             "academy.readiness.certified_ambassador_ids_for_tenant",
             return_value=(set(), set(), False),
         ),
+        patch("documents.readiness.compute_ba_shift_readiness", return_value={}),
     ):
         board = asyncio.run(
             LiveBoardQueries().live_shift_board(info, date="2026-10-20")
