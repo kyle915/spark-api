@@ -74,6 +74,8 @@ IDEAL_SETUP_RESOURCE_LABEL = "Ideal Tasting Table Setup"
 SKU_PREV_INSIGHT_KIND = "studio_sku_prev"
 PITCH_COVER_INSIGHT_KIND = "studio_pitch_cover"
 PITCH_COVER_SOURCE_HASH = "active"
+SHELF_CONCEPT_INSIGHT_KIND = "studio_shelf_concept"
+SHELF_CONCEPT_SOURCE_HASH = "active"
 DEFAULT_IMAGE_MODEL = "gpt-image-2.6-sunburst"
 DEFAULT_IMAGE_FALLBACK_MODEL = "gpt-image-2.6-flare"
 _LEGACY_IMAGE_FALLBACK_MODELS = ("gpt-image-1.5", "gpt-image-1")
@@ -83,9 +85,11 @@ STUDIO_PER_TENANT_HOURLY_LIMIT = 20
 ESTIMATED_PACKSHOT_COST_USD = 0.08
 ESTIMATED_SETUP_COST_USD = 0.06
 ESTIMATED_PITCH_COVER_COST_USD = 0.08
+ESTIMATED_SHELF_CONCEPT_COST_USD = 0.08
 PACKSHOT_CANVAS_PX = 640
 IDEAL_SETUP_SIZE = (1024, 768)
 PITCH_COVER_SIZE = (1600, 900)
+SHELF_CONCEPT_SIZE = (1600, 900)
 
 ALLOWED_IMAGE_MIMES = frozenset(
     {"image/jpeg", "image/jpg", "image/png", "image/webp"}
@@ -404,6 +408,58 @@ def upsert_pitch_cover_asset(
         tenant=tenant,
         kind=PITCH_COVER_INSIGHT_KIND,
         source_hash=PITCH_COVER_SOURCE_HASH,
+        defaults={"payload": payload},
+    )
+    return payload
+
+
+def extract_shelf_concept_from_tenant(tenant: Tenant) -> tuple[str | None, str, str]:
+    """Return ``(image_url, note, retail_format)`` for the tenant's Retailer Shelf Concept."""
+    try:
+        row = TenantCommentInsight.objects.filter(
+            tenant_id=tenant.id,
+            kind=SHELF_CONCEPT_INSIGHT_KIND,
+            source_hash=SHELF_CONCEPT_SOURCE_HASH,
+        ).first()
+        if row and isinstance(row.payload, dict):
+            url = str(row.payload.get("imageUrl") or "").strip()
+            if not url:
+                blob = str(row.payload.get("blobName") or "").strip()
+                if blob:
+                    url = public_url(blob, durable=True) or ""
+            if url:
+                return (
+                    url,
+                    str(row.payload.get("note") or "").strip(),
+                    str(row.payload.get("retailFormat") or "").strip(),
+                )
+    except Exception:  # noqa: BLE001
+        logger.debug("brand_kit_studio shelf concept lookup skipped", exc_info=True)
+    return None, "", ""
+
+
+def upsert_shelf_concept_asset(
+    tenant: Tenant,
+    *,
+    image_url: str,
+    blob_name: str,
+    note: str,
+    retail_format: str = "",
+) -> dict[str, Any]:
+    """Persist the active 16:9 Retailer Endcap / Cold-Box Concept (zero migrations)."""
+    clean_note = " ".join((note or "").split())[:180]
+    clean_format = " ".join((retail_format or "").split())[:140]
+    payload = {
+        "imageUrl": image_url.strip(),
+        "blobName": blob_name.strip(),
+        "note": clean_note,
+        "retailFormat": clean_format,
+        "updatedAt": int(time.time()),
+    }
+    TenantCommentInsight.objects.update_or_create(
+        tenant=tenant,
+        kind=SHELF_CONCEPT_INSIGHT_KIND,
+        source_hash=SHELF_CONCEPT_SOURCE_HASH,
         defaults={"payload": payload},
     )
     return payload
@@ -1029,6 +1085,131 @@ def generate_pitch_cover_banner(
     }
 
 
+def generate_retail_shelf_concept(
+    *,
+    tenant: Tenant,
+    retail_format: str = "",
+    target_retailer: str = "",
+    concept_notes: str = "",
+) -> dict[str, Any]:
+    """Generate a 16:9 Retailer Endcap / Cold-Box shelf placement concept mockup."""
+    _check_tenant_studio_rate_limit(tenant.id)
+
+    products = list(
+        Product.objects.filter(tenant_id=tenant.id, is_archived=False)
+        .select_related("product_type")
+        .order_by("product_type__name", "name", "id")[:12]
+    )
+    sku_names = [p.name.strip() for p in products if (p.name or "").strip()]
+
+    ref_images: list[tuple[str, bytes, str]] = []
+    for idx, p in enumerate(products):
+        if len(ref_images) >= 4:
+            break
+        blob = getattr(p.image, "name", None) if p.image else None
+        if not blob:
+            continue
+        try:
+            clean_blob = extract_blob_name_from_url(blob)
+            raw = download_blob_bytes(clean_blob) if clean_blob else None
+            if not raw:
+                continue
+            prep_bytes, prep_mime, prep_ext = _prepare_reference_image(
+                raw, max_side=768
+            )
+            ref_images.append((f"sku_{idx + 1}.{prep_ext}", prep_bytes, prep_mime))
+        except Exception:  # noqa: BLE001
+            continue
+
+    from tenants.brand_kit import _format_msrp, effective_target_msrp
+
+    msrp = _format_msrp(effective_target_msrp(tenant))
+    clean_format = " ".join((retail_format or "").split())[:140]
+    clean_retailer = " ".join((target_retailer or "").split())[:80]
+    custom_notes = " ".join((concept_notes or "").split())[:300]
+
+    prompt_lines = [
+        f"Photorealistic 16:9 widescreen retail merchandising concept photograph showing how CPG brand '{tenant.name}' looks stocked in-store for a buyer line-review presentation.",
+        "Shot straight-on at eye level with clean commercial grocery lighting, realistic reflections, crisp front-facing rows (brand block of 3–4 facings per SKU), and natural depth down the aisle.",
+    ]
+    if clean_format:
+        prompt_lines.append(f"Retail fixture & placement format: {clean_format}.")
+    else:
+        prompt_lines.append(
+            "Retail fixture & placement format: natural grocer chilled grab-and-go cold box at eye level with crisp LED cooler lighting."
+        )
+    if clean_retailer:
+        prompt_lines.append(
+            f"Match the architectural fixture vibe, shelving materials, and ambient lighting typical of stores like {clean_retailer}, WITHOUT printing any third-party retailer name or trademarked store logo."
+        )
+    if sku_names:
+        prompt_lines.append(
+            f"Featured SKUs in the brand block: {', '.join(sku_names[:6])}."
+        )
+    if ref_images:
+        prompt_lines.append(
+            "Use the attached SKU product reference photos verbatim so every bottle/can label, logo, colorway, and silhouette matches the exact real brand packaging with zero misspelled text."
+        )
+    if msrp:
+        prompt_lines.append(
+            f"Include a subtle, realistic white shelf-rail price tag displaying ${msrp} directly under the brand block."
+        )
+    if custom_notes:
+        prompt_lines.append(f"Additional merchandising direction: {custom_notes}.")
+    prompt_lines.append(
+        "No people blocking the display, no overlaid graphic banners, no watermarks, no third-party retailer logos — pure documentary retail merchandising photography."
+    )
+
+    generated_raw, model_used = call_openai_image_studio(
+        prompt=" ".join(prompt_lines),
+        reference_images=ref_images,
+        size="1536x1024",
+        quality="high",
+        output_format="jpeg",
+        background="opaque",
+        input_fidelity="high" if ref_images else None,
+        feature="brand_kit_shelf_concept",
+        tenant=tenant,
+        estimated_cost_usd=ESTIMATED_SHELF_CONCEPT_COST_USD,
+    )
+
+    clean_jpg = _normalize_pitch_cover_jpeg(generated_raw)
+    ts = int(time.time())
+    blob_name = f"brand-kit/shelf-concept/{tenant.id}/shelf_concept_{ts}.jpg"
+    upload_bytes(
+        blob_name,
+        clean_jpg,
+        content_type="image/jpeg",
+        cache_control=IMAGE_CACHE_CONTROL,
+    )
+
+    image_url = public_url(blob_name, durable=True) or ""
+    note_parts = [p for p in (clean_retailer, custom_notes or clean_format) if p]
+    note_text = (
+        " · ".join(note_parts)[:160]
+        if note_parts
+        else f"16:9 retail shelf placement concept for {tenant.name}."
+    )
+    upsert_shelf_concept_asset(
+        tenant,
+        image_url=image_url,
+        blob_name=blob_name,
+        note=note_text,
+        retail_format=clean_format,
+    )
+
+    return {
+        "ok": True,
+        "blobName": blob_name,
+        "imageUrl": image_url,
+        "note": note_text,
+        "retailFormat": clean_format,
+        "model": model_used,
+        "skuCountReferenced": len(ref_images),
+        "estimatedCostUsd": ESTIMATED_SHELF_CONCEPT_COST_USD,
+    }
+
+
 def generate_ideal_tasting_setup(
     *,
     tenant: Tenant,
@@ -1177,6 +1358,9 @@ def brand_kit_studio_status_view(request: HttpRequest) -> JsonResponse:
     available, reason = _check_studio_availability()
     ideal_url, ideal_note = extract_ideal_setup_from_tenant(tenant)
     pitch_cover_url, pitch_cover_note = extract_pitch_cover_from_tenant(tenant)
+    shelf_concept_url, shelf_concept_note, shelf_concept_format = (
+        extract_shelf_concept_from_tenant(tenant)
+    )
     resp = JsonResponse(
         {
             "ok": True,
@@ -1188,6 +1372,9 @@ def brand_kit_studio_status_view(request: HttpRequest) -> JsonResponse:
             "idealSetupNote": ideal_note,
             "pitchCoverImageUrl": pitch_cover_url,
             "pitchCoverNote": pitch_cover_note,
+            "shelfConceptImageUrl": shelf_concept_url,
+            "shelfConceptNote": shelf_concept_note,
+            "shelfConceptFormat": shelf_concept_format,
             "reason": reason,
         }
     )
@@ -1370,6 +1557,43 @@ def brand_kit_studio_ideal_setup_view(request: HttpRequest) -> JsonResponse:
             tenant=tenant,
             setup_notes=str(body.get("setupNotes") or ""),
             table_style=str(body.get("tableStyle") or ""),
+        )
+    except StudioGenerationError as exc:
+        return _error_response(exc)
+
+    resp = JsonResponse(result)
+    resp["Cache-Control"] = "private, no-store"
+    return resp
+
+
+@csrf_exempt
+@require_POST
+def brand_kit_studio_shelf_concept_view(request: HttpRequest) -> JsonResponse:
+    """POST `/api/brand-kit/studio/shelf-concept` — 16:9 Retailer Shelf / Endcap Concept."""
+    user = _authenticated_user(request)
+    if user is None:
+        return JsonResponse(
+            {
+                "ok": False,
+                "error": "authentication_required",
+                "message": "Sign in required.",
+            },
+            status=401,
+        )
+    try:
+        body = json.loads((request.body or b"{}").decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+
+    try:
+        tenant = _resolve_tenant_for_user(user, body.get("tenantId"))
+        result = generate_retail_shelf_concept(
+            tenant=tenant,
+            retail_format=str(body.get("retailFormat") or ""),
+            target_retailer=str(body.get("targetRetailer") or ""),
+            concept_notes=str(body.get("conceptNotes") or ""),
         )
     except StudioGenerationError as exc:
         return _error_response(exc)

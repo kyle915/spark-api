@@ -706,3 +706,126 @@ class TestBrandKitStudioEndpoints:
             assert any(
                 r["key"] == "gpt-image-2.6-sunburst" for r in tel["byModel"]
             )
+
+    @override_settings(
+        OPENAI_API_KEY="sk-test-openai-key",
+        OPENAI_IMAGE_MODEL="gpt-image-2.6-sunburst",
+        OPENAI_IMAGE_FALLBACK_MODEL="gpt-image-2.6-flare",
+    )
+    def test_shelf_concept_generation_persists_and_surfaces_in_status(self):
+        from tenants.brand_kit_studio import (
+            SHELF_CONCEPT_SIZE,
+            extract_shelf_concept_from_tenant,
+        )
+
+        # Unauthenticated -> 401
+        anon = Client()
+        assert (
+            anon.post(
+                "/api/brand-kit/studio/shelf-concept",
+                data=json.dumps({"tenantId": str(self.tenant_a.id)}),
+                content_type="application/json",
+            ).status_code
+            == 401
+        )
+
+        self.product_a.image.name = f"products/studio/{self.tenant_a.id}/sku.png"
+        self.product_a.save(update_fields=["image"])
+
+        c = Client()
+        c.force_login(self.client_user)
+
+        # Cross-tenant user blocked -> 403
+        assert (
+            c.post(
+                "/api/brand-kit/studio/shelf-concept",
+                data=json.dumps({"tenantId": str(self.tenant_b.id)}),
+                content_type="application/json",
+            ).status_code
+            == 403
+        )
+
+        fake_concept = _make_sample_image_bytes(
+            fmt="JPEG", size=(1536, 1024), bg_color=(24, 58, 42)
+        )
+        fake_payload = {
+            "data": [{"b64_json": base64.b64encode(fake_concept).decode("ascii")}],
+            "usage": {"input_tokens": 1100, "output_tokens": 1400},
+        }
+        uploaded_blobs: dict[str, bytes] = {}
+
+        def _capture_upload(blob_name: str, data: bytes, **_kw):
+            uploaded_blobs[blob_name] = data
+
+        with (
+            mock.patch(
+                "tenants.brand_kit_studio.download_blob_bytes",
+                return_value=_make_sample_image_bytes(
+                    fmt="PNG",
+                    size=(300, 300),
+                    bg_color=(255, 255, 255, 0),
+                    fg_color=(220, 40, 40, 255),
+                ),
+            ),
+            mock.patch(
+                "tenants.brand_kit_studio.httpx.Client.post",
+                return_value=_fake_httpx_response(200, fake_payload),
+            ) as mock_post,
+            mock.patch(
+                "tenants.brand_kit_studio.upload_bytes",
+                side_effect=_capture_upload,
+            ),
+            mock.patch(
+                "tenants.brand_kit_studio.public_url",
+                side_effect=lambda b, **_kw: f"https://storage.googleapis.com/spark/{b}",
+            ),
+            mock.patch("tenants.brand_kit_studio.record_ai_usage") as mock_tel,
+            mock.patch(
+                "tenants.brand_kit_studio.is_daily_spend_cap_exceeded",
+                return_value=False,
+            ),
+        ):
+            resp = c.post(
+                "/api/brand-kit/studio/shelf-concept",
+                data=json.dumps(
+                    {
+                        "tenantId": str(self.tenant_a.id),
+                        "retailFormat": "Natural grocer chilled grab-and-go cold box",
+                        "targetRetailer": "Whole Foods Market",
+                        "conceptNotes": "4 eye-level facings across top cooler shelf",
+                    }
+                ),
+                content_type="application/json",
+            )
+
+        assert resp.status_code == 200, resp.content
+        body = resp.json()
+        assert body["ok"] is True
+        assert body["skuCountReferenced"] == 1
+        assert body["retailFormat"] == "Natural grocer chilled grab-and-go cold box"
+        assert body["imageUrl"].startswith(
+            f"https://storage.googleapis.com/spark/brand-kit/shelf-concept/{self.tenant_a.id}/"
+        )
+        assert mock_post.call_args.args[0].endswith("/images/edits")
+        sent_files = mock_post.call_args.kwargs["files"]
+        assert len(sent_files) == 1
+        assert sent_files[0][0] == "image[]"
+        assert mock_tel.call_args.kwargs["kind"] == "brand_kit_shelf_concept"
+
+        # Uploaded JPEG normalized to exact 16:9 1600x900
+        saved_bytes = uploaded_blobs[body["blobName"]]
+        with Image.open(io.BytesIO(saved_bytes)) as img:
+            assert img.size == SHELF_CONCEPT_SIZE
+            assert img.mode == "RGB"
+
+        url, note, fmt = extract_shelf_concept_from_tenant(self.tenant_a)
+        assert url == body["imageUrl"]
+        assert "Whole Foods Market" in note
+        assert "4 eye-level facings" in note
+        assert fmt == "Natural grocer chilled grab-and-go cold box"
+
+        st_resp = c.get(f"/api/brand-kit/studio/status?tenantId={self.tenant_a.id}")
+        assert st_resp.status_code == 200
+        st_body = st_resp.json()
+        assert st_body["shelfConceptImageUrl"] == body["imageUrl"]
+        assert st_body["shelfConceptFormat"] == "Natural grocer chilled grab-and-go cold box"
