@@ -1,23 +1,26 @@
-"""Live in-app Nano Banana Brand Kit Studio endpoints (zero DB migrations).
+"""Live in-app OpenAI Brand Kit Visual Studio endpoints (zero DB migrations).
 
-Two visual workflows powered by Google's Gemini Interactions API
-(``gemini-nano-banana-2.1`` via ``POST /v1/interactions``) and gated behind
-``GEMINI_API_KEY``, tenant-level JWT authorization, per-tenant hourly rate
-limiting, and Spark's shared daily AI spend cap:
+Two visual workflows powered by OpenAI's Images REST API
+(``gpt-image-1.5`` with automatic ``gpt-image-1`` fallback via
+``POST /v1/images/edits`` and ``POST /v1/images/generations``) reusing Spark's
+existing ``OPENAI_API_KEY``, tenant-level JWT authorization, per-tenant hourly
+rate limiting, and shared daily AI spend cap:
 
 1. **1-Click SKU Studio Packshots** (``POST /api/brand-kit/studio/sku-packshot``)
    Takes a rough phone bottle/can upload (or regenerates from an existing
-   ``Product.image``), turns it into a clean studio packshot on a transparent
-   background (640x640 RGBA PNG), uploads to GCS, and updates
+   ``Product.image``), calls OpenAI ``/v1/images/edits`` with
+   ``background="transparent"`` and ``output_format="png"``, normalizes to a
+   centered 640x640 RGBA transparent PNG, uploads to GCS, and updates
    ``events.Product.image`` directly — so Brand Kit, SKU Launch Scorecards,
    Store Dossiers, Buyer QBR Decks, and ``/training/:code`` all upgrade at once.
 
 2. **Ideal Tasting Table Setup Reference Card**
    (``POST /api/brand-kit/studio/ideal-setup``)
    Generates a brand-specific 4:3 visual merchandising reference card using the
-   brand's active SKUs (including up to 4 existing SKU packshots as multimodal
-   reference images), target MSRP, talking points, and custom setup notes.
-   Uploads to GCS and upserts a ``kind="image"`` entry labeled
+   brand's active SKUs (passing up to 4 existing SKU packshots to
+   ``/v1/images/edits`` via ``image[]`` when available, or ``/v1/images/generations``
+   when no SKU photos exist yet), target MSRP, talking points, and custom setup
+   notes. Uploads to GCS and upserts a ``kind="image"`` entry labeled
    ``"Ideal Tasting Table Setup"`` inside ``Tenant.checkin_resources``,
    surfacing immediately on ``/brand-kit``, ``/checkin/:code``, and
    ``/training/:code``.
@@ -67,12 +70,13 @@ from utils.graphql.permissions import user_grants_ignite_admin
 logger = logging.getLogger(__name__)
 
 IDEAL_SETUP_RESOURCE_LABEL = "Ideal Tasting Table Setup"
-DEFAULT_IMAGE_MODEL = "gemini-nano-banana-2.1"
-DEFAULT_GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/v1"
-GEMINI_API_REVISION = "2026-05-20"
+DEFAULT_IMAGE_MODEL = "gpt-image-1.5"
+DEFAULT_IMAGE_FALLBACK_MODEL = "gpt-image-1"
+DEFAULT_OPENAI_API_BASE_URL = "https://api.openai.com/v1"
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 STUDIO_PER_TENANT_HOURLY_LIMIT = 20
-ESTIMATED_IMAGE_COST_USD = 0.04
+ESTIMATED_PACKSHOT_COST_USD = 0.08
+ESTIMATED_SETUP_COST_USD = 0.06
 PACKSHOT_CANVAS_PX = 640
 IDEAL_SETUP_SIZE = (1024, 768)
 
@@ -91,19 +95,27 @@ class StudioGenerationError(RuntimeError):
         self.status = status
 
 
-def _gemini_api_key() -> str:
-    return (getattr(settings, "GEMINI_API_KEY", "") or "").strip()
+def _openai_api_key() -> str:
+    return (getattr(settings, "OPENAI_API_KEY", "") or "").strip()
 
 
-def _gemini_image_model() -> str:
+def _openai_image_model() -> str:
     return (
-        getattr(settings, "GEMINI_IMAGE_MODEL", "") or DEFAULT_IMAGE_MODEL
+        getattr(settings, "OPENAI_IMAGE_MODEL", "") or DEFAULT_IMAGE_MODEL
     ).strip()
 
 
-def _gemini_api_base_url() -> str:
+def _openai_image_fallback_model() -> str:
     return (
-        getattr(settings, "GEMINI_API_BASE_URL", "") or DEFAULT_GEMINI_API_BASE_URL
+        getattr(settings, "OPENAI_IMAGE_FALLBACK_MODEL", "")
+        or DEFAULT_IMAGE_FALLBACK_MODEL
+    ).strip()
+
+
+def _openai_api_base_url() -> str:
+    return (
+        getattr(settings, "OPENAI_API_BASE_URL", "")
+        or DEFAULT_OPENAI_API_BASE_URL
     ).strip().rstrip("/")
 
 
@@ -185,7 +197,9 @@ def _resolve_tenant_for_user(user, raw_tenant_id: Any) -> Tenant:
 def _resolve_product_for_tenant(tenant: Tenant, raw_product_id: Any) -> Product:
     if raw_product_id is None or str(raw_product_id).strip() == "":
         raise StudioGenerationError(
-            "missing_product", "Select a SKU (productId) to generate a packshot.", status=400
+            "missing_product",
+            "Select a SKU (productId) to generate a packshot.",
+            status=400,
         )
     pid_str = str(raw_product_id).strip()
     try:
@@ -233,10 +247,10 @@ def _check_tenant_studio_rate_limit(tenant_id: int) -> None:
 
 
 def _check_studio_availability() -> tuple[bool, str | None]:
-    if not _gemini_api_key():
+    if not _openai_api_key():
         return (
             False,
-            "Nano Banana Studio requires GEMINI_API_KEY to be configured on the server.",
+            "Brand Visual Studio requires OPENAI_API_KEY to be configured on the server.",
         )
     if is_daily_spend_cap_exceeded():
         return (
@@ -291,7 +305,6 @@ def upsert_ideal_setup_resource(
         entry["note"] = clean_note
 
     if len(kept) >= MAX_CHECKIN_RESOURCES:
-        # Preserve non-image PDFs/guides first; replace the oldest trailing slot.
         kept = kept[: MAX_CHECKIN_RESOURCES - 1]
 
     updated = normalize_checkin_resources([entry, *kept])
@@ -300,8 +313,10 @@ def upsert_ideal_setup_resource(
     return updated
 
 
-def _prepare_reference_image(raw_bytes: bytes, *, max_side: int = 1024) -> tuple[bytes, str]:
-    """Validate and resize an input image to a clean JPEG/PNG payload for Gemini."""
+def _prepare_reference_image(
+    raw_bytes: bytes, *, max_side: int = 1024
+) -> tuple[bytes, str, str]:
+    """Validate and resize an input image to clean PNG/JPEG bytes for OpenAI."""
     if not raw_bytes:
         raise StudioGenerationError(
             "empty_image", "Uploaded image file is empty.", status=400
@@ -325,9 +340,9 @@ def _prepare_reference_image(raw_bytes: bytes, *, max_side: int = 1024) -> tuple
                 img.mode == "P" and "transparency" in img.info
             ):
                 img.convert("RGBA").save(buf, format="PNG", optimize=True)
-                return buf.getvalue(), "image/png"
+                return buf.getvalue(), "image/png", "png"
             img.convert("RGB").save(buf, format="JPEG", quality=90, optimize=True)
-            return buf.getvalue(), "image/jpeg"
+            return buf.getvalue(), "image/jpeg", "jpg"
     except StudioGenerationError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -349,8 +364,10 @@ def _has_transparent_border(rgba: Image.Image) -> bool:
     return sum(1 for px in corners if px[3] < 40) >= 3
 
 
-def _flood_remove_uniform_backdrop(rgba: Image.Image, tolerance: int = 34) -> Image.Image:
-    """Border flood-fill cutout when a model returns an opaque studio backdrop."""
+def _flood_remove_uniform_backdrop(
+    rgba: Image.Image, tolerance: int = 34
+) -> Image.Image:
+    """Border flood-fill cutout if an image model returns an opaque studio backdrop."""
     w, h = rgba.size
     pixels = rgba.load()
     corners = [
@@ -359,7 +376,6 @@ def _flood_remove_uniform_backdrop(rgba: Image.Image, tolerance: int = 34) -> Im
         pixels[0, h - 1],
         pixels[w - 1, h - 1],
     ]
-    # Only strip backdrop if the 4 corners agree closely (solid white/gray/chroma).
     ref_r = sum(c[0] for c in corners) // 4
     ref_g = sum(c[1] for c in corners) // 4
     ref_b = sum(c[2] for c in corners) // 4
@@ -420,7 +436,9 @@ def _normalize_studio_packshot_png(raw_bytes: bytes) -> bytes:
 
         inner = int(PACKSHOT_CANVAS_PX * 0.86)
         rgba.thumbnail((inner, inner), Image.Resampling.LANCZOS)
-        canvas = Image.new("RGBA", (PACKSHOT_CANVAS_PX, PACKSHOT_CANVAS_PX), (0, 0, 0, 0))
+        canvas = Image.new(
+            "RGBA", (PACKSHOT_CANVAS_PX, PACKSHOT_CANVAS_PX), (0, 0, 0, 0)
+        )
         x = (PACKSHOT_CANVAS_PX - rgba.width) // 2
         y = (PACKSHOT_CANVAS_PX - rgba.height) // 2
         canvas.paste(rgba, (x, y), rgba)
@@ -445,60 +463,72 @@ def _normalize_ideal_setup_jpeg(raw_bytes: bytes) -> bytes:
         return buf.getvalue()
 
 
-def _extract_image_bytes_from_interaction(payload: dict[str, Any]) -> tuple[bytes, str]:
-    """Extract inline base64 image bytes from a Gemini Interactions API response."""
-    # Shape 1: top-level convenience field `output_image`
-    out_img = payload.get("output_image")
-    if isinstance(out_img, dict) and out_img.get("data"):
-        return (
-            base64.b64decode(out_img["data"]),
-            str(out_img.get("mime_type") or "image/png"),
-        )
-
-    # Shape 2: canonical Interactions `steps[]` -> `model_output` -> `content[]`
-    for step in payload.get("steps") or []:
-        if not isinstance(step, dict):
-            continue
-        if step.get("type") not in ("model_output", None):
-            continue
-        for block in step.get("content") or []:
-            if isinstance(block, dict) and block.get("type") == "image" and block.get("data"):
-                return (
-                    base64.b64decode(block["data"]),
-                    str(block.get("mime_type") or "image/png"),
-                )
-
-    # Shape 3: `outputs[]` list of typed content blocks
-    for block in payload.get("outputs") or []:
-        if isinstance(block, dict) and block.get("type") == "image" and block.get("data"):
-            return (
-                base64.b64decode(block["data"]),
-                str(block.get("mime_type") or "image/png"),
-            )
-
+def _extract_openai_image_bytes(payload: dict[str, Any]) -> bytes:
+    items = payload.get("data")
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict) and item.get("b64_json"):
+                return base64.b64decode(item["b64_json"])
     raise StudioGenerationError(
         "empty_model_output",
-        "Nano Banana did not return an image. Please retry with a clearer photo or prompt.",
+        "OpenAI image studio did not return an image. Please retry with a clearer photo or prompt.",
         status=502,
     )
 
 
-def call_gemini_image_interaction(
+def _candidate_models() -> list[str]:
+    primary = _openai_image_model()
+    fallback = _openai_image_fallback_model()
+    models = [primary]
+    if fallback and fallback != primary:
+        models.append(fallback)
+    return models
+
+
+def _should_fallback_model(status_code: int, body_text: str) -> bool:
+    if status_code == 404:
+        return True
+    if status_code in (400, 403):
+        low = (body_text or "").lower()
+        return any(
+            token in low
+            for token in (
+                "model_not_found",
+                "does not exist",
+                "not verified",
+                "invalid model",
+                "must be verified",
+                "unknown parameter",
+                "unsupported",
+            )
+        )
+    return False
+
+
+def call_openai_image_studio(
     *,
-    input_blocks: list[dict[str, Any]],
-    response_format: dict[str, Any],
+    prompt: str,
+    reference_images: list[tuple[str, bytes, str]],
+    size: str,
+    quality: str,
+    output_format: str,
+    background: str | None,
+    input_fidelity: str | None,
     feature: str,
     tenant: Tenant,
-) -> tuple[bytes, str, str]:
-    """Call Gemini ``POST /v1/interactions`` using ``gemini-nano-banana-2.1``.
+    estimated_cost_usd: float,
+) -> tuple[bytes, str]:
+    """Call OpenAI ``/v1/images/edits`` (with refs) or ``/v1/images/generations``.
 
-    Returns ``(image_bytes, mime_type, model_used)``.
+    Tries ``OPENAI_IMAGE_MODEL`` (``gpt-image-1.5``) first, automatically
+    stripping optional parameters like ``input_fidelity`` or falling back to
+    ``gpt-image-1`` if rejected by the OpenAI account.
     """
-    api_key = _gemini_api_key()
+    api_key = _openai_api_key()
     if not api_key:
         raise StudioGenerationError(
             "not_configured",
-            "Nano Banana Studio requires GEMINI_API_KEY to be configured on the server.",
+            "Brand Visual Studio requires OPENAI_API_KEY to be configured on the server.",
             status=503,
         )
     if is_daily_spend_cap_exceeded():
@@ -508,91 +538,137 @@ def call_gemini_image_interaction(
             status=429,
         )
 
-    model = _gemini_image_model()
-    url = f"{_gemini_api_base_url()}/interactions"
-    headers = {
-        "x-goog-api-key": api_key,
-        "Content-Type": "application/json",
-        "Api-Revision": GEMINI_API_REVISION,
-    }
-    body: dict[str, Any] = {
-        "model": model,
-        "store": False,
-        "input": input_blocks,
-        "response_format": response_format,
-    }
-
+    base_url = _openai_api_base_url()
+    headers = {"Authorization": f"Bearer {api_key}"}
+    models = _candidate_models()
+    last_status = 502
+    last_body = ""
     t0 = time.monotonic()
+
     try:
-        with httpx.Client(timeout=75.0) as client:
-            resp = client.post(url, headers=headers, json=body)
-            # Some model builds reject `background: "transparent"` with 400;
-            # retry cleanly once without `background` so Pillow cutouts still work.
-            if (
-                resp.status_code == 400
-                and isinstance(response_format, dict)
-                and "background" in response_format
-            ):
-                retry_fmt = {
-                    k: v for k, v in response_format.items() if k != "background"
-                }
-                body["response_format"] = retry_fmt
-                resp = client.post(url, headers=headers, json=body)
+        with httpx.Client(timeout=90.0) as client:
+            for idx, model in enumerate(models):
+                if reference_images:
+                    url = f"{base_url}/images/edits"
+                    form_data: dict[str, str] = {
+                        "model": model,
+                        "prompt": prompt,
+                        "size": size,
+                        "quality": quality,
+                        "output_format": output_format,
+                    }
+                    if background:
+                        form_data["background"] = background
+                    if input_fidelity:
+                        form_data["input_fidelity"] = input_fidelity
+
+                    files = [
+                        ("image[]", (fname, fbytes, fmime))
+                        for fname, fbytes, fmime in reference_images
+                    ]
+                    resp = client.post(
+                        url, headers=headers, data=form_data, files=files
+                    )
+                    # Retry cleanly once without `input_fidelity` if rejected on a model build
+                    if (
+                        resp.status_code == 400
+                        and "input_fidelity" in form_data
+                        and "input_fidelity" in (resp.text or "").lower()
+                    ):
+                        form_data.pop("input_fidelity", None)
+                        resp = client.post(
+                            url, headers=headers, data=form_data, files=files
+                        )
+                else:
+                    url = f"{base_url}/images/generations"
+                    json_body: dict[str, Any] = {
+                        "model": model,
+                        "prompt": prompt,
+                        "size": size,
+                        "quality": quality,
+                        "output_format": output_format,
+                        "n": 1,
+                    }
+                    if background:
+                        json_body["background"] = background
+                    resp = client.post(url, headers=headers, json=json_body)
+
+                if resp.status_code < 400:
+                    latency_ms = int((time.monotonic() - t0) * 1000)
+                    try:
+                        data = resp.json()
+                    except ValueError as exc:
+                        record_ai_event(kind=feature, model=model, error=True)
+                        raise StudioGenerationError(
+                            "invalid_upstream_json",
+                            "Received an unexpected response from OpenAI image service.",
+                            status=502,
+                        ) from exc
+
+                    img_bytes = _extract_openai_image_bytes(data)
+                    usage = (
+                        data.get("usage")
+                        if isinstance(data.get("usage"), dict)
+                        else {}
+                    )
+                    in_tok = int(usage.get("input_tokens") or 0)
+                    out_tok = int(usage.get("output_tokens") or 0)
+                    if idx > 0:
+                        record_ai_event(kind=feature, model=model, fallback=True)
+                    record_ai_usage(
+                        kind=feature,
+                        model=model,
+                        input_tokens=in_tok,
+                        output_tokens=out_tok,
+                        latency_ms=latency_ms,
+                        tenant_id=tenant.id,
+                        tenant_name=tenant.name,
+                        cost_override_usd=(
+                            None if (in_tok or out_tok) else estimated_cost_usd
+                        ),
+                    )
+                    return img_bytes, model
+
+                last_status = resp.status_code
+                last_body = (resp.text or "")[:300]
+                if idx + 1 < len(models) and _should_fallback_model(
+                    resp.status_code, last_body
+                ):
+                    logger.info(
+                        "brand_kit_studio falling back from %s to %s (HTTP %s)",
+                        model,
+                        models[idx + 1],
+                        resp.status_code,
+                    )
+                    continue
+                break
     except httpx.TimeoutException as exc:
-        record_ai_event(kind=feature, model=model, error=True)
+        record_ai_event(kind=feature, model=models[0], error=True)
         raise StudioGenerationError(
             "upstream_timeout",
             "Studio image generation timed out. Please try again.",
             status=504,
         ) from exc
     except httpx.HTTPError as exc:
-        record_ai_event(kind=feature, model=model, error=True)
+        record_ai_event(kind=feature, model=models[0], error=True)
         raise StudioGenerationError(
             "upstream_network_error",
-            "Could not reach Gemini image service. Please try again shortly.",
+            "Could not reach OpenAI image service. Please try again shortly.",
             status=502,
         ) from exc
 
-    latency_ms = int((time.monotonic() - t0) * 1000)
-    if resp.status_code >= 400:
-        record_ai_event(kind=feature, model=model, error=True)
-        logger.warning(
-            "brand_kit_studio Gemini HTTP %s model=%s body=%s",
-            resp.status_code,
-            model,
-            resp.text[:300],
-        )
-        raise StudioGenerationError(
-            "upstream_error",
-            f"Studio image generation failed (HTTP {resp.status_code}). Please try again.",
-            status=502 if resp.status_code >= 500 else 422,
-        )
-
-    try:
-        data = resp.json()
-    except ValueError as exc:
-        record_ai_event(kind=feature, model=model, error=True)
-        raise StudioGenerationError(
-            "invalid_upstream_json",
-            "Received an unexpected response from Gemini image service.",
-            status=502,
-        ) from exc
-
-    img_bytes, img_mime = _extract_image_bytes_from_interaction(data)
-    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-    in_tok = int(usage.get("total_input_tokens") or usage.get("input_tokens") or 0)
-    out_tok = int(usage.get("total_output_tokens") or usage.get("output_tokens") or 0)
-    record_ai_usage(
-        kind=feature,
-        model=model,
-        input_tokens=in_tok,
-        output_tokens=out_tok,
-        latency_ms=latency_ms,
-        tenant_id=tenant.id,
-        tenant_name=tenant.name,
-        cost_override_usd=ESTIMATED_IMAGE_COST_USD,
+    record_ai_event(kind=feature, model=models[-1], error=True)
+    logger.warning(
+        "brand_kit_studio OpenAI HTTP %s model=%s body=%s",
+        last_status,
+        models[-1],
+        last_body,
     )
-    return img_bytes, img_mime, model
+    raise StudioGenerationError(
+        "upstream_error",
+        f"Studio image generation failed (HTTP {last_status}). Please try again.",
+        status=502 if last_status >= 500 else 422,
+    )
 
 
 def generate_sku_studio_packshot(
@@ -624,36 +700,28 @@ def generate_sku_studio_packshot(
                 status=400,
             )
 
-    ref_bytes, ref_mime = _prepare_reference_image(raw_source, max_side=1024)
+    ref_bytes, ref_mime, ref_ext = _prepare_reference_image(raw_source, max_side=1024)
     extra = " ".join((style_notes or "").split())[:220]
     prompt_parts = [
         f"Commercial CPG beverage studio packshot of the exact product '{product.name}' by '{tenant.name}' shown in the reference photo.",
         "Preserve the EXACT label typography, brand logo, colors, bottle/can silhouette, and packaging details verbatim — do not invent or misspell label text.",
-        "Remove the messy real-world background, hands, glare, clutter, and shadows completely. Straighten the bottle/can upright, dead-center, shot straight-on at eye level with crisp studio softbox lighting, subtle realistic specular highlights, and clean isolated transparent background.",
-        "Output ONLY the standalone isolated product with generous margin around all sides, no props, no text banners, no watermarks.",
+        "Remove the messy real-world background, hands, glare, clutter, and shadows completely. Straighten the bottle/can upright, dead-center, shot straight-on at eye level with crisp studio softbox lighting, subtle realistic specular highlights, and a completely transparent background.",
+        "Output ONLY the standalone isolated product with generous transparent margin around all sides, no props, no text banners, no watermarks.",
     ]
     if extra:
         prompt_parts.append(f"Additional art direction: {extra}.")
 
-    input_blocks: list[dict[str, Any]] = [
-        {"type": "text", "text": " ".join(prompt_parts)},
-        {
-            "type": "image",
-            "data": base64.b64encode(ref_bytes).decode("ascii"),
-            "mime_type": ref_mime,
-        },
-    ]
-    generated_raw, _, model_used = call_gemini_image_interaction(
-        input_blocks=input_blocks,
-        response_format={
-            "type": "image",
-            "mime_type": "image/png",
-            "aspect_ratio": "1:1",
-            "image_size": "1K",
-            "background": "transparent",
-        },
+    generated_raw, model_used = call_openai_image_studio(
+        prompt=" ".join(prompt_parts),
+        reference_images=[(f"sku_source.{ref_ext}", ref_bytes, ref_mime)],
+        size="1024x1024",
+        quality="high",
+        output_format="png",
+        background="transparent",
+        input_fidelity="high",
         feature="brand_kit_sku_packshot",
         tenant=tenant,
+        estimated_cost_usd=ESTIMATED_PACKSHOT_COST_USD,
     )
 
     clean_png = _normalize_studio_packshot_png(generated_raw)
@@ -680,7 +748,7 @@ def generate_sku_studio_packshot(
         "blobName": blob_name,
         "imageUrl": public_url(blob_name, durable=True),
         "model": model_used,
-        "estimatedCostUsd": ESTIMATED_IMAGE_COST_USD,
+        "estimatedCostUsd": ESTIMATED_PACKSHOT_COST_USD,
     }
 
 
@@ -700,11 +768,11 @@ def generate_ideal_tasting_setup(
     )
     sku_names = [p.name.strip() for p in products if (p.name or "").strip()]
 
-    # Attach up to 4 existing SKU images as multimodal reference assets so
-    # Nano Banana 2.1 renders the brand's REAL bottles/cans on the tasting table.
-    ref_blocks: list[dict[str, Any]] = []
-    for p in products:
-        if len(ref_blocks) >= 4:
+    # Attach up to 4 existing SKU images via /v1/images/edits so OpenAI renders
+    # the brand's REAL bottles/cans directly on the tasting table.
+    ref_images: list[tuple[str, bytes, str]] = []
+    for idx, p in enumerate(products):
+        if len(ref_images) >= 4:
             break
         blob = getattr(p.image, "name", None) if p.image else None
         if not blob:
@@ -714,14 +782,10 @@ def generate_ideal_tasting_setup(
             raw = download_blob_bytes(clean_blob) if clean_blob else None
             if not raw:
                 continue
-            prep_bytes, prep_mime = _prepare_reference_image(raw, max_side=768)
-            ref_blocks.append(
-                {
-                    "type": "image",
-                    "data": base64.b64encode(prep_bytes).decode("ascii"),
-                    "mime_type": prep_mime,
-                }
+            prep_bytes, prep_mime, prep_ext = _prepare_reference_image(
+                raw, max_side=768
             )
+            ref_images.append((f"sku_{idx + 1}.{prep_ext}", prep_bytes, prep_mime))
         except Exception:  # noqa: BLE001 — fail open if a single SKU image fails
             continue
 
@@ -736,14 +800,14 @@ def generate_ideal_tasting_setup(
 
     prompt_lines = [
         f"Photorealistic retail field-marketing training reference photograph showing the IDEAL in-store tasting table setup for CPG brand '{tenant.name}' inside a bright, upscale specialty grocery store aisle.",
-        "Shot at a clear 3/4 eye-level merchandising angle (4:3 framing) so a brand ambassador can replicate the exact setup in 2 minutes.",
+        "Shot at a clear 3/4 eye-level merchandising angle (landscape framing) so a brand ambassador can replicate the exact setup in 2 minutes.",
         "Table layout requirements: crisp pressed matte charcoal or linen tablecloth, neatly lined-up chilled product cans/bottles facing forward in clean rows, a stainless-steel ice bucket keeping backup units ice-cold, a tidy stack of clear 2oz tasting cups on a clean tray, a small framed tabletop brand display card, and zero clutter or personal bags.",
     ]
     if sku_names:
         prompt_lines.append(
             f"Featured SKUs on the table: {', '.join(sku_names[:6])}."
         )
-    if ref_blocks:
+    if ref_images:
         prompt_lines.append(
             "Use the attached SKU product reference photos verbatim so the cans/bottles on the tasting table match the exact real brand packaging."
         )
@@ -763,20 +827,17 @@ def generate_ideal_tasting_setup(
         "No people blocking the table, natural grocery store lighting, realistic depth of field, authentic documentary photography — not a 3D render or cartoon."
     )
 
-    input_blocks: list[dict[str, Any]] = [
-        {"type": "text", "text": " ".join(prompt_lines)},
-        *ref_blocks,
-    ]
-    generated_raw, _, model_used = call_gemini_image_interaction(
-        input_blocks=input_blocks,
-        response_format={
-            "type": "image",
-            "mime_type": "image/jpeg",
-            "aspect_ratio": "4:3",
-            "image_size": "1K",
-        },
+    generated_raw, model_used = call_openai_image_studio(
+        prompt=" ".join(prompt_lines),
+        reference_images=ref_images,
+        size="1536x1024",
+        quality="medium",
+        output_format="jpeg",
+        background="opaque",
+        input_fidelity="high" if ref_images else None,
         feature="brand_kit_ideal_setup",
         tenant=tenant,
+        estimated_cost_usd=ESTIMATED_SETUP_COST_USD,
     )
 
     clean_jpg = _normalize_ideal_setup_jpeg(generated_raw)
@@ -803,8 +864,8 @@ def generate_ideal_tasting_setup(
         "imageUrl": image_url,
         "note": note_text,
         "model": model_used,
-        "skuCountReferenced": len(ref_blocks),
-        "estimatedCostUsd": ESTIMATED_IMAGE_COST_USD,
+        "skuCountReferenced": len(ref_images),
+        "estimatedCostUsd": ESTIMATED_SETUP_COST_USD,
     }
 
 
@@ -820,11 +881,15 @@ def _error_response(exc: StudioGenerationError) -> JsonResponse:
 @csrf_exempt
 @require_GET
 def brand_kit_studio_status_view(request: HttpRequest) -> JsonResponse:
-    """GET `/api/brand-kit/studio/status?tenantId=<id>` — Nano Banana readiness."""
+    """GET `/api/brand-kit/studio/status?tenantId=<id>` — Visual Studio readiness."""
     user = _authenticated_user(request)
     if user is None:
         return JsonResponse(
-            {"ok": False, "error": "authentication_required", "message": "Sign in required."},
+            {
+                "ok": False,
+                "error": "authentication_required",
+                "message": "Sign in required.",
+            },
             status=401,
         )
     try:
@@ -838,9 +903,9 @@ def brand_kit_studio_status_view(request: HttpRequest) -> JsonResponse:
         {
             "ok": True,
             "available": available,
-            "configured": bool(_gemini_api_key()),
+            "configured": bool(_openai_api_key()),
             "dailyCapExceeded": is_daily_spend_cap_exceeded(),
-            "model": _gemini_image_model(),
+            "model": _openai_image_model(),
             "idealSetupImageUrl": ideal_url,
             "idealSetupNote": ideal_note,
             "reason": reason,
@@ -857,7 +922,11 @@ def brand_kit_studio_sku_packshot_view(request: HttpRequest) -> JsonResponse:
     user = _authenticated_user(request)
     if user is None:
         return JsonResponse(
-            {"ok": False, "error": "authentication_required", "message": "Sign in required."},
+            {
+                "ok": False,
+                "error": "authentication_required",
+                "message": "Sign in required.",
+            },
             status=401,
         )
 
@@ -878,7 +947,11 @@ def brand_kit_studio_sku_packshot_view(request: HttpRequest) -> JsonResponse:
                     )
                 )
             mime = (getattr(uploaded, "content_type", "") or "").lower().strip()
-            if mime and mime not in ALLOWED_IMAGE_MIMES and mime != "application/octet-stream":
+            if (
+                mime
+                and mime not in ALLOWED_IMAGE_MIMES
+                and mime != "application/octet-stream"
+            ):
                 return _error_response(
                     StudioGenerationError(
                         "unsupported_media_type",
@@ -923,7 +996,11 @@ def brand_kit_studio_ideal_setup_view(request: HttpRequest) -> JsonResponse:
     user = _authenticated_user(request)
     if user is None:
         return JsonResponse(
-            {"ok": False, "error": "authentication_required", "message": "Sign in required."},
+            {
+                "ok": False,
+                "error": "authentication_required",
+                "message": "Sign in required.",
+            },
             status=401,
         )
     try:

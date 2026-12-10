@@ -797,15 +797,18 @@ OPENAI_STORE_GEOCODE_MODEL = env("OPENAI_STORE_GEOCODE_MODEL", default="")
 # this id is not available on the account.
 OPENAI_TRANSCRIBE_MODEL = env("OPENAI_TRANSCRIBE_MODEL", default="gpt-4o-transcribe")
 
-# Gemini Interactions API (Nano Banana) for live in-app Brand Kit visual tools
+# OpenAI Images API for live in-app Brand Kit Visual Studio tools
 # (1-click SKU Studio Packshots & Ideal Tasting Table Setup reference cards).
-# Defaults to "" so the app boots cleanly when unset; shares the daily AI
-# spend cap in utils/ai_telemetry.py.
-GEMINI_API_KEY = env("GEMINI_API_KEY", default="")
-GEMINI_IMAGE_MODEL = env("GEMINI_IMAGE_MODEL", default="gemini-nano-banana-2.1")
-GEMINI_API_BASE_URL = env(
-    "GEMINI_API_BASE_URL",
-    default="https://generativelanguage.googleapis.com/v1",
+# Reuses OPENAI_API_KEY (already configured in production) and shares the
+# daily AI spend cap in utils/ai_telemetry.py. Falls back to gpt-image-1 if
+# gpt-image-1.5 is not enabled on the account.
+OPENAI_IMAGE_MODEL = env("OPENAI_IMAGE_MODEL", default="gpt-image-1.5")
+OPENAI_IMAGE_FALLBACK_MODEL = env(
+    "OPENAI_IMAGE_FALLBACK_MODEL", default="gpt-image-1"
+)
+OPENAI_API_BASE_URL = env(
+    "OPENAI_API_BASE_URL",
+    default="https://api.openai.com/v1",
 )
 
 # Receipt reading + fraud flags (recaps/receipt_reader.py, recaps/receipt_flags.py).

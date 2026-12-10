@@ -1,10 +1,11 @@
-"""Unit & integration tests for Nano Banana Brand Kit Studio endpoints."""
+"""Unit & integration tests for OpenAI Brand Kit Visual Studio endpoints."""
 
 from __future__ import annotations
 
 import base64
 import io
 import json
+import uuid
 from unittest import mock
 
 import pytest
@@ -49,7 +50,6 @@ def _fake_httpx_response(status_code: int, payload: dict):
 
 
 def test_normalize_studio_packshot_removes_uniform_backdrop_and_preserves_alpha():
-    # Opaque white studio backdrop -> flood-removed to transparent 640x640 RGBA
     opaque_png = _make_sample_image_bytes(
         fmt="PNG",
         size=(180, 260),
@@ -64,7 +64,6 @@ def test_normalize_studio_packshot_removes_uniform_backdrop_and_preserves_alpha(
         assert out_img.getpixel((0, 0))[3] == 0
         assert out_img.getpixel((320, 320))[3] == 255
 
-    # Native transparent RGBA PNG -> preserved & centered on 640x640
     native_alpha_png = _make_sample_image_bytes(
         fmt="PNG",
         size=(160, 240),
@@ -90,8 +89,6 @@ def test_normalize_ideal_setup_jpeg_outputs_4x3_rgb():
 @pytest.mark.django_db
 class TestBrandKitStudioEndpoints:
     def setup_method(self):
-        import uuid
-
         uid = uuid.uuid4().hex[:8]
         self.client_role = (
             Role.objects.filter(slug="client").first()
@@ -158,29 +155,31 @@ class TestBrandKitStudioEndpoints:
             created_by=self.admin_user,
         )
 
-    @override_settings(GEMINI_API_KEY="", GEMINI_IMAGE_MODEL="gemini-nano-banana-2.1")
+    @override_settings(OPENAI_API_KEY="", OPENAI_IMAGE_MODEL="gpt-image-1.5")
     def test_status_auth_idor_and_unconfigured_state(self):
         c = Client()
-        assert c.get(f"/api/brand-kit/studio/status?tenantId={self.tenant_a.id}").status_code == 401
+        assert (
+            c.get(f"/api/brand-kit/studio/status?tenantId={self.tenant_a.id}").status_code
+            == 401
+        )
 
         c.force_login(self.client_user)
-        # Cross-tenant IDOR blocked with 403
         forbidden = c.get(f"/api/brand-kit/studio/status?tenantId={self.tenant_b.id}")
         assert forbidden.status_code == 403
 
-        # Own tenant succeeds and gracefully reports unconfigured key
         ok = c.get(f"/api/brand-kit/studio/status?tenantId={self.tenant_a.id}")
         assert ok.status_code == 200
         data = ok.json()
         assert data["ok"] is True
         assert data["configured"] is False
         assert data["available"] is False
-        assert data["model"] == "gemini-nano-banana-2.1"
-        assert "GEMINI_API_KEY" in (data["reason"] or "")
+        assert data["model"] == "gpt-image-1.5"
+        assert "OPENAI_API_KEY" in (data["reason"] or "")
 
     @override_settings(
-        GEMINI_API_KEY="test-gemini-key",
-        GEMINI_IMAGE_MODEL="gemini-nano-banana-2.1",
+        OPENAI_API_KEY="sk-test-openai-key",
+        OPENAI_IMAGE_MODEL="gpt-image-1.5",
+        OPENAI_IMAGE_FALLBACK_MODEL="gpt-image-1",
         OPENAI_DAILY_SPEND_CAP_USD=50.0,
     )
     def test_sku_packshot_upload_generates_png_updates_product_and_records_telemetry(self):
@@ -197,21 +196,8 @@ class TestBrandKitStudioEndpoints:
             fg_color=(50, 150, 90, 255),
         )
         fake_payload = {
-            "id": "int_123",
-            "status": "completed",
-            "steps": [
-                {
-                    "type": "model_output",
-                    "content": [
-                        {
-                            "type": "image",
-                            "mime_type": "image/png",
-                            "data": base64.b64encode(model_png).decode("ascii"),
-                        }
-                    ],
-                }
-            ],
-            "usage": {"total_input_tokens": 512, "total_output_tokens": 1280},
+            "data": [{"b64_json": base64.b64encode(model_png).decode("ascii")}],
+            "usage": {"input_tokens": 512, "output_tokens": 1280},
         }
         uploaded_blobs: list[tuple[str, bytes, str]] = []
 
@@ -251,26 +237,27 @@ class TestBrandKitStudioEndpoints:
         body = resp.json()
         assert body["ok"] is True
         assert body["productId"] == str(self.product_a.id)
-        assert body["model"] == "gemini-nano-banana-2.1"
-        assert body["imageUrl"].startswith("https://storage.googleapis.com/spark/products/studio/")
+        assert body["model"] == "gpt-image-1.5"
+        assert body["imageUrl"].startswith(
+            "https://storage.googleapis.com/spark/products/studio/"
+        )
 
-        # Verify Interactions API contract
+        # Verify OpenAI /v1/images/edits contract
         assert mock_post.call_count == 1
-        sent_json = mock_post.call_args.kwargs["json"]
-        assert sent_json["model"] == "gemini-nano-banana-2.1"
-        assert sent_json["store"] is False
-        assert sent_json["response_format"]["background"] == "transparent"
-        assert len(sent_json["input"]) == 2
-        assert sent_json["input"][1]["type"] == "image"
+        assert mock_post.call_args.args[0].endswith("/images/edits")
+        sent_data = mock_post.call_args.kwargs["data"]
+        sent_files = mock_post.call_args.kwargs["files"]
+        assert sent_data["model"] == "gpt-image-1.5"
+        assert sent_data["background"] == "transparent"
+        assert sent_data["output_format"] == "png"
+        assert sent_files[0][0] == "image[]"
 
-        # Verify Product.image persisted with zero DB migrations
         self.product_a.refresh_from_db()
         assert self.product_a.image.name.startswith(
             f"products/studio/{self.tenant_a.id}/sku_{self.product_a.id}_"
         )
         assert self.product_a.updated_by_id == self.client_user.id
 
-        # Verify uploaded PNG is 640x640 RGBA transparent
         assert len(uploaded_blobs) == 1
         assert uploaded_blobs[0][2] == "image/png"
         with Image.open(io.BytesIO(uploaded_blobs[0][1])) as saved_png:
@@ -278,17 +265,67 @@ class TestBrandKitStudioEndpoints:
             assert saved_png.mode == "RGBA"
             assert saved_png.getpixel((0, 0))[3] == 0
 
-        # Telemetry recorded
         assert mock_tel.call_count == 1
         assert mock_tel.call_args.kwargs["kind"] == "brand_kit_sku_packshot"
         assert mock_tel.call_args.kwargs["tenant_id"] == self.tenant_a.id
 
-    @override_settings(GEMINI_API_KEY="test-gemini-key")
+    @override_settings(
+        OPENAI_API_KEY="sk-test-openai-key",
+        OPENAI_IMAGE_MODEL="gpt-image-1.5",
+        OPENAI_IMAGE_FALLBACK_MODEL="gpt-image-1",
+    )
+    def test_sku_packshot_falls_back_to_gpt_image_1_when_primary_model_unavailable(self):
+        c = Client()
+        c.force_login(self.client_user)
+
+        phone_jpg = _make_sample_image_bytes(fmt="JPEG", size=(180, 240))
+        model_png = _make_sample_image_bytes(
+            fmt="PNG", size=(160, 160), bg_color=(0, 0, 0, 0), fg_color=(40, 120, 60, 255)
+        )
+        responses = [
+            _fake_httpx_response(
+                404, {"error": {"code": "model_not_found", "message": "Model not found"}}
+            ),
+            _fake_httpx_response(
+                200, {"data": [{"b64_json": base64.b64encode(model_png).decode("ascii")}]}
+            ),
+        ]
+
+        with (
+            mock.patch(
+                "tenants.brand_kit_studio.httpx.Client.post", side_effect=responses
+            ) as mock_post,
+            mock.patch("tenants.brand_kit_studio.upload_bytes"),
+            mock.patch(
+                "tenants.brand_kit_studio.public_url",
+                side_effect=lambda b, **_kw: f"https://storage.googleapis.com/spark/{b}",
+            ),
+            mock.patch("tenants.brand_kit_studio.record_ai_usage"),
+            mock.patch("tenants.brand_kit_studio.record_ai_event") as mock_event,
+            mock.patch(
+                "tenants.brand_kit_studio.is_daily_spend_cap_exceeded",
+                return_value=False,
+            ),
+        ):
+            resp = c.post(
+                "/api/brand-kit/studio/sku-packshot",
+                data={
+                    "tenantId": str(self.tenant_a.id),
+                    "productId": str(self.product_a.id),
+                    "file": SimpleUploadedFile("can.jpg", phone_jpg, content_type="image/jpeg"),
+                },
+            )
+
+        assert resp.status_code == 200, resp.content
+        assert resp.json()["model"] == "gpt-image-1"
+        assert mock_post.call_count == 2
+        assert mock_event.call_args.kwargs["fallback"] is True
+
+    @override_settings(OPENAI_API_KEY="sk-test-openai-key")
     def test_sku_packshot_blocks_cross_tenant_product_and_daily_spend_cap(self):
         c = Client()
         c.force_login(self.client_user)
 
-        # Product belongs to tenant_b while requesting tenant_a -> 404
         resp = c.post(
             "/api/brand-kit/studio/sku-packshot",
             data=json.dumps(
@@ -298,7 +335,6 @@ class TestBrandKitStudioEndpoints:
         )
         assert resp.status_code == 404
 
-        # Spend cap exceeded -> 429 before any external call
         phone_jpg = _make_sample_image_bytes(fmt="JPEG", size=(100, 120))
         with mock.patch(
             "tenants.brand_kit_studio.is_daily_spend_cap_exceeded", return_value=True
@@ -308,32 +344,35 @@ class TestBrandKitStudioEndpoints:
                 data={
                     "tenantId": str(self.tenant_a.id),
                     "productId": str(self.product_a.id),
-                    "file": SimpleUploadedFile("p.jpg", phone_jpg, content_type="image/jpeg"),
+                    "file": SimpleUploadedFile(
+                        "p.jpg", phone_jpg, content_type="image/jpeg"
+                    ),
                 },
             )
         assert capped.status_code == 429
         assert capped.json()["error"] == "daily_cap_exceeded"
 
-    @override_settings(GEMINI_API_KEY="test-gemini-key")
+    @override_settings(
+        OPENAI_API_KEY="sk-test-openai-key",
+        OPENAI_IMAGE_MODEL="gpt-image-1.5",
+    )
     def test_ideal_tasting_setup_persists_in_checkin_resources_and_training_hub(self):
         c = Client()
         c.force_login(self.admin_user)
 
-        # Give product_a an existing blob so Ideal Setup attaches it as a multimodal reference
         self.product_a.image.name = "products/studio/yuzu.png"
         self.product_a.save(update_fields=["image"])
         sku_ref = _make_sample_image_bytes(fmt="PNG", size=(120, 180))
         gen_jpg = _make_sample_image_bytes(fmt="JPEG", size=(640, 480))
         fake_payload = {
-            "id": "int_setup_1",
-            "output_image": {
-                "mime_type": "image/jpeg",
-                "data": base64.b64encode(gen_jpg).decode("ascii"),
-            },
+            "data": [{"b64_json": base64.b64encode(gen_jpg).decode("ascii")}],
+            "usage": {"input_tokens": 420, "output_tokens": 900},
         }
 
         with (
-            mock.patch("tenants.brand_kit_studio.download_blob_bytes", return_value=sku_ref),
+            mock.patch(
+                "tenants.brand_kit_studio.download_blob_bytes", return_value=sku_ref
+            ),
             mock.patch(
                 "tenants.brand_kit_studio.httpx.Client.post",
                 return_value=_fake_httpx_response(200, fake_payload),
@@ -365,14 +404,17 @@ class TestBrandKitStudioEndpoints:
         body = resp.json()
         assert body["ok"] is True
         assert body["skuCountReferenced"] == 1
-        assert body["imageUrl"].startswith("https://storage.googleapis.com/spark/brand-kit/setup/")
+        assert body["model"] == "gpt-image-1.5"
+        assert body["imageUrl"].startswith(
+            "https://storage.googleapis.com/spark/brand-kit/setup/"
+        )
 
-        # Multimodal prompt included the SKU reference image
-        sent_input = mock_post.call_args.kwargs["json"]["input"]
-        assert len(sent_input) == 2
-        assert sent_input[1]["type"] == "image"
+        # OpenAI /v1/images/edits received the SKU reference photo in image[]
+        assert mock_post.call_args.args[0].endswith("/images/edits")
+        sent_files = mock_post.call_args.kwargs["files"]
+        assert len(sent_files) == 1
+        assert sent_files[0][0] == "image[]"
 
-        # Persisted in Tenant.checkin_resources alongside existing Spring Sell Sheet
         self.tenant_a.refresh_from_db()
         labels = [r["label"] for r in self.tenant_a.checkin_resources]
         assert labels[0] == IDEAL_SETUP_RESOURCE_LABEL
@@ -382,7 +424,6 @@ class TestBrandKitStudioEndpoints:
         assert url == body["imageUrl"]
         assert "black linen cloth" in note
 
-        # Flows directly into public /training/:code Brand Kit payload!
         hub_kit = _brand_kit_payload(self.tenant_a)
         assert hub_kit["idealSetupImageUrl"] == body["imageUrl"]
         assert "black linen cloth" in hub_kit["idealSetupNote"]

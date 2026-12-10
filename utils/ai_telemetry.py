@@ -67,9 +67,9 @@ _MODEL_PRICING_PER_M: dict[str, tuple[float, float, float]] = {
     "text-embedding-3-large": (0.13, 0.13, 0.0),
     "gpt-4o-transcribe": (2.50, 2.50, 10.00),
     "gpt-4o-mini-tts": (0.60, 0.60, 12.00),
-    "gemini-nano-banana-2.1": (0.50, 0.50, 30.00),
-    "gemini-3.1-flash-lite-image": (0.30, 0.30, 20.00),
-    "gemini-3-pro-image": (2.00, 2.00, 120.00),
+    "gpt-image-1.5": (5.00, 1.25, 40.00),
+    "gpt-image-1": (5.00, 1.25, 40.00),
+    "gpt-image-1-mini": (2.00, 0.50, 8.00),
 }
 _DEFAULT_PRICING = (1.00, 0.10, 4.00)
 
