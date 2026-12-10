@@ -135,6 +135,16 @@ def test_sandbox_brand_payload_and_model_sql_compilation():
     )
     assert len({p["photoUrl"] for p in payload["shelfPhotos"]}) == len(payload["shelfPhotos"])
 
+    studio_pack = payload["studioPack"]
+    assert len(studio_pack["skuPackshots"]) == 3
+    assert all(
+        s["imageUrl"].startswith("/sandbox-media/sku-") and s["imageUrl"].endswith(".png")
+        for s in studio_pack["skuPackshots"]
+    )
+    assert studio_pack["idealSetup"]["imageUrl"] == "/sandbox-media/meadowlark-ideal-table-setup.jpg"
+    assert studio_pack["pitchCover"]["imageUrl"] == "/sandbox-media/meadowlark-pitch-cover-16x9.jpg"
+    assert studio_pack["shelfConcept"]["imageUrl"] == "/sandbox-media/meadowlark-shelf-concept-16x9.jpg"
+
     # Confirm zero real brands, real retailers, or real street addresses appear.
     serialized = json.dumps(payload).lower()
     for forbidden in (

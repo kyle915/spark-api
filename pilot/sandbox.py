@@ -539,6 +539,54 @@ def build_sandbox_sample_brand(*, today: date | None = None) -> dict[str, Any]:
         },
     ]
 
+    studio_pack = {
+        "model": "gpt-image-2.6-sunburst",
+        "skuPackshots": [
+            {
+                "id": "ml-sku-1",
+                "name": "Yuzu Ginger 12oz",
+                "category": "Botanical Sparkling Tonic",
+                "msrp": "2.49",
+                "imageUrl": "/sandbox-media/sku-yuzu-ginger.png",
+                "beforeImageUrl": "/sandbox-media/sku-yuzu-ginger-raw.jpg",
+                "note": "Transparent 640×640 RGBA studio cutout with chilled specular highlights.",
+            },
+            {
+                "id": "ml-sku-2",
+                "name": "Blood Orange Hibiscus 12oz",
+                "category": "Botanical Sparkling Tonic",
+                "msrp": "2.49",
+                "imageUrl": "/sandbox-media/sku-blood-orange-hibiscus.png",
+                "beforeImageUrl": None,
+                "note": "Transparent 640×640 RGBA studio cutout preserving botanical label etching.",
+            },
+            {
+                "id": "ml-sku-3",
+                "name": "Meyer Lemon Rosemary 12oz",
+                "category": "Botanical Sparkling Tonic",
+                "msrp": "2.49",
+                "imageUrl": "/sandbox-media/sku-meyer-lemon-rosemary.png",
+                "beforeImageUrl": None,
+                "note": "Transparent 640×640 RGBA studio cutout calibrated for light and dark decks.",
+            },
+        ],
+        "idealSetup": {
+            "imageUrl": "/sandbox-media/meadowlark-ideal-table-setup.jpg",
+            "note": "Matte charcoal cloth, stainless ice bucket on right, 3 forward-facing hero SKUs, clear 2oz cups on tray & $2.49 MSRP callout.",
+            "tableStyle": "Upscale specialty grocery aisle (warm natural light, matte charcoal cloth)",
+        },
+        "pitchCover": {
+            "imageUrl": "/sandbox-media/meadowlark-pitch-cover-16x9.jpg",
+            "note": "Editorial honed limestone hero lineup with morning daylight and subtle chilled condensation.",
+            "style": "Editorial light limestone studio",
+        },
+        "shelfConcept": {
+            "imageUrl": "/sandbox-media/meadowlark-shelf-concept-16x9.jpg",
+            "note": "Greenway Market · Chilled grab-and-go cold-box brand block (4 facings per flavor at eye level, $2.49 shelf tag).",
+            "retailFormat": "Natural grocer chilled cold-box (eye-level grab-and-go shelf, crisp LED lighting)",
+        },
+    }
+
     return {
         "brand": {
             "name": "Meadowlark Botanicals",
@@ -553,6 +601,7 @@ def build_sandbox_sample_brand(*, today: date | None = None) -> dict[str, Any]:
             "periodStart": start_90.isoformat(),
             "periodEnd": ref.isoformat(),
         },
+        "studioPack": studio_pack,
         "kpis": {
             "activations": 42,
             "activeDoors": len(stores),
