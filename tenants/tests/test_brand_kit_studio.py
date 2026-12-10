@@ -155,7 +155,7 @@ class TestBrandKitStudioEndpoints:
             created_by=self.admin_user,
         )
 
-    @override_settings(OPENAI_API_KEY="", OPENAI_IMAGE_MODEL="gpt-image-1.5")
+    @override_settings(OPENAI_API_KEY="", OPENAI_IMAGE_MODEL="gpt-image-2.6-sunburst")
     def test_status_auth_idor_and_unconfigured_state(self):
         c = Client()
         assert (
@@ -173,13 +173,13 @@ class TestBrandKitStudioEndpoints:
         assert data["ok"] is True
         assert data["configured"] is False
         assert data["available"] is False
-        assert data["model"] == "gpt-image-1.5"
+        assert data["model"] == "gpt-image-2.6-sunburst"
         assert "OPENAI_API_KEY" in (data["reason"] or "")
 
     @override_settings(
         OPENAI_API_KEY="sk-test-openai-key",
-        OPENAI_IMAGE_MODEL="gpt-image-1.5",
-        OPENAI_IMAGE_FALLBACK_MODEL="gpt-image-1",
+        OPENAI_IMAGE_MODEL="gpt-image-2.6-sunburst",
+        OPENAI_IMAGE_FALLBACK_MODEL="gpt-image-2.6-flare",
         OPENAI_DAILY_SPEND_CAP_USD=50.0,
     )
     def test_sku_packshot_upload_generates_png_updates_product_and_records_telemetry(self):
@@ -237,7 +237,7 @@ class TestBrandKitStudioEndpoints:
         body = resp.json()
         assert body["ok"] is True
         assert body["productId"] == str(self.product_a.id)
-        assert body["model"] == "gpt-image-1.5"
+        assert body["model"] == "gpt-image-2.6-sunburst"
         assert body["imageUrl"].startswith(
             "https://storage.googleapis.com/spark/products/studio/"
         )
@@ -247,7 +247,7 @@ class TestBrandKitStudioEndpoints:
         assert mock_post.call_args.args[0].endswith("/images/edits")
         sent_data = mock_post.call_args.kwargs["data"]
         sent_files = mock_post.call_args.kwargs["files"]
-        assert sent_data["model"] == "gpt-image-1.5"
+        assert sent_data["model"] == "gpt-image-2.6-sunburst"
         assert sent_data["background"] == "transparent"
         assert sent_data["output_format"] == "png"
         assert sent_files[0][0] == "image[]"
@@ -271,10 +271,10 @@ class TestBrandKitStudioEndpoints:
 
     @override_settings(
         OPENAI_API_KEY="sk-test-openai-key",
-        OPENAI_IMAGE_MODEL="gpt-image-1.5",
-        OPENAI_IMAGE_FALLBACK_MODEL="gpt-image-1",
+        OPENAI_IMAGE_MODEL="gpt-image-2.6-sunburst",
+        OPENAI_IMAGE_FALLBACK_MODEL="gpt-image-2.6-flare",
     )
-    def test_sku_packshot_falls_back_to_gpt_image_1_when_primary_model_unavailable(self):
+    def test_sku_packshot_falls_back_through_model_chain_when_primary_unavailable(self):
         c = Client()
         c.force_login(self.client_user)
 
@@ -317,7 +317,7 @@ class TestBrandKitStudioEndpoints:
             )
 
         assert resp.status_code == 200, resp.content
-        assert resp.json()["model"] == "gpt-image-1"
+        assert resp.json()["model"] == "gpt-image-2.6-flare"
         assert mock_post.call_count == 2
         assert mock_event.call_args.kwargs["fallback"] is True
 
@@ -354,7 +354,7 @@ class TestBrandKitStudioEndpoints:
 
     @override_settings(
         OPENAI_API_KEY="sk-test-openai-key",
-        OPENAI_IMAGE_MODEL="gpt-image-1.5",
+        OPENAI_IMAGE_MODEL="gpt-image-2.6-sunburst",
     )
     def test_ideal_tasting_setup_persists_in_checkin_resources_and_training_hub(self):
         c = Client()
@@ -404,7 +404,7 @@ class TestBrandKitStudioEndpoints:
         body = resp.json()
         assert body["ok"] is True
         assert body["skuCountReferenced"] == 1
-        assert body["model"] == "gpt-image-1.5"
+        assert body["model"] == "gpt-image-2.6-sunburst"
         assert body["imageUrl"].startswith(
             "https://storage.googleapis.com/spark/brand-kit/setup/"
         )

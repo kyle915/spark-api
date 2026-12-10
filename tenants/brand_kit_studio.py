@@ -70,8 +70,9 @@ from utils.graphql.permissions import user_grants_ignite_admin
 logger = logging.getLogger(__name__)
 
 IDEAL_SETUP_RESOURCE_LABEL = "Ideal Tasting Table Setup"
-DEFAULT_IMAGE_MODEL = "gpt-image-1.5"
-DEFAULT_IMAGE_FALLBACK_MODEL = "gpt-image-1"
+DEFAULT_IMAGE_MODEL = "gpt-image-2.6-sunburst"
+DEFAULT_IMAGE_FALLBACK_MODEL = "gpt-image-2.6-flare"
+_LEGACY_IMAGE_FALLBACK_MODELS = ("gpt-image-1.5", "gpt-image-1")
 DEFAULT_OPENAI_API_BASE_URL = "https://api.openai.com/v1"
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 STUDIO_PER_TENANT_HOURLY_LIMIT = 20
@@ -479,10 +480,13 @@ def _extract_openai_image_bytes(payload: dict[str, Any]) -> bytes:
 def _candidate_models() -> list[str]:
     primary = _openai_image_model()
     fallback = _openai_image_fallback_model()
-    models = [primary]
-    if fallback and fallback != primary:
-        models.append(fallback)
-    return models
+    candidates = [primary, fallback, *_LEGACY_IMAGE_FALLBACK_MODELS]
+    out: list[str] = []
+    for m in candidates:
+        clean = (m or "").strip()
+        if clean and clean not in out:
+            out.append(clean)
+    return out
 
 
 def _should_fallback_model(status_code: int, body_text: str) -> bool:

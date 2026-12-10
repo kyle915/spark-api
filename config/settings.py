@@ -800,11 +800,12 @@ OPENAI_TRANSCRIBE_MODEL = env("OPENAI_TRANSCRIBE_MODEL", default="gpt-4o-transcr
 # OpenAI Images API for live in-app Brand Kit Visual Studio tools
 # (1-click SKU Studio Packshots & Ideal Tasting Table Setup reference cards).
 # Reuses OPENAI_API_KEY (already configured in production) and shares the
-# daily AI spend cap in utils/ai_telemetry.py. Falls back to gpt-image-1 if
-# gpt-image-1.5 is not enabled on the account.
-OPENAI_IMAGE_MODEL = env("OPENAI_IMAGE_MODEL", default="gpt-image-1.5")
+# daily AI spend cap in utils/ai_telemetry.py. Defaults to GPT-Image-2.6
+# Sunburst (high-precision label/packaging fidelity) and cascades through
+# gpt-image-2.6-flare -> gpt-image-1.5 -> gpt-image-1 if unavailable.
+OPENAI_IMAGE_MODEL = env("OPENAI_IMAGE_MODEL", default="gpt-image-2.6-sunburst")
 OPENAI_IMAGE_FALLBACK_MODEL = env(
-    "OPENAI_IMAGE_FALLBACK_MODEL", default="gpt-image-1"
+    "OPENAI_IMAGE_FALLBACK_MODEL", default="gpt-image-2.6-flare"
 )
 OPENAI_API_BASE_URL = env(
     "OPENAI_API_BASE_URL",
