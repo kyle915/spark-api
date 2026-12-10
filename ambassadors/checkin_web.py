@@ -157,13 +157,29 @@ def _product_payload(product) -> dict | None:
     }
 
 
-def _event_products(event):
+def _template_product_types(tpl) -> list[str] | None:
+    """Return ``layout.productsSampledProductTypes`` from ``tpl`` if configured."""
+    layout = getattr(tpl, "layout", None) if tpl is not None else None
+    if not isinstance(layout, dict):
+        return None
+    from recaps.products_sampled import PRODUCTS_SAMPLED_TYPES_KEY
+
+    raw = layout.get(PRODUCTS_SAMPLED_TYPES_KEY)
+    if not isinstance(raw, list) or not raw:
+        return None
+    cleaned = [str(t).strip() for t in raw if str(t).strip()]
+    return cleaned or None
+
+
+def _event_products(event, product_types: list[str] | None = None):
     """Per-SKU sampling list for the event.
 
     Prefer the Request's products (same source as ``shiftContext``). Standing
     walk-ups often have no RequestProduct rows — fall back to the tenant's
-    Product catalog so BA can counts still land on CustomRecapProductSample
-    (Liquid Death Products Sampled pills → Spark Product Samples grid).
+    Product catalog (scoped to ``product_types`` when the template declares
+    ``layout.productsSampledProductTypes``) so BA can counts still land on
+    CustomRecapProductSample (Liquid Death Products Sampled pills → Spark
+    Product Samples grid).
     """
     from events.models import Product, RequestProduct
 
@@ -196,6 +212,16 @@ def _event_products(event):
         row = _product_payload(product)
         if row is not None:
             out.append(row)
+    if product_types and out:
+        wanted = {str(t).strip().lower() for t in product_types if str(t).strip()}
+        if wanted:
+            scoped = [
+                row
+                for row in out
+                if (row.get("category") or "").strip().lower() in wanted
+            ]
+            if scoped:
+                return scoped
     return out
 
 
@@ -232,8 +258,9 @@ def serialize_template(event) -> dict | None:
 
     layout = tpl.layout if isinstance(getattr(tpl, "layout", None), dict) else {}
     product_sales_enabled = bool(layout.get("productSales"))
+    tpl_product_types = _template_product_types(tpl)
     products = (
-        _event_products(event)
+        _event_products(event, product_types=tpl_product_types)
         if (include_products or product_sales_enabled)
         else []
     )
@@ -285,13 +312,29 @@ def _template_sections(tpl) -> tuple[list[dict], bool]:
         is_product_choice_field,
         option_in_catalog,
     )
-    from recaps.products_sampled import is_products_sampled_field
+    from recaps.products_sampled import (
+        is_products_sampled_field,
+        resolve_products_sampled_options,
+    )
+    from tenants.models import Tenant
 
     fields = list(
         CustomField.objects.filter(custom_recap_template_id=tpl.id)
         .select_related("custom_field_type", "recap_section")
         .order_by("recap_section__order", "recap_section__id", "order", "id")
     )
+    tpl_product_types = _template_product_types(tpl)
+    tpl_tenant = None
+    if getattr(tpl, "tenant_id", None):
+        cached_tenant = tpl.__dict__.get("tenant")
+        if cached_tenant is not None:
+            tpl_tenant = cached_tenant
+        else:
+            tpl_tenant = (
+                Tenant.objects.filter(pk=tpl.tenant_id)
+                .only("id", "name", "slug")
+                .first()
+            )
     archived_keys: set[str] = set()
     all_catalog_keys: set[str] = set()
     if getattr(tpl, "tenant_id", None):
@@ -321,7 +364,14 @@ def _template_sections(tpl) -> tuple[list[dict], bool]:
             sections.append(entry)
         ftype = (getattr(f.custom_field_type, "name", "") or "text").lower()
         raw_opts = list(f.options or [])
-        if archived_keys and is_product_choice_field(
+        if is_products_sampled_field(f.name):
+            resolved_opts = resolve_products_sampled_options(
+                field_name=f.name,
+                tenant=tpl_tenant,
+                stored=raw_opts,
+                product_types=tpl_product_types,
+            )
+        elif archived_keys and is_product_choice_field(
             name=f.name,
             type_name=ftype,
             options=raw_opts,
@@ -1941,7 +1991,10 @@ def submit_checkin_recap(
     #    arbitrary/foreign bucket path);
     #  - product samples must reference one of the event's own SKUs.
     expected_blob_prefix = f"recap_files/checkin/{event.uuid}/"
-    allowed_product_ids = {str(p["id"]) for p in _event_products(event)}
+    allowed_product_ids = {
+        str(p["id"])
+        for p in _event_products(event, product_types=_template_product_types(template))
+    }
     #  - a per-file category must be one of the buckets THIS EVENT'S PROGRAM
     #    actually offers. Anything else (absent, stale, forged) falls back to the
     #    "photos" sentinel below, so a tenant with no buckets configured —

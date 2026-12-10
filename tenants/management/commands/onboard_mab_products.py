@@ -255,7 +255,11 @@ class Command(BaseCommand):
         """Refresh Products Sampled multiselects from the live catalog."""
         from events.event_confirmations import catalog_product_options
         from recaps.models import CustomField
-        from recaps.products_sampled import PRODUCTS_SAMPLED_FIELD
+        from recaps.products_sampled import (
+            PRODUCTS_SAMPLED_FIELD,
+            product_types_filter_for_field,
+            resolve_products_sampled_options,
+        )
 
         options = catalog_product_options(tenant) or list(mab_product_options())
         if not options:
@@ -281,10 +285,16 @@ class Command(BaseCommand):
             return
 
         for field in fields:
-            field.options = list(options)
+            scoped = resolve_products_sampled_options(
+                field_name=field.name,
+                tenant=tenant,
+                stored=list(options),
+                product_types=product_types_filter_for_field(field),
+            )
+            field.options = list(scoped)
             field.save(update_fields=["options"])
             tpl_name = getattr(field.custom_recap_template, "name", "?")
             self.stdout.write(
                 f"  refreshed Products Sampled on {tpl_name!r} "
-                f"→ {len(options)} catalog options"
+                f"→ {len(field.options)} catalog options"
             )

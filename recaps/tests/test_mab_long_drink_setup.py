@@ -55,6 +55,23 @@ class TestLongDrinkSpec:
         kinds = [kind for _, fields in RETAIL_SPEC for _, kind, *_ in fields]
         assert "image" not in kinds
 
+    def test_template_product_types_extracts_cleaned_list(self):
+        from types import SimpleNamespace
+
+        from ambassadors.checkin_web import _template_product_types
+
+        assert _template_product_types(None) is None
+        assert _template_product_types(SimpleNamespace(layout=None)) is None
+        assert _template_product_types(SimpleNamespace(layout={})) is None
+        assert (
+            _template_product_types(
+                SimpleNamespace(
+                    layout={PRODUCTS_SAMPLED_TYPES_KEY: ["  The Finnish Long Drink  ", ""]}
+                )
+            )
+            == ["The Finnish Long Drink"]
+        )
+
 
 @pytest.mark.django_db(transaction=True)
 class TestProductsSampledTypeFilter(BaseGraphQLTestCase):
@@ -106,6 +123,140 @@ class TestProductsSampledTypeFilter(BaseGraphQLTestCase):
             product_types=[PRODUCT_TYPE],
         )
         assert filtered == [
+            f"{PRODUCT_TYPE} — Cranberry",
+            f"{PRODUCT_TYPE} — Traditional Citrus",
+        ]
+
+    def test_checkin_serialize_template_scopes_options_and_products_to_long_drink(self):
+        from ambassadors.checkin_web import serialize_template
+        from events.models import Event, EventType
+        from recaps.models import (
+            CustomField,
+            CustomRecapFieldType,
+            CustomRecapTemplate,
+            RecapSection,
+        )
+
+        retail_et = EventType.objects.create(
+            tenant=self.tenant, name="Retail Sampling", created_by=self.user
+        )
+        onprem_et = EventType.objects.create(
+            tenant=self.tenant, name="On-Premise", created_by=self.user
+        )
+        multi = CustomRecapFieldType.objects.create(
+            name="multiselect", created_by=self.user
+        )
+        section = RecapSection.objects.create(
+            tenant=self.tenant, name="Products Sampled", order=0, created_by=self.user
+        )
+
+        # Deliberately pollute stored CustomField.options with White Claw
+        # to prove check-in serialization resolves live filtered options.
+        retail_tpl = CustomRecapTemplate.objects.create(
+            tenant=self.tenant,
+            name="Mark Anthony Brands-Retail Sampling",
+            event_type=retail_et,
+            layout={PRODUCTS_SAMPLED_TYPES_KEY: [PRODUCT_TYPE]},
+            product_samples=True,
+            created_by=self.user,
+        )
+        CustomField.objects.create(
+            custom_recap_template=retail_tpl,
+            recap_section=section,
+            custom_field_type=multi,
+            name="Products Sampled",
+            options=["White Claw — Black Cherry", f"{PRODUCT_TYPE} — Cranberry"],
+            order=0,
+            created_by=self.user,
+        )
+
+        onprem_tpl = CustomRecapTemplate.objects.create(
+            tenant=self.tenant,
+            name="Mark Anthony Brands-On-Premise",
+            event_type=onprem_et,
+            layout={},
+            product_samples=True,
+            created_by=self.user,
+        )
+        CustomField.objects.create(
+            custom_recap_template=onprem_tpl,
+            recap_section=section,
+            custom_field_type=multi,
+            name="Products Sampled",
+            options=[],
+            order=0,
+            created_by=self.user,
+        )
+
+        retail_ev = Event.objects.create(
+            tenant=self.tenant,
+            name="Total Wine Long Drink",
+            event_type=retail_et,
+            created_by=self.user,
+        )
+        onprem_ev = Event.objects.create(
+            tenant=self.tenant,
+            name="Bar Night",
+            event_type=onprem_et,
+            created_by=self.user,
+        )
+
+        retail_payload = serialize_template(retail_ev)
+        assert retail_payload is not None
+        retail_opts = retail_payload["sections"][0]["fields"][0]["options"]
+        assert retail_opts == [
+            f"{PRODUCT_TYPE} — Cranberry",
+            f"{PRODUCT_TYPE} — Traditional Citrus",
+        ]
+        assert all(p["category"] == PRODUCT_TYPE for p in retail_payload["products"])
+        assert len(retail_payload["products"]) == 2
+
+        onprem_payload = serialize_template(onprem_ev)
+        assert onprem_payload is not None
+        onprem_opts = onprem_payload["sections"][0]["fields"][0]["options"]
+        assert any(o.startswith("White Claw — ") for o in onprem_opts)
+        assert any(p["category"] == "White Claw" for p in onprem_payload["products"])
+
+    def test_onboard_mab_sync_preserves_long_drink_template_filter(self):
+        from events.models import EventType
+        from recaps.models import (
+            CustomField,
+            CustomRecapFieldType,
+            CustomRecapTemplate,
+            RecapSection,
+        )
+        from tenants.management.commands.onboard_mab_products import Command
+
+        retail_et = EventType.objects.create(
+            tenant=self.tenant, name="Retail Sampling", created_by=self.user
+        )
+        multi = CustomRecapFieldType.objects.create(
+            name="multiselect", created_by=self.user
+        )
+        section = RecapSection.objects.create(
+            tenant=self.tenant, name="Products Sampled", order=0, created_by=self.user
+        )
+        retail_tpl = CustomRecapTemplate.objects.create(
+            tenant=self.tenant,
+            name="Mark Anthony Brands-Retail Sampling",
+            event_type=retail_et,
+            layout={PRODUCTS_SAMPLED_TYPES_KEY: [PRODUCT_TYPE]},
+            created_by=self.user,
+        )
+        field = CustomField.objects.create(
+            custom_recap_template=retail_tpl,
+            recap_section=section,
+            custom_field_type=multi,
+            name="Products Sampled",
+            options=["White Claw — Black Cherry"],
+            order=0,
+            created_by=self.user,
+        )
+
+        cmd = Command(stdout=io.StringIO())
+        cmd._sync_products_sampled_options(self.tenant)
+        field.refresh_from_db()
+        assert field.options == [
             f"{PRODUCT_TYPE} — Cranberry",
             f"{PRODUCT_TYPE} — Traditional Citrus",
         ]
