@@ -6,7 +6,7 @@ from datetime import timedelta
 from google.cloud import storage
 from google.api_core.exceptions import NotFound
 from django.conf import settings
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 from typing import Optional
 
 
@@ -371,7 +371,7 @@ def extract_blob_name_from_url(url_or_path: str | None) -> str | None:
         return url_or_path.lstrip("/")
 
     if parsed.scheme in ("http", "https"):
-        path = parsed.path.lstrip("/")
+        path = unquote(parsed.path).lstrip("/")
         # Signed URLs typically look like https://storage.googleapis.com/<bucket>/<blob>?...
         if parsed.netloc.endswith("storage.googleapis.com"):
             parts = path.split("/", 1)

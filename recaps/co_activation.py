@@ -490,6 +490,7 @@ def _write_slice(
     default_file_type = host_files[0].file_type if host_files else None
     if default_file_type is None:
         default_file_type = rmodels.FileType.objects.first()
+    thumb_blobs: list[str] = []
     for file_input in entry.get("files") or []:
         if not isinstance(file_input, dict) or default_file_type is None:
             continue
@@ -517,5 +518,15 @@ def _write_slice(
             ),
             created_by=actor,
         )
+        from recaps import heic_conversion
+
+        if heic_conversion.is_heic_blob(blob):
+            heic_conversion.schedule_jpg_sibling_blob(blob)
+        else:
+            thumb_blobs.append(blob)
+    if thumb_blobs:
+        from utils.thumb_views import schedule_photo_thumbs
+
+        schedule_photo_thumbs(thumb_blobs)
     return slice_recap
 

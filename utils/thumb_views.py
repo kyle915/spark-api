@@ -58,7 +58,12 @@ from utils.gcs import (
     upload_bytes,
 )
 from utils.private_media import serve_url
-from recaps.heic_conversion import is_heic_blob, jpg_blob_name_for
+from recaps.heic_conversion import (
+    convert_heic_bytes_to_jpg,
+    find_heic_source_for_jpg,
+    is_heic_blob,
+    jpg_blob_name_for,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -220,6 +225,43 @@ def _upload_thumb_bytes(thumb_blob: str, data: bytes, content_type: str) -> None
     _mark_thumb_exists(thumb_blob)
 
 
+def _heal_missing_jpg_from_heic(blob: str) -> bool:
+    """Self-heal a missing `.jpg` sibling on demand when a `.heic`/`.heif` original exists.
+
+    `display_blob_name` rewrites `.heic`/`.HEIC`/`.heif`/`.HEIF` → `.jpg` without
+    HEADing GCS. If a historic upload or dropped task never materialized the
+    `.jpg` sibling, requesting `/api/public/img/thumb?path=.../photo.jpg` used to
+    302 straight to a 404 `.jpg`. When we detect a missing `.jpg` whose HEIC
+    source exists in GCS, convert it once, upload the `.jpg` + `w400`/`w800`
+    thumbs, and return True so the very first viewer gets a valid photo.
+    """
+    if not blob or not blob.lower().endswith((".jpg", ".jpeg")):
+        return False
+    try:
+        if blob_exists(blob):
+            return False
+        heic_src = find_heic_source_for_jpg(blob, exists_fn=blob_exists)
+        if not heic_src:
+            return False
+        heic_bytes = download_blob_bytes(heic_src)
+        if not heic_bytes or len(heic_bytes) > _MAX_ORIGINAL_BYTES:
+            return False
+        jpg_bytes = convert_heic_bytes_to_jpg(heic_bytes)
+        if not jpg_bytes:
+            return False
+        jpg_blob = jpg_blob_name_for(heic_src)
+        upload_bytes(jpg_blob, jpg_bytes, content_type="image/jpeg")
+        materialize_thumbs_from_bytes(jpg_blob, jpg_bytes)
+        return True
+    except Exception:  # noqa: BLE001 — degrade gracefully if GCS/HEIC unavailable
+        logger.warning(
+            "On-demand HEIC→JPG sibling heal failed for blob=%r",
+            blob,
+            exc_info=True,
+        )
+        return False
+
+
 def _resolve_thumb_blob(blob: str, width: int, *, prefer_webp: bool = True):
     """Internal thumbnail resolver supporting WebP primary + JPEG fallback."""
     webp_thumb = _thumb_blob_name(blob, width, ext="webp")
@@ -231,7 +273,8 @@ def _resolve_thumb_blob(blob: str, width: int, *, prefer_webp: bool = True):
 
     # HEIC/HEIF: never hand the original to Pillow (and never 302 to a
     # multi-MB HEIC as the first choice). Prefer the JPG sibling's thumb,
-    # else the sibling. Conversion is scheduled at upload.
+    # else the sibling. Conversion is scheduled at upload (and re-enqueued
+    # in production if a historic HEIC still lacks its sibling).
     if is_heic_blob(blob):
         sibling = jpg_blob_name_for(blob)
         sibling_webp = _thumb_blob_name(sibling, width, ext="webp")
@@ -243,6 +286,15 @@ def _resolve_thumb_blob(blob: str, width: int, *, prefer_webp: bool = True):
                 return sibling_jpg
             if blob_exists(sibling):
                 return sibling
+            from utils import cloud_tasks
+
+            if cloud_tasks._is_enabled():
+                enq_key = f"heic:enq:{blob}"
+                if cache.add(enq_key, 1, timeout=120):
+                    cloud_tasks.enqueue(
+                        "/api/tasks/heic-convert",
+                        {"kind": "blob", "heic_blob_name": blob},
+                    )
         except Exception:  # noqa: BLE001 — degrade without Pillow on HEIC
             logger.exception(
                 "HEIC sibling thumb lookup failed for blob=%r", blob
@@ -252,6 +304,17 @@ def _resolve_thumb_blob(blob: str, width: int, *, prefer_webp: bool = True):
     try:
         if _cached_thumb_exists(thumb_blob):
             return thumb_blob
+
+        # Cold thumb miss on a `.jpg` path: if the `.jpg` itself doesn't exist
+        # in GCS yet because it's a rewritten `displayUrl` for an unconverted
+        # `.heic`/`.HEIC`/`.heif`, heal it on demand right now instead of
+        # redirecting `<img>` to a 404 `.jpg`.
+        if _heal_missing_jpg_from_heic(blob):
+            if _cached_thumb_exists(thumb_blob):
+                return thumb_blob
+            if prefer_webp and _cached_thumb_exists(jpg_thumb):
+                return jpg_thumb
+            return blob
 
         # In production (Cloud Tasks configured), never block a live Cloud Run
         # GET worker downloading up to 40 MB + running Pillow resize inline.
@@ -414,7 +477,10 @@ def ensure_photo_thumbs(
             return []
         data = download_blob_bytes(clean)
         if not data:
-            return []
+            if _heal_missing_jpg_from_heic(clean):
+                data = download_blob_bytes(clean)
+            if not data:
+                return []
         return materialize_thumbs_from_bytes(
             clean, data, tuple(missing), prefer_webp=prefer_webp
         )

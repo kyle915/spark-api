@@ -104,6 +104,17 @@ class TestUrlBuilding:
         assert public_url("/documents/x.pdf") == "https://storage.googleapis.com/bkt/documents/x.pdf"
         assert public_url("recaps/a.jpg", durable=True) == "https://storage.googleapis.com/bkt/recaps/a.jpg"
         assert public_url(None) is None
+        # Unsafe URL characters (` `, `#`) are encoded so `#` never truncates the path.
+        assert (
+            public_url("recaps/Kroger #342 photo.jpg")
+            == "https://storage.googleapis.com/bkt/recaps/Kroger%20%23342%20photo.jpg"
+        )
+        assert (
+            extract_blob_name_from_url(
+                "https://storage.googleapis.com/bkt/recaps/Kroger%20%23342%20photo.jpg"
+            )
+            == "recaps/Kroger #342 photo.jpg"
+        )
 
     @override_settings(GS_BUCKET_NAME="", PRIVATE_MEDIA_ENABLED=True)
     def test_no_bucket_still_none(self):

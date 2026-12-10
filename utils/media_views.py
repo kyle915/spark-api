@@ -27,15 +27,25 @@ get the same inline/mp4 overrides as ``play``; a HEIC key requested as
 
 from __future__ import annotations
 
+import hashlib
 import logging
 
+from django.conf import settings
+from django.core.cache import cache
 from django.http import HttpRequest, HttpResponse, HttpResponseRedirect
 from django.views.decorators.http import require_GET
 
 from utils import private_media
-from utils.gcs import extract_blob_name_from_url, generate_download_url, public_url
+from utils.gcs import (
+    blob_exists,
+    extract_blob_name_from_url,
+    generate_download_url,
+    public_url,
+)
 
 logger = logging.getLogger(__name__)
+_DEFAULT_BLOB_EXISTS = blob_exists
+_MEDIA_BLOB_EXISTS_TTL_SECONDS = 6 * 60 * 60
 
 # Chrome will attempt these. .mov is served as video/mp4 on purpose:
 # many iPhone clips are H.264 in a QuickTime container and play once the
@@ -130,6 +140,76 @@ def _play_private(raw: str) -> HttpResponse:
     )
 
 
+def _blob_exists_cache_key(blob: str) -> str:
+    digest = hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
+    if blob_exists is _DEFAULT_BLOB_EXISTS:
+        bucket = getattr(settings, "GS_BUCKET_NAME", "") or "default"
+        return f"pm:exists:v1:{bucket}:{digest}"
+    return f"pm:exists:v1:m{id(blob_exists)}:{digest}"
+
+
+def _cached_media_blob_exists(blob: str) -> bool:
+    key = _blob_exists_cache_key(blob)
+    try:
+        if cache.get(key):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    present = bool(blob_exists(blob))
+    if present:
+        try:
+            cache.set(key, 1, timeout=_MEDIA_BLOB_EXISTS_TTL_SECONDS)
+        except Exception:  # noqa: BLE001
+            pass
+    return present
+
+
+def _resolve_heic_jpg_sibling(blob: str, name: str) -> str:
+    """Resolve `.heic` → `.jpg` sibling and self-heal if missing in GCS."""
+    from recaps.heic_conversion import (
+        ensure_jpg_sibling_blob,
+        find_heic_source_for_jpg,
+        is_heic_blob,
+        jpg_blob_name_for,
+    )
+
+    if is_heic_blob(blob) and name.lower().endswith(".jpg"):
+        target = jpg_blob_name_for(blob)
+        try:
+            if not _cached_media_blob_exists(target):
+                if ensure_jpg_sibling_blob(blob):
+                    cache.set(
+                        _blob_exists_cache_key(target),
+                        1,
+                        timeout=_MEDIA_BLOB_EXISTS_TTL_SECONDS,
+                    )
+        except Exception:  # noqa: BLE001 — degrade gracefully
+            logger.warning(
+                "HEIC sibling self-heal failed for media blob=%r",
+                blob,
+                exc_info=True,
+            )
+        return target
+
+    if blob.lower().endswith((".jpg", ".jpeg")):
+        try:
+            if not _cached_media_blob_exists(blob):
+                heic_src = find_heic_source_for_jpg(blob, exists_fn=blob_exists)
+                if heic_src and ensure_jpg_sibling_blob(heic_src):
+                    cache.set(
+                        _blob_exists_cache_key(blob),
+                        1,
+                        timeout=_MEDIA_BLOB_EXISTS_TTL_SECONDS,
+                    )
+        except Exception:  # noqa: BLE001 — degrade gracefully
+            logger.warning(
+                "HEIC→JPG media self-heal failed for blob=%r",
+                blob,
+                exc_info=True,
+            )
+    return blob
+
+
 @require_GET
 def media_object(request: HttpRequest, token: str, name: str = "") -> HttpResponse:
     """Private-media reader. See module docstring."""
@@ -171,9 +251,7 @@ def media_object(request: HttpRequest, token: str, name: str = "") -> HttpRespon
 
     # Clients rewrite ``.heic`` → ``.jpg`` on the URL to reach the converted
     # sibling (recapDisplayUrl on the web). The filename is not signed, so
-    # honour only that one derived object of the signed key.
-    from recaps.heic_conversion import is_heic_blob, jpg_blob_name_for
-
-    if is_heic_blob(blob) and name.lower().endswith(".jpg"):
-        blob = jpg_blob_name_for(blob)
+    # honour only that one derived object of the signed key, and self-heal
+    # unconverted HEIC siblings on demand so full-size views never 404.
+    blob = _resolve_heic_jpg_sibling(blob, name)
     return _signed_redirect(blob)

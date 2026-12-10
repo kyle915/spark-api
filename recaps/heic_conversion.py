@@ -41,13 +41,14 @@ logger = logging.getLogger(__name__)
 # wrapped because someone could deploy without the wheel and we shouldn't
 # crash the whole upload path.
 try:
-    from PIL import Image  # type: ignore
+    from PIL import Image, ImageOps  # type: ignore
     import pillow_heif  # type: ignore
 
     pillow_heif.register_heif_opener()
     _HEIC_SUPPORT = True
 except Exception:  # pragma: no cover
     Image = None  # type: ignore
+    ImageOps = None  # type: ignore
     _HEIC_SUPPORT = False
 
 
@@ -80,6 +81,40 @@ def jpg_blob_name_for(heic_blob: str) -> str:
     return head + ".jpg"  # Defensive — shouldn't hit on the happy path
 
 
+def find_heic_source_for_jpg(
+    jpg_blob: str | None,
+    *,
+    exists_fn=None,
+) -> Optional[str]:
+    """Given a missing `.jpg`/`.jpeg` blob path, probe GCS for a `.heic`/`.heif` source.
+
+    `display_blob_name` rewrites `.heic`/`.HEIC`/`.heif`/`.HEIF` → `.jpg`
+    without HEADing GCS. If the async conversion task hasn't finished yet (or
+    failed on a historic upload), the `.jpg` 404s while the original HEIC blob
+    sits right beside it in GCS. Probing the four case variants lets media and
+    thumbnail views self-heal the missing sibling on demand.
+    """
+    if not jpg_blob:
+        return None
+    head = jpg_blob.split("?", 1)[0]
+    lower = head.lower()
+    if lower.endswith(".jpg"):
+        stem = head[:-4]
+    elif lower.endswith(".jpeg"):
+        stem = head[:-5]
+    else:
+        return None
+    checker = exists_fn or blob_exists
+    for ext in (".heic", ".HEIC", ".heif", ".HEIF"):
+        candidate = f"{stem}{ext}"
+        try:
+            if checker(candidate):
+                return candidate
+        except Exception:
+            continue
+    return None
+
+
 def convert_heic_bytes_to_jpg(
     heic_bytes: bytes,
     *,
@@ -94,6 +129,9 @@ def convert_heic_bytes_to_jpg(
         return None
     try:
         with Image.open(io.BytesIO(heic_bytes)) as im:
+            # Honor EXIF orientation so portrait iPhone HEICs stay upright.
+            if ImageOps is not None:
+                im = ImageOps.exif_transpose(im) or im
             # HEICs can include alpha; flatten to RGB before JPEG encode.
             if im.mode != "RGB":
                 im = im.convert("RGB")

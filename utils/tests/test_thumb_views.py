@@ -312,3 +312,87 @@ class TestThumbEndpoint:
         assert resp["Cache-Control"] == "private, max-age=900"
         assert resp["Referrer-Policy"] == "no-referrer"
         assert "Accept" in [v.strip() for v in resp["Vary"].split(",")]
+
+    def test_missing_jpg_sibling_self_heals_from_uppercase_heic_inline_and_under_cloud_tasks(
+        self, client, gcs, monkeypatch
+    ):
+        from utils import cloud_tasks
+
+        # Simulate a historic Liquid Death / iPhone .HEIC upload whose `.jpg`
+        # sibling was never materialized, requested via rewritten `displayUrl`.
+        gcs["recaps/IMG_99.HEIC"] = b"raw-heic-payload"
+        monkeypatch.setattr(
+            thumb_views,
+            "convert_heic_bytes_to_jpg",
+            lambda data: _jpeg_bytes(1200, 800) if data == b"raw-heic-payload" else None,
+        )
+        # Even when Cloud Tasks is enabled (production Cloud Run), a missing `.jpg`
+        # backed by an existing `.HEIC` must self-heal immediately instead of 302ing
+        # to a 404 `.jpg`.
+        monkeypatch.setattr(cloud_tasks, "_is_enabled", lambda: True)
+
+        resp = client.get(self.URL, {"path": "recaps/IMG_99.jpg", "w": "400"})
+        assert resp.status_code == 302
+        assert resp["Location"] == "https://gcs/thumbs/w400/recaps/IMG_99.jpg.webp"
+        assert "recaps/IMG_99.jpg" in gcs
+        assert "thumbs/w400/recaps/IMG_99.jpg.webp" in gcs
+        assert "thumbs/w800/recaps/IMG_99.jpg.webp" in gcs
+
+    def test_url_encoded_spaces_and_hash_in_public_url_resolve_to_real_blob(
+        self, client, gcs
+    ):
+        gcs["recaps/Kroger #342 Table Setup (1).jpg"] = _jpeg_bytes()
+        resp = client.get(
+            self.URL,
+            {
+                "path": "https://storage.googleapis.com/bucket/recaps/Kroger%20%23342%20Table%20Setup%20(1).jpg",
+                "w": "400",
+            },
+        )
+        assert resp.status_code == 302
+        assert (
+            resp["Location"]
+            == "https://gcs/thumbs/w400/recaps/Kroger #342 Table Setup (1).jpg.webp"
+        )
+        assert "thumbs/w400/recaps/Kroger #342 Table Setup (1).jpg.webp" in gcs
+
+
+class TestThumbSelfHealPureUnit:
+    """Fast non-DB unit tests verifying on-demand HEIC→JPG healing and URL decoding."""
+
+    def test_resolve_thumb_heals_missing_jpg_from_heic_even_with_cloud_tasks(
+        self, gcs, monkeypatch
+    ):
+        from utils import cloud_tasks
+
+        gcs["recaps/IMG_42.HEIC"] = b"heic-raw"
+        monkeypatch.setattr(
+            thumb_views,
+            "convert_heic_bytes_to_jpg",
+            lambda data: _jpeg_bytes(1200, 800) if data == b"heic-raw" else None,
+        )
+        monkeypatch.setattr(cloud_tasks, "_is_enabled", lambda: True)
+
+        target = thumb_views.resolve_thumb_blob("recaps/IMG_42.jpg", 400)
+        assert target == "thumbs/w400/recaps/IMG_42.jpg.webp"
+        assert "recaps/IMG_42.jpg" in gcs
+        assert "thumbs/w400/recaps/IMG_42.jpg.webp" in gcs
+        assert "thumbs/w800/recaps/IMG_42.jpg.webp" in gcs
+
+    def test_heic_path_without_sibling_still_skips_inline_download(
+        self, gcs, monkeypatch
+    ):
+        gcs["recaps/direct.heic"] = b"heic-raw"
+
+        def boom(name):
+            raise AssertionError(f"must not download HEIC blob {name}")
+
+        monkeypatch.setattr(thumb_views, "download_blob_bytes", boom)
+        assert thumb_views.resolve_thumb_blob("recaps/direct.heic", 400) == "recaps/direct.heic"
+
+    def test_resolve_requested_blob_unquotes_spaces_and_hash(self):
+        blob, status = thumb_views.resolve_requested_blob(
+            "https://storage.googleapis.com/bucket/recaps/Kroger%20%23342%20Photo%20(1).jpg"
+        )
+        assert status == 200
+        assert blob == "recaps/Kroger #342 Photo (1).jpg"

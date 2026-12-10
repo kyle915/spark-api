@@ -268,7 +268,11 @@ def _raw_public_url(key: str) -> str | None:
     bucket = getattr(settings, "GS_BUCKET_NAME", "")
     if not bucket:
         return None
-    return f"https://storage.googleapis.com/{bucket}/{key}"
+    # Percent-encode spaces, `#`, `?`, `%`, and non-ASCII bytes so filenames
+    # like `Kroger #342 photo.jpg` never truncate at `#` as a URL fragment,
+    # while preserving all standard path/filename characters byte-for-byte.
+    encoded_key = quote(key, safe="/:@!$&'()*+,;=-._~")
+    return f"https://storage.googleapis.com/{bucket}/{encoded_key}"
 
 
 def media_url(blob: str | None, *, durable: bool = False) -> str | None:

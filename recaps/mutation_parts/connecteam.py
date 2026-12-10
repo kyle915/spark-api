@@ -3,23 +3,19 @@ from __future__ import annotations
 
 import json
 import logging
-import uuid
-from dataclasses import dataclass, field
 
 from asgiref.sync import sync_to_async
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.utils import timezone as django_timezone
-from graphql import GraphQLError
 
 from ambassadors.models import FileType
 from events.models import Event
 from recaps import models
 from recaps import types
 from recaps.mutation_parts.file_categories import _resolve_file_recap_category
-from utils.cloud_tasks import enqueue, enqueue_or_background
+from utils.cloud_tasks import enqueue_or_background
 from utils.gcs import download_blob_bytes, upload_bytes
-from utils.graphql.mixins import resolve_id_to_int
 from utils.utils import build_mutation_response
 
 User = get_user_model()
@@ -75,15 +71,12 @@ async def execute_connecteam_import_from_bytes(
     input_obj=None,
 ):
     """Parse PDF bytes and draft a CustomRecap. Shared by sync + task paths."""
-    import base64  # kept so patches on recaps.mutations still work if rebound
-
     from recaps.connecteam import (
         parse_pdf_bytes,
         match_fields,
         route_single_label_images,
         is_receipt_label,
     )
-    from strawberry import ID
     import strawberry
 
     try:
@@ -241,6 +234,7 @@ async def execute_connecteam_import_from_bytes(
                     "2", tenant_id=event.tenant_id,
                 )
                 attached_images: list = []
+                saved_image_blobs: list[str] = []
                 for parsed_img in parsed.images:
                     # Skip obvious zero-byte / placeholder entries.
                     if not parsed_img.bytes_:
@@ -282,6 +276,8 @@ async def execute_connecteam_import_from_bytes(
                     )
                     file_row.save()
                     images_attached += 1
+                    if file_row.url and file_row.url.name:
+                        saved_image_blobs.append(file_row.url.name)
                     # Receipts live in Evidences under "Receipts" — NOT
                     # also routed onto the receipt field (Kyle picked
                     # Evidences over the dedicated field). Only non-receipt
@@ -290,6 +286,10 @@ async def execute_connecteam_import_from_bytes(
                         attached_images.append(
                             (parsed_img, file_row.url.name)
                         )
+                if saved_image_blobs:
+                    from utils.thumb_views import schedule_photo_thumbs
+
+                    schedule_photo_thumbs(saved_image_blobs)
 
                 # Route a single, unambiguously-labeled image (the
                 # receipt) onto its IMAGE field's VALUE so it renders in

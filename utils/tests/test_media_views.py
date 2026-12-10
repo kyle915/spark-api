@@ -78,3 +78,44 @@ class TestPlayEndpoint:
         )
         assert resp.status_code == 302
         assert resp["Location"].endswith("checkin/clip.mp4")
+
+
+class TestMediaObjectHeicSelfHeal:
+    def test_missing_jpg_token_self_heals_from_heic_source(self, monkeypatch):
+        from django.test import override_settings
+        from recaps import heic_conversion
+        from utils import private_media
+
+        store = {"recaps/abc/IMG_77.HEIC"}
+        converted: list[str] = []
+
+        monkeypatch.setattr(media_views, "blob_exists", lambda key: key in store)
+
+        def fake_convert(heic_blob: str):
+            converted.append(heic_blob)
+            jpg = heic_conversion.jpg_blob_name_for(heic_blob)
+            store.add(jpg)
+            return jpg
+
+        monkeypatch.setattr(heic_conversion, "ensure_jpg_sibling_blob", fake_convert)
+        monkeypatch.setattr(
+            private_media,
+            "serve_url",
+            lambda blob, **kw: (f"https://signed.example/{blob}", 900),
+        )
+
+        with override_settings(
+            GS_BUCKET_NAME="bkt",
+            PRIVATE_MEDIA_ENABLED=True,
+            PRIVATE_MEDIA_TOKEN_KEYS="k1:secret",
+        ):
+            token = private_media.mint_token("recaps/abc/IMG_77.jpg")
+            resp = media_views.media_object(
+                RequestFactory().get(f"/api/public/media/o/{token}/IMG_77.jpg"),
+                token,
+                "IMG_77.jpg",
+            )
+
+        assert resp.status_code == 302
+        assert resp["Location"] == "https://signed.example/recaps/abc/IMG_77.jpg"
+        assert converted == ["recaps/abc/IMG_77.HEIC"]

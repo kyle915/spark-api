@@ -126,6 +126,13 @@ def _ba_name(recap) -> str:
     return (getattr(recap, "external_ba_name", None) or "").strip()
 
 
+def _file_raw_public_url(blob) -> str | None:
+    blob_name = extract_blob_name_from_url(str(blob or ""))
+    if not blob_name:
+        return None
+    return public_url(blob_name)
+
+
 def _file_public_url(blob) -> str | None:
     blob_name = extract_blob_name_from_url(str(blob or ""))
     if not blob_name:
@@ -236,12 +243,15 @@ def recap_to_public_dict(kind: str, recap) -> dict[str, Any]:
     if kind == "custom":
         files = list(recap.custom_recap_files.all())
         for f in files:
-            url = _file_public_url(getattr(f, "url", None))
+            raw_blob = getattr(f, "url", None)
+            url = _file_public_url(raw_blob)
             if not url:
                 continue
+            raw_url = _file_raw_public_url(raw_blob)
             photos.append(
                 {
                     "url": url,
+                    "rawUrl": raw_url,
                     "name": f.name,
                     "category": getattr(f.file_recap_category, "name", None)
                     or "Uncategorized",
@@ -316,12 +326,15 @@ def recap_to_public_dict(kind: str, recap) -> dict[str, Any]:
     else:
         files = list(recap.recap_files.all())
         for f in files:
-            url = _file_public_url(getattr(f, "file", None))
+            raw_blob = getattr(f, "file", None)
+            url = _file_public_url(raw_blob)
             if not url:
                 continue
+            raw_url = _file_raw_public_url(raw_blob)
             photos.append(
                 {
                     "url": url,
+                    "rawUrl": raw_url,
                     "name": f.name,
                     "category": getattr(f.file_recap_category, "name", None)
                     or "Uncategorized",
