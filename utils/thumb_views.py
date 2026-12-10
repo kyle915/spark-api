@@ -225,7 +225,9 @@ def _upload_thumb_bytes(thumb_blob: str, data: bytes, content_type: str) -> None
     _mark_thumb_exists(thumb_blob)
 
 
-def _heal_missing_jpg_from_heic(blob: str) -> bool:
+def _heal_missing_jpg_from_heic(
+    blob: str, *, skip_exists_check: bool = False
+) -> bool:
     """Self-heal a missing `.jpg` sibling on demand when a `.heic`/`.heif` original exists.
 
     `display_blob_name` rewrites `.heic`/`.HEIC`/`.heif`/`.HEIF` → `.jpg` without
@@ -238,7 +240,7 @@ def _heal_missing_jpg_from_heic(blob: str) -> bool:
     if not blob or not blob.lower().endswith((".jpg", ".jpeg")):
         return False
     try:
-        if blob_exists(blob):
+        if not skip_exists_check and blob_exists(blob):
             return False
         heic_src = find_heic_source_for_jpg(blob, exists_fn=blob_exists)
         if not heic_src:
@@ -305,24 +307,19 @@ def _resolve_thumb_blob(blob: str, width: int, *, prefer_webp: bool = True):
         if _cached_thumb_exists(thumb_blob):
             return thumb_blob
 
-        # Cold thumb miss on a `.jpg` path: if the `.jpg` itself doesn't exist
-        # in GCS yet because it's a rewritten `displayUrl` for an unconverted
-        # `.heic`/`.HEIC`/`.heif`, heal it on demand right now instead of
-        # redirecting `<img>` to a 404 `.jpg`.
-        if _heal_missing_jpg_from_heic(blob):
-            if _cached_thumb_exists(thumb_blob):
-                return thumb_blob
-            if prefer_webp and _cached_thumb_exists(jpg_thumb):
-                return jpg_thumb
-            return blob
-
         # In production (Cloud Tasks configured), never block a live Cloud Run
         # GET worker downloading up to 40 MB + running Pillow resize inline.
-        # Enqueue one deduplicated background thumbnail task and immediately
-        # redirect to an existing legacy JPEG thumb (if any) or the original.
+        # First check if this `.jpg` path is an unconverted HEIC sibling that
+        # needs immediate on-demand healing (otherwise 302ing to `.jpg` 404s).
         from utils import cloud_tasks
 
         if cloud_tasks._is_enabled():
+            if _heal_missing_jpg_from_heic(blob):
+                if _cached_thumb_exists(thumb_blob):
+                    return thumb_blob
+                if prefer_webp and _cached_thumb_exists(jpg_thumb):
+                    return jpg_thumb
+                return blob
             try:
                 enq_key = f"thumb:enq:{int(prefer_webp)}:{blob}"
                 if cache.add(enq_key, 1, timeout=120):
@@ -349,6 +346,12 @@ def _resolve_thumb_blob(blob: str, width: int, *, prefer_webp: bool = True):
             return blob
 
         data = download_blob_bytes(blob)
+        if data is None and _heal_missing_jpg_from_heic(blob, skip_exists_check=True):
+            if _cached_thumb_exists(thumb_blob):
+                return thumb_blob
+            if prefer_webp and _cached_thumb_exists(jpg_thumb):
+                return jpg_thumb
+            data = download_blob_bytes(blob)
         if data is None or len(data) > _MAX_ORIGINAL_BYTES:
             if prefer_webp and _cached_thumb_exists(jpg_thumb):
                 return jpg_thumb
@@ -477,7 +480,7 @@ def ensure_photo_thumbs(
             return []
         data = download_blob_bytes(clean)
         if not data:
-            if _heal_missing_jpg_from_heic(clean):
+            if _heal_missing_jpg_from_heic(clean, skip_exists_check=True):
                 data = download_blob_bytes(clean)
             if not data:
                 return []

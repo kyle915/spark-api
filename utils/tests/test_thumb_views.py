@@ -350,8 +350,11 @@ class TestThumbEndpoint:
             },
         )
         assert resp.status_code == 302
+        from urllib.parse import unquote
+
+        assert " " not in resp["Location"]
         assert (
-            resp["Location"]
+            unquote(resp["Location"])
             == "https://gcs/thumbs/w400/recaps/Kroger #342 Table Setup (1).jpg.webp"
         )
         assert "thumbs/w400/recaps/Kroger #342 Table Setup (1).jpg.webp" in gcs
