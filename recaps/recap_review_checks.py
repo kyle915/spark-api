@@ -39,6 +39,7 @@ recap (or any failure) returns the all-``na`` list.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections import Counter
@@ -69,6 +70,8 @@ CHECK_CODES = (
     "photo_buckets",
     "duplicate_photos",
     "spend_without_receipt",
+    "out_of_template_skus",
+    "sales_exceed_sampled",
 )
 
 
@@ -90,6 +93,8 @@ def _all_na() -> list[dict]:
         _na("duplicate_photos", "Duplicate photos"),
         _na("spend_without_receipt", "Spend receipt"),
         _na("receipt_total_mismatch", "Receipts match spend"),
+        _na("out_of_template_skus", "Template SKU match"),
+        _na("sales_exceed_sampled", "Sales vs sampled"),
     ]
 
 
@@ -123,6 +128,9 @@ class _Facts:
     __slots__ = (
         "exists", "event", "tenant", "ambassador_id", "engagements",
         "samples", "files", "field_pairs", "account_spend", "submit_checks",
+        "template_product_types", "sampled_choice_checks",
+        "product_sample_rows", "products_sold", "consumers_reached",
+        "is_dry_or_seeding",
     )
 
     def __init__(self):
@@ -140,6 +148,14 @@ class _Facts:
         # CustomRecap.submit_checks: what the check-in's answer check found
         # at submit and what the ambassador confirmed.
         self.submit_checks: dict | None = None
+        self.template_product_types: list[str] | None = None
+        # (field_name, selected_options, allowed_options) for Products Sampled fields.
+        self.sampled_choice_checks: list[tuple[str, list[str], list[str]]] = []
+        # (product_name, product_type_name, quantity) for CustomRecapProductSample qty > 0.
+        self.product_sample_rows: list[tuple[str, str, int]] = []
+        self.products_sold: int | None = None
+        self.consumers_reached: int | None = None
+        self.is_dry_or_seeding: bool = False
 
 
 def _file_rows(qs, blob_attr: str) -> list[tuple[str, str]]:
@@ -160,16 +176,59 @@ def _file_rows(qs, blob_attr: str) -> list[tuple[str, str]]:
     return rows
 
 
+def _parse_choice_selection(raw_value: str, field_type_name: str) -> list[str]:
+    text = (raw_value or "").strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                return [str(x).strip() for x in parsed if str(x).strip()]
+        except (TypeError, ValueError):
+            pass
+    if "multi" in (field_type_name or "").lower() and "," in text:
+        return [part.strip() for part in text.split(",") if part.strip()]
+    return [text]
+
+
+def _extract_template_product_types(tpl) -> list[str] | None:
+    from recaps.products_sampled import PRODUCTS_SAMPLED_TYPES_KEY
+
+    layout = getattr(tpl, "layout", None) if tpl is not None else None
+    if not isinstance(layout, dict):
+        return None
+    raw = layout.get(PRODUCTS_SAMPLED_TYPES_KEY)
+    if not isinstance(raw, list) or not raw:
+        return None
+    cleaned = [str(t).strip() for t in raw if str(t).strip()]
+    return cleaned or None
+
+
 def _gather(recap_id: int, is_custom: bool) -> _Facts:
     from recaps.recap_quality import _gather_custom_facts, _gather_legacy_facts
 
     facts = _Facts()
     if is_custom:
-        from recaps.models import CustomFieldValue, CustomRecap
+        from recaps.models import (
+            CustomFieldValue,
+            CustomRecap,
+            CustomRecapProductSample,
+        )
+        from recaps.products_sampled import (
+            is_products_sampled_field,
+            resolve_products_sampled_options,
+        )
 
         recap = (
             CustomRecap.objects.filter(id=recap_id)
-            .select_related("event", "tenant", "event__event_type", "event__tenant")
+            .select_related(
+                "event",
+                "tenant",
+                "custom_recap_template",
+                "event__event_type",
+                "event__tenant",
+            )
             .prefetch_related("custom_recap_files")
             .first()
         )
@@ -183,14 +242,85 @@ def _gather(recap_id: int, is_custom: bool) -> _Facts:
         base = _gather_custom_facts(recap)
         facts.engagements = base.total_engagements
         facts.samples = base.samples_distributed
+        facts.products_sold = base.products_sold
+        facts.consumers_reached = base.consumers_reached
         facts.files = _file_rows(recap.custom_recap_files.all(), "url")
-        facts.field_pairs = [
-            (name or "", value or "", type_name or "")
-            for name, value, type_name in CustomFieldValue.objects.filter(
-                custom_recap=recap
-            ).values_list(
-                "custom_field__name", "value", "custom_field__custom_field_type__name"
+
+        tpl = getattr(recap, "custom_recap_template", None)
+        tpl_product_types = _extract_template_product_types(tpl)
+        facts.template_product_types = tpl_product_types
+
+        tpl_name_low = (getattr(tpl, "name", "") or "").lower()
+        ev_type_low = (
+            getattr(getattr(recap.event, "event_type", None), "name", "") or ""
+        ).lower()
+        is_dry_or_seeding = (
+            "seeding" in tpl_name_low
+            or "drop" in tpl_name_low
+            or "seeding" in ev_type_low
+            or "drop" in ev_type_low
+            or "dry demo" in tpl_name_low
+            or "dry demo" in ev_type_low
+        )
+
+        cfv_rows = list(
+            CustomFieldValue.objects.filter(custom_recap=recap).select_related(
+                "custom_field",
+                "custom_field__custom_field_type",
             )
+        )
+        for cfv in cfv_rows:
+            cf = cfv.custom_field
+            fname = (getattr(cf, "name", "") or "").strip()
+            val = cfv.value or ""
+            ftype = (
+                getattr(getattr(cf, "custom_field_type", None), "name", "") or ""
+            ).strip()
+            facts.field_pairs.append((fname, val, ftype))
+
+            if "dry demo" in fname.lower() and str(val).strip().lower() in (
+                "yes",
+                "true",
+                "1",
+            ):
+                is_dry_or_seeding = True
+
+            if is_products_sampled_field(fname) and "select" in ftype.lower():
+                selected = _parse_choice_selection(val, ftype)
+                stored_opts = [
+                    str(o).strip()
+                    for o in (getattr(cf, "options", None) or [])
+                    if str(o).strip()
+                ]
+                if tpl_product_types or not stored_opts:
+                    allowed_opts = resolve_products_sampled_options(
+                        field_name=fname,
+                        tenant=recap.tenant,
+                        stored=stored_opts,
+                        product_types=tpl_product_types,
+                    )
+                else:
+                    allowed_opts = stored_opts
+                if allowed_opts:
+                    facts.sampled_choice_checks.append(
+                        (fname, selected, allowed_opts)
+                    )
+
+        facts.is_dry_or_seeding = is_dry_or_seeding
+        facts.product_sample_rows = [
+            (
+                (getattr(row.product, "name", "") or "").strip(),
+                (
+                    getattr(
+                        getattr(row.product, "product_type", None), "name", ""
+                    )
+                    or ""
+                ).strip(),
+                int(row.quantity or 0),
+            )
+            for row in CustomRecapProductSample.objects.filter(
+                custom_recap=recap, quantity__gt=0
+            ).select_related("product", "product__product_type")
         ]
         return facts
 
@@ -211,6 +341,8 @@ def _gather(recap_id: int, is_custom: bool) -> _Facts:
     base = _gather_legacy_facts(recap)
     facts.engagements = base.total_engagements
     facts.samples = base.samples_distributed
+    facts.products_sold = base.products_sold
+    facts.consumers_reached = base.consumers_reached
     facts.files = _file_rows(recap.recap_files.all(), "file")
     if recap.account_spend_amount is not None:
         try:
@@ -576,6 +708,113 @@ def _check_receipt_total(recap_id: int, is_custom: bool, facts: _Facts) -> dict:
     )
 
 
+_SKU_SEP_RE = re.compile(r"\s*(?:—|–|·|•|\s-\s)\s*")
+
+
+def _norm_sku_option(label: str) -> str:
+    collapsed = re.sub(r"\s+", " ", (label or "").strip().lower())
+    return _SKU_SEP_RE.sub(" — ", collapsed)
+
+
+def _check_out_of_template_skus(facts: _Facts) -> dict:
+    """Flag Products Sampled choices or positive CustomRecapProductSample rows
+    that fall outside this template's allowed product lines/options."""
+    label = "Template SKU match"
+    unlisted: list[str] = []
+    seen_unlisted: set[str] = set()
+    checked_any = False
+
+    def _add_unlisted(raw_label: str) -> None:
+        cleaned = (raw_label or "").strip()
+        if not cleaned:
+            return
+        key = _norm_sku_option(cleaned)
+        if key not in seen_unlisted:
+            seen_unlisted.add(key)
+            unlisted.append(cleaned)
+
+    for _fname, selected, allowed_opts in facts.sampled_choice_checks:
+        if not allowed_opts:
+            continue
+        allowed_norm = {_norm_sku_option(o) for o in allowed_opts}
+        allowed_bare = {
+            _norm_sku_option(o.split(" — ", 1)[1])
+            for o in allowed_opts
+            if " — " in _norm_sku_option(o)
+        }
+        for sel in selected:
+            checked_any = True
+            sel_norm = _norm_sku_option(sel)
+            if sel_norm in allowed_norm:
+                continue
+            # Allow a bare flavor name when it unambiguously matches an allowed
+            # option's flavor and the selection itself has no brand/category prefix.
+            if " — " not in sel_norm and sel_norm in allowed_bare:
+                continue
+            _add_unlisted(sel)
+
+    wanted_types = {
+        str(t).strip().lower()
+        for t in (facts.template_product_types or [])
+        if str(t).strip()
+    }
+    if wanted_types and facts.product_sample_rows:
+        for pname, ptype, qty in facts.product_sample_rows:
+            if qty <= 0:
+                continue
+            checked_any = True
+            if ptype and ptype.strip().lower() not in wanted_types:
+                _add_unlisted(f"{ptype} — {pname}" if pname else ptype)
+
+    if unlisted:
+        preview = ", ".join(unlisted[:3])
+        if len(unlisted) > 3:
+            preview += f" (+{len(unlisted) - 3} more)"
+        return _check(
+            "out_of_template_skus",
+            f"Out-of-template SKU{'s' if len(unlisted) > 1 else ''}: {preview}",
+            "flag",
+            f"{len(unlisted)} unlisted SKU selection(s) outside template product list",
+        )
+    if checked_any:
+        return _check(
+            "out_of_template_skus",
+            "Sampled SKUs match template",
+            "pass",
+            "All selected SKUs belong to this template",
+        )
+    return _na("out_of_template_skus", label)
+
+
+def _check_sales_exceed_sampled(facts: _Facts) -> dict:
+    """Flag when units sold exceed the largest sampled count (samples poured or
+    consumers sampled), excluding dry demos and product-seeding drop-offs."""
+    label = "Sales vs sampled"
+    if facts.is_dry_or_seeding:
+        return _na("sales_exceed_sampled", label)
+    sold = facts.products_sold
+    candidates = [
+        v for v in (facts.samples, facts.consumers_reached) if v is not None and v > 0
+    ]
+    if sold is None or not candidates:
+        return _na("sales_exceed_sampled", label)
+    ceiling = max(candidates)
+    detail = f"{sold:,} units sold vs {ceiling:,} sampled"
+    if sold > ceiling:
+        return _check(
+            "sales_exceed_sampled",
+            f"Units sold ({sold:,}) exceed sampled count ({ceiling:,}) — check counts",
+            "flag",
+            detail,
+        )
+    return _check(
+        "sales_exceed_sampled",
+        "Units sold fit sampled count",
+        "pass",
+        detail,
+    )
+
+
 # Codes of the ambassador's submit-time findings carry this prefix so they
 # never collide with the fixed checks above (or with the quality flags of the
 # same name) in the Needs-review triage.
@@ -651,6 +890,8 @@ def recap_review_checks(
             _check_duplicates(facts),
             _check_spend(facts, buckets),
             _check_receipt_total(rid, is_custom, facts),
+            _check_out_of_template_skus(facts),
+            _check_sales_exceed_sampled(facts),
         ] + (_submit_check_rows(facts) if include_staff_only else [])
     except Exception:
         return _all_na()

@@ -48,7 +48,9 @@ RETRY_AFTER = timedelta(hours=6)
 # Most telling first. The first raised code in this order decides the
 # "look at this first" sentence.
 _PRIORITY: tuple[str, ...] = (
+    "out_of_template_skus",
     "sold_exceeds_sampled",
+    "sales_exceed_sampled",
     "photo_reuse",
     "engagements_rate",
     "implausible_value",
@@ -70,7 +72,9 @@ _PRIORITY: tuple[str, ...] = (
 _RANK = {code: i for i, code in enumerate(_PRIORITY)}
 
 _LOOK_FIRST: dict[str, str] = {
+    "out_of_template_skus": "Remove the unlisted products first.",
     "sold_exceeds_sampled": "Check the sold count first.",
+    "sales_exceed_sampled": "Check the sold count first.",
     "photo_reuse": "Compare the photos first.",
     "engagements_rate": "Check the counts for a typo first.",
     "implausible_value": "Check the counts for a typo first.",
@@ -98,8 +102,16 @@ def _plural(n, one: str, many: str) -> str:
 def _fragment(code: str, n: dict) -> str:
     """The flag as a lower-case clause, from its code and numbers alone."""
     try:
+        if code == "out_of_template_skus" and n:
+            u = n["unlisted"]
+            return (
+                f"{u} {_plural(u, 'product', 'products')} outside this template "
+                f"{_plural(u, 'was', 'were')} marked"
+            )
         if code == "sold_exceeds_sampled" and n:
             return f"sold {n['sold']} against {n['sampled']} samples handed out"
+        if code == "sales_exceed_sampled" and n:
+            return f"sold {n['sold']} units against {n['sampled']} sampled"
         if code == "photo_reuse" and n:
             photos = n["photos"]
             where = (
@@ -153,7 +165,9 @@ def _fragment(code: str, n: dict) -> str:
 
 
 _BARE: dict[str, str] = {
+    "out_of_template_skus": "products outside the template were marked",
     "sold_exceeds_sampled": "more was sold than was handed out",
+    "sales_exceed_sampled": "more units were sold than sampled",
     "photo_reuse": "a photo also appears on another recap",
     "engagements_rate": "the counts are too high for the shift length",
     "implausible_value": "a count is too large to be right",
@@ -187,6 +201,8 @@ _OVERRUN_RE = re.compile(r"On the clock ([\d.]+)h for a ([\d.]+)h shift")
 _BUCKETS_RE = re.compile(r"(\d+)/(\d+) required buckets")
 _DUPES_RE = re.compile(r"(\d+) duplicate filing")
 _MONEY_RE = re.compile(r"\$([\d,]+(?:\.\d\d)?)")
+_UNLISTED_RE = re.compile(r"(\d+) unlisted SKU")
+_SOLD_SAMPLED_RE = re.compile(r"([\d,]+) units sold vs ([\d,]+) sampled")
 
 
 def _check_numbers(code: str, label: str, detail: str) -> dict:
@@ -226,6 +242,14 @@ def _check_numbers(code: str, label: str, detail: str) -> dict:
             if label.startswith("Receipts total"):
                 return {"receipts": amounts[0], "entered": amounts[1]}
             return {"entered": amounts[0], "receipts": amounts[1]}
+    elif code == "out_of_template_skus":
+        m = _UNLISTED_RE.search(detail)
+        if m:
+            return {"unlisted": int(m.group(1))}
+    elif code == "sales_exceed_sampled":
+        m = _SOLD_SAMPLED_RE.search(detail)
+        if m:
+            return {"sold": m.group(1), "sampled": m.group(2)}
     return {}
 
 
@@ -279,6 +303,8 @@ def gather_signals(recap_id: int, is_custom: bool) -> list[dict]:
             continue
         code = str(check.get("code") or "")
         if code:
+            if code == "sales_exceed_sampled" and "sold_exceeds_sampled" in signals:
+                continue
             signals[code] = _check_numbers(
                 code, str(check.get("label") or ""), str(check.get("detail") or "")
             )

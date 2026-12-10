@@ -486,3 +486,241 @@ class TestRecapReviewChecksResolver(AmbassadorsGraphQLTestCase):
             )
         ]
         assert not any(code.startswith("ba_check_") for code in codes)
+
+
+class TestPureOutOfTemplateAndSalesMathChecks:
+    """Pure unit tests (no DB required) for out_of_template_skus and sales_exceed_sampled."""
+
+    def test_out_of_template_skus_flags_cayman_jack_on_long_drink_template(self):
+        from recaps.recap_review_checks import _Facts, _check_out_of_template_skus
+
+        facts = _Facts()
+        facts.template_product_types = ["The Finnish Long Drink"]
+        facts.sampled_choice_checks = [
+            (
+                "Products Sampled",
+                [
+                    "Cayman Jack — Mango Margarita",
+                    "Cayman Jack · Grilled Pineapple Margarita",
+                    "The Finnish Long Drink — Pineapple",
+                ],
+                [
+                    "The Finnish Long Drink — Pineapple",
+                    "The Finnish Long Drink — Traditional Citrus",
+                ],
+            )
+        ]
+        res = _check_out_of_template_skus(facts)
+        assert res["status"] == "flag"
+        assert "Cayman Jack" in res["label"]
+        assert "2 unlisted SKU" in res["detail"]
+
+    def test_out_of_template_skus_passes_valid_long_drink_and_separator_variants(self):
+        from recaps.recap_review_checks import _Facts, _check_out_of_template_skus
+
+        facts = _Facts()
+        facts.template_product_types = ["The Finnish Long Drink"]
+        facts.sampled_choice_checks = [
+            (
+                "Products Sampled",
+                [
+                    "The Finnish Long Drink · Pineapple",
+                    "The Finnish Long Drink — Traditional Citrus",
+                ],
+                [
+                    "The Finnish Long Drink — Pineapple",
+                    "The Finnish Long Drink — Traditional Citrus",
+                ],
+            )
+        ]
+        res = _check_out_of_template_skus(facts)
+        assert res["status"] == "pass"
+
+    def test_out_of_template_skus_flags_out_of_type_product_sample_rows(self):
+        from recaps.recap_review_checks import _Facts, _check_out_of_template_skus
+
+        facts = _Facts()
+        facts.template_product_types = ["The Finnish Long Drink"]
+        facts.product_sample_rows = [
+            ("Mango Margarita", "Cayman Jack", 12),
+            ("Pineapple", "The Finnish Long Drink", 24),
+        ]
+        res = _check_out_of_template_skus(facts)
+        assert res["status"] == "flag"
+        assert "Cayman Jack — Mango Margarita" in res["label"]
+
+    def test_out_of_template_skus_passes_explicit_custom_flavor_options(self):
+        from recaps.recap_review_checks import _Facts, _check_out_of_template_skus
+
+        facts = _Facts()
+        facts.sampled_choice_checks = [
+            ("Products sampled", ["Mango", "Lime"], ["Mango", "Lime", "Peach"])
+        ]
+        res = _check_out_of_template_skus(facts)
+        assert res["status"] == "pass"
+
+    def test_sales_exceed_sampled_flags_and_skips_dry_demos(self):
+        from recaps.recap_review_checks import _Facts, _check_sales_exceed_sampled
+
+        flagged = _Facts()
+        flagged.products_sold = 85
+        flagged.consumers_reached = 30
+        flagged.samples = 30
+        res = _check_sales_exceed_sampled(flagged)
+        assert res["status"] == "flag"
+        assert "85" in res["label"] and "30" in res["label"]
+
+        ok = _Facts()
+        ok.products_sold = 35
+        ok.consumers_reached = 20
+        ok.samples = 60  # multiple pours per consumer
+        assert _check_sales_exceed_sampled(ok)["status"] == "pass"
+
+        dry = _Facts()
+        dry.products_sold = 50
+        dry.consumers_reached = 10
+        dry.is_dry_or_seeding = True
+        assert _check_sales_exceed_sampled(dry)["status"] == "na"
+
+
+@pytest.mark.django_db(transaction=True)
+class TestOutOfTemplateSkuAndSalesMathDb(AmbassadorsGraphQLTestCase):
+    @pytest.fixture(autouse=True)
+    def setup(self, db):
+        from events.models import Product, ProductType
+
+        self.roles = self.setup_default_roles()
+        self.user = self.get_system_user()
+        self.tenant = self.create_tenant(name="MAB Review Check Brand")
+        self.et = self.create_event_type(name="Retail Sampling", tenant=self.tenant)
+        self.ld_type = ProductType.objects.create(
+            tenant=self.tenant, name="The Finnish Long Drink", created_by=self.user
+        )
+        self.cj_type = ProductType.objects.create(
+            tenant=self.tenant, name="Cayman Jack", created_by=self.user
+        )
+        self.ld_sku = Product.objects.create(
+            tenant=self.tenant,
+            product_type=self.ld_type,
+            name="Pineapple",
+            created_by=self.user,
+        )
+        self.cj_sku = Product.objects.create(
+            tenant=self.tenant,
+            product_type=self.cj_type,
+            name="Mango Margarita",
+            created_by=self.user,
+        )
+        self.tpl = recap_models.CustomRecapTemplate.objects.create(
+            tenant=self.tenant,
+            name="Mark Anthony Brands-Retail Sampling",
+            event_type=self.et,
+            layout={"productsSampledProductTypes": ["The Finnish Long Drink"]},
+            created_by=self.user,
+        )
+        self.multi = recap_models.CustomRecapFieldType.objects.create(
+            name="multiselect", created_by=self.user
+        )
+        self.num = recap_models.CustomRecapFieldType.objects.create(
+            name="number", created_by=self.user
+        )
+        self.sec = recap_models.RecapSection.objects.create(
+            tenant=self.tenant, name="Sampling", order=0, created_by=self.user
+        )
+        self.f_products = recap_models.CustomField.objects.create(
+            custom_recap_template=self.tpl,
+            recap_section=self.sec,
+            custom_field_type=self.multi,
+            name="Products Sampled",
+            options=["The Finnish Long Drink — Pineapple"],
+            order=0,
+            created_by=self.user,
+        )
+        self.f_sampled = recap_models.CustomField.objects.create(
+            custom_recap_template=self.tpl,
+            recap_section=self.sec,
+            custom_field_type=self.num,
+            name="Total number of consumers sampled",
+            order=1,
+            created_by=self.user,
+        )
+        self.f_sold = recap_models.CustomField.objects.create(
+            custom_recap_template=self.tpl,
+            recap_section=self.sec,
+            custom_field_type=self.num,
+            name="Single cans sold",
+            order=2,
+            created_by=self.user,
+        )
+        self.event = self.create_event(
+            name="Total Wine Long Drink",
+            tenant=self.tenant,
+            event_type=self.et,
+        )
+
+    def test_db_flags_out_of_template_sku_and_sales_exceeding_sampled(self):
+        import json
+
+        from recaps.review_triage import triage_recap
+
+        recap = recap_models.CustomRecap.objects.create(
+            name="Polluted Long Drink Recap",
+            event=self.event,
+            tenant=self.tenant,
+            custom_recap_template=self.tpl,
+            created_by=self.user,
+            updated_by=self.user,
+            total_engagements=25,
+        )
+        recap_models.CustomFieldValue.objects.create(
+            custom_recap=recap,
+            custom_field=self.f_products,
+            value=json.dumps(
+                [
+                    "Cayman Jack — Mango Margarita",
+                    "The Finnish Long Drink — Pineapple",
+                ]
+            ),
+            created_by=self.user,
+        )
+        recap_models.CustomFieldValue.objects.create(
+            custom_recap=recap,
+            custom_field=self.f_sampled,
+            value="25",
+            created_by=self.user,
+        )
+        recap_models.CustomFieldValue.objects.create(
+            custom_recap=recap,
+            custom_field=self.f_sold,
+            value="60",
+            created_by=self.user,
+        )
+        recap_models.CustomRecapProductSample.objects.create(
+            custom_recap=recap,
+            product=self.cj_sku,
+            quantity=10,
+            created_by=self.user,
+        )
+
+        checks = _by_code(recap_review_checks(recap.id, is_custom=True))
+        assert checks["out_of_template_skus"]["status"] == "flag"
+        assert "Cayman Jack — Mango Margarita" in checks["out_of_template_skus"]["label"]
+        assert checks["sales_exceed_sampled"]["status"] == "flag"
+        triage = triage_recap(recap.id, is_custom=True)
+        assert triage["label"] == "needs_eyes"
+        assert any(r["code"] == "out_of_template_skus" for r in triage["reasons"])
+
+        # After removing Cayman Jack and fixing cans sold <= sampled, both pass.
+        recap_models.CustomFieldValue.objects.filter(
+            custom_recap=recap, custom_field=self.f_products
+        ).update(value=json.dumps(["The Finnish Long Drink — Pineapple"]))
+        recap_models.CustomFieldValue.objects.filter(
+            custom_recap=recap, custom_field=self.f_sold
+        ).update(value="12")
+        recap_models.CustomRecapProductSample.objects.filter(
+            custom_recap=recap, product=self.cj_sku
+        ).delete()
+
+        clean_checks = _by_code(recap_review_checks(recap.id, is_custom=True))
+        assert clean_checks["out_of_template_skus"]["status"] == "pass"
+        assert clean_checks["sales_exceed_sampled"]["status"] == "pass"
