@@ -614,6 +614,11 @@ def _precheck_cache_key(campaign_id: int, image_sha256: str) -> str:
     return f"rcpt_precheck:v1:{int(campaign_id)}:{image_sha256}"
 
 
+def _receipt_short_code(receipt) -> str:
+    raw = str(getattr(receipt, "uuid", None) or getattr(receipt, "id", "") or "")
+    return f"RC-{raw[-4:].upper()}" if raw else ""
+
+
 def _campaign_display_payload(campaign) -> dict[str, Any]:
     """The subset of campaign/brand info the public upload page renders."""
     reward = campaign.reward_amount or Decimal("0")
@@ -934,7 +939,7 @@ def public_campaign_submit_view(
         logger.debug("campaign receipt submit notification skipped receipt=%s", receipt.id)
 
     claim_token = make_receipt_claim_token(campaign.id, receipt.id)
-    receipt_code = f"RC-{str(receipt.uuid)[-4:].upper()}"
+    receipt_code = _receipt_short_code(receipt)
     return JsonResponse(
         {
             "ok": True,
@@ -1000,7 +1005,7 @@ def public_campaign_claim_status_view(
         {
             "ok": True,
             "claim": {
-                "receiptCode": f"RC-{str(receipt.uuid)[-4:].upper()}",
+                "receiptCode": _receipt_short_code(receipt),
                 "stage": stage,
                 "status": receipt.status,
                 "rewardLabel": f"${reward_val:.2f}",
