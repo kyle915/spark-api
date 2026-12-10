@@ -661,7 +661,7 @@ class TestOutOfTemplateSkuAndSalesMathDb(AmbassadorsGraphQLTestCase):
     def test_db_flags_out_of_template_sku_and_sales_exceeding_sampled(self):
         import json
 
-        from recaps.review_triage import triage_recap
+        from recaps.review_triage import recap_review_triage
 
         recap = recap_models.CustomRecap.objects.create(
             name="Polluted Long Drink Recap",
@@ -706,7 +706,7 @@ class TestOutOfTemplateSkuAndSalesMathDb(AmbassadorsGraphQLTestCase):
         assert checks["out_of_template_skus"]["status"] == "flag"
         assert "Cayman Jack — Mango Margarita" in checks["out_of_template_skus"]["label"]
         assert checks["sales_exceed_sampled"]["status"] == "flag"
-        triage = triage_recap(recap.id, is_custom=True)
+        triage = recap_review_triage(recap.id, is_custom=True)
         assert triage["label"] == "needs_eyes"
         assert any(r["code"] == "out_of_template_skus" for r in triage["reasons"])
 
