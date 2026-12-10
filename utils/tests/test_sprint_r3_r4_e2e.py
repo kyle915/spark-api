@@ -645,7 +645,7 @@ class TestFlyDeployDisabledContract(SimpleTestCase):
     def test_fly_deploy_yml_absent_and_disabled_present(self):
         wf_dir = BASE_DIR / ".github" / "workflows"
         self.assertFalse((wf_dir / "fly-deploy.yml").exists())
-        disabled = wf_dir / "fly-deploy.yml.disabled"
+        disabled = BASE_DIR / "docs" / "retired_workflows" / "fly-deploy.yml.disabled"
         self.assertTrue(disabled.exists())
         self.assertIn("flyctl deploy", disabled.read_text())
 
