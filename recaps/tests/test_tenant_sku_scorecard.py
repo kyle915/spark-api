@@ -46,6 +46,14 @@ query TenantSkuScorecard(
     totalSamples
     totalUnitsSold
     unattributedUnitsSold
+    retailers {
+      retailerName
+      demosCount
+      samplesCount
+      unitsSold
+      unitsPerDemo
+      conversionPct
+    }
     startDate
     endDate
     items {
@@ -66,6 +74,7 @@ query TenantSkuScorecard(
         samplesCount
         unitsSold
         unitsPerDemo
+        conversionPct
       }
       feedbackThemes {
         category
@@ -522,7 +531,7 @@ class TestTenantSkuScorecard(AmbassadorsGraphQLTestCase):
         assert trop["samplesCount"] == 140
         assert trop["unitsSold"] == 40
         assert trop["unitsPerDemo"] == 5.7
-        assert trop["conversionPct"] == 28.6  # 40 / 140 * 100
+        assert trop["conversionPct"] == 32.1  # (40 + 5 weighted from r2) / 140 * 100
         # First-time across r1 (40/80) + legacy_recap (15/30) = 55 / 110 = 50.0%
         assert trop["firstTimePct"] == 50.0
         assert trop["themesSource"] == "deterministic"
@@ -539,6 +548,13 @@ class TestTenantSkuScorecard(AmbassadorsGraphQLTestCase):
         assert lime["productName"] == "Classic Lime"
         assert lime["samplesCount"] == 50
         assert lime["unitsSold"] == 6
+        assert lime["conversionPct"] == 22.0  # (6 + 5 weighted from r2) / 50 * 100
+
+        # Window-level retailers capture combined-total multi-SKU sales (HEB: 26 + 10 = 36).
+        ret_by_name = {r["retailerName"]: r for r in sc["retailers"]}
+        assert ret_by_name["HEB"]["unitsSold"] == 36
+        assert ret_by_name["HEB"]["demosCount"] == 2
+        assert ret_by_name["HEB"]["conversionPct"] == 30.0  # 36 / (80 + 40) * 100
 
         # R10 Territory filter: states=["TX"] and chains=["Whole Foods"]
         tx_wf = await self._execute_query_authenticated(
@@ -1221,3 +1237,149 @@ class TestTenantSkuScorecard(AmbassadorsGraphQLTestCase):
         # Total attributed = 9 + 7 + 4 + 5 = 25; unattributed = 6 (ambiguous) + 11 (combined recap) = 17.
         assert sc["totalUnitsSold"] == 25
         assert sc["unattributedUnitsSold"] == 17
+
+    @pytest.mark.asyncio
+    async def test_choice_sampled_skus_multi_sku_conversion_and_window_retailers(self):
+        """Multi-SKU combined-total demos and 'Products Sampled' / 'What flavors were
+        available to taste?' fields pull all sampled SKUs into conversionPct while
+        keeping unitsSold strict and excluding Out-of-Stock pickers."""
+
+        def _seed():
+            kroger = self._retailer("Kroger #44")
+            total_wine = self._retailer("Total Wine & More #12")
+            sprouts = self._retailer("Sprouts")
+            peach = event_models.Product.objects.create(
+                name="Peach",
+                product_type=self.ptype,
+                tenant=self.tenant,
+                created_by=self.sys,
+            )
+            ms_type, _ = recap_models.CustomRecapFieldType.objects.get_or_create(
+                name="multiselect", defaults={"created_by": self.sys}
+            )
+            f_products_sampled = recap_models.CustomField.objects.create(
+                name="Products Sampled",
+                custom_recap_template=self.template,
+                custom_field_type=ms_type,
+                recap_section=self.section,
+                created_by=self.sys,
+            )
+            f_flavors_tasted = recap_models.CustomField.objects.create(
+                name="What flavors were available to taste?",
+                custom_recap_template=self.template,
+                custom_field_type=self.text_field_type,
+                recap_section=self.section,
+                created_by=self.sys,
+            )
+            f_oos = recap_models.CustomField.objects.create(
+                name="Out of stock SKUs",
+                custom_recap_template=self.template,
+                custom_field_type=ms_type,
+                recap_section=self.section,
+                options=["12oz Can — Mango Chill"],
+                created_by=self.sys,
+            )
+
+            # 1) Solo Peach demo at Sprouts: 20 sampled, 5 sold -> 25.0%
+            _e1, r1 = self._make_event_and_custom_recap(
+                retailer=sprouts, state=self.tx_state, day_offset=1
+            )
+            recap_models.CustomRecapProductSample.objects.create(
+                custom_recap=r1, product=peach, quantity=20, created_by=self.sys
+            )
+            self._add_cfv(r1, self.f_sampled, "20")
+            self._add_cfv(r1, self.f_sold_total, "5")
+
+            # 2) Multi-SKU combined-total demo at Kroger via CustomRecapProductSample:
+            #    Peach=40, Tropical=40, Lime=20 (total 100), 40 total units sold -> 40.0%
+            _e2, r2 = self._make_event_and_custom_recap(
+                retailer=kroger, state=self.tx_state, day_offset=2
+            )
+            recap_models.CustomRecapProductSample.objects.create(
+                custom_recap=r2, product=peach, quantity=40, created_by=self.sys
+            )
+            recap_models.CustomRecapProductSample.objects.create(
+                custom_recap=r2, product=self.tropical, quantity=40, created_by=self.sys
+            )
+            recap_models.CustomRecapProductSample.objects.create(
+                custom_recap=r2, product=self.lime, quantity=20, created_by=self.sys
+            )
+            self._add_cfv(r2, self.f_sampled, "100")
+            self._add_cfv(r2, self.f_sold_total, "40")
+
+            # 3) Multi-SKU combined-total demo at Total Wine via "Products Sampled" JSON
+            #    multiselect ONLY (no CustomRecapProductSample rows): 60 sampled, 24 sold (40.0%)
+            _e3, r3 = self._make_event_and_custom_recap(
+                retailer=total_wine, state=self.fl_state, day_offset=3
+            )
+            self._add_cfv(
+                r3,
+                f_products_sampled,
+                json.dumps(["12oz Can — Peach", "12oz Can — Mango Chill"]),
+            )
+            self._add_cfv(r3, self.f_sampled, "60")
+            self._add_cfv(r3, self.f_sold_total, "24")
+
+            # 4) Comma-separated "What flavors were available to taste?" demo with OOS picker:
+            #    OOS SKU must NOT be added to sampled SKUs when not tasted.
+            _e4, r4 = self._make_event_and_custom_recap(
+                retailer=total_wine, state=self.fl_state, day_offset=4
+            )
+            self._add_cfv(r4, f_flavors_tasted, "Tropical Punch, Classic Lime")
+            self._add_cfv(r4, f_oos, json.dumps(["12oz Can — Mango Chill"]))
+            self._add_cfv(r4, self.f_sampled, "40")
+            self._add_cfv(r4, self.f_sold_total, "16")
+
+            return peach.id
+
+        peach_id = await sync_to_async(_seed)()
+
+        res = await self._execute_query_authenticated(
+            SKU_SCORECARD_QUERY,
+            {
+                "tenantId": str(self.tenant.id),
+                "startDate": self.start,
+                "endDate": self.end,
+                "limit": 200,
+            },
+            self.client_user,
+            self.endpoint,
+        )
+        assert res.errors is None, res.errors
+        sc = res.data["tenantSkuScorecard"]
+        by_id = {int(i["productId"]): i for i in sc["items"]}
+
+        # All 4 SKUs are pulled in with accurate conversion rates (Peach is 36.7%, NOT 5/90 = 5.6%!).
+        assert set(by_id.keys()) == {
+            peach_id,
+            self.tropical.id,
+            self.lime.id,
+            self.mango.id,
+        }
+        # Strict direct unitsSold still never splits multi-SKU combined totals:
+        assert sc["totalUnitsSold"] == 5
+        assert sc["unattributedUnitsSold"] == 80  # 40 + 24 + 16
+        assert by_id[peach_id]["unitsSold"] == 5
+        assert by_id[self.tropical.id]["unitsSold"] == 0
+        assert by_id[self.lime.id]["unitsSold"] == 0
+        assert by_id[self.mango.id]["unitsSold"] == 0
+
+        # Mango Chill was only sampled in r3 (NOT counted from OOS picker in r4):
+        assert by_id[self.mango.id]["demosCount"] == 1
+        assert by_id[self.mango.id]["samplesCount"] == 30
+        assert by_id[self.mango.id]["conversionPct"] == 40.0
+
+        # Peach: r1 (5/20) + r2 (16/40) + r3 (12/30) = 33 / 90 = 36.7%
+        assert by_id[peach_id]["conversionPct"] == 36.7
+        assert by_id[self.tropical.id]["conversionPct"] == 40.0
+        assert by_id[self.lime.id]["conversionPct"] == 40.0
+
+        # Window-level retailers include all 3 banners from combined-total recaps:
+        ret_by_name = {r["retailerName"]: r for r in sc["retailers"]}
+        assert ret_by_name["Kroger"]["unitsSold"] == 40
+        assert ret_by_name["Kroger"]["conversionPct"] == 40.0
+        assert ret_by_name["Total Wine & More"]["unitsSold"] == 40
+        assert ret_by_name["Total Wine & More"]["demosCount"] == 2
+        assert ret_by_name["Total Wine & More"]["conversionPct"] == 40.0
+        assert ret_by_name["Sprouts"]["unitsSold"] == 5
+        assert ret_by_name["Sprouts"]["conversionPct"] == 25.0

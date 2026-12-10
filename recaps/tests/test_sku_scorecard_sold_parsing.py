@@ -10,6 +10,9 @@ from recaps.sku_scorecard import (
     MAX_LIMIT,
     _SkuLabelMatcher,
     _extract_sold_sku_label,
+    _float_conversion_pct,
+    _is_sampled_sku_field,
+    _parse_sampled_sku_pids,
 )
 
 
@@ -225,4 +228,75 @@ class TestSkuLabelMatcher:
 
         assert matched == {1: 9, 5: 7, 3: 4, 6: 5}
         assert unmatched == 6
+
+
+class TestSampledSkuChoiceFieldsAndConversionMath:
+    def setup_method(self):
+        self.products = [
+            _FakeProduct(10, "Rest-in-Peach"),
+            _FakeProduct(11, "Mango Chainsaw"),
+            _FakeProduct(12, "Severed Lime"),
+            _FakeProduct(13, "Killer Cola"),
+        ]
+        self.matcher = _SkuLabelMatcher(self.products, tenant_name="Liquid Death")
+        self.catalog_keys = {
+            "rest-in-peach",
+            "iced tea — rest-in-peach",
+            "mango chainsaw",
+            "sparkling — mango chainsaw",
+            "severed lime",
+            "killer cola",
+        }
+
+    def test_identifies_sampled_sku_fields_and_rejects_oos_or_sold_counts(self):
+        assert _is_sampled_sku_field(
+            "Products Sampled", "multiselect", None, self.catalog_keys
+        )
+        assert _is_sampled_sku_field(
+            "Cases Dropped by SKU", "multiselect", None, self.catalog_keys
+        )
+        assert _is_sampled_sku_field(
+            "What flavors were available to taste?", "text", None, self.catalog_keys
+        )
+        assert _is_sampled_sku_field(
+            "Flavors poured",
+            "multiselect",
+            ["Iced Tea — Rest-in-Peach", "Sparkling — Mango Chainsaw"],
+            self.catalog_keys,
+        )
+        # Out-of-stock pickers and numeric count / sold fields must NOT count as sampled SKUs.
+        assert not _is_sampled_sku_field(
+            "Out of stock SKUs",
+            "multiselect",
+            ["Iced Tea — Rest-in-Peach"],
+            self.catalog_keys,
+        )
+        assert not _is_sampled_sku_field(
+            "How many single cans did consumers purchase?",
+            "number",
+            None,
+            self.catalog_keys,
+        )
+        assert not _is_sampled_sku_field(
+            "Total Samples Given Out", "number", None, self.catalog_keys
+        )
+
+    def test_parses_json_array_and_delimited_sampled_skus(self):
+        valid = {10, 11, 12, 13}
+        json_val = '["Iced Tea — Rest-in-Peach", "Sparkling — Mango Chainsaw", "Nonactive"]'
+        assert _parse_sampled_sku_pids(json_val, self.matcher, valid) == {10, 11}
+
+        csv_val = "Severed Lime, Killer Cola, 42, N/A"
+        assert _parse_sampled_sku_pids(csv_val, self.matcher, valid) == {12, 13}
+
+        multiline_val = "• Rest-in-Peach\n- Severed Lime"
+        assert _parse_sampled_sku_pids(multiline_val, self.matcher, valid) == {10, 12}
+
+    def test_float_conversion_pct_guards_zero_and_over_100pct(self):
+        assert _float_conversion_pct(0.0, 50.0) is None
+        assert _float_conversion_pct(10.0, 0.0) is None
+        assert _float_conversion_pct(5.0, 2.0) is None  # never >100%
+        assert _float_conversion_pct(45.0, 140.0) == 32.1
+        assert _float_conversion_pct(29.0, 80.0) == 36.2
+        assert _float_conversion_pct(20.0, 20.0) == 100.0
 

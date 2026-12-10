@@ -19,6 +19,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import date
 import hashlib
+import json
 import logging
 import os
 import re
@@ -70,6 +71,12 @@ from recaps.models import (
     ProductSamples,
     Recap,
 )
+from recaps.product_choice_fields import (
+    catalog_keys_for_products,
+    is_product_choice_field,
+    option_product_name,
+)
+from recaps.products_sampled import is_products_sampled_field
 from recaps.report_cache import REPORT_CACHE_TTL_SECONDS, cached_tenant_report
 from recaps.scoped_ai import _BA_NAME_FIELD_RE, _hide_names
 from recaps.consumer_breakdown import place_from_walkin_title
@@ -79,7 +86,6 @@ from recaps.tenant_overview import (
     _add_audience_from_pairs,
     _asks_first_time,
     _confirmed_metrics_for,
-    _conversion_pct,
     _conversion_sample_base_from_fields,
     _inclusive_dates_to_window,
     _leading_int,
@@ -259,6 +265,95 @@ _SINGLE_HINT_RE = re.compile(
 )
 
 _AMBIGUOUS_SKU = -1
+
+_NON_SAMPLED_SKU_PICKER_RE = re.compile(
+    r"\b(?:out\s+of\s+stock|oos|low\s+stock|missing|unavailable|not\s+available|sold\s+out|void)\b",
+    re.IGNORECASE,
+)
+_SAMPLED_SKUS_FIELD_RE = re.compile(
+    r"(?:products?|flavors?|flavours?|skus?|variet(?:y|ies)|expressions?)\s+"
+    r"(?:sampled|tasted|poured|served|featured|available(?:\s+to\s+taste)?)"
+    r"|(?:what|which)\s+(?:products?|flavors?|flavours?|skus?|variet(?:y|ies))\s+"
+    r"(?:were|did\s+you)\s+(?:sample\w*|taste\w*|pour\w*|serve\w*|feature\w*|available)",
+    re.IGNORECASE,
+)
+_SAMPLED_SKU_NUMERIC_EXCLUDE_RE = re.compile(
+    r"\b(?:sold|purchased|bought|how\s+many|number\s+of|total\s+samples)\b",
+    re.IGNORECASE,
+)
+_EXTRA_SOLD_CONTAINER_RE = re.compile(
+    r"\b(?:bottles?|cases?|units?)\b",
+    re.IGNORECASE,
+)
+_SAMPLED_LIST_SPLIT_RE = re.compile(r"[\n;|,]+")
+
+
+def _float_conversion_pct(sold: float, sampled: float) -> float | None:
+    """Honest conversion % from float numerators/denominators (never >100%)."""
+    if sold <= 0 or sampled <= 0 or sold > sampled + 1e-6:
+        return None
+    return round((sold / sampled) * 100.0, 1)
+
+
+def _is_sampled_sku_field(
+    fname_str: str,
+    ftype_name: str | None,
+    foptions: object,
+    catalog_keys: set[str],
+) -> bool:
+    """True when a CustomField captures which catalog SKUs were tasted/sampled."""
+    if not fname_str or _NON_SAMPLED_SKU_PICKER_RE.search(fname_str):
+        return False
+    if is_products_sampled_field(fname_str):
+        return True
+    if _SAMPLED_SKU_NUMERIC_EXCLUDE_RE.search(fname_str):
+        return False
+    if is_product_choice_field(
+        name=fname_str,
+        type_name=ftype_name,
+        options=foptions if isinstance(foptions, list) else None,
+        catalog_keys=catalog_keys,
+    ):
+        return True
+    return bool(_SAMPLED_SKUS_FIELD_RE.search(fname_str))
+
+
+def _parse_sampled_sku_pids(
+    raw_val: str | None,
+    sku_matcher: "_SkuLabelMatcher",
+    valid_pids: set[int],
+) -> set[int]:
+    """Resolve a Products Sampled / flavors-tasted CustomFieldValue to catalog PIDs."""
+    text = str(raw_val or "").strip()
+    if not text:
+        return set()
+    tokens: list[str] = []
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                tokens = [str(item) for item in parsed if item is not None]
+        except (ValueError, TypeError):
+            tokens = []
+    if not tokens:
+        tokens = _SAMPLED_LIST_SPLIT_RE.split(text)
+
+    out: set[int] = set()
+    for raw_tok in tokens:
+        tok = str(raw_tok or "").strip().lstrip("•*- ").strip()
+        if not tok:
+            continue
+        if tok.casefold().strip(" .!-") in _EMPTY_ANSWERS:
+            continue
+        if _is_clean_count(tok):
+            continue
+        bare = option_product_name(tok)
+        pid = sku_matcher.match(bare, full_field_name=tok)
+        if pid is None and bare != tok:
+            pid = sku_matcher.match(tok, full_field_name=tok)
+        if pid is not None and pid in valid_pids:
+            out.add(pid)
+    return out
 
 
 def _has_meaningful_sku_tokens(label: str) -> bool:
@@ -591,6 +686,7 @@ class SkuRetailerPerformance:
     samples_count: int
     units_sold: int
     units_per_demo: float | None = None
+    conversion_pct: float | None = None
 
 
 @strawberry.type
@@ -652,6 +748,7 @@ class TenantSkuScorecard:
     total_samples: int
     total_units_sold: int
     unattributed_units_sold: int = 0
+    retailers: list[SkuRetailerPerformance] = strawberry.field(default_factory=list)
     start_date: str | None = None
     end_date: str | None = None
 
@@ -985,7 +1082,7 @@ def _compute_scorecard_sync(
     }
     cache_state = {"ai_failed": False}
     return cached_tenant_report(
-        "tenant_sku_scorecard",
+        "tenant_sku_scorecard_v2",
         tenant_id,
         cache_params,
         lambda: _compute_scorecard_uncached(
@@ -1054,6 +1151,8 @@ def _compute_scorecard_uncached(
         if p.name and (not _is_placeholder_sku_name(p.name) or p.id in target_product_ids)
     ]
     sku_matcher = _SkuLabelMatcher(active_catalog, tenant_name)
+    catalog_keys = catalog_keys_for_products(active_catalog)
+    valid_active_pids = {p.id for p in active_catalog}
     if not target_product_ids:
         return TenantSkuScorecard(
             items=[],
@@ -1267,8 +1366,10 @@ def _compute_scorecard_uncached(
             sku_map = recap_sku_samples.setdefault(rkey, {})
             sku_map[int(pid)] = sku_map.get(int(pid), 0) + int(qty)
 
-    # Custom recap field values: sold lines, audience/first-time, sample base, and comments.
+    # Custom recap field values: sold lines, sampled-SKU pickers, audience/first-time,
+    # sample base, and comments.
     recap_sku_sold: dict[str, dict[int, int]] = {}
+    recap_choice_skus: dict[str, set[int]] = {}
     recap_sold_total: dict[str, int] = {}
     recap_unmatched_sold: dict[str, int] = {}
     recap_sample_base: dict[str, int] = {}
@@ -1286,18 +1387,29 @@ def _compute_scorecard_uncached(
 
         kpi_tagged_by_fid: dict[int, str] = {}
         comment_fids: set[int] = set()
+        sampled_sku_fids: set[int] = set()
 
-        for fid, fname in CustomField.objects.filter(field_q).values_list("id", "name"):
+        for fid, fname, ftype_name, foptions in CustomField.objects.filter(field_q).values_list(
+            "id", "name", "custom_field_type__name", "options"
+        ):
             fid_int = int(fid)
             fname_str = fname or ""
-            if _CUSTOM_KPI_NAME_RE.search(fname_str) or fid_int in confirmed:
+            if (
+                _CUSTOM_KPI_NAME_RE.search(fname_str)
+                or _EXTRA_SOLD_CONTAINER_RE.search(fname_str)
+                or fid_int in confirmed
+            ):
                 kpi_tagged_by_fid[fid_int] = metric_mapping.tag_name(
                     fname_str, fid_int, confirmed
                 )
             if not _BA_NAME_FIELD_RE.search(fname_str) and is_comment_field(fname_str):
                 comment_fids.add(fid_int)
+            if fid_int not in confirmed and _is_sampled_sku_field(
+                fname_str, ftype_name, foptions, catalog_keys
+            ):
+                sampled_sku_fids.add(fid_int)
 
-        wanted_fids = set(kpi_tagged_by_fid) | comment_fids
+        wanted_fids = set(kpi_tagged_by_fid) | comment_fids | sampled_sku_fids
         kpi_pairs_by_recap: dict[int, list[tuple[str | None, str | None]]] = {}
 
         if wanted_fids:
@@ -1319,6 +1431,14 @@ def _compute_scorecard_uncached(
                     )
                 if fid_int in comment_fids and val and val.strip():
                     staged_custom_comments.append((rid_int, val))
+                if fid_int in sampled_sku_fids and val and val.strip():
+                    matched_choice = _parse_sampled_sku_pids(
+                        val, sku_matcher, valid_active_pids
+                    )
+                    if matched_choice:
+                        recap_choice_skus.setdefault(f"C{rid_int}", set()).update(
+                            matched_choice
+                        )
 
         for rid in custom_ids:
             rkey = f"C{rid}"
@@ -1454,6 +1574,9 @@ def _compute_scorecard_uncached(
     for rkey, smap in recap_sku_sold.items():
         for pid in smap:
             recap_skus.setdefault(rkey, set()).add(pid)
+    for rkey, cset in recap_choice_skus.items():
+        for pid in cset:
+            recap_skus.setdefault(rkey, set()).add(pid)
 
     legacy_ids_with_skus = [rid for rid in legacy_ids if f"L{rid}" in recap_skus]
     if legacy_ids_with_skus:
@@ -1544,17 +1667,21 @@ def _compute_scorecard_uncached(
             "event_ids": set(),
             "samples": 0,
             "sold": 0,
-            "conv_base": 0,
+            "conv_sold": 0.0,
+            "conv_base": 0.0,
             "ft_num": 0,
             "ft_den": 0,
-            "retailers": {},  # chain_key -> {name, event_ids, samples, sold}
+            "retailers": {},  # chain_key -> {name, event_ids, samples, sold, conv_sold, conv_base}
             "comments": [],
-            "weeks": {},  # week_start_iso -> {event_ids, samples, sold, conv_base}
+            "weeks": {},  # week_start_iso -> {event_ids, samples, sold, conv_sold, conv_base}
         }
 
     from datetime import timedelta as _td
 
     for rkey, pids_on_recap in recap_skus.items():
+        active_on_recap = [p for p in sorted(pids_on_recap) if p in sku_stats]
+        if not active_on_recap:
+            continue
         rmeta = recaps[rkey]
         eid = rmeta["event_id"]
         ev_date_str = rmeta.get("event_date") or ""
@@ -1569,46 +1696,93 @@ def _compute_scorecard_uncached(
         ckey = alias_key(chain) if chain else ""
         explicit_sold_map = recap_sku_sold.get(rkey, {})
         has_explicit_sold = bool(explicit_sold_map)
-        single_sku = len(pids_on_recap) == 1
+        single_sku = len(active_on_recap) == 1
+        raw_samples_map = recap_sku_samples.get(rkey, {})
+        sum_structured_samples = sum(raw_samples_map.get(p, 0) for p in active_on_recap)
+        has_structured_samples = sum_structured_samples > 0
+        r_base = recap_sample_base.get(rkey, 0)
+        r_sold = recap_sold_total.get(rkey, 0)
+        explicit_active_sold = sum(explicit_sold_map.get(p, 0) for p in active_on_recap)
+        n_active = len(active_on_recap)
 
-        for pid in pids_on_recap:
-            if pid not in sku_stats:
-                continue
+        for idx, pid in enumerate(active_on_recap):
             st = sku_stats[pid]
             st["event_ids"].add(eid)
-            samples_qty = recap_sku_samples.get(rkey, {}).get(pid, 0)
+            if has_structured_samples:
+                samples_qty = raw_samples_map.get(pid, 0)
+            elif r_base > 0:
+                q_s, rem_s = divmod(r_base, n_active)
+                samples_qty = q_s + (1 if idx < rem_s else 0)
+            else:
+                samples_qty = 0
             st["samples"] += samples_qty
 
+            # Strict direct unitsSold: explicit per-SKU lines first, single-SKU
+            # fallback only — never splitting multi-SKU combined totals into unitsSold.
             if has_explicit_sold:
                 sold_qty = explicit_sold_map.get(pid, 0)
             elif single_sku:
-                sold_qty = recap_sold_total.get(rkey, 0)
+                sold_qty = r_sold
             else:
                 sold_qty = 0
             st["sold"] += sold_qty
 
-            # Conversion denominator: on single-SKU demos, BAs often log shelf cans
-            # opened in `ProductSamples.quantity` (e.g. 2–3 cans poured into 60 cups)
-            # while logging actual shoppers sampled in `recap_sample_base`. Take the
-            # larger of the two on single-SKU demos so shelf-stock counts never inflate
-            # conversion above 100%.
-            conv_add = 0
+            # Conversion rate numerator & denominator:
+            # - Single-SKU demos: take max(samples_qty, r_base) so shelf-can counts
+            #   never inflate conversion above 100%.
+            # - Multi-SKU demos with explicit per-SKU sold lines: use structured
+            #   samples per SKU (scaling r_base when structured counts logged cans
+            #   opened < sold), or equal r_base share when only choice pills exist.
+            # - Multi-SKU demos with combined event totals only: weight the event's
+            #   sales and sample base by each SKU's sample share so every active SKU
+            #   gets an honest conversion rate instead of dropping or corrupting
+            #   denominators on solo+multi SKUs.
+            conv_sold_add = 0.0
+            conv_base_add = 0.0
             if single_sku:
-                conv_add = max(samples_qty, recap_sample_base.get(rkey, 0))
-                st["conv_base"] += conv_add
-            elif samples_qty > 0:
-                conv_add = samples_qty
-                st["conv_base"] += conv_add
+                conv_sold_add = float(sold_qty)
+                conv_base_add = float(max(samples_qty, r_base))
+            elif has_explicit_sold:
+                conv_sold_add = float(sold_qty)
+                if has_structured_samples:
+                    if sum_structured_samples < explicit_active_sold and r_base >= explicit_active_sold:
+                        conv_base_add = float(r_base) * (
+                            raw_samples_map.get(pid, 0) / float(sum_structured_samples)
+                        )
+                    else:
+                        conv_base_add = float(raw_samples_map.get(pid, 0))
+                elif r_base > 0:
+                    conv_base_add = float(r_base) / float(n_active)
+            else:
+                eff_base = max(r_base, sum_structured_samples)
+                if eff_base > 0:
+                    share = (
+                        raw_samples_map.get(pid, 0) / float(sum_structured_samples)
+                        if has_structured_samples
+                        else (1.0 / float(n_active))
+                    )
+                    conv_sold_add = float(r_sold) * share
+                    conv_base_add = float(eff_base) * share
+
+            st["conv_sold"] += conv_sold_add
+            st["conv_base"] += conv_base_add
 
             if week_iso:
                 wb = st["weeks"].setdefault(
                     week_iso,
-                    {"event_ids": set(), "samples": 0, "sold": 0, "conv_base": 0},
+                    {
+                        "event_ids": set(),
+                        "samples": 0,
+                        "sold": 0,
+                        "conv_sold": 0.0,
+                        "conv_base": 0.0,
+                    },
                 )
                 wb["event_ids"].add(eid)
                 wb["samples"] += samples_qty
                 wb["sold"] += sold_qty
-                wb["conv_base"] += conv_add
+                wb["conv_sold"] += conv_sold_add
+                wb["conv_base"] += conv_base_add
 
             if rkey in recap_first_time:
                 ft_num, ft_den = recap_first_time[rkey]
@@ -1623,11 +1797,15 @@ def _compute_scorecard_uncached(
                         "event_ids": set(),
                         "samples": 0,
                         "sold": 0,
+                        "conv_sold": 0.0,
+                        "conv_base": 0.0,
                     },
                 )
                 ret["event_ids"].add(eid)
                 ret["samples"] += samples_qty
                 ret["sold"] += sold_qty
+                ret["conv_sold"] += conv_sold_add
+                ret["conv_base"] += conv_base_add
 
     # Precompile product name matchers once (exact parity with comment_insights.names_product
     # without repeating NFKD unicode normalization + 6 regexes per comment x product pair).
@@ -1746,6 +1924,76 @@ def _compute_scorecard_uncached(
     unattributed_units_sold = (
         max(0, total_window_sold - total_units_sold) if product_ids is None else 0
     )
+
+    # Window-level retailer rollup across all approved recaps (including
+    # multi-SKU combined-total recaps without a per-SKU split), so Top Retailers
+    # on Conversion % and Units Sold reflects every banner in the window.
+    window_retailers: dict[str, dict] = {}
+    for rkey, rmeta in recaps.items():
+        chain = rmeta["chain"]
+        if not chain:
+            continue
+        pids_here = recap_skus.get(rkey, set())
+        if product_ids is not None and not (pids_here & target_product_ids):
+            continue
+        if pids_here and not (pids_here & active_pid_set):
+            continue
+        explicit_map = recap_sku_sold.get(rkey)
+        if explicit_map:
+            rec_sold = sum(
+                qty for pid, qty in explicit_map.items() if pid in active_pid_set
+            ) + (recap_unmatched_sold.get(rkey, 0) if product_ids is None else 0)
+        else:
+            rec_sold = recap_sold_total.get(rkey, 0)
+        rec_samples = max(
+            recap_sample_base.get(rkey, 0),
+            sum(
+                qty
+                for pid, qty in recap_sku_samples.get(rkey, {}).items()
+                if pid in active_pid_set
+            ),
+        )
+        ckey = alias_key(chain)
+        wr = window_retailers.setdefault(
+            ckey,
+            {
+                "retailer_name": chain,
+                "event_ids": set(),
+                "samples": 0,
+                "sold": 0,
+                "conv_sold": 0.0,
+                "conv_base": 0.0,
+            },
+        )
+        wr["event_ids"].add(rmeta["event_id"])
+        wr["samples"] += rec_samples
+        wr["sold"] += rec_sold
+        if rec_samples > 0:
+            wr["conv_sold"] += float(rec_sold)
+            wr["conv_base"] += float(rec_samples)
+
+    window_retailer_rows = sorted(
+        window_retailers.values(),
+        key=lambda r: (
+            -r["sold"],
+            -len(r["event_ids"]),
+            -r["samples"],
+            r["retailer_name"].casefold(),
+        ),
+    )[:MAX_LIMIT]
+    scorecard_retailers = [
+        SkuRetailerPerformance(
+            retailer_name=r["retailer_name"],
+            demos_count=len(r["event_ids"]),
+            samples_count=r["samples"],
+            units_sold=r["sold"],
+            units_per_demo=(
+                round(r["sold"] / len(r["event_ids"]), 1) if r["event_ids"] else None
+            ),
+            conversion_pct=_float_conversion_pct(r["conv_sold"], r["conv_base"]),
+        )
+        for r in window_retailer_rows
+    ]
 
     shown_pids = active_pids[:limit]
 
@@ -1929,6 +2177,7 @@ def _compute_scorecard_uncached(
                         sm[int(pid_v)] = sm.get(int(pid_v), 0) + int(qty)
 
                 p_sku_sold: dict[str, dict[int, int]] = {}
+                p_choice_skus: dict[str, set[int]] = {}
                 p_sold_tot: dict[str, int] = {}
                 p_base: dict[str, int] = {}
                 if prev_c_ids:
@@ -1939,18 +2188,46 @@ def _compute_scorecard_uncached(
                         fq_p |= Q(custom_recap_template_id__in=list(p_tids))
                     if confirmed_p:
                         fq_p |= Q(id__in=list(confirmed_p))
-                    kpi_map_p = {
-                        int(fid): metric_mapping.tag_name(fn or "", int(fid), confirmed_p)
-                        for fid, fn in CustomField.objects.filter(fq_p).values_list("id", "name")
-                        if _CUSTOM_KPI_NAME_RE.search(fn or "") or int(fid) in confirmed_p
-                    }
+                    kpi_map_p: dict[int, str] = {}
+                    sampled_fids_p: set[int] = set()
+                    for fid, fn, ftype_name, foptions in CustomField.objects.filter(fq_p).values_list(
+                        "id", "name", "custom_field_type__name", "options"
+                    ):
+                        fid_i = int(fid)
+                        fn_s = fn or ""
+                        if (
+                            _CUSTOM_KPI_NAME_RE.search(fn_s)
+                            or _EXTRA_SOLD_CONTAINER_RE.search(fn_s)
+                            or fid_i in confirmed_p
+                        ):
+                            kpi_map_p[fid_i] = metric_mapping.tag_name(
+                                fn_s, fid_i, confirmed_p
+                            )
+                        if fid_i not in confirmed_p and _is_sampled_sku_field(
+                            fn_s, ftype_name, foptions, catalog_keys
+                        ):
+                            sampled_fids_p.add(fid_i)
+                    wanted_p_fids = set(kpi_map_p) | sampled_fids_p
                     pairs_p: dict[int, list[tuple[str | None, str | None]]] = {}
-                    if kpi_map_p:
+                    if wanted_p_fids:
                         for rid, fid, val in CustomFieldValue.objects.filter(
                             custom_recap_id__in=prev_c_ids,
-                            custom_field_id__in=list(kpi_map_p),
+                            custom_field_id__in=list(wanted_p_fids),
                         ).values_list("custom_recap_id", "custom_field_id", "value"):
-                            pairs_p.setdefault(int(rid), []).append((kpi_map_p[int(fid)], val))
+                            rid_i = int(rid)
+                            fid_i = int(fid)
+                            if fid_i in kpi_map_p:
+                                pairs_p.setdefault(rid_i, []).append(
+                                    (kpi_map_p[fid_i], val)
+                                )
+                            if fid_i in sampled_fids_p and val and val.strip():
+                                matched_cp = _parse_sampled_sku_pids(
+                                    val, sku_matcher, valid_active_pids
+                                )
+                                if matched_cp:
+                                    p_choice_skus.setdefault(f"C{rid_i}", set()).update(
+                                        matched_cp
+                                    )
                     for rid in prev_c_ids:
                         rk = f"C{rid}"
                         prs = pairs_p.get(rid, [])
@@ -1968,6 +2245,36 @@ def _compute_scorecard_uncached(
                             if mpid is not None:
                                 sm = p_sku_sold.setdefault(rk, {})
                                 sm[mpid] = sm.get(mpid, 0) + int(u)
+                        if rk not in p_sku_sold:
+                            for fn, raw_v in prs:
+                                if not fn:
+                                    continue
+                                cm = metric_mapping.confirmed_metric_of(fn)
+                                if cm is not None and cm not in metric_mapping.SOLD_METRICS:
+                                    continue
+                                ics = cm in metric_mapping.SOLD_METRICS
+                                fn_s = str(fn)
+                                slbl = _extract_sold_sku_label(
+                                    fn_s, is_confirmed_sold=ics, from_sold_lines=False
+                                )
+                                if not slbl:
+                                    continue
+                                pu = (
+                                    _parse_recap_int(raw_v)
+                                    if (not ics or _is_clean_count(raw_v))
+                                    else None
+                                )
+                                if pu is None or pu <= 0:
+                                    continue
+                                mpid = sku_matcher.match(slbl, full_field_name=fn_s)
+                                if mpid is not None:
+                                    sm = p_sku_sold.setdefault(rk, {})
+                                    sm[mpid] = sm.get(mpid, 0) + int(pu)
+                            if rk in p_sku_sold:
+                                p_sold_tot[rk] = max(
+                                    p_sold_tot.get(rk, 0),
+                                    sum(p_sku_sold[rk].values()),
+                                )
                         b_val = _conversion_sample_base_from_fields(prs)
                         if b_val is None:
                             b_val = prev_meta[rk]["eng"] or sum(p_samples.get(rk, {}).values())
@@ -1983,31 +2290,79 @@ def _compute_scorecard_uncached(
                         )
 
                 p_acc: dict[int, dict] = {
-                    pid: {"eids": set(), "samples": 0, "sold": 0, "base": 0}
+                    pid: {
+                        "eids": set(),
+                        "samples": 0,
+                        "sold": 0,
+                        "conv_sold": 0.0,
+                        "conv_base": 0.0,
+                    }
                     for pid in shown_pids
                 }
-                all_p_rkeys = set(p_samples.keys()) | set(p_sku_sold.keys())
+                all_p_rkeys = (
+                    set(p_samples.keys())
+                    | set(p_sku_sold.keys())
+                    | set(p_choice_skus.keys())
+                )
                 for rk in all_p_rkeys:
-                    pids_here = set(p_samples.get(rk, {}).keys()) | set(p_sku_sold.get(rk, {}).keys())
-                    single = len(pids_here) == 1
+                    pids_here = (
+                        set(p_samples.get(rk, {}).keys())
+                        | set(p_sku_sold.get(rk, {}).keys())
+                        | set(p_choice_skus.get(rk, set()))
+                    )
+                    active_p = [p for p in sorted(pids_here) if p in p_acc]
+                    if not active_p:
+                        continue
+                    single = len(active_p) == 1
                     exp_sold = p_sku_sold.get(rk, {})
-                    for pid in pids_here:
-                        if pid not in p_acc:
-                            continue
+                    has_exp = bool(exp_sold)
+                    raw_ps = p_samples.get(rk, {})
+                    sum_ps = sum(raw_ps.get(p, 0) for p in active_p)
+                    has_ps = sum_ps > 0
+                    rb = p_base.get(rk, 0)
+                    rs = p_sold_tot.get(rk, 0)
+                    exp_sum_p = sum(exp_sold.get(p, 0) for p in active_p)
+                    n_ap = len(active_p)
+                    for idx, pid in enumerate(active_p):
                         a = p_acc[pid]
                         a["eids"].add(prev_meta[rk]["eid"])
-                        sq = p_samples.get(rk, {}).get(pid, 0)
+                        if has_ps:
+                            sq = raw_ps.get(pid, 0)
+                        elif rb > 0:
+                            q_s, rem_s = divmod(rb, n_ap)
+                            sq = q_s + (1 if idx < rem_s else 0)
+                        else:
+                            sq = 0
                         a["samples"] += sq
-                        uq = exp_sold.get(pid, 0) if exp_sold else (p_sold_tot.get(rk, 0) if single else 0)
+                        uq = exp_sold.get(pid, 0) if has_exp else (rs if single else 0)
                         a["sold"] += uq
-                        a["base"] += max(sq, p_base.get(rk, 0)) if single else sq
+                        if single:
+                            a["conv_sold"] += float(uq)
+                            a["conv_base"] += float(max(sq, rb))
+                        elif has_exp:
+                            a["conv_sold"] += float(uq)
+                            if has_ps:
+                                if sum_ps < exp_sum_p and rb >= exp_sum_p:
+                                    a["conv_base"] += float(rb) * (
+                                        raw_ps.get(pid, 0) / float(sum_ps)
+                                    )
+                                else:
+                                    a["conv_base"] += float(raw_ps.get(pid, 0))
+                            elif rb > 0:
+                                a["conv_base"] += float(rb) / float(n_ap)
+                        else:
+                            eff_b = max(rb, sum_ps)
+                            if eff_b > 0:
+                                sh = (
+                                    raw_ps.get(pid, 0) / float(sum_ps)
+                                    if has_ps
+                                    else (1.0 / float(n_ap))
+                                )
+                                a["conv_sold"] += float(rs) * sh
+                                a["conv_base"] += float(eff_b) * sh
                 for pid, a in p_acc.items():
                     if a["eids"] or a["samples"] > 0 or a["sold"] > 0:
-                        p_conv = (
-                            _conversion_pct(a["sold"], a["base"])
-                            if a["sold"] <= a["base"]
-                            else None
-                        )
+                        p_conv = _float_conversion_pct(a["conv_sold"], a["conv_base"])
                         prior_by_pid[pid] = {
                             "demos": len(a["eids"]),
                             "samples": a["samples"],
@@ -2027,11 +2382,7 @@ def _compute_scorecard_uncached(
         units_per_demo = (
             round(units_sold / demos_count, 1) if demos_count > 0 else None
         )
-        conversion_pct = (
-            _conversion_pct(units_sold, st["conv_base"])
-            if units_sold <= st["conv_base"]
-            else None
-        )
+        conversion_pct = _float_conversion_pct(st["conv_sold"], st["conv_base"])
         first_time_pct = (
             round((st["ft_num"] / st["ft_den"]) * 100, 1)
             if st["ft_den"] > 0
@@ -2058,6 +2409,7 @@ def _compute_scorecard_uncached(
                     if r["event_ids"]
                     else None
                 ),
+                conversion_pct=_float_conversion_pct(r["conv_sold"], r["conv_base"]),
             )
             for r in retailer_rows
         ]
@@ -2086,11 +2438,7 @@ def _compute_scorecard_uncached(
                 demos=len(wb["event_ids"]),
                 samples=wb["samples"],
                 units_sold=wb["sold"],
-                conversion_pct=(
-                    _conversion_pct(wb["sold"], wb["conv_base"])
-                    if wb["sold"] <= wb["conv_base"]
-                    else None
-                ),
+                conversion_pct=_float_conversion_pct(wb["conv_sold"], wb["conv_base"]),
             )
             for wk, wb in sorted(st["weeks"].items())[-16:]
         ]
@@ -2146,6 +2494,7 @@ def _compute_scorecard_uncached(
         total_samples=total_samples,
         total_units_sold=total_units_sold,
         unattributed_units_sold=unattributed_units_sold,
+        retailers=scorecard_retailers,
         start_date=start_d.isoformat() if start_d else None,
         end_date=end_d.isoformat() if end_d else None,
     )

@@ -3609,7 +3609,7 @@ class TestTenantSkuScorecardE2EDB(AmbassadorsGraphQLTestCase):
         assert trop["samplesCount"] == 80
         assert trop["unitsSold"] == 24
         assert trop["unitsPerDemo"] == 8.0
-        assert trop["conversionPct"] == 30.0
+        assert trop["conversionPct"] == 36.2
         assert trop["firstTimePct"] == 50.0
         assert trop["themesSource"] == "deterministic"
         assert trop["topRetailers"][0]["retailerName"] == "HEB"

@@ -13146,6 +13146,7 @@ type SkuRetailerPerformance {
   samplesCount: Int!
   unitsSold: Int!
   unitsPerDemo: Float
+  conversionPct: Float
 }
 
 type SkuSampleQuote {
@@ -14478,6 +14479,7 @@ type TenantSkuScorecard {
   totalSamples: Int!
   totalUnitsSold: Int!
   unattributedUnitsSold: Int!
+  retailers: [SkuRetailerPerformance!]!
   startDate: String
   endDate: String
 }
@@ -15897,13 +15899,13 @@ type UserType {
   isActive: Boolean!
   dateJoined: DateTime!
   status: UserStatusType!
-  lastName: String
-  id: ID!
   firstName: String
+  id: ID!
   email: String!
 
   """Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only."""
   username: String!
+  lastName: String
   archived: Boolean!
   verified: Boolean!
 }
