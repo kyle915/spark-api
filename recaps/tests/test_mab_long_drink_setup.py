@@ -217,6 +217,42 @@ class TestProductsSampledTypeFilter(BaseGraphQLTestCase):
         assert any(o.startswith("White Claw — ") for o in onprem_opts)
         assert any(p["category"] == "White Claw" for p in onprem_payload["products"])
 
+        # Non-scoped template with explicit custom labels keeps them intact
+        # rather than clobbering with Type — Name catalog rows (e.g. voice recap).
+        custom_et = EventType.objects.create(
+            tenant=self.tenant, name="Custom Sampling", created_by=self.user
+        )
+        custom_tpl = CustomRecapTemplate.objects.create(
+            tenant=self.tenant,
+            name="Mark Anthony Brands-Custom Sampling",
+            event_type=custom_et,
+            layout={},
+            product_samples=True,
+            created_by=self.user,
+        )
+        CustomField.objects.create(
+            custom_recap_template=custom_tpl,
+            recap_section=section,
+            custom_field_type=multi,
+            name="Products Sampled",
+            options=["Mango", "Lime", "Peach"],
+            order=0,
+            created_by=self.user,
+        )
+        custom_ev = Event.objects.create(
+            tenant=self.tenant,
+            name="Custom Demo",
+            event_type=custom_et,
+            created_by=self.user,
+        )
+        custom_payload = serialize_template(custom_ev)
+        assert custom_payload is not None
+        assert custom_payload["sections"][0]["fields"][0]["options"] == [
+            "Mango",
+            "Lime",
+            "Peach",
+        ]
+
     def test_onboard_mab_sync_preserves_long_drink_template_filter(self):
         from events.models import EventType
         from recaps.models import (

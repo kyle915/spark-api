@@ -364,7 +364,9 @@ def _template_sections(tpl) -> tuple[list[dict], bool]:
             sections.append(entry)
         ftype = (getattr(f.custom_field_type, "name", "") or "text").lower()
         raw_opts = list(f.options or [])
-        if is_products_sampled_field(f.name):
+        if is_products_sampled_field(f.name) and (
+            tpl_product_types or not raw_opts
+        ):
             resolved_opts = resolve_products_sampled_options(
                 field_name=f.name,
                 tenant=tpl_tenant,
