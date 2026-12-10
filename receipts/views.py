@@ -32,6 +32,7 @@ import hashlib
 import json
 import logging
 import time
+import types
 import uuid
 from decimal import Decimal
 from typing import Any
@@ -49,7 +50,9 @@ from receipts import models, precheck
 from receipts.tokens import (
     BadSignature,
     SignatureExpired,
+    make_receipt_claim_token,
     verify_event_receipt_token,
+    verify_receipt_claim_token,
 )
 from utils.abuse.identity import client_ip
 from utils.abuse.limiter import hit as limiter_hit
@@ -547,6 +550,70 @@ def _public_campaign_description(campaign) -> str:
     return raw
 
 
+def _campaign_brand_theme(campaign) -> tuple[str | None, dict[str, str] | None]:
+    """Resolve tenant logo URL and preferred CSS theme variables in one round-trip."""
+    brand_logo_url: str | None = None
+    brand_vars: dict[str, str] | None = None
+    tenant_id = getattr(campaign, "tenant_id", None)
+    if not tenant_id:
+        return brand_logo_url, brand_vars
+
+    tenant = getattr(campaign, "tenant", None)
+    raw_img = getattr(tenant, "image", None) if tenant is not None else None
+    if raw_img:
+        try:
+            blob = extract_blob_name_from_url(str(raw_img))
+            brand_logo_url = public_url(blob) if blob else str(raw_img)
+        except Exception:  # noqa: BLE001
+            brand_logo_url = None
+
+    try:
+        from tenants.models import TenantTheme
+
+        themes = list(
+            TenantTheme.objects.filter(tenant_id=tenant_id).only(
+                "color_scheme", "css_variables"
+            )
+        )
+        preferred = next(
+            (t for t in themes if (getattr(t, "color_scheme", "") or "").lower() == "dark"),
+            None,
+        ) or next(
+            (t for t in themes if (getattr(t, "color_scheme", "") or "").lower() == "light"),
+            None,
+        )
+        if preferred is None and themes:
+            preferred = themes[0]
+        css_vars = getattr(preferred, "css_variables", None) if preferred else None
+        if isinstance(css_vars, dict) and css_vars:
+            brand_vars = {str(k): str(v) for k, v in css_vars.items() if v is not None}
+    except Exception:  # noqa: BLE001 — non-DB unit tests or missing theme rows
+        brand_vars = None
+
+    return brand_logo_url, brand_vars
+
+
+def _mask_payout_handle(raw: str | None) -> str:
+    """Mask consumer email or Venmo handle on public claim status responses."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    if "@" in s and not s.startswith("@"):
+        local, domain = s.split("@", 1)
+        head = local[:1] if local else ""
+        tail = local[-1:] if len(local) > 2 else ""
+        return f"{head}***{tail}@{domain}"
+    prefix = "@" if s.startswith("@") else ""
+    body = s.lstrip("@")
+    if len(body) <= 2:
+        return f"{prefix}{body[:1]}***"
+    return f"{prefix}{body[0]}***{body[-1]}"
+
+
+def _precheck_cache_key(campaign_id: int, image_sha256: str) -> str:
+    return f"rcpt_precheck:v1:{int(campaign_id)}:{image_sha256}"
+
+
 def _campaign_display_payload(campaign) -> dict[str, Any]:
     """The subset of campaign/brand info the public upload page renders."""
     reward = campaign.reward_amount or Decimal("0")
@@ -554,19 +621,19 @@ def _campaign_display_payload(campaign) -> dict[str, Any]:
     tenant_request_url_name = ""
     if getattr(campaign, "tenant_id", None):
         brand = getattr(campaign.tenant, "name", "") or ""
-        # Lets the public page fetch the tenant's logo + CSS-variable theme
-        # via the existing no-auth tenantPublic/tenantThemePublic GraphQL
-        # queries (same ones the external-request form already uses) —
-        # keyed on request_url_name, not the campaign's own slug.
+        # Lets the public page fall back to tenantPublic/tenantThemePublic when needed.
         tenant_request_url_name = (
             getattr(campaign.tenant, "request_url_name", "") or ""
         )
+    brand_logo_url, brand_vars = _campaign_brand_theme(campaign)
     hero_image = getattr(campaign, "hero_image", None)
     product_image = getattr(campaign, "product_image", None)
     return {
         "name": campaign.name or "",
         "brandName": brand,
         "tenantRequestUrlName": tenant_request_url_name,
+        "brandLogoUrl": brand_logo_url,
+        "brandVars": brand_vars,
         "headline": campaign.headline or "",
         "description": _public_campaign_description(campaign),
         "product": campaign.product or "",
@@ -619,7 +686,101 @@ def public_campaign_view(request: HttpRequest, slug: str) -> HttpResponse:
     loaded = _load_campaign_or_404(slug)
     if isinstance(loaded, HttpResponse):
         return loaded
-    return JsonResponse({"campaign": _campaign_display_payload(loaded)})
+    resp = JsonResponse({"campaign": _campaign_display_payload(loaded)})
+    resp["Cache-Control"] = "public, max-age=60, stale-while-revalidate=300"
+    return resp
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def public_campaign_precheck_view(request: HttpRequest, slug: str) -> HttpResponse:
+    """POST — instant OCR scan & pre-fill for a shopper's picked receipt photo."""
+    clean_slug = (slug or "").strip().lower()[:64] or "unknown"
+    limited = _check_submit_rate_limit(
+        request, scope_prefix="campaign_precheck", scope_id=clean_slug
+    )
+    if limited is not None:
+        return limited
+
+    loaded = _load_campaign_or_404(slug)
+    if isinstance(loaded, HttpResponse):
+        return loaded
+    campaign = loaded
+
+    if _campaign_budget_exhausted(campaign):
+        return JsonResponse(
+            {
+                "error": "budget_reached",
+                "message": "This rebate has reached its limit and is no longer accepting receipts.",
+            },
+            status=409,
+        )
+
+    extracted = _extract_image(request)
+    if isinstance(extracted, HttpResponse):
+        return extracted
+    image_bytes, content_type = extracted
+    image_sha256 = hashlib.sha256(image_bytes).hexdigest()
+
+    precheck_fields = precheck.run_upload_precheck(
+        tenant_id=campaign.tenant_id,
+        campaign=campaign,
+        image_bytes=image_bytes,
+        content_type=content_type,
+        image_sha256=image_sha256,
+        fields={},
+        ocr_timeout=6.0,
+    )
+
+    try:
+        cache.set(
+            _precheck_cache_key(campaign.id, image_sha256),
+            precheck_fields,
+            timeout=900,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+    active_names: list[str] = []
+    try:
+        from events.models import Product
+
+        active_names = list(
+            Product.objects.filter(
+                tenant_id=campaign.tenant_id, is_archived=False
+            ).values_list("name", flat=True)[:60]
+        )
+    except Exception:  # noqa: BLE001
+        active_names = []
+
+    stub = types.SimpleNamespace(
+        campaign=campaign,
+        tenant=getattr(campaign, "tenant", None),
+        event=None,
+        purchase_date=None,
+        **precheck_fields,
+    )
+    verdict = precheck.evaluate_receipt_precheck(
+        stub, active_product_names=active_names
+    )
+
+    ocr_date = precheck_fields.get("ocr_date")
+    ocr_amount = precheck_fields.get("ocr_amount")
+    resp = JsonResponse(
+        {
+            "ok": True,
+            "precheck": {
+                "status": verdict.status,
+                "summary": verdict.summary,
+                "storeName": precheck_fields.get("ocr_store") or "",
+                "purchaseDate": ocr_date.isoformat() if ocr_date else "",
+                "amount": f"{ocr_amount:.2f}" if ocr_amount is not None else "",
+                "matchedProduct": verdict.matched_product or "",
+            },
+        }
+    )
+    resp["Cache-Control"] = "no-store"
+    return resp
 
 
 @csrf_exempt
@@ -678,14 +839,41 @@ def public_campaign_submit_view(
         )
 
     fields = _build_receipt_fields(request)
-    precheck_fields = precheck.run_upload_precheck(
-        tenant_id=campaign.tenant_id,
-        campaign=campaign,
-        image_bytes=image_bytes,
-        content_type=content_type,
-        image_sha256=image_sha256,
-        fields=fields,
-    )
+    cached_pre = None
+    try:
+        cached_pre = cache.get(_precheck_cache_key(campaign.id, image_sha256))
+    except Exception:  # noqa: BLE001
+        cached_pre = None
+
+    if isinstance(cached_pre, dict) and cached_pre.get("ocr_ran_at") is not None:
+        flagged, flag_reason = precheck.detect_duplicate_receipt(
+            tenant_id=campaign.tenant_id,
+            campaign=campaign,
+            image_sha256=image_sha256,
+            fields=fields,
+            ocr_store=cached_pre.get("ocr_store") or "",
+            ocr_amount=cached_pre.get("ocr_amount"),
+            ocr_date=cached_pre.get("ocr_date"),
+        )
+        precheck_fields = {
+            "image_sha256": image_sha256,
+            "is_flagged": flagged,
+            "flag_reason": flag_reason,
+            "ocr_store": cached_pre.get("ocr_store") or "",
+            "ocr_amount": cached_pre.get("ocr_amount"),
+            "ocr_date": cached_pre.get("ocr_date"),
+            "ocr_text": cached_pre.get("ocr_text") or "",
+            "ocr_ran_at": cached_pre.get("ocr_ran_at"),
+        }
+    else:
+        precheck_fields = precheck.run_upload_precheck(
+            tenant_id=campaign.tenant_id,
+            campaign=campaign,
+            image_bytes=image_bytes,
+            content_type=content_type,
+            image_sha256=image_sha256,
+            fields=fields,
+        )
 
     # Optional demo-to-rebate event attribution (when QR link includes ?eventToken= or ?eventId=).
     attributed_event = None
@@ -745,7 +933,94 @@ def public_campaign_submit_view(
     except Exception:  # noqa: BLE001
         logger.debug("campaign receipt submit notification skipped receipt=%s", receipt.id)
 
-    return JsonResponse({"ok": True})
+    claim_token = make_receipt_claim_token(campaign.id, receipt.id)
+    receipt_code = f"RC-{str(receipt.uuid)[-4:].upper()}"
+    return JsonResponse(
+        {
+            "ok": True,
+            "claimToken": claim_token,
+            "receiptCode": receipt_code,
+        }
+    )
+
+
+@csrf_exempt
+@require_http_methods(["GET"])
+def public_campaign_claim_status_view(
+    request: HttpRequest, slug: str, token: str
+) -> HttpResponse:
+    """GET — stateless HMAC-signed no-login claim status tracker for a shopper."""
+    try:
+        campaign_id, receipt_id = verify_receipt_claim_token(token)
+    except (BadSignature, SignatureExpired):
+        resp = JsonResponse(
+            {
+                "error": "invalid_claim",
+                "message": "This tracking link is invalid or has expired.",
+            },
+            status=400,
+        )
+        resp["Cache-Control"] = "no-store"
+        return resp
+
+    receipt = (
+        models.ConsumerReceipt.objects.select_related("campaign")
+        .filter(
+            id=receipt_id,
+            campaign_id=campaign_id,
+            campaign__slug=slug,
+            campaign__deleted_at__isnull=True,
+        )
+        .first()
+    )
+    if receipt is None:
+        resp = JsonResponse(
+            {"error": "not_found", "message": "Claim not found."},
+            status=404,
+        )
+        resp["Cache-Control"] = "no-store"
+        return resp
+
+    if receipt.paid_at is not None:
+        stage = "paid"
+    elif receipt.status == models.ConsumerReceipt.STATUS_VALIDATED:
+        stage = "validated"
+    elif receipt.status == models.ConsumerReceipt.STATUS_REJECTED:
+        stage = "rejected"
+    else:
+        stage = "received"
+
+    reward_val = (
+        receipt.reward_amount
+        if receipt.reward_amount is not None
+        else (receipt.campaign.reward_amount if receipt.campaign else Decimal("0"))
+    ) or Decimal("0")
+
+    resp = JsonResponse(
+        {
+            "ok": True,
+            "claim": {
+                "receiptCode": f"RC-{str(receipt.uuid)[-4:].upper()}",
+                "stage": stage,
+                "status": receipt.status,
+                "rewardLabel": f"${reward_val:.2f}",
+                "payoutMethod": (receipt.payout_method or "paypal").lower(),
+                "maskedHandle": _mask_payout_handle(receipt.payout_handle),
+                "submittedAt": receipt.submitted_at.isoformat()
+                if receipt.submitted_at
+                else None,
+                "reviewedAt": receipt.reviewed_at.isoformat()
+                if receipt.reviewed_at
+                else None,
+                "paidAt": receipt.paid_at.isoformat() if receipt.paid_at else None,
+                "reviewNote": (receipt.review_note or "").strip()
+                if stage == "rejected"
+                else "",
+            },
+        }
+    )
+    resp["Cache-Control"] = "private, no-store"
+    return resp
 
 
 # Async wrappers — config/urls.py wires the public surface into an ASGI app
@@ -757,5 +1032,7 @@ __all__ = [
     "public_receipt_event_view",
     "public_receipt_submit_view",
     "public_campaign_view",
+    "public_campaign_precheck_view",
     "public_campaign_submit_view",
+    "public_campaign_claim_status_view",
 ]

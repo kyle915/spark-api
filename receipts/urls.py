@@ -22,11 +22,23 @@ urlpatterns = [
         views.public_campaign_view,
         name="receipts.public_campaign",
     ),
+    # POST — instant receipt photo OCR pre-check + field auto-fill.
+    path(
+        "campaigns/<slug:slug>/precheck",
+        views.public_campaign_precheck_view,
+        name="receipts.public_campaign_precheck",
+    ),
     # POST — submit a receipt image + optional consumer/PayPal fields.
     path(
         "campaigns/<slug:slug>/submit",
         views.public_campaign_submit_view,
         name="receipts.public_campaign_submit",
+    ),
+    # GET — stateless HMAC-signed shopper rebate claim status tracker.
+    path(
+        "campaigns/<slug:slug>/claim/<str:token>",
+        views.public_campaign_claim_status_view,
+        name="receipts.public_campaign_claim_status",
     ),
     # --- Legacy per-event surface, keyed by signed token (kept resolving) ---
     # GET — resolve token to event display info for the upload page.

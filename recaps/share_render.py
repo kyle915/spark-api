@@ -149,6 +149,8 @@ def _tenant_brand(recap) -> dict | None:
         css = {}
     return {
         "name": getattr(tenant, "name", None),
+        "requestUrlName": (getattr(tenant, "request_url_name", None) or "").strip() or None,
+        "tenantSlug": (getattr(tenant, "slug", None) or "").strip() or None,
         "colorScheme": getattr(theme, "color_scheme", None) or "dark",
         "primary": css.get("--color-primary"),
         "cssVariables": css,
