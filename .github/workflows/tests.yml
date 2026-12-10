@@ -184,7 +184,7 @@ jobs:
           echo "$(wc -l < shard-files.txt) test files in this job"
           test -s shard-files.txt
       - name: Run test suite
-        run: xargs uv run pytest -q -p no:cacheprovider < shard-files.txt
+        run: xargs uv run pytest -n 2 --dist loadscope -q -p no:cacheprovider --durations=15 < shard-files.txt
 
   pytest:
     # One result for the whole suite, under the name the single job used to

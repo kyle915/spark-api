@@ -48,6 +48,7 @@ from events.models import Product
 from tenants.models import (
     MAX_CHECKIN_RESOURCES,
     Tenant,
+    TenantCommentInsight,
     TenantedUser,
     normalize_checkin_resources,
 )
@@ -70,6 +71,9 @@ from utils.graphql.permissions import user_grants_ignite_admin
 logger = logging.getLogger(__name__)
 
 IDEAL_SETUP_RESOURCE_LABEL = "Ideal Tasting Table Setup"
+SKU_PREV_INSIGHT_KIND = "studio_sku_prev"
+PITCH_COVER_INSIGHT_KIND = "studio_pitch_cover"
+PITCH_COVER_SOURCE_HASH = "active"
 DEFAULT_IMAGE_MODEL = "gpt-image-2.6-sunburst"
 DEFAULT_IMAGE_FALLBACK_MODEL = "gpt-image-2.6-flare"
 _LEGACY_IMAGE_FALLBACK_MODELS = ("gpt-image-1.5", "gpt-image-1")
@@ -78,8 +82,10 @@ MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 STUDIO_PER_TENANT_HOURLY_LIMIT = 20
 ESTIMATED_PACKSHOT_COST_USD = 0.08
 ESTIMATED_SETUP_COST_USD = 0.06
+ESTIMATED_PITCH_COVER_COST_USD = 0.08
 PACKSHOT_CANVAS_PX = 640
 IDEAL_SETUP_SIZE = (1024, 768)
+PITCH_COVER_SIZE = (1600, 900)
 
 ALLOWED_IMAGE_MIMES = frozenset(
     {"image/jpeg", "image/jpg", "image/png", "image/webp"}
@@ -314,6 +320,95 @@ def upsert_ideal_setup_resource(
     return updated
 
 
+def _record_previous_sku_blob(
+    tenant: Tenant, *, product_id: int, previous_blob: str
+) -> None:
+    """Persist previous SKU blob in ``TenantCommentInsight`` for 1-click Undo/Revert."""
+    clean = (previous_blob or "").strip()
+    if not clean:
+        return
+    try:
+        TenantCommentInsight.objects.update_or_create(
+            tenant=tenant,
+            kind=SKU_PREV_INSIGHT_KIND,
+            source_hash=f"sku:{int(product_id)}",
+            defaults={
+                "payload": {
+                    "blobName": clean,
+                    "imageUrl": public_url(clean, durable=True) or "",
+                    "savedAt": int(time.time()),
+                }
+            },
+        )
+    except Exception:  # noqa: BLE001 — undo history must never block packshot save
+        logger.debug("brand_kit_studio previous SKU record skipped", exc_info=True)
+
+
+def extract_previous_sku_blob(
+    tenant: Tenant, *, product_id: int
+) -> tuple[str | None, str]:
+    """Return ``(blob_name, image_url)`` for a SKU's prior photo, if stored."""
+    try:
+        row = TenantCommentInsight.objects.filter(
+            tenant_id=tenant.id,
+            kind=SKU_PREV_INSIGHT_KIND,
+            source_hash=f"sku:{int(product_id)}",
+        ).first()
+        if row and isinstance(row.payload, dict):
+            blob = str(row.payload.get("blobName") or "").strip()
+            if blob:
+                url = str(row.payload.get("imageUrl") or "").strip() or (
+                    public_url(blob, durable=True) or ""
+                )
+                return blob, url
+    except Exception:  # noqa: BLE001
+        logger.debug("brand_kit_studio previous SKU lookup skipped", exc_info=True)
+    return None, ""
+
+
+def extract_pitch_cover_from_tenant(tenant: Tenant) -> tuple[str | None, str]:
+    """Return ``(image_url, note)`` for the tenant's Buyer Proof Pack / Pitch Cover."""
+    try:
+        row = TenantCommentInsight.objects.filter(
+            tenant_id=tenant.id,
+            kind=PITCH_COVER_INSIGHT_KIND,
+            source_hash=PITCH_COVER_SOURCE_HASH,
+        ).first()
+        if row and isinstance(row.payload, dict):
+            url = str(row.payload.get("imageUrl") or "").strip()
+            if not url:
+                blob = str(row.payload.get("blobName") or "").strip()
+                if blob:
+                    url = public_url(blob, durable=True) or ""
+            if url:
+                return url, str(row.payload.get("note") or "").strip()
+    except Exception:  # noqa: BLE001
+        logger.debug("brand_kit_studio pitch cover lookup skipped", exc_info=True)
+    return None, ""
+
+
+def upsert_pitch_cover_asset(
+    tenant: Tenant, *, image_url: str, blob_name: str, note: str, style: str = ""
+) -> dict[str, Any]:
+    """Persist the active 16:9 Buyer Proof Pack / Pitch Cover (zero migrations)."""
+    clean_note = " ".join((note or "").split())[:180]
+    clean_style = " ".join((style or "").split())[:120]
+    payload = {
+        "imageUrl": image_url.strip(),
+        "blobName": blob_name.strip(),
+        "note": clean_note,
+        "style": clean_style,
+        "updatedAt": int(time.time()),
+    }
+    TenantCommentInsight.objects.update_or_create(
+        tenant=tenant,
+        kind=PITCH_COVER_INSIGHT_KIND,
+        source_hash=PITCH_COVER_SOURCE_HASH,
+        defaults={"payload": payload},
+    )
+    return payload
+
+
 def _prepare_reference_image(
     raw_bytes: bytes, *, max_side: int = 1024
 ) -> tuple[bytes, str, str]:
@@ -461,6 +556,21 @@ def _normalize_ideal_setup_jpeg(raw_bytes: bytes) -> bytes:
         )
         buf = io.BytesIO()
         rgb.save(buf, format="JPEG", quality=86, optimize=True, progressive=True)
+        return buf.getvalue()
+
+
+def _normalize_pitch_cover_jpeg(raw_bytes: bytes) -> bytes:
+    """Normalize a generated Buyer Proof Pack / Pitch Cover into a crisp 16:9 JPEG."""
+    with Image.open(io.BytesIO(raw_bytes)) as img:
+        img.load()
+        rgb = ImageOps.fit(
+            img.convert("RGB"),
+            PITCH_COVER_SIZE,
+            method=Image.Resampling.LANCZOS,
+            centering=(0.5, 0.5),
+        )
+        buf = io.BytesIO()
+        rgb.save(buf, format="JPEG", quality=90, optimize=True, progressive=True)
         return buf.getvalue()
 
 
@@ -728,6 +838,9 @@ def generate_sku_studio_packshot(
         estimated_cost_usd=ESTIMATED_PACKSHOT_COST_USD,
     )
 
+    previous_blob = (getattr(product.image, "name", None) or "").strip() if product.image else ""
+    previous_image_url = public_url(previous_blob, durable=True) if previous_blob else None
+
     clean_png = _normalize_studio_packshot_png(generated_raw)
     ts = int(time.time())
     blob_name = f"products/studio/{tenant.id}/sku_{product.id}_{ts}.png"
@@ -745,14 +858,174 @@ def generate_sku_studio_packshot(
         update_fields.append("updated_by")
     product.save(update_fields=update_fields)
 
+    if previous_blob and previous_blob != blob_name:
+        _record_previous_sku_blob(
+            tenant, product_id=product.id, previous_blob=previous_blob
+        )
+
     return {
         "ok": True,
         "productId": str(product.id),
         "productName": product.name,
         "blobName": blob_name,
         "imageUrl": public_url(blob_name, durable=True),
+        "previousBlobName": previous_blob or None,
+        "previousImageUrl": previous_image_url,
         "model": model_used,
         "estimatedCostUsd": ESTIMATED_PACKSHOT_COST_USD,
+    }
+
+
+def revert_sku_studio_packshot(
+    *,
+    tenant: Tenant,
+    product: Product,
+    previous_blob_name: str | None = None,
+    actor: Any = None,
+) -> dict[str, Any]:
+    """Restore a SKU's previous ``Product.image`` recorded before its last studio run."""
+    stored_blob, _stored_url = extract_previous_sku_blob(tenant, product_id=product.id)
+    requested = (previous_blob_name or "").strip()
+
+    if not stored_blob:
+        raise StudioGenerationError(
+            "no_previous_image",
+            "No previous SKU photo is saved to restore for this product.",
+            status=404,
+        )
+    if requested and requested != stored_blob:
+        raise StudioGenerationError(
+            "invalid_previous_image",
+            "Requested revert snapshot does not match this product's saved previous photo.",
+            status=400,
+        )
+
+    current_blob = (getattr(product.image, "name", None) or "").strip() if product.image else ""
+    product.image.name = stored_blob
+    update_fields = ["image"]
+    if actor is not None and getattr(actor, "pk", None):
+        product.updated_by = actor
+        update_fields.append("updated_by")
+    product.save(update_fields=update_fields)
+
+    # Swap stored revert pointer to the replaced studio cutout so staff can toggle back if desired.
+    if current_blob and current_blob != stored_blob:
+        _record_previous_sku_blob(
+            tenant, product_id=product.id, previous_blob=current_blob
+        )
+
+    return {
+        "ok": True,
+        "productId": str(product.id),
+        "productName": product.name,
+        "blobName": stored_blob,
+        "imageUrl": public_url(stored_blob, durable=True),
+        "replacedBlobName": current_blob or None,
+    }
+
+
+def generate_pitch_cover_banner(
+    *,
+    tenant: Tenant,
+    cover_style: str = "",
+    cover_notes: str = "",
+) -> dict[str, Any]:
+    """Generate a branded 16:9 editorial Buyer Proof Pack / Pitch Cover visual."""
+    _check_tenant_studio_rate_limit(tenant.id)
+
+    products = list(
+        Product.objects.filter(tenant_id=tenant.id, is_archived=False)
+        .select_related("product_type")
+        .order_by("product_type__name", "name", "id")[:12]
+    )
+    sku_names = [p.name.strip() for p in products if (p.name or "").strip()]
+
+    ref_images: list[tuple[str, bytes, str]] = []
+    for idx, p in enumerate(products):
+        if len(ref_images) >= 4:
+            break
+        blob = getattr(p.image, "name", None) if p.image else None
+        if not blob:
+            continue
+        try:
+            clean_blob = extract_blob_name_from_url(blob)
+            raw = download_blob_bytes(clean_blob) if clean_blob else None
+            if not raw:
+                continue
+            prep_bytes, prep_mime, prep_ext = _prepare_reference_image(
+                raw, max_side=768
+            )
+            ref_images.append((f"sku_{idx + 1}.{prep_ext}", prep_bytes, prep_mime))
+        except Exception:  # noqa: BLE001
+            continue
+
+    style_hint = " ".join((cover_style or "").split())[:140]
+    custom_notes = " ".join((cover_notes or "").split())[:300]
+
+    prompt_lines = [
+        f"Editorial commercial 16:9 widescreen hero photography banner for retail buyer pitch decks representing CPG brand '{tenant.name}'.",
+        "Composition: hero lineup of the brand's real bottles/cans positioned cleanly in crisp commercial lighting on a refined minimalist surface with tasteful architectural depth and subtle natural condensation, leaving balanced visual breathing room across the widescreen frame.",
+    ]
+    if sku_names:
+        prompt_lines.append(f"Featured hero lineup SKUs: {', '.join(sku_names[:6])}.")
+    if ref_images:
+        prompt_lines.append(
+            "Use the attached SKU product reference photos verbatim so every label, logo, color, and container silhouette matches the exact real brand packaging without hallucinated text."
+        )
+    if style_hint:
+        prompt_lines.append(f"Visual direction & backdrop: {style_hint}.")
+    if custom_notes:
+        prompt_lines.append(f"Additional creative notes: {custom_notes}.")
+    prompt_lines.append(
+        "Absolutely NO overlaid headlines, NO typography banners, NO badges, NO watermarks, NO cartoon look — pure magazine-grade CPG product photography."
+    )
+
+    generated_raw, model_used = call_openai_image_studio(
+        prompt=" ".join(prompt_lines),
+        reference_images=ref_images,
+        size="1536x1024",
+        quality="high",
+        output_format="jpeg",
+        background="opaque",
+        input_fidelity="high" if ref_images else None,
+        feature="brand_kit_pitch_cover",
+        tenant=tenant,
+        estimated_cost_usd=ESTIMATED_PITCH_COVER_COST_USD,
+    )
+
+    clean_jpg = _normalize_pitch_cover_jpeg(generated_raw)
+    ts = int(time.time())
+    blob_name = f"brand-kit/pitch-cover/{tenant.id}/pitch_cover_{ts}.jpg"
+    upload_bytes(
+        blob_name,
+        clean_jpg,
+        content_type="image/jpeg",
+        cache_control=IMAGE_CACHE_CONTROL,
+    )
+
+    image_url = public_url(blob_name, durable=True) or ""
+    note_text = (
+        custom_notes[:160]
+        if custom_notes
+        else (style_hint[:160] or f"Editorial 16:9 Buyer Proof Pack cover featuring {tenant.name} lineup.")
+    )
+    upsert_pitch_cover_asset(
+        tenant,
+        image_url=image_url,
+        blob_name=blob_name,
+        note=note_text,
+        style=style_hint,
+    )
+
+    return {
+        "ok": True,
+        "blobName": blob_name,
+        "imageUrl": image_url,
+        "note": note_text,
+        "style": style_hint,
+        "model": model_used,
+        "skuCountReferenced": len(ref_images),
+        "estimatedCostUsd": ESTIMATED_PITCH_COVER_COST_USD,
     }
 
 
@@ -903,6 +1176,7 @@ def brand_kit_studio_status_view(request: HttpRequest) -> JsonResponse:
 
     available, reason = _check_studio_availability()
     ideal_url, ideal_note = extract_ideal_setup_from_tenant(tenant)
+    pitch_cover_url, pitch_cover_note = extract_pitch_cover_from_tenant(tenant)
     resp = JsonResponse(
         {
             "ok": True,
@@ -912,6 +1186,8 @@ def brand_kit_studio_status_view(request: HttpRequest) -> JsonResponse:
             "model": _openai_image_model(),
             "idealSetupImageUrl": ideal_url,
             "idealSetupNote": ideal_note,
+            "pitchCoverImageUrl": pitch_cover_url,
+            "pitchCoverNote": pitch_cover_note,
             "reason": reason,
         }
     )
@@ -984,6 +1260,80 @@ def brand_kit_studio_sku_packshot_view(request: HttpRequest) -> JsonResponse:
             source_image_bytes=source_bytes,
             style_notes=style_notes,
             actor=user,
+        )
+    except StudioGenerationError as exc:
+        return _error_response(exc)
+
+    resp = JsonResponse(result)
+    resp["Cache-Control"] = "private, no-store"
+    return resp
+
+
+@csrf_exempt
+@require_POST
+def brand_kit_studio_revert_sku_packshot_view(request: HttpRequest) -> JsonResponse:
+    """POST `/api/brand-kit/studio/sku-packshot/revert` — restore previous SKU image."""
+    user = _authenticated_user(request)
+    if user is None:
+        return JsonResponse(
+            {
+                "ok": False,
+                "error": "authentication_required",
+                "message": "Sign in required.",
+            },
+            status=401,
+        )
+    try:
+        body = json.loads((request.body or b"{}").decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+
+    try:
+        tenant = _resolve_tenant_for_user(user, body.get("tenantId"))
+        product = _resolve_product_for_tenant(tenant, body.get("productId"))
+        result = revert_sku_studio_packshot(
+            tenant=tenant,
+            product=product,
+            previous_blob_name=body.get("previousBlobName"),
+            actor=user,
+        )
+    except StudioGenerationError as exc:
+        return _error_response(exc)
+
+    resp = JsonResponse(result)
+    resp["Cache-Control"] = "private, no-store"
+    return resp
+
+
+@csrf_exempt
+@require_POST
+def brand_kit_studio_pitch_cover_view(request: HttpRequest) -> JsonResponse:
+    """POST `/api/brand-kit/studio/pitch-cover` — 16:9 Buyer Proof Pack / Pitch Cover."""
+    user = _authenticated_user(request)
+    if user is None:
+        return JsonResponse(
+            {
+                "ok": False,
+                "error": "authentication_required",
+                "message": "Sign in required.",
+            },
+            status=401,
+        )
+    try:
+        body = json.loads((request.body or b"{}").decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+
+    try:
+        tenant = _resolve_tenant_for_user(user, body.get("tenantId"))
+        result = generate_pitch_cover_banner(
+            tenant=tenant,
+            cover_style=str(body.get("coverStyle") or ""),
+            cover_notes=str(body.get("coverNotes") or ""),
         )
     except StudioGenerationError as exc:
         return _error_response(exc)

@@ -429,3 +429,280 @@ class TestBrandKitStudioEndpoints:
         assert "black linen cloth" in hub_kit["idealSetupNote"]
         assert mock_tel.call_count == 1
         assert mock_tel.call_args.kwargs["kind"] == "brand_kit_ideal_setup"
+
+        # Verify Store Prep Kit for mobile BA check-in also surfaces idealSetupImageUrl
+        from types import SimpleNamespace
+        from recaps.store_prep_kit import build_store_prep_kit, prep_kit_is_empty
+
+        fake_event = SimpleNamespace(
+            id=None,
+            tenant_id=self.tenant_a.id,
+            tenant=self.tenant_a,
+            address="",
+            request=None,
+        )
+        prep_kit = build_store_prep_kit(fake_event)
+        assert prep_kit["idealSetupImageUrl"] == body["imageUrl"]
+        assert "black linen cloth" in prep_kit["idealSetupNote"]
+        assert prep_kit_is_empty({"idealSetupImageUrl": body["imageUrl"]}) is False
+
+    @override_settings(
+        OPENAI_API_KEY="sk-test-openai-key",
+        OPENAI_IMAGE_MODEL="gpt-image-2.6-sunburst",
+        OPENAI_IMAGE_FALLBACK_MODEL="gpt-image-2.6-flare",
+    )
+    def test_sku_packshot_undo_revert_and_tenant_isolation(self):
+        self.product_a.image.name = "products/raw/original_can.jpg"
+        self.product_a.save(update_fields=["image"])
+
+        c = Client()
+        c.force_login(self.client_user)
+
+        fake_png = _make_sample_image_bytes(
+            fmt="PNG",
+            size=(512, 512),
+            bg_color=(255, 255, 255, 0),
+            fg_color=(24, 110, 60, 255),
+        )
+        fake_payload = {
+            "data": [{"b64_json": base64.b64encode(fake_png).decode("ascii")}],
+            "usage": {"input_tokens": 900, "output_tokens": 1100},
+        }
+
+        with (
+            mock.patch(
+                "tenants.brand_kit_studio.download_blob_bytes",
+                return_value=_make_sample_image_bytes(
+                    fmt="JPEG", bg_color=(20, 80, 140), fg_color=(240, 200, 90)
+                ),
+            ),
+            mock.patch(
+                "tenants.brand_kit_studio.httpx.Client.post",
+                return_value=_fake_httpx_response(200, fake_payload),
+            ),
+            mock.patch("tenants.brand_kit_studio.upload_bytes"),
+            mock.patch(
+                "tenants.brand_kit_studio.public_url",
+                side_effect=lambda b, **_kw: f"https://storage.googleapis.com/spark/{b}",
+            ),
+            mock.patch("tenants.brand_kit_studio.record_ai_usage"),
+            mock.patch(
+                "tenants.brand_kit_studio.is_daily_spend_cap_exceeded",
+                return_value=False,
+            ),
+        ):
+            gen_resp = c.post(
+                "/api/brand-kit/studio/sku-packshot",
+                data=json.dumps(
+                    {
+                        "tenantId": str(self.tenant_a.id),
+                        "productId": str(self.product_a.id),
+                    }
+                ),
+                content_type="application/json",
+            )
+
+        assert gen_resp.status_code == 200, gen_resp.content
+        gen_body = gen_resp.json()
+        assert gen_body["previousBlobName"] == "products/raw/original_can.jpg"
+        assert gen_body["previousImageUrl"].endswith("products/raw/original_can.jpg")
+        self.product_a.refresh_from_db()
+        assert self.product_a.image.name.startswith(
+            f"products/studio/{self.tenant_a.id}/"
+        )
+
+        # Cross-tenant user cannot revert Tenant A's product
+        other_user = User.objects.create_user(
+            username=f"other_owner_{uuid.uuid4().hex[:8]}",
+            email=f"other-{uuid.uuid4().hex[:8]}@otherbrand.example",
+            password="pw-strong-password-123!",
+            role=self.client_role,
+        )
+        TenantedUser.objects.create(
+            user=other_user, tenant=self.tenant_b, is_active=True
+        )
+        c_other = Client()
+        c_other.force_login(other_user)
+        cross_resp = c_other.post(
+            "/api/brand-kit/studio/sku-packshot/revert",
+            data=json.dumps(
+                {
+                    "tenantId": str(self.tenant_a.id),
+                    "productId": str(self.product_a.id),
+                }
+            ),
+            content_type="application/json",
+        )
+        assert cross_resp.status_code == 403
+
+        # Mismatched previousBlobName is rejected
+        bad_resp = c.post(
+            "/api/brand-kit/studio/sku-packshot/revert",
+            data=json.dumps(
+                {
+                    "tenantId": str(self.tenant_a.id),
+                    "productId": str(self.product_a.id),
+                    "previousBlobName": "products/raw/tampered.jpg",
+                }
+            ),
+            content_type="application/json",
+        )
+        assert bad_resp.status_code == 400
+
+        # Valid revert restores exact previous blob
+        with mock.patch(
+            "tenants.brand_kit_studio.public_url",
+            side_effect=lambda b, **_kw: f"https://storage.googleapis.com/spark/{b}",
+        ):
+            rev_resp = c.post(
+                "/api/brand-kit/studio/sku-packshot/revert",
+                data=json.dumps(
+                    {
+                        "tenantId": str(self.tenant_a.id),
+                        "productId": str(self.product_a.id),
+                        "previousBlobName": "products/raw/original_can.jpg",
+                    }
+                ),
+                content_type="application/json",
+            )
+
+        assert rev_resp.status_code == 200, rev_resp.content
+        rev_body = rev_resp.json()
+        assert rev_body["ok"] is True
+        assert rev_body["blobName"] == "products/raw/original_can.jpg"
+        self.product_a.refresh_from_db()
+        assert self.product_a.image.name == "products/raw/original_can.jpg"
+
+    @override_settings(
+        OPENAI_API_KEY="sk-test-openai-key",
+        OPENAI_IMAGE_MODEL="gpt-image-2.6-sunburst",
+        OPENAI_IMAGE_FALLBACK_MODEL="gpt-image-2.6-flare",
+    )
+    def test_pitch_cover_generation_persists_and_surfaces_in_status_and_pitch(self):
+        from brand_insights.pitch_decks import _tenant_brand_snapshot
+        from tenants.brand_kit_studio import (
+            PITCH_COVER_SIZE,
+            _normalize_pitch_cover_jpeg,
+            extract_pitch_cover_from_tenant,
+        )
+
+        # Unit check 16:9 normalization
+        norm_bytes = _normalize_pitch_cover_jpeg(
+            _make_sample_image_bytes(fmt="JPEG", size=(600, 400), bg_color=(40, 90, 50))
+        )
+        with Image.open(io.BytesIO(norm_bytes)) as img:
+            assert img.size == PITCH_COVER_SIZE
+            assert img.mode == "RGB"
+
+        self.product_a.image.name = f"products/studio/{self.tenant_a.id}/sku.png"
+        self.product_a.save(update_fields=["image"])
+
+        c = Client()
+        c.force_login(self.client_user)
+        fake_cover = _make_sample_image_bytes(
+            fmt="JPEG", size=(1536, 1024), bg_color=(18, 42, 32)
+        )
+        fake_payload = {
+            "data": [{"b64_json": base64.b64encode(fake_cover).decode("ascii")}],
+            "usage": {"input_tokens": 1100, "output_tokens": 1400},
+        }
+
+        with (
+            mock.patch(
+                "tenants.brand_kit_studio.download_blob_bytes",
+                return_value=_make_sample_image_bytes(
+                    fmt="PNG",
+                    size=(300, 300),
+                    bg_color=(255, 255, 255, 0),
+                    fg_color=(220, 40, 40, 255),
+                ),
+            ),
+            mock.patch(
+                "tenants.brand_kit_studio.httpx.Client.post",
+                return_value=_fake_httpx_response(200, fake_payload),
+            ),
+            mock.patch("tenants.brand_kit_studio.upload_bytes"),
+            mock.patch(
+                "tenants.brand_kit_studio.public_url",
+                side_effect=lambda b, **_kw: f"https://storage.googleapis.com/spark/{b}",
+            ),
+            mock.patch("tenants.brand_kit_studio.record_ai_usage") as mock_tel,
+            mock.patch(
+                "tenants.brand_kit_studio.is_daily_spend_cap_exceeded",
+                return_value=False,
+            ),
+        ):
+            resp = c.post(
+                "/api/brand-kit/studio/pitch-cover",
+                data=json.dumps(
+                    {
+                        "tenantId": str(self.tenant_a.id),
+                        "coverStyle": "Editorial Light Studio",
+                        "coverNotes": "Warm limestone plinth with chilled citrus mist",
+                    }
+                ),
+                content_type="application/json",
+            )
+
+        assert resp.status_code == 200, resp.content
+        body = resp.json()
+        assert body["ok"] is True
+        assert body["skuCountReferenced"] == 1
+        assert body["imageUrl"].startswith(
+            f"https://storage.googleapis.com/spark/brand-kit/pitch-cover/{self.tenant_a.id}/"
+        )
+        assert mock_tel.call_args.kwargs["kind"] == "brand_kit_pitch_cover"
+
+        cover_url, cover_note = extract_pitch_cover_from_tenant(self.tenant_a)
+        assert cover_url == body["imageUrl"]
+        assert "limestone plinth" in cover_note
+
+        # Status endpoint returns pitchCoverImageUrl
+        st_resp = c.get(f"/api/brand-kit/studio/status?tenantId={self.tenant_a.id}")
+        assert st_resp.status_code == 200
+        assert st_resp.json()["pitchCoverImageUrl"] == body["imageUrl"]
+
+        # Buyer Pitch Deck brand snapshot surfaces pitchCoverImageUrl
+        snap = _tenant_brand_snapshot(self.tenant_a)
+        assert snap["pitchCoverImageUrl"] == body["imageUrl"]
+
+    def test_admin_ai_telemetry_endpoint_enforces_ignite_admin_and_windows(self):
+        from utils.ai_telemetry import record_ai_usage
+
+        # Unauthenticated -> 401
+        anon = Client()
+        assert anon.get("/api/admin/ai-telemetry?hours=168").status_code == 401
+
+        # Regular brand user -> 403
+        brand_client = Client()
+        brand_client.force_login(self.client_user)
+        assert brand_client.get("/api/admin/ai-telemetry?hours=168").status_code == 403
+
+        # Ignite platform admin -> 200 across 24h / 7d (168h) / 30d (720h)
+        record_ai_usage(
+            kind="brand_kit_sku_packshot",
+            model="gpt-image-2.6-sunburst",
+            input_tokens=1000,
+            output_tokens=1500,
+            tenant_id=self.tenant_a.id,
+            tenant_name=self.tenant_a.name,
+            cost_override_usd=0.08,
+        )
+        admin_client = Client()
+        admin_client.force_login(self.admin_user)
+
+        for hours in (24, 168, 720):
+            resp = admin_client.get(f"/api/admin/ai-telemetry?hours={hours}")
+            assert resp.status_code == 200, resp.content
+            payload = resp.json()
+            assert payload["ok"] is True
+            tel = payload["telemetry"]
+            assert tel["windowHours"] == hours
+            assert tel["windowSpendUsd"] >= 0.08
+            assert tel["dailySpendUsd"] >= 0.08
+            assert any(
+                r["key"] == "brand_kit_sku_packshot" for r in tel["byFeature"]
+            )
+            assert any(
+                r["key"] == "gpt-image-2.6-sunburst" for r in tel["byModel"]
+            )

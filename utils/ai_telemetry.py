@@ -26,7 +26,7 @@ from django.utils import timezone
 logger = logging.getLogger(__name__)
 
 _CACHE_PREFIX = "ai:tel:v1:h:"
-_BUCKET_TTL_SECONDS = 8 * 86400  # keep 8 days so 7d rollups never lose tail hours
+_BUCKET_TTL_SECONDS = 31 * 86400  # keep 31 days so 7d & 30d rollups retain full detail
 _MAX_DIMENSIONS = 64
 # Zero-migration DB mirror inside `abuse_usagebucket` (is_admin=True so abuse
 # detection ignores it, user_id=0 with db_constraint=False). `response_bytes`
@@ -439,8 +439,8 @@ def _sorted_rows(dim_map: dict[str, dict[str, Any]], *, limit: int = 12) -> list
 
 
 def get_ai_telemetry_snapshot(*, hours: int = 24) -> dict[str, Any]:
-    """Return aggregated OpenAI telemetry over the last ``hours`` (default 24h)."""
-    hours = max(1, min(168, int(hours or 24)))
+    """Return aggregated OpenAI telemetry over the last ``hours`` (1..720, default 24h)."""
+    hours = max(1, min(720, int(hours or 24)))
     now = timezone.now().astimezone(dt.timezone.utc)
     keys = [
         _hour_key(now - dt.timedelta(hours=offset))
@@ -448,7 +448,10 @@ def get_ai_telemetry_snapshot(*, hours: int = 24) -> dict[str, Any]:
     ]
     raw_map: dict[str, Any] = {}
     try:
-        raw_map = cache.get_many(keys) or {}
+        # Chunk cache.get_many so 720-hour (30d) lookups stay nimble on Redis.
+        for start_idx in range(0, len(keys), 168):
+            chunk = cache.get_many(keys[start_idx : start_idx + 168]) or {}
+            raw_map.update(chunk)
     except Exception:  # noqa: BLE001
         raw_map = {}
 
@@ -456,8 +459,9 @@ def get_ai_telemetry_snapshot(*, hours: int = 24) -> dict[str, Any]:
     by_feature: dict[str, dict[str, Any]] = {}
     by_model: dict[str, dict[str, Any]] = {}
     by_tenant: dict[str, dict[str, Any]] = {}
+    rolling_24h_cache_spend = 0.0
 
-    for key in keys:
+    for offset, key in enumerate(keys):
         b = raw_map.get(key)
         if not isinstance(b, dict):
             continue
@@ -474,7 +478,10 @@ def get_ai_telemetry_snapshot(*, hours: int = 24) -> dict[str, Any]:
             "latency_ms",
         ):
             total[field] += int(b.get(field, 0))
-        total["spend_usd"] = round(total["spend_usd"] + float(b.get("spend_usd", 0.0)), 6)
+        bucket_spend = float(b.get("spend_usd", 0.0))
+        total["spend_usd"] = round(total["spend_usd"] + bucket_spend, 6)
+        if offset < 24:
+            rolling_24h_cache_spend = round(rolling_24h_cache_spend + bucket_spend, 6)
         _merge_dims(by_feature, b.get("by_feature"))
         _merge_dims(by_model, b.get("by_model"))
         _merge_dims(by_tenant, b.get("by_tenant"))
@@ -487,7 +494,12 @@ def get_ai_telemetry_snapshot(*, hours: int = 24) -> dict[str, Any]:
     flex_share_pct = round((total["flex_calls"] / cache_calls) * 100.0, 1) if cache_calls > 0 else 0.0
     avg_latency_ms = round(total["latency_ms"] / cache_calls) if cache_calls > 0 else 0
     daily_cap = float(getattr(settings, "OPENAI_DAILY_SPEND_CAP_USD", 50.0) or 50.0)
-    spend_usd = round(max(float(total["spend_usd"]), db_spend_usd), 4)
+    window_spend_usd = round(max(float(total["spend_usd"]), db_spend_usd), 4)
+    if hours == 24:
+        daily_spend_usd = window_spend_usd
+    else:
+        db_24h_spend, _ = _read_db_spend_usd(hours=24, now=now)
+        daily_spend_usd = round(max(rolling_24h_cache_spend, db_24h_spend), 4)
 
     return {
         "windowHours": hours,
@@ -503,9 +515,10 @@ def get_ai_telemetry_snapshot(*, hours: int = 24) -> dict[str, Any]:
         "reasoningTokens": total["reasoning_tokens"],
         "cacheHitRatePct": cache_hit_rate_pct,
         "avgLatencyMs": avg_latency_ms,
-        "dailySpendUsd": spend_usd,
+        "windowSpendUsd": window_spend_usd,
+        "dailySpendUsd": daily_spend_usd,
         "dailyCapUsd": daily_cap,
-        "capExceeded": daily_cap > 0 and spend_usd >= daily_cap,
+        "capExceeded": daily_cap > 0 and daily_spend_usd >= daily_cap,
         "promptCacheRetention": str(
             getattr(settings, "OPENAI_PROMPT_CACHE_RETENTION", "24h") or ""
         ),

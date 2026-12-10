@@ -157,6 +157,8 @@ def build_store_prep_kit(event) -> dict:
         "targetMsrp": None,
         "shopperFaqs": [],
         "storePlaybook": None,
+        "idealSetupImageUrl": None,
+        "idealSetupNote": "",
     }
     if event is None or not getattr(event, "tenant_id", None):
         return empty
@@ -184,14 +186,21 @@ def build_store_prep_kit(event) -> dict:
     talking_points = ""
     target_msrp = None
     shopper_faqs: list[dict] = []
+    ideal_setup_url: str | None = None
+    ideal_setup_note = ""
     tenant = getattr(event, "tenant", None)
     if tenant is not None:
         from tenants.brand_kit import _format_msrp, effective_target_msrp
+        from tenants.brand_kit_studio import extract_ideal_setup_from_tenant
         from tenants.models import normalize_shopper_faqs
 
         talking_points = (getattr(tenant, "ba_product_notes", None) or "").strip()
         target_msrp = _format_msrp(effective_target_msrp(tenant))
         shopper_faqs = normalize_shopper_faqs(getattr(tenant, "shopper_faqs", None))
+        try:
+            ideal_setup_url, ideal_setup_note = extract_ideal_setup_from_tenant(tenant)
+        except Exception:  # noqa: BLE001 — optional visual reference
+            ideal_setup_url, ideal_setup_note = None, ""
 
     store_playbook = None
     try:
@@ -215,6 +224,8 @@ def build_store_prep_kit(event) -> dict:
         "targetMsrp": target_msrp,
         "shopperFaqs": shopper_faqs,
         "storePlaybook": store_playbook,
+        "idealSetupImageUrl": ideal_setup_url,
+        "idealSetupNote": ideal_setup_note,
     }
 
 
@@ -234,6 +245,8 @@ def prep_kit_is_empty(kit: dict | None) -> bool:
     if kit.get("targetMsrp") is not None and str(kit.get("targetMsrp")).strip():
         return False
     if kit.get("shopperFaqs"):
+        return False
+    if (kit.get("idealSetupImageUrl") or "").strip():
         return False
     playbook = kit.get("storePlaybook")
     if isinstance(playbook, dict) and (

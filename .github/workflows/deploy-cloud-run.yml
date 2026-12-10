@@ -255,20 +255,28 @@ jobs:
           if [ -n "$UPDATE_ENV_VARS" ]; then
             EXTRA_ARGS+=(--update-env-vars="$UPDATE_ENV_VARS")
           fi
-          gcloud run deploy "$CLOUD_RUN_SERVICE" \
-            --source . \
-            --region "$GCP_REGION" \
-            --project "$GCP_PROJECT_ID" \
-            --cpu 1 \
-            --memory 2Gi \
-            --min-instances 0 \
-            --max-instances 10 \
-            --timeout=900 \
-            --cpu-boost \
-            --set-cloudsql-instances="spark-479222:us-central1:spark-db-new" \
-            --revision-suffix="gha${RUN_ID}" \
-            "${EXTRA_ARGS[@]}" \
-            --quiet
+          deploy_once() {
+            local suffix="$1"
+            gcloud run deploy "$CLOUD_RUN_SERVICE" \
+              --source . \
+              --region "$GCP_REGION" \
+              --project "$GCP_PROJECT_ID" \
+              --cpu 1 \
+              --memory 2Gi \
+              --min-instances 0 \
+              --max-instances 10 \
+              --timeout=900 \
+              --cpu-boost \
+              --set-cloudsql-instances="spark-479222:us-central1:spark-db-new" \
+              --revision-suffix="$suffix" \
+              "${EXTRA_ARGS[@]}" \
+              --quiet
+          }
+          if ! deploy_once "gha${RUN_ID}"; then
+            echo "::warning::First Cloud Run build/deploy attempt failed; retrying once in 15s with fresh revision suffix..."
+            sleep 15
+            deploy_once "gha${RUN_ID}r2"
+          fi
 
       # Schema migrate + Girl Beer template repair once per deploy.
       # Request-serving containers skip both on boot (entrypoint.sh).

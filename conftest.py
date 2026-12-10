@@ -12,6 +12,29 @@ os.environ["DATABASE_URL"] = os.environ.get("TEST_DATABASE_URL") or "postgres://
 import pytest  # noqa: E402
 
 
+@pytest.fixture(scope="session")
+def django_db_setup(django_db_setup, django_db_blocker):
+    """Advance ``tenants_role`` PK sequence past explicit pk=1,2 migration seeds.
+
+    ``tenants/migrations/0001_initial.py`` inserts ``Role(pk=1)`` and
+    ``Role(pk=2)`` with explicit IDs; on fresh Postgres test databases (and
+    every ``pytest-xdist`` worker DB) the serial sequence otherwise starts at 1
+    and raises ``UniqueViolation`` on the first ``Role.objects.create()``.
+    """
+    from django.db import connection
+
+    if connection.vendor != "postgresql":
+        return
+    with django_db_blocker.unblock():
+        with connection.cursor() as cur:
+            cur.execute(
+                "SELECT setval("
+                "pg_get_serial_sequence('tenants_role', 'id'), "
+                "COALESCE((SELECT MAX(id) FROM tenants_role), 1), "
+                "true)"
+            )
+
+
 @pytest.fixture(autouse=True)
 def _legal_gate_off_by_default(settings):
     """The legal-acceptance gate (legal/graphql_extension.py) would block
