@@ -86,6 +86,80 @@ def test_normalize_ideal_setup_jpeg_outputs_4x3_rgb():
         assert img.size == (1024, 768)
 
 
+def test_pitch_deck_snapshot_and_sanitize_surface_shelf_concept_unit():
+    from datetime import date, datetime, timezone
+    from types import SimpleNamespace
+
+    from brand_insights.pitch_decks import (
+        _sanitize_public_deck_payload,
+        _tenant_brand_snapshot,
+    )
+
+    fake_tenant = SimpleNamespace(id=42, name="Meadowlark", slug="meadowlark", themes=None)
+    fake_deck = SimpleNamespace(
+        pk=9,
+        tenant=fake_tenant,
+        tenant_id=42,
+        token="tok-shelf-unit",
+        title="Q4 Buyer Review",
+        subtitle="",
+        buyer_name="",
+        intro_note="",
+        period_start=date(2026, 1, 1),
+        period_end=date(2026, 3, 31),
+        retailer_filter="",
+        market_filter="",
+        include_costs=False,
+        has_passcode=False,
+        expires_at=None,
+        created_at=datetime(2026, 4, 1, 12, 0, tzinfo=timezone.utc),
+        pinned_photo_ids=[],
+        snapshot_payload={"brand": {"name": "Meadowlark"}, "kpis": {}},
+    )
+
+    with (
+        mock.patch(
+            "tenants.brand_kit_studio.extract_pitch_cover_from_tenant",
+            return_value=(None, ""),
+        ),
+        mock.patch(
+            "tenants.brand_kit_studio.extract_shelf_concept_from_tenant",
+            return_value=(None, "", ""),
+        ),
+    ):
+        empty_snap = _tenant_brand_snapshot(fake_tenant)
+        assert "shelfConceptImageUrl" not in empty_snap
+
+    with (
+        mock.patch(
+            "tenants.brand_kit_studio.extract_pitch_cover_from_tenant",
+            return_value=("https://cdn.example/cover.jpg", "Hero cover"),
+        ),
+        mock.patch(
+            "tenants.brand_kit_studio.extract_shelf_concept_from_tenant",
+            return_value=(
+                "https://cdn.example/shelf.jpg",
+                "Whole Foods — 4 eye-level facings across top chilled shelf",
+                "Natural grocer chilled cold box",
+            ),
+        ),
+        mock.patch(
+            "brand_insights.pitch_decks.refresh_pitch_merchandising_lift",
+            return_value={"available": False},
+        ),
+    ):
+        snap = _tenant_brand_snapshot(fake_tenant)
+        assert snap["pitchCoverImageUrl"] == "https://cdn.example/cover.jpg"
+        assert snap["shelfConceptImageUrl"] == "https://cdn.example/shelf.jpg"
+        assert "4 eye-level facings" in snap["shelfConceptNote"]
+        assert snap["shelfConceptFormat"] == "Natural grocer chilled cold box"
+
+        sanitized = _sanitize_public_deck_payload(fake_deck)
+        assert sanitized["brand"]["shelfConceptImageUrl"] == "https://cdn.example/shelf.jpg"
+        assert "4 eye-level facings" in sanitized["brand"]["shelfConceptNote"]
+        assert sanitized["brand"]["shelfConceptFormat"] == "Natural grocer chilled cold box"
+
+
 @pytest.mark.django_db
 class TestBrandKitStudioEndpoints:
     def setup_method(self):
@@ -829,3 +903,49 @@ class TestBrandKitStudioEndpoints:
         st_body = st_resp.json()
         assert st_body["shelfConceptImageUrl"] == body["imageUrl"]
         assert st_body["shelfConceptFormat"] == "Natural grocer chilled grab-and-go cold box"
+
+    def test_pitch_deck_snapshot_and_sanitize_surface_shelf_concept(self):
+        from datetime import date
+
+        from brand_insights.models import BuyerPitchDeck
+        from brand_insights.pitch_decks import (
+            _sanitize_public_deck_payload,
+            _tenant_brand_snapshot,
+        )
+        from tenants.brand_kit_studio import upsert_shelf_concept_asset
+
+        # Absent by default when no shelf concept is configured
+        empty_snap = _tenant_brand_snapshot(self.tenant_a)
+        assert "shelfConceptImageUrl" not in empty_snap
+
+        upsert_shelf_concept_asset(
+            self.tenant_a,
+            image_url="https://storage.googleapis.com/spark/brand-kit/shelf-concept/1/fixture.jpg",
+            blob_name="brand-kit/shelf-concept/1/fixture.jpg",
+            note="Whole Foods — 4 eye-level facings across top chilled shelf",
+            retail_format="Natural grocer chilled cold box",
+        )
+
+        snap = _tenant_brand_snapshot(self.tenant_a)
+        assert (
+            snap["shelfConceptImageUrl"]
+            == "https://storage.googleapis.com/spark/brand-kit/shelf-concept/1/fixture.jpg"
+        )
+        assert "4 eye-level facings" in snap["shelfConceptNote"]
+        assert snap["shelfConceptFormat"] == "Natural grocer chilled cold box"
+
+        deck = BuyerPitchDeck.objects.create(
+            tenant=self.tenant_a,
+            title="Q4 Buyer Review",
+            period_start=date(2026, 1, 1),
+            period_end=date(2026, 3, 31),
+            include_costs=False,
+            snapshot_payload={"brand": {"name": self.tenant_a.name}, "kpis": {}},
+        )
+        sanitized = _sanitize_public_deck_payload(deck)
+        assert (
+            sanitized["brand"]["shelfConceptImageUrl"]
+            == "https://storage.googleapis.com/spark/brand-kit/shelf-concept/1/fixture.jpg"
+        )
+        assert "4 eye-level facings" in sanitized["brand"]["shelfConceptNote"]
+        assert sanitized["brand"]["shelfConceptFormat"] == "Natural grocer chilled cold box"

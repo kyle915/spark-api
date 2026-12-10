@@ -209,13 +209,23 @@ def _tenant_brand_snapshot(tenant: Tenant) -> dict[str, Any]:
         "cssVariables": css,
     }
     try:
-        from tenants.brand_kit_studio import extract_pitch_cover_from_tenant
+        from tenants.brand_kit_studio import (
+            extract_pitch_cover_from_tenant,
+            extract_shelf_concept_from_tenant,
+        )
 
         pitch_cover_url, pitch_cover_note = extract_pitch_cover_from_tenant(tenant)
         if pitch_cover_url:
             out["pitchCoverImageUrl"] = pitch_cover_url
             if pitch_cover_note:
                 out["pitchCoverNote"] = pitch_cover_note
+        shelf_url, shelf_note, shelf_fmt = extract_shelf_concept_from_tenant(tenant)
+        if shelf_url:
+            out["shelfConceptImageUrl"] = shelf_url
+            if shelf_note:
+                out["shelfConceptNote"] = shelf_note
+            if shelf_fmt:
+                out["shelfConceptFormat"] = shelf_fmt
     except Exception:  # noqa: BLE001 — optional visual cover
         logger.debug("pitch cover brand snapshot lookup skipped tenant=%s", tenant.id, exc_info=True)
     return out
@@ -845,13 +855,25 @@ def _sanitize_public_deck_payload(deck: BuyerPitchDeck) -> dict[str, Any]:
     brand = dict(snap.get("brand") or {})
     brand.setdefault("name", deck.tenant.name)
     try:
-        from tenants.brand_kit_studio import extract_pitch_cover_from_tenant
+        from tenants.brand_kit_studio import (
+            extract_pitch_cover_from_tenant,
+            extract_shelf_concept_from_tenant,
+        )
 
         pitch_cover_url, pitch_cover_note = extract_pitch_cover_from_tenant(deck.tenant)
         if pitch_cover_url:
             brand["pitchCoverImageUrl"] = pitch_cover_url
             if pitch_cover_note:
                 brand["pitchCoverNote"] = pitch_cover_note
+        shelf_url, shelf_note, shelf_fmt = extract_shelf_concept_from_tenant(
+            deck.tenant
+        )
+        if shelf_url:
+            brand["shelfConceptImageUrl"] = shelf_url
+            if shelf_note:
+                brand["shelfConceptNote"] = shelf_note
+            if shelf_fmt:
+                brand["shelfConceptFormat"] = shelf_fmt
     except Exception:  # noqa: BLE001 — optional visual cover
         logger.debug("pitch cover sanitize lookup skipped deck=%s", deck.pk, exc_info=True)
     sell_story = (snap.get("sellStory") or "").strip() or (deck.intro_note or "")
