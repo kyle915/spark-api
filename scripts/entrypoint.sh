@@ -31,6 +31,9 @@ if [ "${1:-}" = "migrate-only" ]; then
   echo ">>> entrypoint: pivot retail row 2 confirmation repair (no email)"
   python manage.py repair_pivot_retail_row || true
   echo ">>> entrypoint: pivot retail row 2 repair done"
+  echo ">>> entrypoint: ensuring Strength of Nature tenant & Event recap (idempotent)"
+  python manage.py setup_strength_of_nature_checkin --apply || true
+  echo ">>> entrypoint: Strength of Nature setup done"
   exit 0
 fi
 

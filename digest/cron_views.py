@@ -7559,6 +7559,73 @@ class SetupDudeWipesCheckinView(View):
 
 
 @method_decorator(csrf_exempt, name="dispatch")
+class SetupStrengthOfNatureCheckinView(View):
+    """GET/POST `/internal/cron/setup-strength-of-nature-checkin`.
+
+    Creates the Strength of Nature tenant if missing (createTenant-style seeds),
+    links active Spark admin users, seeds the Motions Xpress product catalog,
+    creates the generic non-beverage Event recap template
+    ("Strength of Nature · Event Recap"), labels photo buckets, pins Event,
+    and mints the standing ``SON-`` check-in code.
+
+    Idempotent: existing checkin_code is never rotated, and extra products,
+    fields, or programs added later are preserved. Recaps stay human-reviewed
+    (walk-up leaves approved=False).
+
+    Params: tenant (default "strength-of-nature"), template_name, event_type,
+    prefix, apply (default DRY RUN).
+    """
+
+    def _run(self, request: HttpRequest) -> HttpResponse:
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+
+        kwargs: dict = {}
+        for key in ("tenant", "template_name", "event_type", "prefix"):
+            val = request.GET.get(key) or request.POST.get(key)
+            if val:
+                kwargs[key] = str(val)
+        raw = (request.GET.get("apply") or request.POST.get("apply") or "").lower()
+        apply_it = raw in ("1", "true", "yes", "on")
+        if apply_it:
+            kwargs["apply"] = True
+
+        out = io.StringIO()
+        try:
+            call_command("setup_strength_of_nature_checkin", stdout=out, **kwargs)
+        except CommandError as exc:
+            logger.info("setup-strength-of-nature-checkin cron rejected: %s", exc)
+            return JsonResponse(
+                {
+                    "ok": False,
+                    "error": "bad-input",
+                    "detail": str(exc),
+                    "log": out.getvalue(),
+                },
+                status=400,
+            )
+        except Exception as exc:  # noqa: BLE001 — surface to caller
+            logger.exception("setup-strength-of-nature-checkin cron failed")
+            return JsonResponse(
+                {
+                    "ok": False,
+                    "error": "command-failed",
+                    "detail": str(exc),
+                    "log": out.getvalue(),
+                },
+                status=500,
+            )
+        return JsonResponse({"ok": True, "apply": apply_it, "log": out.getvalue()})
+
+    def post(self, request: HttpRequest) -> HttpResponse:
+        return self._run(request)
+
+    def get(self, request: HttpRequest) -> HttpResponse:
+        return self._run(request)
+
+
+@method_decorator(csrf_exempt, name="dispatch")
 class SetupBastionBuntinCheckinView(View):
     """GET/POST `/internal/cron/setup-bastion-buntin-checkin`.
 
@@ -12942,6 +13009,7 @@ def _registered_views() -> dict[str, Any]:
         "setup-kalshi-checkin": SetupKalshiCheckinView,
         "setup-pivot-energy-checkin": SetupPivotEnergyCheckinView,
         "setup-dude-wipes-checkin": SetupDudeWipesCheckinView,
+        "setup-strength-of-nature-checkin": SetupStrengthOfNatureCheckinView,
         "setup-bastion-buntin-checkin": SetupBastionBuntinCheckinView,
         "setup-brand-group": SetupBrandGroupView,
         "seed-brand-group-demo": SeedBrandGroupDemoView,
