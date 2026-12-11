@@ -339,7 +339,7 @@ class TestWave10BackendIntegration(AmbassadorsGraphQLTestCase):
             created_by=self.system_user,
         )
 
-        decremented = decrement_stock_for_case_drop(req, cases_qty=2)
+        decremented = decrement_stock_for_case_drop(req)
         assert decremented == 1
         stock_a.refresh_from_db()
         stock_b.refresh_from_db()
