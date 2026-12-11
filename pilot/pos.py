@@ -6,6 +6,7 @@ baseline-gated incremental lift, contribution & ROI, and unavailable state."""
 from __future__ import annotations
 
 import csv
+from dataclasses import dataclass, field
 import hashlib
 import io
 from datetime import date, datetime, timedelta
@@ -161,32 +162,29 @@ def _infer_pos_map(
     return resolved
 
 
-def _resolve_pos_store(
-    *,
-    tenant,
-    retailer_banner: str,
-    raw_store_id: str,
-    raw_store_name: str,
-    address: str,
-    city: str,
-    state_code: str,
-    aliases: dict[str, str],
-) -> tuple[str, str, str, Retailer | None, bool, str]:
-    """Match a POS row store to a canonical store_key in this workspace."""
-    clean_store_id = (raw_store_id or "").strip().lstrip("#").strip()
-    raw_name = (raw_store_name or "").strip()
-    banner = resolve_store_name(raw_name or retailer_banner, aliases)
-    base_banner, embedded_num, _marked = split_store_number(banner)
-    eff_num = clean_store_id or (embedded_num or "")
-    candidate_name = (
-        f"{base_banner} #{eff_num}".strip() if eff_num and base_banner else banner
-    )
+@dataclass
+class _PosStoreLookup:
+    retailer_by_id: dict[int, Retailer] = field(default_factory=dict)
+    retailers_by_lower_name: dict[str, list[Retailer]] = field(default_factory=dict)
+    visit_by_ext_id: dict[str, CanonicalVisit] = field(default_factory=dict)
+    visit_by_store_num: dict[str, CanonicalVisit] = field(default_factory=dict)
+    visit_store_keys: set[str] = field(default_factory=set)
 
+
+def _build_pos_store_lookup(tenant) -> _PosStoreLookup:
+    """Preload tenant Retailers and CanonicalVisits in 2 SQL queries for O(1) CSV row matching."""
+    lookup = _PosStoreLookup()
     retailers = list(
         Retailer.objects.select_related("location", "location__state").filter(
             tenant=tenant
         )
     )
+    for r in retailers:
+        lookup.retailer_by_id[r.id] = r
+        key = (r.name or "").strip().lower()
+        if key:
+            lookup.retailers_by_lower_name.setdefault(key, []).append(r)
+
     visits = list(
         CanonicalVisit.objects.filter(tenant=tenant).only(
             "store_key",
@@ -200,30 +198,57 @@ def _resolve_pos_store(
             "state_code",
         )
     )
+    for v in visits:
+        if v.store_key:
+            lookup.visit_store_keys.add(v.store_key)
+        ext = (v.external_store_id or "").strip().lower()
+        if ext and ext not in lookup.visit_by_ext_id:
+            lookup.visit_by_ext_id[ext] = v
+        snum = (v.store_number or "").strip().lstrip("#").lower()
+        if snum and snum not in lookup.visit_by_store_num:
+            lookup.visit_by_store_num[snum] = v
+    return lookup
+
+
+def _resolve_pos_store(
+    *,
+    tenant,
+    retailer_banner: str,
+    raw_store_id: str,
+    raw_store_name: str,
+    address: str,
+    city: str,
+    state_code: str,
+    aliases: dict[str, str],
+    lookup: _PosStoreLookup | None = None,
+) -> tuple[str, str, str, Retailer | None, bool, str]:
+    """Match a POS row store to a canonical store_key in this workspace."""
+    clean_store_id = (raw_store_id or "").strip().lstrip("#").strip()
+    raw_name = (raw_store_name or "").strip()
+    banner = resolve_store_name(raw_name or retailer_banner, aliases)
+    base_banner, embedded_num, _marked = split_store_number(banner)
+    eff_num = clean_store_id or (embedded_num or "")
+    candidate_name = (
+        f"{base_banner} #{eff_num}".strip() if eff_num and base_banner else banner
+    )
+
+    store_lookup = lookup if lookup is not None else _build_pos_store_lookup(tenant)
 
     # 1. Exact match by external_store_id or store_number on existing visits.
     if clean_store_id:
-        for v in visits:
-            if (
-                v.external_store_id
-                and v.external_store_id.strip().lower() == clean_store_id.lower()
-            ) or (
-                v.store_number
-                and v.store_number.strip().lstrip("#").lower()
-                == clean_store_id.lower()
-            ):
-                ret = next(
-                    (r for r in retailers if r.id == v.retailer_id), None
-                )
-                return v.store_key, v.store_label, v.chain_key, ret, True, ""
+        clean_low = clean_store_id.lower()
+        v = store_lookup.visit_by_ext_id.get(clean_low) or store_lookup.visit_by_store_num.get(clean_low)
+        if v is not None:
+            ret = (
+                store_lookup.retailer_by_id.get(v.retailer_id)
+                if v.retailer_id
+                else None
+            )
+            return v.store_key, v.store_label, v.chain_key, ret, True, ""
 
     # 2. Exact match on Retailer name in workspace.
     if candidate_name:
-        exact_ret = [
-            r
-            for r in retailers
-            if r.name.strip().lower() == candidate_name.lower()
-        ]
+        exact_ret = store_lookup.retailers_by_lower_name.get(candidate_name.lower(), [])
         if len(exact_ret) == 1:
             r = exact_ret[0]
             loc = r.location if getattr(r, "location_id", None) else None
@@ -245,7 +270,7 @@ def _resolve_pos_store(
             city,
             state_code,
         )
-        if any(v.store_key == s_key for v in visits):
+        if s_key in store_lookup.visit_store_keys:
             return s_key, s_label, c_key, None, True, ""
         # Also allow known store with explicit store # + city/state even if no
         # visit occurred yet in that store, PROVIDED raw_store_name or store_id
@@ -325,6 +350,7 @@ def import_retailer_pos_csv(
 
     aliases = accepted_alias_map(access.tenant.id)
     product_lookup = build_product_lookup(access.tenant)
+    store_lookup = _build_pos_store_lookup(access.tenant)
     parsed_rows: list[dict[str, Any]] = []
     week_starts: list[date] = []
     week_ends: list[date] = []
@@ -393,6 +419,7 @@ def import_retailer_pos_csv(
             city=_c("city"),
             state_code=_c("state_code"),
             aliases=aliases,
+            lookup=store_lookup,
         )
 
         if w_start is None:

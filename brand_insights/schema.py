@@ -595,18 +595,41 @@ def _pacing_payload(
         if sort_by in {"units_per_dollar", "revenue_per_dollar"}
         else "units_per_dollar"
     )
-    pacing = compute_budget_pacing(access, month=month, states=states, chains=chains)
-    board = compute_roi_leaderboard(
-        access,
-        month=month,
-        group_by=gb,  # type: ignore[arg-type]
-        sort_by=sb,  # type: ignore[arg-type]
-        states=states,
-        chains=chains,
-    )
-    trend = compute_monthly_pacing_trend(
-        access, end_month=month, months=6, states=states, chains=chains
-    )
+
+    def _compute():
+        pacing = compute_budget_pacing(access, month=month, states=states, chains=chains)
+        board = compute_roi_leaderboard(
+            access,
+            month=month,
+            group_by=gb,  # type: ignore[arg-type]
+            sort_by=sb,  # type: ignore[arg-type]
+            states=states,
+            chains=chains,
+        )
+        trend = compute_monthly_pacing_trend(
+            access, end_month=month, months=6, states=states, chains=chains
+        )
+        return pacing, board, trend
+
+    if access.can_view_brand_consolidated and not access.is_provider_scoped:
+        from recaps.report_cache import cached_tenant_report
+
+        pacing, board, trend = cached_tenant_report(
+            "roi_pacing_and_leaderboard",
+            access.tenant.id,
+            {
+                "month": month.isoformat() if month else None,
+                "gb": gb,
+                "sb": sb,
+                "states": sorted(states) if states else [],
+                "chains": sorted(chains, key=str.casefold) if chains else [],
+                "can_edit": bool(getattr(access, "can_manage_workspace", False)),
+            },
+            _compute,
+            deepcopy_result=False,
+        )
+    else:
+        pacing, board, trend = _compute()
     return DemoBudgetPacingAndLeaderboard(
         month=pacing.month.isoformat(),
         month_end=pacing.month_end.isoformat(),

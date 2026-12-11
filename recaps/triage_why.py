@@ -16,7 +16,6 @@ import hashlib
 import json
 import logging
 import re
-from concurrent.futures import ThreadPoolExecutor
 
 from django.conf import settings
 from django.core.cache import cache
@@ -216,8 +215,70 @@ def _rules_line(row: dict, reasons: list[dict]) -> None:
     row["why_source"] = "rules" if text else ""
 
 
+_BATCH_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["items"],
+    "properties": {
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["idx", "why"],
+                "properties": {
+                    "idx": {"type": "integer"},
+                    "why": {"type": "string"},
+                },
+            },
+        }
+    },
+}
+
+
+def _model_why_batch(groups: list[tuple[str, list[dict]]]) -> dict[str, str]:
+    """Summarize multiple unique multi-reason groups in ONE OpenAI call."""
+    from utils.ai_text import AiUnavailable, generate_json
+
+    if not groups or not (getattr(settings, "OPENAI_API_KEY", "") or "").strip():
+        return {}
+    blocks = [
+        f"[{idx}]\n{_prompt(reasons)}" for idx, (_key, reasons) in enumerate(groups)
+    ]
+    try:
+        raw = generate_json(
+            _SYSTEM + " Return strict JSON with one 'why' sentence per input idx.",
+            "\n\n".join(blocks),
+            schema=_BATCH_SCHEMA,
+            schema_name="triage_why_batch",
+            max_tokens=min(1600, 120 * len(groups) + 160),
+            small=True,
+            timeout=10,
+        )
+    except AiUnavailable:
+        return {}
+    except Exception:  # noqa: BLE001
+        logger.info("needs-eyes batch blurbs failed", exc_info=True)
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for entry in raw.get("items") or []:
+        if not isinstance(entry, dict):
+            continue
+        idx = entry.get("idx")
+        if not isinstance(idx, int) or not (0 <= idx < len(groups)):
+            continue
+        key, reasons = groups[idx]
+        text = _clean_model_line({"why": entry.get("why")}, reasons)
+        if text:
+            cache.set(key, {"text": text, "source": "model"}, _MODEL_CACHE_SECONDS)
+            out[key] = text
+    return out
+
+
 def _attach(by_id: dict) -> None:
-    pending: list[tuple[dict, list[dict]]] = []
+    pending: list[tuple[dict, list[dict], str]] = []
     for row in by_id.values():
         if not isinstance(row, dict):
             continue
@@ -226,7 +287,8 @@ def _attach(by_id: dict) -> None:
             row["why"] = None
             row["why_source"] = ""
             continue
-        cached = cache.get(_cache_key(reasons)) if len(reasons) > 1 else None
+        key = _cache_key(reasons) if len(reasons) > 1 else ""
+        cached = cache.get(key) if key else None
         if isinstance(cached, dict) and isinstance(cached.get("text"), str) and cached["text"]:
             source = cached.get("source") if cached.get("source") in ("rules", "model") else "rules"
             row["why"] = cached["text"]
@@ -235,21 +297,39 @@ def _attach(by_id: dict) -> None:
         if len(reasons) == 1 or len(pending) >= MAX_MODEL_CALLS:
             _rules_line(row, reasons)
             continue
-        pending.append((row, reasons))
+        pending.append((row, reasons, key))
 
     if not pending:
         return
     if not (getattr(settings, "OPENAI_API_KEY", "") or "").strip():
-        for row, reasons in pending:
+        for row, reasons, _key in pending:
             _rules_line(row, reasons)
         return
 
-    # One round of model calls, not one per row. A miss falls back to the
-    # fixed join so the list still renders.
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        drafted = list(
-            pool.map(lambda item: why_for_reasons(item[1], allow_model=True), pending)
-        )
-    for (row, _), (why, source) in zip(pending, drafted):
+    unique_groups: list[tuple[str, list[dict]]] = []
+    seen_keys: set[str] = set()
+    for _row, reasons, key in pending:
+        if key not in seen_keys:
+            seen_keys.add(key)
+            unique_groups.append((key, reasons))
+
+    resolved: dict[str, tuple[str | None, str]] = {}
+    if len(unique_groups) == 1:
+        key, reasons = unique_groups[0]
+        resolved[key] = why_for_reasons(reasons, allow_model=True)
+    else:
+        batched = _model_why_batch(unique_groups)
+        for key, reasons in unique_groups:
+            drafted = batched.get(key)
+            if drafted:
+                resolved[key] = (drafted, "model")
+            else:
+                text = rules_why(reasons)
+                if text:
+                    cache.set(key, {"text": text, "source": "rules"}, _RULES_CACHE_SECONDS)
+                resolved[key] = ((text or None), ("rules" if text else ""))
+
+    for row, _reasons, key in pending:
+        why, source = resolved.get(key, (None, ""))
         row["why"] = why
         row["why_source"] = source or "rules"

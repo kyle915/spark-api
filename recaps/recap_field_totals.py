@@ -28,11 +28,30 @@ import re
 from collections import OrderedDict
 from datetime import date
 
-from recaps.models import CustomFieldValue
+from django.db.models import Q
+
+from recaps.models import CustomField, CustomFieldValue, CustomRecap
 from recaps.tenant_overview import (
     _approved_only,
     _filter_event_window,
     _inclusive_dates_to_window,
+)
+
+_NON_NUMERIC_FIELD_TYPES = frozenset(
+    {
+        "textarea",
+        "long_text",
+        "multiselect",
+        "checkbox",
+        "file",
+        "photo",
+        "image",
+        "date",
+        "time",
+        "datetime",
+        "boolean",
+        "yes_no",
+    }
 )
 
 _NUMBER_RE = re.compile(r"^\s*\$?\s*(-?\d{1,3}(?:,\d{3})+|-?\d+)(\.\d+)?\s*(%)?\s*$")
@@ -274,9 +293,13 @@ def tenant_recap_field_totals(
     end: date | None,
     *,
     one_per_booth_day: bool | None = None,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
 ) -> list[dict]:
     """``one_per_booth_day=None`` follows the brand's own setting
     (``Tenant.count_one_recap_per_booth_day``)."""
+    from utils.graphql.territory import recap_chains_q, recap_states_q
+
     if one_per_booth_day is None:
         from tenants.models import Tenant
 
@@ -286,12 +309,47 @@ def tenant_recap_field_totals(
             .first()
         )
     window = _inclusive_dates_to_window(start, end)
+    # Pre-filter candidate numeric CustomField IDs in SQL so long-text narratives,
+    # multiselect JSON arrays, and non-measure fields (zip/store #/date) are skipped.
+    template_ids = list(
+        CustomRecap.objects.filter(tenant_id=tenant_id)
+        .values_list("custom_recap_template_id", flat=True)
+        .distinct()
+    )
+    field_q = Q(custom_recap_template__tenant_id=tenant_id)
+    if template_ids:
+        field_q |= Q(custom_recap_template_id__in=template_ids)
+    candidate_fids = [
+        int(fid)
+        for fid, fname, ftype in CustomField.objects.filter(field_q).values_list(
+            "id", "name", "custom_field_type__name"
+        )
+        if not _NOT_A_MEASURE_RE.search(fname or "")
+        and (ftype or "").strip().lower() not in _NON_NUMERIC_FIELD_TYPES
+    ]
+    if not candidate_fids:
+        return []
+
     qs = CustomFieldValue.objects.filter(
+        custom_field_id__in=candidate_fids,
         custom_recap__tenant_id=tenant_id,
         custom_recap__archived_at__isnull=True,
     )
     qs = _approved_only(qs, "custom_recap__")
     qs = _filter_event_window(qs, "custom_recap__event__", window)
+    st_q = recap_states_q(
+        states, recap_prefix="custom_recap__", event_prefix="custom_recap__event__"
+    )
+    if st_q is not None:
+        qs = qs.filter(st_q)
+    ch_q = recap_chains_q(
+        chains,
+        is_custom=True,
+        recap_prefix="custom_recap__",
+        event_prefix="custom_recap__event__",
+    )
+    if ch_q is not None:
+        qs = qs.filter(ch_q)
     base = qs.order_by("custom_recap_id", "id")
     if not one_per_booth_day:
         rows = base.values_list(

@@ -118,7 +118,7 @@ def test_gpt_6_1_terra_uses_low_effort_for_small_jobs_and_default_medium_for_mai
         return _reply('{"ok": true}')
 
     with patch("utils.ai_text._post_json", side_effect=fake_post):
-        # Small/fast JSON, vision, and summary jobs send reasoning_effort="low"
+        # Small/fast JSON, vision, and summary jobs send reasoning_effort="none" on gpt-6.1-terra
         ai_text.generate_json("s", "u", schema={"type": "object"}, small=True)
         ai_text.generate_vision_json(
             "s",
@@ -138,9 +138,9 @@ def test_gpt_6_1_terra_uses_low_effort_for_small_jobs_and_default_medium_for_mai
         "gpt-6.1-terra",
         "gpt-6.1-terra",
     ]
-    assert seen[0]["reasoning_effort"] == "low"
-    assert seen[1]["reasoning_effort"] == "low"
-    assert seen[2]["reasoning_effort"] == "low"
+    assert seen[0]["reasoning_effort"] == "none"
+    assert seen[1]["reasoning_effort"] == "none"
+    assert seen[2]["reasoning_effort"] == "none"
     assert "reasoning_effort" not in seen[3]
 
 

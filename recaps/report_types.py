@@ -1253,16 +1253,15 @@ def _kpi_totals_from_dict(data: dict) -> TenantKpiTotals:
 def _build_tenant_kpi_comparison(
     tenant_id: int, period: str
 ) -> TenantKpiComparison:
-    """Assemble the :class:`TenantKpiComparison` for one tenant + granularity.
+    """Assemble the :class:`TenantKpiComparison` for one tenant + granularity."""
+    from recaps.report_cache import cached_tenant_report
 
-    Synchronous Django ORM (the resolver wraps it in ``sync_to_async``).
-    Delegates the complete-period selection + both roll-ups to
-    :func:`recaps.tenant_overview.tenant_kpi_comparison`, then mirrors the
-    returned dict onto the Strawberry types. The builder normalises an
-    unknown ``period`` to ``"month"``, so ``data["period"]`` is always one of
-    the valid granularities.
-    """
-    data = tenant_kpi_comparison(tenant_id, period)
+    data = cached_tenant_report(
+        "tenant_kpi_comparison",
+        tenant_id,
+        {"period": period},
+        lambda: tenant_kpi_comparison(tenant_id, period),
+    )
     return TenantKpiComparison(
         period=data["period"],
         current_label=data["current_label"],
@@ -1303,16 +1302,34 @@ def _build_market_performance(
     *,
     start: date | None = None,
     end: date | None = None,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
 ) -> list[MarketPerformance]:
-    """Map the per-state dicts to :class:`MarketPerformance` GraphQL rows.
+    """Map the per-state dicts to :class:`MarketPerformance` GraphQL rows."""
+    from recaps.report_cache import cached_tenant_report
+    from utils.graphql.territory import normalize_chains, normalize_states
 
-    Synchronous Django ORM (the resolver wraps it in ``sync_to_async``).
-    Delegates the aggregation to
-    :func:`recaps.tenant_overview.tenant_market_performance` so the numbers
-    share the tenant KPI source of truth, then mirrors each dict field-for-
-    field onto the strawberry type. Explicit ``start``/``end`` (Insights
-    page range) win over calendar ``year``.
-    """
+    norm_states = sorted(normalize_states(states))
+    norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+    rows = cached_tenant_report(
+        "tenant_market_performance",
+        tenant_id,
+        {
+            "year": year,
+            "start": start.isoformat() if start else None,
+            "end": end.isoformat() if end else None,
+            "states": norm_states,
+            "chains": norm_chains,
+        },
+        lambda: tenant_market_performance(
+            tenant_id,
+            year,
+            start=start,
+            end=end,
+            states=norm_states or None,
+            chains=norm_chains or None,
+        ),
+    )
     return [
         MarketPerformance(
             state=row["state"],
@@ -1323,9 +1340,7 @@ def _build_market_performance(
             products_sold=row["products_sold"],
             total_engagements=row["total_engagements"],
         )
-        for row in tenant_market_performance(
-            tenant_id, year, start=start, end=end
-        )
+        for row in rows
     ]
 
 
@@ -1460,15 +1475,19 @@ def _build_ba_leaderboard(
     start: date | None = None,
     end: date | None = None,
 ) -> list[BaLeaderboardEntry]:
-    """Map the per-BA leaderboard dicts to :class:`BaLeaderboardEntry` rows.
+    """Map the per-BA leaderboard dicts to :class:`BaLeaderboardEntry` rows."""
+    from recaps.report_cache import cached_tenant_report
 
-    Synchronous Django ORM (the resolver wraps it in ``sync_to_async``).
-    Delegates the tenant-scoped aggregation + ranking to
-    :func:`recaps.tenant_ba_leaderboard.tenant_ba_leaderboard`, then mirrors
-    each already-sorted dict field-for-field onto the strawberry type
-    (preserving the builder's order). Explicit ``start``/``end`` win over
-    calendar ``year``.
-    """
+    rows = cached_tenant_report(
+        "tenant_ba_leaderboard",
+        tenant_id,
+        {
+            "year": year,
+            "start": start.isoformat() if start else None,
+            "end": end.isoformat() if end else None,
+        },
+        lambda: tenant_ba_leaderboard(tenant_id, year, start=start, end=end),
+    )
     return [
         BaLeaderboardEntry(
             ba_id=strawberry.ID(str(row["ba_id"])),
@@ -1481,9 +1500,7 @@ def _build_ba_leaderboard(
             ratings_count=row["ratings_count"],
             reliability_pct=row["reliability_pct"],
         )
-        for row in tenant_ba_leaderboard(
-            tenant_id, year, start=start, end=end
-        )
+        for row in rows
     ]
 
 
@@ -2569,7 +2586,7 @@ class CampaignReportQueries:
 
         user_prompt = _compose_ai_summary_prompt(data)
         try:
-            summary = await sync_to_async(generate_summary, thread_sensitive=True)(
+            summary = await sync_to_async(generate_summary, thread_sensitive=False)(
                 _AI_SUMMARY_SYSTEM_PROMPT, user_prompt, reasoning=True
             )
         except AiUnavailable as exc:
@@ -2661,7 +2678,7 @@ class CampaignReportQueries:
         user_prompt = _compose_ai_summary_prompt(data) + "\n\nQuestion: " + question
         try:
             answer, chart = await sync_to_async(
-                generate_structured_answer, thread_sensitive=True
+                generate_structured_answer, thread_sensitive=False
             )(_AI_ANSWER_SYSTEM_PROMPT, user_prompt, max_tokens=8000, reasoning=True)
         except AiUnavailable as exc:
             return CampaignReportAiAnswer(ok=False, answer="", reason=str(exc))
@@ -2801,7 +2818,7 @@ class CampaignReportQueries:
         user_prompt = overview + "\n\nQuestion: " + question
         try:
             answer, chart = await sync_to_async(
-                generate_structured_answer, thread_sensitive=True
+                generate_structured_answer, thread_sensitive=False
             )(
                 system,
                 user_prompt,
@@ -3326,6 +3343,8 @@ class CampaignReportQueries:
         year: int | None = None,
         start_date: str | None = None,
         end_date: str | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> list[MarketPerformance]:
         """Per-US-state KPI roll-up for the geographic performance heatmap.
 
@@ -3375,7 +3394,12 @@ class CampaignReportQueries:
             if not Tenant.objects.filter(id=target_tenant_id).exists():
                 return None
             return _build_market_performance(
-                target_tenant_id, year, start=start_d, end=end_d
+                target_tenant_id,
+                year,
+                start=start_d,
+                end=end_d,
+                states=states,
+                chains=chains,
             )
 
         try:
@@ -3732,11 +3756,20 @@ class CampaignReportQueries:
         def _build():
             # Guard the tenant's existence so an admin passing an unknown id
             # degrades to empty rather than computing buckets over no tenant.
+            from recaps.report_cache import cached_tenant_report
             from tenants.models import Tenant
 
             if not Tenant.objects.filter(id=target_tenant_id).exists():
                 return None
-            return build_insight_buckets_scoped(target_tenant_id, start, end)
+            return cached_tenant_report(
+                "tenant_insights",
+                target_tenant_id,
+                {
+                    "start": start.isoformat() if start else None,
+                    "end": end.isoformat() if end else None,
+                },
+                lambda: build_insight_buckets_scoped(target_tenant_id, start, end),
+            )
 
         try:
             built = await sync_to_async(_build, thread_sensitive=True)()
@@ -4868,6 +4901,8 @@ class ReportSubscriptionQueries:
         tenant_id: strawberry.ID,
         start_date: str | None = None,
         end_date: str | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> list[RecapFieldTotalSection]:
         """Every numeric recap answer for a brand, totalled field by field
         under the form's own sections. Approved recaps only, windowed by
@@ -4893,8 +4928,28 @@ class ReportSubscriptionQueries:
 
         def _build():
             from recaps.recap_field_totals import tenant_recap_field_totals
+            from recaps.report_cache import cached_tenant_report
+            from utils.graphql.territory import normalize_chains, normalize_states
 
-            return tenant_recap_field_totals(target_tenant_id, start_d, end_d)
+            norm_states = sorted(normalize_states(states))
+            norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+            return cached_tenant_report(
+                "tenant_recap_field_totals",
+                target_tenant_id,
+                {
+                    "start": start_d.isoformat() if start_d else None,
+                    "end": end_d.isoformat() if end_d else None,
+                    "states": norm_states,
+                    "chains": norm_chains,
+                },
+                lambda: tenant_recap_field_totals(
+                    target_tenant_id,
+                    start_d,
+                    end_d,
+                    states=norm_states or None,
+                    chains=norm_chains or None,
+                ),
+            )
 
         try:
             sections = await sync_to_async(_build, thread_sensitive=True)()
@@ -5025,6 +5080,8 @@ class ReportSubscriptionQueries:
         first: int = 60,
         offset: int = 0,
         picks_only: bool = False,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> PhotoGalleryPage:
         """Field photos from a brand's approved recaps, newest event first,
         with the filter choices available in the window. Receipts and other
@@ -5060,6 +5117,8 @@ class ReportSubscriptionQueries:
                 picks_only=bool(picks_only),
                 first=first,
                 offset=offset,
+                states=states,
+                chains=chains,
             )
 
         try:

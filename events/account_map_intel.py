@@ -33,7 +33,6 @@ Compliance & privacy posture:
 
 from __future__ import annotations
 
-import json
 import logging
 import math
 import re
@@ -53,16 +52,11 @@ from events.market import parse_address_geo
 from events.staffing_board import _accessible_tenants
 from events.us_state_bounds import point_matches_expected_state, trusted_account_map_point
 from events.us_states import US_STATE_CODES, US_STATE_NAME_TO_CODE
+from utils.ai_telemetry import ai_telemetry_context
 from utils.ai_text import (
-    OPENAI_CHAT_COMPLETIONS_URL,
     AiUnavailable,
     _auth_headers,
-    _chat_messages,
-    _completion_cap,
-    _extract_message_text,
-    _post_json,
-    _supports_reasoning_effort,
-    _with_model_fallback,
+    generate_json,
     generate_summary,
 )
 from utils.graphql.mixins import resolve_id_to_int
@@ -1314,59 +1308,47 @@ def parse_account_map_query_sync(query: str) -> AccountMapAiFilterType:
         return cached
 
     try:
-        headers = _auth_headers()
-
-        def _ask(model_name: str) -> AccountMapAiFilterType:
-            payload = {
-                "model": model_name,
-                "messages": _chat_messages(
-                    system=(
-                        "Convert a user's natural-language Account Map search into structured filters.\n"
-                        "- coverage: 'never_visited' (unvisited/0 demos), 'sampled' (1 demo), 'repeat' (2+ demos), 'planned' (future visit booked), or 'all'.\n"
-                        "- states: 2-letter uppercase US state codes mentioned (e.g. ['WI', 'MN']). Empty if none.\n"
-                        "- search_text: ONLY a specific retailer banner, store type keyword (e.g. 'liquor', 'Total Wine'), or city name to match. MUST be '' when the user only asked for states/coverage/overdue/signals!\n"
-                        "- overdue_days: integer days when asking for dormant/overdue/not visited in X days (default 60 if 'overdue' with no number), else null.\n"
-                        "- signals_only: true if asking for OOS, out-of-stock, reorder leads, buyer requests, or competitor promos.\n"
-                        "- auto_select_wave: true ONLY if the user explicitly asks to book, schedule, select, or build a wave/blitz.\n"
-                        "- explanation: concise 1-line summary of the applied filters (max 12 words)."
-                    ),
-                    user=text,
+        _auth_headers()
+        with ai_telemetry_context(feature="account_map_query"):
+            parsed = generate_json(
+                (
+                    "Convert a user's natural-language Account Map search into structured filters.\n"
+                    "- coverage: 'never_visited' (unvisited/0 demos), 'sampled' (1 demo), 'repeat' (2+ demos), 'planned' (future visit booked), or 'all'.\n"
+                    "- states: 2-letter uppercase US state codes mentioned (e.g. ['WI', 'MN']). Empty if none.\n"
+                    "- search_text: ONLY a specific retailer banner, store type keyword (e.g. 'liquor', 'Total Wine'), or city name to match. MUST be '' when the user only asked for states/coverage/overdue/signals!\n"
+                    "- overdue_days: integer days when asking for dormant/overdue/not visited in X days (default 60 if 'overdue' with no number), else null.\n"
+                    "- signals_only: true if asking for OOS, out-of-stock, reorder leads, buyer requests, or competitor promos.\n"
+                    "- auto_select_wave: true ONLY if the user explicitly asks to book, schedule, select, or build a wave/blitz.\n"
+                    "- explanation: concise 1-line summary of the applied filters (max 12 words)."
                 ),
-                "max_completion_tokens": _completion_cap(300),
-                "response_format": {
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": "account_map_filter",
-                        "strict": True,
-                        "schema": _NL_FILTER_SCHEMA,
-                    },
-                },
-            }
-            if _supports_reasoning_effort(model_name):
-                payload["reasoning_effort"] = "low"
-            body = _post_json(OPENAI_CHAT_COMPLETIONS_URL, payload, headers, timeout=12.0)
-            parsed = json.loads(_extract_message_text(body))
-            states = [
-                str(s).strip().upper()
-                for s in (parsed.get("states") or [])
-                if str(s).strip().upper() in US_STATE_CODES
-            ]
-            cov = str(parsed.get("coverage") or "all").strip().lower()
-            if cov not in ("all", "never_visited", "sampled", "repeat", "planned"):
-                cov = "all"
-            od = parsed.get("overdue_days")
-            overdue_val = int(od) if isinstance(od, int) and od > 0 else None
-            return AccountMapAiFilterType(
-                coverage=cov,
-                states=states,
-                search_text=str(parsed.get("search_text") or "").strip(),
-                overdue_days=overdue_val,
-                signals_only=bool(parsed.get("signals_only")),
-                auto_select_wave=bool(parsed.get("auto_select_wave")),
-                explanation=str(parsed.get("explanation") or "").strip() or "AI filters applied",
+                text,
+                schema=_NL_FILTER_SCHEMA,
+                schema_name="account_map_filter",
+                max_tokens=300,
+                small=True,
+                timeout=12.0,
             )
-
-        res = _with_model_fallback(_ask, small=True)
+        if not isinstance(parsed, dict):
+            raise AiUnavailable("Empty account map filter parse.")
+        states = [
+            str(s).strip().upper()
+            for s in (parsed.get("states") or [])
+            if str(s).strip().upper() in US_STATE_CODES
+        ]
+        cov = str(parsed.get("coverage") or "all").strip().lower()
+        if cov not in ("all", "never_visited", "sampled", "repeat", "planned"):
+            cov = "all"
+        od = parsed.get("overdue_days")
+        overdue_val = int(od) if isinstance(od, int) and od > 0 else None
+        res = AccountMapAiFilterType(
+            coverage=cov,
+            states=states,
+            search_text=str(parsed.get("search_text") or "").strip(),
+            overdue_days=overdue_val,
+            signals_only=bool(parsed.get("signals_only")),
+            auto_select_wave=bool(parsed.get("auto_select_wave")),
+            explanation=str(parsed.get("explanation") or "").strip() or "AI filters applied",
+        )
         _cache_set(cache_key, res)
         return res
     except (AiUnavailable, Exception):  # noqa: BLE001
@@ -1612,39 +1594,26 @@ def clean_account_list_upload_sync(rows: list) -> CleanAccountListResultType:
 
     if ambiguous:
         try:
-            headers = _auth_headers()
+            _auth_headers()
             lines = "\n".join(
                 f"{idx}\t{nm}\t{ct}, {st}" for idx, nm, ct, st in ambiguous
             )
-
-            def _ask(model_name: str) -> list[dict]:
-                payload = {
-                    "model": model_name,
-                    "messages": _chat_messages(
-                        system=(
-                            "Normalize messy distributor retail account names into clean display "
-                            "`name` and canonical retail `chain` banner (strip LLC/Inc/DBA/store numbers/city suffixes; "
-                            "keep real brand punctuation like H-E-B, 7-Eleven, Total Wine & More, Spec's, Binny's). "
-                            "Never invent addresses or change independent store names unpredictably."
-                        ),
-                        user=lines,
+            with ai_telemetry_context(feature="account_list_clean"):
+                parsed = generate_json(
+                    (
+                        "Normalize messy distributor retail account names into clean display "
+                        "`name` and canonical retail `chain` banner (strip LLC/Inc/DBA/store numbers/city suffixes; "
+                        "keep real brand punctuation like H-E-B, 7-Eleven, Total Wine & More, Spec's, Binny's). "
+                        "Never invent addresses or change independent store names unpredictably."
                     ),
-                    "max_completion_tokens": _completion_cap(1200),
-                    "response_format": {
-                        "type": "json_schema",
-                        "json_schema": {
-                            "name": "cleaned_banners",
-                            "strict": True,
-                            "schema": _AI_BANNER_SCHEMA,
-                        },
-                    },
-                }
-                if _supports_reasoning_effort(model_name):
-                    payload["reasoning_effort"] = "low"
-                body = _post_json(OPENAI_CHAT_COMPLETIONS_URL, payload, headers, timeout=14.0)
-                return (json.loads(_extract_message_text(body)) or {}).get("items") or []
-
-            ai_items = _with_model_fallback(_ask, small=True)
+                    lines,
+                    schema=_AI_BANNER_SCHEMA,
+                    schema_name="cleaned_banners",
+                    max_tokens=1200,
+                    small=True,
+                    timeout=14.0,
+                )
+            ai_items = (parsed or {}).get("items") or [] if isinstance(parsed, dict) else []
             if ai_items:
                 used_ai = True
                 for entry in ai_items:

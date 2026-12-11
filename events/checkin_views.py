@@ -1284,11 +1284,17 @@ def public_checkin_upload_photo(request: HttpRequest, code: str) -> HttpResponse
             return _err("That photo was empty — please pick or take it again.", code="bad_upload")
         if content_type.startswith("image/") and getattr(settings, "OPENAI_MODERATION_ENABLED", True):
             try:
+                from recaps.pdf import downscale_image_bytes
                 from utils.ai_text import moderate_content
 
+                is_heic = "heic" in content_type.lower() or "heif" in content_type.lower()
+                mod_bytes = downscale_image_bytes(
+                    data, max_dim=512, quality=75, force_jpeg=is_heic
+                )
+                mod_ct = "image/jpeg" if mod_bytes is not data else content_type
                 mod = moderate_content(
-                    image_bytes=data,
-                    content_type=content_type,
+                    image_bytes=mod_bytes,
+                    content_type=mod_ct,
                     timeout=6.0,
                 )
                 if mod.get("flagged"):

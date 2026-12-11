@@ -320,7 +320,6 @@ def _model_polish(
             schema=_CAPTION_SCHEMA,
             max_tokens=900,
             small=True,
-            service_tier="flex",
         )
     except AiUnavailable:
         return None

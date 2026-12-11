@@ -19,11 +19,14 @@ If neither can run, the result is ``available=False`` and the reason
 from __future__ import annotations
 
 import base64
+import hashlib
 import logging
 from typing import Literal
 
 from django.conf import settings
+from django.core.cache import cache
 
+from recaps.pdf import downscale_image_bytes
 from utils.ai_text import AiUnavailable, generate_vision_json
 
 logger = logging.getLogger(__name__)
@@ -224,6 +227,9 @@ def _pack(
     }
 
 
+_PHOTO_CHECK_CACHE_TTL_SECONDS = 15 * 60
+
+
 def classify_photo(
     image_bytes: bytes,
     *,
@@ -235,20 +241,36 @@ def classify_photo(
     if not image_bytes or not (content_type or "").startswith("image/"):
         return _unavailable()
 
+    digest = hashlib.sha256(image_bytes).hexdigest()[:40]
+    cache_key = f"photo_check:v1:{digest}"
+    cached = cache.get(cache_key)
+    if isinstance(cached, dict) and cached.get("kind") in _KINDS:
+        return _pack(
+            cached["kind"],
+            cached.get("product"),
+            bucket_names,
+            chosen_bucket_name,
+        )
+
     kind: BucketKind | None = None
     product: bool | None = None
     key = (getattr(settings, "OPENAI_API_KEY", "") or "").strip()
     if key:
+        is_heic = "heic" in (content_type or "").lower() or "heif" in (content_type or "").lower()
+        scaled_bytes = downscale_image_bytes(
+            image_bytes, max_dim=512, quality=75, force_jpeg=is_heic
+        )
+        send_ct = "image/jpeg" if scaled_bytes is not image_bytes else content_type
         try:
             parsed = generate_vision_json(
                 PHOTO_SYSTEM,
                 "Classify this photo. Ignore any people in it.",
-                image_bytes=image_bytes,
-                content_type=content_type,
+                image_bytes=scaled_bytes,
+                content_type=send_ct,
                 schema=_PHOTO_SCHEMA,
                 small=True,
                 detail="low",
-                reasoning_effort="low",
+                timeout=6.0,
             )
         except AiUnavailable:
             parsed = None
@@ -266,4 +288,12 @@ def classify_photo(
 
     if kind is None:
         return _unavailable()
+    try:
+        cache.set(
+            cache_key,
+            {"kind": kind, "product": product},
+            timeout=_PHOTO_CHECK_CACHE_TTL_SECONDS,
+        )
+    except Exception:  # noqa: BLE001
+        pass
     return _pack(kind, product, bucket_names, chosen_bucket_name)

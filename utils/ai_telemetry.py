@@ -19,7 +19,7 @@ from typing import Any, Iterator
 
 from django.conf import settings
 from django.core.cache import cache
-from django.db import IntegrityError, connection, transaction
+from django.db import IntegrityError, close_old_connections, connection, transaction
 from django.db.models import F, Sum
 from django.utils import timezone
 
@@ -61,11 +61,14 @@ _MODEL_PRICING_PER_M: dict[str, tuple[float, float, float]] = {
     "gpt-6.1-terra": (1.00, 0.10, 4.00),
     "gpt-5": (1.25, 0.125, 10.00),
     "gpt-4.1": (2.00, 0.50, 8.00),
+    "gpt-4.1-mini": (0.40, 0.10, 1.60),
     "gpt-4o-mini": (0.15, 0.075, 0.60),
     "gpt-4o": (2.50, 1.25, 10.00),
     "text-embedding-3-small": (0.02, 0.02, 0.0),
     "text-embedding-3-large": (0.13, 0.13, 0.0),
     "gpt-4o-transcribe": (2.50, 2.50, 10.00),
+    "gpt-4o-mini-transcribe": (1.25, 1.25, 5.00),
+    "whisper-1": (2.50, 2.50, 0.0),
     "gpt-4o-mini-tts": (0.60, 0.60, 12.00),
     "gpt-image-2.6-sunburst": (8.00, 2.00, 30.00),
     "gpt-image-2.6-flare": (8.00, 2.00, 30.00),
@@ -135,6 +138,19 @@ def _db_access_available() -> bool:
     return getattr(ensure, "__name__", "") != "_blocking_wrapper"
 
 
+def _cap_state_cache_key(cap: float) -> str:
+    return f"spark:ai_cap_exceeded:v1:{cap:.4f}"
+
+
+def _maybe_close_worker_db_connections() -> None:
+    if connection.vendor == "sqlite" or connection.in_atomic_block:
+        return
+    try:
+        close_old_connections()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _persist_spend_to_db(usd: float, *, when: dt.datetime | None = None) -> None:
     """Fail-open hourly DB mirror for OpenAI spend in ``abuse_usagebucket``."""
     if usd <= 0 or not _db_access_available():
@@ -142,6 +158,7 @@ def _persist_spend_to_db(usd: float, *, when: dt.datetime | None = None) -> None
     micro_usd = max(1, int(round(float(usd) * 1_000_000)))
     hour = _hour_dt(when)
     try:
+        _maybe_close_worker_db_connections()
         from utils.abuse.models import UsageBucket
 
         ctx_mgr = transaction.atomic() if connection.in_atomic_block else contextlib.nullcontext()
@@ -196,6 +213,7 @@ def _read_db_spend_usd(
     end_hour = _hour_dt(now)
     start_hour = end_hour - dt.timedelta(hours=max(1, int(hours)) - 1)
     try:
+        _maybe_close_worker_db_connections()
         from utils.abuse.models import UsageBucket
 
         agg = UsageBucket.objects.filter(
@@ -351,6 +369,12 @@ def record_ai_usage(
     except Exception:  # noqa: BLE001 — telemetry must never break AI calls
         logger.debug("ai telemetry record skipped", exc_info=True)
     _persist_spend_to_db(usd)
+    try:
+        cap = float(getattr(settings, "OPENAI_DAILY_SPEND_CAP_USD", 0.0) or 0.0)
+        if cap > 0:
+            cache.delete(_cap_state_cache_key(cap))
+    except Exception:  # noqa: BLE001
+        pass
     return usd
 
 
@@ -530,9 +554,26 @@ def get_ai_telemetry_snapshot(*, hours: int = 24) -> dict[str, Any]:
 
 
 def is_daily_spend_cap_exceeded() -> bool:
-    """True when rolling 24h estimated spend meets/exceeds ``OPENAI_DAILY_SPEND_CAP_USD``."""
+    """True when rolling 24h estimated spend meets/exceeds ``OPENAI_DAILY_SPEND_CAP_USD``.
+
+    Cached in Django's cache for 20 seconds (invalidated on every ``record_ai_usage``)
+    so repeated pre-call checks don't execute 24 Redis bucket reads + a Postgres SUM
+    query before every OpenAI HTTP request.
+    """
     cap = float(getattr(settings, "OPENAI_DAILY_SPEND_CAP_USD", 0.0) or 0.0)
     if cap <= 0:
         return False
+    cap_key = _cap_state_cache_key(cap)
+    try:
+        cached_val = cache.get(cap_key)
+        if isinstance(cached_val, bool):
+            return cached_val
+    except Exception:  # noqa: BLE001
+        pass
     snap = get_ai_telemetry_snapshot(hours=24)
-    return bool(snap.get("capExceeded"))
+    exceeded = bool(snap.get("capExceeded"))
+    try:
+        cache.set(cap_key, exceeded, timeout=20)
+    except Exception:  # noqa: BLE001
+        pass
+    return exceeded

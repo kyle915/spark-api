@@ -360,7 +360,6 @@ def ai_enrich(
             schema=_AI_SCHEMA,
             max_tokens=500,
             small=True,
-            service_tier="flex",
         )
     except AiUnavailable:
         return []

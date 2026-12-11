@@ -415,16 +415,28 @@ def _legacy_kpis_window(
         "recap__",
         scope,
     )
-    consumers_reached = _sum(engagements, "total_consumer")
+    recap_agg = recaps.aggregate(
+        total_engagements=Coalesce(Sum("total_engagements"), 0),
+        products_sold=Coalesce(Sum("products_sold"), 0),
+        cans_sold=Coalesce(Sum("total_cans_sold"), 0),
+        packs_sold=Coalesce(Sum("total_packs_sold"), 0),
+    )
+    eng_agg = engagements.aggregate(
+        consumers_reached=Coalesce(Sum("total_consumer"), 0),
+        first_time_consumers=Coalesce(Sum("first_time_consumers"), 0),
+        brand_aware_consumers=Coalesce(Sum("brand_aware_consumers"), 0),
+        willing_to_purchase=Coalesce(Sum("willing_to_purchase_consumers"), 0),
+    )
+    consumers_reached = int(eng_agg["consumers_reached"] or 0)
     return {
-        "total_engagements": _sum(recaps, "total_engagements"),
-        "products_sold": _sum(recaps, "products_sold"),
-        "cans_sold": _sum(recaps, "total_cans_sold"),
-        "packs_sold": _sum(recaps, "total_packs_sold"),
+        "total_engagements": int(recap_agg["total_engagements"] or 0),
+        "products_sold": int(recap_agg["products_sold"] or 0),
+        "cans_sold": int(recap_agg["cans_sold"] or 0),
+        "packs_sold": int(recap_agg["packs_sold"] or 0),
         "consumers_reached": consumers_reached,
-        "first_time_consumers": _sum(engagements, "first_time_consumers"),
-        "brand_aware_consumers": _sum(engagements, "brand_aware_consumers"),
-        "willing_to_purchase": _sum(engagements, "willing_to_purchase_consumers"),
+        "first_time_consumers": int(eng_agg["first_time_consumers"] or 0),
+        "brand_aware_consumers": int(eng_agg["brand_aware_consumers"] or 0),
+        "willing_to_purchase": int(eng_agg["willing_to_purchase"] or 0),
         # Samples distributed = consumers sampled (kyle's rule: one sample per
         # person sampled). Fall back to the structured ProductSamples quantity
         # only for a tenant that logs no consumer count.
@@ -636,27 +648,28 @@ def _custom_kpis_window(
         "quantity",
     )
 
-    # Pull only the KPI-relevant free-text value rows, grouped by recap so
-    # the per-recap "consumers sampled" fallback (sold units + samples)
-    # matches the campaign report's per-recap accumulation.
-    gate, confirmed = _kpi_gate(tenant_id)
-    rows = (
-        _scoped_rows(
-            CustomFieldValue.objects.filter(gate, custom_recap__tenant_id=tenant_id),
-            "custom_recap__event__",
-            window,
-            "custom_recap__",
-            scope,
-        )
-        .values_list("custom_recap_id", "custom_field_id", "custom_field__name", "value")
-        .order_by("custom_recap_id")
-    )
-
+    # Zero-JOIN B-tree scan on pre-classified KPI field IDs instead of regex JOIN on CustomField.
+    tagged_by_fid = kpi_field_map_for_templates(tenant_id)
     per_recap: dict[int, list[tuple[str | None, str | None]]] = {}
-    for recap_id, field_id, name, value in rows.iterator():
-        per_recap.setdefault(recap_id, []).append(
-            (metric_mapping.tag_name(name, field_id, confirmed), value)
+    if tagged_by_fid:
+        rows = (
+            _scoped_rows(
+                CustomFieldValue.objects.filter(
+                    custom_field_id__in=list(tagged_by_fid),
+                    custom_recap__tenant_id=tenant_id,
+                ),
+                "custom_recap__event__",
+                window,
+                "custom_recap__",
+                scope,
+            )
+            .values_list("custom_recap_id", "custom_field_id", "value")
+            .order_by("custom_recap_id")
         )
+        for recap_id, field_id, value in rows.iterator():
+            per_recap.setdefault(recap_id, []).append(
+                (tagged_by_fid.get(int(field_id)), value)
+            )
 
     sampled_total = 0
     samples_given_total = 0
@@ -1205,10 +1218,14 @@ def tenant_monthly_trend(
         """Floor to ``start`` (cap at ``end`` for a year window) on the
         effective EVENT date, annotating ``_evtdate`` so the per-month
         ``TruncMonth`` buckets group by event date too — the same basis the
-        headline totals and the hero use. Leaving the upper bound off for the
-        trailing (``year=None``) window keeps it open-ended.
+        headline totals and the hero use. Excludes soft-deleted requests and
+        ``exclude_from_dashboard`` events to stay in lockstep with KPI totals.
         """
         queryset = exclude_non_aggregate_recaps(queryset, prefix)
+        queryset = queryset.filter(**{f"{prefix}exclude_from_dashboard": False}).filter(
+            Q(**{f"{prefix}request__isnull": True})
+            | Q(**{f"{prefix}request__deleted_at__isnull": True})
+        )
         queryset = queryset.annotate(_evtdate=_event_date_expr(prefix))
         queryset = queryset.filter(_evtdate__gte=start)
         if end is not None:
@@ -1245,16 +1262,20 @@ def tenant_monthly_trend(
     )
 
     recap_counts: dict[str, int] = {}
-    for src in (legacy_recaps, custom_recaps):
-        for key, val in _bucket_counts(src, "_evtdate", count=True).items():
-            recap_counts[key] = recap_counts.get(key, 0) + val
-
     engagement_counts: dict[str, int] = {}
     for src in (legacy_recaps, custom_recaps):
-        for key, val in _bucket_counts(
-            src, "_evtdate", sum_field="total_engagements"
-        ).items():
-            engagement_counts[key] = engagement_counts.get(key, 0) + val
+        bucket_rows = (
+            src.annotate(_m=TruncMonth("_evtdate"))
+            .values("_m")
+            .annotate(_c=Count("id"), _e=Coalesce(Sum("total_engagements"), 0))
+            .values_list("_m", "_c", "_e")
+        )
+        for bucket, c_val, e_val in bucket_rows:
+            key = _month_key(bucket)
+            if key is None:
+                continue
+            recap_counts[key] = recap_counts.get(key, 0) + int(c_val or 0)
+            engagement_counts[key] = engagement_counts.get(key, 0) + int(e_val or 0)
 
     sample_counts: dict[str, int] = {}
     for src in (legacy_samples, custom_samples):
@@ -1422,21 +1443,12 @@ def _legacy_market_kpis(
     year: int | None = None,
     *,
     window: tuple | None = None,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
 ) -> dict[str, dict]:
-    """Per-state legacy :class:`recaps.models.Recap` KPIs for one tenant.
+    """Per-state legacy :class:`recaps.models.Recap` KPIs for one tenant."""
+    from utils.graphql.territory import recap_chains_q, recap_states_q
 
-    The per-state sibling of :func:`_legacy_kpis`: the identical KPI columns
-    (``total_engagements`` / ``products_sold`` off ``Recap``,
-    ``consumers_reached`` off ``ConsumerEngagements``, ``samples_distributed``
-    off ``ProductSamples``) summed in the DB but GROUPED BY the recap's
-    ``event``'s state code instead of rolled into one tenant total. Every
-    queryset is scoped through the event (``…__event__tenant_id``) and
-    windowed on the EVENT date (:func:`_filter_event_window`, same basis
-    as the hero + :func:`_legacy_kpis`), so a state's row counts the period
-    its events happened in — not when the recap rows were created/imported;
-    ``window=None`` (and no year) leaves the SQL unfiltered. Returns
-    ``{state_code: {kpi: value, …}}`` (recap/event counts added by the caller).
-    """
     if window is None:
         window = _coerce_event_window(year=year)
     recaps = _approved_only(
@@ -1461,6 +1473,28 @@ def _legacy_market_kpis(
         ),
         "recap__",
     )
+    st_q = recap_states_q(states, recap_prefix="", event_prefix="event__")
+    ch_q = recap_chains_q(chains, is_custom=False, recap_prefix="", event_prefix="event__")
+    if st_q is not None:
+        recaps = recaps.filter(st_q)
+        engagements = engagements.filter(
+            recap_states_q(states, recap_prefix="recap__", event_prefix="recap__event__")
+        )
+        samples = samples.filter(
+            recap_states_q(states, recap_prefix="recap__", event_prefix="recap__event__")
+        )
+    if ch_q is not None:
+        recaps = recaps.filter(ch_q)
+        engagements = engagements.filter(
+            recap_chains_q(
+                chains, is_custom=False, recap_prefix="recap__", event_prefix="recap__event__"
+            )
+        )
+        samples = samples.filter(
+            recap_chains_q(
+                chains, is_custom=False, recap_prefix="recap__", event_prefix="recap__event__"
+            )
+        )
 
     eng_path = f"recap__{_LEGACY_STATE_PATH}"
     sample_path = f"recap__{_LEGACY_STATE_PATH}"
@@ -1489,35 +1523,12 @@ def _custom_market_kpis(
     year: int | None = None,
     *,
     window: tuple | None = None,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
 ) -> dict[str, dict]:
-    """Per-state custom :class:`recaps.models.CustomRecap` KPIs for one tenant.
-
-    The per-state sibling of :func:`_custom_kpis`, attributing each metric to
-    the recap's ``event``'s state code:
-
-    * ``total_engagements`` — typed column, summed in the DB grouped by the
-      event state path.
-    * ``samples_distributed`` — STRUCTURED ``CustomRecapProductSample``
-      quantities, summed in the DB grouped by state; falls back PER STATE to
-      that state's summed free-text "consumers sampled" when it has no
-      structured samples (mirrors :func:`_custom_kpis` /
-      ``report_service._accumulate_custom``).
-    * ``consumers_reached`` / ``products_sold`` — parsed from the bounded
-      KPI-relevant ``CustomFieldValue`` rows (same name regex + parse rules
-      as :func:`_custom_kpis`), accumulated per recap and attributed to that
-      recap's event state via a recap_id -> state_code map. We never load a
-      CustomRecap object — only the matched value rows + the small id->state
-      map.
-
-    ``year`` narrows every queryset to its EVENT date within the calendar
-    year (:func:`_filter_event_year`, the hero + :func:`_custom_kpis` basis),
-    so a state's numbers count the period its events happened in — not when
-    the recap rows were created/imported; ``year=None`` leaves the SQL
-    unfiltered. Returns ``{state_code: {kpi: value, …}}``.
-    """
-    # Address-based state fallback for events created without a State FK
-    # (a complete address like "…, Austin, TX 78759" still resolves to TX).
+    """Per-state custom :class:`recaps.models.CustomRecap` KPIs for one tenant."""
     from events.routing import extract_state_code
+    from utils.graphql.territory import recap_chains_q, recap_states_q
 
     if window is None:
         window = _coerce_event_window(year=year)
@@ -1537,6 +1548,25 @@ def _custom_market_kpis(
         ),
         "custom_recap__",
     )
+    st_q = recap_states_q(states, recap_prefix="", event_prefix="event__")
+    ch_q = recap_chains_q(chains, is_custom=True, recap_prefix="", event_prefix="event__")
+    if st_q is not None:
+        custom_recaps = custom_recaps.filter(st_q)
+        structured_samples_qs = structured_samples_qs.filter(
+            recap_states_q(
+                states, recap_prefix="custom_recap__", event_prefix="custom_recap__event__"
+            )
+        )
+    if ch_q is not None:
+        custom_recaps = custom_recaps.filter(ch_q)
+        structured_samples_qs = structured_samples_qs.filter(
+            recap_chains_q(
+                chains,
+                is_custom=True,
+                recap_prefix="custom_recap__",
+                event_prefix="custom_recap__event__",
+            )
+        )
 
     per_state: dict[str, dict] = {}
 
@@ -1565,44 +1595,53 @@ def _custom_market_kpis(
         "quantity",
     )
 
-    # Free-text KPI value rows: pull only the KPI-relevant rows (name regex
-    # matched in SQL), each carrying its recap id + the recap's event state
-    # code, so we can group per recap (for the per-recap parse rules) and
-    # attribute the result to the right state. Bounded slice, never the full
-    # recap tree.
-    gate, confirmed = _kpi_gate(tenant_id)
-    rows = (
-        _approved_only(
+    # Zero-JOIN B-tree scan on pre-classified KPI field IDs instead of regex JOIN on CustomField.
+    tagged_by_fid = kpi_field_map_for_templates(tenant_id)
+    per_recap: dict[int, dict] = {}
+    if tagged_by_fid:
+        cfv_qs = _approved_only(
             _filter_event_window(
                 CustomFieldValue.objects.filter(
-                    gate, custom_recap__tenant_id=tenant_id
+                    custom_field_id__in=list(tagged_by_fid),
+                    custom_recap__tenant_id=tenant_id,
                 ),
                 "custom_recap__event__",
                 window,
             ),
             "custom_recap__",
         )
-        .values_list(
+        if st_q is not None:
+            cfv_qs = cfv_qs.filter(
+                recap_states_q(
+                    states,
+                    recap_prefix="custom_recap__",
+                    event_prefix="custom_recap__event__",
+                )
+            )
+        if ch_q is not None:
+            cfv_qs = cfv_qs.filter(
+                recap_chains_q(
+                    chains,
+                    is_custom=True,
+                    recap_prefix="custom_recap__",
+                    event_prefix="custom_recap__event__",
+                )
+            )
+        rows = cfv_qs.values_list(
             "custom_recap_id",
             f"custom_recap__{_CUSTOM_STATE_PATH}",
             "custom_recap__state__code",
             "custom_recap__event__address",
             "custom_field_id",
-            "custom_field__name",
             "value",
-        )
-        .order_by("custom_recap_id")
-    )
+        ).order_by("custom_recap_id")
 
-    per_recap: dict[int, dict] = {}
-    for recap_id, state_code, recap_state, address, field_id, name, value in rows.iterator():
-        entry = per_recap.setdefault(
-            recap_id,
-            {"state": state_code or recap_state, "address": address, "pairs": []},
-        )
-        entry["pairs"].append(
-            (metric_mapping.tag_name(name, field_id, confirmed), value)
-        )
+        for recap_id, state_code, recap_state, address, field_id, value in rows.iterator():
+            entry = per_recap.setdefault(
+                recap_id,
+                {"state": state_code or recap_state, "address": address, "pairs": []},
+            )
+            entry["pairs"].append((tagged_by_fid.get(int(field_id)), value))
 
     # Per-state free-text "consumers sampled" total, the structured-sample
     # fallback source (kept separate from consumers_reached so the fallback
@@ -1656,79 +1695,64 @@ def tenant_market_performance(
     *,
     start: date | None = None,
     end: date | None = None,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
 ) -> list[dict]:
-    """Per-US-state KPI roll-up for one tenant, for the geographic heatmap.
+    """Per-US-state KPI roll-up for one tenant, for the geographic heatmap."""
+    from utils.graphql.territory import (
+        event_chains_q,
+        event_states_q,
+        recap_chains_q,
+        recap_states_q,
+    )
 
-    The geographic sibling of :func:`tenant_kpi_totals`: instead of one
-    tenant-wide total, it returns ONE row per US state the tenant has
-    activity in, so the frontend can color a map. Each row is a plain dict::
-
-        {
-            "state": "CA",            # 2-letter code (events.State.code)
-            "event_count": int,       # tenant events in that state
-            "recap_count": int,       # legacy + custom recaps in that state
-            "consumers_reached": int,
-            "samples_distributed": int,
-            "products_sold": int,
-            "total_engagements": int,
-        }
-
-    Grouping is by **the event's US state** — ``Event.state.code`` reached
-    through each recap shape's (non-null) ``event`` FK and through the
-    tenant's events directly — the same dedicated state FK
-    :func:`_recent_event_lines` reads. Rows whose state code is null/blank
-    are skipped (they can't be placed on the map).
-
-    The four summable KPIs reuse the exact column / parse rules of
-    :func:`tenant_kpi_totals` across BOTH recap shapes (legacy ``Recap`` +
-    custom ``CustomRecap``), so summing a KPI across the returned rows equals
-    that tenant's all-state total — with the one documented caveat that
-    recaps whose event has no state are excluded here (they have no map
-    bucket). Aggregation is database-side ``GROUP BY`` per state plus the
-    same bounded free-text custom value rows the tenant total parses; no full
-    recap tree is materialized, and the result is at most ~50 rows.
-
-    ``year=None`` rolls up the tenant's whole history; ``year=Y`` restricts
-    every figure (counts AND KPIs) to recaps/events whose EVENT date falls in
-    calendar year ``Y`` — the same event-date basis the hero + KPI totals use,
-    so a state's year numbers reflect when its events happened, not when the
-    rows were created/imported.
-
-    Rows are returned sorted by state code for a stable, deterministic order.
-    """
-    # Per-state event + recap counts (each a DB GROUP BY + COUNT), windowed
-    # on the EVENT date so the counts agree with the KPIs below (same basis).
-    # Explicit start/end (Insights page range) win over calendar year.
     window = _coerce_event_window(year=year, start=start, end=end)
-    event_counts = _grouped_count(
+    ev_qs = _filter_event_window(Event.objects.filter(tenant_id=tenant_id), "", window)
+    ev_st_q = event_states_q(states, prefix="")
+    ev_ch_q = event_chains_q(chains, prefix="")
+    if ev_st_q is not None:
+        ev_qs = ev_qs.filter(ev_st_q)
+    if ev_ch_q is not None:
+        ev_qs = ev_qs.filter(ev_ch_q)
+    event_counts = _grouped_count(ev_qs, "state__code")
+
+    leg_qs = _approved_only(
         _filter_event_window(
-            Event.objects.filter(tenant_id=tenant_id), "", window
+            Recap.objects.filter(event__tenant_id=tenant_id), "event__", window
         ),
-        "state__code",
+        "",
     )
-    legacy_recap_counts = _grouped_count(
-        _approved_only(
-            _filter_event_window(
-                Recap.objects.filter(event__tenant_id=tenant_id), "event__", window
-            ),
-            "",
+    leg_st_q = recap_states_q(states, recap_prefix="", event_prefix="event__")
+    leg_ch_q = recap_chains_q(chains, is_custom=False, recap_prefix="", event_prefix="event__")
+    if leg_st_q is not None:
+        leg_qs = leg_qs.filter(leg_st_q)
+    if leg_ch_q is not None:
+        leg_qs = leg_qs.filter(leg_ch_q)
+    legacy_recap_counts = _grouped_count(leg_qs, _LEGACY_STATE_PATH)
+
+    cust_qs = _approved_only(
+        _filter_event_window(
+            CustomRecap.objects.filter(tenant_id=tenant_id), "event__", window
         ),
-        _LEGACY_STATE_PATH,
+        "",
     )
+    cust_st_q = recap_states_q(states, recap_prefix="", event_prefix="event__")
+    cust_ch_q = recap_chains_q(chains, is_custom=True, recap_prefix="", event_prefix="event__")
+    if cust_st_q is not None:
+        cust_qs = cust_qs.filter(cust_st_q)
+    if cust_ch_q is not None:
+        cust_qs = cust_qs.filter(cust_ch_q)
     custom_recap_counts = _grouped_count(
-        _with_custom_state(
-            _approved_only(
-                _filter_event_window(
-                    CustomRecap.objects.filter(tenant_id=tenant_id), "event__", window
-                ),
-                "",
-            )
-        ),
+        _with_custom_state(cust_qs),
         _CUSTOM_STATE_ANNOTATION,
     )
 
-    legacy_kpis = _legacy_market_kpis(tenant_id, window=window)
-    custom_kpis = _custom_market_kpis(tenant_id, window=window)
+    legacy_kpis = _legacy_market_kpis(
+        tenant_id, window=window, states=states, chains=chains
+    )
+    custom_kpis = _custom_market_kpis(
+        tenant_id, window=window, states=states, chains=chains
+    )
 
     # Union every state code that showed up in any of the per-state maps.
     codes = (
@@ -1885,20 +1909,21 @@ def tenant_metro_breakdown(
             continue
         structured_totals[key] = structured_totals.get(key, 0) + int(quantity or 0)
 
-    # Free-text KPI value rows, bounded to the placed recaps + the same
-    # KPI-relevant name regex _custom_market_kpis filters on — grouped per
-    # recap (for the per-recap parse rules), then attributed to that
-    # recap's (metro, week) bucket.
-    per_recap_pairs: dict[int, list[tuple[str, str]]] = {}
-    gate, confirmed = _kpi_gate(tenant_id)
-    for recap_id, field_id, cf_name, value in (
-        CustomFieldValue.objects.filter(gate, custom_recap_id__in=recap_ids)
-        .values_list("custom_recap_id", "custom_field_id", "custom_field__name", "value")
-        .order_by("custom_recap_id")
-    ):
-        per_recap_pairs.setdefault(recap_id, []).append(
-            (metric_mapping.tag_name(cf_name, field_id, confirmed), value)
-        )
+    # Zero-JOIN B-tree scan on pre-classified KPI field IDs.
+    per_recap_pairs: dict[int, list[tuple[str | None, str | None]]] = {}
+    tagged_by_fid = kpi_field_map_for_templates(tenant_id)
+    if tagged_by_fid:
+        for recap_id, field_id, value in (
+            CustomFieldValue.objects.filter(
+                custom_field_id__in=list(tagged_by_fid),
+                custom_recap_id__in=recap_ids,
+            )
+            .values_list("custom_recap_id", "custom_field_id", "value")
+            .order_by("custom_recap_id")
+        ):
+            per_recap_pairs.setdefault(recap_id, []).append(
+                (tagged_by_fid.get(int(field_id)), value)
+            )
 
     sampled_totals: dict[tuple[str, int, int], int] = {}
     products_totals: dict[tuple[str, int, int], int] = {}
@@ -2481,18 +2506,30 @@ def custom_conversion_rows(
             )
         }
 
-    # Free-text sold + sample base on the selected recaps only.
+    # Free-text sold + sample base on the selected recaps only (zero-JOIN field ID scan).
     per_recap: dict[int, list[tuple[str | None, str | None]]] = {}
-    gate, confirmed = _kpi_gate()
-    for recap_id, field_id, name, value in (
-        CustomFieldValue.objects.filter(gate, custom_recap_id__in=custom_ids)
-        .values_list("custom_recap_id", "custom_field_id", "custom_field__name", "value")
-        .order_by("custom_recap_id")
-        .iterator()
-    ):
-        per_recap.setdefault(recap_id, []).append(
-            (metric_mapping.tag_name(name, field_id, confirmed), value)
-        )
+    tids = list(
+        CustomRecap.objects.filter(id__in=custom_ids)
+        .values_list("tenant_id", flat=True)
+        .distinct()
+    )
+    tagged_by_fid: dict[int, str] = {}
+    for tid in tids:
+        if tid:
+            tagged_by_fid.update(kpi_field_map_for_templates(int(tid)))
+    if tagged_by_fid:
+        for recap_id, field_id, value in (
+            CustomFieldValue.objects.filter(
+                custom_field_id__in=list(tagged_by_fid),
+                custom_recap_id__in=custom_ids,
+            )
+            .values_list("custom_recap_id", "custom_field_id", "value")
+            .order_by("custom_recap_id")
+            .iterator()
+        ):
+            per_recap.setdefault(recap_id, []).append(
+                (tagged_by_fid.get(int(field_id)), value)
+            )
 
     structured_by_recap: dict[int, int] = {}
     for row in (
@@ -2654,16 +2691,20 @@ def sales_program_metrics(
     out["demos"] = len(event_ids)
 
     per_recap: dict[int, list[tuple[str | None, str | None]]] = {}
-    gate, confirmed = _kpi_gate(tenant_id)
-    for recap_id, field_id, name, value in (
-        CustomFieldValue.objects.filter(gate, custom_recap_id__in=custom_ids)
-        .values_list("custom_recap_id", "custom_field_id", "custom_field__name", "value")
-        .order_by("custom_recap_id")
-        .iterator()
-    ):
-        per_recap.setdefault(recap_id, []).append(
-            (metric_mapping.tag_name(name, field_id, confirmed), value)
-        )
+    tagged_by_fid = kpi_field_map_for_templates(tenant_id) if custom_ids else {}
+    if tagged_by_fid:
+        for recap_id, field_id, value in (
+            CustomFieldValue.objects.filter(
+                custom_field_id__in=list(tagged_by_fid),
+                custom_recap_id__in=custom_ids,
+            )
+            .values_list("custom_recap_id", "custom_field_id", "value")
+            .order_by("custom_recap_id")
+            .iterator()
+        ):
+            per_recap.setdefault(recap_id, []).append(
+                (tagged_by_fid.get(int(field_id)), value)
+            )
     for recap_id, pairs in per_recap.items():
         _add_audience_from_pairs(pairs, out)
         # Trial quality's denominator: only recaps whose template asked

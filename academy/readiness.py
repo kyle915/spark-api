@@ -815,7 +815,6 @@ def draft_brand_kit_with_ai(tenant) -> dict:
             corpus,
             schema=_DRAFT_KIT_SCHEMA,
             max_tokens=1600,
-            service_tier="flex",
             prompt_cache_key="spark:brand-kit-draft:v1",
         )
     except AiUnavailable as exc:
@@ -880,7 +879,6 @@ def draft_training_quiz_with_ai(tenant) -> dict:
             corpus,
             schema=_DRAFT_QUIZ_SCHEMA,
             max_tokens=1800,
-            service_tier="flex",
             prompt_cache_key="spark:training-quiz-draft:v1",
         )
     except AiUnavailable as exc:

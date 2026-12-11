@@ -58,6 +58,7 @@ from .dates import (
     previous_month,
     system_prompt,
     user_message,
+    workspace_calendar_context,
 )
 
 logger = logging.getLogger(__name__)
@@ -851,25 +852,47 @@ def ask_stream(
         return text, ok
 
     base_system = system_prompt(tenant.name, today, is_admin=caller_is_admin, ops_mode=admin_ops)
+    stream_instructions = (
+        system_prompt(
+            tenant.name,
+            today,
+            is_admin=caller_is_admin,
+            ops_mode=admin_ops,
+            include_workspace_context=False,
+            json_output=False,
+        )
+        + _STREAMING_SYSTEM_ADDENDUM
+    )
     user_msg_content = user_message(question, today, current_path=clean_path or None)
+    workspace_ctx = workspace_calendar_context(
+        tenant.name, today, is_admin=caller_is_admin, ops_mode=admin_ops
+    )
     input_items = [
         *history,
         {"role": "user", "content": user_msg_content},
     ]
+    stream_input_items = [
+        *history,
+        {"role": "user", "content": f"{workspace_ctx}\n\n{user_msg_content}"},
+    ]
     tool_defs = chat_tools.openai_tools(is_admin=admin_ops)
     role_tag = "ops" if admin_ops else ("adm" if caller_is_admin else "usr")
     chat_cache_key = f"spark:chat:t{tenant.id}:{role_tag}"
+    stream_cache_key = f"spark:chat:v2:{role_tag}"
     prompt_tokens = completion_tokens = cached_tokens = reasoning_tokens = 0
     model = ""
     answer, used = "", []
     emitted_delta = False
+    raw_stream_buf = ""
+    emitted_scrubbed_len = 0
+    _PII_HOLDBACK_CHARS = 36
+    stream_result = None
 
     try:
-        stream_result = None
         try:
             for kind, value in iter_responses_chat_with_tools(
-                base_system + _STREAMING_SYSTEM_ADDENDUM,
-                input_items,
+                stream_instructions,
+                stream_input_items,
                 tool_defs,
                 run_tool,
                 max_tool_calls=conf.max_tool_calls(),
@@ -878,7 +901,7 @@ def ask_stream(
                 deadline_seconds=conf.turn_deadline_seconds(),
                 reasoning=True,
                 tool_reasoning_effort="low",
-                prompt_cache_key=chat_cache_key,
+                prompt_cache_key=stream_cache_key,
                 enable_code_interpreter=conf.code_interpreter_enabled(),
             ):
                 if kind == "tool_start" and isinstance(value, dict):
@@ -900,9 +923,31 @@ def ask_stream(
                             {"stage": "tool", "tool": t_name, "label": f"Reading {label}…"},
                         )
                 elif kind == "delta" and isinstance(value, str):
-                    emitted_delta = True
-                    yield ("delta", {"text": value if admin_ops else scrubber.text(value)})
+                    if admin_ops:
+                        emitted_delta = True
+                        yield ("delta", {"text": value})
+                    else:
+                        raw_stream_buf += value
+                        scrubbed_full = scrubber.text(raw_stream_buf)
+                        if len(scrubbed_full) > _PII_HOLDBACK_CHARS:
+                            cutoff = len(scrubbed_full) - _PII_HOLDBACK_CHARS
+                            # Snap back to the nearest whitespace so emails/phones/names aren't split mid-token.
+                            ws = scrubbed_full.rfind(" ", emitted_scrubbed_len, cutoff + 1)
+                            nl = scrubbed_full.rfind("\n", emitted_scrubbed_len, cutoff + 1)
+                            safe_end = max(ws, nl)
+                            if safe_end > emitted_scrubbed_len:
+                                safe_chunk = scrubbed_full[emitted_scrubbed_len : safe_end + 1]
+                                emitted_scrubbed_len = safe_end + 1
+                                emitted_delta = True
+                                yield ("delta", {"text": safe_chunk})
                 elif kind == "result":
+                    if not admin_ops and raw_stream_buf:
+                        scrubbed_full = scrubber.text(raw_stream_buf)
+                        tail = scrubbed_full[emitted_scrubbed_len:]
+                        if tail:
+                            emitted_scrubbed_len = len(scrubbed_full)
+                            emitted_delta = True
+                            yield ("delta", {"text": tail})
                     stream_result = value
         except AiUnavailable:
             if emitted_delta:
@@ -1017,9 +1062,10 @@ def ask_stream(
     turn.model = model[:80]
     turn.prompt_tokens = prompt_tokens
     turn.completion_tokens = completion_tokens
+    ci_sessions = getattr(stream_result, "code_interpreter_sessions", 0) if stream_result is not None else 0
     turn.cost_micro_usd = cost_micro_usd(
         prompt_tokens, completion_tokens, cached_tokens=cached_tokens, model=model
-    )
+    ) + (30_000 * int(ci_sessions or 0))
     turn.duration_ms = int((time.monotonic() - started) * 1000)
     turn.save()
     logger.info(

@@ -533,7 +533,6 @@ def build_themes(comments: list[Comment]) -> tuple[list[dict], list[dict]] | Non
             compose_prompt(comments),
             schema=THEMES_JSON_SCHEMA,
             small=True,
-            service_tier="flex",
             timeout=_MODEL_TIMEOUT_SECONDS,
         )
     except AiUnavailable:

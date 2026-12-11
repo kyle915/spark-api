@@ -10155,7 +10155,7 @@ type Query {
   tenantFieldCadence(tenantId: ID!): TenantFieldCadence!
   clientTodayCompletion(tenantId: ID!, lookbackDays: Int = null): ClientTodayCompletion!
   tenantKpiComparison(tenantId: ID!, period: String! = "month"): TenantKpiComparison
-  tenantMarketPerformance(tenantId: ID!, year: Int = null, startDate: String = null, endDate: String = null): [MarketPerformance!]!
+  tenantMarketPerformance(tenantId: ID!, year: Int = null, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): [MarketPerformance!]!
   tenantMetroBreakdown(tenantId: ID!, startDate: String!, endDate: String!, eventTypeId: ID = null): TenantMetroBreakdown!
   tenantFieldSamplingReport(tenantId: ID!, startDate: String!, endDate: String!, eventTypeId: ID = null, market: String = null): FieldSamplingReport!
   tenantBaLeaderboard(tenantId: ID!, year: Int = null, startDate: String = null, endDate: String = null): [BaLeaderboardEntry!]!
@@ -10169,10 +10169,10 @@ type Query {
   recapReviewFlags(recapIds: [ID!]!, isCustom: Boolean! = false): [RecapReviewFlagsForRecap!]!
   recapReviewTriage(recapIds: [ID!]!, isCustom: Boolean! = false): [RecapReviewTriageForRecap!]!
   programShareLink(tenantId: ID = null): ProgramShareLink!
-  tenantRecapFieldTotals(tenantId: ID!, startDate: String = null, endDate: String = null): [RecapFieldTotalSection!]!
+  tenantRecapFieldTotals(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): [RecapFieldTotalSection!]!
   tenantFieldEfficiency(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): FieldEfficiency
   tenantConsumerBreakdown(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): ConsumerBreakdown
-  tenantPhotoGallery(tenantId: ID!, startDate: String = null, endDate: String = null, state: String = null, store: String = null, category: String = null, includePaperwork: Boolean! = false, first: Int! = 60, offset: Int! = 0, picksOnly: Boolean! = false): PhotoGalleryPage!
+  tenantPhotoGallery(tenantId: ID!, startDate: String = null, endDate: String = null, state: String = null, store: String = null, category: String = null, includePaperwork: Boolean! = false, first: Int! = 60, offset: Int! = 0, picksOnly: Boolean! = false, states: [String!] = null, chains: [String!] = null): PhotoGalleryPage!
   tenantBoothDayCounting(tenantId: ID!): Boolean!
   myReportSubscription(tenantId: ID = null): Boolean!
   checkinFieldIssues(tenantId: ID!, days: Int! = 7): [CheckinIssueSummary!]!
@@ -10432,7 +10432,7 @@ type Query {
   posAutomationWorkspace: PosAutomationWorkspace!
   multiBrandPortfolio(startDate: String = null, endDate: String = null, tenantIds: [ID!] = null): MultiBrandPortfolioView!
   weeklyBuyerStoreReport(periodStart: String = null, periodEnd: String = null, retailerFilter: String = null, marketFilter: String = null, providerUuid: String = null): WeeklyBuyerReport!
-  exportWeeklyBuyerReport(format: String! = "csv", periodStart: String = null, periodEnd: String = null, retailerFilter: String = null, marketFilter: String = null, providerUuid: String = null): WeeklyBuyerReportExport!
+  exportWeeklyBuyerReport(format: String! = "csv", periodStart: String = null, periodEnd: String = null, retailerFilter: String = null, marketFilter: String = null, providerUuid: String = null, states: [String!] = null, chains: [String!] = null): WeeklyBuyerReportExport!
   selfServeStarterCatalog: OnboardingStarterCatalogView!
   onboardingState: OnboardingStateView!
   plansAndBillingOverview: PlansAndBillingView!

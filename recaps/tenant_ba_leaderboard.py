@@ -65,6 +65,7 @@ from django.db.models import Avg, Count, Sum
 from ambassadors.models import Ambassador, AmbassadorEvent, AmbassadorRating
 from recaps.models import (
     ConsumerEngagements,
+    CustomFieldValue,
     CustomRecap,
     CustomRecapProductSample,
     ProductSamples,
@@ -74,7 +75,9 @@ from recaps.tenant_overview import (
     _coerce_event_window,
     _filter_event_window,
     _filter_window,
+    kpi_field_map_for_templates,
 )
+from recaps.types import _consumers_sampled_from_fields
 
 log = logging.getLogger(__name__)
 
@@ -220,7 +223,9 @@ def _recaps_filed(tenant_id: int, window: tuple | None) -> dict[int, int]:
     legacy = _count_by_ambassador(
         _filter_event_window(
             Recap.objects.filter(
-                event__tenant_id=tenant_id, ambassador__isnull=False
+                event__tenant_id=tenant_id,
+                ambassador__isnull=False,
+                archived_at__isnull=True,
             ),
             "event__",
             window,
@@ -229,7 +234,10 @@ def _recaps_filed(tenant_id: int, window: tuple | None) -> dict[int, int]:
     custom = _count_by_ambassador(
         _filter_event_window(
             CustomRecap.objects.filter(
-                tenant_id=tenant_id, ambassador__isnull=False
+                tenant_id=tenant_id,
+                ambassador__isnull=False,
+                archived_at__isnull=True,
+                exclude_from_aggregates=False,
             ),
             "event__",
             window,
@@ -330,12 +338,13 @@ def _sum_by_ambassador(queryset, sum_field: str, ambassador_path: str = "ambassa
 
 
 def _consumers_reached(tenant_id: int, window: tuple | None) -> dict[int, int]:
-    """Per-BA consumers reached from legacy ConsumerEngagements."""
-    return _sum_by_ambassador(
+    """Per-BA consumers reached across legacy ConsumerEngagements + CustomRecap."""
+    merged = _sum_by_ambassador(
         _filter_event_window(
             ConsumerEngagements.objects.filter(
                 recap__event__tenant_id=tenant_id,
                 recap__ambassador__isnull=False,
+                recap__archived_at__isnull=True,
             ),
             "recap__event__",
             window,
@@ -343,6 +352,52 @@ def _consumers_reached(tenant_id: int, window: tuple | None) -> dict[int, int]:
         "total_consumer",
         ambassador_path="recap__ambassador_id",
     )
+    try:
+        custom_qs = _filter_event_window(
+            CustomRecap.objects.filter(
+                tenant_id=tenant_id,
+                ambassador__isnull=False,
+                archived_at__isnull=True,
+                exclude_from_aggregates=False,
+            ),
+            "event__",
+            window,
+        )
+        zero_eng_recap_to_ba: dict[int, int] = {}
+        for rid, ba_id, eng in custom_qs.values_list(
+            "id", "ambassador_id", "total_engagements"
+        ):
+            if ba_id is None:
+                continue
+            eng_val = int(eng or 0)
+            if eng_val > 0:
+                merged[int(ba_id)] = merged.get(int(ba_id), 0) + eng_val
+            else:
+                zero_eng_recap_to_ba[int(rid)] = int(ba_id)
+
+        if zero_eng_recap_to_ba:
+            tagged_by_fid = kpi_field_map_for_templates(tenant_id)
+            if tagged_by_fid:
+                per_recap: dict[int, list[tuple[str | None, str | None]]] = {}
+                for rid, fid, val in (
+                    CustomFieldValue.objects.filter(
+                        custom_recap_id__in=list(zero_eng_recap_to_ba),
+                        custom_field_id__in=list(tagged_by_fid),
+                    )
+                    .values_list("custom_recap_id", "custom_field_id", "value")
+                    .iterator()
+                ):
+                    per_recap.setdefault(int(rid), []).append(
+                        (tagged_by_fid.get(int(fid)), val)
+                    )
+                for rid, pairs in per_recap.items():
+                    sampled = _consumers_sampled_from_fields(pairs)
+                    if sampled and sampled > 0:
+                        ba_id = zero_eng_recap_to_ba[rid]
+                        merged[ba_id] = merged.get(ba_id, 0) + int(sampled)
+    except Exception:  # noqa: BLE001
+        log.exception("tenant_ba_leaderboard: custom consumers aggregation failed")
+    return merged
 
 
 def _samples_distributed(tenant_id: int, window: tuple | None) -> dict[int, int]:
@@ -352,6 +407,7 @@ def _samples_distributed(tenant_id: int, window: tuple | None) -> dict[int, int]
             ProductSamples.objects.filter(
                 recap__event__tenant_id=tenant_id,
                 recap__ambassador__isnull=False,
+                recap__archived_at__isnull=True,
             ),
             "recap__event__",
             window,
@@ -364,6 +420,8 @@ def _samples_distributed(tenant_id: int, window: tuple | None) -> dict[int, int]
             CustomRecapProductSample.objects.filter(
                 custom_recap__tenant_id=tenant_id,
                 custom_recap__ambassador__isnull=False,
+                custom_recap__archived_at__isnull=True,
+                custom_recap__exclude_from_aggregates=False,
             ),
             "custom_recap__event__",
             window,

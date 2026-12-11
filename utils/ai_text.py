@@ -34,6 +34,7 @@ import hashlib
 import json
 import logging
 import random
+import re
 import threading
 import time
 from collections.abc import Iterator, Sequence
@@ -105,8 +106,10 @@ def _http_session():
         return _HTTP_SESSION
 
 
-def _completion_cap(max_tokens: int) -> int:
-    """The completion ceiling to send: never below the reasoning floor."""
+def _completion_cap(max_tokens: int, *, effort: str | None = None) -> int:
+    """The completion ceiling to send: never below the reasoning floor unless reasoning is off."""
+    if effort == "none":
+        return max(int(max_tokens), 256)
     return max(int(max_tokens), _MIN_COMPLETION_TOKENS)
 
 
@@ -114,6 +117,25 @@ def _supports_reasoning_effort(model_name: str) -> bool:
     """True when the target OpenAI model accepts ``reasoning_effort``."""
     m = (model_name or "").strip().lower()
     return m.startswith(("gpt-6", "gpt-5", "o1", "o3", "o4"))
+
+
+def _supports_none_reasoning(model_name: str) -> bool:
+    """True when the target reasoning model accepts ``reasoning_effort='none'``."""
+    m = (model_name or "").strip().lower()
+    return m.startswith("gpt-6.1")
+
+
+def _resolve_model_effort(
+    model_name: str, *, explicit_effort: str | None, small: bool
+) -> str | None:
+    """Choose reasoning effort per candidate model (``none`` for fast small jobs on gpt-6.1)."""
+    if explicit_effort:
+        if explicit_effort == "none" and not _supports_none_reasoning(model_name):
+            return "low"
+        return explicit_effort
+    if small:
+        return "none" if _supports_none_reasoning(model_name) else "low"
+    return None
 
 
 def _supports_prompt_cache_key(model_name: str) -> bool:
@@ -506,20 +528,22 @@ def generate_summary(
             safe to show a user — it never contains the API key.
     """
     headers = _auth_headers(bypass_cap=bypass_cap)
-    effective_effort = reasoning_effort or ("low" if small else None)
 
     def _ask(model_name: str) -> str:
         # Use ``max_completion_tokens`` (not the deprecated ``max_tokens``)
         # and omit ``temperature`` so the SAME call works for both standard
         # chat models (gpt-4o-mini) and the newer GPT-5 / GPT-6 reasoning family,
         # which reject ``max_tokens`` and any non-default temperature.
+        effort = _resolve_model_effort(
+            model_name, explicit_effort=reasoning_effort, small=small
+        )
         payload = {
             "model": model_name,
             "messages": _chat_messages(system, user),
-            "max_completion_tokens": _completion_cap(max_tokens),
+            "max_completion_tokens": _completion_cap(max_tokens, effort=effort),
         }
-        if effective_effort and _supports_reasoning_effort(model_name):
-            payload["reasoning_effort"] = effective_effort
+        if effort and _supports_reasoning_effort(model_name):
+            payload["reasoning_effort"] = effort
         _apply_cache_and_privacy(
             payload,
             model_name=model_name,
@@ -714,6 +738,7 @@ def generate_json(
     user: str,
     *,
     schema: dict,
+    schema_name: str = "structured_json",
     max_tokens: int = 2000,
     small: bool = False,
     reasoning: bool = False,
@@ -765,24 +790,30 @@ def generate_json(
     # over-cap service raises AiUnavailable here rather than being swallowed
     # into the None return below.
     headers = _auth_headers(bypass_cap=bypass_cap)
-    effective_effort = reasoning_effort or ("low" if small else None)
+    clean_schema_name = (
+        re.sub(r"[^a-zA-Z0-9_-]", "_", (schema_name or "").strip())[:64]
+        or "structured_json"
+    )
 
     def _ask(model_name: str) -> dict:
+        effort = _resolve_model_effort(
+            model_name, explicit_effort=reasoning_effort, small=small
+        )
         payload = {
             "model": model_name,
             "messages": _chat_messages(system, user),
-            "max_completion_tokens": _completion_cap(max_tokens),
+            "max_completion_tokens": _completion_cap(max_tokens, effort=effort),
             "response_format": {
                 "type": "json_schema",
                 "json_schema": {
-                    "name": "structured_json",
+                    "name": clean_schema_name,
                     "strict": True,
                     "schema": schema,
                 },
             },
         }
-        if effective_effort and _supports_reasoning_effort(model_name):
-            payload["reasoning_effort"] = effective_effort
+        if effort and _supports_reasoning_effort(model_name):
+            payload["reasoning_effort"] = effort
         _apply_cache_and_privacy(
             payload,
             model_name=model_name,
@@ -884,7 +915,6 @@ def generate_vision_json(
     headers = _auth_headers(bypass_cap=bypass_cap)
     mime = content_type if content_type.startswith("image/") else "image/jpeg"
     data_url = "data:" + mime + ";base64," + base64.b64encode(image_bytes).decode("ascii")
-    effective_effort = reasoning_effort or ("low" if small else None)
     clean_detail = (detail or "").strip().lower()
     image_url_obj: dict = {"url": data_url}
     if clean_detail in _VALID_VISION_DETAILS:
@@ -897,6 +927,9 @@ def generate_vision_json(
             if remaining <= 0.05:
                 raise AiUnavailable("Vision deadline expired.", allow_fallback=False)
             attempt_timeout = min(attempt_timeout, remaining)
+        effort = _resolve_model_effort(
+            model_name, explicit_effort=reasoning_effort, small=small
+        )
         payload = {
             "model": model_name,
             "messages": [
@@ -909,7 +942,7 @@ def generate_vision_json(
                     ],
                 },
             ],
-            "max_completion_tokens": _completion_cap(max_tokens),
+            "max_completion_tokens": _completion_cap(max_tokens, effort=effort),
             "response_format": {
                 "type": "json_schema",
                 "json_schema": {
@@ -919,8 +952,8 @@ def generate_vision_json(
                 },
             },
         }
-        if effective_effort and _supports_reasoning_effort(model_name):
-            payload["reasoning_effort"] = effective_effort
+        if effort and _supports_reasoning_effort(model_name):
+            payload["reasoning_effort"] = effort
         _apply_cache_and_privacy(
             payload,
             model_name=model_name,
@@ -1034,6 +1067,7 @@ def transcribe_audio(
             fields["language"] = language
         if prompt:
             fields["prompt"] = prompt[:800]
+        t0 = time.perf_counter()
         body = _post_multipart(
             OPENAI_TRANSCRIPTIONS_URL,
             fields,
@@ -1049,7 +1083,22 @@ def transcribe_audio(
         text = body.get("text")
         if not isinstance(text, str):
             raise AiUnavailable("Speech service returned no text.")
-        return text.strip()
+        clean_text = text.strip()
+        usage = _extract_usage_details(body)
+        if usage["prompt_tokens"] == 0 and usage["completion_tokens"] == 0:
+            usage = {
+                "prompt_tokens": max(25, len(audio) // 320),
+                "completion_tokens": max(1, len(clean_text) // 4),
+                "cached_tokens": 0,
+                "reasoning_tokens": 0,
+            }
+        _log_usage(
+            "transcribe",
+            model_name,
+            usage,
+            latency_ms=int((time.perf_counter() - t0) * 1000),
+        )
+        return clean_text
 
     configured = _transcribe_model()
     try:
@@ -1178,6 +1227,7 @@ class ChatResult:
         self.messages: list[dict] = []
         # Stdout/logs produced by OpenAI Responses code_interpreter calls.
         self.code_interpreter_outputs: list[str] = []
+        self.code_interpreter_sessions: int = 0
 
 
 def strict_function_tool(name: str, description: str, parameters: dict) -> dict:
@@ -1300,6 +1350,7 @@ def chat_with_tools(
         payload = _payload(
             model, allow_tools=allow_tools, is_initial_tool_round=is_initial_tool_round
         )
+        t0 = time.perf_counter()
         body = _post_json_with_tier(
             OPENAI_CHAT_COMPLETIONS_URL,
             payload,
@@ -1321,7 +1372,13 @@ def chat_with_tools(
         result.completion_tokens += details["completion_tokens"]
         result.cached_tokens += details["cached_tokens"]
         result.reasoning_tokens += details["reasoning_tokens"]
-        _log_usage("chat_tools", model, details, service_tier=payload.get("service_tier"))
+        _log_usage(
+            "chat_tools",
+            model,
+            details,
+            service_tier=payload.get("service_tier"),
+            latency_ms=int((time.perf_counter() - t0) * 1000),
+        )
         return choices[0].get("message") or {}
 
     # First request walks the candidate chain (reasoning -> configured -> fallback),
@@ -1570,22 +1627,62 @@ def _post_sse_events(
 
     stream_headers = {**headers, "Accept": "text/event-stream"}
     session = _http_session()
-    try:
-        response = session.post(
-            url,
-            json=payload,
-            headers=stream_headers,
-            timeout=timeout,
-            stream=True,
-        )
-    except requests.exceptions.Timeout as exc:
-        raise AiUnavailable(
-            "AI service timed out.", retryable=True, allow_fallback=False
-        ) from exc
-    except requests.exceptions.RequestException as exc:
-        raise AiUnavailable(
-            "AI service request failed.", retryable=True, allow_fallback=False
-        ) from exc
+    budget_end = time.monotonic() + max(timeout, 1.0)
+    response = None
+    last_exc: AiUnavailable | None = None
+    for attempt in range(_MAX_HTTP_RETRIES + 1):
+        try:
+            response = session.post(
+                url,
+                json=payload,
+                headers=stream_headers,
+                timeout=timeout,
+                stream=True,
+            )
+        except requests.exceptions.Timeout as exc:
+            last_exc = AiUnavailable(
+                "AI service timed out.", retryable=True, allow_fallback=False
+            )
+            delay = _retry_delay(attempt, None, budget_end - time.monotonic())
+            if attempt < _MAX_HTTP_RETRIES and delay is not None:
+                time.sleep(delay)
+                continue
+            raise last_exc from exc
+        except requests.exceptions.RequestException as exc:
+            last_exc = AiUnavailable(
+                "AI service request failed.", retryable=True, allow_fallback=False
+            )
+            delay = _retry_delay(attempt, None, budget_end - time.monotonic())
+            if attempt < _MAX_HTTP_RETRIES and delay is not None:
+                time.sleep(delay)
+                continue
+            raise last_exc from exc
+
+        if response.status_code in _RETRYABLE_STATUS_CODES:
+            status_code = response.status_code
+            body_text = ""
+            try:
+                body_text = response.text
+            except Exception:
+                body_text = ""
+            retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+            response.close()
+            response = None
+            last_exc = AiUnavailable(
+                _http_error_reason(status_code, body_text),
+                retryable=True,
+                status_code=status_code,
+                allow_fallback=False,
+            )
+            delay = _retry_delay(attempt, retry_after, budget_end - time.monotonic())
+            if attempt < _MAX_HTTP_RETRIES and delay is not None:
+                time.sleep(delay)
+                continue
+            raise last_exc
+        break
+
+    if response is None:
+        raise last_exc or AiUnavailable("AI service request failed.", retryable=True, allow_fallback=False)
 
     try:
         if response.status_code >= 400:
@@ -1680,6 +1777,7 @@ def iter_responses_chat_with_tools(
         allow_tools: bool,
         is_initial_tool_round: bool,
         use_code_interpreter: bool = enable_code_interpreter,
+        allow_cache_retention: bool = True,
     ) -> Iterator[tuple[str, object]]:
         active_tools = (
             resp_tools
@@ -1713,13 +1811,15 @@ def iter_responses_chat_with_tools(
             payload["prompt_cache_key"] = _resolve_prompt_cache_key(
                 prompt_cache_key, kind="resp", system_seed=instructions
             )
-            retention = _resolve_prompt_cache_retention(model_name)
-            if retention:
-                payload["prompt_cache_retention"] = retention
+            if allow_cache_retention:
+                retention = _resolve_prompt_cache_retention(model_name)
+                if retention:
+                    payload["prompt_cache_retention"] = retention
 
         completed_resp: dict | None = None
         streamed_chunks: list[str] = []
         notified_ci = False
+        round_t0 = time.perf_counter()
         try:
             sse_iter = _post_sse_events(
                 OPENAI_RESPONSES_URL, payload, headers, timeout=per_request
@@ -1747,11 +1847,14 @@ def iter_responses_chat_with_tools(
                     raise AiUnavailable(f"AI service error: {msg}")
         except AiUnavailable as exc:
             # If the selected model rejects code_interpreter or prompt_cache_retention with 400,
-            # cleanly retry once without code_interpreter so Ask Spark never stalls.
+            # cleanly retry once without them on the SAME model so Ask Spark never degrades.
             if (
-                use_code_interpreter
-                and not streamed_chunks
+                not streamed_chunks
                 and getattr(exc, "status_code", None) == 400
+                and (
+                    use_code_interpreter
+                    or (allow_cache_retention and "prompt_cache_retention" in payload)
+                )
             ):
                 yield from _stream_round(
                     model_name,
@@ -1760,6 +1863,7 @@ def iter_responses_chat_with_tools(
                     allow_tools=allow_tools,
                     is_initial_tool_round=is_initial_tool_round,
                     use_code_interpreter=False,
+                    allow_cache_retention=False,
                 )
                 return
             raise
@@ -1768,14 +1872,28 @@ def iter_responses_chat_with_tools(
             raise AiUnavailable("AI stream ended without a completed response.")
 
         # Capture any code_interpreter stdout logs so grounding checks can trust Python math.
+        ci_calls = 0
         for item in completed_resp.get("output") or []:
             if not isinstance(item, dict) or item.get("type") != "code_interpreter_call":
                 continue
+            ci_calls += 1
             for out_item in item.get("outputs") or []:
                 if isinstance(out_item, dict):
                     log_text = out_item.get("logs") or out_item.get("text")
                     if isinstance(log_text, str) and log_text.strip():
                         result.code_interpreter_outputs.append(log_text.strip()[:4000])
+        if ci_calls > 0:
+            result.code_interpreter_sessions += ci_calls
+            try:
+                from utils.ai_telemetry import record_ai_usage
+
+                record_ai_usage(
+                    kind="code_interpreter",
+                    model=model_name,
+                    cost_override_usd=0.03 * ci_calls,
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
         result.requests += 1
         details = _extract_usage_details(completed_resp)
@@ -1783,7 +1901,12 @@ def iter_responses_chat_with_tools(
         result.completion_tokens += details["completion_tokens"]
         result.cached_tokens += details["cached_tokens"]
         result.reasoning_tokens += details["reasoning_tokens"]
-        _log_usage("responses_stream", model_name, details)
+        _log_usage(
+            "responses_stream",
+            model_name,
+            details,
+            latency_ms=int((time.perf_counter() - round_t0) * 1000),
+        )
         output_text, fn_calls, _cites = _extract_responses_output(completed_resp)
         if not output_text and streamed_chunks:
             output_text = "".join(streamed_chunks).strip()
@@ -2255,14 +2378,16 @@ def generate_responses_json(
     """Unified ``/v1/responses`` structured JSON helper with ``store=False`` privacy
     default and 24h prompt cache retention."""
     headers = _auth_headers(bypass_cap=bypass_cap)
-    effective_effort = reasoning_effort or ("low" if small else None)
 
     def _ask(model_name: str) -> dict:
+        effort = _resolve_model_effort(
+            model_name, explicit_effort=reasoning_effort, small=small
+        )
         payload: dict = {
             "model": model_name,
             "instructions": system,
             "input": user,
-            "max_output_tokens": _completion_cap(max_tokens),
+            "max_output_tokens": _completion_cap(max_tokens, effort=effort),
             "text": {
                 "format": {
                     "type": "json_schema",
@@ -2272,8 +2397,8 @@ def generate_responses_json(
                 }
             },
         }
-        if effective_effort and _supports_reasoning_effort(model_name):
-            payload["reasoning"] = {"effort": effective_effort}
+        if effort and _supports_reasoning_effort(model_name):
+            payload["reasoning"] = {"effort": effort}
         _apply_cache_and_privacy(
             payload,
             model_name=model_name,
@@ -2349,14 +2474,15 @@ def generate_multi_vision_json(
                 "detail": clean_detail,
             }
         )
-    effective_effort = reasoning_effort or ("low" if small else None)
-
     def _ask(model_name: str) -> dict:
+        effort = _resolve_model_effort(
+            model_name, explicit_effort=reasoning_effort, small=small
+        )
         payload: dict = {
             "model": model_name,
             "instructions": system,
             "input": [{"role": "user", "content": content}],
-            "max_output_tokens": _completion_cap(max_tokens),
+            "max_output_tokens": _completion_cap(max_tokens, effort=effort),
             "text": {
                 "format": {
                     "type": "json_schema",
@@ -2366,8 +2492,8 @@ def generate_multi_vision_json(
                 }
             },
         }
-        if effective_effort and _supports_reasoning_effort(model_name):
-            payload["reasoning"] = {"effort": effective_effort}
+        if effort and _supports_reasoning_effort(model_name):
+            payload["reasoning"] = {"effort": effort}
         _apply_cache_and_privacy(
             payload,
             model_name=model_name,
@@ -2447,6 +2573,9 @@ def generate_document_json(
         }
 
     def _ask(model_name: str) -> dict:
+        effort = _resolve_model_effort(
+            model_name, explicit_effort=reasoning_effort, small=small
+        )
         payload: dict = {
             "model": model_name,
             "instructions": system,
@@ -2459,7 +2588,7 @@ def generate_document_json(
                     ],
                 }
             ],
-            "max_output_tokens": _completion_cap(max_tokens),
+            "max_output_tokens": _completion_cap(max_tokens, effort=effort),
             "text": {
                 "format": {
                     "type": "json_schema",
@@ -2469,8 +2598,8 @@ def generate_document_json(
                 }
             },
         }
-        if reasoning_effort and _supports_reasoning_effort(model_name):
-            payload["reasoning"] = {"effort": reasoning_effort}
+        if effort and _supports_reasoning_effort(model_name):
+            payload["reasoning"] = {"effort": effort}
         _apply_cache_and_privacy(
             payload,
             model_name=model_name,

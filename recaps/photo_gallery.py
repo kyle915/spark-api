@@ -72,6 +72,8 @@ def tenant_photo_gallery(
     picks_only: bool = False,
     first: int = 60,
     offset: int = 0,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
 ) -> dict:
     """One page of photos plus the filter choices that exist in the window.
 
@@ -112,6 +114,22 @@ def tenant_photo_gallery(
     qs = base
     if state and state.strip():
         qs = qs.filter(custom_recap__event__state__code__iexact=state.strip())
+    if states or chains:
+        from utils.graphql.territory import recap_chains_q, recap_states_q
+
+        st_q = recap_states_q(
+            states, recap_prefix="custom_recap__", event_prefix="custom_recap__event__"
+        )
+        if st_q is not None:
+            qs = qs.filter(st_q)
+        ch_q = recap_chains_q(
+            chains,
+            is_custom=True,
+            recap_prefix="custom_recap__",
+            event_prefix="custom_recap__event__",
+        )
+        if ch_q is not None:
+            qs = qs.filter(ch_q)
     if category and category.strip():
         qs = qs.filter(file_recap_category__name__iexact=category.strip())
     if store and store.strip():

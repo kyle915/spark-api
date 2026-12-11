@@ -30,6 +30,7 @@ from .services import DashboardQueriesService
 from .goals_service import build_goals_progress, get_goals, get_current_values_for_user
 from events import models as event_models
 from recaps.aggregates import client_counted_q, exclude_non_aggregate_recaps
+from recaps.models import ConsumerEngagements, CustomFieldValue
 from tenants import models as tenant_models
 
 
@@ -1940,50 +1941,71 @@ class DashboardQueries:
                   created_at__date__lte=end_date)
             )
 
+            # Aggregate scalar Recap columns separately from 1-to-N ConsumerEngagements
+            # so multi-row engagements never fan out products_sold or total_engagements.
             approved_market_data_recap = await sync_to_async(list)(
-                approved_recaps_queryset.select_related('retailer')
+                approved_recaps_queryset
                 .filter(retailer__isnull=False)
                 .values('retailer_id', 'retailer__name')
                 .annotate(
-                    consumers=Sum(
-                        'consumer_engagements__total_consumer', default=0),
                     purchases=Sum('products_sold', default=0),
                     demos=Sum('total_engagements', default=0),
-                    willing=Sum(
-                        'consumer_engagements__willing_to_purchase_consumers', default=0)
+                )
+            )
+            approved_market_eng_recap = await sync_to_async(list)(
+                ConsumerEngagements.objects.filter(
+                    recap__in=approved_recaps_queryset.filter(retailer__isnull=False)
+                )
+                .values('recap__retailer_id', 'recap__retailer__name')
+                .annotate(
+                    consumers=Sum('total_consumer', default=0),
+                    willing=Sum('willing_to_purchase_consumers', default=0),
                 )
             )
 
             approved_market_data_event = await sync_to_async(list)(
-                approved_recaps_queryset.select_related('event__request__retailer')
+                approved_recaps_queryset
                 .filter(
                     retailer__isnull=True,
                     event__request__retailer__isnull=False
                 )
                 .values('event__request__retailer_id', 'event__request__retailer__name')
                 .annotate(
-                    consumers=Sum(
-                        'consumer_engagements__total_consumer', default=0),
                     purchases=Sum('products_sold', default=0),
                     demos=Sum('total_engagements', default=0),
-                    willing=Sum(
-                        'consumer_engagements__willing_to_purchase_consumers', default=0)
+                )
+            )
+            approved_market_eng_event = await sync_to_async(list)(
+                ConsumerEngagements.objects.filter(
+                    recap__in=approved_recaps_queryset.filter(
+                        retailer__isnull=True,
+                        event__request__retailer__isnull=False,
+                    )
+                )
+                .values(
+                    'recap__event__request__retailer_id',
+                    'recap__event__request__retailer__name',
+                )
+                .annotate(
+                    consumers=Sum('total_consumer', default=0),
+                    willing=Sum('willing_to_purchase_consumers', default=0),
                 )
             )
 
+            # Never join 1-to-N CustomRecapProductSample onto CustomRecap when summing
+            # total_engagements (avoids 4-6x cartesian fan-out), and never conflate
+            # samples handed out with purchases (read actual sold units from KPI fields).
             custom_market_data_recap = await sync_to_async(list)(
-                approved_custom_recaps_queryset.select_related('retailer')
+                approved_custom_recaps_queryset
                 .filter(retailer__isnull=False)
                 .values('retailer_id', 'retailer__name')
                 .annotate(
                     demos=Sum('total_engagements', default=0),
-                    purchases=Sum(
-                        'custom_recap_product_sample__quantity', default=0)
                 )
             )
 
             custom_market_data_event = await sync_to_async(list)(
-                approved_custom_recaps_queryset.select_related('event__request__retailer')
+                approved_custom_recaps_queryset
                 .filter(
                     retailer__isnull=True,
                     event__request__retailer__isnull=False
@@ -1991,10 +2013,69 @@ class DashboardQueries:
                 .values('event__request__retailer_id', 'event__request__retailer__name')
                 .annotate(
                     demos=Sum('total_engagements', default=0),
-                    purchases=Sum(
-                        'custom_recap_product_sample__quantity', default=0)
                 )
             )
+
+            def _custom_market_sold_by_retailer() -> list[tuple[int, str, int]]:
+                from recaps.tenant_overview import (
+                    _sold_units_from_fields,
+                    kpi_field_map_for_templates,
+                )
+
+                recap_markets = list(
+                    approved_custom_recaps_queryset.filter(
+                        Q(retailer__isnull=False)
+                        | Q(event__request__retailer__isnull=False)
+                    ).values_list(
+                        'id',
+                        'tenant_id',
+                        'retailer_id',
+                        'retailer__name',
+                        'event__request__retailer_id',
+                        'event__request__retailer__name',
+                    )
+                )
+                if not recap_markets:
+                    return []
+                recap_ids = [r[0] for r in recap_markets]
+                market_by_recap = {}
+                tenant_ids = set()
+                for rid, tid, r_id, r_name, ev_r_id, ev_r_name in recap_markets:
+                    mid = r_id if r_id is not None else ev_r_id
+                    mname = r_name if r_id is not None else ev_r_name
+                    if mid is not None:
+                        market_by_recap[rid] = (mid, mname)
+                    if tid:
+                        tenant_ids.add(int(tid))
+                tagged_by_fid: dict[int, str] = {}
+                for tid in tenant_ids:
+                    tagged_by_fid.update(kpi_field_map_for_templates(tid))
+                if not tagged_by_fid:
+                    return []
+                per_recap_pairs: dict[int, list[tuple[str | None, str | None]]] = {}
+                for rid, fid, val in (
+                    CustomFieldValue.objects.filter(
+                        custom_recap_id__in=recap_ids,
+                        custom_field_id__in=list(tagged_by_fid),
+                    )
+                    .values_list('custom_recap_id', 'custom_field_id', 'value')
+                    .iterator()
+                ):
+                    per_recap_pairs.setdefault(rid, []).append(
+                        (tagged_by_fid.get(int(fid)), val)
+                    )
+                sold_by_market: dict[int, tuple[str, int]] = {}
+                for rid, pairs in per_recap_pairs.items():
+                    sold = _sold_units_from_fields(pairs)
+                    if sold and sold > 0 and rid in market_by_recap:
+                        mid, mname = market_by_recap[rid]
+                        prev_name, prev_qty = sold_by_market.get(mid, (mname, 0))
+                        sold_by_market[mid] = (prev_name or mname, prev_qty + int(sold))
+                return [(mid, nm, qty) for mid, (nm, qty) in sold_by_market.items()]
+
+            custom_market_sold = await sync_to_async(
+                _custom_market_sold_by_retailer, thread_sensitive=True
+            )()
 
             market_analysis_dict = {}
 
@@ -2024,9 +2105,14 @@ class DashboardQueries:
                 _accumulate_market(
                     item['retailer_id'],
                     item['retailer__name'],
-                    consumers=item['consumers'],
                     purchases=item['purchases'],
                     demos=item['demos'],
+                )
+            for item in approved_market_eng_recap:
+                _accumulate_market(
+                    item['recap__retailer_id'],
+                    item['recap__retailer__name'],
+                    consumers=item['consumers'],
                     willing=item['willing'],
                 )
 
@@ -2034,9 +2120,14 @@ class DashboardQueries:
                 _accumulate_market(
                     item['event__request__retailer_id'],
                     item['event__request__retailer__name'],
-                    consumers=item['consumers'],
                     purchases=item['purchases'],
                     demos=item['demos'],
+                )
+            for item in approved_market_eng_event:
+                _accumulate_market(
+                    item['recap__event__request__retailer_id'],
+                    item['recap__event__request__retailer__name'],
+                    consumers=item['consumers'],
                     willing=item['willing'],
                 )
 
@@ -2044,7 +2135,6 @@ class DashboardQueries:
                 _accumulate_market(
                     item['retailer_id'],
                     item['retailer__name'],
-                    purchases=item['purchases'],
                     demos=item['demos'],
                 )
 
@@ -2052,9 +2142,11 @@ class DashboardQueries:
                 _accumulate_market(
                     item['event__request__retailer_id'],
                     item['event__request__retailer__name'],
-                    purchases=item['purchases'],
                     demos=item['demos'],
                 )
+
+            for mid, mname, qty in custom_market_sold:
+                _accumulate_market(mid, mname, purchases=qty)
 
             market_analysis_points = []
             for market in market_analysis_dict.values():

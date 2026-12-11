@@ -243,24 +243,31 @@ def _visits_qs(
     return qs
 
 
-def _spent_for_visits(visits, *, today: date) -> tuple[Decimal, int]:
-    """Return (spent, incomplete_visit_count) for the given visit queryset.
+def _spent_for_visits(
+    visits, *, today: date, visit_ids: list[int] | None = None
+) -> tuple[Decimal, int]:
+    """Return (spent, incomplete_visit_count) for the given visit queryset or list.
 
     Incomplete future-visit estimates are left for ``_committed_amount`` so
     they are not double-counted in projected = spent + committed.
     """
-    visit_ids = list(visits.values_list("id", flat=True))
-    if not visit_ids:
+    visits_seq = visits if isinstance(visits, list) else list(visits)
+    resolved_ids = (
+        visit_ids
+        if visit_ids is not None
+        else [v.id for v in visits_seq]
+    )
+    if not resolved_ids:
         return ZERO, 0
 
-    lines = BrandCostLine.objects.filter(canonical_visit_id__in=visit_ids)
+    lines = BrandCostLine.objects.filter(canonical_visit_id__in=resolved_ids)
     by_visit: dict[int, list[BrandCostLine]] = {}
     for line in lines:
         by_visit.setdefault(line.canonical_visit_id, []).append(line)
 
     spent = ZERO
     incomplete = 0
-    for visit in visits:
+    for visit in visits_seq:
         v_lines = by_visit.get(visit.id, [])
         if v_lines:
             known = False
@@ -412,6 +419,7 @@ def compute_budget_pacing(
     today: date | None = None,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    include_ntb: bool = True,
 ) -> PacingSummary:
     today = today or timezone.localdate()
     month_start = (month or today).replace(day=1)
@@ -427,7 +435,9 @@ def compute_budget_pacing(
     visits = _visits_qs(access, start, end, states=states, chains=chains)
     visits_list = list(visits)
     visit_count = len(visits_list)
-    spent, incomplete = _spent_for_visits(visits, today=today)
+    spent, incomplete = _spent_for_visits(
+        visits_list, today=today, visit_ids=[v.id for v in visits_list]
+    )
     committed = _committed_amount(
         access, start, end, today, states=states, chains=chains
     )
@@ -435,15 +445,15 @@ def compute_budget_pacing(
     # estimates + open rebook budgets. No overlap between the two.
     projected = quantize_money(spent + committed)
 
-    ntb_by_ev, ntb_by_sk = (
-        _load_ntb_maps_for_window(access.tenant.id, start, end)
-        if visit_count > 0
-        else ({}, {})
-    )
-    ft_num, ft_den = _sum_ntb_for_visits(visits_list, ntb_by_ev, ntb_by_sk)
-    ntb_c, ntb_pct, cost_ntb = compute_ntb_economics(
-        ft_num=ft_num, ft_den=ft_den, spend=spent
-    )
+    if include_ntb and visit_count > 0:
+        ntb_by_ev, ntb_by_sk = _load_ntb_maps_for_window(access.tenant.id, start, end)
+        ft_num, ft_den = _sum_ntb_for_visits(visits_list, ntb_by_ev, ntb_by_sk)
+        ntb_c, ntb_pct, cost_ntb = compute_ntb_economics(
+            ft_num=ft_num, ft_den=ft_den, spend=spent
+        )
+    else:
+        ft_den = 0
+        ntb_c, ntb_pct, cost_ntb = 0, None, None
 
     targets = load_targets(access.tenant.id, month_start)
     target = workspace_target(targets)
@@ -526,7 +536,12 @@ def compute_monthly_pacing_trend(
     out: list[dict[str, Any]] = []
     for ms in month_starts:
         p = compute_budget_pacing(
-            access, month=ms, today=ref_today, states=states, chains=chains
+            access,
+            month=ms,
+            today=ref_today,
+            states=states,
+            chains=chains,
+            include_ntb=False,
         )
         out.append(
             {
@@ -567,9 +582,10 @@ def compute_roi_leaderboard(
     for line in lines:
         lines_by_visit.setdefault(line.canonical_visit_id, []).append(line)
 
-    # POS sales for the month window (matched rows only).
+    # POS sales for the month window (matched rows from active import versions only).
     sales_qs = RetailerSalesRow.objects.filter(
         tenant=access.tenant,
+        sales_import__is_active_version=True,
         match_status=RetailerSalesRow.MATCH_MATCHED,
         week_start__lte=end,
     ).filter(Q(week_end__gte=start) | Q(week_end__isnull=True, week_start__gte=start))
@@ -578,8 +594,11 @@ def compute_roi_leaderboard(
         store_keys = {v.store_key for v in visits if v.store_key}
         sales_qs = sales_qs.filter(store_key__in=store_keys)
 
+    sales_rows = list(
+        sales_qs.select_related("product") if group_by == "sku" else sales_qs
+    )
     sales_by_store: dict[str, dict[str, Any]] = {}
-    for row in sales_qs.select_related("product"):
+    for row in sales_rows:
         dollars = (
             quantize_money(row.sales_dollars)
             if row.sales_dollars is not None
@@ -700,10 +719,9 @@ def compute_roi_leaderboard(
             if sk:
                 visit_cost_by_store[sk] = visit_cost_by_store.get(sk, ZERO) + cost
 
-        # Re-query sales with product for SKU buckets (already in sales_by_sku
-        # but without store linkage for cost share). Rebuild with store.
+        # Reuse already-materialized sales rows (with product selected for SKU buckets).
         sales_by_sku_store: dict[str, dict[str, Any]] = {}
-        for row in sales_qs.select_related("product"):
+        for row in sales_rows:
             if not row.product_id:
                 continue
             key = f"product:{row.product_id}"

@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-from concurrent.futures import ThreadPoolExecutor
 
 from django.core.cache import cache
 
@@ -21,6 +20,32 @@ SYSTEM = (
     "facts given. Do not add numbers, guesses, accusations or advice. Do not "
     "say the worker did anything wrong; describe what the records show."
 )
+_BATCH_SYSTEM = (
+    "You rewrite each numbered payroll hours-check flag into ONE short plain-English "
+    "sentence (max 30 words) for an operations coordinator. Use ONLY the facts given "
+    "for that item. Do not add numbers, guesses, accusations, or advice. Do not say "
+    "the worker did anything wrong; describe what the records show. Return strict JSON "
+    "with one entry per input idx."
+)
+_BATCH_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["items"],
+    "properties": {
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["idx", "text"],
+                "properties": {
+                    "idx": {"type": "integer"},
+                    "text": {"type": "string"},
+                },
+            },
+        }
+    },
+}
 _CACHE_SECONDS = 30 * 24 * 3600
 MAX_FLAGS = 40
 
@@ -56,6 +81,45 @@ def _one(flag) -> str | None:
     return text
 
 
+def _batch_explain(flags_with_keys: list[tuple[object, str]]) -> dict[str, str]:
+    from utils.ai_text import AiUnavailable, generate_json
+
+    blocks = [
+        f"[{idx}]\n{_prompt(flag)}"
+        for idx, (flag, _key) in enumerate(flags_with_keys)
+    ]
+    try:
+        parsed = generate_json(
+            _BATCH_SYSTEM,
+            "\n\n".join(blocks),
+            schema=_BATCH_SCHEMA,
+            schema_name="hours_check_explanations",
+            max_tokens=min(2400, 90 * len(flags_with_keys) + 200),
+            small=True,
+            timeout=15.0,
+        )
+    except AiUnavailable:
+        return {}
+    except Exception:  # noqa: BLE001
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    out: dict[str, str] = {}
+    for entry in parsed.get("items") or []:
+        if not isinstance(entry, dict):
+            continue
+        idx = entry.get("idx")
+        if not isinstance(idx, int) or not (0 <= idx < len(flags_with_keys)):
+            continue
+        text = " ".join(str(entry.get("text") or "").split())[:300]
+        if not text:
+            continue
+        _flag, key = flags_with_keys[idx]
+        out[key] = text
+        cache.set(key, text, _CACHE_SECONDS)
+    return out
+
+
 def explain(flags: list) -> dict[int, str]:
     """{id(flag): sentence} for up to MAX_FLAGS flags (highest severity
     first, which is the order callers pass them in)."""
@@ -64,9 +128,32 @@ def explain(flags: list) -> dict[int, str]:
     if not (getattr(settings, "OPENAI_API_KEY", "") or "").strip():
         return {}
     todo = flags[:MAX_FLAGS]
+    if not todo:
+        return {}
+    flag_keys = [(flag, _cache_key(flag)) for flag in todo]
+    cached = cache.get_many([key for _, key in flag_keys]) or {}
     out: dict[int, str] = {}
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        for flag, text in zip(todo, pool.map(_one, todo)):
-            if text:
-                out[id(flag)] = text
+    uncached_by_key: dict[str, list[object]] = {}
+    unique_uncached: list[tuple[object, str]] = []
+    for flag, key in flag_keys:
+        hit = cached.get(key)
+        if isinstance(hit, str) and hit:
+            out[id(flag)] = hit
+            continue
+        if key not in uncached_by_key:
+            uncached_by_key[key] = []
+            unique_uncached.append((flag, key))
+        uncached_by_key[key].append(flag)
+
+    if len(unique_uncached) == 1:
+        flag, key = unique_uncached[0]
+        text = _one(flag)
+        if text:
+            for dup in uncached_by_key[key]:
+                out[id(dup)] = text
+    elif len(unique_uncached) > 1:
+        batched = _batch_explain(unique_uncached)
+        for key, text in batched.items():
+            for dup in uncached_by_key.get(key, []):
+                out[id(dup)] = text
     return out

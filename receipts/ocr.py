@@ -175,14 +175,21 @@ def _openai_ocr(
     """Try OpenAI structured vision OCR; return ``None`` to fall back to GCP Vision."""
     if not (getattr(settings, "OPENAI_API_KEY", "") or "").strip():
         return None
+    from recaps.pdf import downscale_image_bytes
     from utils.ai_text import AiUnavailable, generate_vision_json
 
+    detected_mime = _detect_image_mime(image_bytes, content_type)
+    is_heic = "heic" in detected_mime or "heif" in detected_mime
+    scaled_bytes = downscale_image_bytes(
+        image_bytes, max_dim=1800, quality=85, force_jpeg=is_heic
+    )
+    send_mime = "image/jpeg" if scaled_bytes is not image_bytes else detected_mime
     try:
         parsed = generate_vision_json(
             _OPENAI_OCR_SYSTEM,
             "Read this consumer receipt photo and return merchant, total, purchaseDate (YYYY-MM-DD), and rawText.",
-            image_bytes=image_bytes,
-            content_type=_detect_image_mime(image_bytes, content_type),
+            image_bytes=scaled_bytes,
+            content_type=send_mime,
             schema=_OPENAI_OCR_SCHEMA,
             max_tokens=900,
             detail="high",

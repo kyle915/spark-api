@@ -27,7 +27,7 @@ import re
 from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.core.cache import cache
-from django.db.models import Q
+from django.db.models import Q, Sum
 from graphql import GraphQLError
 import strawberry
 
@@ -959,7 +959,6 @@ def _ai_themes_for_sku(
             timeout=AI_CALL_TIMEOUT_SECONDS,
             models=(_small_model(),),
             reasoning_effort="low",
-            service_tier="flex",
         )
     except AiUnavailable:
         return None
@@ -2280,13 +2279,26 @@ def _compute_scorecard_uncached(
                             b_val = prev_meta[rk]["eng"] or sum(p_samples.get(rk, {}).values())
                         p_base[rk] = max(0, int(b_val or 0))
                 if prev_l_ids:
+                    prev_legacy_ce_by_rid: dict[int, int] = {}
+                    for ce_row in (
+                        ConsumerEngagements.objects.filter(recap_id__in=prev_l_ids)
+                        .values("recap_id")
+                        .annotate(tc=Sum("total_consumer"))
+                    ):
+                        prev_legacy_ce_by_rid[int(ce_row["recap_id"])] = int(
+                            ce_row["tc"] or 0
+                        )
                     for rid in prev_l_ids:
                         rk = f"L{rid}"
                         if prev_meta[rk]["lsold"] > 0:
                             p_sold_tot[rk] = prev_meta[rk]["lsold"]
                         p_base[rk] = max(
                             0,
-                            int(prev_meta[rk]["eng"] or sum(p_samples.get(rk, {}).values())),
+                            int(
+                                prev_legacy_ce_by_rid.get(rid, 0)
+                                or prev_meta[rk]["eng"]
+                                or sum(p_samples.get(rk, {}).values())
+                            ),
                         )
 
                 p_acc: dict[int, dict] = {
@@ -2448,9 +2460,14 @@ def _compute_scorecard_uncached(
         prior_samples = int(p_info["samples"]) if p_info else None
         prior_sold = int(p_info["sold"]) if p_info else None
         prior_conv = p_info["conv"] if p_info else None
-        units_delta_pct = (
+        raw_units_delta_pct = (
             round(((units_sold - prior_sold) / prior_sold) * 100.0, 1)
-            if prior_sold is not None and prior_sold > 0
+            if prior_sold is not None and prior_sold >= 5
+            else None
+        )
+        units_delta_pct = (
+            raw_units_delta_pct
+            if raw_units_delta_pct is not None and abs(raw_units_delta_pct) <= 500.0
             else None
         )
         conv_delta_pp = (

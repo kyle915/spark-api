@@ -617,7 +617,7 @@ def _dhash_distance(a: int | None, b: int | None) -> int:
 
 
 def downscale_image_bytes(
-    data: bytes, *, max_dim: int = 960, quality: int = 75
+    data: bytes, *, max_dim: int = 960, quality: int = 75, force_jpeg: bool = False
 ) -> bytes:
     """Shrink a photo for PDF embedding: cap the longest side to ``max_dim``
     and re-encode progressive JPEG.
@@ -628,7 +628,8 @@ def downscale_image_bytes(
     960px @ q75 progressive JPEG is print-sharp at 200% zoom while ~15-25× smaller.
 
     Best-effort: returns the ORIGINAL bytes on ANY failure (or if re-encoding
-    wouldn't shrink it), so a quirky image never drops out of the report.
+    wouldn't shrink it, unless ``force_jpeg=True`` e.g. for HEIC conversion),
+    so a quirky image never drops out of the report.
     """
     try:
         register_heif_opener()
@@ -654,6 +655,8 @@ def downscale_image_bytes(
                 progressive=True,
             )
             result = out.getvalue()
+            if force_jpeg:
+                return result or data
             return result if result and len(result) < len(data) else data
     except Exception:
         return data

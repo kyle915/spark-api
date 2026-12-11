@@ -990,7 +990,11 @@ def answer_spark_help_question(
             schema_name="spark_help_answer",
             max_tokens=900,
         )
+        if not isinstance(parsed, dict):
+            raise AiUnavailable("Empty help knowledge response.")
         answer_text = str(parsed.get("answer") or "").strip()
+        if not answer_text:
+            raise AiUnavailable("Empty help answer.")
         confidence = str(parsed.get("confidence") or confidence)
         gap_detected = bool(parsed.get("gap_detected")) or weak
         used_titles = [str(t) for t in (parsed.get("used_titles") or []) if str(t).strip()]

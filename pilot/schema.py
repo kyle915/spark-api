@@ -2405,6 +2405,8 @@ class PilotQueries:
         retailer_filter: str | None = None,
         market_filter: str | None = None,
         provider_uuid: str | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> WeeklyBuyerReportExport:
         def _run():
             access = _access_for_info(info)
@@ -2422,6 +2424,33 @@ class PilotQueries:
                 market_filter=market_filter,
                 provider_uuid=provider_uuid,
             )
+            from utils.graphql.territory import normalize_chains, normalize_states
+
+            norm_states = normalize_states(states)
+            norm_chains = normalize_chains(chains)
+            if norm_states or norm_chains:
+                state_set = {s.upper() for s in norm_states}
+                chain_needles = [c.casefold() for c in norm_chains]
+                filtered_rows = []
+                for row in rep.get("rows") or []:
+                    if state_set:
+                        m_text = str(row.get("market") or "").upper()
+                        s_text = str(row.get("store_label") or "").upper()
+                        if not any(
+                            f", {st}" in m_text
+                            or m_text.endswith(f" {st}")
+                            or m_text == st
+                            or f", {st}" in s_text
+                            or s_text.endswith(f" {st}")
+                            for st in state_set
+                        ):
+                            continue
+                    if chain_needles:
+                        hay = f"{row.get('retailer_banner') or ''} {row.get('store_label') or ''}".casefold()
+                        if not any(c in hay for c in chain_needles):
+                            continue
+                    filtered_rows.append(row)
+                rep = {**rep, "rows": filtered_rows}
             fmt = (format or "csv").strip().lower()
             if fmt == "xlsx":
                 return WeeklyBuyerReportExport(
