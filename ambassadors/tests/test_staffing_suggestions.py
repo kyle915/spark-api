@@ -104,7 +104,9 @@ class TestStaffingSuggestions(AmbassadorsGraphQLTestCase):
     # -- fixture helpers ----------------------------------------------------
 
     def _event(self, name, tenant, days_ahead: int = 7):
-        start = datetime.now(_tz.utc) + timedelta(days=days_ahead)
+        start = (datetime.now(_tz.utc) + timedelta(days=days_ahead)).replace(
+            hour=14, minute=0, second=0, microsecond=0
+        )
         return self.create_event(
             name=name,
             tenant=tenant,

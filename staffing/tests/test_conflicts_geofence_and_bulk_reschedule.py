@@ -874,7 +874,7 @@ def test_web_checkin_clock_returns_409_on_geofence_mismatch_and_allows_confirm_f
         ),
         patch("ambassadors.checkin_web.record_attendance") as mock_rec,
     ):
-        resp_409 = public_checkin_clock(req_block, "CODE1")
+        resp_409 = asyncio.run(public_checkin_clock(req_block, "CODE1"))
 
     assert resp_409.status_code == 409
     body_409 = json.loads(resp_409.content)
@@ -916,7 +916,7 @@ def test_web_checkin_clock_returns_409_on_geofence_mismatch_and_allows_confirm_f
         patch("ambassadors.checkin_web.record_location_ping"),
         patch("ambassadors.checkin_web.notify_checkin_landed_if_first"),
     ):
-        resp_200 = public_checkin_clock(req_ok, "CODE1")
+        resp_200 = asyncio.run(public_checkin_clock(req_ok, "CODE1"))
 
     assert resp_200.status_code == 200
     body_200 = json.loads(resp_200.content)
