@@ -332,7 +332,10 @@ class TestWave9AiTerritoryAndCaching(AmbassadorsGraphQLTestCase):
     def test_territory_summary_parity_pos_buyer_report_and_demo_costs(self):
         WorkspaceProfile.objects.update_or_create(
             tenant=self.tenant,
-            defaults={"plan_tier": WorkspaceProfile.PLAN_PRO},
+            defaults={
+                "mode": WorkspaceProfile.MODE_MANAGED,
+                "plan_tier": WorkspaceProfile.PLAN_MANAGED_SOW,
+            },
         )
         access = ResolvedWorkspaceAccess(
             user=self.system_user,
@@ -366,7 +369,6 @@ class TestWave9AiTerritoryAndCaching(AmbassadorsGraphQLTestCase):
             state_code="TX",
             visit_date=date(2026, 11, 4),
             status=CanonicalVisit.STATUS_COMPLETED,
-            source_type=CanonicalVisit.SOURCE_SPARK_RECAP,
             cached_supported_cost=Decimal("250.00"),
         )
         v_ca = CanonicalVisit.objects.create(
@@ -378,7 +380,6 @@ class TestWave9AiTerritoryAndCaching(AmbassadorsGraphQLTestCase):
             state_code="CA",
             visit_date=date(2026, 11, 5),
             status=CanonicalVisit.STATUS_COMPLETED,
-            source_type=CanonicalVisit.SOURCE_SPARK_RECAP,
             cached_supported_cost=Decimal("400.00"),
         )
         BrandCostLine.objects.create(
@@ -406,11 +407,13 @@ class TestWave9AiTerritoryAndCaching(AmbassadorsGraphQLTestCase):
             period_start=week_start,
             period_end=week_end,
             filename="pos.csv",
+            file_sha256="a" * 64,
             is_active_version=True,
         )
         RetailerSalesRow.objects.create(
             tenant=self.tenant,
             sales_import=imp,
+            row_number=1,
             store_key="heb-austin-1",
             raw_store_name="H-E-B Austin #1",
             raw_retailer="H-E-B",
@@ -424,6 +427,7 @@ class TestWave9AiTerritoryAndCaching(AmbassadorsGraphQLTestCase):
         RetailerSalesRow.objects.create(
             tenant=self.tenant,
             sales_import=imp,
+            row_number=2,
             store_key="erewhon-la-1",
             raw_store_name="Erewhon Venice",
             raw_retailer="Erewhon",
