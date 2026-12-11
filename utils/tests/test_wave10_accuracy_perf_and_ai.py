@@ -308,7 +308,7 @@ class TestWave10BackendIntegration(AmbassadorsGraphQLTestCase):
         sku_b = event_models.Product.objects.create(
             name="Blood Orange", tenant=self.tenant, product_type=ptype, created_by=self.system_user
         )
-        req_type = self.create_request_type(name="Case Drop")
+        req_type = self.create_request_type(name="Case Drop", tenant=self.tenant)
         req = event_models.Request.objects.create(
             name="H-E-B Mueller Case Drop",
             address="1801 E 51st St, Austin, TX 78723",
@@ -416,7 +416,7 @@ class TestWave10BackendIntegration(AmbassadorsGraphQLTestCase):
             updated_by=self.system_user,
         )
 
-        snippets, _meta = gather_consumer_feedback(self.tenant.id)
+        snippets = gather_consumer_feedback(self.tenant.id)
         joined = "\n".join(snippets)
         assert "Loved the crisp yuzu finish" in joined
         assert "INTERNAL DRAFT NOTE DO NOT EXPOSE" not in joined
