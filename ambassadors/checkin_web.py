@@ -1042,7 +1042,31 @@ def check_clock_in_geofence(
     """
     if coordinates is None or event is None:
         return None, None
-    from ambassadors.geofence import geofence_mismatch_miles
+    from ambassadors.geofence import event_venue_coords, geofence_mismatch_miles
+
+    if event_venue_coords(event) is None:
+        try:
+            from events.models import Event
+            from tenants.models import Tenant
+
+            if (
+                isinstance(event, Event)
+                and getattr(event, "pk", None)
+                and getattr(event, "tenant_id", None)
+                and (getattr(event, "address", "") or "").strip()
+                and not (getattr(event, "address", "") or "").startswith(
+                    "Product Seeding · BA "
+                )
+                and tenant_location_mode(getattr(event, "tenant", None))
+                != Tenant.CHECKIN_LOCATION_MARKET
+            ):
+                stamp_walkin_coordinates(event)
+        except Exception:  # noqa: BLE001 — best-effort lookup never blocks clock-in
+            logger.debug(
+                "checkin: venue coord backfill failed event=%s",
+                getattr(event, "pk", None),
+                exc_info=True,
+            )
 
     mismatch = geofence_mismatch_miles(coordinates, event)
     if mismatch is not None and not confirm_far:
@@ -3363,10 +3387,25 @@ def recent_checkin_locations(tenant, limit: int = 30, account_limit: int = 500) 
     When an event and a roster account share an address, the label becomes the
     trading name so typing that name finds the row.
     """
-    from events.models import Event, Retailer
+    from ambassadors.geofence import extract_coords
+    from events.models import Event, Request, Retailer
 
     if is_unbranded_photos_only_checkin(tenant):
         return []
+
+    req_coords_by_key: dict[str, tuple[float, float]] = {}
+    for req_row in (
+        Request.objects.filter(tenant=tenant, deleted_at__isnull=True)
+        .exclude(address="")
+        .order_by("-id")
+        .values("address", "coordinates")[: account_limit * 2]
+    ):
+        rkey = normalize_place(req_row.get("address"))
+        if not rkey or rkey in req_coords_by_key:
+            continue
+        coords = extract_coords(req_row.get("coordinates"))
+        if coords is not None:
+            req_coords_by_key[rkey] = coords
 
     seen: set = set()
     out: list = []
@@ -3374,14 +3413,19 @@ def recent_checkin_locations(tenant, limit: int = 30, account_limit: int = 500) 
         Event.objects.filter(tenant=tenant)
         .exclude(address="")
         .order_by("-id")
-        .values("name", "address")[: limit * 4]
+        .values("name", "address", "coordinates")[: limit * 4]
     )
     for row in rows:
         key = normalize_place(row.get("address"))
         if not key or key in seen:
             continue
         seen.add(key)
-        out.append({"name": row.get("name") or "", "address": row.get("address") or ""})
+        item: dict = {"name": row.get("name") or "", "address": row.get("address") or ""}
+        coords = extract_coords(row.get("coordinates")) or req_coords_by_key.get(key)
+        if coords is not None:
+            item["lat"] = coords[0]
+            item["lng"] = coords[1]
+        out.append(item)
         if len(out) >= limit:
             break
 
@@ -3402,10 +3446,20 @@ def recent_checkin_locations(tenant, limit: int = 30, account_limit: int = 500) 
             for item in out:
                 if normalize_place(item["address"]) == key:
                     item["name"] = _prefer_roster_name(item["name"], roster_name)
+                    if "lat" not in item:
+                        coords = req_coords_by_key.get(key)
+                        if coords is not None:
+                            item["lat"] = coords[0]
+                            item["lng"] = coords[1]
                     break
             continue
         seen.add(key)
-        out.append({"name": roster_name, "address": row["address"]})
+        item = {"name": roster_name, "address": row["address"]}
+        coords = req_coords_by_key.get(key)
+        if coords is not None:
+            item["lat"] = coords[0]
+            item["lng"] = coords[1]
+        out.append(item)
         added += 1
         if added >= account_limit:
             break
@@ -3952,6 +4006,7 @@ def store_name_match_allowed(typed_address: str | None, event_address: str | Non
 def find_or_create_walkin_event(
     *, tenant, store_name: str, address: str, on_date, actor, event_type=None,
     require_store: bool = False, require_shift_today: bool = False,
+    gps_coords: tuple[float, float] | None = None, gps_trusted: bool = False,
 ):
     """The event for (tenant, address, date, event type) — found, else created.
 
@@ -4110,6 +4165,12 @@ def find_or_create_walkin_event(
                     stamp_walkin_location(existing, store_name=store_name, actor=actor)
                 except Exception:  # noqa: BLE001
                     logger.warning("checkin: location stamp failed for event=%s", existing.id)
+                try:
+                    stamp_walkin_coordinates(
+                        existing, gps_coords=gps_coords, gps_trusted=gps_trusted
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.warning("checkin: coordinate stamp failed for event=%s", existing.id)
             return existing, False
 
         # Joining an existing event never asks for the store; opening a new
@@ -4151,6 +4212,12 @@ def find_or_create_walkin_event(
         stamp_walkin_location(event, store_name=store_name, actor=actor)
     except Exception:  # noqa: BLE001
         logger.warning("checkin: location stamp failed for event=%s", event.id)
+    try:
+        stamp_walkin_coordinates(
+            event, gps_coords=gps_coords, gps_trusted=gps_trusted
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning("checkin: coordinate stamp failed for event=%s", event.id)
 
     return event, True
 
@@ -4274,6 +4341,102 @@ def stamp_walkin_location(event, *, store_name: str, actor=None) -> dict:
             event.id, sorted(updates), found["retailer_source"], found["state_source"],
         )
     return {k: getattr(v, "name", None) or getattr(v, "code", "") for k, v in updates.items()}
+
+
+def resolve_known_venue_coordinates(
+    tenant, address: str, *, exclude_event_id: int | None = None
+) -> list[float] | None:
+    """Return ``[lat, lng]`` from a tenant Request or Event at ``address``, else None.
+
+    DB-only (zero external network calls) so identify and clock-in stay instant
+    on 1-bar store LTE while immediately giving newly created walk-in events
+    accurate venue pins for geofence verification.
+    """
+    from ambassadors.geofence import extract_coords
+    from events.models import Event, Request
+
+    addr = (address or "").strip()
+    if tenant is None or not addr or addr.startswith("Product Seeding · BA "):
+        return None
+    key = normalize_place(addr)
+    if not key:
+        return None
+
+    req_rows = list(
+        Request.objects.filter(tenant_id=tenant.id, deleted_at__isnull=True)
+        .exclude(address="")
+        .order_by("-id")
+        .values_list("address", "retailer_address", "coordinates")[:300]
+    )
+    ev_qs = Event.objects.filter(tenant_id=tenant.id).exclude(address="")
+    if exclude_event_id is not None:
+        ev_qs = ev_qs.exclude(pk=exclude_event_id)
+    ev_rows = list(ev_qs.order_by("-id").values_list("address", "coordinates")[:300])
+
+    candidates: list[tuple[str, tuple[float, float]]] = []
+    for r_addr, r_ret_addr, raw_coords in req_rows:
+        coords = extract_coords(raw_coords)
+        if coords is None:
+            continue
+        text = (r_addr or r_ret_addr or "").strip()
+        if text:
+            candidates.append((text, coords))
+    for e_addr, raw_coords in ev_rows:
+        coords = extract_coords(raw_coords)
+        if coords is None:
+            continue
+        text = (e_addr or "").strip()
+        if text:
+            candidates.append((text, coords))
+
+    for other_addr, coords in candidates:
+        if normalize_place(other_addr) == key:
+            return [coords[0], coords[1]]
+    for other_addr, coords in candidates:
+        if addresses_fuzzy_match(addr, other_addr):
+            return [coords[0], coords[1]]
+    return None
+
+
+def stamp_walkin_coordinates(
+    event,
+    *,
+    gps_coords: tuple[float, float] | None = None,
+    gps_trusted: bool = False,
+) -> list[float] | None:
+    """Fill a walk-in event's blank ``coordinates`` without overwriting valid ones.
+
+    Priority:
+      1. Live GPS coordinates when the BA used "Use my current location"
+         (``gps_trusted=True``), so the venue pin follows where they stood.
+      2. Known tenant ``Request``/``Event`` coordinates at the exact or fuzzy
+         address, so picking an existing store in another city triggers an
+         immediate geofence check at clock-in instead of waiting for cron.
+    """
+    from ambassadors.geofence import extract_coords
+    from events.models import Event
+
+    if event is None:
+        return None
+    existing = extract_coords(getattr(event, "coordinates", None))
+    if existing is not None:
+        return [existing[0], existing[1]]
+
+    chosen: list[float] | None = None
+    if gps_trusted and gps_coords is not None:
+        valid_gps = extract_coords(gps_coords)
+        if valid_gps is not None:
+            chosen = [valid_gps[0], valid_gps[1]]
+    if chosen is None:
+        chosen = resolve_known_venue_coordinates(
+            getattr(event, "tenant", None),
+            getattr(event, "address", "") or "",
+            exclude_event_id=getattr(event, "id", None),
+        )
+    if chosen is not None and getattr(event, "pk", None):
+        Event.objects.filter(pk=event.pk).update(coordinates=chosen)
+        event.coordinates = chosen
+    return chosen
 
 
 def build_tenant_context(

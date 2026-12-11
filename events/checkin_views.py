@@ -839,6 +839,8 @@ def public_checkin_identify(request: HttpRequest, code: str) -> HttpResponse:
         if existing is not None:
             event = existing
         else:
+            gps_coords = _gps_from(data)
+            gps_trusted = bool(data.get("gpsTrusted"))
             try:
                 event, _new = checkin_web.find_or_create_walkin_event(
                     tenant=target, store_name=store_name, address=address,
@@ -860,6 +862,8 @@ def public_checkin_identify(request: HttpRequest, code: str) -> HttpResponse:
                         and not checkin_web.is_past_shift_day(on_date)
                         and not checkin_web.shift_today_confirmed(data)
                     ),
+                    gps_coords=gps_coords,
+                    gps_trusted=gps_trusted,
                 )
             except checkin_web.ShiftDayNotConfirmed as exc:
                 return JsonResponse(
@@ -2587,6 +2591,8 @@ def public_checkin_where(request: HttpRequest, code: str) -> HttpResponse:
     if lat is None or lng is None:
         return _err("We didn't get a location from your phone.")
 
+    point = _gps_from(data)
+
     from utils.geocoding import photon_reverse
 
     try:
@@ -2594,7 +2600,47 @@ def public_checkin_where(request: HttpRequest, code: str) -> HttpResponse:
     except Exception:  # noqa: BLE001 — belt and braces; photon_reverse
         logger.exception("reverse geocode blew up lat=%s lng=%s", lat, lng)
         hit = None
-    if not hit:
+
+    if (
+        kind == "tenant"
+        and point is not None
+        and not checkin_web.is_timesheet_only(_target)
+        and not checkin_web.is_unbranded_photos_only_checkin(_target)
+    ):
+        try:
+            from ambassadors.store_change import known_store_near
+
+            near = known_store_near(
+                _target,
+                point=point,
+                address=(hit or {}).get("address") or "",
+            )
+        except Exception:  # noqa: BLE001 — never block GPS lookup
+            logger.exception("checkin where nearby store lookup failed code=%s", code)
+            near = None
+        if near:
+            hit = dict(
+                hit
+                or {
+                    "address": "",
+                    "city": "",
+                    "state": "",
+                    "postcode": "",
+                }
+            )
+            near_addr = (near.get("address") or "").strip()
+            if near.get("distanceM") is not None and near_addr:
+                cur_addr = (hit.get("address") or "").strip()
+                if not cur_addr or (
+                    not checkin_web._house_number(cur_addr)
+                    and checkin_web._house_number(near_addr)
+                ):
+                    hit["address"] = near_addr
+            near_name = (near.get("name") or "").strip()
+            if near_name:
+                hit["storeName"] = near_name
+
+    if not hit or not (hit.get("address") or "").strip():
         # Not an error the BA should be blocked by — they can type it.
         return JsonResponse({"address": None, "message": "Couldn't name that spot."})
     return JsonResponse(hit)
