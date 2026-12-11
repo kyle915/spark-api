@@ -848,6 +848,7 @@ class TestRecapDashboardQueries(DashboardGraphQLTestCase):
             )
             sec_sales, _ = recap_models.RecapSection.objects.get_or_create(
                 name="Sales",
+                tenant=self.tenant,
                 defaults={"created_by": system_user},
             )
             sold_field = recap_models.CustomField.objects.create(
