@@ -16057,6 +16057,7 @@ type WalkupShiftType {
   eventName: String!
   brandName: String!
   ambassadorName: String!
+  ambassadorUuid: String
   ambassadorEmail: String
   ambassadorPhone: String
   isNewAccount: Boolean!

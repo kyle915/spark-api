@@ -4657,7 +4657,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         cap = max(1, min(int(self.input.limit or 50), 100))
 
         def _select_candidates():
-            from recaps.review_triage import LABEL_CLEAN, recap_review_triage
+            from recaps.review_triage import LABEL_CLEAN, recap_review_triage_for_ids
 
             custom_pks = list(
                 models.CustomRecap.objects.filter(
@@ -4680,21 +4680,37 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             clean_custom: list[int] = []
             clean_legacy: list[int] = []
             skipped_n = 0
+            custom_triage = (
+                recap_review_triage_for_ids(
+                    custom_pks, is_custom=True, max_batch=100
+                )
+                if custom_pks
+                else {}
+            )
             for pk in custom_pks:
-                if recap_review_triage(pk, is_custom=True).get("label") == LABEL_CLEAN:
+                if (custom_triage.get(int(pk)) or {}).get("label") == LABEL_CLEAN:
                     clean_custom.append(pk)
                 else:
                     skipped_n += 1
+            legacy_triage = (
+                recap_review_triage_for_ids(
+                    legacy_pks, is_custom=False, max_batch=100
+                )
+                if legacy_pks
+                else {}
+            )
             for pk in legacy_pks:
-                if recap_review_triage(pk, is_custom=False).get("label") == LABEL_CLEAN:
+                if (legacy_triage.get(int(pk)) or {}).get("label") == LABEL_CLEAN:
                     clean_legacy.append(pk)
                 else:
                     skipped_n += 1
             return clean_custom, clean_legacy, skipped_n
 
-        clean_custom, clean_legacy, skipped_count = await sync_to_async(
-            _select_candidates, thread_sensitive=True
-        )()
+        from utils.db import run_offthread
+
+        clean_custom, clean_legacy, skipped_count = await run_offthread(
+            _select_candidates
+        )
 
         approved_count = 0
         errors: list[str] = []

@@ -67,12 +67,16 @@ CHECK_CODES = (
     "gps_distance",
     "clock_out_distance",
     "shift_overrun",
+    "clock_punches",
     "photo_buckets",
     "duplicate_photos",
     "spend_without_receipt",
     "out_of_template_skus",
     "sales_exceed_sampled",
 )
+
+# Internal ops checks that must never leak to brand/client callers.
+STAFF_ONLY_CODES = frozenset({"clock_punches"})
 
 
 def _check(code: str, label: str, status: str, detail: str = "") -> dict:
@@ -83,12 +87,21 @@ def _na(code: str, label: str) -> dict:
     return _check(code, label, "na")
 
 
+def _flag(code: str, label: str, detail: str = "") -> dict:
+    return _check(code, label, "flag", detail)
+
+
+def _pass(code: str, label: str, detail: str = "") -> dict:
+    return _check(code, label, "pass", detail)
+
+
 def _all_na() -> list[dict]:
     return [
         _na("engagements_rate", "Engagements vs shift hours"),
         _na("gps_distance", "Clock-in distance"),
         _na("clock_out_distance", "Clock-out distance"),
         _na("shift_overrun", "Time on the clock"),
+        _na("clock_punches", "Clock punches"),
         _na("photo_buckets", "Photo buckets"),
         _na("duplicate_photos", "Duplicate photos"),
         _na("spend_without_receipt", "Spend receipt"),
@@ -96,6 +109,13 @@ def _all_na() -> list[dict]:
         _na("out_of_template_skus", "Template SKU match"),
         _na("sales_exceed_sampled", "Sales vs sampled"),
     ]
+
+
+def _na_list(*, include_staff_only: bool = False) -> list[dict]:
+    rows = _all_na()
+    if include_staff_only:
+        return rows
+    return [c for c in rows if c["code"] not in STAFF_ONLY_CODES]
 
 
 def _valid_coords(raw) -> tuple[float, float] | None:
@@ -130,7 +150,8 @@ class _Facts:
         "samples", "files", "field_pairs", "account_spend", "submit_checks",
         "template_product_types", "sampled_choice_checks",
         "product_sample_rows", "products_sold", "consumers_reached",
-        "is_dry_or_seeding",
+        "is_dry_or_seeding", "has_booking", "is_third_party", "source_label",
+        "tenant_has_receipt_category", "receipt_readings", "quality_facts",
     )
 
     def __init__(self):
@@ -156,6 +177,14 @@ class _Facts:
         self.products_sold: int | None = None
         self.consumers_reached: int | None = None
         self.is_dry_or_seeding: bool = False
+        self.has_booking: bool = False
+        self.is_third_party: bool = False
+        self.source_label: str = ""
+        # Optional bulk-preloaded flags / readings (None means fall back to single query).
+        self.tenant_has_receipt_category: bool | None = None
+        self.receipt_readings: tuple[int, list[dict]] | None = None
+        # Precomputed recaps.recap_quality._RecapFacts so triage shares one bulk pass.
+        self.quality_facts = None
 
 
 def _file_rows(qs, blob_attr: str) -> list[tuple[str, str]]:
@@ -205,158 +234,716 @@ def _extract_template_product_types(tpl) -> list[str] | None:
     return cleaned or None
 
 
-def _gather(recap_id: int, is_custom: bool) -> _Facts:
-    from recaps.recap_quality import _gather_custom_facts, _gather_legacy_facts
+def _build_custom_quality_facts(
+    recap,
+    prefetched_files: list,
+    cfv_rows: list,
+    confirmed: dict,
+    sample_rows: list,
+):
+    """Build ``recaps.recap_quality._RecapFacts`` in memory (zero DB queries)."""
+    from recaps import metric_mapping
+    from recaps.recap_quality import (
+        _CUSTOM_FEEDBACK_NAME_RE,
+        _CUSTOM_KPI_NAME_RE,
+        _RecapFacts,
+        _count_image_files,
+        _is_blank,
+        _leading_int,
+    )
+    from recaps.types import _is_giveaway_name, _samples_given_from_fields
 
-    facts = _Facts()
+    qfacts = _RecapFacts()
+    qfacts.exists = True
+    qfacts.tenant_id = recap.tenant_id
+    qfacts.photo_count = _count_image_files(prefetched_files, "url")
+    qfacts.total_engagements = recap.total_engagements
+
+    pairs = [
+        (
+            metric_mapping.tag_name(
+                getattr(cfv.custom_field, "name", None),
+                cfv.custom_field_id,
+                confirmed,
+            ),
+            cfv.value,
+        )
+        for cfv in cfv_rows
+    ]
+
+    texts: list[str] = []
+    consumers_reached = 0
+    products_sold = 0
+    cans_sold = 0
+    packs_sold = 0
+    first_time_sum = 0
+    brand_aware_sum = 0
+    willing_sum = 0
+    not_willing_sum = 0
+    saw_audience_sub = False
+    saw_consumers = False
+    saw_sold = False
+    for name, value in pairs:
+        label = name or ""
+        if _CUSTOM_FEEDBACK_NAME_RE.search(label) and not _is_blank(value):
+            texts.append(value.strip())
+        low_all = label.lower()
+        sub_parsed = _leading_int(value)
+        if sub_parsed is not None and sub_parsed >= 0:
+            if "not" in low_all and "willing" in low_all and "purchase" in low_all:
+                not_willing_sum += sub_parsed
+                saw_audience_sub = True
+            elif "willing" in low_all and "purchase" in low_all:
+                willing_sum += sub_parsed
+                saw_audience_sub = True
+            elif "first time" in low_all or "first-time" in low_all:
+                first_time_sum += sub_parsed
+                saw_audience_sub = True
+            elif (
+                "knew about" in low_all
+                or "brand aware" in low_all
+                or "already aware" in low_all
+            ):
+                brand_aware_sum += sub_parsed
+                saw_audience_sub = True
+        decided = metric_mapping.confirmed_metric_of(name)
+        if decided is not None:
+            parsed = _leading_int(value)
+            if parsed is None:
+                continue
+            if decided == metric_mapping.CONSUMERS_SAMPLED:
+                consumers_reached += parsed
+                saw_consumers = True
+            elif decided == metric_mapping.UNITS_SOLD_SINGLE:
+                cans_sold += parsed
+                saw_sold = True
+            elif decided == metric_mapping.UNITS_SOLD_PACK:
+                packs_sold += parsed
+                saw_sold = True
+            continue
+        if not _CUSTOM_KPI_NAME_RE.search(label):
+            continue
+        parsed = _leading_int(value)
+        if parsed is None:
+            continue
+        low = label.lower()
+        if "consumers sampled" in low:
+            consumers_reached += parsed
+            saw_consumers = True
+            saw_sold = True if "sold" in low else saw_sold
+        if _is_giveaway_name(label):
+            continue
+        if re.search(r"\bcans?\b", low):
+            cans_sold += parsed
+            saw_sold = True
+        elif re.search(r"\bpacks?\b", low):
+            packs_sold += parsed
+            saw_sold = True
+
+    qfacts.feedback_texts = texts
+    qfacts.consumers_reached = consumers_reached if saw_consumers else None
+    if saw_audience_sub:
+        qfacts.max_audience_subcount = max(
+            first_time_sum, brand_aware_sum, willing_sum, not_willing_sum
+        )
+        qfacts.audience_pair_max = max(
+            first_time_sum + brand_aware_sum,
+            willing_sum + not_willing_sum,
+        )
+    if cans_sold or packs_sold:
+        products_sold = cans_sold + packs_sold
+        saw_sold = True
+    qfacts.products_sold = products_sold if saw_sold else None
+    qfacts.cans_sold = cans_sold if saw_sold else None
+    qfacts.packs_sold = packs_sold if saw_sold else None
+
+    samples_given = _samples_given_from_fields(pairs)
+    structured_samples = (
+        sum(int(row.quantity or 0) for row in sample_rows) if sample_rows else None
+    )
+    if samples_given is not None:
+        qfacts.samples_distributed = int(samples_given)
+    elif structured_samples:
+        qfacts.samples_distributed = int(structured_samples)
+    elif saw_consumers:
+        qfacts.samples_distributed = consumers_reached
+    else:
+        qfacts.samples_distributed = None
+
+    return qfacts
+
+
+def _build_legacy_quality_facts(
+    recap,
+    prefetched_files: list,
+    eng_agg: dict | None,
+    samples_total: int | None,
+):
+    """Build ``recaps.recap_quality._RecapFacts`` for a legacy Recap in memory."""
+    from recaps.recap_quality import _RecapFacts, _count_image_files, _is_blank
+
+    qfacts = _RecapFacts()
+    qfacts.exists = True
+    qfacts.tenant_id = getattr(recap.event, "tenant_id", None)
+    qfacts.photo_count = _count_image_files(prefetched_files, "file")
+
+    texts: list[str] = []
+    for cf in recap.consumer_feedback.all():
+        for value in (
+            cf.quotes,
+            cf.positive_stories,
+            cf.feedback,
+            cf.reasons_to_decline,
+        ):
+            if not _is_blank(value):
+                texts.append(value.strip())
+    for af in recap.account_feedback.all():
+        for value in (af.feedback, af.do_differently_feedback):
+            if not _is_blank(value):
+                texts.append(value.strip())
+    qfacts.feedback_texts = texts
+
+    qfacts.total_engagements = recap.total_engagements
+    qfacts.products_sold = recap.products_sold
+    qfacts.cans_sold = recap.total_cans_sold
+    qfacts.packs_sold = recap.total_packs_sold
+
+    if eng_agg:
+        qfacts.consumers_reached = eng_agg.get("total")
+        sub_vals = [
+            v
+            for v in (
+                eng_agg.get("first_time"),
+                eng_agg.get("brand_aware"),
+                eng_agg.get("willing"),
+                eng_agg.get("not_willing"),
+            )
+            if v is not None
+        ]
+        if sub_vals:
+            qfacts.max_audience_subcount = max(sub_vals)
+            ft_ba = (eng_agg.get("first_time") or 0) + (
+                eng_agg.get("brand_aware") or 0
+            )
+            w_nw = (eng_agg.get("willing") or 0) + (eng_agg.get("not_willing") or 0)
+            qfacts.audience_pair_max = max(ft_ba, w_nw)
+
+    qfacts.samples_distributed = samples_total
+    return qfacts
+
+
+def _resolve_bulk_sampled_options(
+    tenant_id: int | None,
+    stored_opts: list[str],
+    product_types: list[str] | None,
+    active_opts_by_tenant: dict[int, list[str]],
+    has_active_by_tenant: dict[int, bool],
+    archived_by_tenant: dict[int, list],
+) -> list[str]:
+    """In-memory equivalent of ``resolve_products_sampled_options`` over preloaded rows."""
+    if not tenant_id:
+        return stored_opts
+    live = active_opts_by_tenant.get(tenant_id, [])
+    if product_types:
+        wanted = {str(t).strip().lower() for t in product_types if str(t).strip()}
+        if wanted:
+            sep = " — "
+            live = [
+                lbl
+                for lbl in live
+                if (lbl.split(sep, 1)[0].strip().lower() if sep in lbl else "")
+                in wanted
+            ]
+    if live:
+        return live
+    archived_rows = archived_by_tenant.get(tenant_id, [])
+    if archived_rows:
+        if not has_active_by_tenant.get(tenant_id, False):
+            return []
+        from recaps.product_choice_fields import (
+            catalog_keys_for_products,
+            option_in_catalog,
+        )
+
+        archived_keys = catalog_keys_for_products(archived_rows)
+        return [o for o in stored_opts if not option_in_catalog(o, archived_keys)]
+    return stored_opts
+
+
+def _bulk_load_attendance_and_bookings(
+    recaps: list,
+    *,
+    include_attendance: bool = True,
+) -> tuple[dict[int, list], set[tuple[int, int]]]:
+    """Bulk-load Attendance (with source) and AmbassadorEvent booking pairs."""
+    att_by_recap: dict[int, list] = {}
+    if include_attendance:
+        event_ids = {r.event_id for r in recaps if r.event_id is not None}
+        att_by_event: dict[int, list] = {}
+        att_by_pair: dict[tuple[int, int], list] = {}
+        if event_ids:
+            try:
+                from ambassadors.models import Attendance
+
+                att_qs = (
+                    Attendance.objects.filter(event_id__in=event_ids)
+                    .select_related("source")
+                    .order_by("clock_time")
+                )
+                has_unassigned = any(
+                    r.event_id is not None and not r.ambassador_id for r in recaps
+                )
+                if not has_unassigned:
+                    amb_ids = {r.ambassador_id for r in recaps if r.ambassador_id}
+                    if amb_ids:
+                        att_qs = att_qs.filter(ambassador_id__in=amb_ids)
+                for row in att_qs:
+                    if row.event_id is not None:
+                        att_by_event.setdefault(row.event_id, []).append(row)
+                        if row.ambassador_id is not None:
+                            att_by_pair.setdefault(
+                                (row.event_id, row.ambassador_id), []
+                            ).append(row)
+            except Exception:
+                pass
+        for r in recaps:
+            if r.event_id is None:
+                att_by_recap[r.id] = []
+            elif r.ambassador_id:
+                att_by_recap[r.id] = att_by_pair.get((r.event_id, r.ambassador_id), [])
+            else:
+                att_by_recap[r.id] = att_by_event.get(r.event_id, [])
+
+    booked_pairs: set[tuple[int, int]] = set()
+    booked_event_ids = {
+        r.event_id for r in recaps if r.event_id is not None and r.ambassador_id
+    }
+    booked_amb_ids = {
+        r.ambassador_id for r in recaps if r.event_id is not None and r.ambassador_id
+    }
+    if booked_event_ids and booked_amb_ids:
+        try:
+            from ambassadors.models import AmbassadorEvent
+
+            booked_pairs = set(
+                AmbassadorEvent.objects.filter(
+                    event_id__in=booked_event_ids,
+                    ambassador_id__in=booked_amb_ids,
+                ).values_list("event_id", "ambassador_id")
+            )
+        except Exception:
+            booked_pairs = set()
+
+    return att_by_recap, booked_pairs
+
+
+def _gather_many(
+    recap_ids: list[int],
+    is_custom: bool,
+    *,
+    include_attendance: bool = True,
+) -> tuple[dict[int, _Facts], dict[int, list]]:
+    """Bulk-load review-check facts + attendance in constant O(1) (~7-9) queries."""
+    unique_ids: list[int] = []
+    seen_ids: set[int] = set()
+    for raw in recap_ids:
+        try:
+            rid = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if rid not in seen_ids:
+            seen_ids.add(rid)
+            unique_ids.append(rid)
+    if not unique_ids:
+        return {}, {}
+
+    from django.db.models import Prefetch, Sum
+
     if is_custom:
+        from recaps import metric_mapping
         from recaps.models import (
             CustomFieldValue,
             CustomRecap,
+            CustomRecapFile,
             CustomRecapProductSample,
+            FileRecapCategory,
+            ReceiptReading,
         )
-        from recaps.products_sampled import (
-            is_products_sampled_field,
-            resolve_products_sampled_options,
-        )
+        from recaps.products_sampled import is_products_sampled_field
+        from recaps.receipt_reader import RECEIPT_CATEGORY_RE
 
-        recap = (
-            CustomRecap.objects.filter(id=recap_id)
+        recaps = list(
+            CustomRecap.objects.filter(id__in=unique_ids)
             .select_related(
                 "event",
                 "tenant",
                 "custom_recap_template",
                 "event__event_type",
                 "event__tenant",
+                "ambassador",
             )
-            .prefetch_related("custom_recap_files")
-            .first()
+            .prefetch_related(
+                Prefetch(
+                    "custom_recap_files",
+                    queryset=CustomRecapFile.objects.select_related(
+                        "file_recap_category",
+                        "receipt_reading",
+                    ),
+                )
+            )
         )
-        if recap is None:
-            return facts
+        if not recaps:
+            return {}, {}
+
+        loaded_ids = [r.id for r in recaps]
+        cfv_by_recap: dict[int, list] = {rid: [] for rid in loaded_ids}
+        all_field_ids: set[int] = set()
+        for cfv in CustomFieldValue.objects.filter(
+            custom_recap_id__in=loaded_ids
+        ).select_related(
+            "custom_field",
+            "custom_field__custom_field_type",
+        ):
+            cfv_by_recap[cfv.custom_recap_id].append(cfv)
+            if cfv.custom_field_id is not None:
+                all_field_ids.add(cfv.custom_field_id)
+
+        samples_by_recap: dict[int, list] = {rid: [] for rid in loaded_ids}
+        for row in CustomRecapProductSample.objects.filter(
+            custom_recap_id__in=loaded_ids
+        ).select_related("product", "product__product_type"):
+            samples_by_recap[row.custom_recap_id].append(row)
+
+        confirmed = (
+            metric_mapping.confirmed_metrics(field_ids=all_field_ids)
+            if all_field_ids
+            else {}
+        )
+
+        # Determine which tenants need live Product catalog resolution.
+        tpl_types_by_recap: dict[int, list[str] | None] = {}
+        catalog_tenant_ids: set[int] = set()
+        for r in recaps:
+            tpl = getattr(r, "custom_recap_template", None)
+            tpl_ptypes = _extract_template_product_types(tpl)
+            tpl_types_by_recap[r.id] = tpl_ptypes
+            if r.tenant_id is None:
+                continue
+            for cfv in cfv_by_recap[r.id]:
+                cf = cfv.custom_field
+                fname = (getattr(cf, "name", "") or "").strip()
+                ftype = (
+                    getattr(getattr(cf, "custom_field_type", None), "name", "") or ""
+                ).strip()
+                if is_products_sampled_field(fname) and "select" in ftype.lower():
+                    stored_opts = [
+                        str(o).strip()
+                        for o in (getattr(cf, "options", None) or [])
+                        if str(o).strip()
+                    ]
+                    if tpl_ptypes or not stored_opts:
+                        catalog_tenant_ids.add(r.tenant_id)
+                        break
+
+        active_opts_by_tenant: dict[int, list[str]] = {}
+        has_active_by_tenant: dict[int, bool] = {}
+        archived_by_tenant: dict[int, list] = {}
+        if catalog_tenant_ids:
+            from events.event_confirmations import PRODUCT_CATEGORY_SEPARATOR
+            from events.models import Product
+
+            active_opts_by_tenant = {tid: [] for tid in catalog_tenant_ids}
+            active_seen: dict[int, set[str]] = {tid: set() for tid in catalog_tenant_ids}
+            has_active_by_tenant = {tid: False for tid in catalog_tenant_ids}
+            archived_by_tenant = {tid: [] for tid in catalog_tenant_ids}
+            for prod in (
+                Product.objects.filter(tenant_id__in=catalog_tenant_ids)
+                .select_related("product_type")
+                .order_by("product_type__name", "name")
+            ):
+                tid = prod.tenant_id
+                if prod.is_archived:
+                    archived_by_tenant[tid].append(prod)
+                    continue
+                has_active_by_tenant[tid] = True
+                pname = (prod.name or "").strip()
+                if not pname:
+                    continue
+                cat = (getattr(prod.product_type, "name", "") or "").strip()
+                lbl = f"{cat}{PRODUCT_CATEGORY_SEPARATOR}{pname}" if cat else pname
+                key = lbl.lower()
+                if key not in active_seen[tid]:
+                    active_seen[tid].add(key)
+                    active_opts_by_tenant[tid].append(lbl)
+
+        tenant_ids = {r.tenant_id for r in recaps if r.tenant_id is not None}
+        receipt_cat_tenants: set[int] = set()
+        if tenant_ids:
+            try:
+                receipt_cat_tenants = set(
+                    FileRecapCategory.objects.filter(
+                        tenant_id__in=tenant_ids,
+                        name__iregex=r"receipt|product spend|expense",
+                    ).values_list("tenant_id", flat=True)
+                )
+            except Exception:
+                receipt_cat_tenants = set()
+
+        att_by_recap, booked_pairs = _bulk_load_attendance_and_bookings(
+            recaps, include_attendance=include_attendance
+        )
+
+        facts_by_id: dict[int, _Facts] = {}
+        for recap in recaps:
+            facts = _Facts()
+            facts.exists = True
+            facts.event = recap.event
+            facts.tenant = recap.tenant
+            facts.ambassador_id = recap.ambassador_id
+            facts.submit_checks = getattr(recap, "submit_checks", None)
+            facts.is_third_party = bool(getattr(recap, "is_third_party", False))
+            facts.source_label = (getattr(recap, "source_label", "") or "").strip()
+            facts.has_booking = (
+                (recap.event_id, recap.ambassador_id) in booked_pairs
+                if (recap.event_id is not None and recap.ambassador_id)
+                else False
+            )
+            facts.tenant_has_receipt_category = (
+                recap.tenant_id in receipt_cat_tenants
+                if recap.tenant_id is not None
+                else False
+            )
+
+            prefetched_files = list(recap.custom_recap_files.all())
+            cfv_rows = cfv_by_recap[recap.id]
+            sample_rows = samples_by_recap[recap.id]
+
+            base = _build_custom_quality_facts(
+                recap, prefetched_files, cfv_rows, confirmed, sample_rows
+            )
+            facts.quality_facts = base
+            facts.engagements = base.total_engagements
+            facts.samples = base.samples_distributed
+            facts.products_sold = base.products_sold
+            facts.consumers_reached = base.consumers_reached
+            facts.files = _file_rows(prefetched_files, "url")
+
+            receipt_count = 0
+            receipt_readings: list[dict] = []
+            for f in prefetched_files:
+                cat = getattr(f, "file_recap_category", None)
+                cat_name = getattr(cat, "name", "") or ""
+                if cat_name and RECEIPT_CATEGORY_RE.search(cat_name):
+                    receipt_count += 1
+                    try:
+                        reading = f.receipt_reading
+                    except Exception:
+                        reading = None
+                    if reading is not None and reading.status not in (
+                        ReceiptReading.STATUS_PENDING,
+                        ReceiptReading.STATUS_FAILED,
+                    ):
+                        receipt_readings.append(
+                            {"status": reading.status, "total": reading.total}
+                        )
+            facts.receipt_readings = (receipt_count, receipt_readings)
+
+            tpl = getattr(recap, "custom_recap_template", None)
+            tpl_product_types = tpl_types_by_recap[recap.id]
+            facts.template_product_types = tpl_product_types
+
+            tpl_name_low = (getattr(tpl, "name", "") or "").lower()
+            ev_type_low = (
+                getattr(getattr(recap.event, "event_type", None), "name", "") or ""
+            ).lower()
+            is_dry_or_seeding = (
+                "seeding" in tpl_name_low
+                or "drop" in tpl_name_low
+                or "seeding" in ev_type_low
+                or "drop" in ev_type_low
+                or "dry demo" in tpl_name_low
+                or "dry demo" in ev_type_low
+            )
+
+            for cfv in cfv_rows:
+                cf = cfv.custom_field
+                fname = (getattr(cf, "name", "") or "").strip()
+                val = cfv.value or ""
+                ftype = (
+                    getattr(getattr(cf, "custom_field_type", None), "name", "") or ""
+                ).strip()
+                facts.field_pairs.append((fname, val, ftype))
+
+                if "dry demo" in fname.lower() and str(val).strip().lower() in (
+                    "yes",
+                    "true",
+                    "1",
+                ):
+                    is_dry_or_seeding = True
+
+                if is_products_sampled_field(fname) and "select" in ftype.lower():
+                    selected = _parse_choice_selection(val, ftype)
+                    stored_opts = [
+                        str(o).strip()
+                        for o in (getattr(cf, "options", None) or [])
+                        if str(o).strip()
+                    ]
+                    if tpl_product_types or not stored_opts:
+                        allowed_opts = _resolve_bulk_sampled_options(
+                            recap.tenant_id,
+                            stored_opts,
+                            tpl_product_types,
+                            active_opts_by_tenant,
+                            has_active_by_tenant,
+                            archived_by_tenant,
+                        )
+                    else:
+                        allowed_opts = stored_opts
+                    if allowed_opts:
+                        facts.sampled_choice_checks.append(
+                            (fname, selected, allowed_opts)
+                        )
+
+            facts.is_dry_or_seeding = is_dry_or_seeding
+            facts.product_sample_rows = [
+                (
+                    (getattr(row.product, "name", "") or "").strip(),
+                    (
+                        getattr(
+                            getattr(row.product, "product_type", None), "name", ""
+                        )
+                        or ""
+                    ).strip(),
+                    int(row.quantity or 0),
+                )
+                for row in sample_rows
+                if (row.quantity or 0) > 0
+            ]
+            facts_by_id[recap.id] = facts
+
+        return facts_by_id, att_by_recap
+
+    from recaps.models import (
+        ConsumerEngagements,
+        FileRecapCategory,
+        ProductSamples,
+        Recap,
+        RecapFile,
+    )
+
+    recaps = list(
+        Recap.objects.filter(id__in=unique_ids)
+        .select_related("event", "event__event_type", "event__tenant", "ambassador")
+        .prefetch_related(
+            Prefetch(
+                "recap_files",
+                queryset=RecapFile.objects.select_related("file_recap_category"),
+            ),
+            "consumer_feedback",
+            "account_feedback",
+        )
+    )
+    if not recaps:
+        return {}, {}
+
+    loaded_ids = [r.id for r in recaps]
+    eng_by_recap = {
+        row["recap_id"]: row
+        for row in ConsumerEngagements.objects.filter(recap_id__in=loaded_ids)
+        .values("recap_id")
+        .annotate(
+            total=Sum("total_consumer"),
+            first_time=Sum("first_time_consumers"),
+            brand_aware=Sum("brand_aware_consumers"),
+            willing=Sum("willing_to_purchase_consumers"),
+            not_willing=Sum("not_willing_consumers"),
+        )
+    }
+    samples_by_recap = {
+        row["recap_id"]: row["total"]
+        for row in ProductSamples.objects.filter(recap_id__in=loaded_ids)
+        .values("recap_id")
+        .annotate(total=Sum("quantity"))
+    }
+    tenant_ids = {
+        getattr(r.event, "tenant_id", None)
+        for r in recaps
+        if getattr(r.event, "tenant_id", None) is not None
+    }
+    receipt_cat_tenants: set[int] = set()
+    if tenant_ids:
+        try:
+            receipt_cat_tenants = set(
+                FileRecapCategory.objects.filter(
+                    tenant_id__in=tenant_ids,
+                    name__iregex=r"receipt|product spend|expense",
+                ).values_list("tenant_id", flat=True)
+            )
+        except Exception:
+            receipt_cat_tenants = set()
+
+    att_by_recap, booked_pairs = _bulk_load_attendance_and_bookings(
+        recaps, include_attendance=include_attendance
+    )
+
+    facts_by_id = {}
+    for recap in recaps:
+        facts = _Facts()
         facts.exists = True
         facts.event = recap.event
-        facts.tenant = recap.tenant
+        facts.tenant = getattr(recap.event, "tenant", None)
         facts.ambassador_id = recap.ambassador_id
-        facts.submit_checks = getattr(recap, "submit_checks", None)
-        base = _gather_custom_facts(recap)
+        facts.is_third_party = False
+        facts.source_label = ""
+        facts.has_booking = (
+            (recap.event_id, recap.ambassador_id) in booked_pairs
+            if (recap.event_id is not None and recap.ambassador_id)
+            else False
+        )
+        ev_tid = getattr(recap.event, "tenant_id", None)
+        facts.tenant_has_receipt_category = (
+            ev_tid in receipt_cat_tenants if ev_tid is not None else False
+        )
+
+        prefetched_files = list(recap.recap_files.all())
+        base = _build_legacy_quality_facts(
+            recap,
+            prefetched_files,
+            eng_by_recap.get(recap.id),
+            samples_by_recap.get(recap.id),
+        )
+        facts.quality_facts = base
         facts.engagements = base.total_engagements
         facts.samples = base.samples_distributed
         facts.products_sold = base.products_sold
         facts.consumers_reached = base.consumers_reached
-        facts.files = _file_rows(recap.custom_recap_files.all(), "url")
+        facts.files = _file_rows(prefetched_files, "file")
+        if recap.account_spend_amount is not None:
+            try:
+                facts.account_spend = float(recap.account_spend_amount)
+            except (TypeError, ValueError):
+                facts.account_spend = None
+        facts_by_id[recap.id] = facts
 
-        tpl = getattr(recap, "custom_recap_template", None)
-        tpl_product_types = _extract_template_product_types(tpl)
-        facts.template_product_types = tpl_product_types
+    return facts_by_id, att_by_recap
 
-        tpl_name_low = (getattr(tpl, "name", "") or "").lower()
-        ev_type_low = (
-            getattr(getattr(recap.event, "event_type", None), "name", "") or ""
-        ).lower()
-        is_dry_or_seeding = (
-            "seeding" in tpl_name_low
-            or "drop" in tpl_name_low
-            or "seeding" in ev_type_low
-            or "drop" in ev_type_low
-            or "dry demo" in tpl_name_low
-            or "dry demo" in ev_type_low
-        )
 
-        cfv_rows = list(
-            CustomFieldValue.objects.filter(custom_recap=recap).select_related(
-                "custom_field",
-                "custom_field__custom_field_type",
-            )
-        )
-        for cfv in cfv_rows:
-            cf = cfv.custom_field
-            fname = (getattr(cf, "name", "") or "").strip()
-            val = cfv.value or ""
-            ftype = (
-                getattr(getattr(cf, "custom_field_type", None), "name", "") or ""
-            ).strip()
-            facts.field_pairs.append((fname, val, ftype))
-
-            if "dry demo" in fname.lower() and str(val).strip().lower() in (
-                "yes",
-                "true",
-                "1",
-            ):
-                is_dry_or_seeding = True
-
-            if is_products_sampled_field(fname) and "select" in ftype.lower():
-                selected = _parse_choice_selection(val, ftype)
-                stored_opts = [
-                    str(o).strip()
-                    for o in (getattr(cf, "options", None) or [])
-                    if str(o).strip()
-                ]
-                if tpl_product_types or not stored_opts:
-                    allowed_opts = resolve_products_sampled_options(
-                        field_name=fname,
-                        tenant=recap.tenant,
-                        stored=stored_opts,
-                        product_types=tpl_product_types,
-                    )
-                else:
-                    allowed_opts = stored_opts
-                if allowed_opts:
-                    facts.sampled_choice_checks.append(
-                        (fname, selected, allowed_opts)
-                    )
-
-        facts.is_dry_or_seeding = is_dry_or_seeding
-        facts.product_sample_rows = [
-            (
-                (getattr(row.product, "name", "") or "").strip(),
-                (
-                    getattr(
-                        getattr(row.product, "product_type", None), "name", ""
-                    )
-                    or ""
-                ).strip(),
-                int(row.quantity or 0),
-            )
-            for row in CustomRecapProductSample.objects.filter(
-                custom_recap=recap, quantity__gt=0
-            ).select_related("product", "product__product_type")
-        ]
-        return facts
-
-    from recaps.models import Recap
-
-    recap = (
-        Recap.objects.filter(id=recap_id)
-        .select_related("event", "event__event_type", "event__tenant")
-        .prefetch_related("recap_files")
-        .first()
+def _gather(recap_id: int, is_custom: bool) -> _Facts:
+    facts_by_id, _ = _gather_many(
+        [recap_id], is_custom, include_attendance=False
     )
-    if recap is None:
-        return facts
-    facts.exists = True
-    facts.event = recap.event
-    facts.tenant = getattr(recap.event, "tenant", None)
-    facts.ambassador_id = recap.ambassador_id
-    base = _gather_legacy_facts(recap)
-    facts.engagements = base.total_engagements
-    facts.samples = base.samples_distributed
-    facts.products_sold = base.products_sold
-    facts.consumers_reached = base.consumers_reached
-    facts.files = _file_rows(recap.recap_files.all(), "file")
-    if recap.account_spend_amount is not None:
-        try:
-            facts.account_spend = float(recap.account_spend_amount)
-        except (TypeError, ValueError):
-            facts.account_spend = None
-    return facts
+    return facts_by_id.get(recap_id) or _Facts()
 
 
 def _attendance_rows(facts: _Facts) -> list:
     try:
         from ambassadors.models import Attendance
 
-        qs = Attendance.objects.filter(event=facts.event).order_by("clock_time")
+        qs = (
+            Attendance.objects.filter(event=facts.event)
+            .select_related("source")
+            .order_by("clock_time")
+        )
         if facts.ambassador_id:
             qs = qs.filter(ambassador_id=facts.ambassador_id)
         return list(qs)
@@ -513,6 +1100,73 @@ def _check_shift_overrun(facts: _Facts, attendance: list) -> dict:
     return _check("shift_overrun", "Time on the clock fits the shift", "pass", detail)
 
 
+def _check_clock_punches(facts: _Facts, attendance: list) -> dict:
+    """Flag booked/walk-up shifts filed with missing clock-in/out punches.
+
+    Staff-only check (``STAFF_ONLY_CODES``): brand clients never see internal
+    time-clock flags. Returns ``na`` for unbooked test fixtures, third-party
+    agency / team-link filings, recap-only check-ins, and timesheet-only brands.
+    """
+    label = "Clock punches"
+    if not facts.ambassador_id or facts.event is None:
+        return _na("clock_punches", label)
+    if facts.is_third_party or bool((facts.source_label or "").strip()):
+        return _na("clock_punches", label)
+    clock_meta = (
+        facts.submit_checks.get("clockAtSubmit")
+        if isinstance(facts.submit_checks, dict)
+        else None
+    )
+    if not isinstance(clock_meta, dict):
+        clock_meta = {}
+    if bool(clock_meta.get("recapOnly")):
+        return _na("clock_punches", label)
+    try:
+        from ambassadors.checkin_web import is_timesheet_only
+
+        if is_timesheet_only(facts.tenant):
+            return _na("clock_punches", label)
+    except Exception:
+        pass
+    reported_start = str(clock_meta.get("reportedStart") or "").strip()
+    reported_end = str(clock_meta.get("reportedEnd") or "").strip()
+    reported_note = str(clock_meta.get("note") or "").strip()
+    if not attendance and not facts.has_booking and not reported_start:
+        return _na("clock_punches", label)
+
+    ins = [
+        r.clock_time
+        for r in attendance
+        if _source_name(r) == "clock_in" and getattr(r, "clock_time", None)
+    ]
+    outs = [
+        r.clock_time
+        for r in attendance
+        if _source_name(r) == "clock_out" and getattr(r, "clock_time", None)
+    ]
+    if not ins:
+        detail = "No clock-in/out punches recorded (0h on timesheet)"
+        if reported_start or reported_end:
+            span = (
+                f"{reported_start}–{reported_end}"
+                if (reported_start and reported_end)
+                else (reported_start or reported_end)
+            )
+            detail += f" · BA reported {span}"
+            if reported_note:
+                detail += f" ({reported_note})"
+        elif reported_note:
+            detail += f" ({reported_note})"
+        return _flag("clock_punches", label, detail)
+    if not outs or max(outs) < max(ins):
+        return _flag(
+            "clock_punches",
+            label,
+            "Clocked in with no clock-out punch recorded yet",
+        )
+    return _pass("clock_punches", label, "Clock-in and clock-out recorded")
+
+
 def _bucket_specs(facts: _Facts) -> list[dict]:
     try:
         from ambassadors.checkin_web import photo_bucket_specs
@@ -640,16 +1294,19 @@ def _check_spend(facts: _Facts, buckets: list[dict]) -> dict:
     bucket_names = [str(e.get("name") or "") for e in buckets]
     asks = any(_RECEIPT_BUCKET_RE.search(n) for n in bucket_names)
     if not asks:
-        # Fall back to the tenant's filed categories: a Receipt / Product
-        # Spend category on the tenant means the template asks for one.
-        try:
-            from recaps.models import FileRecapCategory
+        if facts.tenant_has_receipt_category is not None:
+            asks = bool(facts.tenant_has_receipt_category)
+        else:
+            # Fall back to the tenant's filed categories: a Receipt / Product
+            # Spend category on the tenant means the template asks for one.
+            try:
+                from recaps.models import FileRecapCategory
 
-            asks = FileRecapCategory.objects.filter(
-                tenant=facts.tenant
-            ).filter(name__iregex=r"receipt|product spend|expense").exists()
-        except Exception:
-            asks = False
+                asks = FileRecapCategory.objects.filter(
+                    tenant=facts.tenant
+                ).filter(name__iregex=r"receipt|product spend|expense").exists()
+            except Exception:
+                asks = False
     if not asks:
         return _na("spend_without_receipt", label)
     has_receipt_photo = any(
@@ -675,29 +1332,35 @@ def _check_receipt_total(recap_id: int, is_custom: bool, facts: _Facts) -> dict:
     if not is_custom:
         return _na("receipt_total_mismatch", label)
     try:
-        from recaps.models import CustomRecapFile, ReceiptReading
-        from recaps.receipt_reader import (
-            RECEIPT_CATEGORY_RE,
-            compare_spend_to_receipts,
-        )
+        from recaps.receipt_reader import compare_spend_to_receipts
 
-        receipt_ids = list(
-            CustomRecapFile.objects.filter(
-                custom_recap_id=recap_id,
-                file_recap_category__name__iregex=RECEIPT_CATEGORY_RE.pattern,
-            ).values_list("id", flat=True)
-        )
-        # A photo still queued or whose read failed has not been read: leave
-        # it out so the comparison waits for it instead of judging early.
-        readings = list(
-            ReceiptReading.objects.filter(custom_recap_file_id__in=receipt_ids)
-            .exclude(
-                status__in=(ReceiptReading.STATUS_PENDING, ReceiptReading.STATUS_FAILED)
+        if facts.receipt_readings is not None:
+            receipt_count, readings = facts.receipt_readings
+        else:
+            from recaps.models import CustomRecapFile, ReceiptReading
+            from recaps.receipt_reader import RECEIPT_CATEGORY_RE
+
+            receipt_ids = list(
+                CustomRecapFile.objects.filter(
+                    custom_recap_id=recap_id,
+                    file_recap_category__name__iregex=RECEIPT_CATEGORY_RE.pattern,
+                ).values_list("id", flat=True)
             )
-            .values("status", "total")
-        )
+            # A photo still queued or whose read failed has not been read: leave
+            # it out so the comparison waits for it instead of judging early.
+            readings = list(
+                ReceiptReading.objects.filter(custom_recap_file_id__in=receipt_ids)
+                .exclude(
+                    status__in=(
+                        ReceiptReading.STATUS_PENDING,
+                        ReceiptReading.STATUS_FAILED,
+                    )
+                )
+                .values("status", "total")
+            )
+            receipt_count = len(receipt_ids)
         result = compare_spend_to_receipts(
-            _spend_total(facts), readings, len(receipt_ids)
+            _spend_total(facts), readings, receipt_count
         )
     except Exception:
         return _na("receipt_total_mismatch", label)
@@ -861,40 +1524,79 @@ def _submit_check_rows(facts: _Facts) -> list[dict]:
     return rows
 
 
+def _evaluate_checks(
+    recap_id: int,
+    is_custom: bool,
+    facts: _Facts,
+    attendance: list,
+    *,
+    include_staff_only: bool = False,
+) -> list[dict]:
+    """Evaluate all review checks in memory over preloaded facts + attendance."""
+    if not facts.exists:
+        return _na_list(include_staff_only=include_staff_only)
+    buckets = _bucket_specs(facts)
+    checks = [
+        _check_engagements_rate(facts, attendance),
+        _check_gps(facts, attendance),
+        _check_clock_out_gps(facts, attendance),
+        _check_shift_overrun(facts, attendance),
+        _check_clock_punches(facts, attendance),
+        _check_photo_buckets(facts, buckets),
+        _check_duplicates(facts),
+        _check_spend(facts, buckets),
+        _check_receipt_total(recap_id, is_custom, facts),
+        _check_out_of_template_skus(facts),
+        _check_sales_exceed_sampled(facts),
+    ]
+    if include_staff_only:
+        return checks + _submit_check_rows(facts)
+    return [c for c in checks if c["code"] not in STAFF_ONLY_CODES]
+
+
+def _extract_flagged(checks: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    for item in checks:
+        if not isinstance(item, dict):
+            continue
+        if item.get("status") != "flag":
+            continue
+        code, label = item.get("code"), item.get("label")
+        if isinstance(code, str) and code and isinstance(label, str) and label:
+            out.append({"code": code, "label": label})
+    return out
+
+
 def recap_review_checks(
     recap_id, is_custom: bool = False, *, include_staff_only: bool = False
 ) -> list[dict]:
     """The rule-based review checks for one recap. Never raises.
 
-    ``include_staff_only`` adds the ambassador's submit-time findings
-    (:func:`_submit_check_rows`). Those are Ignite staff only: callers pass
-    True only after a DB-backed admin check (``_is_admin_access``), never
-    for a brand user or an ambassador. Off by default so a new caller can't
-    leak them."""
+    ``include_staff_only`` adds internal staff-only checks (``STAFF_ONLY_CODES``)
+    and the ambassador's submit-time findings (:func:`_submit_check_rows`).
+    Those are Ignite staff only: callers pass True only after a DB-backed admin
+    check (``_is_admin_access``), never for a brand user or an ambassador. Off
+    by default so a new caller can't leak them."""
     try:
         rid = int(recap_id)
     except (TypeError, ValueError):
-        return _all_na()
+        return _na_list(include_staff_only=include_staff_only)
     try:
-        facts = _gather(rid, is_custom)
-        if not facts.exists:
-            return _all_na()
-        attendance = _attendance_rows(facts)
-        buckets = _bucket_specs(facts)
-        return [
-            _check_engagements_rate(facts, attendance),
-            _check_gps(facts, attendance),
-            _check_clock_out_gps(facts, attendance),
-            _check_shift_overrun(facts, attendance),
-            _check_photo_buckets(facts, buckets),
-            _check_duplicates(facts),
-            _check_spend(facts, buckets),
-            _check_receipt_total(rid, is_custom, facts),
-            _check_out_of_template_skus(facts),
-            _check_sales_exceed_sampled(facts),
-        ] + (_submit_check_rows(facts) if include_staff_only else [])
+        facts_by_id, att_by_id = _gather_many(
+            [rid], is_custom, include_attendance=True
+        )
+        facts = facts_by_id.get(rid)
+        if facts is None or not facts.exists:
+            return _na_list(include_staff_only=include_staff_only)
+        return _evaluate_checks(
+            rid,
+            is_custom,
+            facts,
+            att_by_id.get(rid, []),
+            include_staff_only=include_staff_only,
+        )
     except Exception:
-        return _all_na()
+        return _na_list(include_staff_only=include_staff_only)
 
 
 def flagged_review_checks(
@@ -906,18 +1608,11 @@ def flagged_review_checks(
     recaps return an empty list (same never-raise posture as the full
     check list).
     """
-    out: list[dict] = []
-    for item in recap_review_checks(
-        recap_id, is_custom=is_custom, include_staff_only=include_staff_only
-    ):
-        if not isinstance(item, dict):
-            continue
-        if item.get("status") != "flag":
-            continue
-        code, label = item.get("code"), item.get("label")
-        if isinstance(code, str) and code and isinstance(label, str) and label:
-            out.append({"code": code, "label": label})
-    return out
+    return _extract_flagged(
+        recap_review_checks(
+            recap_id, is_custom=is_custom, include_staff_only=include_staff_only
+        )
+    )
 
 
 # Cap for the batched GraphQL list helper — one Needs-review page is ~25.
@@ -929,18 +1624,53 @@ def flagged_review_checks_for_ids(
     is_custom: bool = False,
     *,
     include_staff_only: bool = False,
+    max_batch: int = MAX_REVIEW_FLAG_BATCH,
 ) -> dict[int, list[dict]]:
     """Map each id → flagged ``{code, label}`` summaries (empty when clean).
 
-    One GraphQL round-trip from the list UI; each id still runs the same
-    fixed rules as the detail pane. Cap at :data:`MAX_REVIEW_FLAG_BATCH`.
+    Bulk-loads all facts and attendance in constant O(1) queries via
+    :func:`_gather_many` and evaluates each recap's rules in memory.
+    Cap at ``max_batch`` (defaults to :data:`MAX_REVIEW_FLAG_BATCH`).
     """
-    out: dict[int, list[dict]] = {}
-    for rid in recap_ids[:MAX_REVIEW_FLAG_BATCH]:
+    try:
+        cap = max(0, int(max_batch))
+    except (TypeError, ValueError):
+        cap = MAX_REVIEW_FLAG_BATCH
+    unique_ids: list[int] = []
+    seen_ids: set[int] = set()
+    for raw in (recap_ids or [])[:cap]:
         try:
-            out[int(rid)] = flagged_review_checks(
-                int(rid), is_custom=is_custom, include_staff_only=include_staff_only
-            )
+            rid = int(raw)
         except (TypeError, ValueError):
             continue
+        if rid not in seen_ids:
+            seen_ids.add(rid)
+            unique_ids.append(rid)
+
+    out: dict[int, list[dict]] = {rid: [] for rid in unique_ids}
+    if not unique_ids:
+        return out
+
+    try:
+        facts_by_id, att_by_id = _gather_many(
+            unique_ids, is_custom, include_attendance=True
+        )
+    except Exception:
+        return out
+
+    for rid in unique_ids:
+        facts = facts_by_id.get(rid)
+        if facts is None or not facts.exists:
+            continue
+        try:
+            checks = _evaluate_checks(
+                rid,
+                is_custom,
+                facts,
+                att_by_id.get(rid, []),
+                include_staff_only=include_staff_only,
+            )
+            out[rid] = _extract_flagged(checks)
+        except Exception:
+            out[rid] = []
     return out

@@ -1820,23 +1820,57 @@ def known_store_name(tenant_id, address: str) -> str:
     address = (address or "").strip()
     if not tenant_id or not address:
         return ""
-    requests = Request.objects.filter(tenant_id=tenant_id, deleted_at__isnull=True).values_list(
-        "retailer_name", "name", "address"
+
+    def _find_name(rows) -> str:
+        for retailer_name, name, other_address in rows:
+            if not addresses_fuzzy_match(address, other_address):
+                continue
+            for candidate in (retailer_name.strip(), _store_display_name(name, other_address)):
+                if (
+                    candidate
+                    and normalize_place(candidate) != normalize_place(other_address)
+                    and not _looks_like_address(candidate)
+                ):
+                    return candidate
+        return ""
+
+    req_base = Request.objects.filter(
+        tenant_id=tenant_id, deleted_at__isnull=True
+    ).exclude(address="")
+    ev_base = Event.objects.filter(tenant_id=tenant_id).exclude(address="")
+
+    num = _street_number(address)
+    if num:
+        prefix = f"{num} "
+        hit = _find_name(
+            (r or "", n or "", a or "")
+            for r, n, a in req_base.filter(address__istartswith=prefix)
+            .order_by("-id")
+            .values_list("retailer_name", "name", "address")[:300]
+        )
+        if hit:
+            return hit
+        hit = _find_name(
+            ("", n or "", a or "")
+            for n, a in ev_base.filter(address__istartswith=prefix)
+            .order_by("-id")
+            .values_list("name", "address")[:300]
+        )
+        if hit:
+            return hit
+
+    hit = _find_name(
+        (r or "", n or "", a or "")
+        for r, n, a in req_base.order_by("-id").values_list(
+            "retailer_name", "name", "address"
+        )[:300]
     )
-    events = Event.objects.filter(tenant_id=tenant_id).values_list("name", "address")
-    rows = [(r or "", n or "", a or "") for r, n, a in requests]
-    rows += [("", n or "", a or "") for n, a in events]
-    for retailer_name, name, other_address in rows:
-        if not addresses_fuzzy_match(address, other_address):
-            continue
-        for candidate in (retailer_name.strip(), _store_display_name(name, other_address)):
-            if (
-                candidate
-                and normalize_place(candidate) != normalize_place(other_address)
-                and not _looks_like_address(candidate)
-            ):
-                return candidate
-    return ""
+    if hit:
+        return hit
+    return _find_name(
+        ("", n or "", a or "")
+        for n, a in ev_base.order_by("-id").values_list("name", "address")[:300]
+    )
 
 
 def known_store_number(tenant_id, address: str) -> str:
@@ -1846,16 +1880,34 @@ def known_store_number(tenant_id, address: str) -> str:
     address = (address or "").strip()
     if not tenant_id or not address:
         return ""
-    rows = (
+
+    base = (
         Request.objects.filter(tenant_id=tenant_id, deleted_at__isnull=True)
+        .exclude(address="")
         .exclude(store_number__isnull=True)
         .exclude(store_number="")
-        .values_list("address", "store_number")
     )
-    for req_address, number in rows:
-        if real_store_number(number) and addresses_fuzzy_match(address, req_address or ""):
-            return real_store_number(number)
-    return ""
+
+    def _find_number(rows) -> str:
+        for req_address, number in rows:
+            cleaned = real_store_number(number)
+            if cleaned and addresses_fuzzy_match(address, req_address or ""):
+                return cleaned
+        return ""
+
+    num = _street_number(address)
+    if num:
+        hit = _find_number(
+            base.filter(address__istartswith=f"{num} ")
+            .order_by("-id")
+            .values_list("address", "store_number")[:300]
+        )
+        if hit:
+            return hit
+
+    return _find_number(
+        base.order_by("-id").values_list("address", "store_number")[:300]
+    )
 
 
 def resolve_force_new_shift_label(
@@ -3392,9 +3444,45 @@ def _prefer_roster_name(current: str, roster_name: str) -> str:
     return roster
 
 
-def recent_checkin_locations(tenant, limit: int = 30, account_limit: int = 500) -> list:
+def _street_number(address: str | None) -> str:
+    """Leading house number for an address, including numbered streets like
+    ``13802 N. 40th Street`` where the street name begins with a digit."""
+    hit = _house_number(address)
+    if hit:
+        return hit
+    num, _dirs, place, _suf = _address_parse(address or "")
+    return num if (num and place) else ""
+
+
+def _format_account_list_address(row: dict) -> str:
+    """Format an AccountListEntry row into a single-line address without duplicating
+    city/state/zip when ``address`` already carries them."""
+    street = (row.get("address") or "").strip()
+    if not street:
+        return ""
+    city = (row.get("city") or "").strip()
+    state = (row.get("state") or "").strip()
+    zip_code = (row.get("zip") or "").strip()
+    if zip_code and zip_code in street:
+        return street
+    lower = street.lower()
+    parts = [street]
+    if city and city.lower() not in lower:
+        parts.append(city)
+    tail_parts = []
+    if state and not re.search(rf"\b{re.escape(state.lower())}\b", lower):
+        tail_parts.append(state)
+    if zip_code and zip_code not in street:
+        tail_parts.append(zip_code)
+    if tail_parts:
+        parts.append(" ".join(tail_parts))
+    return ", ".join(parts)
+
+
+def recent_checkin_locations(tenant, limit: int = 250, account_limit: int = 500) -> list:
     """Distinct recent store names + addresses for this tenant, newest first,
-    then the brand's Retailer accounts (preloaded store rosters) by name.
+    then the brand's Retailer accounts (preloaded store rosters) by name,
+    followed by additional AccountListEntry and Request doors not yet listed.
 
     Feeds the autocomplete on the store step. Its real job is data hygiene: a BA
     picking a known store re-uses its exact spelling, so the normalized key
@@ -3423,25 +3511,50 @@ def recent_checkin_locations(tenant, limit: int = 30, account_limit: int = 500) 
         .values("id", "name", "address", "coordinates")[: limit * 4]
     )
     row_addr_by_id = {r["id"]: r.get("address") or "" for r in rows}
-    event_mp_by_id: dict[int, tuple[float, float]] = {}
+    # event_id -> (coords_or_none, numbered_hash_matched_resolved_addr, resolved_name)
+    event_mp_by_id: dict[int, tuple[tuple[float, float] | None, str, str]] = {}
     if row_addr_by_id:
-        for ev_id, mp_lat, mp_lng, emp_hash in EventMapPoint.objects.filter(
+        for (
+            ev_id,
+            mp_lat,
+            mp_lng,
+            emp_hash,
+            emp_resolved_addr,
+            emp_resolved_name,
+        ) in EventMapPoint.objects.filter(
             event_id__in=list(row_addr_by_id),
             status=EventMapPoint.STATUS_OK,
-        ).values_list("event_id", "lat", "lng", "address_hash"):
+        ).values_list(
+            "event_id",
+            "lat",
+            "lng",
+            "address_hash",
+            "resolved_address",
+            "resolved_name",
+        ):
             ev_addr = row_addr_by_id.get(ev_id, "")
-            if is_lookup_worthy(ev_addr) and emp_hash != address_hash(ev_addr):
+            hash_ok = bool(emp_hash) and emp_hash == address_hash(ev_addr)
+            if is_lookup_worthy(ev_addr) and not hash_ok:
                 continue
             coords = extract_coords([mp_lat, mp_lng])
-            if coords is not None:
-                event_mp_by_id[ev_id] = coords
+            clean_resolved = (emp_resolved_addr or "").strip()
+            resolved_addr = (
+                clean_resolved
+                if (hash_ok and clean_resolved and _street_number(clean_resolved))
+                else ""
+            )
+            resolved_name = (emp_resolved_name or "").strip() if hash_ok else ""
+            if coords is not None or resolved_addr:
+                event_mp_by_id[ev_id] = (coords, resolved_addr, resolved_name)
 
     coords_by_key: dict[str, tuple[float, float]] = {}
     req_rows = list(
         Request.objects.filter(tenant=tenant, deleted_at__isnull=True)
         .exclude(address="")
         .order_by("-id")
-        .values("id", "address", "coordinates")[: account_limit * 2]
+        .values("id", "name", "retailer_name", "retailer__name", "address", "coordinates")[
+            : account_limit * 2
+        ]
     )
     req_addr_by_id: dict[int, str] = {}
     for req_row in req_rows:
@@ -3468,37 +3581,148 @@ def recent_checkin_locations(tenant, limit: int = 30, account_limit: int = 500) 
             if coords is not None:
                 coords_by_key[rkey] = coords
 
-    for ale_addr, ale_lat, ale_lng in (
-        AccountListEntry.objects.filter(
-            tenant=tenant,
-            position_status__in=(
-                AccountListEntry.POSITION_OK,
-                AccountListEntry.POSITION_PROVIDED,
-            ),
-        )
+    ale_rows = list(
+        AccountListEntry.objects.filter(tenant=tenant)
         .exclude(address="")
-        .order_by("-id")
-        .values_list("address", "lat", "lng")[: account_limit * 2]
-    ):
-        akey = normalize_place(ale_addr)
-        if not akey or akey in coords_by_key:
+        .order_by("name", "id")
+        .values(
+            "name",
+            "address",
+            "city",
+            "state",
+            "zip",
+            "lat",
+            "lng",
+            "position_status",
+        )[:1000]
+    )
+    ale_doors: list[tuple[str, str, tuple[float, float] | None]] = []
+    valid_ale_statuses = (
+        AccountListEntry.POSITION_OK,
+        AccountListEntry.POSITION_PROVIDED,
+    )
+    for ale_row in ale_rows:
+        raw_ale_addr = (ale_row.get("address") or "").strip()
+        ale_addr = _format_account_list_address(ale_row)
+        if not ale_addr:
             continue
-        coords = extract_coords([ale_lat, ale_lng])
-        if coords is not None:
-            coords_by_key[akey] = coords
+        ale_coords = (
+            extract_coords([ale_row.get("lat"), ale_row.get("lng")])
+            if ale_row.get("position_status") in valid_ale_statuses
+            else None
+        )
+        if ale_coords is not None:
+            akey = normalize_place(ale_addr)
+            if akey and akey not in coords_by_key:
+                coords_by_key[akey] = ale_coords
+            raw_akey = normalize_place(raw_ale_addr)
+            if raw_akey and raw_akey not in coords_by_key:
+                coords_by_key[raw_akey] = ale_coords
+        ale_doors.append(((ale_row.get("name") or "").strip(), ale_addr, ale_coords))
+
+    retailer_rows = list(
+        Retailer.objects.filter(tenant=tenant)
+        .exclude(address__isnull=True)
+        .exclude(address="")
+        .order_by("name", "id")
+        .values("name", "address")[: account_limit * 2]
+    )
+
+    # Secondary soft-key lookup from numbered Request, AccountListEntry, and
+    # Retailer doors so unnumbered street-only walk-in Event rows upgrade to
+    # the matching numbered door's address + coordinates.
+    soft_doors: dict[str, list[tuple[str, str, tuple[float, float] | None, str]]] = {}
+
+    def _register_soft_door(
+        addr: str, name: str, coords: tuple[float, float] | None
+    ) -> None:
+        addr = (addr or "").strip()
+        if not addr or not _street_number(addr):
+            return
+        _num, dirs, place, suffix = _address_parse(addr)
+        if not any(len(t) >= 4 for t in place):
+            return
+        soft = _soft_place_key(dirs, place)
+        if not soft:
+            return
+        bucket = soft_doors.setdefault(soft, [])
+        for idx, (d_addr, d_name, d_coords, d_suf) in enumerate(bucket):
+            if d_suf == suffix:
+                if d_coords is None and coords is not None:
+                    bucket[idx] = (d_addr, d_name, coords, d_suf)
+                return
+        bucket.append((addr, (name or "").strip(), coords, suffix))
+
+    for req_row in req_rows:
+        r_addr = (req_row.get("address") or "").strip()
+        r_name = (
+            req_row.get("retailer_name")
+            or req_row.get("retailer__name")
+            or req_row.get("name")
+            or ""
+        ).strip()
+        r_coords = extract_coords(req_row.get("coordinates")) or coords_by_key.get(
+            normalize_place(r_addr)
+        )
+        _register_soft_door(r_addr, r_name, r_coords)
+    for ale_name, ale_addr, ale_coords in ale_doors:
+        _register_soft_door(
+            ale_addr,
+            ale_name,
+            ale_coords or coords_by_key.get(normalize_place(ale_addr)),
+        )
+    for ret_row in retailer_rows:
+        ret_addr = (ret_row.get("address") or "").strip()
+        _register_soft_door(
+            ret_addr,
+            ret_row.get("name") or "",
+            coords_by_key.get(normalize_place(ret_addr)),
+        )
+
+    def _lookup_soft_door(
+        addr: str,
+    ) -> tuple[str, str, tuple[float, float] | None] | None:
+        _num, dirs, place, suffix = _address_parse(addr)
+        if not suffix or not any(len(t) >= 4 for t in place):
+            return None
+        soft = _soft_place_key(dirs, place)
+        if not soft:
+            return None
+        for d_addr, d_name, d_coords, d_suf in soft_doors.get(soft) or ():
+            if _suffixes_compatible(suffix, d_suf):
+                return d_addr, d_name, d_coords
+        return None
 
     seen: set = set()
     out: list = []
+    # (a) Recent Events newest-first
     for row in rows:
-        key = normalize_place(row.get("address"))
+        raw_addr = (row.get("address") or "").strip()
+        if not raw_addr or raw_addr.startswith("Product Seeding · BA "):
+            continue
+        ev_addr = raw_addr
+        emp_info = event_mp_by_id.get(row["id"])
+        ev_coords = extract_coords(row.get("coordinates")) or (
+            emp_info[0] if emp_info else None
+        )
+        if not _street_number(ev_addr):
+            soft_hit = _lookup_soft_door(ev_addr)
+            if soft_hit is not None:
+                ev_addr = soft_hit[0]
+                if ev_coords is None and soft_hit[2] is not None:
+                    ev_coords = soft_hit[2]
+            elif emp_info and emp_info[1]:
+                ev_addr = emp_info[1]
+
+        key = normalize_place(ev_addr)
         if not key or key in seen:
             continue
         seen.add(key)
-        item: dict = {"name": row.get("name") or "", "address": row.get("address") or ""}
+        item: dict = {"name": row.get("name") or "", "address": ev_addr}
         coords = (
-            extract_coords(row.get("coordinates"))
-            or event_mp_by_id.get(row["id"])
+            ev_coords
             or coords_by_key.get(key)
+            or coords_by_key.get(normalize_place(raw_addr))
         )
         if coords is not None:
             item["lat"] = coords[0]
@@ -3508,15 +3732,9 @@ def recent_checkin_locations(tenant, limit: int = 30, account_limit: int = 500) 
         if len(out) >= limit:
             break
 
-    accounts = (
-        Retailer.objects.filter(tenant=tenant)
-        .exclude(address__isnull=True)
-        .exclude(address="")
-        .order_by("name", "id")
-        .values("name", "address")[: account_limit * 2]
-    )
+    # (b) Retailer accounts ordered by ("name", "id")
     added = 0
-    for row in accounts:
+    for row in retailer_rows:
         key = normalize_place(row["address"])
         if not key:
             continue
@@ -3532,6 +3750,8 @@ def recent_checkin_locations(tenant, limit: int = 30, account_limit: int = 500) 
                             item["lng"] = coords[1]
                     break
             continue
+        if added >= account_limit:
+            continue
         seen.add(key)
         item = {"name": roster_name, "address": row["address"]}
         coords = coords_by_key.get(key)
@@ -3540,8 +3760,50 @@ def recent_checkin_locations(tenant, limit: int = 30, account_limit: int = 500) 
             item["lng"] = coords[1]
         out.append(item)
         added += 1
-        if added >= account_limit:
-            break
+
+    # (c) Additional AccountListEntry doors (ordered by name, id) and Request
+    # doors (newest-first) not yet in seen, up to account_limit.
+    if added < account_limit:
+        for ale_name, ale_addr, ale_coords in ale_doors:
+            key = normalize_place(ale_addr)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            item = {"name": ale_name, "address": ale_addr}
+            coords = ale_coords or coords_by_key.get(key)
+            if coords is not None:
+                item["lat"] = coords[0]
+                item["lng"] = coords[1]
+            out.append(item)
+            added += 1
+            if added >= account_limit:
+                break
+
+    if added < account_limit:
+        for req_row in req_rows:
+            r_addr = (req_row.get("address") or "").strip()
+            if not r_addr or r_addr.startswith("Product Seeding · BA "):
+                continue
+            key = normalize_place(r_addr)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            r_name = (
+                req_row.get("retailer_name")
+                or req_row.get("retailer__name")
+                or req_row.get("name")
+                or ""
+            ).strip()
+            item = {"name": r_name, "address": r_addr}
+            coords = extract_coords(req_row.get("coordinates")) or coords_by_key.get(key)
+            if coords is not None:
+                item["lat"] = coords[0]
+                item["lng"] = coords[1]
+            out.append(item)
+            added += 1
+            if added >= account_limit:
+                break
+
     return out
 
 
@@ -4741,6 +5003,65 @@ def notify_checkin_recap_submitted(recap) -> None:
         )
         if value
     )
+    clock_note = ""
+    amb_id = getattr(recap, "ambassador_id", None)
+    ev_id = getattr(recap, "event_id", None)
+    if (
+        amb_id
+        and ev_id
+        and not getattr(recap, "is_third_party", False)
+        and not (getattr(recap, "source_label", "") or "").strip()
+    ):
+        try:
+            from ambassadors.models import AmbassadorEvent
+
+            if AmbassadorEvent.objects.filter(
+                ambassador_id=amb_id, event_id=ev_id
+            ).exists():
+                clock = clock_state(ambassador_id=amb_id, event_id=ev_id)
+                submit_checks = getattr(recap, "submit_checks", None)
+                clock_meta = (
+                    submit_checks.get("clockAtSubmit")
+                    if isinstance(submit_checks, dict)
+                    else None
+                )
+                state = clock.get("state")
+                if state == "not_started":
+                    reported = ""
+                    if isinstance(clock_meta, dict):
+                        r_start = (clock_meta.get("reportedStart") or "").strip()
+                        r_end = (clock_meta.get("reportedEnd") or "").strip()
+                        r_note = (clock_meta.get("note") or "").strip()
+                        if r_start and r_end:
+                            reported = f" (BA reported {r_start}–{r_end}"
+                            if r_note:
+                                reported += f": {r_note}"
+                            reported += ")"
+                        elif r_start or r_end:
+                            reported = f" (BA reported {r_start or r_end}"
+                            if r_note:
+                                reported += f": {r_note}"
+                            reported += ")"
+                        elif r_note:
+                            reported = f" (BA note: {r_note})"
+                    clock_note = (
+                        "<p style='color:#92400e;margin-top:8px;font-weight:600'>"
+                        f"Note: No clock-in punch was recorded for this shift{escape(reported)}."
+                        "</p>"
+                    )
+                elif state == "clocked_in":
+                    clock_note = (
+                        "<p style='color:#92400e;margin-top:8px;font-weight:600'>"
+                        "Note: Ambassador is still clocked in (no clock-out punch yet)."
+                        "</p>"
+                    )
+        except Exception:  # noqa: BLE001 — best-effort clock note
+            logger.exception(
+                "notify_checkin_recap_submitted clock check failed event=%s amb=%s",
+                ev_id,
+                amb_id,
+            )
+
     html = (
         "<div style='font-family:system-ui,sans-serif;color:#14181a'>"
         f"<p style='font-size:15px;margin:0'><strong>{escape(who)}</strong> just "
@@ -4748,6 +5069,7 @@ def notify_checkin_recap_submitted(recap) -> None:
         f"style='color:#14181a'><strong>{escape(where)}</strong></a>.</p>"
         f"{rows}"
         "<p style='color:#555;margin-top:12px'>Approving it logs their hours.</p>"
+        f"{clock_note}"
         f"{link}</div>"
     )
 

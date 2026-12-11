@@ -22,7 +22,6 @@ from ambassadors import checkin_web
 from ambassadors.models import AmbassadorEvent, Attendance, CheckinStoreChange
 from ambassadors.store_change import far_message, haversine_km, parse_point
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
-from events.checkin_tokens import make_checkin_session_token
 from events.models import Event, Retailer, State
 
 OLD_ADDR = "9703 Barker Cypress Rd, Cypress, TX 77433"
@@ -373,11 +372,14 @@ class TestCheckinChangeStore(AmbassadorsGraphQLTestCase):
 
     # -- refused -------------------------------------------------------------
 
-    def test_refused_before_clock_in(self):
+    def test_allowed_before_clock_in(self):
         token, event, _amb = self._identify()
         res = self._move(token, storeName="Fresh Corner Market")
-        assert res.status_code == 409
-        assert res.json()["error"] == "not_clocked_in"
+        assert res.status_code == 200, res.content
+        body = res.json()
+        assert body["session"]["clock"]["state"] == "not_started"
+        event.refresh_from_db()
+        assert event.address == NEW_ADDR
 
     def test_refused_after_the_recap_is_filed(self):
         from recaps.models import CustomRecap

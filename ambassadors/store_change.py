@@ -168,7 +168,7 @@ def store_change_refusal(*, event, ambassador) -> tuple[str, str] | None:
         return "shared_event", ASK_LEAD_MESSAGE
 
     state = checkin_web.clock_state(ambassador_id=ambassador.id, event_id=event.id)
-    if state.get("state") not in ("clocked_in", "clocked_out"):
+    if state.get("state") not in ("not_started", "clocked_in", "clocked_out"):
         return "not_clocked_in", NOT_CLOCKED_IN_MESSAGE
     return None
 

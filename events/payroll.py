@@ -538,7 +538,7 @@ def _shift_rows_for_bookings(bookings, *, with_ambassador: bool = False) -> list
             on_the_clock=on_clock,
             scheduled_hours=sched,
             hours=wh,
-            estimated=bool(est) and wh is not None,
+            estimated=bool(est),
             rate=rate,
             pay=(
                 round(pay_for(wh, rate), 2)
@@ -674,8 +674,8 @@ class PayrollQueries:
                     a["shifts"] += 1
                     if wh is not None:
                         a["hours"] += wh
-                        if est:
-                            a["estimated_shifts"] += 1
+                    if est:
+                        a["estimated_shifts"] += 1
                     if rate is not None and wh is not None:
                         a["pay"] += wh * rate
                         a["any_pay"] = True

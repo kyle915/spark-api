@@ -1390,9 +1390,13 @@ class CheckinFieldIssue(models.Model):
         # an attempt that never lands still leaves a trace (detail carries
         # "clock in <tapped-at>"). Left out of the issue summary.
         "punch_tapped",
+        # Not a failure: the ambassador self-reported hours or flagged a wrong
+        # store for ops follow-up.
+        "hours_reported",
+        "wrong_store_flagged",
     )
     # Kinds that record activity, not a problem.
-    NON_ISSUE_KINDS = ("punch_tapped",)
+    NON_ISSUE_KINDS = ("punch_tapped", "hours_reported", "wrong_store_flagged")
 
     id = models.BigAutoField(primary_key=True)
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)

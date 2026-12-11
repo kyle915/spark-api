@@ -12,15 +12,21 @@ from datetime import datetime
 from typing import Any
 
 import strawberry
-from asgiref.sync import sync_to_async
 from django.db.models import Count, Min
 from django.utils import timezone
 
 from recaps.models import CustomRecap, Recap
 from recaps.recap_review_checks import MAX_REVIEW_FLAG_BATCH
-from recaps.review_triage import LABEL_CLEAN, recap_review_triage
+from recaps.review_triage import (
+    LABEL_CLEAN,
+    recap_review_triage,
+    recap_review_triage_for_ids,
+)
 from tenants.models import Tenant
+from utils.db import run_offthread
 from utils.graphql.permissions import IsSparkAdminAccess
+
+_DEFAULT_TRIAGE = recap_review_triage
 
 DEFAULT_PER_TENANT_LIMIT = 50
 MAX_PER_TENANT_LIMIT = MAX_REVIEW_FLAG_BATCH
@@ -124,6 +130,7 @@ def build_ops_clean_recap_queue(
         ),
     )[:tenant_cap]
 
+    use_single_triage = recap_review_triage is not _DEFAULT_TRIAGE
     groups: list[OpsCleanRecapTenantGroupType] = []
     for tid in ordered_tids:
         custom_rows = list(
@@ -132,6 +139,20 @@ def build_ops_clean_recap_queue(
         legacy_rows = list(
             pending_legacy_recaps_for_tenant_qs(tid).values_list("id", "uuid")[:per_cap]
         )
+        custom_triage_by_id: dict[int, dict] = {}
+        legacy_triage_by_id: dict[int, dict] = {}
+        if not use_single_triage:
+            if custom_rows:
+                custom_pks = [int(pk) for pk, _ in custom_rows]
+                custom_triage_by_id = recap_review_triage_for_ids(
+                    custom_pks, is_custom=True, max_batch=len(custom_pks)
+                )
+            if legacy_rows:
+                legacy_pks = [int(pk) for pk, _ in legacy_rows]
+                legacy_triage_by_id = recap_review_triage_for_ids(
+                    legacy_pks, is_custom=False, max_batch=len(legacy_pks)
+                )
+
         clean_count = 0
         needs_eyes_count = 0
         clean_uuids: list[str] = []
@@ -141,7 +162,13 @@ def build_ops_clean_recap_queue(
             u_str = str(u)
             if len(fallback_uuids) < SAMPLE_UUID_LIMIT:
                 fallback_uuids.append(u_str)
-            triage = recap_review_triage(int(pk), is_custom=True)
+            triage = (
+                recap_review_triage(int(pk), is_custom=True)
+                if use_single_triage
+                else custom_triage_by_id.get(
+                    int(pk), {"label": LABEL_CLEAN, "reasons": []}
+                )
+            )
             if triage.get("label") == LABEL_CLEAN:
                 clean_count += 1
                 if len(clean_uuids) < SAMPLE_UUID_LIMIT:
@@ -153,7 +180,13 @@ def build_ops_clean_recap_queue(
             u_str = str(u)
             if len(fallback_uuids) < SAMPLE_UUID_LIMIT:
                 fallback_uuids.append(u_str)
-            triage = recap_review_triage(int(pk), is_custom=False)
+            triage = (
+                recap_review_triage(int(pk), is_custom=False)
+                if use_single_triage
+                else legacy_triage_by_id.get(
+                    int(pk), {"label": LABEL_CLEAN, "reasons": []}
+                )
+            )
             if triage.get("label") == LABEL_CLEAN:
                 clean_count += 1
                 if len(clean_uuids) < SAMPLE_UUID_LIMIT:
@@ -201,9 +234,8 @@ class OpsCleanQueueQueries:
         max_tenants: int = DEFAULT_MAX_TENANTS,
     ) -> list[OpsCleanRecapTenantGroupType]:
         """Staff-only cross-brand clean recap triage queue (read-only; preserves human approval gate)."""
-        return await sync_to_async(
-            build_ops_clean_recap_queue, thread_sensitive=True
-        )(
+        return await run_offthread(
+            build_ops_clean_recap_queue,
             per_tenant_limit=per_tenant_limit,
             max_tenants=max_tenants,
         )

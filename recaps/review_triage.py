@@ -20,11 +20,23 @@ label or filter.
 
 from __future__ import annotations
 
-from recaps.recap_quality import deterministic_quality_flags
+from recaps.recap_quality import (
+    _finalize,
+    _run_deterministic,
+    deterministic_quality_flags,
+)
 from recaps.recap_review_checks import (
     MAX_REVIEW_FLAG_BATCH,
+    _evaluate_checks,
+    _extract_flagged,
+    _gather_many,
     flagged_review_checks,
+    flagged_review_checks_for_ids,
 )
+
+_DEFAULT_FLAGGED_SINGLE = flagged_review_checks
+_DEFAULT_FLAGGED_BATCH = flagged_review_checks_for_ids
+_DEFAULT_QUALITY_FLAGS = deterministic_quality_flags
 
 LABEL_CLEAN = "clean"
 LABEL_NEEDS_EYES = "needs_eyes"
@@ -66,9 +78,9 @@ def _review_reasons(recap_id: int, is_custom: bool) -> list[dict]:
     return out
 
 
-def _quality_reasons(recap_id: int, is_custom: bool) -> list[dict]:
+def _quality_reasons_from_flags(flags: list[dict]) -> list[dict]:
     out: list[dict] = []
-    for item in deterministic_quality_flags(recap_id, is_custom=is_custom):
+    for item in flags:
         if not isinstance(item, dict):
             continue
         if item.get("severity") not in _QUALITY_SEVERITIES:
@@ -76,6 +88,47 @@ def _quality_reasons(recap_id: int, is_custom: bool) -> list[dict]:
         code, label = item.get("code"), item.get("label")
         if isinstance(code, str) and code and isinstance(label, str) and label:
             out.append(_reason(code, label, "quality"))
+    return out
+
+
+def _quality_reasons(recap_id: int, is_custom: bool) -> list[dict]:
+    return _quality_reasons_from_flags(
+        deterministic_quality_flags(recap_id, is_custom=is_custom)
+    )
+
+
+def _photo_score_reasons_from_rows(
+    rows, status_unreadable: str, status_scored: str
+) -> list[dict]:
+    out: list[dict] = []
+    seen: set[str] = set()
+    for status, skip_reason, score, kind in rows:
+        reason_code: str | None = None
+        reason_label: str | None = None
+        if status == status_unreadable:
+            reason_code = "photo_unreadable"
+            reason_label = "A filed photo could not be read"
+        elif skip_reason in _PHOTO_SKIP_NEEDS_EYES:
+            reason_code = f"photo_{skip_reason}"
+            reason_label = {
+                "screenshot": "A filed photo looks like a screenshot",
+                "low_resolution": "A filed photo is too small to use",
+                "not_an_image": "A filed file is not a usable image",
+                "missing_file": "A filed photo file is missing",
+            }.get(skip_reason, "A filed photo needs a look")
+        elif (
+            status == status_scored
+            and score is not None
+            and int(score) <= PHOTO_NEEDS_EYES_MAX_SCORE
+            and kind not in ("receipt",)
+        ):
+            reason_code = "photo_low_quality"
+            reason_label = "A filed photo looks blurry, dark, or off"
+
+        if not reason_code or reason_code in seen:
+            continue
+        seen.add(reason_code)
+        out.append(_reason(reason_code, reason_label or reason_code, "photo_score"))
     return out
 
 
@@ -88,8 +141,6 @@ def _photo_score_reasons(recap_id: int, is_custom: bool) -> list[dict]:
     except Exception:
         return []
 
-    out: list[dict] = []
-    seen: set[str] = set()
     try:
         rows = RecapPhotoScore.objects.filter(
             custom_recap_file__custom_recap_id=recap_id
@@ -97,33 +148,89 @@ def _photo_score_reasons(recap_id: int, is_custom: bool) -> list[dict]:
     except Exception:
         return []
 
-    for status, skip_reason, score, kind in rows:
-        reason_code: str | None = None
-        reason_label: str | None = None
-        if status == RecapPhotoScore.STATUS_UNREADABLE:
-            reason_code = "photo_unreadable"
-            reason_label = "A filed photo could not be read"
-        elif skip_reason in _PHOTO_SKIP_NEEDS_EYES:
-            reason_code = f"photo_{skip_reason}"
-            reason_label = {
-                "screenshot": "A filed photo looks like a screenshot",
-                "low_resolution": "A filed photo is too small to use",
-                "not_an_image": "A filed file is not a usable image",
-                "missing_file": "A filed photo file is missing",
-            }.get(skip_reason, "A filed photo needs a look")
-        elif (
-            status == RecapPhotoScore.STATUS_SCORED
-            and score is not None
-            and int(score) <= PHOTO_NEEDS_EYES_MAX_SCORE
-            and kind not in ("receipt",)
-        ):
-            reason_code = "photo_low_quality"
-            reason_label = "A filed photo looks blurry, dark, or off"
+    return _photo_score_reasons_from_rows(
+        rows, RecapPhotoScore.STATUS_UNREADABLE, RecapPhotoScore.STATUS_SCORED
+    )
 
-        if not reason_code or reason_code in seen:
+
+def _photo_score_reasons_for_ids(
+    recap_ids: list[int], is_custom: bool
+) -> dict[int, list[dict]]:
+    if not is_custom or not recap_ids:
+        return {}
+    try:
+        from recaps.models import RecapPhotoScore
+
+        grouped: dict[int, list[tuple]] = {}
+        for rid, status, skip_reason, score, kind in RecapPhotoScore.objects.filter(
+            custom_recap_file__custom_recap_id__in=recap_ids
+        ).values_list(
+            "custom_recap_file__custom_recap_id",
+            "status",
+            "skip_reason",
+            "score",
+            "kind",
+        ):
+            if rid is not None:
+                grouped.setdefault(int(rid), []).append(
+                    (status, skip_reason, score, kind)
+                )
+        return {
+            rid: _photo_score_reasons_from_rows(
+                rows,
+                RecapPhotoScore.STATUS_UNREADABLE,
+                RecapPhotoScore.STATUS_SCORED,
+            )
+            for rid, rows in grouped.items()
+        }
+    except Exception:
+        return {}
+
+
+def _shelf_reasons_from_files(files, status_read: str, yes_val: str, no_val: str, effective_answers) -> list[dict]:
+    out: list[dict] = []
+    seen: set[str] = set()
+    for recap_file in files:
+        reading = getattr(recap_file, "shelf_reading", None)
+        correction = getattr(recap_file, "shelf_correction", None)
+        # Skip unread / failed readings unless staff already corrected.
+        if correction is None and (
+            reading is None or reading.status != status_read
+        ):
             continue
-        seen.add(reason_code)
-        out.append(_reason(reason_code, reason_label or reason_code, "photo_score"))
+        answers = effective_answers(reading, correction)
+        if not answers:
+            continue
+        gap = answers.get("out_of_stock_gap")
+        tag = answers.get("price_tag_visible")
+        on_shelf = answers.get("product_on_shelf")
+        if gap == yes_val and "shelf_oos_gap" not in seen:
+            seen.add("shelf_oos_gap")
+            out.append(
+                _reason(
+                    "shelf_oos_gap",
+                    "Shelf photo shows an out-of-stock gap",
+                    "shelf_reading",
+                )
+            )
+        if tag == no_val and "shelf_missing_price_tag" not in seen:
+            seen.add("shelf_missing_price_tag")
+            out.append(
+                _reason(
+                    "shelf_missing_price_tag",
+                    "Shelf photo has no visible price tag",
+                    "shelf_reading",
+                )
+            )
+        if on_shelf == no_val and "shelf_product_missing" not in seen:
+            seen.add("shelf_product_missing")
+            out.append(
+                _reason(
+                    "shelf_product_missing",
+                    "Shelf photo does not show the product on shelf",
+                    "shelf_reading",
+                )
+            )
     return out
 
 
@@ -139,12 +246,10 @@ def _shelf_reasons(recap_id: int, is_custom: bool) -> list[dict]:
         return []
     try:
         from recaps.models import CustomRecapFile, ShelfReading
-        from recaps.shelf_check import YES, NO, effective_answers
+        from recaps.shelf_check import NO, YES, effective_answers
     except Exception:
         return []
 
-    out: list[dict] = []
-    seen: set[str] = set()
     try:
         files = CustomRecapFile.objects.filter(custom_recap_id=recap_id).select_related(
             "shelf_reading",
@@ -153,48 +258,36 @@ def _shelf_reasons(recap_id: int, is_custom: bool) -> list[dict]:
     except Exception:
         return []
 
-    for recap_file in files:
-        reading = getattr(recap_file, "shelf_reading", None)
-        correction = getattr(recap_file, "shelf_correction", None)
-        # Skip unread / failed readings unless staff already corrected.
-        if correction is None and (
-            reading is None or reading.status != ShelfReading.STATUS_READ
-        ):
-            continue
-        answers = effective_answers(reading, correction)
-        if not answers:
-            continue
-        gap = answers.get("out_of_stock_gap")
-        tag = answers.get("price_tag_visible")
-        on_shelf = answers.get("product_on_shelf")
-        if gap == YES and "shelf_oos_gap" not in seen:
-            seen.add("shelf_oos_gap")
-            out.append(
-                _reason(
-                    "shelf_oos_gap",
-                    "Shelf photo shows an out-of-stock gap",
-                    "shelf_reading",
+    return _shelf_reasons_from_files(
+        files, ShelfReading.STATUS_READ, YES, NO, effective_answers
+    )
+
+
+def _shelf_reasons_for_ids(
+    recap_ids: list[int], is_custom: bool
+) -> dict[int, list[dict]]:
+    if not is_custom or not recap_ids:
+        return {}
+    try:
+        from recaps.models import CustomRecapFile, ShelfReading
+        from recaps.shelf_check import NO, YES, effective_answers
+
+        grouped: dict[int, list] = {}
+        for recap_file in CustomRecapFile.objects.filter(
+            custom_recap_id__in=recap_ids
+        ).select_related("shelf_reading", "shelf_correction"):
+            if recap_file.custom_recap_id is not None:
+                grouped.setdefault(int(recap_file.custom_recap_id), []).append(
+                    recap_file
                 )
+        return {
+            rid: _shelf_reasons_from_files(
+                files, ShelfReading.STATUS_READ, YES, NO, effective_answers
             )
-        if tag == NO and "shelf_missing_price_tag" not in seen:
-            seen.add("shelf_missing_price_tag")
-            out.append(
-                _reason(
-                    "shelf_missing_price_tag",
-                    "Shelf photo has no visible price tag",
-                    "shelf_reading",
-                )
-            )
-        if on_shelf == NO and "shelf_product_missing" not in seen:
-            seen.add("shelf_product_missing")
-            out.append(
-                _reason(
-                    "shelf_product_missing",
-                    "Shelf photo does not show the product on shelf",
-                    "shelf_reading",
-                )
-            )
-    return out
+            for rid, files in grouped.items()
+        }
+    except Exception:
+        return {}
 
 
 def _staff_flag_reasons(recap_id: int, is_custom: bool) -> list[dict]:
@@ -225,6 +318,43 @@ def _staff_flag_reasons(recap_id: int, is_custom: bool) -> list[dict]:
     return out
 
 
+def _staff_flag_reasons_for_ids(
+    recap_ids: list[int], is_custom: bool
+) -> dict[int, list[dict]]:
+    if not is_custom or not recap_ids:
+        return {}
+    try:
+        from recaps.models import RecapFlag
+
+        out: dict[int, list[dict]] = {}
+        for rid, kind, explanation in (
+            RecapFlag.objects.filter(
+                custom_recap_id__in=recap_ids,
+                resolved_at__isnull=True,
+            )
+            .order_by("id")
+            .values_list("custom_recap_id", "kind", "explanation")
+        ):
+            if rid is None:
+                continue
+            bucket = out.setdefault(int(rid), [])
+            if len(bucket) >= 10:
+                continue
+            label = (explanation or kind.replace("_", " ").title()).strip()
+            if len(label) > 90:
+                label = label[:87] + "..."
+            bucket.append(
+                {
+                    "code": f"staff_flag:{kind}",
+                    "label": label,
+                    "source": "staff_flag",
+                }
+            )
+        return out
+    except Exception:
+        return {}
+
+
 def _dedupe_reasons(reasons: list[dict]) -> list[dict]:
     """Keep first occurrence per code (review checks win over quality)."""
     seen: set[str] = set()
@@ -253,6 +383,17 @@ def recap_review_triage(recap_id, is_custom: bool = False) -> dict:
     except (TypeError, ValueError):
         return {"label": LABEL_CLEAN, "reasons": []}
 
+    if (
+        flagged_review_checks is _DEFAULT_FLAGGED_SINGLE
+        and deterministic_quality_flags is _DEFAULT_QUALITY_FLAGS
+    ):
+        try:
+            return recap_review_triage_for_ids(
+                [rid], is_custom=is_custom, max_batch=1
+            ).get(rid, {"label": LABEL_CLEAN, "reasons": []})
+        except Exception:
+            return {"label": LABEL_CLEAN, "reasons": []}
+
     try:
         reasons = _dedupe_reasons(
             _staff_flag_reasons(rid, is_custom)
@@ -270,13 +411,138 @@ def recap_review_triage(recap_id, is_custom: bool = False) -> dict:
 
 
 def recap_review_triage_for_ids(
-    recap_ids: list[int], is_custom: bool = False
+    recap_ids: list[int],
+    is_custom: bool = False,
+    *,
+    max_batch: int = MAX_REVIEW_FLAG_BATCH,
 ) -> dict[int, dict]:
-    """Map each id → triage dict. Cap at :data:`MAX_REVIEW_FLAG_BATCH`."""
-    out: dict[int, dict] = {}
-    for rid in recap_ids[:MAX_REVIEW_FLAG_BATCH]:
+    """Map each id → triage dict in O(1) bulk queries.
+
+    Cap at ``max_batch`` (defaults to :data:`MAX_REVIEW_FLAG_BATCH`).
+    """
+    try:
+        cap = max(0, int(max_batch))
+    except (TypeError, ValueError):
+        cap = MAX_REVIEW_FLAG_BATCH
+
+    unique_ids: list[int] = []
+    seen_ids: set[int] = set()
+    for raw in (recap_ids or [])[:cap]:
         try:
-            out[int(rid)] = recap_review_triage(int(rid), is_custom=is_custom)
+            rid = int(raw)
         except (TypeError, ValueError):
             continue
+        if rid not in seen_ids:
+            seen_ids.add(rid)
+            unique_ids.append(rid)
+
+    out: dict[int, dict] = {
+        rid: {"label": LABEL_CLEAN, "reasons": []} for rid in unique_ids
+    }
+    if not unique_ids:
+        return out
+
+    staff_by_id = _staff_flag_reasons_for_ids(unique_ids, is_custom)
+
+    review_by_id: dict[int, list[dict]] = {rid: [] for rid in unique_ids}
+    quality_by_id: dict[int, list[dict]] = {rid: [] for rid in unique_ids}
+
+    use_shared_gather = (
+        flagged_review_checks_for_ids is _DEFAULT_FLAGGED_BATCH
+        and deterministic_quality_flags is _DEFAULT_QUALITY_FLAGS
+    )
+    if use_shared_gather:
+        try:
+            facts_by_id, att_by_id = _gather_many(
+                unique_ids, is_custom, include_attendance=True
+            )
+        except Exception:
+            facts_by_id, att_by_id = {}, {}
+        for rid in unique_ids:
+            facts = facts_by_id.get(rid)
+            if facts is None or not facts.exists:
+                continue
+            try:
+                checks = _evaluate_checks(
+                    rid,
+                    is_custom,
+                    facts,
+                    att_by_id.get(rid, []),
+                    include_staff_only=True,
+                )
+                for item in _extract_flagged(checks):
+                    review_by_id[rid].append(
+                        _reason(item["code"], item["label"], "review_check")
+                    )
+            except Exception:
+                pass
+            try:
+                qfacts = facts.quality_facts
+                if qfacts is not None and qfacts.exists:
+                    qflags = _finalize(_run_deterministic(qfacts))["flags"]
+                    quality_by_id[rid] = _quality_reasons_from_flags(qflags)
+            except Exception:
+                pass
+    else:
+        try:
+            flagged_map = flagged_review_checks_for_ids(
+                unique_ids,
+                is_custom=is_custom,
+                include_staff_only=True,
+                max_batch=cap,
+            )
+            for rid, items in flagged_map.items():
+                for item in items:
+                    code, label = item.get("code"), item.get("label")
+                    if (
+                        isinstance(code, str)
+                        and code
+                        and isinstance(label, str)
+                        and label
+                    ):
+                        review_by_id.setdefault(int(rid), []).append(
+                            _reason(code, label, "review_check")
+                        )
+        except Exception:
+            pass
+
+        if deterministic_quality_flags is not _DEFAULT_QUALITY_FLAGS:
+            for rid in unique_ids:
+                try:
+                    quality_by_id[rid] = _quality_reasons(rid, is_custom)
+                except Exception:
+                    pass
+        else:
+            try:
+                facts_by_id, _ = _gather_many(
+                    unique_ids, is_custom, include_attendance=False
+                )
+                for rid in unique_ids:
+                    facts = facts_by_id.get(rid)
+                    qfacts = facts.quality_facts if facts is not None else None
+                    if qfacts is not None and qfacts.exists:
+                        qflags = _finalize(_run_deterministic(qfacts))["flags"]
+                        quality_by_id[rid] = _quality_reasons_from_flags(qflags)
+            except Exception:
+                pass
+
+    photo_by_id = _photo_score_reasons_for_ids(unique_ids, is_custom)
+    shelf_by_id = _shelf_reasons_for_ids(unique_ids, is_custom)
+
+    for rid in unique_ids:
+        try:
+            reasons = _dedupe_reasons(
+                staff_by_id.get(rid, [])
+                + review_by_id.get(rid, [])
+                + quality_by_id.get(rid, [])
+                + photo_by_id.get(rid, [])
+                + shelf_by_id.get(rid, [])
+            )
+            if reasons:
+                out[rid] = {"label": LABEL_NEEDS_EYES, "reasons": reasons}
+            else:
+                out[rid] = {"label": LABEL_CLEAN, "reasons": []}
+        except Exception:
+            out[rid] = {"label": LABEL_CLEAN, "reasons": []}
+
     return out

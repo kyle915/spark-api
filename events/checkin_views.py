@@ -987,6 +987,7 @@ def public_checkin_plan_gigs(request: HttpRequest, code: str) -> HttpResponse:
 # --------------------------------------------------------------------------
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_clock(request: HttpRequest, code: str) -> HttpResponse:
     if _over_limit("clock-ip", _client_ip(request), limit=40, window=300):
         return _rate_limited()
@@ -1545,6 +1546,8 @@ def _voice_template(event) -> tuple[list[dict], list[dict]]:
         for field in section.get("fields") or []
         if isinstance(field, dict)
     ]
+    if not fields:
+        fields = [f for f in template.get("fields") or [] if isinstance(f, dict)]
     products = [p for p in template.get("products") or [] if isinstance(p, dict)]
     return fields, products
 
@@ -2269,10 +2272,12 @@ def _submit_recap_and_respond(
         if claim.recap_id != recap.pk:
             claim.recap = recap
             claim.save(update_fields=["recap"])
+    recap_only = kind == "tenant" and checkin_web.is_recap_only_code(code, _target)
     _record_submit_checks(
         recap, data, event, ambassador,
         field_values=field_values, files=files,
         total_engagements=total_engagements,
+        recap_only=recap_only,
     )
     photos_only = checkin_web.is_unbranded_photos_only_checkin(
         getattr(event, "tenant", None)
@@ -2286,14 +2291,52 @@ def _submit_recap_and_respond(
     )
 
 
+def _clean_reported_hours(data: dict) -> tuple[str, str, str]:
+    start = " ".join(
+        str(
+            data.get("reportedStartTime")
+            or data.get("reported_start_time")
+            or data.get("startTime")
+            or data.get("start_time")
+            or ""
+        ).split()
+    )[:64]
+    end = " ".join(
+        str(
+            data.get("reportedEndTime")
+            or data.get("reported_end_time")
+            or data.get("endTime")
+            or data.get("end_time")
+            or ""
+        ).split()
+    )[:64]
+    note = " ".join(
+        str(
+            data.get("reportedHoursNote")
+            or data.get("reported_hours_note")
+            or data.get("note")
+            or ""
+        ).split()
+    )[:300]
+    return start, end, note
+
+
 def _record_submit_checks(
-    recap, data, event, ambassador, *, field_values, files, total_engagements
+    recap,
+    data,
+    event,
+    ambassador,
+    *,
+    field_values,
+    files,
+    total_engagements,
+    recap_only: bool = False,
 ) -> None:
     """Keep what the answer check finds on the filed recap, with the codes
     the ambassador confirmed ("This is correct") and the ones on screen when
     they submitted. A note for the reviewer: never changes the response."""
     try:
-        record_submit_checks(
+        payload = record_submit_checks(
             recap,
             template_fields=_template_fields_for_check(event),
             field_values=field_values,
@@ -2305,8 +2348,133 @@ def _record_submit_checks(
             confirmed_codes=data.get("checkConfirmed"),
             shown_codes=data.get("checkShown"),
         )
+        from recaps.models import CustomRecap
+
+        if (
+            not recap_only
+            and isinstance(recap, CustomRecap)
+            and getattr(recap, "pk", None)
+            and isinstance(payload, dict)
+            and payload
+        ):
+            r_start = " ".join(
+                str(
+                    data.get("reportedStartTime")
+                    or data.get("reported_start_time")
+                    or ""
+                ).split()
+            )[:64]
+            r_end = " ".join(
+                str(
+                    data.get("reportedEndTime")
+                    or data.get("reported_end_time")
+                    or ""
+                ).split()
+            )[:64]
+            r_note = " ".join(
+                str(
+                    data.get("reportedHoursNote")
+                    or data.get("reported_hours_note")
+                    or ""
+                ).split()
+            )[:300]
+            clock = checkin_web.clock_state(
+                ambassador_id=ambassador.id, event_id=event.id
+            )
+            if clock.get("state") == "not_started" or r_start or r_end or r_note:
+                merged = {
+                    **payload,
+                    "clockAtSubmit": {
+                        "state": clock.get("state") or "not_started",
+                        "reportedStart": r_start,
+                        "reportedEnd": r_end,
+                        "note": r_note,
+                    },
+                }
+                CustomRecap.objects.filter(pk=recap.pk).update(submit_checks=merged)
+                recap.submit_checks = merged
     except Exception:  # noqa: BLE001
         logger.exception("checkin submit checks failed")
+
+
+# --------------------------------------------------------------------------
+# POST report-hours  (self-reported hours when a shift had no clock punch)
+# --------------------------------------------------------------------------
+@csrf_exempt
+@require_http_methods(["POST"])
+@_offthread_view
+def public_checkin_report_hours(request: HttpRequest, code: str) -> HttpResponse:
+    """Allow an identified BA to report their actual shift hours (start/end/note)
+    after submitting a recap without a clock punch, storing ``clockAtSubmit`` on
+    their latest CustomRecap and logging a non-issue field event for ops."""
+    from recaps.models import CheckinFieldIssue, CustomRecap
+
+    if _over_limit("report-hours-ip", _client_ip(request), limit=30, window=600):
+        return _rate_limited()
+    data = _body(request)
+    loaded, err = _load_session(code, data.get("session") or "")
+    if err is not None:
+        return err
+    event, ambassador = loaded
+    who = f"{event.id}:{getattr(ambassador, 'id', '')}"
+    if _over_limit("report-hours-session", who, limit=12, window=3600):
+        return _rate_limited()
+
+    start, end, note = _clean_reported_hours(data)
+    if not start and not end and not note:
+        return _err(
+            "Enter your start and end time (or a short note about your hours).",
+            status=400,
+            code="hours_required",
+        )
+
+    clock = checkin_web.clock_state(ambassador_id=ambassador.id, event_id=event.id)
+    clock_at_submit = {
+        "state": clock.get("state") or "not_started",
+        "reportedStart": start,
+        "reportedEnd": end,
+        "note": note,
+    }
+
+    recap = (
+        CustomRecap.objects.filter(event_id=event.id, ambassador_id=ambassador.id)
+        .order_by("-id")
+        .first()
+    )
+    if recap is not None:
+        existing = (
+            dict(recap.submit_checks)
+            if isinstance(recap.submit_checks, dict)
+            else {}
+        )
+        existing["clockAtSubmit"] = clock_at_submit
+        CustomRecap.objects.filter(pk=recap.pk).update(submit_checks=existing)
+
+    detail_parts = []
+    if start or end:
+        detail_parts.append(f"{start or '?'} - {end or '?'}")
+    if note:
+        detail_parts.append(note)
+    detail = " | ".join(detail_parts)[:200]
+    try:
+        CheckinFieldIssue.objects.create(
+            kind="hours_reported",
+            detail=detail,
+            code=str(code)[:64],
+            tenant_id=getattr(event, "tenant_id", None),
+            event_id=event.id,
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("checkin report-hours field issue log failed event=%s", event.id)
+
+    return JsonResponse(
+        {
+            "ok": True,
+            "reportedStart": start,
+            "reportedEnd": end,
+            "note": note,
+        }
+    )
 
 
 # --------------------------------------------------------------------------
@@ -2967,6 +3135,7 @@ SHIFT_STATUS_ALLOWED = {"running_late", "need_backup", "cant_make_it"}
 
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_shift_status(request: HttpRequest, code: str) -> HttpResponse:
     """Allow a web check-in BA to report running late or request backup mid-shift.
 
@@ -3138,19 +3307,32 @@ def public_checkin_realtime_token(request: HttpRequest, code: str) -> HttpRespon
     tenant = getattr(event, "tenant", None)
     brand_name = (getattr(tenant, "name", None) or "the brand").strip()
     store_name = (getattr(event, "name", None) or "this store").strip()
-    template = checkin_web.serialize_template(event) or {}
+    fields, products = _voice_template(event)
     field_labels: list[str] = []
-    for f in (template.get("fields") or [])[:18]:
-        if not isinstance(f, dict):
-            continue
+    for f in fields:
         lbl = str(f.get("label") or f.get("name") or "").strip()
         if lbl and lbl not in field_labels:
             field_labels.append(lbl)
+            if len(field_labels) >= 18:
+                break
+
+    product_names: list[str] = []
+    for p in products:
+        pname = str(p.get("name") or p.get("label") or "").strip()
+        if pname and pname not in product_names:
+            product_names.append(pname)
+            if len(product_names) >= 12:
+                break
 
     lang_line = (
         "Respond naturally and concisely in Spanish (Español). Keep every turn under 2 short sentences."
         if lang == "es"
         else "Respond naturally and concisely in English. Keep every turn under 2 short sentences."
+    )
+    products_line = (
+        "Featured products for this event: " + ", ".join(product_names) + ". "
+        if product_names
+        else ""
     )
     fields_line = (
         "Ask about these recap fields one quick group at a time: " + ", ".join(field_labels[:12]) + "."
@@ -3160,6 +3342,7 @@ def public_checkin_realtime_token(request: HttpRequest, code: str) -> HttpRespon
     instructions = (
         f"You are Spark, a friendly, concise field debrief assistant helping a Brand Ambassador wrap up their shift "
         f"for {brand_name} at {store_name}. {lang_line} "
+        f"{products_line}"
         f"{fields_line} "
         "Wait for the BA to answer, confirm numbers clearly out loud, and do NOT invent any figures. "
         "Never ask for or mention store manager contact info or demo kit tracking. "

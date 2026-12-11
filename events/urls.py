@@ -68,6 +68,11 @@ urlpatterns = [
         name="events.public_checkin_clear_clock",
     ),
     path(
+        "checkin/<str:code>/report-hours",
+        checkin_views.public_checkin_report_hours,
+        name="events.public_checkin_report_hours",
+    ),
+    path(
         "checkin/<str:code>/my-shifts",
         checkin_views.public_checkin_my_shifts,
         name="events.public_checkin_my_shifts",

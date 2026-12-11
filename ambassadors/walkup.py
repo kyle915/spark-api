@@ -25,8 +25,6 @@ from strawberry import relay
 from asgiref.sync import sync_to_async
 from django.utils import timezone as dj_tz
 
-logger = logging.getLogger(__name__)
-
 from events.models import Event
 from utils.graphql.permissions import (
     StrictIsAuthenticated,
@@ -35,6 +33,8 @@ from utils.graphql.permissions import (
 from utils.graphql.mixins import resolve_id_to_int
 from ambassadors import inputs as amb_inputs
 from .models import Ambassador, AmbassadorEvent, Attendance
+
+logger = logging.getLogger(__name__)
 
 
 # Unambiguous alphabet — no I/O/0/1 so a code read off a screen or printout
@@ -342,6 +342,7 @@ class WalkupShiftType:
     event_name: str
     brand_name: str
     ambassador_name: str
+    ambassador_uuid: str | None = None
     ambassador_email: str | None = None
     ambassador_phone: str | None = None
     is_new_account: bool = False
@@ -428,9 +429,130 @@ async def _admin_scope(user):
     return False, set(tids)
 
 
-def _build_walkup_row(amb_event) -> WalkupShiftType:
+def _preload_walkup_rows(amb_events: list) -> dict:
+    """Batch-load Attendance, filed recaps, program/store changes, and
+    EventMapPoint coordinates across a page of walk-up AmbassadorEvents so
+    ``walkup_shifts`` runs O(1) queries instead of N+1."""
+    event_ids = {ae.event_id for ae in amb_events if getattr(ae, "event_id", None)}
+    amb_ids = {
+        ae.ambassador_id for ae in amb_events if getattr(ae, "ambassador_id", None)
+    }
+    pair_set = {
+        (ae.event_id, ae.ambassador_id)
+        for ae in amb_events
+        if getattr(ae, "event_id", None) and getattr(ae, "ambassador_id", None)
+    }
+    events_by_id = {
+        ae.event_id: ae.event
+        for ae in amb_events
+        if getattr(ae, "event_id", None) and getattr(ae, "event", None) is not None
+    }
+
+    atts_by_pair: dict[tuple[int, int], list] = {}
+    if event_ids and amb_ids:
+        for att in Attendance.objects.filter(
+            event_id__in=event_ids,
+            ambassador_id__in=amb_ids,
+        ).select_related("source"):
+            key = (att.event_id, att.ambassador_id)
+            if key in pair_set:
+                atts_by_pair.setdefault(key, []).append(att)
+
+    recap_by_pair: dict[tuple[int, int], tuple[str | None, str | None]] = {}
+    try:
+        from recaps.filed import custom_filed_q, legacy_filed_q
+        from recaps.models import CustomRecap, Recap
+
+        if event_ids and amb_ids:
+            for ev_id, a_id, r_uuid in (
+                CustomRecap.objects.filter(
+                    event_id__in=event_ids,
+                    ambassador_id__in=amb_ids,
+                )
+                .filter(custom_filed_q())
+                .order_by("-id")
+                .values_list("event_id", "ambassador_id", "uuid")
+            ):
+                key = (ev_id, a_id)
+                if key in pair_set and key not in recap_by_pair:
+                    recap_by_pair[key] = (str(r_uuid), "custom")
+            missing_pairs = pair_set - set(recap_by_pair)
+            if missing_pairs:
+                missing_eids = {k[0] for k in missing_pairs}
+                missing_aids = {k[1] for k in missing_pairs}
+                for ev_id, a_id, r_uuid in (
+                    Recap.objects.filter(
+                        event_id__in=missing_eids,
+                        ambassador_id__in=missing_aids,
+                    )
+                    .filter(legacy_filed_q())
+                    .order_by("-id")
+                    .values_list("event_id", "ambassador_id", "uuid")
+                ):
+                    key = (ev_id, a_id)
+                    if key in missing_pairs and key not in recap_by_pair:
+                        recap_by_pair[key] = (str(r_uuid), "legacy")
+    except Exception:  # noqa: BLE001 — recap presence is decorative
+        recap_by_pair = {}
+
+    program_change_by_pair: dict[tuple[int, int], object] = {}
+    try:
+        from ambassadors.models import CheckinProgramChange
+
+        if event_ids and amb_ids:
+            for ch in CheckinProgramChange.objects.filter(
+                event_id__in=event_ids,
+                ambassador_id__in=amb_ids,
+            ).order_by("-created_at", "-id"):
+                key = (ch.event_id, ch.ambassador_id)
+                if key in pair_set and key not in program_change_by_pair:
+                    program_change_by_pair[key] = ch
+    except Exception:  # noqa: BLE001 — the note is decorative
+        program_change_by_pair = {}
+
+    store_change_by_pair: dict[tuple[int, int], object] = {}
+    try:
+        from ambassadors.models import CheckinStoreChange
+
+        if event_ids and amb_ids:
+            for mv in (
+                CheckinStoreChange.objects.filter(
+                    event_id__in=event_ids,
+                    ambassador_id__in=amb_ids,
+                )
+                .select_related("to_retailer")
+                .order_by("-created_at", "-id")
+            ):
+                key = (mv.event_id, mv.ambassador_id)
+                if key in pair_set and key not in store_change_by_pair:
+                    store_change_by_pair[key] = mv
+    except Exception:  # noqa: BLE001 — the note is decorative
+        store_change_by_pair = {}
+
+    map_points_by_event: dict[int, tuple[float, float, str]] = {}
+    try:
+        from events.map_points import event_map_points
+
+        if events_by_id:
+            map_points_by_event = event_map_points(list(events_by_id.values()))
+    except Exception:  # noqa: BLE001 — venue fallback is decorative
+        map_points_by_event = {}
+
+    return {
+        "atts": atts_by_pair,
+        "recaps": recap_by_pair,
+        "program_changes": program_change_by_pair,
+        "store_changes": store_change_by_pair,
+        "map_points": map_points_by_event,
+    }
+
+
+def _build_walkup_row(amb_event, *, preloaded: dict | None = None) -> WalkupShiftType:
+    from ambassadors.geofence import extract_coords
+
     event = amb_event.event
     amb = amb_event.ambassador
+    pair = (event.id, amb.id)
     user = getattr(amb, "user", None)
     name = ""
     if user:
@@ -438,11 +560,14 @@ def _build_walkup_row(amb_event) -> WalkupShiftType:
             f"{user.first_name or ''} {user.last_name or ''}".strip()
             or (user.email or "")
         )
-    atts = list(
-        Attendance.objects.filter(
-            ambassador=amb, event=event
-        ).select_related("source")
-    )
+    if preloaded is not None:
+        atts = list(preloaded.get("atts", {}).get(pair, ()))
+    else:
+        atts = list(
+            Attendance.objects.filter(
+                ambassador=amb, event=event
+            ).select_related("source")
+        )
     clock_in = next(
         (a for a in sorted(atts, key=lambda x: x.clock_time)
          if getattr(a.source, "name", "") == "clock_in"),
@@ -453,43 +578,67 @@ def _build_walkup_row(amb_event) -> WalkupShiftType:
          if getattr(a.source, "name", "") == "clock_out"),
         None,
     )
+    venue_coords = extract_coords(getattr(event, "coordinates", None))
+    if venue_coords is None:
+        mp = None
+        if preloaded is not None:
+            mp = preloaded.get("map_points", {}).get(event.id)
+        else:
+            try:
+                from events.map_points import event_map_point
+
+                mp = event_map_point(event)
+            except Exception:  # noqa: BLE001
+                mp = None
+        if mp is not None:
+            venue_coords = (mp[0], mp[1])
     dist = None
-    if clock_in and clock_in.coordinates and event.coordinates:
+    if clock_in and clock_in.coordinates and venue_coords is not None:
         try:
             dist = _haversine_miles(
                 clock_in.coordinates[0], clock_in.coordinates[1],
-                event.coordinates[0], event.coordinates[1],
+                venue_coords[0], venue_coords[1],
             )
         except (IndexError, TypeError):
             dist = None
     has_recap = False
     recap_uuid: str | None = None
     recap_kind: str | None = None
-    try:
-        from recaps.filed import latest_filed_recap_ref
-
-        recap_uuid, recap_kind = latest_filed_recap_ref(
-            ambassador_id=amb.id, event_id=event.id
-        )
+    if preloaded is not None:
+        recap_uuid, recap_kind = preloaded.get("recaps", {}).get(pair, (None, None))
         has_recap = recap_uuid is not None
-    except Exception:  # noqa: BLE001 — recap presence is decorative
-        has_recap = False
-        recap_uuid = None
-        recap_kind = None
+    else:
+        try:
+            from recaps.filed import latest_filed_recap_ref
+
+            recap_uuid, recap_kind = latest_filed_recap_ref(
+                ambassador_id=amb.id, event_id=event.id
+            )
+            has_recap = recap_uuid is not None
+        except Exception:  # noqa: BLE001 — recap presence is decorative
+            has_recap = False
+            recap_uuid = None
+            recap_kind = None
     change = None
-    try:
-        from ambassadors.program_change import latest_program_change
+    if preloaded is not None:
+        change = preloaded.get("program_changes", {}).get(pair)
+    else:
+        try:
+            from ambassadors.program_change import latest_program_change
 
-        change = latest_program_change(event_id=event.id, ambassador_id=amb.id)
-    except Exception:  # noqa: BLE001 — the note is decorative
-        change = None
+            change = latest_program_change(event_id=event.id, ambassador_id=amb.id)
+        except Exception:  # noqa: BLE001 — the note is decorative
+            change = None
     move = None
-    try:
-        from ambassadors.store_change import latest_store_change
+    if preloaded is not None:
+        move = preloaded.get("store_changes", {}).get(pair)
+    else:
+        try:
+            from ambassadors.store_change import latest_store_change
 
-        move = latest_store_change(event_id=event.id, ambassador_id=amb.id)
-    except Exception:  # noqa: BLE001 — the note is decorative
-        move = None
+            move = latest_store_change(event_id=event.id, ambassador_id=amb.id)
+        except Exception:  # noqa: BLE001 — the note is decorative
+            move = None
 
     def _place(address: str, store: str) -> str | None:
         address, store = (address or "").strip(), (store or "").strip()
@@ -515,6 +664,7 @@ def _build_walkup_row(amb_event) -> WalkupShiftType:
         event_name=event.name,
         brand_name=event.tenant.name if event.tenant_id else "",
         ambassador_name=name,
+        ambassador_uuid=str(amb.uuid) if getattr(amb, "uuid", None) else None,
         ambassador_email=(user.email if user else None),
         ambassador_phone=getattr(amb, "phone", None)
         or getattr(amb, "phone_number", None)
@@ -569,7 +719,9 @@ class WalkupAdminQueries:
                 qs = qs.filter(is_approved=False)
             elif status == "confirmed":
                 qs = qs.filter(is_approved=True)
-            return [_build_walkup_row(ae) for ae in qs[:200]]
+            rows = list(qs[:200])
+            preloaded = _preload_walkup_rows(rows)
+            return [_build_walkup_row(ae, preloaded=preloaded) for ae in rows]
 
         return await sync_to_async(_go)()
 

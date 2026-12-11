@@ -18,6 +18,7 @@ ArrayFields (lat first), NOT Photon/GeoJSON's native ``[lng, lat]``.
 from __future__ import annotations
 
 import logging
+import math
 
 import httpx
 
@@ -195,6 +196,41 @@ def _format_photon_address(props: dict) -> str:
     return ", ".join(p for p in (line1, city, tail) if p)
 
 
+_REVERSE_MAX_HOUSENUMBER_METERS = 150.0
+
+
+def _haversine_meters(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    rlat1, rlat2 = math.radians(lat1), math.radians(lat2)
+    dlat = math.radians(lat2 - lat1)
+    dlng = math.radians(lng2 - lng1)
+    h = (
+        math.sin(dlat / 2.0) ** 2
+        + math.cos(rlat1) * math.cos(rlat2) * math.sin(dlng / 2.0) ** 2
+    )
+    h = min(1.0, max(0.0, h))
+    return 2.0 * 6_371_000.0 * math.atan2(math.sqrt(h), math.sqrt(1.0 - h))
+
+
+def _feature_within_meters(
+    feature: dict, lat_f: float, lng_f: float, max_meters: float = _REVERSE_MAX_HOUSENUMBER_METERS
+) -> bool:
+    """True when the GeoJSON feature has no geometry or sits within ``max_meters``."""
+    geom = feature.get("geometry")
+    if not isinstance(geom, dict):
+        return True
+    coords = geom.get("coordinates")
+    if not isinstance(coords, (list, tuple)) or len(coords) < 2:
+        return True
+    try:
+        lon = float(coords[0])
+        lat = float(coords[1])
+    except (TypeError, ValueError):
+        return True
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+        return True
+    return _haversine_meters(lat_f, lng_f, lat, lon) <= max_meters
+
+
 def photon_reverse(
     lat: float,
     lng: float,
@@ -227,7 +263,7 @@ def photon_reverse(
     try:
         resp = httpx.get(
             PHOTON_REVERSE_URL,
-            params={"lat": lat_f, "lon": lng_f, "limit": 1},
+            params={"lat": lat_f, "lon": lng_f, "limit": 5},
             timeout=timeout,
             headers={"User-Agent": "spark-api/checkin-reverse-geocode"},
         )
@@ -240,10 +276,38 @@ def photon_reverse(
     features = (data or {}).get("features") or []
     if not features:
         return None
-    props = (features[0] or {}).get("properties") or {}
-    address = _format_photon_address(props)
-    if not address:
+
+    with_housenumber: tuple[dict, str] | None = None
+    with_street: tuple[dict, str] | None = None
+    fallback: tuple[dict, str] | None = None
+
+    for feature in features:
+        if not isinstance(feature, dict):
+            continue
+        props = feature.get("properties") or {}
+        if not isinstance(props, dict):
+            continue
+        address = _format_photon_address(props)
+        if not address:
+            continue
+        housenumber = (props.get("housenumber") or "").strip()
+        street = (props.get("street") or "").strip()
+        if (
+            with_housenumber is None
+            and housenumber
+            and _feature_within_meters(feature, lat_f, lng_f)
+        ):
+            with_housenumber = (props, address)
+            break
+        if with_street is None and street:
+            with_street = (props, address)
+        if fallback is None:
+            fallback = (props, address)
+
+    chosen = with_housenumber or with_street or fallback
+    if chosen is None:
         return None
+    props, address = chosen
     return {
         "address": address,
         "city": (props.get("city") or props.get("town") or "").strip(),

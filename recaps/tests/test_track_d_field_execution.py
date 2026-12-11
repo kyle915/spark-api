@@ -5,6 +5,7 @@ Pure-Python & mocked unit tests (run fast without Postgres) plus URL & zero-migr
 
 from __future__ import annotations
 
+import asyncio
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -67,7 +68,7 @@ def test_public_checkin_shift_status_triggers_rescue_cascade_on_need_backup():
     ):
         mock_ae_filter.return_value.first.return_value = None
         mock_user_model.return_value.objects.filter.return_value.values_list.return_value = []
-        resp = checkin_views.public_checkin_shift_status(req, "abc123")
+        resp = asyncio.run(checkin_views.public_checkin_shift_status(req, "abc123"))
 
     assert resp.status_code == 200
     import json

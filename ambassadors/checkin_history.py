@@ -38,7 +38,8 @@ def shift_history_for(*, ambassador, tenant, days: int = 60, limit: int = 30) ->
     )
     from ambassadors.models import AmbassadorEvent
     from events.models import PayrollApproval
-    from recaps.filed import has_filed_recap
+    from recaps.filed import custom_filed_q, legacy_filed_q
+    from recaps.models import CustomRecap, Recap
 
     empty = {"shifts": [], "totalHours": 0.0, "windowDays": days}
     if ambassador is None or tenant is None:
@@ -64,6 +65,21 @@ def shift_history_for(*, ambassador, tenant, days: int = 60, limit: int = 30) ->
 
     dismissed = DismissedLookup(event_ids)
     facts = clock_facts(event_ids)
+    filed_event_ids: set[int] = set(
+        CustomRecap.objects.filter(
+            ambassador_id=ambassador.id,
+            event_id__in=event_ids,
+        )
+        .filter(custom_filed_q())
+        .values_list("event_id", flat=True)
+    ) | set(
+        Recap.objects.filter(
+            ambassador_id=ambassador.id,
+            event_id__in=event_ids,
+        )
+        .filter(legacy_filed_q())
+        .values_list("event_id", flat=True)
+    )
     approvals = list(
         PayrollApproval.objects.filter(tenant=tenant, ambassador=ambassador)
     )
@@ -77,12 +93,32 @@ def shift_history_for(*, ambassador, tenant, days: int = 60, limit: int = 30) ->
             continue
         seen.add(ev.id)
         f = facts.get((ev.id, ambassador.id))
-        # Only shifts the BA actually clocked — a booking with no punch is a
-        # schedule entry, not history.
-        if not f or not f.get("first_in"):
+        has_clock = bool(f and f.get("first_in"))
+        recap_filed = ev.id in filed_event_ids
+        # Only shifts the BA clocked, or where a recap was already filed
+        # without a clock punch — a bare booking with neither is a schedule
+        # entry, not history.
+        if not has_clock and not recap_filed:
             continue
-        hours, estimated = worked_hours(f, None)
-        on_clock = f.get("latest_kind") == "clock_in"
+
+        if has_clock:
+            hours, estimated = worked_hours(f, None)
+            on_clock = f.get("latest_kind") == "clock_in"
+            clock_in_at = f["first_in"].isoformat() if f.get("first_in") else None
+            clock_out_at = (
+                f["last_out"].isoformat()
+                if f.get("last_out") and not on_clock
+                else None
+            )
+            emit_hours = None if on_clock or estimated else hours
+            if hours is not None and not on_clock:
+                total += hours
+        else:
+            on_clock = False
+            clock_in_at = None
+            clock_out_at = None
+            emit_hours = None
+
         cal = event_calendar_date(ev)
 
         status = STATUS_CONFIRMED if b.is_approved else STATUS_PENDING
@@ -96,8 +132,6 @@ def shift_history_for(*, ambassador, tenant, days: int = 60, limit: int = 30) ->
                         paid_at = ap.paid_at.isoformat()
                         break
 
-        if hours is not None and not on_clock:
-            total += hours
         raw_name = ev.name or ""
         if is_unbranded_photos_only_checkin(tenant):
             raw_name = (
@@ -110,20 +144,15 @@ def shift_history_for(*, ambassador, tenant, days: int = 60, limit: int = 30) ->
                 "eventDate": cal.isoformat() if cal else None,
                 "name": raw_name,
                 "address": ev.address or "",
-                "clockInAt": f["first_in"].isoformat() if f.get("first_in") else None,
-                "clockOutAt": (
-                    f["last_out"].isoformat()
-                    if f.get("last_out") and not on_clock
-                    else None
-                ),
+                "clockInAt": clock_in_at,
+                "clockOutAt": clock_out_at,
                 "onTheClock": on_clock,
-                "hours": None if on_clock or estimated else hours,
+                "hours": emit_hours,
                 "status": status,
                 "paidAt": paid_at,
-                "recapFiled": has_filed_recap(
-                    ambassador_id=ambassador.id, event_id=ev.id
-                ),
+                "recapFiled": recap_filed,
                 "recapDismissed": dismissed.covers(ev.id, ambassador.id),
+                "noClock": not has_clock,
             }
         )
         if len(out) >= limit:

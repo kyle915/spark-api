@@ -390,6 +390,9 @@ def gather_many(
         sf = shifts.get((ev_id, amb_id))
         if sf is not None:
             sf.has_recap = True
+    for sf in shifts.values():
+        if sf.has_recap and not sf.on_the_clock:
+            sf.shift_over = True
 
     # --- GPS pings -------------------------------------------------------------
     pinged = set(

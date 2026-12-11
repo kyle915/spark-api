@@ -4164,7 +4164,7 @@ class CampaignReportQueries:
             )
 
         try:
-            return await sync_to_async(_build, thread_sensitive=True)()
+            return await run_offthread(_build)
         except Exception:
             logger.exception(
                 "recap_review_checks failed recap_id=%s is_custom=%s", rid, is_custom
@@ -4247,7 +4247,7 @@ class CampaignReportQueries:
             return bundles
 
         try:
-            return await sync_to_async(_build, thread_sensitive=True)()
+            return await run_offthread(_build)
         except Exception:
             logger.exception(
                 "recap_review_flags failed is_custom=%s count=%s",
@@ -4339,7 +4339,7 @@ class CampaignReportQueries:
             return bundles
 
         try:
-            return await sync_to_async(_build, thread_sensitive=True)()
+            return await run_offthread(_build)
         except Exception:
             logger.exception(
                 "recap_review_triage failed is_custom=%s count=%s",
