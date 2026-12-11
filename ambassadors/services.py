@@ -4800,15 +4800,15 @@ def apply_semantic_talent_search(queryset, text: str, *, max_candidates: int = 2
                 miss_txt.append(desc)
 
         with ai_telemetry_context(feature="talent_semantic_search_512"):
-            q_vecs, _q_model = embed_texts([clean], dimensions=512, timeout=10.0)
+            q_vecs, _q_model = embed_texts([clean], dimensions=512, timeout=4.0)
             if not q_vecs or not q_vecs[0]:
                 return apply_talent_search(queryset, clean)
             q_vec = q_vecs[0]
             if miss_txt:
-                new_vecs, _d_model = embed_texts(miss_txt[:100], dimensions=512, timeout=15.0)
-                if new_vecs and len(new_vecs) == len(miss_txt[:100]):
+                new_vecs, _d_model = embed_texts(miss_txt[:32], dimensions=512, timeout=4.5)
+                if new_vecs and len(new_vecs) == len(miss_txt[:32]):
                     to_set = {}
-                    for i, v in zip(miss_idx[:100], new_vecs):
+                    for i, v in zip(miss_idx[:32], new_vecs):
                         ckey = profiles[i][2]
                         cached[ckey] = v
                         to_set[ckey] = v

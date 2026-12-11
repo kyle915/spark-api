@@ -412,10 +412,10 @@ def cluster_verbatim_quotes(
                     miss_txt.append(str(q["quote"])[:400])
             if miss_txt:
                 with ai_telemetry_context(feature="voice_quote_clusters_512"):
-                    embedded, _emb_model = embed_texts(miss_txt[:40], dimensions=512, timeout=12.0)
-                if embedded and len(embedded) == len(miss_txt[:40]):
+                    embedded, _emb_model = embed_texts(miss_txt[:32], dimensions=512, timeout=4.5)
+                if embedded and len(embedded) == len(miss_txt[:32]):
                     to_set = {}
-                    for i, v in zip(miss_idx[:40], embedded):
+                    for i, v in zip(miss_idx[:32], embedded):
                         vecs[i] = v
                         to_set[keys[i]] = v
                     try:

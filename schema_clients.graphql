@@ -10211,8 +10211,8 @@ type Query {
   eventIcsUrl(eventId: ID!): String
   recapReviewerSummary(recapId: ID!, isCustom: Boolean! = false, generateIfMissing: Boolean! = false): RecapReviewerSummary
   tenantFeedbackThemes(tenantId: ID!, startDate: String = null, endDate: String = null): TenantFeedbackThemes!
-  tenantCompetitorMentions(tenantId: ID!, startDate: String = null, endDate: String = null): TenantCompetitorMentions!
-  tenantProductRegions(tenantId: ID!, startDate: String = null, endDate: String = null): TenantProductRegions!
+  tenantCompetitorMentions(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): TenantCompetitorMentions!
+  tenantProductRegions(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): TenantProductRegions!
   tenantMentionTrends(tenantId: ID!, endDate: String = null, months: Int = null): TenantMentionTrends!
   photoLibrary(tenantId: ID!, filters: PhotoLibraryFilterInput = null, first: Int! = 60, offset: Int! = 0): PhotoLibraryPage!
   interpretPhotoSearch(tenantId: ID!, text: String!): PhotoSearchInterpretation!

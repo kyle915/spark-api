@@ -809,7 +809,11 @@ def _extract_reading(
         return None
 
     prepared = downscale_image_bytes(image_bytes, max_dim=READ_MAX_DIM) or image_bytes
-    effective_ct = "image/jpeg" if prepared is not image_bytes else content_type
+    effective_ct = (
+        "image/jpeg"
+        if prepared is not image_bytes or prepared.startswith(b"\xff\xd8\xff")
+        else content_type
+    )
     deadline = time.monotonic() + MODEL_DEADLINE_SECONDS
     box: dict[str, dict | None] = {"reading": None}
     done = threading.Event()

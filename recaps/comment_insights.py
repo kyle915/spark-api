@@ -496,7 +496,66 @@ def _mentions_result(status, comments, *, row=None, truncated=False) -> dict:
     }
 
 
-def get_competitor_mentions(tenant_id: int, start: date | None, end: date | None) -> dict:
+def _scoped_recap_ids(
+    tenant_id: int,
+    start: date | None,
+    end: date | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+) -> tuple[list[int] | None, list[int] | None]:
+    """Return ``(legacy_ids, custom_ids)`` narrowed to ``states``/``chains``,
+    or ``(None, None)`` when no territory scope is active."""
+    from utils.graphql.territory import (
+        normalize_chains,
+        normalize_states,
+        recap_chains_q,
+        recap_states_q,
+    )
+
+    norm_states = normalize_states(states)
+    norm_chains = normalize_chains(chains)
+    if not norm_states and not norm_chains:
+        return None, None
+
+    window = _inclusive_dates_to_window(start, end)
+    legacy_qs = _client_visible(
+        Recap.objects.filter(event__tenant_id=tenant_id), "event__", "", window
+    )
+    custom_qs = _client_visible(
+        CustomRecap.objects.filter(tenant_id=tenant_id), "event__", "", window
+    )
+    if norm_states:
+        st_q = recap_states_q(norm_states, recap_prefix="", event_prefix="event__")
+        if st_q is not None:
+            legacy_qs = legacy_qs.filter(st_q)
+            custom_qs = custom_qs.filter(st_q)
+    if norm_chains:
+        legacy_ch = recap_chains_q(
+            norm_chains, is_custom=False, recap_prefix="", event_prefix="event__"
+        )
+        custom_ch = recap_chains_q(
+            norm_chains, is_custom=True, recap_prefix="", event_prefix="event__"
+        )
+        if legacy_ch is not None:
+            legacy_qs = legacy_qs.filter(legacy_ch)
+        if custom_ch is not None:
+            custom_qs = custom_qs.filter(custom_ch)
+
+    return (
+        list(legacy_qs.values_list("id", flat=True)),
+        list(custom_qs.values_list("id", flat=True)),
+    )
+
+
+def get_competitor_mentions(
+    tenant_id: int,
+    start: date | None,
+    end: date | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+) -> dict:
     """Other brands named in a tenant's approved comments for a window.
 
     ``status`` is ``ready``; ``too_few`` (under :data:`MIN_COMMENTS`
@@ -504,7 +563,16 @@ def get_competitor_mentions(tenant_id: int, start: date | None, end: date | None
     :data:`MIN_MENTION_COMMENTS` comments that name another brand); or
     ``unavailable`` (the model could not be reached: nothing is stored).
     """
-    comments, truncated = gather_comments(tenant_id, start, end)
+    legacy_ids, custom_ids = _scoped_recap_ids(
+        tenant_id, start, end, states=states, chains=chains
+    )
+    comments, truncated = gather_comments(
+        tenant_id,
+        start,
+        end,
+        legacy_ids=legacy_ids,
+        custom_ids=custom_ids,
+    )
     if len(comments) < MIN_COMMENTS:
         return _mentions_result(STATUS_TOO_FEW, comments, truncated=truncated)
 
@@ -628,7 +696,14 @@ def keep_feelings(
     return kept
 
 
-def recap_places(tenant_id: int, start: date | None, end: date | None) -> dict[str, dict]:
+def recap_places(
+    tenant_id: int,
+    start: date | None,
+    end: date | None,
+    *,
+    legacy_ids: list[int] | None = None,
+    custom_ids: list[int] | None = None,
+) -> dict[str, dict]:
     """State and event of every recap a brand may be shown in the window,
     keyed like :class:`recaps.feedback_themes.Comment` (``L<id>`` legacy,
     ``C<id>`` custom). The state is the event's, else read off its address."""
@@ -636,9 +711,15 @@ def recap_places(tenant_id: int, start: date | None, end: date | None) -> dict[s
 
     window = _inclusive_dates_to_window(start, end)
     places: dict[str, dict] = {}
+    legacy_qs = Recap.objects.filter(event__tenant_id=tenant_id)
+    if legacy_ids is not None:
+        legacy_qs = legacy_qs.filter(id__in=legacy_ids)
+    custom_qs = CustomRecap.objects.filter(tenant_id=tenant_id)
+    if custom_ids is not None:
+        custom_qs = custom_qs.filter(id__in=custom_ids)
     for prefix, queryset in (
-        ("L", Recap.objects.filter(event__tenant_id=tenant_id)),
-        ("C", CustomRecap.objects.filter(tenant_id=tenant_id)),
+        ("L", legacy_qs),
+        ("C", custom_qs),
     ):
         rows = _client_visible(queryset, "event__", "", window).values_list(
             "id", "event_id", "event__state__code", "event__address"
@@ -831,13 +912,26 @@ def summarize_regions(
     return rows[:MAX_STATES]
 
 
-def _product_feelings(tenant_id: int, start, end) -> tuple[str, list[list], object]:
+def _product_feelings(
+    tenant_id: int,
+    start,
+    end,
+    *,
+    legacy_ids: list[int] | None = None,
+    custom_ids: list[int] | None = None,
+) -> tuple[str, list[list], object]:
     """Tags for the comments that name one of the tenant's products:
     ``(comments status, tags, stored row)``. Only those comments are sent."""
     brand, products = tenant_names(tenant_id)
     if not products:
         return COMMENTS_NONE, [], None
-    comments, _truncated = gather_comments(tenant_id, start, end)
+    comments, _truncated = gather_comments(
+        tenant_id,
+        start,
+        end,
+        legacy_ids=legacy_ids,
+        custom_ids=custom_ids,
+    )
     naming = [
         comment
         for comment in comments
@@ -873,7 +967,14 @@ def _product_feelings(tenant_id: int, start, end) -> tuple[str, list[list], obje
     return COMMENTS_READY, tags, row
 
 
-def get_product_regions(tenant_id: int, start: date | None, end: date | None) -> dict:
+def get_product_regions(
+    tenant_id: int,
+    start: date | None,
+    end: date | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+) -> dict:
     """Which product leads in which state, three ways side by side: units
     sold, samples handed out, and what people said.
 
@@ -883,9 +984,16 @@ def get_product_regions(tenant_id: int, start: date | None, end: date | None) ->
     names a product; the model is not asked) or ``unavailable`` (the model
     could not be reached; the number columns are still returned).
     """
-    places = recap_places(tenant_id, start, end)
+    legacy_ids, custom_ids = _scoped_recap_ids(
+        tenant_id, start, end, states=states, chains=chains
+    )
+    places = recap_places(
+        tenant_id, start, end, legacy_ids=legacy_ids, custom_ids=custom_ids
+    )
     lines = [line for line in product_lines(tenant_id, start, end) if line["recap"] in places]
-    comments_status, tags, row = _product_feelings(tenant_id, start, end)
+    comments_status, tags, row = _product_feelings(
+        tenant_id, start, end, legacy_ids=legacy_ids, custom_ids=custom_ids
+    )
     tags = [tag for tag in tags if tag[0] in places]
     states = summarize_regions(lines, tags, places)
     ready = any(
@@ -1042,7 +1150,29 @@ def _regions_type(data: dict | None, start, end) -> TenantProductRegions:
     )
 
 
-async def _resolve(info, tenant_id, start, end, build, to_type, name: str):
+async def _run_offthread(fn, *args):
+    """Run ORM + AI work off Hypercorn's single ``thread_sensitive=True`` thread,
+    falling back inside SQLite or atomic Django TestCase blocks."""
+    from django.db import connection
+    from utils.db import fresh_db_connection
+
+    if connection.vendor == "sqlite" or connection.in_atomic_block:
+        return await sync_to_async(fn, thread_sensitive=True)(*args)
+    return await sync_to_async(fresh_db_connection(fn), thread_sensitive=False)(*args)
+
+
+async def _resolve(
+    info,
+    tenant_id,
+    start,
+    end,
+    build,
+    to_type,
+    name: str,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+):
     """Scope the caller to a tenant, run ``build`` and shape the result.
     Never raises: anything that goes wrong is ``status: "unavailable"``."""
     from recaps.report_types import _CampaignReportService
@@ -1052,6 +1182,8 @@ async def _resolve(info, tenant_id, start, end, build, to_type, name: str):
 
         if not Tenant.objects.filter(id=target).exists():
             return None
+        if states or chains:
+            return build(target, start, end, states=states, chains=chains)
         return build(target, start, end)
 
     try:
@@ -1059,7 +1191,7 @@ async def _resolve(info, tenant_id, start, end, build, to_type, name: str):
         target = await _CampaignReportService().resolve_target_tenant_id(info, tenant_id)
         if target is None:
             return to_type(None, start, end)
-        data = await sync_to_async(_run, thread_sensitive=True)(target)
+        data = await _run_offthread(_run, target)
     except Exception:  # noqa: BLE001
         logger.exception("%s failed", name)
         return to_type(None, start, end)
@@ -1075,6 +1207,8 @@ class CommentInsightQueries:
         tenant_id: strawberry.ID,
         start_date: str | None = None,
         end_date: str | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> TenantCompetitorMentions:
         """Other brands named in comments on approved recaps, with how many
         recaps named each and which way people leaned. A brand user reads
@@ -1088,6 +1222,8 @@ class CommentInsightQueries:
             get_competitor_mentions,
             _mentions_type,
             "tenantCompetitorMentions",
+            states=states,
+            chains=chains,
         )
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
@@ -1097,6 +1233,8 @@ class CommentInsightQueries:
         tenant_id: strawberry.ID,
         start_date: str | None = None,
         end_date: str | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> TenantProductRegions:
         """The tenant's leading product in each state: by units sold, by
         samples handed out and by what people said, from approved recaps.
@@ -1109,4 +1247,6 @@ class CommentInsightQueries:
             get_product_regions,
             _regions_type,
             "tenantProductRegions",
+            states=states,
+            chains=chains,
         )

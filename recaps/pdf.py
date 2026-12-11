@@ -655,7 +655,7 @@ def downscale_image_bytes(
                 progressive=True,
             )
             result = out.getvalue()
-            if force_jpeg:
+            if force_jpeg or detect_image_type(data) == "heic":
                 return result or data
             return result if result and len(result) < len(data) else data
     except Exception:

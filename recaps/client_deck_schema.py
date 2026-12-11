@@ -479,7 +479,14 @@ class ClientRecapDraftQueries:
             )
 
         try:
-            return await sync_to_async(_build, thread_sensitive=True)()
+            from django.db import connection
+            from utils.db import fresh_db_connection
+
+            if connection.vendor == "sqlite" or connection.in_atomic_block:
+                return await sync_to_async(_build, thread_sensitive=True)()
+            return await sync_to_async(
+                fresh_db_connection(_build), thread_sensitive=False
+            )()
         except Exception as exc:  # noqa: BLE001
             logger.exception("clientRecapDraftPdf failed: %s", exc)
             return ClientRecapDraftPdf(
@@ -522,7 +529,14 @@ class ClientRecapDraftMutations:
             return ClientRecapDraftResult(ok=True, reason="", draft=_draft_type(draft))
 
         try:
-            return await sync_to_async(_create, thread_sensitive=True)()
+            from django.db import connection
+            from utils.db import fresh_db_connection
+
+            if connection.vendor == "sqlite" or connection.in_atomic_block:
+                return await sync_to_async(_create, thread_sensitive=True)()
+            return await sync_to_async(
+                fresh_db_connection(_create), thread_sensitive=False
+            )()
         except Exception as exc:  # noqa: BLE001
             logger.exception("createClientRecapDraft failed: %s", exc)
             return _no_draft("The draft could not be made.")

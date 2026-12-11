@@ -872,6 +872,49 @@ def generate_json(
         return None
 
 
+_HEIF_BRANDS = frozenset({b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1"})
+
+
+def _normalize_vision_image(
+    image_bytes: bytes, content_type: str | None
+) -> tuple[bytes, str]:
+    """Ensure OpenAI vision payloads never send raw `.HEIC`/`.HEIF` bytes or a
+    mismatched MIME header."""
+    raw = image_bytes or b""
+    ct_raw = (content_type or "").strip()
+    ct_lower = ct_raw.lower()
+    is_heic = (
+        (len(raw) >= 12 and raw[4:8] == b"ftyp" and raw[8:12] in _HEIF_BRANDS)
+        or "heic" in ct_lower
+        or "heif" in ct_lower
+    )
+    if is_heic and raw:
+        try:
+            from recaps.pdf import downscale_image_bytes
+
+            converted = downscale_image_bytes(
+                raw, max_dim=1280, quality=80, force_jpeg=True
+            )
+            if converted:
+                raw = converted
+        except Exception:  # noqa: BLE001
+            pass
+
+    if raw.startswith(b"\xff\xd8\xff"):
+        mime = "image/jpeg"
+    elif raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        mime = "image/png"
+    elif len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        mime = "image/webp"
+    elif raw[:6] in (b"GIF87a", b"GIF89a"):
+        mime = "image/gif"
+    elif ct_raw.startswith("image/") and "hei" not in ct_lower:
+        mime = ct_raw
+    else:
+        mime = "image/jpeg"
+    return raw, mime
+
+
 def generate_vision_json(
     system: str,
     user: str,
@@ -913,8 +956,8 @@ def generate_vision_json(
         The parsed object, or ``None`` on any mid-flight failure.
     """
     headers = _auth_headers(bypass_cap=bypass_cap)
-    mime = content_type if content_type.startswith("image/") else "image/jpeg"
-    data_url = "data:" + mime + ";base64," + base64.b64encode(image_bytes).decode("ascii")
+    norm_bytes, mime = _normalize_vision_image(image_bytes, content_type)
+    data_url = "data:" + mime + ";base64," + base64.b64encode(norm_bytes).decode("ascii")
     clean_detail = (detail or "").strip().lower()
     image_url_obj: dict = {"url": data_url}
     if clean_detail in _VALID_VISION_DETAILS:
@@ -2455,7 +2498,7 @@ def generate_multi_vision_json(
     (multi-page receipts, holistic recap QA, cross-photo consistency)."""
     headers = _auth_headers(bypass_cap=bypass_cap)
     valid_images = [
-        (raw, ct if (ct or "").startswith("image/") else "image/jpeg")
+        _normalize_vision_image(raw, ct)
         for raw, ct in images
         if raw
     ][: max(1, min(8, int(max_images or 6)))]

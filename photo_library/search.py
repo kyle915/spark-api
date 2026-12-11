@@ -403,15 +403,15 @@ def _semantic_photo_rank(
 
     try:
         with ai_telemetry_context(feature="photo_library_semantic_512"):
-            q_vecs, _q_model = embed_texts([text_query], dimensions=512, timeout=10.0)
+            q_vecs, _q_model = embed_texts([text_query], dimensions=512, timeout=4.0)
             if not q_vecs or not q_vecs[0]:
                 return None
             q_vec = q_vecs[0]
             if missing_texts:
-                new_vecs, _d_model = embed_texts(missing_texts[:80], dimensions=512, timeout=15.0)
-                if new_vecs and len(new_vecs) == len(missing_texts[:80]):
+                new_vecs, _d_model = embed_texts(missing_texts[:32], dimensions=512, timeout=4.5)
+                if new_vecs and len(new_vecs) == len(missing_texts[:32]):
                     to_store = {}
-                    for i, vec in zip(missing_indices[:80], new_vecs):
+                    for i, vec in zip(missing_indices[:32], new_vecs):
                         ckey = doc_texts[i][2]
                         cached_vecs[ckey] = vec
                         to_store[ckey] = vec

@@ -425,7 +425,15 @@ class BrandInsightMutations:
             return generate_for_tenant(tid)
 
         try:
-            counts = await sync_to_async(_run, thread_sensitive=True)()
+            from django.db import connection
+            from utils.db import fresh_db_connection
+
+            if connection.vendor == "sqlite" or connection.in_atomic_block:
+                counts = await sync_to_async(_run, thread_sensitive=True)()
+            else:
+                counts = await sync_to_async(
+                    fresh_db_connection(_run), thread_sensitive=False
+                )()
         except Exception:  # noqa: BLE001
             logger.exception("generateBrandInsights failed tenant=%s", tid)
             return BrandInsightBatchResult(
