@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import itertools
 import logging
 import mimetypes
 
@@ -70,6 +71,7 @@ logger = logging.getLogger(__name__)
 # Sentinel reference so production uses deterministic cross-worker cache keys
 # while unit tests that monkeypatch ``blob_exists`` stay isolated per fixture.
 _DEFAULT_BLOB_EXISTS = blob_exists
+_MOCK_EXISTS_SEQ = itertools.count(1)
 
 # Whitelisted widths — one for list/grid cells, one for larger previews.
 ALLOWED_WIDTHS = (400, 800)
@@ -92,7 +94,14 @@ def _thumb_exists_cache_key(thumb_blob: str) -> str:
     if blob_exists is _DEFAULT_BLOB_EXISTS:
         bucket = getattr(settings, "GS_BUCKET_NAME", "") or "default"
         return f"thumb:exists:v1:{bucket}:{digest}"
-    return f"thumb:exists:v1:m{id(blob_exists)}:{digest}"
+    tok = getattr(blob_exists, "_thumb_cache_tok", None)
+    if tok is None:
+        tok = next(_MOCK_EXISTS_SEQ)
+        try:
+            setattr(blob_exists, "_thumb_cache_tok", tok)
+        except Exception:  # noqa: BLE001
+            tok = id(blob_exists)
+    return f"thumb:exists:v1:m{tok}:{digest}"
 
 
 def _mark_thumb_exists(thumb_blob: str) -> None:

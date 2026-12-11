@@ -347,7 +347,7 @@ class TestWave9AiTerritoryAndCaching(AmbassadorsGraphQLTestCase):
             can_approve_spend=True,
         )
         ptype = event_models.ProductType.objects.create(
-            name="Beverage", created_by=self.system_user
+            name="Beverage", tenant=self.tenant, created_by=self.system_user
         )
         sku = event_models.Product.objects.create(
             name="Yuzu Ginger",
@@ -458,21 +458,30 @@ class TestWave9AiTerritoryAndCaching(AmbassadorsGraphQLTestCase):
         assert buyer_tx["rows"][0]["store_key"] == "heb-austin-1"
 
     def test_scoped_feedback_themes_and_what_changed_do_not_clobber_national_rows(self):
+        national_payload = {
+            "themes": [
+                {
+                    "section": "liked",
+                    "label": "National baseline theme",
+                    "recap_count": 2,
+                    "quote": "Great citrus finish.",
+                }
+            ],
+            "sentences": [],
+        }
         national = TenantFeedbackThemes.objects.create(
             tenant=self.tenant,
-            window_days=30,
-            themes=[{"label": "National baseline theme", "count": 9}],
+            source_hash="national-hash",
+            payload=national_payload,
             comment_count=9,
             recap_count=2,
-            comment_hash="national-hash",
-            source="rules",
         )
         scoped = get_feedback_themes(
-            self.tenant.id, days=30, states=["TX"], chains=["H-E-B"]
+            self.tenant.id, None, None, states=["TX"], chains=["H-E-B"]
         )
         assert isinstance(scoped, dict)
         national.refresh_from_db()
-        assert national.themes == [{"label": "National baseline theme", "count": 9}]
+        assert national.payload == national_payload
 
     def test_public_recap_pdf_cache_and_program_view_counter(self):
         rf = RequestFactory()

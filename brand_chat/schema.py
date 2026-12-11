@@ -477,6 +477,11 @@ class BrandChatMutations:
                     ok=False, reason=NO_BRAND, conversation_id=None, turn=None,
                     questions_left_this_hour=0,
                 )
+            scope_kwargs: dict[str, object] = {}
+            if states:
+                scope_kwargs["states"] = states
+            if chains:
+                scope_kwargs["chains"] = chains
             row = ask(
                 user,
                 tenant,
@@ -484,8 +489,7 @@ class BrandChatMutations:
                 conversation_id,
                 current_path=current_path,
                 ops_mode=ops_mode,
-                states=states,
-                chains=chains,
+                **scope_kwargs,
             )
             return BrandChatReply(
                 ok=row.status != row.STATUS_LIMITED,

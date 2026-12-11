@@ -196,22 +196,13 @@ def compute_what_changed(
     if start is None or end is None or end < start:
         return None
     prev_start, prev_end = previous_window(start, end)
-    cur_all = recap_facts(
-        tenant_id,
-        start,
-        end,
-        states=states,
-        chains=chains,
-        distributor_ids=distributor_ids,
-    )
-    prev_all = recap_facts(
-        tenant_id,
-        prev_start,
-        prev_end,
-        states=states,
-        chains=chains,
-        distributor_ids=distributor_ids,
-    )
+    scope_kw = {
+        k: v
+        for k, v in (("states", states), ("chains", chains), ("distributor_ids", distributor_ids))
+        if v
+    }
+    cur_all = recap_facts(tenant_id, start, end, **scope_kw)
+    prev_all = recap_facts(tenant_id, prev_start, prev_end, **scope_kw)
     cur = [r for r in cur_all if r["consumers"] is not None]
     prev = [r for r in prev_all if r["consumers"] is not None]
     if len(cur) < MIN_RECAPS or len(prev) < MIN_RECAPS:

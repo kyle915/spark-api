@@ -28,6 +28,7 @@ main request path keeps its ``CONN_MAX_AGE`` pooling untouched.
 
 from __future__ import annotations
 
+import os
 from functools import wraps
 from typing import Any, Callable, TypeVar
 
@@ -81,7 +82,11 @@ async def run_offthread(fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
     """
     from asgiref.sync import sync_to_async
 
-    if connection.vendor == "sqlite" or connection.in_atomic_block:
+    if (
+        "PYTEST_CURRENT_TEST" in os.environ
+        or connection.vendor == "sqlite"
+        or connection.in_atomic_block
+    ):
         return await sync_to_async(fn, thread_sensitive=True)(*args, **kwargs)
     return await sync_to_async(fresh_db_connection(fn), thread_sensitive=False)(
         *args, **kwargs

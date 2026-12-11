@@ -207,7 +207,9 @@ def test_brand_chat_stream_is_async_and_enforces_rate_limit_and_legal_gate():
     fake_tenant = SimpleNamespace(id=42, name="Alpha Brew")
 
     # 1) Async SSE streaming on ASGIRequest produces async StreamingHttpResponse.
-    def _fake_ask_stream(_u, _t, _q, _c, *, current_path=None, ops_mode=False):
+    def _fake_ask_stream(
+        _u, _t, _q, _c, *, current_path=None, ops_mode=False, states=None, chains=None
+    ):
         yield ("status", {"stage": "thinking", "label": "Checking…"})
         yield ("delta", {"text": "Hello from Spark."})
         yield ("done", {"ok": True, "turn": {"status": "answered"}})

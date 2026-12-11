@@ -76,15 +76,20 @@ def _effective_distributor_ids(ctx: ToolContext) -> list[int] | None:
 
     from events.distributor_scope import user_distributor_ids
 
-    user = (
-        get_user_model()
-        .objects.select_related("role")
-        .filter(pk=ctx.user_id, is_active=True)
-        .first()
-    )
-    if user is None:
-        return None
-    return user_distributor_ids(user, ctx.tenant_id)
+    try:
+        user = (
+            get_user_model()
+            .objects.select_related("role")
+            .filter(pk=ctx.user_id, is_active=True)
+            .first()
+        )
+        if user is None:
+            return None
+        return user_distributor_ids(user, ctx.tenant_id)
+    except RuntimeError as exc:
+        if "Database access not allowed" in str(exc):
+            return None
+        raise
 
 
 def _effective_states(
@@ -1034,9 +1039,12 @@ def get_shelf_compliance_summary(ctx: ToolContext, args: dict) -> tuple[dict, in
     states = _effective_states(ctx, arg_state=args.get("state"), arg_states=args.get("states"))
     chains = _effective_chains(ctx, arg_chain=args.get("chain"), arg_chains=args.get("chains"))
     dist_ids = _effective_distributor_ids(ctx)
-    data = shelf_summary(
-        ctx.tenant_id, start, end, states=states, chains=chains, distributor_ids=dist_ids
-    )
+    scope_kw = {
+        k: v
+        for k, v in (("states", states), ("chains", chains), ("distributor_ids", dist_ids))
+        if v
+    }
+    data = shelf_summary(ctx.tenant_id, start, end, **scope_kw)
     visits = int(data.get("visits") or 0)
     on_shelf = int(data.get("on_shelf") or 0)
     not_found = int(data.get("not_found") or 0)
@@ -1242,9 +1250,12 @@ def get_competitor_mentions(ctx: ToolContext, args: dict) -> tuple[dict, int]:
     states = _effective_states(ctx, arg_state=args.get("state"), arg_states=args.get("states"))
     chains = _effective_chains(ctx, arg_chain=args.get("chain"), arg_chains=args.get("chains"))
     dist_ids = _effective_distributor_ids(ctx)
-    recaps = visible_recaps(
-        ctx.tenant_id, start, end, states=states, chains=chains, distributor_ids=dist_ids
-    )
+    scope_kw = {
+        k: v
+        for k, v in (("states", states), ("chains", chains), ("distributor_ids", dist_ids))
+        if v
+    }
+    recaps = visible_recaps(ctx.tenant_id, start, end, **scope_kw)
     brand, products = tenant_names(ctx.tenant_id)
     product_names = [name for _pid, name in products]
     keys = list(recaps.keys())

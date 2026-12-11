@@ -38,6 +38,9 @@ def _rgba_png_bytes(width=1200, height=800) -> bytes:
 @pytest.fixture
 def gcs(monkeypatch):
     """In-memory stand-in for the GCS helpers the view uses."""
+    from django.core.cache import cache
+
+    cache.clear()
     store: dict[str, bytes] = {"recaps/photo.jpg": _jpeg_bytes()}
     content_types: dict[str, str] = {}
 

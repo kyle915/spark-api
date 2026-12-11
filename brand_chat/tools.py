@@ -76,14 +76,12 @@ def get_store_performance(ctx: mcp.ToolContext, args: dict) -> tuple[dict, int]:
     by_store: dict[tuple[str, str, bool], dict] = defaultdict(
         lambda: {"recaps": 0, "consumers": 0, "units": 0, "base": 0, "counted": 0}
     )
-    for row in recap_facts(
-        ctx.tenant_id,
-        start,
-        end,
-        states=states,
-        chains=chains,
-        distributor_ids=dist_ids,
-    ):
+    scope_kw = {
+        k: v
+        for k, v in (("states", states), ("chains", chains), ("distributor_ids", dist_ids))
+        if v
+    }
+    for row in recap_facts(ctx.tenant_id, start, end, **scope_kw):
         if state and row["state"] != state:
             continue
         # No retailer: a walk-in title's place (a festival / activation

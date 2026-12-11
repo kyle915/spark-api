@@ -21,6 +21,8 @@ from recaps.spend_amount import SpendAmountNeedsCents, guard_spend_amount
 from recaps import heic_conversion
 from recaps import metric_edits
 from recaps.envelopes import (
+    RecapApprovedNotificationMailer,  # noqa: F401
+    RecapReadyForReviewAdminMailer,  # noqa: F401
     RecapShareDigestMailer,
     RecapShareLinkMailer,
 )

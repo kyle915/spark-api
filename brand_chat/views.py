@@ -210,6 +210,12 @@ async def brand_chat_stream(request: HttpRequest):
     states = raw_states if isinstance(raw_states, list) else None
     chains = raw_chains if isinstance(raw_chains, list) else None
 
+    scope_kwargs: dict[str, object] = {}
+    if states:
+        scope_kwargs["states"] = states
+    if chains:
+        scope_kwargs["chains"] = chains
+
     def _sync_event_stream():
         try:
             for event_name, payload in service.ask_stream(
@@ -219,8 +225,7 @@ async def brand_chat_stream(request: HttpRequest):
                 conversation_id,
                 current_path=clean_current_path,
                 ops_mode=ops_mode,
-                states=states,
-                chains=chains,
+                **scope_kwargs,
             ):
                 yield _sse_frame(event_name, payload)
         except Exception:  # noqa: BLE001

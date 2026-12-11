@@ -169,14 +169,12 @@ def _quiet_state_callouts(
 ) -> list[dict]:
     quiet_from = anchor - timedelta(weeks=QUIET_WEEKS) + timedelta(days=1)
     active_from = quiet_from - timedelta(weeks=ACTIVE_WEEKS)
-    rows = recap_facts(
-        tenant_id,
-        active_from,
-        anchor,
-        states=states,
-        chains=chains,
-        distributor_ids=distributor_ids,
-    )
+    scope_kw = {
+        k: v
+        for k, v in (("states", states), ("chains", chains), ("distributor_ids", distributor_ids))
+        if v
+    }
+    rows = recap_facts(tenant_id, active_from, anchor, **scope_kw)
     recent = [r for r in rows if r["day"] >= quiet_from]
     # Filed in the quiet window and not yet approved, per state.
     waiting: dict[str, int] = {}
@@ -344,14 +342,12 @@ def _week_drop_callouts(
     last_monday = week_start(anchor) - timedelta(days=7)
     earlier_monday = last_monday - timedelta(days=7)
     last_sunday = last_monday + timedelta(days=6)
-    rows = recap_facts(
-        tenant_id,
-        earlier_monday,
-        last_sunday,
-        states=states,
-        chains=chains,
-        distributor_ids=distributor_ids,
-    )
+    scope_kw = {
+        k: v
+        for k, v in (("states", states), ("chains", chains), ("distributor_ids", distributor_ids))
+        if v
+    }
+    rows = recap_facts(tenant_id, earlier_monday, last_sunday, **scope_kw)
 
     def week(monday: date) -> tuple[int, int]:
         mine = [
@@ -431,15 +427,13 @@ def compute_callouts(
     if start is None or end is None:
         start, end = anchor - timedelta(days=DEFAULT_DAYS - 1), anchor
     found = []
+    scope_kw = {
+        k: v
+        for k, v in (("states", states), ("chains", chains), ("distributor_ids", distributor_ids))
+        if v
+    }
     found += _store_callouts(
-        recap_facts(
-            tenant_id,
-            start,
-            end,
-            states=states,
-            chains=chains,
-            distributor_ids=distributor_ids,
-        ),
+        recap_facts(tenant_id, start, end, **scope_kw),
         start,
         end,
     )

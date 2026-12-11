@@ -72,14 +72,12 @@ def chart_data(
             tenant_consumer_breakdown,
         )
 
-        data = tenant_consumer_breakdown(
-            tenant_id,
-            start,
-            end,
-            states=states,
-            chains=chains,
-            distributor_ids=distributor_ids,
-        )
+        scope_kw = {
+            k: v
+            for k, v in (("states", states), ("chains", chains), ("distributor_ids", distributor_ids))
+            if v
+        }
+        data = tenant_consumer_breakdown(tenant_id, start, end, **scope_kw)
         if chart == CHART_WEEK:
             rows = [
                 (f"Week of {_day(date.fromisoformat(w['week_start']))}", w["consumers"])
@@ -110,7 +108,8 @@ def chart_data(
     if chart == CHART_PRODUCT:
         from recaps.tenant_overview import tenant_sku_pulse
 
-        pulse = tenant_sku_pulse(tenant_id, start, end, states=states, chains=chains)
+        pulse_kw = {k: v for k, v in (("states", states), ("chains", chains)) if v}
+        pulse = tenant_sku_pulse(tenant_id, start, end, **pulse_kw)
         rows = [(i["product"], i["samples"]) for i in pulse["items"]]
         rest = pulse["total_samples"] - sum(v for _, v in rows)
         asides = [("All other products", rest)] if rest > 0 else []
