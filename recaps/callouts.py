@@ -159,15 +159,35 @@ def _store_callouts(rows: list[dict], start: date, end: date) -> list[dict]:
 
 
 def _quiet_state_callouts(
-    tenant_id: int, anchor: date, *, staff: bool = False
+    tenant_id: int,
+    anchor: date,
+    *,
+    staff: bool = False,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> list[dict]:
     quiet_from = anchor - timedelta(weeks=QUIET_WEEKS) + timedelta(days=1)
     active_from = quiet_from - timedelta(weeks=ACTIVE_WEEKS)
-    rows = recap_facts(tenant_id, active_from, anchor)
+    rows = recap_facts(
+        tenant_id,
+        active_from,
+        anchor,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    )
     recent = [r for r in rows if r["day"] >= quiet_from]
     # Filed in the quiet window and not yet approved, per state.
     waiting: dict[str, int] = {}
-    for r in pending_review(tenant_id, quiet_from, anchor):
+    for r in pending_review(
+        tenant_id,
+        quiet_from,
+        anchor,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    ):
         if r["state"]:
             waiting[r["state"]] = waiting.get(r["state"], 0) + 1
     # With too few approved recaps lately the whole program is quiet, which
@@ -258,9 +278,24 @@ def _quiet_state_callouts(
     return out
 
 
-def _product_callouts(tenant_id: int, start: date, end: date) -> list[dict]:
+def _product_callouts(
+    tenant_id: int,
+    start: date,
+    end: date,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+) -> list[dict]:
     out = []
-    for product in product_facts(tenant_id, start, end):
+    for product in product_facts(
+        tenant_id,
+        start,
+        end,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    ):
         if product["sold"] is None:
             continue  # sales are not logged per product: nothing to compare
         if product["samples"] < PRODUCT_MIN_SAMPLES:
@@ -296,13 +331,27 @@ def _product_callouts(tenant_id: int, start: date, end: date) -> list[dict]:
     return out[:1]
 
 
-def _week_drop_callouts(tenant_id: int, anchor: date) -> list[dict]:
+def _week_drop_callouts(
+    tenant_id: int,
+    anchor: date,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+) -> list[dict]:
     # The last full Monday-to-Sunday week, and the one before it.
     # The week in progress is never judged: its recaps are still coming in.
     last_monday = week_start(anchor) - timedelta(days=7)
     earlier_monday = last_monday - timedelta(days=7)
     last_sunday = last_monday + timedelta(days=6)
-    rows = recap_facts(tenant_id, earlier_monday, last_sunday)
+    rows = recap_facts(
+        tenant_id,
+        earlier_monday,
+        last_sunday,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    )
 
     def week(monday: date) -> tuple[int, int]:
         mine = [
@@ -318,7 +367,14 @@ def _week_drop_callouts(tenant_id: int, anchor: date) -> list[dict]:
         return []
     if earlier_total < DROP_MIN_CONSUMERS:
         return []
-    if pending_review(tenant_id, last_monday, last_sunday):
+    if pending_review(
+        tenant_id,
+        last_monday,
+        last_sunday,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    ):
         return []  # the latest week is still in review: not a drop yet
     drop = round((earlier_total - last_total) / earlier_total * 100)
     if drop < DROP_MIN_PCT:
@@ -364,6 +420,9 @@ def compute_callouts(
     today: date,
     *,
     staff: bool = False,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> list[dict]:
     """Every callout the rules raise for this window, most significant
     first, capped at :data:`MAX_CALLOUTS`. ``staff`` adds the callouts only
@@ -372,10 +431,41 @@ def compute_callouts(
     if start is None or end is None:
         start, end = anchor - timedelta(days=DEFAULT_DAYS - 1), anchor
     found = []
-    found += _store_callouts(recap_facts(tenant_id, start, end), start, end)
-    found += _quiet_state_callouts(tenant_id, anchor, staff=staff)
-    found += _product_callouts(tenant_id, start, end)
-    found += _week_drop_callouts(tenant_id, anchor)
+    found += _store_callouts(
+        recap_facts(
+            tenant_id,
+            start,
+            end,
+            states=states,
+            chains=chains,
+            distributor_ids=distributor_ids,
+        ),
+        start,
+        end,
+    )
+    found += _quiet_state_callouts(
+        tenant_id,
+        anchor,
+        staff=staff,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    )
+    found += _product_callouts(
+        tenant_id,
+        start,
+        end,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    )
+    found += _week_drop_callouts(
+        tenant_id,
+        anchor,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    )
     found.sort(key=lambda c: (-c["severity"], c["key"]))
     return found[:MAX_CALLOUTS]
 

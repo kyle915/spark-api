@@ -91,9 +91,11 @@ def event_distributor_q(distributor_ids: list[int]) -> Q:
     return Q(distributor_id__in=distributor_ids) | Q(request__distributor_id__in=distributor_ids)
 
 
-def recap_distributor_q(distributor_ids: list[int]) -> Q:
-    return Q(event__distributor_id__in=distributor_ids) | Q(
-        event__request__distributor_id__in=distributor_ids
+def recap_distributor_q(
+    distributor_ids: list[int], event_prefix: str = "event__"
+) -> Q:
+    return Q(**{f"{event_prefix}distributor_id__in": distributor_ids}) | Q(
+        **{f"{event_prefix}request__distributor_id__in": distributor_ids}
     )
 
 

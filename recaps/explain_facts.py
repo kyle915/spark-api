@@ -80,7 +80,48 @@ def _live(model, tenant_filter: dict, window):
     )
 
 
-def recap_facts(tenant_id: int, start: date | None, end: date | None) -> list[dict]:
+def _scope_explain_qs(
+    qs,
+    *,
+    is_custom: bool,
+    recap_prefix: str = "",
+    event_prefix: str = "event__",
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+):
+    if not states and not chains and not distributor_ids:
+        return qs
+    from events.distributor_scope import recap_distributor_q
+    from utils.graphql.territory import recap_chains_q, recap_states_q
+
+    st_q = recap_states_q(
+        states, recap_prefix=recap_prefix, event_prefix=event_prefix
+    )
+    if st_q is not None:
+        qs = qs.filter(st_q)
+    ch_q = recap_chains_q(
+        chains,
+        is_custom=is_custom,
+        recap_prefix=recap_prefix,
+        event_prefix=event_prefix,
+    )
+    if ch_q is not None:
+        qs = qs.filter(ch_q)
+    if distributor_ids:
+        qs = qs.filter(recap_distributor_q(distributor_ids, event_prefix=event_prefix))
+    return qs
+
+
+def recap_facts(
+    tenant_id: int,
+    start: date | None,
+    end: date | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+) -> list[dict]:
     """One dict per recap: ``kind``, ``id``, ``event_id``, ``day``, ``store``
     (the retailer name the store chart uses, may be blank), ``place`` (the
     folded street address, blank when there is none), ``state``, ``city``,
@@ -106,6 +147,13 @@ def recap_facts(tenant_id: int, start: date | None, end: date | None) -> list[di
         ("custom", CustomRecap, {"tenant_id": tenant_id}),
         ("legacy", Recap, {"event__tenant_id": tenant_id}),
     ):
+        scoped_live = _scope_explain_qs(
+            _live(model, tenant_filter, window),
+            is_custom=(kind == "custom"),
+            states=states,
+            chains=chains,
+            distributor_ids=distributor_ids,
+        )
         for (
             recap_id,
             day,
@@ -117,7 +165,7 @@ def recap_facts(tenant_id: int, start: date | None, end: date | None) -> list[di
             address,
             event_name,
             event_type,
-        ) in _live(model, tenant_filter, window).values_list(*_PLACE_FIELDS).iterator():
+        ) in scoped_live.values_list(*_PLACE_FIELDS).iterator():
             geo = parse_address_geo(address)
             store = _store(retailer, req_retailer, req_name, aliases=aliases)
             title_place, title_kind = (
@@ -143,12 +191,27 @@ def recap_facts(tenant_id: int, start: date | None, end: date | None) -> list[di
                 "units": None,
             }
 
-    for row in consumer_rows(tenant_id, start, end, include_archived=False):
+    for row in consumer_rows(
+        tenant_id,
+        start,
+        end,
+        include_archived=False,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    ):
         held = rows.get((row["kind"], row["id"]))
         if held is not None:
             held["consumers"] = int(row["consumers"] or 0)
 
-    conversion = conversion_window_totals(tenant_id, start, end, detail=True)
+    conversion = conversion_window_totals(
+        tenant_id,
+        start,
+        end,
+        detail=True,
+        states=states,
+        chains=chains,
+    )
     for row in conversion.get("recaps", []):
         if not row.get("counted"):
             continue
@@ -159,7 +222,15 @@ def recap_facts(tenant_id: int, start: date | None, end: date | None) -> list[di
     return list(rows.values())
 
 
-def pending_review(tenant_id: int, start: date | None, end: date | None) -> list[dict]:
+def pending_review(
+    tenant_id: int,
+    start: date | None,
+    end: date | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+) -> list[dict]:
     """Recaps that were filed and are still waiting for review: not approved,
     not archived, otherwise on the same basis as :func:`recap_facts` (the
     request is not soft-deleted, the event is on the dashboard, dated by the
@@ -176,14 +247,21 @@ def pending_review(tenant_id: int, start: date | None, end: date | None) -> list
         ("custom", CustomRecap, {"tenant_id": tenant_id}),
         ("legacy", Recap, {"event__tenant_id": tenant_id}),
     ):
-        rows = (
+        base_qs = _scope_explain_qs(
             _filter_event_window(
                 model.objects.filter(
                     archived_at__isnull=True, approved=False, **tenant_filter
                 ),
                 "event__",
                 window,
-            )
+            ),
+            is_custom=(kind == "custom"),
+            states=states,
+            chains=chains,
+            distributor_ids=distributor_ids,
+        )
+        rows = (
+            base_qs
             .annotate(_day=_event_date_expr("event__"))
             .filter(_day__isnull=False)
             .values_list("id", "_day", "event__state__code", "event__address")
@@ -194,7 +272,15 @@ def pending_review(tenant_id: int, start: date | None, end: date | None) -> list
     return out
 
 
-def product_facts(tenant_id: int, start: date | None, end: date | None) -> list[dict]:
+def product_facts(
+    tenant_id: int,
+    start: date | None,
+    end: date | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+) -> list[dict]:
     """Per catalog product: ``label``, ``samples`` handed out, the number of
     ``recaps`` that logged it, and, only where recaps carry a per-product
     "Units sold: <product>" line for it, ``sold`` and ``sold_recaps``.
@@ -230,16 +316,24 @@ def product_facts(tenant_id: int, start: date | None, end: date | None) -> list[
             bucket["recap_ids"].add((recap_field, row[recap_field]))
 
     add(
-        _approved_only(
-            _filter_event_window(
-                CustomRecapProductSample.objects.filter(
-                    custom_recap__tenant_id=tenant_id,
-                    custom_recap__archived_at__isnull=True,
+        _scope_explain_qs(
+            _approved_only(
+                _filter_event_window(
+                    CustomRecapProductSample.objects.filter(
+                        custom_recap__tenant_id=tenant_id,
+                        custom_recap__archived_at__isnull=True,
+                    ),
+                    "custom_recap__event__",
+                    window,
                 ),
-                "custom_recap__event__",
-                window,
+                "custom_recap__",
             ),
-            "custom_recap__",
+            is_custom=True,
+            recap_prefix="custom_recap__",
+            event_prefix="custom_recap__event__",
+            states=states,
+            chains=chains,
+            distributor_ids=distributor_ids,
         )
         .values(
             "custom_recap_id",
@@ -251,16 +345,24 @@ def product_facts(tenant_id: int, start: date | None, end: date | None) -> list[
         "custom_recap_id",
     )
     add(
-        _approved_only(
-            _filter_event_window(
-                ProductSamples.objects.filter(
-                    recap__event__tenant_id=tenant_id,
-                    recap__archived_at__isnull=True,
+        _scope_explain_qs(
+            _approved_only(
+                _filter_event_window(
+                    ProductSamples.objects.filter(
+                        recap__event__tenant_id=tenant_id,
+                        recap__archived_at__isnull=True,
+                    ),
+                    "recap__event__",
+                    window,
                 ),
-                "recap__event__",
-                window,
+                "recap__",
             ),
-            "recap__",
+            is_custom=False,
+            recap_prefix="recap__",
+            event_prefix="recap__event__",
+            states=states,
+            chains=chains,
+            distributor_ids=distributor_ids,
         )
         .values(
             "recap_id", "product_id", "product__name", "product__product_type__name"
@@ -296,17 +398,25 @@ def product_facts(tenant_id: int, start: date | None, end: date | None) -> list[
             by_name[p["raw_name"].casefold()] = p
     if by_name:
         lines = (
-            _approved_only(
-                _filter_event_window(
-                    CustomFieldValue.objects.filter(
-                        custom_recap__tenant_id=tenant_id,
-                        custom_recap__archived_at__isnull=True,
-                        custom_field__name__iregex=_SOLD_SKU_LINE_RE.pattern,
+            _scope_explain_qs(
+                _approved_only(
+                    _filter_event_window(
+                        CustomFieldValue.objects.filter(
+                            custom_recap__tenant_id=tenant_id,
+                            custom_recap__archived_at__isnull=True,
+                            custom_field__name__iregex=_SOLD_SKU_LINE_RE.pattern,
+                        ),
+                        "custom_recap__event__",
+                        window,
                     ),
-                    "custom_recap__event__",
-                    window,
+                    "custom_recap__",
                 ),
-                "custom_recap__",
+                is_custom=True,
+                recap_prefix="custom_recap__",
+                event_prefix="custom_recap__event__",
+                states=states,
+                chains=chains,
+                distributor_ids=distributor_ids,
             )
             .values_list("custom_field__name", "value")
             .iterator()

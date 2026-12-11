@@ -12,9 +12,10 @@ Bad / expired tokens 4xx in the SAME shape as the report flow:
 
 from __future__ import annotations
 
-import logging
-
+import hashlib
 import json
+import logging
+from django.core.cache import cache
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
@@ -66,9 +67,47 @@ def public_recap_view(request: HttpRequest, token: str) -> HttpResponse:
     return JsonResponse({"recap": recap_to_public_dict(kind, recap)})
 
 
+_PUBLIC_RECAP_PDF_CACHE_TTL_SECONDS = 600
+
+
+def _recap_pdf_cache_key(kind: str, recap_id: int, recap) -> str:
+    """Versioned cache key capturing recap identity, updated_at, approval & files."""
+    updated = getattr(recap, "updated_at", None)
+    updated_str = updated.isoformat() if hasattr(updated, "isoformat") else str(updated or "")
+    file_sig = ""
+    try:
+        if kind == "custom":
+            mgr = getattr(recap, "custom_recap_files", None)
+        else:
+            mgr = getattr(recap, "recap_files", None)
+        if mgr is not None:
+            f_ids = list(mgr.order_by("id").values_list("id", flat=True))
+            file_sig = f"{len(f_ids)}:{f_ids[-1] if f_ids else 0}"
+    except Exception:  # noqa: BLE001
+        file_sig = ""
+    raw = "|".join(
+        [
+            str(kind),
+            str(recap_id),
+            str(getattr(recap, "uuid", "") or ""),
+            updated_str,
+            "1" if getattr(recap, "approved", False) else "0",
+            file_sig,
+        ]
+    )
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+    return f"pub_pdf:recap:v1:{kind}:{recap_id}:{digest}"
+
+
 @csrf_exempt
 @require_http_methods(["GET"])
 def public_recap_pdf_view(request: HttpRequest, token: str) -> HttpResponse:
+    from recaps.report_views import _check_pdf_rate_limit
+
+    limited = _check_pdf_rate_limit(request)
+    if limited is not None:
+        return limited
+
     verified = _verify_or_4xx(token)
     if isinstance(verified, HttpResponse):
         return verified
@@ -80,20 +119,41 @@ def public_recap_pdf_view(request: HttpRequest, token: str) -> HttpResponse:
             {"error": "not_found", "message": "Recap not found."}, status=404
         )
 
+    cache_key = _recap_pdf_cache_key(kind, recap_id, recap)
+    pdf_bytes: bytes | None = None
+    cache_hit = False
     try:
-        pdf_bytes = render_shared_recap_pdf(kind, recap)
-    except Exception:
-        logger.exception(
-            "recap_share_pdf: render failed for kind=%s id=%s", kind, recap_id
-        )
-        return JsonResponse(
-            {"error": "pdf_failed", "message": "Failed to render recap PDF."},
-            status=500,
-        )
+        cached = cache.get(cache_key)
+        if isinstance(cached, (bytes, bytearray)) and cached:
+            pdf_bytes = bytes(cached)
+            cache_hit = True
+    except Exception:  # noqa: BLE001 — fail open if cache unavailable
+        pdf_bytes = None
+
+    if pdf_bytes is None:
+        try:
+            pdf_bytes = render_shared_recap_pdf(kind, recap)
+        except Exception:
+            logger.exception(
+                "recap_share_pdf: render failed for kind=%s id=%s", kind, recap_id
+            )
+            return JsonResponse(
+                {"error": "pdf_failed", "message": "Failed to render recap PDF."},
+                status=500,
+            )
+        try:
+            if pdf_bytes:
+                cache.set(
+                    cache_key, pdf_bytes, timeout=_PUBLIC_RECAP_PDF_CACHE_TTL_SECONDS
+                )
+        except Exception:  # noqa: BLE001
+            pass
 
     slug = (getattr(recap, "uuid", None) or recap_id)
     response = HttpResponse(pdf_bytes, content_type="application/pdf")
     response["Content-Disposition"] = f'inline; filename="recap-{slug}.pdf"'
+    response["X-PDF-Cache"] = "HIT" if cache_hit else "MISS"
+    response["Cache-Control"] = "private, max-age=300"
     return response
 
 

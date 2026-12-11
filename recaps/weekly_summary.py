@@ -1208,8 +1208,10 @@ class WeeklySummaryMutations:
             row, reason = generate_summary_draft(tid, start, end, period)
             return (_summary_type(row) if row is not None else None), reason
 
+        from utils.db import run_offthread
+
         try:
-            summary, reason = await sync_to_async(_build, thread_sensitive=True)()
+            summary, reason = await run_offthread(_build)
         except Exception:  # noqa: BLE001
             logger.exception("generateWeeklyClientSummary failed tenant=%s", tid)
             return _fail(REASON_UNAVAILABLE)

@@ -859,6 +859,8 @@ def build_brand_cost_rollups(
     period_start: date | None = None,
     period_end: date | None = None,
     provider_uuid: str | None = None,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Aggregate brand-visible demo costs by `store`, `program`, `provider`, or
     `month`, strictly enforcing brand workspace visibility and keeping
@@ -884,6 +886,27 @@ def build_brand_cost_rollups(
         qs = qs.filter(primary_provider__uuid=provider_uuid)
 
     visits = list(qs)
+    if states or chains:
+        from events.routing import extract_state_code
+        from utils.graphql.territory import normalize_chains, normalize_states
+
+        st_set = {s.upper() for s in normalize_states(states)}
+        ch_low = [c.casefold() for c in normalize_chains(chains)]
+        if st_set or ch_low:
+            filtered_visits = []
+            for v in visits:
+                if st_set:
+                    v_st = (v.state_code or "").strip().upper() or (
+                        extract_state_code(v.address) or ""
+                    ).upper()
+                    if v_st not in st_set:
+                        continue
+                if ch_low:
+                    hay = f"{v.chain_label or ''} {v.store_label or ''} {v.chain_key or ''}".casefold()
+                    if not any(ch in hay for ch in ch_low):
+                        continue
+                filtered_visits.append(v)
+            visits = filtered_visits
     visit_ids = [v.id for v in visits]
     lines_by_visit: dict[int, list[BrandCostLine]] = {vid: [] for vid in visit_ids}
     for line in BrandCostLine.objects.filter(

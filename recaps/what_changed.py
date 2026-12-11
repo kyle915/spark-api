@@ -182,14 +182,36 @@ def _product_move(cur: list[dict], prev: list[dict]) -> dict | None:
     return best
 
 
-def compute_what_changed(tenant_id: int, start: date | None, end: date | None) -> dict | None:
+def compute_what_changed(
+    tenant_id: int,
+    start: date | None,
+    end: date | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+) -> dict | None:
     """The figures behind the sentence, or None when there is nothing
     honest to say (no window, or too few approved recaps on either side)."""
     if start is None or end is None or end < start:
         return None
     prev_start, prev_end = previous_window(start, end)
-    cur_all = recap_facts(tenant_id, start, end)
-    prev_all = recap_facts(tenant_id, prev_start, prev_end)
+    cur_all = recap_facts(
+        tenant_id,
+        start,
+        end,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    )
+    prev_all = recap_facts(
+        tenant_id,
+        prev_start,
+        prev_end,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    )
     cur = [r for r in cur_all if r["consumers"] is not None]
     prev = [r for r in prev_all if r["consumers"] is not None]
     if len(cur) < MIN_RECAPS or len(prev) < MIN_RECAPS:
@@ -204,8 +226,22 @@ def compute_what_changed(tenant_id: int, start: date | None, end: date | None) -
     product = None
     if conversion is None:
         product = _product_move(
-            product_facts(tenant_id, start, end),
-            product_facts(tenant_id, prev_start, prev_end),
+            product_facts(
+                tenant_id,
+                start,
+                end,
+                states=states,
+                chains=chains,
+                distributor_ids=distributor_ids,
+            ),
+            product_facts(
+                tenant_id,
+                prev_start,
+                prev_end,
+                states=states,
+                chains=chains,
+                distributor_ids=distributor_ids,
+            ),
         )
     return {
         "days": (end - start).days + 1,

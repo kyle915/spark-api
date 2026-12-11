@@ -732,7 +732,15 @@ def recap_places(
     return places
 
 
-def product_lines(tenant_id: int, start: date | None, end: date | None) -> list[dict]:
+def product_lines(
+    tenant_id: int,
+    start: date | None,
+    end: date | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+) -> list[dict]:
     """Per-product numbers on approved recaps, with no model involved.
 
     Each line: ``recap`` key, ``product`` name, ``measure`` (``sold`` or
@@ -742,8 +750,10 @@ def product_lines(tenant_id: int, start: date | None, end: date | None) -> list[
     sold total has no per-product sold. Sampled is the recap's per-product
     sample rows: what was recorded as handed out.
     """
+    from events.distributor_scope import recap_distributor_q
     from events.models import Product
     from recaps.catalog_hygiene import is_placeholder_sku_name, smart_case_shouting_sku
+    from utils.graphql.territory import recap_chains_q, recap_states_q
 
     window = _inclusive_dates_to_window(start, end)
     _brand, products = tenant_names(tenant_id)
@@ -753,6 +763,20 @@ def product_lines(tenant_id: int, start: date | None, end: date | None) -> list[
         if pid in display_by_pid and raw_name:
             catalog.setdefault(normalise(raw_name), display_by_pid[pid])
     lines: list[dict] = []
+
+    def _scope_qs(qs, *, is_custom: bool, recap_prefix: str):
+        ev_prefix = f"{recap_prefix}event__"
+        st_q = recap_states_q(states, recap_prefix=recap_prefix, event_prefix=ev_prefix)
+        if st_q is not None:
+            qs = qs.filter(st_q)
+        ch_q = recap_chains_q(
+            chains, is_custom=is_custom, recap_prefix=recap_prefix, event_prefix=ev_prefix
+        )
+        if ch_q is not None:
+            qs = qs.filter(ch_q)
+        if distributor_ids:
+            qs = qs.filter(recap_distributor_q(distributor_ids, event_prefix=ev_prefix))
+        return qs
 
     def _add(recap: str, name: str, measure: str, units) -> None:
         name = " ".join((name or "").split())
@@ -776,25 +800,37 @@ def product_lines(tenant_id: int, start: date | None, end: date | None) -> list[
             "C",
             CustomRecapProductSample.objects.filter(custom_recap__tenant_id=tenant_id),
             "custom_recap__",
+            True,
         ),
-        ("L", ProductSamples.objects.filter(recap__event__tenant_id=tenant_id), "recap__"),
+        (
+            "L",
+            ProductSamples.objects.filter(recap__event__tenant_id=tenant_id),
+            "recap__",
+            False,
+        ),
     )
-    for prefix, queryset, recap in samples:
-        rows = _client_visible(queryset, f"{recap}event__", recap, window).values_list(
-            f"{recap}id", "product__name", "quantity"
-        )
+    for prefix, queryset, recap, is_custom in samples:
+        rows = _scope_qs(
+            _client_visible(queryset, f"{recap}event__", recap, window),
+            is_custom=is_custom,
+            recap_prefix=recap,
+        ).values_list(f"{recap}id", "product__name", "quantity")
         for recap_id, name, quantity in rows.iterator():
             _add(f"{prefix}{recap_id}", name, "sampled", quantity)
 
     fields: dict[int, list[tuple[str | None, str | None]]] = {}
-    sold = _client_visible(
-        CustomFieldValue.objects.filter(
-            custom_recap__tenant_id=tenant_id,
-            custom_field__name__iregex=_SOLD_SKU_IREGEX,
+    sold = _scope_qs(
+        _client_visible(
+            CustomFieldValue.objects.filter(
+                custom_recap__tenant_id=tenant_id,
+                custom_field__name__iregex=_SOLD_SKU_IREGEX,
+            ),
+            "custom_recap__event__",
+            "custom_recap__",
+            window,
         ),
-        "custom_recap__event__",
-        "custom_recap__",
-        window,
+        is_custom=True,
+        recap_prefix="custom_recap__",
     ).values_list("custom_recap_id", "custom_field__name", "value")
     for recap_id, name, value in sold.iterator():
         fields.setdefault(recap_id, []).append((name, value))

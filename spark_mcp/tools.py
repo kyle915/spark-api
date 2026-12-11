@@ -57,6 +57,88 @@ class ToolContext:
     tenant_name: str
     user_id: int
     connection: object
+    states: list[str] | None = None
+    chains: list[str] | None = None
+    distributor_ids: list[int] | None = None
+
+
+_IMPOSSIBLE_STATE = "__NO_STATE_MATCH__"
+_IMPOSSIBLE_CHAIN = "__NO_CHAIN_MATCH__"
+
+
+def _effective_distributor_ids(ctx: ToolContext) -> list[int] | None:
+    """Resolve assigned distributor IDs for broker-scoped callers (Ask Spark & MCP)."""
+    if ctx.distributor_ids is not None:
+        return list(ctx.distributor_ids) if ctx.distributor_ids else None
+    if not ctx.user_id:
+        return None
+    from django.contrib.auth import get_user_model
+
+    from events.distributor_scope import user_distributor_ids
+
+    user = (
+        get_user_model()
+        .objects.select_related("role")
+        .filter(pk=ctx.user_id, is_active=True)
+        .first()
+    )
+    if user is None:
+        return None
+    return user_distributor_ids(user, ctx.tenant_id)
+
+
+def _effective_states(
+    ctx: ToolContext,
+    *,
+    arg_state: str | None = None,
+    arg_states: list[str] | None = None,
+) -> list[str] | None:
+    """Merge pinned UI territory states with optional tool-arg states without escaping scope."""
+    from utils.graphql.territory import normalize_states
+
+    pinned = normalize_states(ctx.states)
+    requested_raw: list[str] = []
+    if arg_state:
+        requested_raw.append(arg_state)
+    if arg_states:
+        requested_raw.extend(arg_states)
+    requested = normalize_states(requested_raw)
+    if pinned and requested:
+        pinned_set = set(pinned)
+        inter = [s for s in requested if s in pinned_set]
+        return inter if inter else [_IMPOSSIBLE_STATE]
+    if pinned:
+        return pinned
+    return requested or None
+
+
+def _effective_chains(
+    ctx: ToolContext,
+    *,
+    arg_chain: str | None = None,
+    arg_chains: list[str] | None = None,
+) -> list[str] | None:
+    """Merge pinned UI territory chains with optional tool-arg chains without escaping scope."""
+    from utils.graphql.territory import normalize_chains
+
+    pinned = normalize_chains(ctx.chains)
+    requested_raw: list[str] = []
+    if arg_chain:
+        requested_raw.append(arg_chain)
+    if arg_chains:
+        requested_raw.extend(arg_chains)
+    requested = normalize_chains(requested_raw)
+    if pinned and requested:
+        pinned_low = [c.casefold() for c in pinned]
+        inter = [
+            r
+            for r in requested
+            if any(p in r.casefold() or r.casefold() in p for p in pinned_low)
+        ]
+        return inter if inter else [_IMPOSSIBLE_CHAIN]
+    if pinned:
+        return pinned
+    return requested or None
 
 
 # ─── Argument helpers ──────────────────────────────────────────────
@@ -141,7 +223,15 @@ def _recap_url(kind: str, uuid) -> str:
 # ─── Tools ─────────────────────────────────────────────────────────
 
 
-def _kpi_block(tenant_id: int, start: date, end: date) -> dict:
+def _kpi_block(
+    tenant_id: int,
+    start: date,
+    end: date,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+) -> dict:
     from recaps.tenant_overview import (
         _inclusive_dates_to_window,
         _tenant_event_recap_counts_window,
@@ -149,8 +239,20 @@ def _kpi_block(tenant_id: int, start: date, end: date) -> dict:
     )
 
     window = _inclusive_dates_to_window(start, end)
-    totals = _tenant_kpi_totals_window(tenant_id, window)
-    events, recaps = _tenant_event_recap_counts_window(tenant_id, window)
+    totals = _tenant_kpi_totals_window(
+        tenant_id,
+        window,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    )
+    events, recaps = _tenant_event_recap_counts_window(
+        tenant_id,
+        window,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    )
     sampled = totals.consumers_reached
     return {
         "start_date": start.isoformat(),
@@ -174,13 +276,27 @@ def _kpi_block(tenant_id: int, start: date, end: date) -> dict:
 
 def get_program_kpis(ctx: ToolContext, args: dict) -> tuple[dict, int]:
     start, end = date_range(args)
-    current = _kpi_block(ctx.tenant_id, start, end)
+    states = _effective_states(ctx, arg_state=args.get("state"), arg_states=args.get("states"))
+    chains = _effective_chains(ctx, arg_chain=args.get("chain"), arg_chains=args.get("chains"))
+    dist_ids = _effective_distributor_ids(ctx)
+    current = _kpi_block(
+        ctx.tenant_id, start, end, states=states, chains=chains, distributor_ids=dist_ids
+    )
     span = (end - start).days + 1
     prev_end = start - timedelta(days=1)
-    previous = _kpi_block(ctx.tenant_id, prev_end - timedelta(days=span - 1), prev_end)
+    previous = _kpi_block(
+        ctx.tenant_id,
+        prev_end - timedelta(days=span - 1),
+        prev_end,
+        states=states,
+        chains=chains,
+        distributor_ids=dist_ids,
+    )
     return (
         {
             "brand": ctx.tenant_name,
+            **({"states": states} if states and states != [_IMPOSSIBLE_STATE] else {}),
+            **({"chains": chains} if chains and chains != [_IMPOSSIBLE_CHAIN] else {}),
             "basis": (
                 "Approved recaps only, dated by the event date. Same source as the "
                 "Program KPIs on the Spark dashboard."
@@ -199,12 +315,14 @@ def _store_label(aliases, *names):
 
 
 def list_recaps(ctx: ToolContext, args: dict) -> tuple[dict, int]:
+    from events.distributor_scope import recap_distributor_q
     from events.retailer_aliases import accepted_alias_map
     from events.routing import extract_state_code
     from recaps.consumer_breakdown import _numbered, consumer_rows
     from recaps.feedback_themes import _client_visible
     from recaps.models import CustomRecap, Recap
     from recaps.tenant_overview import _event_date_expr, _inclusive_dates_to_window
+    from utils.graphql.territory import recap_chains_q, recap_states_q
 
     start, end = date_range(args)
     limit = _int_arg(args, "limit", DEFAULT_PAGE, 1, MAX_PAGE)
@@ -212,6 +330,9 @@ def list_recaps(ctx: ToolContext, args: dict) -> tuple[dict, int]:
     offset = _decode_cursor(cursor, start, end) if cursor else 0
     tid = ctx.tenant_id
     window = _inclusive_dates_to_window(start, end)
+    states = _effective_states(ctx, arg_state=args.get("state"), arg_states=args.get("states"))
+    chains = _effective_chains(ctx, arg_chain=args.get("chain"), arg_chains=args.get("chains"))
+    dist_ids = _effective_distributor_ids(ctx)
 
     # (day, kind, id) for every client-visible recap in the window; the
     # window is capped at a year so this stays small.
@@ -226,6 +347,22 @@ def list_recaps(ctx: ToolContext, args: dict) -> tuple[dict, int]:
         .annotate(_day=_event_date_expr("event__"))
         .filter(_day__isnull=False)
     )
+    c_st_q = recap_states_q(states)
+    c_ch_q = recap_chains_q(chains, is_custom=True)
+    l_st_q = recap_states_q(states)
+    l_ch_q = recap_chains_q(chains, is_custom=False)
+    if c_st_q is not None:
+        custom_qs = custom_qs.filter(c_st_q)
+    if c_ch_q is not None:
+        custom_qs = custom_qs.filter(c_ch_q)
+    if l_st_q is not None:
+        legacy_qs = legacy_qs.filter(l_st_q)
+    if l_ch_q is not None:
+        legacy_qs = legacy_qs.filter(l_ch_q)
+    if dist_ids:
+        dist_q = recap_distributor_q(dist_ids)
+        custom_qs = custom_qs.filter(dist_q)
+        legacy_qs = legacy_qs.filter(dist_q)
     keys += [(d, "custom", i) for i, d in custom_qs.values_list("id", "_day")]
     keys += [(d, "legacy", i) for i, d in legacy_qs.values_list("id", "_day")]
     keys.sort(key=lambda k: (k[0], k[2]), reverse=True)
@@ -237,7 +374,15 @@ def list_recaps(ctx: ToolContext, args: dict) -> tuple[dict, int]:
     aliases = accepted_alias_map(tid)
     consumers = {
         (r["kind"], r["id"]): r["consumers"]
-        for r in consumer_rows(tid, start, end, include_archived=False)
+        for r in consumer_rows(
+            tid,
+            start,
+            end,
+            include_archived=False,
+            states=states,
+            chains=chains,
+            distributor_ids=dist_ids,
+        )
         if (r["kind"] == "custom" and r["id"] in custom_ids)
         or (r["kind"] == "legacy" and r["id"] in legacy_ids)
     }
@@ -316,6 +461,9 @@ def get_consumer_breakdown(ctx: ToolContext, args: dict) -> tuple[dict, int]:
     if by not in BREAKDOWN_DIMENSIONS:
         raise ToolInputError("by must be one of: store, state, week, product.")
     start, end = date_range(args)
+    states = _effective_states(ctx, arg_state=args.get("state"), arg_states=args.get("states"))
+    chains = _effective_chains(ctx, arg_chain=args.get("chain"), arg_chains=args.get("chains"))
+    dist_ids = _effective_distributor_ids(ctx)
     base = {
         "brand": ctx.tenant_name,
         "start_date": start.isoformat(),
@@ -326,7 +474,14 @@ def get_consumer_breakdown(ctx: ToolContext, args: dict) -> tuple[dict, int]:
         from recaps.comment_insights import product_lines
 
         totals: dict[str, dict] = {}
-        for line in product_lines(ctx.tenant_id, start, end):
+        for line in product_lines(
+            ctx.tenant_id,
+            start,
+            end,
+            states=states,
+            chains=chains,
+            distributor_ids=dist_ids,
+        ):
             row = totals.setdefault(
                 line["product"],
                 {"product": line["product"], "units_sold": 0, "units_sampled": 0, "_recaps": set()},
@@ -360,7 +515,14 @@ def get_consumer_breakdown(ctx: ToolContext, args: dict) -> tuple[dict, int]:
 
     from recaps.consumer_breakdown import tenant_consumer_breakdown
 
-    data = tenant_consumer_breakdown(ctx.tenant_id, start, end)
+    data = tenant_consumer_breakdown(
+        ctx.tenant_id,
+        start,
+        end,
+        states=states,
+        chains=chains,
+        distributor_ids=dist_ids,
+    )
     key = {"store": "by_store", "state": "by_state", "week": "by_week"}[by]
     rows = data[key]
     base.update(
@@ -668,6 +830,11 @@ def _brand_workspace_access(ctx: ToolContext):
     if user is None or tenant is None:
         raise ToolInputError("This connection's brand could not be loaded.")
 
+    if _effective_distributor_ids(ctx):
+        raise ToolInputError(
+            "Distributor-scoped accounts cannot view consolidated brand cost, POS, or rebate totals."
+        )
+
     if is_ignite_staff_user(user):
         return ResolvedWorkspaceAccess(
             user=user,
@@ -864,7 +1031,12 @@ def get_shelf_compliance_summary(ctx: ToolContext, args: dict) -> tuple[dict, in
     from recaps.shelf_check import shelf_summary
 
     start, end = date_range(args)
-    data = shelf_summary(ctx.tenant_id, start, end)
+    states = _effective_states(ctx, arg_state=args.get("state"), arg_states=args.get("states"))
+    chains = _effective_chains(ctx, arg_chain=args.get("chain"), arg_chains=args.get("chains"))
+    dist_ids = _effective_distributor_ids(ctx)
+    data = shelf_summary(
+        ctx.tenant_id, start, end, states=states, chains=chains, distributor_ids=dist_ids
+    )
     visits = int(data.get("visits") or 0)
     on_shelf = int(data.get("on_shelf") or 0)
     not_found = int(data.get("not_found") or 0)
@@ -1067,7 +1239,12 @@ def get_competitor_mentions(ctx: ToolContext, args: dict) -> tuple[dict, int]:
     from recaps.comment_insights import is_own_name, normalise, tenant_names
 
     start, end = date_range(args, default_days=90)
-    recaps = visible_recaps(ctx.tenant_id, start, end)
+    states = _effective_states(ctx, arg_state=args.get("state"), arg_states=args.get("states"))
+    chains = _effective_chains(ctx, arg_chain=args.get("chain"), arg_chains=args.get("chains"))
+    dist_ids = _effective_distributor_ids(ctx)
+    recaps = visible_recaps(
+        ctx.tenant_id, start, end, states=states, chains=chains, distributor_ids=dist_ids
+    )
     brand, products = tenant_names(ctx.tenant_id)
     product_names = [name for _pid, name in products]
     keys = list(recaps.keys())
@@ -1192,14 +1369,15 @@ def get_sku_scorecard(ctx: ToolContext, args: dict) -> tuple[dict, int]:
     start, end = date_range(args, default_days=90)
     limit = _int_arg(args, "limit", 15, 1, 30)
     state = (args.get("state") or "").strip().upper() if isinstance(args.get("state"), str) else ""
-    states = [state] if len(state) == 2 else None
+    states = _effective_states(ctx, arg_state=state if len(state) == 2 else None)
+    chains = _effective_chains(ctx, arg_chain=args.get("chain"), arg_chains=args.get("chains"))
     sc = _compute_scorecard_sync(
         tenant_id=ctx.tenant_id,
         tenant_name=ctx.tenant_name,
         start_d=start,
         end_d=end,
         states=states,
-        chains=None,
+        chains=chains,
         product_ids=None,
         limit=limit,
         skip_ai_themes=True,
@@ -1214,7 +1392,13 @@ def get_sku_scorecard(ctx: ToolContext, args: dict) -> tuple[dict, int]:
             "conversion_pct": it.conversion_pct,
             "first_time_pct": it.first_time_pct,
             "top_retailers": [
-                {"retailer": r.name, "demos": r.demos, "units_sold": r.units_sold}
+                {
+                    "retailer": r.retailer_name,
+                    "demos": r.demos_count,
+                    "samples": r.samples_count,
+                    "units_sold": r.units_sold,
+                    "conversion_pct": r.conversion_pct,
+                }
                 for r in (it.top_retailers or [])[:3]
             ],
         }
@@ -1245,12 +1429,15 @@ def get_cohort_and_repeat_curves(ctx: ToolContext, args: dict) -> tuple[dict, in
     if group_by not in {"retailer", "market"}:
         raise ToolInputError("group_by must be 'retailer' or 'market'.")
     state = (args.get("state") or "").strip().upper() if isinstance(args.get("state"), str) else ""
-    states = [state] if len(state) == 2 else None
+    states = _effective_states(ctx, arg_state=state if len(state) == 2 else None)
+    chains = _effective_chains(ctx, arg_chain=args.get("chain"), arg_chains=args.get("chains"))
 
     cohorts = build_cohort_matrix(
-        ctx.tenant_id, start, end, group_by=group_by, states=states
+        ctx.tenant_id, start, end, group_by=group_by, states=states, chains=chains
     )
-    curve = build_repeat_visit_curve(ctx.tenant_id, start, end, states=states)
+    curve = build_repeat_visit_curve(
+        ctx.tenant_id, start, end, states=states, chains=chains
+    )
     cohort_rows = [
         {
             "label": r.get("label"),
@@ -1429,12 +1616,16 @@ def get_voice_intelligence(ctx: ToolContext, args: dict) -> tuple[dict, int]:
         raise ToolInputError("chain must be text.")
     chain = raw_chain.strip() if isinstance(raw_chain, str) and raw_chain.strip() else None
 
+    states = _effective_states(ctx, arg_state=state)
+    chains = _effective_chains(ctx, arg_chain=chain)
+    dist_ids = _effective_distributor_ids(ctx)
     payload = build_voice_intelligence(
         ctx.tenant_id,
         start=start,
         end=end,
-        states=[state] if state else None,
-        chains=[chain] if chain else None,
+        states=states,
+        chains=chains,
+        distributor_ids=dist_ids,
     )
     top_objections = list(payload.get("top_objections") or [])[:limit]
     top_competitors = list(payload.get("top_competitors") or [])[:limit]

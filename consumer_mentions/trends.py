@@ -29,7 +29,6 @@ from collections import Counter, defaultdict
 from datetime import date
 
 import strawberry
-from asgiref.sync import sync_to_async
 
 from recaps.comment_insights import is_own_name, normalise, tenant_names
 from recaps.feedback_themes import _client_visible, _parse_date, _short_quote
@@ -79,20 +78,36 @@ def _month_name(key: tuple[int, int]) -> str:
     return calendar.month_name[key[1]]
 
 
-def visible_recaps(tenant_id: int, start: date, end: date) -> dict[str, date]:
+def visible_recaps(
+    tenant_id: int,
+    start: date,
+    end: date,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+) -> dict[str, date]:
     """Recaps a brand may be shown with their event date, keyed ``L<id>`` /
     ``C<id>``."""
+    from events.distributor_scope import recap_distributor_q
+    from utils.graphql.territory import recap_chains_q, recap_states_q
+
     window = _inclusive_dates_to_window(start, end)
     out: dict[str, date] = {}
     for prefix, queryset in (
         ("L", Recap.objects.filter(event__tenant_id=tenant_id)),
         ("C", CustomRecap.objects.filter(tenant_id=tenant_id)),
     ):
-        rows = (
-            _client_visible(queryset, "event__", "", window)
-            .annotate(_day=_event_date_expr("event__"))
-            .values_list("id", "_day")
-        )
+        scoped = _client_visible(queryset, "event__", "", window)
+        st_q = recap_states_q(states)
+        if st_q is not None:
+            scoped = scoped.filter(st_q)
+        ch_q = recap_chains_q(chains, is_custom=(prefix == "C"))
+        if ch_q is not None:
+            scoped = scoped.filter(ch_q)
+        if distributor_ids:
+            scoped = scoped.filter(recap_distributor_q(distributor_ids))
+        rows = scoped.annotate(_day=_event_date_expr("event__")).values_list("id", "_day")
         for recap_id, day in rows.iterator():
             if day is None:
                 continue
@@ -289,7 +304,15 @@ def headlines(themes, brands, read, months, compare) -> list[str]:
     return [line for line in out if numbers_are_grounded(line, facts)]
 
 
-def get_mention_trends(tenant_id: int, end: date | None = None, months: int = DEFAULT_MONTHS) -> dict:
+def get_mention_trends(
+    tenant_id: int,
+    end: date | None = None,
+    months: int = DEFAULT_MONTHS,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+) -> dict:
     """The card for a brand: ``status`` is ``ready``, ``not_tagged`` (no
     recap has been read yet), ``too_few`` (under :data:`MIN_RECAPS` recaps
     read in the months shown) or ``unavailable``."""
@@ -300,7 +323,14 @@ def get_mention_trends(tenant_id: int, end: date | None = None, months: int = DE
     months = max(2, min(MAX_MONTHS, int(months or DEFAULT_MONTHS)))
     keys = month_keys(end, months)
     start = date(keys[0][0], keys[0][1], 1)
-    recaps = visible_recaps(tenant_id, start, end)
+    recaps = visible_recaps(
+        tenant_id,
+        start,
+        end,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    )
     rows = RecapMentionTag.objects.filter(tenant_id=tenant_id, recap_key__in=list(recaps))
     tags: dict[str, dict] = {}
     tagged_at = None
@@ -417,27 +447,41 @@ class MentionTrendQueries:
         tenant_id: strawberry.ID,
         end_date: str | None = None,
         months: int | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> TenantMentionTrends:
         """Themes and other brands in consumer comments on approved recaps,
         by calendar month (event date), for the ``months`` months ending
         with ``end_date``'s (default: this month, six months). A brand user
         reads their own tenant whatever id is passed; Ignite staff may pass
         any tenant. Never raises: a failure is ``status: "unavailable"``."""
+        from events.distributor_scope import user_distributor_ids
         from recaps.report_types import _CampaignReportService
         from tenants.models import Tenant
+        from utils.db import run_offthread
 
         end = _parse_date(end_date)
+        req = getattr(info.context, "request", None)
+        user = getattr(req, "user", None)
 
         def _run(target: int):
             if not Tenant.objects.filter(id=target).exists():
                 return None
-            return get_mention_trends(target, end, months or DEFAULT_MONTHS)
+            dids = user_distributor_ids(user, target) if user is not None else None
+            return get_mention_trends(
+                target,
+                end,
+                months or DEFAULT_MONTHS,
+                states=states,
+                chains=chains,
+                distributor_ids=dids,
+            )
 
         try:
             target = await _CampaignReportService().resolve_target_tenant_id(info, tenant_id)
             if target is None:
                 return _to_type(None)
-            data = await sync_to_async(_run, thread_sensitive=True)(target)
+            data = await run_offthread(_run, target)
         except Exception:  # noqa: BLE001
             logger.exception("tenantMentionTrends failed")
             return _to_type(None)

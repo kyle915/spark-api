@@ -14,7 +14,6 @@ from datetime import date
 from typing import Any
 
 import strawberry
-from asgiref.sync import sync_to_async
 from django.db.models import Q
 
 from utils.graphql.permissions import StrictIsAuthenticated
@@ -487,6 +486,49 @@ def build_voice_intelligence(
     distributor_ids: list[int] | None = None,
 ) -> dict[str, Any]:
     """Query approved recaps + ``RecapAiReview.feedback_extract`` for ``tenant_id``."""
+    from recaps.report_cache import cached_tenant_report
+    from utils.graphql.territory import normalize_chains, normalize_states
+
+    norm_states = sorted(normalize_states(states))
+    norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+    norm_dist = sorted(distributor_ids) if distributor_ids is not None else None
+    cache_params: dict[str, Any] = {
+        "start": start.isoformat() if start else None,
+        "end": end.isoformat() if end else None,
+    }
+    if norm_states:
+        cache_params["states"] = norm_states
+    if norm_chains:
+        cache_params["chains"] = norm_chains
+    if norm_dist is not None:
+        cache_params["dist"] = norm_dist
+
+    return cached_tenant_report(
+        "tenant_voice_intelligence",
+        tenant_id,
+        cache_params,
+        lambda: _build_voice_intelligence_uncached(
+            tenant_id,
+            start=start,
+            end=end,
+            states=norm_states or None,
+            chains=norm_chains or None,
+            distributor_ids=norm_dist,
+        ),
+        deepcopy_result=False,
+    )
+
+
+def _build_voice_intelligence_uncached(
+    tenant_id: int,
+    *,
+    start: date | None = None,
+    end: date | None = None,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+) -> dict[str, Any]:
+    """Uncached aggregation of approved recaps + ``RecapAiReview.feedback_extract``."""
     from recaps.models import (
         CustomRecap,
         CustomRecapProductSample,
@@ -728,4 +770,6 @@ class VoiceIntelligenceQueries:
             )
             return _to_gql(tenant_id, payload)
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        from utils.db import run_offthread
+
+        return await run_offthread(_run)

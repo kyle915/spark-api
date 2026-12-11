@@ -980,6 +980,52 @@ def revert_sku_studio_packshot(
     }
 
 
+def _load_sku_reference_images(
+    products: list[Any], *, max_refs: int = 4
+) -> list[tuple[str, bytes, str]]:
+    """Pre-read SKU blob names on the caller thread, then fetch & resize in parallel."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    candidates: list[tuple[int, str]] = []
+    for idx, p in enumerate(products):
+        if len(candidates) >= max_refs:
+            break
+        blob = getattr(p.image, "name", None) if p.image else None
+        if not blob:
+            continue
+        clean_blob = extract_blob_name_from_url(blob)
+        if not clean_blob:
+            continue
+        candidates.append((idx + 1, clean_blob))
+
+    if not candidates:
+        return []
+
+    def _fetch_one(item: tuple[int, str]) -> tuple[str, bytes, str] | None:
+        slot, clean_blob = item
+        try:
+            raw = download_blob_bytes(clean_blob)
+            if not raw:
+                return None
+            prep_bytes, prep_mime, prep_ext = _prepare_reference_image(
+                raw, max_side=768
+            )
+            return (f"sku_{slot}.{prep_ext}", prep_bytes, prep_mime)
+        except Exception:  # noqa: BLE001 — fail open if a single SKU image fails
+            return None
+
+    if len(candidates) == 1:
+        one = _fetch_one(candidates[0])
+        return [one] if one is not None else []
+
+    out: list[tuple[str, bytes, str]] = []
+    with ThreadPoolExecutor(max_workers=min(4, len(candidates))) as pool:
+        for res in pool.map(_fetch_one, candidates):
+            if res is not None:
+                out.append(res)
+    return out
+
+
 def generate_pitch_cover_banner(
     *,
     tenant: Tenant,
@@ -995,25 +1041,7 @@ def generate_pitch_cover_banner(
         .order_by("product_type__name", "name", "id")[:12]
     )
     sku_names = [p.name.strip() for p in products if (p.name or "").strip()]
-
-    ref_images: list[tuple[str, bytes, str]] = []
-    for idx, p in enumerate(products):
-        if len(ref_images) >= 4:
-            break
-        blob = getattr(p.image, "name", None) if p.image else None
-        if not blob:
-            continue
-        try:
-            clean_blob = extract_blob_name_from_url(blob)
-            raw = download_blob_bytes(clean_blob) if clean_blob else None
-            if not raw:
-                continue
-            prep_bytes, prep_mime, prep_ext = _prepare_reference_image(
-                raw, max_side=768
-            )
-            ref_images.append((f"sku_{idx + 1}.{prep_ext}", prep_bytes, prep_mime))
-        except Exception:  # noqa: BLE001
-            continue
+    ref_images = _load_sku_reference_images(products, max_refs=4)
 
     style_hint = " ".join((cover_style or "").split())[:140]
     custom_notes = " ".join((cover_notes or "").split())[:300]
@@ -1101,25 +1129,7 @@ def generate_retail_shelf_concept(
         .order_by("product_type__name", "name", "id")[:12]
     )
     sku_names = [p.name.strip() for p in products if (p.name or "").strip()]
-
-    ref_images: list[tuple[str, bytes, str]] = []
-    for idx, p in enumerate(products):
-        if len(ref_images) >= 4:
-            break
-        blob = getattr(p.image, "name", None) if p.image else None
-        if not blob:
-            continue
-        try:
-            clean_blob = extract_blob_name_from_url(blob)
-            raw = download_blob_bytes(clean_blob) if clean_blob else None
-            if not raw:
-                continue
-            prep_bytes, prep_mime, prep_ext = _prepare_reference_image(
-                raw, max_side=768
-            )
-            ref_images.append((f"sku_{idx + 1}.{prep_ext}", prep_bytes, prep_mime))
-        except Exception:  # noqa: BLE001
-            continue
+    ref_images = _load_sku_reference_images(products, max_refs=4)
 
     from tenants.brand_kit import _format_msrp, effective_target_msrp
 
@@ -1228,24 +1238,7 @@ def generate_ideal_tasting_setup(
 
     # Attach up to 4 existing SKU images via /v1/images/edits so OpenAI renders
     # the brand's REAL bottles/cans directly on the tasting table.
-    ref_images: list[tuple[str, bytes, str]] = []
-    for idx, p in enumerate(products):
-        if len(ref_images) >= 4:
-            break
-        blob = getattr(p.image, "name", None) if p.image else None
-        if not blob:
-            continue
-        try:
-            clean_blob = extract_blob_name_from_url(blob)
-            raw = download_blob_bytes(clean_blob) if clean_blob else None
-            if not raw:
-                continue
-            prep_bytes, prep_mime, prep_ext = _prepare_reference_image(
-                raw, max_side=768
-            )
-            ref_images.append((f"sku_{idx + 1}.{prep_ext}", prep_bytes, prep_mime))
-        except Exception:  # noqa: BLE001 — fail open if a single SKU image fails
-            continue
+    ref_images = _load_sku_reference_images(products, max_refs=4)
 
     from tenants.brand_kit import _format_msrp, effective_target_msrp
 
@@ -1382,10 +1375,7 @@ def brand_kit_studio_status_view(request: HttpRequest) -> JsonResponse:
     return resp
 
 
-@csrf_exempt
-@require_POST
-def brand_kit_studio_sku_packshot_view(request: HttpRequest) -> JsonResponse:
-    """POST `/api/brand-kit/studio/sku-packshot` — 1-click SKU studio packshot."""
+def _handle_sku_packshot(request: HttpRequest) -> JsonResponse:
     user = _authenticated_user(request)
     if user is None:
         return JsonResponse(
@@ -1458,8 +1448,14 @@ def brand_kit_studio_sku_packshot_view(request: HttpRequest) -> JsonResponse:
 
 @csrf_exempt
 @require_POST
-def brand_kit_studio_revert_sku_packshot_view(request: HttpRequest) -> JsonResponse:
-    """POST `/api/brand-kit/studio/sku-packshot/revert` — restore previous SKU image."""
+async def brand_kit_studio_sku_packshot_view(request: HttpRequest) -> JsonResponse:
+    """POST `/api/brand-kit/studio/sku-packshot` — 1-click SKU studio packshot."""
+    from utils.db import run_offthread
+
+    return await run_offthread(_handle_sku_packshot, request)
+
+
+def _handle_revert_sku_packshot(request: HttpRequest) -> JsonResponse:
     user = _authenticated_user(request)
     if user is None:
         return JsonResponse(
@@ -1496,8 +1492,14 @@ def brand_kit_studio_revert_sku_packshot_view(request: HttpRequest) -> JsonRespo
 
 @csrf_exempt
 @require_POST
-def brand_kit_studio_pitch_cover_view(request: HttpRequest) -> JsonResponse:
-    """POST `/api/brand-kit/studio/pitch-cover` — 16:9 Buyer Proof Pack / Pitch Cover."""
+async def brand_kit_studio_revert_sku_packshot_view(request: HttpRequest) -> JsonResponse:
+    """POST `/api/brand-kit/studio/sku-packshot/revert` — restore previous SKU image."""
+    from utils.db import run_offthread
+
+    return await run_offthread(_handle_revert_sku_packshot, request)
+
+
+def _handle_pitch_cover(request: HttpRequest) -> JsonResponse:
     user = _authenticated_user(request)
     if user is None:
         return JsonResponse(
@@ -1532,8 +1534,14 @@ def brand_kit_studio_pitch_cover_view(request: HttpRequest) -> JsonResponse:
 
 @csrf_exempt
 @require_POST
-def brand_kit_studio_ideal_setup_view(request: HttpRequest) -> JsonResponse:
-    """POST `/api/brand-kit/studio/ideal-setup` — Ideal Tasting Table Setup card."""
+async def brand_kit_studio_pitch_cover_view(request: HttpRequest) -> JsonResponse:
+    """POST `/api/brand-kit/studio/pitch-cover` — 16:9 Buyer Proof Pack / Pitch Cover."""
+    from utils.db import run_offthread
+
+    return await run_offthread(_handle_pitch_cover, request)
+
+
+def _handle_ideal_setup(request: HttpRequest) -> JsonResponse:
     user = _authenticated_user(request)
     if user is None:
         return JsonResponse(
@@ -1568,8 +1576,14 @@ def brand_kit_studio_ideal_setup_view(request: HttpRequest) -> JsonResponse:
 
 @csrf_exempt
 @require_POST
-def brand_kit_studio_shelf_concept_view(request: HttpRequest) -> JsonResponse:
-    """POST `/api/brand-kit/studio/shelf-concept` — 16:9 Retailer Shelf / Endcap Concept."""
+async def brand_kit_studio_ideal_setup_view(request: HttpRequest) -> JsonResponse:
+    """POST `/api/brand-kit/studio/ideal-setup` — Ideal Tasting Table Setup card."""
+    from utils.db import run_offthread
+
+    return await run_offthread(_handle_ideal_setup, request)
+
+
+def _handle_shelf_concept(request: HttpRequest) -> JsonResponse:
     user = _authenticated_user(request)
     if user is None:
         return JsonResponse(
@@ -1601,3 +1615,12 @@ def brand_kit_studio_shelf_concept_view(request: HttpRequest) -> JsonResponse:
     resp = JsonResponse(result)
     resp["Cache-Control"] = "private, no-store"
     return resp
+
+
+@csrf_exempt
+@require_POST
+async def brand_kit_studio_shelf_concept_view(request: HttpRequest) -> JsonResponse:
+    """POST `/api/brand-kit/studio/shelf-concept` — 16:9 Retailer Shelf / Endcap Concept."""
+    from utils.db import run_offthread
+
+    return await run_offthread(_handle_shelf_concept, request)

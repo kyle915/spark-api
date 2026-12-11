@@ -376,8 +376,49 @@ def _filter_event_year(queryset, prefix: str, year: int | None):
     return _filter_event_window(queryset, prefix, window)
 
 
+def _apply_recap_territory_and_distributor(
+    queryset,
+    *,
+    is_custom: bool,
+    recap_prefix: str = "",
+    event_prefix: str = "event__",
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+):
+    if not states and not chains and not distributor_ids:
+        return queryset
+    from events.distributor_scope import recap_distributor_q
+    from utils.graphql.territory import recap_chains_q, recap_states_q
+
+    st_q = recap_states_q(
+        states, recap_prefix=recap_prefix, event_prefix=event_prefix
+    )
+    if st_q is not None:
+        queryset = queryset.filter(st_q)
+    ch_q = recap_chains_q(
+        chains,
+        is_custom=is_custom,
+        recap_prefix=recap_prefix,
+        event_prefix=event_prefix,
+    )
+    if ch_q is not None:
+        queryset = queryset.filter(ch_q)
+    if distributor_ids:
+        queryset = queryset.filter(
+            recap_distributor_q(distributor_ids, event_prefix=event_prefix)
+        )
+    return queryset
+
+
 def _legacy_kpis_window(
-    tenant_id: int, window: tuple | None, *, scope: str = SCOPE_COUNTED
+    tenant_id: int,
+    window: tuple | None,
+    *,
+    scope: str = SCOPE_COUNTED,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict[str, int]:
     """Sum the legacy :class:`recaps.models.Recap` KPIs over a ``[start, end)``.
 
@@ -398,22 +439,46 @@ def _legacy_kpis_window(
     if scope == SCOPE_NON_AGGREGATE:
         # Legacy recaps carry no exclude_from_aggregates flag.
         return {key: 0 for key in _LEGACY_KPI_KEYS}
-    recaps = _scoped_rows(
-        Recap.objects.filter(event__tenant_id=tenant_id), "event__", window, "", scope
+    recaps = _apply_recap_territory_and_distributor(
+        _scoped_rows(
+            Recap.objects.filter(event__tenant_id=tenant_id), "event__", window, "", scope
+        ),
+        is_custom=False,
+        recap_prefix="",
+        event_prefix="event__",
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
     )
-    engagements = _scoped_rows(
-        ConsumerEngagements.objects.filter(recap__event__tenant_id=tenant_id),
-        "recap__event__",
-        window,
-        "recap__",
-        scope,
+    engagements = _apply_recap_territory_and_distributor(
+        _scoped_rows(
+            ConsumerEngagements.objects.filter(recap__event__tenant_id=tenant_id),
+            "recap__event__",
+            window,
+            "recap__",
+            scope,
+        ),
+        is_custom=False,
+        recap_prefix="recap__",
+        event_prefix="recap__event__",
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
     )
-    samples = _scoped_rows(
-        ProductSamples.objects.filter(recap__event__tenant_id=tenant_id),
-        "recap__event__",
-        window,
-        "recap__",
-        scope,
+    samples = _apply_recap_territory_and_distributor(
+        _scoped_rows(
+            ProductSamples.objects.filter(recap__event__tenant_id=tenant_id),
+            "recap__event__",
+            window,
+            "recap__",
+            scope,
+        ),
+        is_custom=False,
+        recap_prefix="recap__",
+        event_prefix="recap__event__",
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
     )
     recap_agg = recaps.aggregate(
         total_engagements=Coalesce(Sum("total_engagements"), 0),
@@ -595,6 +660,9 @@ def _custom_kpis_window(
     *,
     scope: str = SCOPE_COUNTED,
     trace: dict | None = None,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict[str, int]:
     """Sum the custom-template :class:`recaps.models.CustomRecap` KPIs over a window.
 
@@ -617,12 +685,20 @@ def _custom_kpis_window(
     """
     out = {
         "total_engagements": _sum(
-            _scoped_rows(
-                CustomRecap.objects.filter(tenant_id=tenant_id),
-                "event__",
-                window,
-                "",
-                scope,
+            _apply_recap_territory_and_distributor(
+                _scoped_rows(
+                    CustomRecap.objects.filter(tenant_id=tenant_id),
+                    "event__",
+                    window,
+                    "",
+                    scope,
+                ),
+                is_custom=True,
+                recap_prefix="",
+                event_prefix="event__",
+                states=states,
+                chains=chains,
+                distributor_ids=distributor_ids,
             ),
             "total_engagements",
         ),
@@ -638,12 +714,20 @@ def _custom_kpis_window(
 
     # Structured custom samples sum cleanly in SQL.
     structured_samples = _sum(
-        _scoped_rows(
-            CustomRecapProductSample.objects.filter(custom_recap__tenant_id=tenant_id),
-            "custom_recap__event__",
-            window,
-            "custom_recap__",
-            scope,
+        _apply_recap_territory_and_distributor(
+            _scoped_rows(
+                CustomRecapProductSample.objects.filter(custom_recap__tenant_id=tenant_id),
+                "custom_recap__event__",
+                window,
+                "custom_recap__",
+                scope,
+            ),
+            is_custom=True,
+            recap_prefix="custom_recap__",
+            event_prefix="custom_recap__event__",
+            states=states,
+            chains=chains,
+            distributor_ids=distributor_ids,
         ),
         "quantity",
     )
@@ -653,15 +737,23 @@ def _custom_kpis_window(
     per_recap: dict[int, list[tuple[str | None, str | None]]] = {}
     if tagged_by_fid:
         rows = (
-            _scoped_rows(
-                CustomFieldValue.objects.filter(
-                    custom_field_id__in=list(tagged_by_fid),
-                    custom_recap__tenant_id=tenant_id,
+            _apply_recap_territory_and_distributor(
+                _scoped_rows(
+                    CustomFieldValue.objects.filter(
+                        custom_field_id__in=list(tagged_by_fid),
+                        custom_recap__tenant_id=tenant_id,
+                    ),
+                    "custom_recap__event__",
+                    window,
+                    "custom_recap__",
+                    scope,
                 ),
-                "custom_recap__event__",
-                window,
-                "custom_recap__",
-                scope,
+                is_custom=True,
+                recap_prefix="custom_recap__",
+                event_prefix="custom_recap__event__",
+                states=states,
+                chains=chains,
+                distributor_ids=distributor_ids,
             )
             .values_list("custom_recap_id", "custom_field_id", "value")
             .order_by("custom_recap_id")
@@ -736,7 +828,12 @@ def _custom_kpis(tenant_id: int, year: int | None = None) -> dict[str, int]:
 
 
 def _tenant_kpi_totals_window(
-    tenant_id: int, window: tuple | None
+    tenant_id: int,
+    window: tuple | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> TenantKpiTotals:
     """Legacy + custom KPI totals over a ``[start, end)`` window, field-by-field.
 
@@ -747,8 +844,20 @@ def _tenant_kpi_totals_window(
     calendar-year wrapper, so a comparison period and a year filter over the
     same span return identical totals.
     """
-    legacy = _legacy_kpis_window(tenant_id, window)
-    custom = _custom_kpis_window(tenant_id, window)
+    legacy = _legacy_kpis_window(
+        tenant_id,
+        window,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    )
+    custom = _custom_kpis_window(
+        tenant_id,
+        window,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    )
     return TenantKpiTotals(
         **{
             f.name: int(legacy.get(f.name, 0)) + int(custom.get(f.name, 0))
@@ -780,7 +889,12 @@ def tenant_kpi_totals(tenant_id: int, year: int | None = None) -> TenantKpiTotal
 
 
 def _tenant_event_recap_counts_window(
-    tenant_id: int, window: tuple | None
+    tenant_id: int,
+    window: tuple | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> tuple[int, int]:
     """``(event_count, recap_count)`` over a ``[start, end)`` window — both COUNTs.
 
@@ -796,17 +910,33 @@ def _tenant_event_recap_counts_window(
     and trend use), or ``None`` to leave every count unfiltered. The period
     comparison passes a month / quarter / year window here.
     """
-    legacy_recaps = _approved_only(
-        _filter_event_window(
-            Recap.objects.filter(event__tenant_id=tenant_id), "event__", window
+    legacy_recaps = _apply_recap_territory_and_distributor(
+        _approved_only(
+            _filter_event_window(
+                Recap.objects.filter(event__tenant_id=tenant_id), "event__", window
+            ),
+            "",
         ),
-        "",
+        is_custom=False,
+        recap_prefix="",
+        event_prefix="event__",
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
     )
-    custom_recaps = _approved_only(
-        _filter_event_window(
-            CustomRecap.objects.filter(tenant_id=tenant_id), "event__", window
+    custom_recaps = _apply_recap_territory_and_distributor(
+        _approved_only(
+            _filter_event_window(
+                CustomRecap.objects.filter(tenant_id=tenant_id), "event__", window
+            ),
+            "",
         ),
-        "",
+        is_custom=True,
+        recap_prefix="",
+        event_prefix="event__",
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
     )
     legacy_recap_count = legacy_recaps.count()
     custom_recap_count = custom_recaps.count()

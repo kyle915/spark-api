@@ -69,10 +69,21 @@ def get_store_performance(ctx: mcp.ToolContext, args: dict) -> tuple[dict, int]:
         raise mcp.ToolInputError("state must be a two-letter state code.")
     state = state.strip().upper() if state else None
 
+    states = mcp._effective_states(ctx, arg_state=state)
+    chains = mcp._effective_chains(ctx, arg_chain=args.get("chain"), arg_chains=args.get("chains"))
+    dist_ids = mcp._effective_distributor_ids(ctx)
+
     by_store: dict[tuple[str, str, bool], dict] = defaultdict(
         lambda: {"recaps": 0, "consumers": 0, "units": 0, "base": 0, "counted": 0}
     )
-    for row in recap_facts(ctx.tenant_id, start, end):
+    for row in recap_facts(
+        ctx.tenant_id,
+        start,
+        end,
+        states=states,
+        chains=chains,
+        distributor_ids=dist_ids,
+    ):
         if state and row["state"] != state:
             continue
         # No retailer: a walk-in title's place (a festival / activation
@@ -177,7 +188,17 @@ def get_consumer_mention_trends(ctx: mcp.ToolContext, args: dict) -> tuple[dict,
     from consumer_mentions.trends import DEFAULT_MONTHS, MAX_MONTHS, get_mention_trends
 
     months = mcp._int_arg(args, "months", DEFAULT_MONTHS, 2, MAX_MONTHS)
-    data = get_mention_trends(ctx.tenant_id, None, months)
+    states = mcp._effective_states(ctx, arg_state=args.get("state"), arg_states=args.get("states"))
+    chains = mcp._effective_chains(ctx, arg_chain=args.get("chain"), arg_chains=args.get("chains"))
+    dist_ids = mcp._effective_distributor_ids(ctx)
+    data = get_mention_trends(
+        ctx.tenant_id,
+        None,
+        months,
+        states=states,
+        chains=chains,
+        distributor_ids=dist_ids,
+    )
 
     def _series(s: dict, *, quote: bool) -> dict:
         out = {
@@ -225,8 +246,15 @@ def search_consumer_comments(ctx: mcp.ToolContext, args: dict) -> tuple[dict, in
     if raw is not None and not isinstance(raw, str):
         raise mcp.ToolInputError("keywords must be text.")
     words = [w.casefold() for w in (raw or "").replace(",", " ").split() if len(w) >= 3][:6]
-    comments, cut = gather_comments(ctx.tenant_id, start, end)
-    days = visible_recaps(ctx.tenant_id, start, end)
+    states = mcp._effective_states(ctx, arg_state=args.get("state"), arg_states=args.get("states"))
+    chains = mcp._effective_chains(ctx, arg_chain=args.get("chain"), arg_chains=args.get("chains"))
+    dist_ids = mcp._effective_distributor_ids(ctx)
+    comments, cut = gather_comments(
+        ctx.tenant_id, start, end, states=states, chains=chains, distributor_ids=dist_ids
+    )
+    days = visible_recaps(
+        ctx.tenant_id, start, end, states=states, chains=chains, distributor_ids=dist_ids
+    )
     matched = [
         c for c in comments if not words or any(w in c.text.casefold() for w in words)
     ]

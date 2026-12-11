@@ -29,9 +29,9 @@ main request path keeps its ``CONN_MAX_AGE`` pooling untouched.
 from __future__ import annotations
 
 from functools import wraps
-from typing import Callable, TypeVar
+from typing import Any, Callable, TypeVar
 
-from django.db import connections
+from django.db import connection, connections
 
 _T = TypeVar("_T")
 
@@ -71,3 +71,18 @@ def fresh_db_connection(fn: Callable[..., _T]) -> Callable[..., _T]:
             close_thread_connections()
 
     return _wrapped
+
+
+async def run_offthread(fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
+    """Run sync DB/CPU/IO work in a pooled worker thread with clean DB lifecycle.
+
+    Falls back to ``thread_sensitive=True`` on SQLite or inside an atomic block
+    so Django ``TestCase`` savepoints remain visible in tests.
+    """
+    from asgiref.sync import sync_to_async
+
+    if connection.vendor == "sqlite" or connection.in_atomic_block:
+        return await sync_to_async(fn, thread_sensitive=True)(*args, **kwargs)
+    return await sync_to_async(fresh_db_connection(fn), thread_sensitive=False)(
+        *args, **kwargs
+    )

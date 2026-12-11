@@ -34,7 +34,6 @@ from dataclasses import dataclass
 from datetime import date
 
 import strawberry
-from asgiref.sync import sync_to_async
 
 from recaps.models import ConsumerFeedback, CustomFieldValue
 from recaps.scoped_ai import _BA_NAME_FIELD_RE, _hide_names
@@ -332,6 +331,9 @@ def gather_comments(
     *,
     legacy_ids=None,
     custom_ids=None,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> tuple[list[Comment], bool]:
     """Consumer comments on approved recaps in the window, newest event first.
 
@@ -347,6 +349,38 @@ def gather_comments(
     fname_by_fid = _comment_field_names(tenant_id)
     legacy_rows = _legacy_rows(tenant_id, window)
     custom_rows = _custom_rows(tenant_id, window, field_ids=list(fname_by_fid))
+    if states or chains or distributor_ids:
+        from events.distributor_scope import recap_distributor_q
+        from utils.graphql.territory import recap_chains_q, recap_states_q
+
+        l_st = recap_states_q(states, recap_prefix="recap__", event_prefix="recap__event__")
+        if l_st is not None:
+            legacy_rows = legacy_rows.filter(l_st)
+        l_ch = recap_chains_q(
+            chains, is_custom=False, recap_prefix="recap__", event_prefix="recap__event__"
+        )
+        if l_ch is not None:
+            legacy_rows = legacy_rows.filter(l_ch)
+        c_st = recap_states_q(
+            states, recap_prefix="custom_recap__", event_prefix="custom_recap__event__"
+        )
+        if c_st is not None:
+            custom_rows = custom_rows.filter(c_st)
+        c_ch = recap_chains_q(
+            chains,
+            is_custom=True,
+            recap_prefix="custom_recap__",
+            event_prefix="custom_recap__event__",
+        )
+        if c_ch is not None:
+            custom_rows = custom_rows.filter(c_ch)
+        if distributor_ids:
+            legacy_rows = legacy_rows.filter(
+                recap_distributor_q(distributor_ids, event_prefix="recap__event__")
+            )
+            custom_rows = custom_rows.filter(
+                recap_distributor_q(distributor_ids, event_prefix="custom_recap__event__")
+            )
     if legacy_ids is not None or custom_ids is not None:
         legacy_rows = legacy_rows.filter(recap_id__in=list(legacy_ids or ()))
         custom_rows = custom_rows.filter(custom_recap_id__in=list(custom_ids or ()))
@@ -569,6 +603,9 @@ def get_feedback_themes(
     end: date | None,
     *,
     refresh: bool = False,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict:
     """Themes for a tenant and window: stored when the comments have not
     changed, otherwise built once and stored.
@@ -579,13 +616,62 @@ def get_feedback_themes(
     these comments). ``refresh`` builds again even when a stored row exists;
     if that fails the stored row is still served.
     """
-    from tenants.models import TenantFeedbackThemes
+    from django.utils import timezone
 
-    comments, truncated = gather_comments(tenant_id, start, end)
+    from recaps.report_cache import cached_tenant_report
+    from tenants.models import TenantFeedbackThemes
+    from utils.graphql.territory import normalize_chains, normalize_states
+
+    norm_states = sorted(normalize_states(states))
+    norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+    norm_dist = sorted({int(d) for d in (distributor_ids or [])})
+    is_scoped = bool(norm_states or norm_chains or norm_dist)
+
+    comments, truncated = gather_comments(
+        tenant_id,
+        start,
+        end,
+        states=norm_states or None,
+        chains=norm_chains or None,
+        distributor_ids=norm_dist or None,
+    )
     if len(comments) < MIN_COMMENTS:
         return _result(STATUS_TOO_FEW, comments, truncated=truncated)
 
     digest = source_hash(comments)
+    if is_scoped:
+        def _compute_scoped() -> dict:
+            built_scoped = build_themes(comments)
+            if built_scoped is None:
+                return _result(STATUS_UNAVAILABLE, comments, truncated=truncated)
+            themes_s, sentences_s = built_scoped
+            return {
+                "status": STATUS_READY,
+                "themes": themes_s,
+                "sentences": sentences_s,
+                "recap_count": len({c.recap for c in comments}),
+                "comment_count": len(comments),
+                "truncated": truncated,
+                "generated_at": timezone.now().isoformat(),
+            }
+
+        if refresh:
+            return _compute_scoped()
+        return cached_tenant_report(
+            "tenant_feedback_themes",
+            tenant_id,
+            {
+                "s": start.isoformat() if start else None,
+                "e": end.isoformat() if end else None,
+                "st": norm_states,
+                "ch": norm_chains,
+                "d": norm_dist,
+                "h": digest,
+            },
+            _compute_scoped,
+            should_cache=lambda d: isinstance(d, dict) and d.get("status") != STATUS_UNAVAILABLE,
+        )
+
     row = TenantFeedbackThemes.objects.filter(
         tenant_id=tenant_id, source_hash=digest
     ).first()
@@ -692,17 +778,36 @@ def _unavailable(start: date | None, end: date | None) -> TenantFeedbackThemes:
 
 
 async def _load(
-    target_tenant_id: int, start: date | None, end: date | None, *, refresh: bool
+    target_tenant_id: int,
+    start: date | None,
+    end: date | None,
+    *,
+    refresh: bool,
+    user=None,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
 ) -> TenantFeedbackThemes:
+    from utils.db import run_offthread
+
     def _build():
+        from events.distributor_scope import user_distributor_ids
         from tenants.models import Tenant
 
         if not Tenant.objects.filter(id=target_tenant_id).exists():
             return None
-        return get_feedback_themes(target_tenant_id, start, end, refresh=refresh)
+        dist_ids = user_distributor_ids(user, target_tenant_id) if user is not None else None
+        return get_feedback_themes(
+            target_tenant_id,
+            start,
+            end,
+            refresh=refresh,
+            states=states,
+            chains=chains,
+            distributor_ids=dist_ids,
+        )
 
     try:
-        data = await sync_to_async(_build, thread_sensitive=True)()
+        data = await run_offthread(_build)
     except Exception:  # noqa: BLE001
         logger.exception("tenantFeedbackThemes failed tenant=%s", target_tenant_id)
         return _unavailable(start, end)
@@ -720,6 +825,8 @@ class FeedbackThemeQueries:
         tenant_id: strawberry.ID,
         start_date: str | None = None,
         end_date: str | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> TenantFeedbackThemes:
         """Consumer comments from approved recaps, grouped into themes.
 
@@ -739,7 +846,16 @@ class FeedbackThemeQueries:
             return _unavailable(start, end)
         if target is None:
             return _unavailable(start, end)
-        return await _load(target, start, end, refresh=False)
+        req = getattr(info.context, "request", None)
+        return await _load(
+            target,
+            start,
+            end,
+            refresh=False,
+            user=getattr(req, "user", None),
+            states=states,
+            chains=chains,
+        )
 
 
 @strawberry.type
@@ -751,6 +867,8 @@ class FeedbackThemeMutations:
         tenant_id: strawberry.ID,
         start_date: str | None = None,
         end_date: str | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> TenantFeedbackThemes | None:
         """Build the themes again for a window. Ignite staff only; anyone
         else gets null and nothing is built."""
@@ -763,4 +881,13 @@ class FeedbackThemeMutations:
         target = await service.resolve_target_tenant_id(info, tenant_id)
         if target is None:
             return _unavailable(start, end)
-        return await _load(target, start, end, refresh=True)
+        req = getattr(info.context, "request", None)
+        return await _load(
+            target,
+            start,
+            end,
+            refresh=True,
+            user=getattr(req, "user", None),
+            states=states,
+            chains=chains,
+        )

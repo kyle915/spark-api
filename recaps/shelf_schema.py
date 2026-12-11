@@ -503,21 +503,34 @@ class ShelfCheckQueries:
         tenant_id: strawberry.ID,
         start_date: str | None = None,
         end_date: str | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> ShelfSummary:
         """On-shelf counts for one brand from approved retail recaps in the
         window (inclusive dates, by event date). Ignite staff may pass any
         brand; a brand user only their own. Never raises."""
+        from utils.db import run_offthread
+
         try:
             target = resolve_id_to_int(str(tenant_id).strip())
         except Exception:  # noqa: BLE001
             return _empty_summary("unavailable")
-        is_admin, allowed = await _accessible_tenants(info.context.request.user)
+        user = info.context.request.user
+        is_admin, allowed = await _accessible_tenants(user)
         if not is_admin and target not in (allowed or set()):
             return _empty_summary("unavailable")
 
         def _build() -> ShelfSummary:
+            from events.distributor_scope import user_distributor_ids
+
+            dids = user_distributor_ids(user, target)
             data = shelf_check.shelf_summary(
-                target, _parse_date(start_date), _parse_date(end_date)
+                target,
+                _parse_date(start_date),
+                _parse_date(end_date),
+                states=states,
+                chains=chains,
+                distributor_ids=dids,
             )
             return ShelfSummary(
                 status="ready" if data["visits"] else "none",
@@ -537,7 +550,7 @@ class ShelfCheckQueries:
             )
 
         try:
-            return await sync_to_async(_build, thread_sensitive=True)()
+            return await run_offthread(_build)
         except Exception:  # noqa: BLE001
             logger.exception("shelfSummary failed tenant=%s", target)
             return _empty_summary("unavailable")
@@ -819,7 +832,9 @@ class ShelfCheckMutations:
             result.message = message
             return result
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        from utils.db import run_offthread
+
+        return await run_offthread(_run)
 
     @strawberry.mutation(permission_classes=[StrictIsAuthenticated])
     async def correct_shelf_reading(

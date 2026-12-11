@@ -1039,6 +1039,8 @@ def build_weekly_buyer_store_report(
     retailer_filter: str | None = None,
     market_filter: str | None = None,
     provider_uuid: str | None = None,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
 ) -> dict[str, Any]:
     """Build the weekly buyer & budget-meeting store table combining:
     visits, supported brand cost, observed units, matched retailer sales &
@@ -1047,6 +1049,12 @@ def build_weekly_buyer_store_report(
         raise PermissionError(
             "Outside providers cannot view the consolidated weekly buyer report."
         )
+
+    from events.routing import extract_state_code
+    from utils.graphql.territory import normalize_chains, normalize_states
+
+    norm_states = normalize_states(states)
+    norm_chains = normalize_chains(chains)
 
     eff_end = period_end or timezone.now().date()
     eff_start = period_start or (eff_end - timedelta(days=27))
@@ -1081,8 +1089,36 @@ def build_weekly_buyer_store_report(
             or rf == (v.chain_key or "").lower()
         ]
 
+    if norm_states:
+        st_set = {s.upper() for s in norm_states}
+        visits_qs = [
+            v
+            for v in visits_qs
+            if (
+                (v.state_code or "").strip().upper()
+                or (extract_state_code(v.address) or "").upper()
+            )
+            in st_set
+        ]
+    if norm_chains:
+        ch_low = [c.casefold() for c in norm_chains]
+        visits_qs = [
+            v
+            for v in visits_qs
+            if any(
+                ch in (v.chain_label or "").casefold()
+                or ch in (v.store_label or "").casefold()
+                or ch in (v.chain_key or "").casefold()
+                for ch in ch_low
+            )
+        ]
+
     pos_data = build_retailer_pos_measurement(
-        access, period_start=eff_start, period_end=eff_end
+        access,
+        period_start=eff_start,
+        period_end=eff_end,
+        states=norm_states or None,
+        chains=norm_chains or None,
     )
     pos_by_store: dict[str, dict[str, Any]] = {}
     if pos_data["available"]:

@@ -493,7 +493,9 @@ def _combined_line(recap_id: int, is_custom: bool, signals: list[dict]) -> tuple
         return None, "rules"
 
     try:
-        raw = generate_json(_SYSTEM, _prompt(signals), schema=_SCHEMA, max_tokens=300)
+        raw = generate_json(
+            _SYSTEM, _prompt(signals), schema=_SCHEMA, max_tokens=300, small=True
+        )
     except AiUnavailable:
         # Not configured: no call was made, so there is nothing to remember.
         return None, "rules"

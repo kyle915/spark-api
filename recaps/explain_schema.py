@@ -17,7 +17,6 @@ from __future__ import annotations
 import logging
 
 import strawberry
-from asgiref.sync import sync_to_async
 
 from utils.graphql.permissions import StrictIsAuthenticated
 
@@ -142,6 +141,26 @@ def _today():
     return _ops_today()
 
 
+def _scoped_window_key(
+    base_key: str,
+    states: list[str],
+    chains: list[str],
+    dist_ids: list[int] | None = None,
+) -> str:
+    if not states and not chains and not dist_ids:
+        return base_key
+    import hashlib
+
+    raw = (
+        f"{base_key}|s:{','.join(states)}|c:{','.join(chains)}"
+        f"|d:{','.join(map(str, dist_ids or []))}"
+    )
+    if len(raw) <= 190:
+        return raw
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    return f"{base_key[:140]}|h:{digest}"
+
+
 @strawberry.type
 class DashboardExplainQueries:
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
@@ -151,28 +170,48 @@ class DashboardExplainQueries:
         tenant_id: strawberry.ID,
         start_date: str | None = None,
         end_date: str | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> WhatChanged | None:
         """What moved against the window before, and what accounts for it.
         Approved, non-archived recaps, windowed by event date."""
         from recaps.report_types import _iso_date
+        from utils.db import run_offthread
 
         target, _staff = await _scope(info, tenant_id)
         if target is None:
             return None
         start, end = _iso_date(start_date), _iso_date(end_date)
+        req = getattr(info.context, "request", None)
+        user = getattr(req, "user", None)
 
         def _build():
+            from events.distributor_scope import user_distributor_ids
             from recaps import explain_text
             from recaps.what_changed import compute_what_changed, draft_what_changed
+            from utils.graphql.territory import normalize_chains, normalize_states
 
-            facts = compute_what_changed(target, start, end)
+            norm_states = sorted(normalize_states(states))
+            norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+            dids = user_distributor_ids(user, target) if user is not None else None
+            facts = compute_what_changed(
+                target,
+                start,
+                end,
+                states=norm_states or None,
+                chains=norm_chains or None,
+                distributor_ids=dids,
+            )
             if facts is None:
                 return WhatChanged(text="", source="none")
             draft = draft_what_changed(facts)
+            scope_key = _scoped_window_key(
+                explain_text.window_key(start, end), norm_states, norm_chains, dids
+            )
             written = explain_text.write(
                 target,
                 "what_changed",
-                explain_text.window_key(start, end),
+                scope_key,
                 [draft],
             )[0]
             return WhatChanged(
@@ -183,7 +222,7 @@ class DashboardExplainQueries:
             )
 
         try:
-            return await sync_to_async(_build, thread_sensitive=True)()
+            return await run_offthread(_build)
         except Exception as exc:  # noqa: BLE001
             logger.exception("tenantWhatChanged failed tenant=%s: %s", target, exc)
             return None
@@ -195,23 +234,45 @@ class DashboardExplainQueries:
         tenant_id: strawberry.ID,
         start_date: str | None = None,
         end_date: str | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> list[DashboardCallout]:
         """Up to four things that stand out, found by rule, most significant
         first, from approved recaps. Recaps still waiting for review can
         hold a callout back (a state in review is not quiet) for everyone;
         only Ignite staff are told how many are waiting."""
         from recaps.report_types import _iso_date
+        from utils.db import run_offthread
 
         target, staff = await _scope(info, tenant_id)
         if target is None:
             return []
         start, end = _iso_date(start_date), _iso_date(end_date)
+        req = getattr(info.context, "request", None)
+        user = getattr(req, "user", None)
 
         def _build():
+            from events.distributor_scope import user_distributor_ids
             from recaps import explain_text
             from recaps.callouts import compute_callouts, draft_callouts
+            from utils.graphql.territory import normalize_chains, normalize_states
 
-            found = compute_callouts(target, start, end, _today(), staff=staff)
+            norm_states = sorted(normalize_states(states))
+            norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+            dids = user_distributor_ids(user, target) if user is not None else None
+            found = compute_callouts(
+                target,
+                start,
+                end,
+                _today(),
+                staff=staff,
+                states=norm_states or None,
+                chains=norm_chains or None,
+                distributor_ids=dids,
+            )
+            scope_key = _scoped_window_key(
+                explain_text.window_key(start, end), norm_states, norm_chains, dids
+            )
             written = {
                 w.key: w.text
                 for w in explain_text.write(
@@ -219,7 +280,7 @@ class DashboardExplainQueries:
                     # Staff can get a different list (their own callouts can
                     # take a place), so the two are cached apart.
                     "callouts_staff" if staff else "callouts",
-                    explain_text.window_key(start, end),
+                    scope_key,
                     draft_callouts(found),
                 )
             }
@@ -244,7 +305,7 @@ class DashboardExplainQueries:
             ]
 
         try:
-            return await sync_to_async(_build, thread_sensitive=True)()
+            return await run_offthread(_build)
         except Exception as exc:  # noqa: BLE001
             logger.exception("tenantCallouts failed tenant=%s: %s", target, exc)
             return []
@@ -258,12 +319,15 @@ class DashboardExplainQueries:
         question: str,
         start_date: str | None = None,
         end_date: str | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> ChartAnswer:
         """Answer ``question`` from one chart's own figures. ``chart`` names
         the chart (consumers_by_week, consumers_by_store, consumers_by_state,
         samples_by_product); the figures are worked out again here. Fired on
         submit, never on page load. Limited per person per hour."""
         from recaps.report_types import _iso_date
+        from utils.db import run_offthread
 
         target, _staff = await _scope(info, tenant_id)
         if target is None:
@@ -275,14 +339,24 @@ class DashboardExplainQueries:
         user_id = getattr(user, "id", None)
 
         def _build():
+            from events.distributor_scope import user_distributor_ids
             from recaps.chart_questions import answer_chart_question
 
+            dids = user_distributor_ids(user, target) if user is not None else None
             return answer_chart_question(
-                target, chart, start, end, question, user_id=user_id
+                target,
+                chart,
+                start,
+                end,
+                question,
+                user_id=user_id,
+                states=states,
+                chains=chains,
+                distributor_ids=dids,
             )
 
         try:
-            result = await sync_to_async(_build, thread_sensitive=True)()
+            result = await run_offthread(_build)
         except Exception as exc:  # noqa: BLE001
             logger.exception("chartAnswer failed tenant=%s: %s", target, exc)
             return ChartAnswer(
@@ -305,6 +379,7 @@ class DashboardExplainQueries:
         both Ignite staff and brand users by default (controlled by
         ``SAMPLE_NEXT_FOR_CLIENTS``)."""
         from recaps.sample_next import clients_may_see
+        from utils.db import run_offthread
 
         target, staff = await _scope(info, tenant_id)
         if target is None:
@@ -351,7 +426,7 @@ class DashboardExplainQueries:
             )
 
         try:
-            return await sync_to_async(_build, thread_sensitive=True)()
+            return await run_offthread(_build)
         except Exception as exc:  # noqa: BLE001
             logger.exception("tenantSampleNext failed tenant=%s: %s", target, exc)
             return None

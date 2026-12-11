@@ -9,7 +9,6 @@ from __future__ import annotations
 from datetime import date
 
 import strawberry
-from asgiref.sync import sync_to_async
 
 from pilot.schema import _access_for_info, _opt_date
 from utils.graphql.permissions import StrictIsAuthenticated
@@ -224,7 +223,9 @@ class PitchDeckQueries:
                 categories=list(wall["categories"]),
             )
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        from utils.db import run_offthread
+
+        return await run_offthread(_run)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def buyer_pitch_decks(
@@ -243,7 +244,9 @@ class PitchDeckQueries:
             stats = inquiry_stats_by_deck_uuid(access.tenant.id) if decks else {}
             return [_deck_summary(d, inquiry_stats=stats) for d in decks]
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        from utils.db import run_offthread
+
+        return await run_offthread(_run)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def buyer_inquiries(
@@ -258,7 +261,9 @@ class PitchDeckQueries:
             access = _access_for_info(info, tenant_id=tenant_id)
             return [BuyerInquiryItem(**row) for row in list_buyer_inquiries(access, limit=limit)]
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        from utils.db import run_offthread
+
+        return await run_offthread(_run)
 
 
 @strawberry.type
@@ -295,7 +300,9 @@ class PitchDeckMutations:
             except Exception as exc:  # noqa: BLE001
                 return PhotoWallPinResult(ok=False, error=str(exc))
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        from utils.db import run_offthread
+
+        return await run_offthread(_run)
 
     @strawberry.mutation(permission_classes=[StrictIsAuthenticated])
     async def create_buyer_pitch_deck(
@@ -355,7 +362,9 @@ class PitchDeckMutations:
             except Exception as exc:  # noqa: BLE001
                 return BuyerPitchDeckCreateResult(ok=False, error=str(exc))
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        from utils.db import run_offthread
+
+        return await run_offthread(_run)
 
     @strawberry.mutation(permission_classes=[StrictIsAuthenticated])
     async def create_post_wave_followup_deck(
@@ -400,7 +409,9 @@ class PitchDeckMutations:
             except Exception as exc:  # noqa: BLE001
                 return BuyerPitchDeckCreateResult(ok=False, error=str(exc))
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        from utils.db import run_offthread
+
+        return await run_offthread(_run)
 
     @strawberry.mutation(permission_classes=[StrictIsAuthenticated])
     async def revoke_buyer_pitch_deck(
@@ -423,7 +434,9 @@ class PitchDeckMutations:
             except Exception as exc:  # noqa: BLE001
                 return BuyerPitchDeckRevokeResult(ok=False, error=str(exc))
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        from utils.db import run_offthread
+
+        return await run_offthread(_run)
 
     @strawberry.mutation(permission_classes=[StrictIsAuthenticated])
     async def update_buyer_inquiry_status(
@@ -467,7 +480,9 @@ class PitchDeckMutations:
             except Exception as exc:  # noqa: BLE001
                 return BuyerInquiryStatusUpdateResult(ok=False, error=str(exc))
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        from utils.db import run_offthread
+
+        return await run_offthread(_run)
 
 
 # Keep date import referenced for type checkers / accidental removal.

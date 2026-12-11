@@ -936,8 +936,10 @@ class ProgramBriefMutations:
             fresh = _load_row(tid, start, end)
             return (_brief_type(fresh, approved) if fresh is not None else None), reason
 
+        from utils.db import run_offthread
+
         try:
-            brief, reason = await sync_to_async(_build, thread_sensitive=True)()
+            brief, reason = await run_offthread(_build)
         except Exception:  # noqa: BLE001
             logger.exception("generateProgramBrief failed tenant=%s", tid)
             return _fail(REASON_UNAVAILABLE)

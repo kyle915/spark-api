@@ -205,6 +205,10 @@ async def brand_chat_stream(request: HttpRequest):
     conversation_id = body.get("conversationId") or body.get("conversation_id")
     current_path = body.get("currentPath") or body.get("current_path")
     clean_current_path = str(current_path) if current_path else None
+    raw_states = body.get("states")
+    raw_chains = body.get("chains")
+    states = raw_states if isinstance(raw_states, list) else None
+    chains = raw_chains if isinstance(raw_chains, list) else None
 
     def _sync_event_stream():
         try:
@@ -215,6 +219,8 @@ async def brand_chat_stream(request: HttpRequest):
                 conversation_id,
                 current_path=clean_current_path,
                 ops_mode=ops_mode,
+                states=states,
+                chains=chains,
             ):
                 yield _sse_frame(event_name, payload)
         except Exception:  # noqa: BLE001
@@ -247,6 +253,8 @@ async def brand_chat_stream(request: HttpRequest):
                     conversation_id,
                     current_path=clean_current_path,
                     ops_mode=ops_mode,
+                    states=states,
+                    chains=chains,
                 ):
                     if cancel_event.is_set():
                         break

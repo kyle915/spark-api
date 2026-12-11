@@ -91,23 +91,35 @@ def _same(a: float, b: float) -> bool:
     return abs(a - b) < 1e-9
 
 
+_NON_NUMERIC_IDIOM_RE = re.compile(
+    r"\b(?:first|second|third|fourth|this|last|next|prior|previous|current|"
+    r"each|every|per|q[1-4])\s+quarters?\b"
+    r"|\bquarter[- ]over[- ]quarter\b"
+    r"|\b(?:first|second)\s+half\b"
+    r"|\bthird[- ]part(?:y|ies)\b"
+    r"|\b(?:no|any|some|every)\s+one\b",
+    re.IGNORECASE,
+)
+
+
 def unsupported_numbers(text: str, supplied: str) -> list[str]:
     """What ``text`` states that ``supplied`` does not: numbers in digits,
     numbers in words, and ratio words. Empty means every figure checks out."""
     allowed = numbers_in(supplied)
+    clean_text = _NON_NUMERIC_IDIOM_RE.sub(" ", text or "")
     bad: list[str] = []
-    for value in numbers_in(text):
+    for value in numbers_in(clean_text):
         if not any(_same(value, ok) for ok in allowed):
             bad.append(f"{value:g}")
     supplied_words = {w.lower() for w in _NUMBER_WORD_RE.findall(supplied or "")}
-    for word in _NUMBER_WORD_RE.findall(text or ""):
+    for word in _NUMBER_WORD_RE.findall(clean_text):
         value = float(_NUMBER_WORDS[word.lower()])
         if word.lower() in supplied_words:
             continue
         if not any(_same(value, ok) for ok in allowed):
             bad.append(word.lower())
     supplied_ratio = {w.lower() for w in _RATIO_WORD_RE.findall(supplied or "")}
-    for word in _RATIO_WORD_RE.findall(text or ""):
+    for word in _RATIO_WORD_RE.findall(clean_text):
         if word.lower() not in supplied_ratio:
             bad.append(word.lower())
     return bad
@@ -224,6 +236,7 @@ def _ask_model(drafts: list[Draft]) -> dict[str, str]:
             build_prompt(drafts),
             schema=_SCHEMA,
             max_tokens=1500,
+            small=True,
             timeout=MODEL_TIMEOUT_SECONDS,
         )
     except AiUnavailable:

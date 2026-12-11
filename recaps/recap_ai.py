@@ -31,7 +31,6 @@ import re
 from datetime import datetime
 
 import strawberry
-from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.utils import timezone
 
@@ -690,10 +689,38 @@ _VISUAL_QA_SYSTEM = (
 )
 
 
+def _prefetch_visual_qa_urls(recap_id: int, is_custom: bool) -> list[str]:
+    """Load candidate photo URLs on the caller thread before spawning worker threads."""
+    if not (getattr(settings, "GS_BUCKET_NAME", "") or "").strip():
+        return []
+    try:
+        from recaps.models import CustomRecapFile, RecapFile
+
+        if is_custom:
+            return list(
+                CustomRecapFile.objects.filter(custom_recap_id=recap_id)
+                .order_by("id")
+                .values_list("url", flat=True)[:8]
+            )
+        return list(
+            RecapFile.objects.filter(recap_id=recap_id)
+            .order_by("id")
+            .values_list("file", flat=True)[:8]
+        )
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def _run_holistic_visual_qa_and_moderation(
-    recap_id: int, is_custom: bool, sheet: str
+    recap_id: int,
+    is_custom: bool,
+    sheet: str,
+    *,
+    photo_urls: list[str] | None = None,
 ) -> tuple[list[str], list[str], str]:
     """Optional multi-image visual QA + free moderation check on recap photos & text."""
+    from concurrent.futures import ThreadPoolExecutor
+
     visual_notes: list[str] = []
     mod_flags: list[str] = []
     safety_warning = ""
@@ -706,52 +733,76 @@ def _run_holistic_visual_qa_and_moderation(
     except Exception:  # noqa: BLE001
         pass
 
-    # 2. Fetch up to 4 downscaled recap photos when GCS is configured
+    # 2. Fetch up to 4 downscaled recap photos in parallel when GCS is configured
     images: list[tuple[bytes, str]] = []
     if (getattr(settings, "GS_BUCKET_NAME", "") or "").strip():
         try:
-            from recaps.models import CustomRecapFile, RecapFile
             from recaps.pdf import downscale_image_bytes
             from utils.gcs import download_blob_bytes, extract_blob_name_from_url
 
-            if is_custom:
-                urls = list(
-                    CustomRecapFile.objects.filter(custom_recap_id=recap_id)
-                    .order_by("id")
-                    .values_list("url", flat=True)[:8]
-                )
-            else:
-                urls = list(
-                    RecapFile.objects.filter(recap_id=recap_id)
-                    .order_by("id")
-                    .values_list("file", flat=True)[:8]
-                )
+            urls = (
+                photo_urls
+                if photo_urls is not None
+                else _prefetch_visual_qa_urls(recap_id, is_custom)
+            )
+            blobs: list[str] = []
             for u in urls:
-                if len(images) >= 4:
+                if len(blobs) >= 4:
                     break
                 if not u or not _IMAGE_EXT_RE.search(str(u)):
                     continue
                 blob = extract_blob_name_from_url(str(u))
-                if not blob:
-                    continue
-                raw_b = download_blob_bytes(blob)
-                if not raw_b:
-                    continue
-                small = downscale_image_bytes(raw_b, max_dim=768, quality=72) or raw_b
-                images.append((small, "image/jpeg"))
+                if blob:
+                    blobs.append(blob)
+
+            def _fetch_photo(blob_name: str) -> tuple[bytes, str] | None:
+                try:
+                    raw_b = download_blob_bytes(blob_name)
+                    if not raw_b:
+                        return None
+                    small = downscale_image_bytes(raw_b, max_dim=768, quality=72) or raw_b
+                    return (small, "image/jpeg")
+                except Exception:  # noqa: BLE001
+                    return None
+
+            if len(blobs) == 1:
+                one = _fetch_photo(blobs[0])
+                if one is not None:
+                    images.append(one)
+            elif blobs:
+                with ThreadPoolExecutor(max_workers=min(4, len(blobs))) as pool:
+                    for item in pool.map(_fetch_photo, blobs):
+                        if item is not None:
+                            images.append(item)
         except Exception:  # noqa: BLE001
             logger.debug("holistic visual qa photo fetch skipped recap=%s", recap_id)
 
-    # 3. Free image moderation on sampled photos
-    for img_bytes, mime in images[:2]:
+    # 3. Free image moderation on sampled photos (in parallel when >= 2)
+    sample_imgs = images[:2]
+    if len(sample_imgs) == 1:
         try:
-            i_mod = moderate_content(image_bytes=img_bytes, content_type=mime)
+            i_mod = moderate_content(
+                image_bytes=sample_imgs[0][0], content_type=sample_imgs[0][1]
+            )
             if i_mod.get("flagged"):
                 for c in i_mod.get("categories") or ["image_flagged"]:
                     if c not in mod_flags:
                         mod_flags.append(c)
         except Exception:  # noqa: BLE001
             pass
+    elif sample_imgs:
+        def _mod_img(pair: tuple[bytes, str]) -> dict | None:
+            try:
+                return moderate_content(image_bytes=pair[0], content_type=pair[1])
+            except Exception:  # noqa: BLE001
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for i_mod in pool.map(_mod_img, sample_imgs):
+                if isinstance(i_mod, dict) and i_mod.get("flagged"):
+                    for c in i_mod.get("categories") or ["image_flagged"]:
+                        if c not in mod_flags:
+                            mod_flags.append(c)
 
     if mod_flags:
         safety_warning = (
@@ -839,21 +890,37 @@ def _compose_summary(recap_id: int, is_custom: bool, *, generate: bool) -> dict 
     what = rules_what
     question = rules_q
     source = "rules"
-    visual_qa_notes, moderation_flags, safety_warning = _run_holistic_visual_qa_and_moderation(
-        recap_id, is_custom, sheet
-    )
-    try:
-        raw = generate_json(
-            _SUMMARY_SYSTEM,
-            "FILED FACTS:\n" + sheet,
-            schema=_SUMMARY_SCHEMA,
-            max_tokens=500,
+    # Pre-fetch photo URLs on the caller thread, then overlap holistic visual
+    # QA + moderation in a background thread while the caller runs the main
+    # summary model call (keeping mock call counts identical and avoiding DB
+    # access on the worker thread).
+    from concurrent.futures import ThreadPoolExecutor
+
+    prefetched_urls = _prefetch_visual_qa_urls(recap_id, is_custom)
+    with ThreadPoolExecutor(max_workers=1) as qa_pool:
+        qa_future = qa_pool.submit(
+            _run_holistic_visual_qa_and_moderation,
+            recap_id,
+            is_custom,
+            sheet,
+            photo_urls=prefetched_urls,
         )
-    except AiUnavailable:
-        raw = None
-    except Exception:
-        logger.warning("recap reviewer summary model failed recap=%s", recap_id)
-        raw = None
+        try:
+            raw = generate_json(
+                _SUMMARY_SYSTEM,
+                "FILED FACTS:\n" + sheet,
+                schema=_SUMMARY_SCHEMA,
+                max_tokens=500,
+            )
+        except AiUnavailable:
+            raw = None
+        except Exception:
+            logger.warning("recap reviewer summary model failed recap=%s", recap_id)
+            raw = None
+        try:
+            visual_qa_notes, moderation_flags, safety_warning = qa_future.result()
+        except Exception:  # noqa: BLE001
+            visual_qa_notes, moderation_flags, safety_warning = [], [], ""
     if isinstance(raw, dict):
         candidate = _collapse(raw.get("what_happened") if isinstance(raw.get("what_happened"), str) else "")
         follow = _collapse(
@@ -1097,8 +1164,10 @@ class RecapAiQueries:
             generate = bool(generate_if_missing) and _needs_review(rid, is_custom)
             return reviewer_summary(rid, is_custom, generate=generate)
 
+        from utils.db import run_offthread
+
         try:
-            payload = await sync_to_async(_build, thread_sensitive=True)()
+            payload = await run_offthread(_build)
         except Exception:
             return None
         if payload is None:
@@ -1128,8 +1197,10 @@ class RecapAiMutations:
         def _build():
             return reviewer_summary(rid, is_custom, generate=True)
 
+        from utils.db import run_offthread
+
         try:
-            payload = await sync_to_async(_build, thread_sensitive=True)()
+            payload = await run_offthread(_build)
         except Exception:
             return None
         if payload is None:

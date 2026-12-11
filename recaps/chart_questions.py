@@ -53,7 +53,16 @@ class ChartData:
     asides: list[tuple[str, int]]
 
 
-def chart_data(tenant_id: int, chart: str, start: date | None, end: date | None) -> ChartData | None:
+def chart_data(
+    tenant_id: int,
+    chart: str,
+    start: date | None,
+    end: date | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+) -> ChartData | None:
     """The labels and values ``chart`` draws, from the chart's own source."""
     if chart in (CHART_WEEK, CHART_STORE, CHART_STATE):
         from recaps.consumer_breakdown import (
@@ -63,7 +72,14 @@ def chart_data(tenant_id: int, chart: str, start: date | None, end: date | None)
             tenant_consumer_breakdown,
         )
 
-        data = tenant_consumer_breakdown(tenant_id, start, end)
+        data = tenant_consumer_breakdown(
+            tenant_id,
+            start,
+            end,
+            states=states,
+            chains=chains,
+            distributor_ids=distributor_ids,
+        )
         if chart == CHART_WEEK:
             rows = [
                 (f"Week of {_day(date.fromisoformat(w['week_start']))}", w["consumers"])
@@ -94,7 +110,7 @@ def chart_data(tenant_id: int, chart: str, start: date | None, end: date | None)
     if chart == CHART_PRODUCT:
         from recaps.tenant_overview import tenant_sku_pulse
 
-        pulse = tenant_sku_pulse(tenant_id, start, end)
+        pulse = tenant_sku_pulse(tenant_id, start, end, states=states, chains=chains)
         rows = [(i["product"], i["samples"]) for i in pulse["items"]]
         rest = pulse["total_samples"] - sum(v for _, v in rows)
         asides = [("All other products", rest)] if rest > 0 else []
@@ -204,23 +220,39 @@ def answer_chart_question(
     question: str,
     *,
     user_id: int | None = None,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict:
     """``{ok, answered, answer, reason}``. ``answered`` is False when the
     reply is the "this chart cannot answer that" line or the plain summary
     standing in for a model answer."""
     from utils.ai_text import AiUnavailable, generate_json
+    from utils.graphql.territory import normalize_chains, normalize_states
 
     question = " ".join((question or "").split())[:MAX_QUESTION_CHARS]
     if not question:
         return {"ok": False, "answered": False, "answer": "", "reason": "A question is required."}
     if chart not in CHART_KINDS:
         return {"ok": False, "answered": False, "answer": "", "reason": "Unknown chart."}
-    data = chart_data(tenant_id, chart, start, end)
+    norm_states = sorted(normalize_states(states))
+    norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+    data = chart_data(
+        tenant_id,
+        chart,
+        start,
+        end,
+        states=norm_states or None,
+        chains=norm_chains or None,
+        distributor_ids=distributor_ids,
+    )
     if data is None or not data.rows:
         return {"ok": True, "answered": False, "answer": NO_DATA, "reason": None}
 
     facts = fact_lines(data, start, end)
-    digest = explain_text.inputs_hash(chart, facts, question.casefold())
+    digest = explain_text.inputs_hash(
+        chart, facts, question.casefold(), norm_states, norm_chains
+    )
     window = f"{start.isoformat() if start else ''}:{end.isoformat() if end else ''}"
     scope_key = f"{chart}:{window}:{digest[:16]}"
     cached = explain_text.read_cached(tenant_id, KIND, scope_key, digest)
@@ -243,6 +275,7 @@ def answer_chart_question(
             f"FACTS:\n{facts}\n\nQUESTION: {question}",
             schema=_SCHEMA,
             max_tokens=600,
+            small=True,
             timeout=explain_text.MODEL_TIMEOUT_SECONDS,
         )
     except AiUnavailable:

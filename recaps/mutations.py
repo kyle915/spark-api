@@ -2,17 +2,14 @@ import strawberry
 from strawberry import relay
 from graphql import GraphQLError
 from asgiref.sync import sync_to_async
-from typing import Any
 from decimal import Decimal
 import logging
 import re
 
 from django.contrib.auth import get_user_model
-from django.db.models import Model, Prefetch, Q
+from django.db.models import Prefetch, Q
 from django.db import transaction
 from django.utils import timezone as django_timezone
-from django.conf import settings
-from django.utils.text import slugify
 
 from recaps.recap_ai import kick_recap_feedback_extract
 from recaps import co_activation
@@ -24,12 +21,10 @@ from recaps.spend_amount import SpendAmountNeedsCents, guard_spend_amount
 from recaps import heic_conversion
 from recaps import metric_edits
 from recaps.envelopes import (
-    RecapApprovedNotificationMailer,
-    RecapReadyForReviewAdminMailer,
     RecapShareDigestMailer,
     RecapShareLinkMailer,
 )
-from recaps.queries import RecapQueriesService, CustomRecapQueriesService
+from recaps.queries import RecapQueriesService
 from ambassadors.models import FileType, Ambassador, Attendance
 from events.models import Event, Retailer, Location, State, TimeZone, EventType
 from events.plan_results import auto_attach_quietly
@@ -51,11 +46,7 @@ from utils.gcs import (
     delete_blob,
     upload_bytes,
     download_blob_bytes,
-    generate_download_url,
-    get_gcs_client,
 )
-from utils.onesignal import OneSignalError, one_signal_client
-from utils.cloud_tasks import enqueue, enqueue_or_background
 from recaps.pdf import (
     _PAPERWORK_IMAGE_RE,
     build_recap_pdf,
@@ -65,7 +56,6 @@ from recaps.pdf import (
     is_image_bytes,
     IMAGE_EXTENSIONS,
 )
-from recaps.excel import build_recaps_xlsx
 
 ensure_relay_mutation()
 
@@ -5413,82 +5403,75 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         # Generate-PDF click before approve used to leave a DRAFT
         # snapshot that never refreshed; a deleted blob used to mint a
         # NoSuchKey download URL.
-        @sync_to_async
+        from utils.db import run_offthread
+
         def existing_current_pdf():
             return _find_reusable_pdf_file(recap)
 
-        existing_pdf = await existing_current_pdf()
+        existing_pdf = await run_offthread(existing_current_pdf)
         if existing_pdf:
             return existing_pdf
 
-        # Pre-filter to image-typed files BEFORE downloading — we used
-        # to download every blob (including PDFs / docs / videos) then
-        # drop non-images, paying a full GCS round-trip per skipped
-        # file. `should_embed_recap_file` looks at extension + file_type
-        # without I/O so we can cull early.
-        candidates: list[tuple[models.RecapFile, str]] = []
-        for recap_file in recap.recap_files.all():
-            if not should_embed_recap_file(recap_file):
-                continue
-            blob_name = extract_blob_name_from_url(str(recap_file.file))
-            if not blob_name:
-                continue
-            candidates.append((recap_file, blob_name))
+        def _render_and_upload_pdf():
+            # Pre-filter to image-typed files BEFORE downloading — we used
+            # to download every blob (including PDFs / docs / videos) then
+            # drop non-images, paying a full GCS round-trip per skipped
+            # file. `should_embed_recap_file` looks at extension + file_type
+            # without I/O so we can cull early.
+            candidates: list[tuple[models.RecapFile, str]] = []
+            for recap_file in recap.recap_files.all():
+                if not should_embed_recap_file(recap_file):
+                    continue
+                blob_name = extract_blob_name_from_url(str(recap_file.file))
+                if not blob_name:
+                    continue
+                candidates.append((recap_file, blob_name))
 
-        # Parallel blob fetch — biggest single perf win. Sequential
-        # downloads on a 60-image recap were ~18–30s of pure I/O wait;
-        # 16 workers brings that under 3s for the same recap.
-        import concurrent.futures as _cf
+            # Parallel blob fetch — biggest single perf win. Sequential
+            # downloads on a 60-image recap were ~18–30s of pure I/O wait;
+            # 16 workers brings that under 3s for the same recap.
+            import concurrent.futures as _cf
 
-        def _fetch_one(item):
-            recap_file, blob_name = item
-            try:
-                data = download_blob_bytes(blob_name)
-            except Exception:
-                return None
-            if not data or not is_image_bytes(data):
-                return None
-            cat_name = (
-                recap_file.file_recap_category.name
-                if recap_file.file_recap_category
-                else "Uncategorized"
-            )
-            prepared = prepare_pdf_photo(data, crop_for_gallery=False)
-            if not prepared:
-                return None
-            return {
-                **prepared,
-                "name": recap_file.name,
-                "category": cat_name,
-            }
+            def _fetch_one(item):
+                recap_file, blob_name = item
+                try:
+                    data = download_blob_bytes(blob_name)
+                except Exception:
+                    return None
+                if not data or not is_image_bytes(data):
+                    return None
+                cat_name = (
+                    recap_file.file_recap_category.name
+                    if recap_file.file_recap_category
+                    else "Uncategorized"
+                )
+                prepared = prepare_pdf_photo(data, crop_for_gallery=False)
+                if not prepared:
+                    return None
+                return {
+                    **prepared,
+                    "name": recap_file.name,
+                    "category": cat_name,
+                }
 
-        image_entries = []
-        if candidates:
-            # 16 ~ sweet spot for GCS HTTP/2 keep-alive in the Cloud
-            # Run container. More than this and we just queue inside
-            # urllib's connection pool.
-            with _cf.ThreadPoolExecutor(max_workers=16) as pool:
-                for entry in pool.map(_fetch_one, candidates):
-                    if entry is not None:
-                        image_entries.append(entry)
+            image_entries = []
+            if candidates:
+                # 16 ~ sweet spot for GCS HTTP/2 keep-alive in the Cloud
+                # Run container. More than this and we just queue inside
+                # urllib's connection pool.
+                with _cf.ThreadPoolExecutor(max_workers=16) as pool:
+                    for entry in pool.map(_fetch_one, candidates):
+                        if entry is not None:
+                            image_entries.append(entry)
 
-        # Render PDF off-thread so a slow WeasyPrint pass doesn't block
-        # the event loop and so we don't trip Django's async-context
-        # warning when downstream ORM access happens during render.
-        # fresh_db_connection: build_recap_pdf does ORM reads while rendering,
-        # and the non-thread-sensitive pool thread can otherwise reuse a
-        # server-closed connection ("the connection is closed"). Force a fresh
-        # one per call (same guard as ambassadorsBookedOnDate).
-        from utils.db import fresh_db_connection
+            pdf_bytes = build_recap_pdf(recap, image_entries)
+            timestamp = django_timezone.now().strftime("%Y%m%d%H%M%S")
+            pdf_blob_name = f"recaps/pdfs/{recap.uuid}-{timestamp}.pdf"
+            upload_bytes(pdf_blob_name, pdf_bytes, content_type="application/pdf")
+            return pdf_blob_name
 
-        pdf_bytes = await sync_to_async(
-            fresh_db_connection(build_recap_pdf), thread_sensitive=False
-        )(recap, image_entries)
-        timestamp = django_timezone.now().strftime("%Y%m%d%H%M%S")
-        blob_name = f"recaps/pdfs/{recap.uuid}-{timestamp}.pdf"
-        upload_bytes(blob_name, pdf_bytes, content_type="application/pdf")
+        blob_name = await run_offthread(_render_and_upload_pdf)
 
-        @sync_to_async
         def create_recap_pdf_file():
             file_type = FileType.objects.filter(
                 Q(extension__iexact=".pdf") | Q(extension__iexact="pdf")
@@ -5516,13 +5499,17 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             return recap_file, existing_blob_names
 
         try:
-            recap_file, existing_blob_names = await create_recap_pdf_file()
+            recap_file, existing_blob_names = await run_offthread(create_recap_pdf_file)
         except Exception:
-            delete_blob(blob_name)
+            await run_offthread(delete_blob, blob_name)
             raise
-        for existing_blob_name in existing_blob_names:
-            if existing_blob_name:
-                delete_blob(existing_blob_name)
+        if any(existing_blob_names):
+            def _cleanup_old_blobs():
+                for existing_blob_name in existing_blob_names:
+                    if existing_blob_name:
+                        delete_blob(existing_blob_name)
+
+            await run_offthread(_cleanup_old_blobs)
         return recap_file
 
     async def build_campaign_report_pdf_with_meta(
@@ -5879,7 +5866,6 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             # context without opening the PDF. All collapsing logic is
             # defensive — events with no date/state/retailer just drop out
             # of the label instead of rendering "None".
-            from datetime import datetime as _dt
 
             def _fmt_date(dt):
                 if not dt:
@@ -6154,16 +6140,16 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         # Reuse only when the stored Spark PDF already reflects the
         # current approval badge AND the GCS object still exists
         # (see generate_recap_pdf / _find_reusable_pdf_file).
-        @sync_to_async
+        from utils.db import run_offthread
+
         def existing_current_custom_pdf():
             return _find_reusable_pdf_file(custom_recap)
 
-        existing_pdf = await existing_current_custom_pdf()
+        existing_pdf = await run_offthread(existing_current_custom_pdf)
         if existing_pdf:
             return existing_pdf
 
-        @sync_to_async
-        def build_custom_recap_pdf_bytes():
+        def build_and_upload_custom_recap_pdf():
             # Parallel blob fetch — same approach as the standard recap
             # path. Big custom recaps (Liquid Death has 60+ images per
             # event) used to take 20s+ sequentially.
@@ -6259,18 +6245,18 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                             value_key, data = result
                             custom_field_images[value_key] = data
 
-            return build_recap_pdf(
+            pdf_bytes = build_recap_pdf(
                 custom_recap,
                 image_entries,
                 custom_field_images=custom_field_images,
             )
+            timestamp = django_timezone.now().strftime("%Y%m%d%H%M%S")
+            pdf_blob_name = f"recaps/pdfs/custom-{custom_recap.uuid}-{timestamp}.pdf"
+            upload_bytes(pdf_blob_name, pdf_bytes, content_type="application/pdf")
+            return pdf_blob_name
 
-        pdf_bytes = await build_custom_recap_pdf_bytes()
-        timestamp = django_timezone.now().strftime("%Y%m%d%H%M%S")
-        blob_name = f"recaps/pdfs/custom-{custom_recap.uuid}-{timestamp}.pdf"
-        upload_bytes(blob_name, pdf_bytes, content_type="application/pdf")
+        blob_name = await run_offthread(build_and_upload_custom_recap_pdf)
 
-        @sync_to_async
         def create_custom_recap_pdf_file():
             file_type = FileType.objects.filter(
                 Q(extension__iexact=".pdf") | Q(extension__iexact="pdf")
@@ -6304,13 +6290,17 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             (
                 custom_recap_file,
                 existing_blob_names,
-            ) = await create_custom_recap_pdf_file()
+            ) = await run_offthread(create_custom_recap_pdf_file)
         except Exception:
-            delete_blob(blob_name)
+            await run_offthread(delete_blob, blob_name)
             raise
-        for existing_blob_name in existing_blob_names:
-            if existing_blob_name:
-                delete_blob(existing_blob_name)
+        if any(existing_blob_names):
+            def _cleanup_old_custom_blobs():
+                for existing_blob_name in existing_blob_names:
+                    if existing_blob_name:
+                        delete_blob(existing_blob_name)
+
+            await run_offthread(_cleanup_old_custom_blobs)
         return custom_recap_file
 
 

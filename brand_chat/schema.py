@@ -22,6 +22,7 @@ import logging
 import strawberry
 from asgiref.sync import sync_to_async
 
+from utils.db import run_offthread
 from utils.graphql.permissions import StrictIsAuthenticated
 
 from . import conf
@@ -449,6 +450,8 @@ class BrandChatMutations:
         question: str,
         conversation_id: strawberry.ID | None = None,
         current_path: str | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> BrandChatReply:
         """Ask one question about the brand's own data or how to use Spark.
         Read-only: changes nothing except the person's own chat history."""
@@ -481,6 +484,8 @@ class BrandChatMutations:
                 conversation_id,
                 current_path=current_path,
                 ops_mode=ops_mode,
+                states=states,
+                chains=chains,
             )
             return BrandChatReply(
                 ok=row.status != row.STATUS_LIMITED,
@@ -491,7 +496,7 @@ class BrandChatMutations:
             )
 
         try:
-            return await sync_to_async(_run, thread_sensitive=True)()
+            return await run_offthread(_run)
         except Exception:  # noqa: BLE001
             logger.exception("askBrandChat failed")
             return BrandChatReply(
@@ -582,7 +587,7 @@ class BrandChatMutations:
             )
 
         try:
-            return await sync_to_async(_run, thread_sensitive=True)()
+            return await run_offthread(_run)
         except Exception:  # noqa: BLE001
             logger.exception("askSparkHelp failed")
             return SparkHelpAnswerResult(
@@ -674,7 +679,7 @@ class BrandChatMutations:
             )
 
         try:
-            return await sync_to_async(_run, thread_sensitive=True)()
+            return await run_offthread(_run)
         except Exception:  # noqa: BLE001
             logger.exception("upsertSparkHelpArticle failed")
             return SparkHelpArticleMutationResult(
@@ -830,7 +835,7 @@ class BrandChatMutations:
             )
 
         try:
-            return await sync_to_async(_run, thread_sensitive=True)()
+            return await run_offthread(_run)
         except Exception:  # noqa: BLE001
             logger.exception("syncSparkHelpEmbeddings failed")
             return SparkHelpEmbeddingSyncResult(

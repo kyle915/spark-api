@@ -1653,11 +1653,16 @@ class PilotQueries:
         period_start: str | None = None,
         period_end: str | None = None,
         provider_uuid: str | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> BrandCostDashboard:
         def _run():
             from recaps.report_cache import cached_tenant_report
+            from utils.graphql.territory import normalize_chains, normalize_states
 
             access = _access_for_info(info)
+            norm_states = sorted(normalize_states(states))
+            norm_chains = sorted(normalize_chains(chains), key=str.casefold)
             scope_key = (
                 f"prov:{access.provider.id}"
                 if access.is_provider_scoped and access.provider
@@ -1672,6 +1677,8 @@ class PilotQueries:
                         period_start=_opt_date(period_start),
                         period_end=_opt_date(period_end),
                         provider_uuid=provider_uuid,
+                        states=norm_states or None,
+                        chains=norm_chains or None,
                     )
                 except PlanEntitlementError as exc:
                     return BrandCostDashboard(
@@ -1727,6 +1734,8 @@ class PilotQueries:
                     "s": period_start,
                     "e": period_end,
                     "p": provider_uuid,
+                    "st": norm_states,
+                    "ch": norm_chains,
                     "bl": is_client_billing_launched(),
                 },
                 _compute,
@@ -1941,6 +1950,8 @@ class PilotQueries:
                         period_end=p_end,
                         store_key=store_key,
                         contribution_per_unit=_opt_dec(contribution_per_unit),
+                        states=norm_states or None,
+                        chains=norm_chains or None,
                     )
                 except PlanEntitlementError as exc:
                     return RetailerPosDashboard(
@@ -1990,6 +2001,33 @@ class PilotQueries:
                         tenant=access.tenant
                     ).order_by("-created_at")[:30]
                 ]
+                unmatched_qs = RetailerSalesRow.objects.select_related(
+                    "sales_import", "retailer_store__location__state"
+                ).filter(
+                    tenant=access.tenant,
+                    sales_import__is_active_version=True,
+                ).exclude(match_status=RetailerSalesRow.MATCH_MATCHED)
+                if norm_states or norm_chains:
+                    from pilot.pos import (
+                        build_pos_store_territory_meta,
+                        pos_row_matches_territory,
+                    )
+
+                    st_meta = build_pos_store_territory_meta(access.tenant)
+                    st_set = {s.upper() for s in norm_states}
+                    ch_needles = [c.casefold() for c in norm_chains]
+                    unmatched_candidates = [
+                        r
+                        for r in unmatched_qs[:400]
+                        if pos_row_matches_territory(
+                            r,
+                            store_meta=st_meta,
+                            state_set=st_set,
+                            chain_needles=ch_needles,
+                        )
+                    ][:100]
+                else:
+                    unmatched_candidates = list(unmatched_qs[:100])
                 unmatched = [
                     UnmatchedPosRowItem(
                         uuid=str(r.uuid),
@@ -2003,17 +2041,13 @@ class PilotQueries:
                         match_status=r.match_status,
                         match_note=r.match_note,
                     )
-                    for r in RetailerSalesRow.objects.filter(
-                        tenant=access.tenant,
-                        sales_import__is_active_version=True,
-                    ).exclude(match_status=RetailerSalesRow.MATCH_MATCHED)[:100]
+                    for r in unmatched_candidates
                 ]
                 cov = data["coverage"]
                 tot = data["totals"]
                 store_weeks_raw = list(data["store_weeks"])
 
-                # Build scoped CanonicalVisit set for both optional territory
-                # filtering and the 2–4 week live POS halo trajectory.
+                # Build scoped CanonicalVisit set for the 2–4 week live POS halo trajectory.
                 eff_end = p_end or _tz.localdate()
                 eff_start = p_start or (eff_end - _td(days=180))
                 visits_qs = brand_included_visits_queryset(access.tenant).filter(
@@ -2026,11 +2060,17 @@ class PilotQueries:
                     visits_qs = visits_qs.filter(primary_provider_id=access.provider_id)
                 scoped_visits = list(visits_qs)
                 if norm_states:
+                    from events.routing import extract_state_code
+
                     st_set = {s.upper() for s in norm_states}
                     scoped_visits = [
                         v
                         for v in scoped_visits
-                        if (v.state_code or "").strip().upper() in st_set
+                        if (
+                            (v.state_code or "").strip().upper()
+                            or (extract_state_code(v.address) or "").upper()
+                        )
+                        in st_set
                     ]
                 if norm_chains:
                     ch_low = [c.casefold() for c in norm_chains]
@@ -2040,15 +2080,9 @@ class PilotQueries:
                         if any(
                             ch in (v.chain_label or "").casefold()
                             or ch in (v.store_label or "").casefold()
+                            or ch in (v.chain_key or "").casefold()
                             for ch in ch_low
                         )
-                    ]
-                if norm_states or norm_chains:
-                    allowed_skeys = {v.store_key for v in scoped_visits if v.store_key}
-                    store_weeks_raw = [
-                        sw
-                        for sw in store_weeks_raw
-                        if sw["store_key"] in allowed_skeys
                     ]
 
                 halo_obj: PosHaloSummary | None = None
@@ -2330,11 +2364,16 @@ class PilotQueries:
         retailer_filter: str | None = None,
         market_filter: str | None = None,
         provider_uuid: str | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> WeeklyBuyerReport:
         def _run():
             from recaps.report_cache import cached_tenant_report
+            from utils.graphql.territory import normalize_chains, normalize_states
 
             access = _access_for_info(info)
+            norm_states = sorted(normalize_states(states))
+            norm_chains = sorted(normalize_chains(chains), key=str.casefold)
             scope_key = (
                 f"prov:{access.provider.id}"
                 if access.is_provider_scoped and access.provider
@@ -2367,6 +2406,8 @@ class PilotQueries:
                     retailer_filter=retailer_filter,
                     market_filter=market_filter,
                     provider_uuid=provider_uuid,
+                    states=norm_states or None,
+                    chains=norm_chains or None,
                 )
                 return WeeklyBuyerReport(
                     period_start=rep["period_start"],
@@ -2387,6 +2428,8 @@ class PilotQueries:
                     "rf": retailer_filter,
                     "mf": market_filter,
                     "p": provider_uuid,
+                    "st": norm_states,
+                    "ch": norm_chains,
                     "bl": is_client_billing_launched(),
                 },
                 _compute,
@@ -2409,6 +2452,8 @@ class PilotQueries:
         chains: list[str] | None = None,
     ) -> WeeklyBuyerReportExport:
         def _run():
+            from utils.graphql.territory import normalize_chains, normalize_states
+
             access = _access_for_info(info)
             require_plan_feature(
                 access.tenant,
@@ -2416,6 +2461,8 @@ class PilotQueries:
                 feature_label="Exports and weekly buyer reporting",
                 required_plan="core",
             )
+            norm_states = normalize_states(states)
+            norm_chains = normalize_chains(chains)
             rep = build_weekly_buyer_store_report(
                 access,
                 period_start=_opt_date(period_start),
@@ -2423,34 +2470,9 @@ class PilotQueries:
                 retailer_filter=retailer_filter,
                 market_filter=market_filter,
                 provider_uuid=provider_uuid,
+                states=norm_states or None,
+                chains=norm_chains or None,
             )
-            from utils.graphql.territory import normalize_chains, normalize_states
-
-            norm_states = normalize_states(states)
-            norm_chains = normalize_chains(chains)
-            if norm_states or norm_chains:
-                state_set = {s.upper() for s in norm_states}
-                chain_needles = [c.casefold() for c in norm_chains]
-                filtered_rows = []
-                for row in rep.get("rows") or []:
-                    if state_set:
-                        m_text = str(row.get("market") or "").upper()
-                        s_text = str(row.get("store_label") or "").upper()
-                        if not any(
-                            f", {st}" in m_text
-                            or m_text.endswith(f" {st}")
-                            or m_text == st
-                            or f", {st}" in s_text
-                            or s_text.endswith(f" {st}")
-                            for st in state_set
-                        ):
-                            continue
-                    if chain_needles:
-                        hay = f"{row.get('retailer_banner') or ''} {row.get('store_label') or ''}".casefold()
-                        if not any(c in hay for c in chain_needles):
-                            continue
-                    filtered_rows.append(row)
-                rep = {**rep, "rows": filtered_rows}
             fmt = (format or "csv").strip().lower()
             if fmt == "xlsx":
                 return WeeklyBuyerReportExport(

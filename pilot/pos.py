@@ -744,6 +744,88 @@ def record_crew_purchase_adjustment(
     return adj
 
 
+def _extract_pos_row_state(
+    row: RetailerSalesRow,
+    store_meta: dict[str, tuple[str, str]],
+) -> str:
+    from events.routing import extract_state_code
+
+    skey = (row.store_key or "").strip()
+    if skey and skey in store_meta and store_meta[skey][0]:
+        return store_meta[skey][0]
+    rs = getattr(row, "retailer_store", None)
+    if rs is not None:
+        loc = getattr(rs, "location", None)
+        st_obj = getattr(loc, "state", None) if loc is not None else None
+        if st_obj is not None and getattr(st_obj, "code", None):
+            return str(st_obj.code).strip().upper()
+        if getattr(rs, "address", None):
+            code = extract_state_code(rs.address)
+            if code:
+                return code.upper()
+    raw = row.raw_row if isinstance(row.raw_row, dict) else {}
+    for k in ("state", "State", "STATE", "store_state", "Store State", "st", "ST"):
+        val = str(raw.get(k) or "").strip().upper()
+        if len(val) == 2 and val.isalpha():
+            return val
+    for candidate in (row.store_label, row.raw_store_name):
+        code = extract_state_code(candidate)
+        if code:
+            return code.upper()
+    return ""
+
+
+def pos_row_matches_territory(
+    row: RetailerSalesRow,
+    *,
+    store_meta: dict[str, tuple[str, str]],
+    state_set: set[str],
+    chain_needles: list[str],
+) -> bool:
+    if state_set:
+        st_code = _extract_pos_row_state(row, store_meta)
+        if st_code not in state_set:
+            return False
+    if chain_needles:
+        skey = (row.store_key or "").strip()
+        meta_chain = store_meta.get(skey, ("", ""))[1]
+        imp_banner = (
+            getattr(getattr(row, "sales_import", None), "retailer_banner", "") or ""
+        )
+        hay = " ".join(
+            [
+                meta_chain,
+                row.chain_key or "",
+                row.raw_retailer or "",
+                imp_banner,
+                row.store_label or "",
+                row.raw_store_name or "",
+            ]
+        ).casefold()
+        if not any(ch in hay for ch in chain_needles):
+            return False
+    return True
+
+
+def build_pos_store_territory_meta(tenant) -> dict[str, tuple[str, str]]:
+    from events.routing import extract_state_code
+
+    meta: dict[str, tuple[str, str]] = {}
+    for skey, st_code, chain_lbl, store_lbl, addr in CanonicalVisit.objects.filter(
+        tenant=tenant
+    ).values_list("store_key", "state_code", "chain_label", "store_label", "address"):
+        if not skey:
+            continue
+        code = (st_code or "").strip().upper() or (extract_state_code(addr) or "").upper()
+        chain_txt = f"{chain_lbl or ''} {store_lbl or ''}".strip()
+        prev = meta.get(skey)
+        if prev is None:
+            meta[skey] = (code, chain_txt)
+        else:
+            meta[skey] = (prev[0] or code, prev[1] or chain_txt)
+    return meta
+
+
 def build_retailer_pos_measurement(
     access: ResolvedWorkspaceAccess,
     *,
@@ -751,6 +833,8 @@ def build_retailer_pos_measurement(
     period_end: date | None = None,
     store_key: str | None = None,
     contribution_per_unit: Decimal | None = None,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
 ) -> dict[str, Any]:
     """Compute POS coverage, deduplicated store-week sales, crew-purchase
     adjustments, baseline-gated incremental lift, contribution, and ROI.
@@ -805,8 +889,18 @@ def build_retailer_pos_measurement(
         if profile and profile.default_contribution_per_unit is not None:
             eff_contrib = profile.default_contribution_per_unit
 
+    from events.routing import extract_state_code
+    from utils.graphql.territory import normalize_chains, normalize_states
+
+    norm_states = normalize_states(states)
+    norm_chains = normalize_chains(chains)
+    state_set = {s.upper() for s in norm_states}
+    chain_needles = [c.casefold() for c in norm_chains]
+    has_territory = bool(state_set or chain_needles)
+    store_meta = build_pos_store_territory_meta(access.tenant) if has_territory else {}
+
     pos_rows_qs = RetailerSalesRow.objects.select_related(
-        "sales_import", "product"
+        "sales_import", "product", "retailer_store__location__state"
     ).filter(
         tenant=access.tenant,
         sales_import__is_active_version=True,
@@ -823,6 +917,17 @@ def build_retailer_pos_measurement(
         pos_rows_qs = pos_rows_qs.filter(store_key=store_key)
 
     all_pos_rows = list(pos_rows_qs)
+    if has_territory:
+        all_pos_rows = [
+            r
+            for r in all_pos_rows
+            if pos_row_matches_territory(
+                r,
+                store_meta=store_meta,
+                state_set=state_set,
+                chain_needles=chain_needles,
+            )
+        ]
     matched_rows = [
         r
         for r in all_pos_rows
@@ -865,6 +970,21 @@ def build_retailer_pos_measurement(
     if store_key:
         visits_qs = visits_qs.filter(store_key=store_key)
     visits = list(visits_qs)
+    if has_territory:
+        scoped_v: list[CanonicalVisit] = []
+        for v in visits:
+            if state_set:
+                v_st = (v.state_code or "").strip().upper() or (
+                    extract_state_code(v.address) or ""
+                ).upper()
+                if v_st not in state_set:
+                    continue
+            if chain_needles:
+                v_hay = f"{v.chain_label or ''} {v.store_label or ''} {v.chain_key or ''}".casefold()
+                if not any(ch in v_hay for ch in chain_needles):
+                    continue
+            scoped_v.append(v)
+        visits = scoped_v
 
     # Map demo store-weeks -> list of CanonicalVisits (for store-week deduplication!).
     visits_by_store_week: dict[tuple[str, date], list[CanonicalVisit]] = {}

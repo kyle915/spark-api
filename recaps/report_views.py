@@ -196,11 +196,42 @@ def public_report_view(request: HttpRequest, token: str) -> HttpResponse:
         return verified
     request_id = verified
 
-    built = _build_report_or_404(request_id)
-    if isinstance(built, HttpResponse):
-        return built
+    request_obj = report_service.get_report_request(request_id)
+    if request_obj is None:
+        return JsonResponse(
+            {"error": "not_found", "message": "Report not found."}, status=404
+        )
 
-    return JsonResponse({"report": report_service.report_to_dict(built)})
+    def _compute_dict() -> dict:
+        from django.utils import timezone
+
+        built = report_service.build_campaign_report(
+            request_obj, generated_at=timezone.now().isoformat(), approved_only=True
+        )
+        return report_service.report_to_dict(built)
+
+    tenant_id = getattr(request_obj, "tenant_id", None)
+    if tenant_id is not None:
+        from recaps.report_cache import cached_tenant_report
+
+        updated = getattr(request_obj, "updated_at", None)
+        updated_str = (
+            updated.isoformat() if hasattr(updated, "isoformat") else str(updated or "")
+        )
+        report_dict = cached_tenant_report(
+            "public_campaign_report",
+            int(tenant_id),
+            {"rid": int(request_id), "u": updated_str},
+            _compute_dict,
+            ttl=180,
+            deepcopy_result=False,
+        )
+    else:
+        report_dict = _compute_dict()
+
+    response = JsonResponse({"report": report_dict})
+    response["Cache-Control"] = "private, max-age=180"
+    return response
 
 
 @csrf_exempt

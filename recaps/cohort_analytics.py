@@ -25,7 +25,6 @@ from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
 import strawberry
-from asgiref.sync import sync_to_async
 
 from utils.graphql.permissions import StrictIsAuthenticated
 
@@ -453,6 +452,7 @@ def build_cohort_matrix(
     group_by: str = "retailer",
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    preloaded_facts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build Retailer Banner or Market cohort matrix from existing tables."""
     from recaps.report_cache import cached_tenant_report
@@ -482,6 +482,7 @@ def build_cohort_matrix(
             group_by=gb,
             states=norm_states,
             chains=norm_chains,
+            preloaded_facts=preloaded_facts,
         ),
         deepcopy_result=False,
     )
@@ -495,6 +496,7 @@ def _build_cohort_matrix_uncached(
     group_by: str,
     states: list[str],
     chains: list[str],
+    preloaded_facts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     from events.retailer_aliases import accepted_alias_map
     from pilot.models import CanonicalVisit, RetailerSalesRow
@@ -516,7 +518,11 @@ def _build_cohort_matrix_uncached(
     target_msrp = float(msrp_dec) if msrp_dec is not None and msrp_dec > 0 else None
 
     aliases = accepted_alias_map(tenant_id)
-    facts = recap_facts(tenant_id, start, end)
+    facts = (
+        preloaded_facts
+        if preloaded_facts is not None
+        else recap_facts(tenant_id, start, end)
+    )
     states_set = {s.upper() for s in states}
     chains_low = [c.casefold() for c in chains]
 
@@ -769,6 +775,7 @@ def build_repeat_visit_curve(
     *,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    preloaded_all_facts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     from recaps.report_cache import cached_tenant_report
     from utils.graphql.territory import normalize_chains, normalize_states
@@ -789,7 +796,12 @@ def build_repeat_visit_curve(
         tenant_id,
         cache_params,
         lambda: _build_repeat_visit_curve_uncached(
-            tenant_id, start, end, states=norm_states, chains=norm_chains
+            tenant_id,
+            start,
+            end,
+            states=norm_states,
+            chains=norm_chains,
+            preloaded_all_facts=preloaded_all_facts,
         ),
         deepcopy_result=False,
     )
@@ -802,6 +814,7 @@ def _build_repeat_visit_curve_uncached(
     *,
     states: list[str],
     chains: list[str],
+    preloaded_all_facts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     from events.retailer_aliases import accepted_alias_map
     from recaps.explain_facts import recap_facts
@@ -814,7 +827,11 @@ def _build_repeat_visit_curve_uncached(
     )
 
     # Load full lifetime approved history so Visit #1/#2/#3/#4+ is true ordinal at each door.
-    all_facts = recap_facts(tenant_id, None, None)
+    all_facts = (
+        preloaded_all_facts
+        if preloaded_all_facts is not None
+        else recap_facts(tenant_id, None, None)
+    )
     if not all_facts:
         return {
             "start_date": start.isoformat() if start else None,
@@ -987,8 +1004,10 @@ class CohortAnalyticsQueries:
                 rows=[CohortMatrixRow(**r) for r in data["rows"]],
             )
 
+        from utils.db import run_offthread
+
         try:
-            return await sync_to_async(_build, thread_sensitive=True)()
+            return await run_offthread(_build)
         except Exception:  # noqa: BLE001
             logger.exception("tenantCohortMatrix failed tenant=%s", target)
             return None
@@ -1031,8 +1050,10 @@ class CohortAnalyticsQueries:
                 ],
             )
 
+        from utils.db import run_offthread
+
         try:
-            return await sync_to_async(_build, thread_sensitive=True)()
+            return await run_offthread(_build)
         except Exception:  # noqa: BLE001
             logger.exception("tenantRepeatVisitCurve failed tenant=%s", target)
             return None

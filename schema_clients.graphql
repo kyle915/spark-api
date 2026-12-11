@@ -8343,7 +8343,7 @@ type Mutation {
   recapFileDownloadUrl(input: RecapFileDownloadUrlInput!): RecapFileUrlResponse!
   readReceiptPhoto(input: ReadReceiptPhotoInput!): ReadReceiptPhotoResponse!
   summarizeRecap(recapId: ID!, isCustom: Boolean! = false): RecapReviewerSummary
-  refreshTenantFeedbackThemes(tenantId: ID!, startDate: String = null, endDate: String = null): TenantFeedbackThemes
+  refreshTenantFeedbackThemes(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): TenantFeedbackThemes
   readRecapShelfPhotos(recapId: ID!): RecapShelfReadings!
   correctShelfReading(input: CorrectShelfReadingInput!): CorrectShelfReadingPayload!
   generateWeeklyClientSummary(tenantId: ID!, weekStart: String!, period: String! = "week"): WeeklyClientSummaryResult!
@@ -8364,7 +8364,7 @@ type Mutation {
   createPostWaveFollowupDeck(tenantId: ID = null, requestId: ID = null, retailerFilter: String = null, marketFilter: String = null, buyerName: String = null, includeCosts: Boolean! = false, slideConfigJson: String = null): BuyerPitchDeckCreateResult!
   revokeBuyerPitchDeck(deckUuid: String!, tenantId: ID = null): BuyerPitchDeckRevokeResult!
   updateBuyerInquiryStatus(inquiryUuid: String!, status: String!, note: String = null, tenantId: ID = null): BuyerInquiryStatusUpdateResult!
-  askBrandChat(tenantId: ID!, question: String!, conversationId: ID = null, currentPath: String = null): BrandChatReply!
+  askBrandChat(tenantId: ID!, question: String!, conversationId: ID = null, currentPath: String = null, states: [String!] = null, chains: [String!] = null): BrandChatReply!
   clearBrandChat(tenantId: ID!, conversationId: ID = null): BrandChatClearResult!
   askSparkHelp(question: String!, currentPath: String = null, tenantId: ID = null, previewAsClient: Boolean! = false): SparkHelpAnswerResult!
   reportBrandChatUnhelpful(turnId: ID!, currentPath: String = null): SparkHelpActionResult!
@@ -10178,13 +10178,13 @@ type Query {
   checkinFieldIssues(tenantId: ID!, days: Int! = 7): [CheckinIssueSummary!]!
   baProductQa(tenantId: ID!): BaProductQa
   recapShelfReadings(recapId: ID!): RecapShelfReadings!
-  shelfSummary(tenantId: ID!, startDate: String = null, endDate: String = null): ShelfSummary!
+  shelfSummary(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): ShelfSummary!
   shelfVoiceHub(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): ShelfVoiceHub!
   storePrepKit(eventId: ID!): StorePrepKitPayload!
   accountMapStoreSignals(tenantId: ID = null): [StoreSignalItem!]!
-  tenantWhatChanged(tenantId: ID!, startDate: String = null, endDate: String = null): WhatChanged
-  tenantCallouts(tenantId: ID!, startDate: String = null, endDate: String = null): [DashboardCallout!]!
-  chartAnswer(tenantId: ID!, chart: String!, question: String!, startDate: String = null, endDate: String = null): ChartAnswer!
+  tenantWhatChanged(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): WhatChanged
+  tenantCallouts(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): [DashboardCallout!]!
+  chartAnswer(tenantId: ID!, chart: String!, question: String!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): ChartAnswer!
   tenantSampleNext(tenantId: ID!, states: [String!] = null, chains: [String!] = null): SampleNext
   recapPhotoPicks(recapId: ID!): RecapPhotoPicksResult!
   clientRecapDraft(uuid: String!): ClientRecapDraftResult!
@@ -10210,10 +10210,10 @@ type Query {
   calendarFeedInfo(tenantId: ID = null, scope: String! = "tenant"): CalendarFeedInfo!
   eventIcsUrl(eventId: ID!): String
   recapReviewerSummary(recapId: ID!, isCustom: Boolean! = false, generateIfMissing: Boolean! = false): RecapReviewerSummary
-  tenantFeedbackThemes(tenantId: ID!, startDate: String = null, endDate: String = null): TenantFeedbackThemes!
+  tenantFeedbackThemes(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): TenantFeedbackThemes!
   tenantCompetitorMentions(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): TenantCompetitorMentions!
   tenantProductRegions(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): TenantProductRegions!
-  tenantMentionTrends(tenantId: ID!, endDate: String = null, months: Int = null): TenantMentionTrends!
+  tenantMentionTrends(tenantId: ID!, endDate: String = null, months: Int = null, states: [String!] = null, chains: [String!] = null): TenantMentionTrends!
   photoLibrary(tenantId: ID!, filters: PhotoLibraryFilterInput = null, first: Int! = 60, offset: Int! = 0): PhotoLibraryPage!
   interpretPhotoSearch(tenantId: ID!, text: String!): PhotoSearchInterpretation!
   tenantWeeklySummary(tenantId: ID!): TenantWeeklySummary
@@ -10424,14 +10424,14 @@ type Query {
   workspaceOverview(tenantId: ID = null): WorkspaceOverview!
   providerImportWorkspace(providerUuid: String = null): ProviderImportWorkspace!
   canonicalVisits(periodStart: String = null, periodEnd: String = null, storeKey: String = null, providerUuid: String = null): [CanonicalVisitItem!]!
-  brandCostDashboard(groupBy: String! = "store", periodStart: String = null, periodEnd: String = null, providerUuid: String = null): BrandCostDashboard!
+  brandCostDashboard(groupBy: String! = "store", periodStart: String = null, periodEnd: String = null, providerUuid: String = null, states: [String!] = null, chains: [String!] = null): BrandCostDashboard!
   financeExceptionQueue(exceptionType: String = null, status: String = null, providerUuid: String = null, storeKey: String = null, periodStart: String = null, periodEnd: String = null): FinanceQueueView!
   financeExceptionDisputePack(exceptionUuid: String!, polish: Boolean! = false): FinanceDisputePack
   retailerPosDashboard(periodStart: String = null, periodEnd: String = null, storeKey: String = null, contributionPerUnit: String = null, states: [String!] = null, chains: [String!] = null): RetailerPosDashboard!
   storeRecommendationActions(storeKey: String = null): [StoreActionItem!]!
   posAutomationWorkspace: PosAutomationWorkspace!
   multiBrandPortfolio(startDate: String = null, endDate: String = null, tenantIds: [ID!] = null): MultiBrandPortfolioView!
-  weeklyBuyerStoreReport(periodStart: String = null, periodEnd: String = null, retailerFilter: String = null, marketFilter: String = null, providerUuid: String = null): WeeklyBuyerReport!
+  weeklyBuyerStoreReport(periodStart: String = null, periodEnd: String = null, retailerFilter: String = null, marketFilter: String = null, providerUuid: String = null, states: [String!] = null, chains: [String!] = null): WeeklyBuyerReport!
   exportWeeklyBuyerReport(format: String! = "csv", periodStart: String = null, periodEnd: String = null, retailerFilter: String = null, marketFilter: String = null, providerUuid: String = null, states: [String!] = null, chains: [String!] = null): WeeklyBuyerReportExport!
   selfServeStarterCatalog: OnboardingStarterCatalogView!
   onboardingState: OnboardingStateView!

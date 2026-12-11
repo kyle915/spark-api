@@ -150,7 +150,9 @@ class ClientRecapDeckQueries:
 
             return draft, deck_for(draft).status
 
-        draft, status = await sync_to_async(_load, thread_sensitive=True)()
+        from utils.db import run_offthread
+
+        draft, status = await run_offthread(_load)
         if draft is None:
             return _pdf_denied()
         if not is_staff:
@@ -180,7 +182,7 @@ class ClientRecapDeckQueries:
             )
 
         try:
-            return await sync_to_async(_render, thread_sensitive=True)()
+            return await run_offthread(_render)
         except Exception as exc:  # noqa: BLE001
             logger.exception("clientRecapDeckPdf failed: %s", exc)
             return _pdf_denied("The PDF could not be made.")
@@ -202,7 +204,9 @@ class ClientRecapDeckQueries:
 
             return draft, deck_for(draft).status
 
-        draft, status = await sync_to_async(_load, thread_sensitive=True)()
+        from utils.db import run_offthread
+
+        draft, status = await run_offthread(_load)
         if draft is None:
             return denied
         if not is_staff:
@@ -237,7 +241,7 @@ class ClientRecapDeckQueries:
             )
 
         try:
-            return await sync_to_async(_serialize, thread_sensitive=True)()
+            return await run_offthread(_serialize)
         except Exception as exc:  # noqa: BLE001
             logger.exception("clientRecapDeckPayload failed: %s", exc)
             return ClientRecapDeckPayloadResult(

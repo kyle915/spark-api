@@ -109,8 +109,10 @@ def _resolve_tenant_for_bi_request(request: HttpRequest, *, dataset: str):
     return tenant, None
 
 
-@require_GET
-def bi_csv_export_view(request: HttpRequest, dataset: str) -> HttpResponse:
+def _handle_bi_csv_export(request: HttpRequest, dataset: str) -> HttpResponse:
+    from recaps.report_cache import cached_tenant_report
+    from utils.graphql.territory import normalize_chains, normalize_states
+
     ds = (dataset or "").strip().lower()
     if ds not in VALID_DATASETS:
         return JsonResponse(
@@ -132,13 +134,44 @@ def bi_csv_export_view(request: HttpRequest, dataset: str) -> HttpResponse:
     states = [s.strip() for s in raw_states.split(",") if s.strip()] if raw_states else None
     chains = [c.strip() for c in raw_chains.split(",") if c.strip()] if raw_chains else None
 
-    headers, rows = build_client_dataset_table(
-        tenant, ds, start=start_d, end=end_d, states=states, chains=chains
+    norm_states = sorted(normalize_states(states))
+    norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+    cache_params = {
+        "start": start_d.isoformat() if start_d else None,
+        "end": end_d.isoformat() if end_d else None,
+        "states": norm_states or None,
+        "chains": norm_chains or None,
+    }
+
+    def _build_csv() -> str:
+        headers, rows = build_client_dataset_table(
+            tenant,
+            ds,
+            start=start_d,
+            end=end_d,
+            states=norm_states or None,
+            chains=norm_chains or None,
+        )
+        return render_dataset_csv(headers, rows)
+
+    csv_body = cached_tenant_report(
+        f"bi_csv:{ds}",
+        tenant.id,
+        cache_params,
+        _build_csv,
+        ttl=300,
+        deepcopy_result=False,
     )
-    csv_body = render_dataset_csv(headers, rows)
     slug = (tenant.slug or "brand").strip() or "brand"
     resp = HttpResponse(csv_body, content_type="text/csv; charset=utf-8")
     resp["Content-Disposition"] = f'attachment; filename="{slug}-{ds}.csv"'
     resp["Cache-Control"] = "private, no-store"
     resp["X-Robots-Tag"] = "noindex, nofollow"
     return resp
+
+
+@require_GET
+async def bi_csv_export_view(request: HttpRequest, dataset: str) -> HttpResponse:
+    from utils.db import run_offthread
+
+    return await run_offthread(_handle_bi_csv_export, request, dataset)

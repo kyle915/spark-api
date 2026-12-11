@@ -65,7 +65,16 @@ def public_program_view(request: HttpRequest, token: str) -> JsonResponse:
         # An expired link is indistinguishable from one that was turned off.
         return JsonResponse(_NOT_AVAILABLE, status=404)
     try:
-        payload = build_program_share(tenant)
+        from recaps.report_cache import cached_tenant_report
+
+        payload = cached_tenant_report(
+            "public_program_share",
+            tenant.id,
+            {"v": 1},
+            lambda: build_program_share(tenant),
+            ttl=300,
+            deepcopy_result=False,
+        )
     except Exception as exc:  # noqa: BLE001
         logger.exception("public program page failed for tenant=%s: %s", tenant_id, exc)
         return JsonResponse(

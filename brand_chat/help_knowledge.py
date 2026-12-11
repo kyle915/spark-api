@@ -989,6 +989,7 @@ def answer_spark_help_question(
             schema=_HELP_QA_SCHEMA,
             schema_name="spark_help_answer",
             max_tokens=900,
+            small=True,
         )
         if not isinstance(parsed, dict):
             raise AiUnavailable("Empty help knowledge response.")

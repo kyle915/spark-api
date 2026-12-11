@@ -73,13 +73,29 @@ def build_client_dataset_table(
     end: date | None = None,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    preloaded_facts: list[dict[str, Any]] | None = None,
+    preloaded_all_facts: list[dict[str, Any]] | None = None,
 ) -> tuple[list[str], list[list[Any]]]:
     """Build ``(headers, rows)`` for one client-safe dataset (ZERO BA / shopper PII)."""
     ds = (dataset or "").strip().lower()
     if ds == "recaps":
-        return _dataset_recaps(tenant.id, start=start, end=end, states=states, chains=chains)
+        return _dataset_recaps(
+            tenant.id,
+            start=start,
+            end=end,
+            states=states,
+            chains=chains,
+            preloaded_facts=preloaded_facts,
+        )
     if ds == "stores":
-        return _dataset_stores(tenant.id, start=start, end=end, states=states, chains=chains)
+        return _dataset_stores(
+            tenant.id,
+            start=start,
+            end=end,
+            states=states,
+            chains=chains,
+            preloaded_facts=preloaded_facts,
+        )
     if ds == "skus":
         return _dataset_skus(tenant, start=start, end=end, states=states, chains=chains)
     if ds == "shelf":
@@ -89,7 +105,15 @@ def build_client_dataset_table(
     if ds == "rebates":
         return _dataset_rebates(tenant.id, start=start, end=end)
     if ds == "cohorts":
-        return _dataset_cohorts(tenant.id, start=start, end=end, states=states, chains=chains)
+        return _dataset_cohorts(
+            tenant.id,
+            start=start,
+            end=end,
+            states=states,
+            chains=chains,
+            preloaded_facts=preloaded_facts,
+            preloaded_all_facts=preloaded_all_facts,
+        )
     if ds == "inventory":
         return _dataset_inventory(tenant)
     raise ValueError(f"Unsupported dataset: {dataset!r}")
@@ -102,6 +126,7 @@ def _dataset_recaps(
     end: date | None,
     states: list[str] | None,
     chains: list[str] | None,
+    preloaded_facts: list[dict[str, Any]] | None = None,
 ) -> tuple[list[str], list[list[Any]]]:
     from events.retailer_aliases import accepted_alias_map
     from recaps.cohort_analytics import _banner_for_fact, _matches_territory
@@ -112,7 +137,11 @@ def _dataset_recaps(
     states_set = {s.upper() for s in normalize_states(states)}
     chains_low = [c.casefold() for c in normalize_chains(chains)]
 
-    facts = recap_facts(tenant_id, start, end)
+    facts = (
+        list(preloaded_facts)
+        if preloaded_facts is not None
+        else recap_facts(tenant_id, start, end)
+    )
     facts.sort(key=lambda r: (r["day"], int(r["id"])), reverse=True)
 
     headers = [
@@ -158,6 +187,7 @@ def _dataset_stores(
     end: date | None,
     states: list[str] | None,
     chains: list[str] | None,
+    preloaded_facts: list[dict[str, Any]] | None = None,
 ) -> tuple[list[str], list[list[Any]]]:
     from events.retailer_aliases import accepted_alias_map
     from recaps.cohort_analytics import _banner_for_fact, _matches_territory
@@ -169,7 +199,11 @@ def _dataset_stores(
     states_set = {s.upper() for s in normalize_states(states)}
     chains_low = [c.casefold() for c in normalize_chains(chains)]
 
-    facts = recap_facts(tenant_id, start, end)
+    facts = (
+        preloaded_facts
+        if preloaded_facts is not None
+        else recap_facts(tenant_id, start, end)
+    )
     places = tenant_places(tenant_id)
     event_ids = {int(f["event_id"]) for f in facts if f.get("event_id")}
     ev_map = places.for_event_ids(event_ids) if event_ids else {}
@@ -514,6 +548,8 @@ def _dataset_cohorts(
     end: date | None,
     states: list[str] | None,
     chains: list[str] | None,
+    preloaded_facts: list[dict[str, Any]] | None = None,
+    preloaded_all_facts: list[dict[str, Any]] | None = None,
 ) -> tuple[list[str], list[list[Any]]]:
     """Retailer cohort rows + Visit #1/#2/#3/#4+ repeat-visit curve (ZERO PII)."""
     from recaps.cohort_analytics import build_cohort_matrix, build_repeat_visit_curve
@@ -525,6 +561,7 @@ def _dataset_cohorts(
         group_by="retailer",
         states=states,
         chains=chains,
+        preloaded_facts=preloaded_facts,
     )
     curve = build_repeat_visit_curve(
         tenant_id,
@@ -532,6 +569,7 @@ def _dataset_cohorts(
         end,
         states=states,
         chains=chains,
+        preloaded_all_facts=preloaded_all_facts,
     )
     headers = [
         "Section",
@@ -649,10 +687,34 @@ def build_client_dataset_tables(
     datasets: list[str] | None = None,
 ) -> dict[str, tuple[list[str], list[list[Any]]]]:
     wanted = [d for d in (datasets or [k for k, _, _ in DATASET_SPECS]) if d in VALID_DATASETS]
+    facts_consumers = {"recaps", "stores", "cohorts"}
+    shared_all_facts: list[dict[str, Any]] | None = None
+    shared_window_facts: list[dict[str, Any]] | None = None
+    if len(facts_consumers.intersection(wanted)) >= 2:
+        from recaps.explain_facts import recap_facts
+
+        if "cohorts" in wanted:
+            shared_all_facts = recap_facts(tenant.id, None, None)
+            shared_window_facts = [
+                f
+                for f in shared_all_facts
+                if (start is None or (f.get("day") is not None and f["day"] >= start))
+                and (end is None or (f.get("day") is not None and f["day"] <= end))
+            ]
+        else:
+            shared_window_facts = recap_facts(tenant.id, start, end)
+
     out: dict[str, tuple[list[str], list[list[Any]]]] = {}
     for ds in wanted:
         out[ds] = build_client_dataset_table(
-            tenant, ds, start=start, end=end, states=states, chains=chains
+            tenant,
+            ds,
+            start=start,
+            end=end,
+            states=states,
+            chains=chains,
+            preloaded_facts=shared_window_facts,
+            preloaded_all_facts=shared_all_facts,
         )
     return out
 
@@ -907,9 +969,11 @@ class DataPortabilityQueries:
         target, is_staff = await _scope(info, tenant_id)
         if target is None:
             return None
-        if not is_staff and await sync_to_async(
-            is_provider_agency_only_user, thread_sensitive=True
-        )(_request_user(info), target):
+        from utils.db import run_offthread
+
+        if not is_staff and await run_offthread(
+            is_provider_agency_only_user, _request_user(info), target
+        ):
             return None
 
         def _load():
@@ -952,9 +1016,11 @@ class DataPortabilityMutations:
         target, is_staff = await _scope(info, tenant_id)
         if target is None:
             return ClientSheetSyncResult(ok=False, message="Not authorized for this brand.")
-        if not is_staff and await sync_to_async(
-            is_provider_agency_only_user, thread_sensitive=True
-        )(_request_user(info), target):
+        from utils.db import run_offthread
+
+        if not is_staff and await run_offthread(
+            is_provider_agency_only_user, _request_user(info), target
+        ):
             return ClientSheetSyncResult(
                 ok=False,
                 message="Outside field agencies cannot configure brand-consolidated Google Sheets exports.",
@@ -995,9 +1061,11 @@ class DataPortabilityMutations:
         target, is_staff = await _scope(info, tenant_id)
         if target is None:
             return ClientSheetSyncResult(ok=False, message="Not authorized for this brand.")
-        if not is_staff and await sync_to_async(
-            is_provider_agency_only_user, thread_sensitive=True
-        )(_request_user(info), target):
+        from utils.db import run_offthread
+
+        if not is_staff and await run_offthread(
+            is_provider_agency_only_user, _request_user(info), target
+        ):
             return ClientSheetSyncResult(
                 ok=False,
                 message="Outside field agencies cannot sync brand-consolidated POS or rebate datasets.",
@@ -1022,7 +1090,7 @@ class DataPortabilityMutations:
                 total_rows=int(res.get("total_rows") or 0),
             )
 
-        return await sync_to_async(_sync, thread_sensitive=True)()
+        return await run_offthread(_sync)
 
     @strawberry.mutation(permission_classes=[StrictIsAuthenticated])
     async def export_full_brand_data_pack(
@@ -1040,9 +1108,11 @@ class DataPortabilityMutations:
         target, is_staff = await _scope(info, tenant_id)
         if target is None:
             return BrandDataPackExportResult(ok=False, message="Not authorized for this brand.")
-        if not is_staff and await sync_to_async(
-            is_provider_agency_only_user, thread_sensitive=True
-        )(_request_user(info), target):
+        from utils.db import run_offthread
+
+        if not is_staff and await run_offthread(
+            is_provider_agency_only_user, _request_user(info), target
+        ):
             return BrandDataPackExportResult(
                 ok=False,
                 message="Outside field agencies cannot export brand-consolidated data packs.",
@@ -1069,7 +1139,7 @@ class DataPortabilityMutations:
             )
 
         try:
-            return await sync_to_async(_export, thread_sensitive=True)()
+            return await run_offthread(_export)
         except Exception as exc:  # noqa: BLE001
             logger.exception("exportFullBrandDataPack failed tenant=%s: %s", target, exc)
             return BrandDataPackExportResult(
@@ -1089,9 +1159,11 @@ class DataPortabilityMutations:
         if target is None:
             return BiFeedTokenResult(ok=False, message="Not authorized for this brand.")
         user = _request_user(info)
-        if not is_staff and await sync_to_async(
-            is_provider_agency_only_user, thread_sensitive=True
-        )(user, target):
+        from utils.db import run_offthread
+
+        if not is_staff and await run_offthread(
+            is_provider_agency_only_user, user, target
+        ):
             return BiFeedTokenResult(
                 ok=False,
                 message="Outside field agencies cannot mint brand-consolidated BI CSV feed links.",
@@ -1103,7 +1175,7 @@ class DataPortabilityMutations:
                 min_iat = revoke_bi_feed_tokens(target, actor=user)
             return mint_bi_feed_token(target, min_iat=min_iat)
 
-        token = await sync_to_async(_mint, thread_sensitive=True)()
+        token = await run_offthread(_mint)
         expires_at = (timezone.now() + timedelta(days=365)).isoformat()
         return BiFeedTokenResult(
             ok=True,
@@ -1137,17 +1209,17 @@ class DataPortabilityMutations:
         if target is None:
             return BiFeedTokenResult(ok=False, message="Not authorized for this brand.")
         user = _request_user(info)
-        if not is_staff and await sync_to_async(
-            is_provider_agency_only_user, thread_sensitive=True
-        )(user, target):
+        from utils.db import run_offthread
+
+        if not is_staff and await run_offthread(
+            is_provider_agency_only_user, user, target
+        ):
             return BiFeedTokenResult(
                 ok=False,
                 message="Outside field agencies cannot manage brand-consolidated BI feed links.",
             )
 
-        await sync_to_async(revoke_bi_feed_tokens, thread_sensitive=True)(
-            target, actor=user
-        )
+        await run_offthread(revoke_bi_feed_tokens, target, actor=user)
         return BiFeedTokenResult(
             ok=True,
             message="All previously generated BI CSV feed links have been revoked.",
@@ -1208,8 +1280,10 @@ class DataPortabilityMutations:
                 expires_at=expires,
             )
 
+        from utils.db import run_offthread
+
         try:
-            return await sync_to_async(_mint, thread_sensitive=True)()
+            return await run_offthread(_mint)
         except Exception as exc:  # noqa: BLE001
             logger.exception("createPhotoAlbumShareLink failed tenant=%s: %s", target, exc)
             return PhotoAlbumShareResult(

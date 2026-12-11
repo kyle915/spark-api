@@ -24,7 +24,6 @@ import logging
 import os
 import re
 
-from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.core.cache import cache
 from django.db.models import Q, Sum
@@ -2549,7 +2548,10 @@ class SkuScorecardQueries:
 
         eff_limit = DEFAULT_LIMIT if limit is None else max(1, min(int(limit), MAX_LIMIT))
 
-        return await sync_to_async(_compute_scorecard_sync, thread_sensitive=True)(
+        from utils.db import run_offthread
+
+        return await run_offthread(
+            _compute_scorecard_sync,
             tenant_id=tenant.id,
             tenant_name=tenant.name or "",
             start_d=start_d,

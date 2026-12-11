@@ -287,6 +287,7 @@ def consumer_rows(
     include_archived: bool = True,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> list[dict]:
     """One row per approved recap that recorded consumers sampled.
 
@@ -296,6 +297,7 @@ def consumer_rows(
     archived recaps (the dashboard totals count them today; the sentences
     written from these rows must not).
     """
+    from events.distributor_scope import recap_distributor_q
     from events.retailer_aliases import accepted_alias_map
     from events.routing import extract_state_code
     from utils.graphql.territory import recap_chains_q, recap_states_q
@@ -328,6 +330,8 @@ def consumer_rows(
         custom_base = custom_base.filter(custom_st_q)
     if custom_ch_q is not None:
         custom_base = custom_base.filter(custom_ch_q)
+    if distributor_ids:
+        custom_base = custom_base.filter(recap_distributor_q(distributor_ids))
     custom = (
         custom_base
         .annotate(_day=_event_date_expr("event__"))
@@ -433,6 +437,10 @@ def consumer_rows(
         engagements_base = engagements_base.filter(legacy_st_q)
     if legacy_ch_q is not None:
         engagements_base = engagements_base.filter(legacy_ch_q)
+    if distributor_ids:
+        engagements_base = engagements_base.filter(
+            recap_distributor_q(distributor_ids, event_prefix="recap__event__")
+        )
     engagements = (
         engagements_base
         .annotate(_day=_event_date_expr("recap__event__"))
@@ -515,12 +523,14 @@ def tenant_consumer_breakdown(
     *,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict:
     from recaps.report_cache import cached_tenant_report
     from utils.graphql.territory import normalize_chains, normalize_states
 
     norm_states = sorted(normalize_states(states))
     norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+    norm_dist = sorted({int(d) for d in (distributor_ids or [])})
     params: dict = {
         "start": start.isoformat() if start else None,
         "end": end.isoformat() if end else None,
@@ -529,13 +539,20 @@ def tenant_consumer_breakdown(
         params["states"] = norm_states
     if norm_chains:
         params["chains"] = norm_chains
+    if norm_dist:
+        params["dist"] = norm_dist
     return cached_tenant_report(
         "tenant_consumer_breakdown",
         tenant_id,
         params,
         lambda: summarize_consumers(
             consumer_rows(
-                tenant_id, start, end, states=norm_states, chains=norm_chains
+                tenant_id,
+                start,
+                end,
+                states=norm_states,
+                chains=norm_chains,
+                distributor_ids=norm_dist or None,
             ),
             start,
             end,

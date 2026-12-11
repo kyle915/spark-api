@@ -508,6 +508,27 @@ def _new_conversation_id(raw) -> uuid_lib.UUID:
         return uuid_lib.uuid4()
 
 
+def _scope_context_note(
+    states: list[str] | None,
+    chains: list[str] | None,
+    distributor_ids: list[int] | None,
+) -> str:
+    parts: list[str] = []
+    if states:
+        parts.append(f"States={', '.join(states)}")
+    if chains:
+        parts.append(f"Chains={', '.join(chains)}")
+    if distributor_ids:
+        parts.append("Distributor-scoped account (restricted to assigned distributors)")
+    if not parts:
+        return ""
+    return (
+        "\n[Active scope filter: "
+        + "; ".join(parts)
+        + ". All tool figures reflect this scope; note the active territory when answering.]"
+    )
+
+
 def ask(
     user,
     tenant,
@@ -516,11 +537,15 @@ def ask(
     *,
     current_path: str | None = None,
     ops_mode: bool = False,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
 ):
     """Answer one question. Always returns a saved :class:`BrandChatTurn`."""
+    from events.distributor_scope import user_distributor_ids
     from spark_mcp.privacy import Scrubber
     from spark_mcp.tools import ToolContext
     from utils.ai_text import AiUnavailable, chat_with_tools
+    from utils.graphql.territory import normalize_chains, normalize_states
 
     from . import tools as chat_tools
     from .help_knowledge import (
@@ -552,7 +577,19 @@ def ask(
 
     started = time.monotonic()
     scrubber = Scrubber(tenant.id)
-    ctx = ToolContext(tenant_id=tenant.id, tenant_name=tenant.name, user_id=user.pk, connection=None)
+    norm_states = normalize_states(states) or None
+    norm_chains = normalize_chains(chains) or None
+    dist_ids = user_distributor_ids(user, tenant.id)
+    ctx = ToolContext(
+        tenant_id=tenant.id,
+        tenant_name=tenant.name,
+        user_id=user.pk,
+        connection=None,
+        states=norm_states,
+        chains=norm_chains,
+        distributor_ids=dist_ids,
+    )
+    scope_note = _scope_context_note(norm_states, norm_chains, dist_ids)
     runs: list[dict] = []
 
     history, earlier = _history_messages(user.pk, tenant.id, convo_id)
@@ -585,7 +622,11 @@ def ask(
             ),
         },
         *history,
-        {"role": "user", "content": user_message(question, today, current_path=clean_path or None)},
+        {
+            "role": "user",
+            "content": user_message(question, today, current_path=clean_path or None)
+            + scope_note,
+        },
     ]
     tool_defs = chat_tools.openai_tools(is_admin=admin_ops)
     role_tag = "ops" if admin_ops else ("adm" if caller_is_admin else "usr")
@@ -746,6 +787,8 @@ def ask_stream(
     *,
     current_path: str | None = None,
     ops_mode: bool = False,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
 ):
     """Streaming variant of :func:`ask` backed by OpenAI's Responses API.
 
@@ -760,6 +803,7 @@ def ask_stream(
     numeric grounding check, BA PII scrubber, and turn persistence as
     :func:`ask`.
     """
+    from events.distributor_scope import user_distributor_ids
     from spark_mcp.privacy import Scrubber
     from spark_mcp.tools import ToolContext
     from utils.ai_text import (
@@ -767,6 +811,7 @@ def ask_stream(
         chat_with_tools,
         iter_responses_chat_with_tools,
     )
+    from utils.graphql.territory import normalize_chains, normalize_states
 
     from . import tools as chat_tools
     from .help_knowledge import (
@@ -826,7 +871,19 @@ def ask_stream(
 
     started = time.monotonic()
     scrubber = Scrubber(tenant.id)
-    ctx = ToolContext(tenant_id=tenant.id, tenant_name=tenant.name, user_id=user.pk, connection=None)
+    norm_states = normalize_states(states) or None
+    norm_chains = normalize_chains(chains) or None
+    dist_ids = user_distributor_ids(user, tenant.id)
+    ctx = ToolContext(
+        tenant_id=tenant.id,
+        tenant_name=tenant.name,
+        user_id=user.pk,
+        connection=None,
+        states=norm_states,
+        chains=norm_chains,
+        distributor_ids=dist_ids,
+    )
+    scope_note = _scope_context_note(norm_states, norm_chains, dist_ids)
     runs: list[dict] = []
 
     history, earlier = _history_messages(user.pk, tenant.id, convo_id)
@@ -863,7 +920,9 @@ def ask_stream(
         )
         + _STREAMING_SYSTEM_ADDENDUM
     )
-    user_msg_content = user_message(question, today, current_path=clean_path or None)
+    user_msg_content = (
+        user_message(question, today, current_path=clean_path or None) + scope_note
+    )
     workspace_ctx = workspace_calendar_context(
         tenant.name, today, is_admin=caller_is_admin, ops_mode=admin_ops
     )

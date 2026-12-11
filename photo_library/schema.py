@@ -12,7 +12,6 @@ from __future__ import annotations
 import logging
 
 import strawberry
-from asgiref.sync import sync_to_async
 
 from utils.graphql.permissions import (
     StrictIsAuthenticated,
@@ -217,8 +216,10 @@ class PhotoLibraryQueries:
             data = search_photos(target, cleaned, is_staff=is_staff, first=first, offset=offset)
             return data, option_lists()
 
+        from utils.db import run_offthread
+
         try:
-            data, options = await sync_to_async(_build, thread_sensitive=True)()
+            data, options = await run_offthread(_build)
         except Exception as exc:  # noqa: BLE001
             logger.exception("photoLibrary failed tenant=%s: %s", target, exc)
             return _empty_page()
@@ -269,8 +270,10 @@ class PhotoLibraryQueries:
                 chips=filter_chips(cleaned, names),
             )
 
+        from utils.db import run_offthread
+
         try:
-            return await sync_to_async(_build, thread_sensitive=True)()
+            return await run_offthread(_build)
         except Exception as exc:  # noqa: BLE001
             logger.exception("interpretPhotoSearch failed tenant=%s: %s", target, exc)
             return empty

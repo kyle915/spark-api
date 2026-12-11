@@ -789,7 +789,15 @@ def _event_state_code(event) -> str:
     return ""
 
 
-def shelf_summary(tenant_id: int, start: date | None, end: date | None) -> dict:
+def shelf_summary(
+    tenant_id: int,
+    start: date | None,
+    end: date | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+) -> dict:
     """On-shelf figures for one brand from APPROVED retail recaps in the
     window (by event date). Counted here from stored answers.
 
@@ -797,12 +805,14 @@ def shelf_summary(tenant_id: int, start: date | None, end: date | None) -> dict:
     answer. ``unread_visits`` are visits whose shelf photos have none yet.
     No ambassador, no staff note.
     """
+    from events.distributor_scope import recap_distributor_q
     from recaps.models import CustomRecap, CustomRecapFile
     from recaps.tenant_overview import (
         _approved_only,
         _filter_event_window,
         _inclusive_dates_to_window,
     )
+    from utils.graphql.territory import recap_chains_q, recap_states_q
 
     window = _inclusive_dates_to_window(start, end)
     recaps = _approved_only(
@@ -813,6 +823,14 @@ def shelf_summary(tenant_id: int, start: date | None, end: date | None) -> dict:
         ),
         "",
     ).filter(archived_at__isnull=True)
+    st_q = recap_states_q(states)
+    if st_q is not None:
+        recaps = recaps.filter(st_q)
+    ch_q = recap_chains_q(chains, is_custom=True)
+    if ch_q is not None:
+        recaps = recaps.filter(ch_q)
+    if distributor_ids:
+        recaps = recaps.filter(recap_distributor_q(distributor_ids))
     recap_ids = list(recaps.values_list("id", flat=True).distinct())
 
     by_recap: dict[int, list[dict | None]] = {}
