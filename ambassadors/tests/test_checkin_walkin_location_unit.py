@@ -16,7 +16,13 @@ from django.test import RequestFactory
 
 from ambassadors import checkin_web
 from events.checkin_views import public_checkin_where
-from events.models import Event, Request
+from events.models import (
+    AccountListEntry,
+    Event,
+    EventMapPoint,
+    Request,
+    RequestMapPoint,
+)
 
 PHOENIX_ADDR = "13802 N. 40th Street, Phoenix, AZ 85032"
 PHOENIX_PHOTON_ADDR = "North 40th Street, Phoenix, Arizona 85032"
@@ -45,6 +51,62 @@ def test_walkin_location_orm_queries_compile_cleanly():
         .exclude(pk=1)
         .order_by("-id")
         .values_list("address", "coordinates")[:300],
+        EventMapPoint.objects.filter(
+            event_id__in=[1, 2],
+            status=EventMapPoint.STATUS_OK,
+        ).values_list("event_id", "lat", "lng", "address_hash"),
+        RequestMapPoint.objects.filter(
+            request__tenant_id=39,
+            request__deleted_at__isnull=True,
+            status=RequestMapPoint.STATUS_OK,
+        )
+        .order_by("-request_id")
+        .values_list(
+            "request__address",
+            "request__retailer_address",
+            "lat",
+            "lng",
+            "address_hash",
+        )[:300],
+        EventMapPoint.objects.filter(
+            event__tenant_id=39,
+            status=EventMapPoint.STATUS_OK,
+        )
+        .exclude(event_id=1)
+        .order_by("-event_id")
+        .values_list("event__address", "lat", "lng", "address_hash")[:300],
+        AccountListEntry.objects.filter(
+            tenant_id=39,
+            position_status__in=(
+                AccountListEntry.POSITION_OK,
+                AccountListEntry.POSITION_PROVIDED,
+            ),
+        )
+        .exclude(address="")
+        .order_by("-id")
+        .values_list("address", "lat", "lng")[:300],
+        RequestMapPoint.objects.filter(
+            request__tenant_id=39,
+            request__deleted_at__isnull=True,
+            status=RequestMapPoint.STATUS_OK,
+            lat__gte=33.3,
+            lat__lte=33.4,
+            lng__gte=-111.9,
+            lng__lte=-111.8,
+        )
+        .select_related("request", "request__retailer")
+        .order_by("-request_id")[:50],
+        EventMapPoint.objects.filter(
+            event__tenant_id=39,
+            event__co_activation_host__isnull=True,
+            status=EventMapPoint.STATUS_OK,
+            lat__gte=33.3,
+            lat__lte=33.4,
+            lng__gte=-111.9,
+            lng__lte=-111.8,
+        )
+        .select_related("event", "event__retailer")
+        .order_by("-event_id")[:50],
     ]
     for qs in queries:
         sql, _params = qs.query.get_compiler("default").as_sql()

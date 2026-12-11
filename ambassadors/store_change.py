@@ -237,7 +237,15 @@ def known_store_near(tenant, *, point: tuple[float, float] | None, address: str)
     else one at the same normalized street address. ``None`` when nothing
     matches. Never creates anything."""
     from ambassadors import checkin_web
-    from events.models import Event, Request, Retailer
+    from events.map_points import address_hash, is_lookup_worthy
+    from events.models import (
+        AccountListEntry,
+        Event,
+        EventMapPoint,
+        Request,
+        RequestMapPoint,
+        Retailer,
+    )
 
     if tenant is None:
         return None
@@ -272,6 +280,12 @@ def known_store_near(tenant, *, point: tuple[float, float] | None, address: str)
             "coordinates__1__gte": lng - dlng,
             "coordinates__1__lte": lng + dlng,
         }
+        mp_box = {
+            "lat__gte": lat - dlat,
+            "lat__lte": lat + dlat,
+            "lng__gte": lng - dlng,
+            "lng__lte": lng + dlng,
+        }
         for req in (
             Request.objects.filter(tenant=tenant, deleted_at__isnull=True, **box)
             .select_related("retailer")
@@ -296,6 +310,80 @@ def known_store_near(tenant, *, point: tuple[float, float] | None, address: str)
             )
             offer(name, ev.address or "", retailer=ev.retailer, source="earlier_event",
                   meters=km * 1000)
+        for rmp in (
+            RequestMapPoint.objects.filter(
+                request__tenant=tenant,
+                request__deleted_at__isnull=True,
+                status=RequestMapPoint.STATUS_OK,
+                **mp_box,
+            )
+            .select_related("request", "request__retailer")
+            .order_by("-request_id")[:50]
+        ):
+            req = rmp.request
+            req_addr = (req.address or req.retailer_address or "").strip()
+            if is_lookup_worthy(req_addr) and rmp.address_hash != address_hash(req_addr):
+                continue
+            km = haversine_km(lat, lng, rmp.lat, rmp.lng)
+            if km is None or km * 1000 > NEARBY_STORE_METERS:
+                continue
+            name = (req.retailer_name or "").strip() or getattr(req.retailer, "name", "") or ""
+            offer(
+                name,
+                req_addr,
+                retailer=req.retailer,
+                source="account_map",
+                meters=km * 1000,
+            )
+        for emp in (
+            EventMapPoint.objects.filter(
+                event__tenant=tenant,
+                event__co_activation_host__isnull=True,
+                status=EventMapPoint.STATUS_OK,
+                **mp_box,
+            )
+            .select_related("event", "event__retailer")
+            .order_by("-event_id")[:50]
+        ):
+            ev = emp.event
+            ev_addr = (ev.address or "").strip()
+            if is_lookup_worthy(ev_addr) and emp.address_hash != address_hash(ev_addr):
+                continue
+            km = haversine_km(lat, lng, emp.lat, emp.lng)
+            if km is None or km * 1000 > NEARBY_STORE_METERS:
+                continue
+            name = getattr(ev.retailer, "name", "") or checkin_web._store_display_name(
+                ev.name or "", ev_addr
+            )
+            offer(
+                name,
+                ev_addr,
+                retailer=ev.retailer,
+                source="earlier_event",
+                meters=km * 1000,
+            )
+        for entry in (
+            AccountListEntry.objects.filter(
+                tenant=tenant,
+                position_status__in=(
+                    AccountListEntry.POSITION_OK,
+                    AccountListEntry.POSITION_PROVIDED,
+                ),
+                **mp_box,
+            )
+            .order_by("-id")[:50]
+        ):
+            km = haversine_km(lat, lng, entry.lat, entry.lng)
+            if km is None or km * 1000 > NEARBY_STORE_METERS:
+                continue
+            name = (entry.name or entry.chain or "").strip()
+            offer(
+                name,
+                entry.address or "",
+                retailer=None,
+                source="account_map",
+                meters=km * 1000,
+            )
         if best is not None:
             best.pop("_rank", None)
             return best

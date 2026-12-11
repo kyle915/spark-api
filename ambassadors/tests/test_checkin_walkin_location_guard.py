@@ -29,7 +29,8 @@ from django.utils import timezone as dj_tz
 
 from ambassadors import checkin_web
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
-from events.models import Event, Request, State
+from events.map_points import address_hash
+from events.models import Event, EventMapPoint, Request, RequestMapPoint, State
 
 PHOENIX_ADDR = "13802 N. 40th Street, Phoenix, AZ 85032"
 PHOENIX_PHOTON_ADDR = "North 40th Street, Phoenix, Arizona 85032"
@@ -228,3 +229,101 @@ class TestCheckinWalkinLocationGuard(AmbassadorsGraphQLTestCase):
         err_body = clock_res.json()
         assert err_body["code"] == "geofence_mismatch"
         assert err_body["geofenceMismatchMiles"] > 15.0
+
+    def test_map_points_power_recent_locations_where_snap_and_clock_geofence_without_event_coordinates(
+        self, monkeypatch
+    ):
+        """Production geocoders populate EventMapPoint / RequestMapPoint and
+        leave Event.coordinates / Request.coordinates empty."""
+        earlier = dj_tz.now() - datetime.timedelta(days=2)
+        phx_ev = Event.objects.create(
+            tenant=self.tenant,
+            name="American Ice - Circle K Phoenix (13802 N. 40th Street)",
+            address=PHOENIX_ADDR,
+            coordinates=None,
+            date=earlier,
+            event_type=self.retail,
+            created_by=self.system_user,
+        )
+        EventMapPoint.objects.create(
+            event=phx_ev,
+            lat=PHOENIX_COORDS[0],
+            lng=PHOENIX_COORDS[1],
+            address_hash=address_hash(PHOENIX_ADDR),
+            status=EventMapPoint.STATUS_OK,
+        )
+
+        ch_req = Request.objects.create(
+            tenant=self.tenant,
+            request_type=self.req_type,
+            date=dj_tz.now(),
+            name="American Ice - Circle K Chandler (3033 N. Dobson Rd.)",
+            retailer_name="Circle K",
+            address=CHANDLER_ADDR,
+            coordinates=[],
+            created_by=self.system_user,
+        )
+        RequestMapPoint.objects.create(
+            request=ch_req,
+            lat=CHANDLER_COORDS[0],
+            lng=CHANDLER_COORDS[1],
+            address_hash=address_hash(CHANDLER_ADDR),
+            status=RequestMapPoint.STATUS_OK,
+        )
+        Event.objects.create(
+            tenant=self.tenant,
+            name="American Ice - Circle K Chandler (3033 N. Dobson Rd.)",
+            address=CHANDLER_ADDR,
+            coordinates=None,
+            date=earlier,
+            event_type=self.retail,
+            created_by=self.system_user,
+        )
+
+        # 1. recent_checkin_locations reads EventMapPoint and RequestMapPoint.
+        out = checkin_web.recent_checkin_locations(self.tenant)
+        by_addr = {row["address"]: row for row in out}
+        assert by_addr[PHOENIX_ADDR]["lat"] == pytest.approx(PHOENIX_COORDS[0])
+        assert by_addr[PHOENIX_ADDR]["lng"] == pytest.approx(PHOENIX_COORDS[1])
+        assert by_addr[CHANDLER_ADDR]["lat"] == pytest.approx(CHANDLER_COORDS[0])
+        assert by_addr[CHANDLER_ADDR]["lng"] == pytest.approx(CHANDLER_COORDS[1])
+
+        # 2. /where snaps within 150 m using RequestMapPoint.
+        monkeypatch.setattr("utils.geocoding.photon_reverse", lambda *a, **k: None)
+        where_res = self._post(
+            "events.public_checkin_where",
+            {"latitude": CHANDLER_COORDS[0], "longitude": CHANDLER_COORDS[1]},
+        )
+        assert where_res.status_code == 200, where_res.content
+        assert where_res.json()["address"] == CHANDLER_ADDR
+        assert where_res.json()["storeName"] == "Circle K"
+
+        # 3. Picking unnumbered Phoenix address resolves Phoenix EventMapPoint
+        # and immediately blocks Chandler clock-in with 409 geofence_mismatch.
+        ident = self._post(
+            "events.public_checkin_identify",
+            {
+                "firstName": "Jamie",
+                "lastName": "Ambassador",
+                "phone": "4805550199",
+                "eventDate": self.today.isoformat(),
+                "storeName": "Circle k",
+                "address": PHOENIX_PHOTON_ADDR,
+                "shiftIsToday": True,
+                "planEventId": "none",
+            },
+        )
+        assert ident.status_code == 200, ident.content
+        payload = ident.json()
+        clock_res = self._post(
+            "events.public_checkin_clock",
+            {
+                "session": payload["sessionToken"],
+                "kind": "in",
+                "latitude": CHANDLER_COORDS[0],
+                "longitude": CHANDLER_COORDS[1],
+            },
+        )
+        assert clock_res.status_code == 409, clock_res.content
+        assert clock_res.json()["code"] == "geofence_mismatch"
+        assert clock_res.json()["geofenceMismatchMiles"] > 15.0
