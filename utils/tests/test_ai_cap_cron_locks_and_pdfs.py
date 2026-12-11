@@ -199,11 +199,11 @@ def test_all_seven_batch_openai_callers_pass_flex_service_tier():
         assert recap_location.ask_ai([(1, ["Kroger #12 Houston TX"])]) == {}
         assert mock_gj.call_args.kwargs.get("service_tier") == "flex"
 
-    # 5. recaps/store_automap.py
+    # 5. recaps/store_automap.py (interactive — omits flex tier)
     catalog = [{"uuid": "u1", "name": "H-E-B", "kind": "chain", "address": "", "isNational": False}]
     with patch("utils.ai_text.generate_json", return_value={"matches": []}) as mock_gj:
         assert store_automap.ai_enrich("HEB #4", "100 Congress Ave", catalog) == []
-        assert mock_gj.call_args.kwargs.get("service_tier") == "flex"
+        assert mock_gj.call_args.kwargs.get("service_tier") is None
 
     # 6. recaps/recap_ai.py
     fake_facts = SimpleNamespace(exists=True, tenant_id=1)
@@ -228,7 +228,7 @@ def test_all_seven_batch_openai_callers_pass_flex_service_tier():
         ) as mock_gj,
     ):
         recap_ai._compose_summary(123, is_custom=True, generate=True)
-        assert mock_gj.call_args.kwargs.get("service_tier") == "flex"
+        assert mock_gj.call_args.kwargs.get("service_tier") is None
 
     # 7. events/recap_store_geocoder.py
     ctx = recap_store_geocoder.StoreContext(

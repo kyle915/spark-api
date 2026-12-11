@@ -2033,6 +2033,7 @@ class DashboardQueries:
                         'retailer__name',
                         'event__request__retailer_id',
                         'event__request__retailer__name',
+                        'custom_recap_template_id',
                     )
                 )
                 if not recap_markets:
@@ -2040,16 +2041,19 @@ class DashboardQueries:
                 recap_ids = [r[0] for r in recap_markets]
                 market_by_recap = {}
                 tenant_ids = set()
-                for rid, tid, r_id, r_name, ev_r_id, ev_r_name in recap_markets:
+                template_ids = set()
+                for rid, tid, r_id, r_name, ev_r_id, ev_r_name, tpl_id in recap_markets:
                     mid = r_id if r_id is not None else ev_r_id
                     mname = r_name if r_id is not None else ev_r_name
                     if mid is not None:
                         market_by_recap[rid] = (mid, mname)
                     if tid:
                         tenant_ids.add(int(tid))
+                    if tpl_id:
+                        template_ids.add(int(tpl_id))
                 tagged_by_fid: dict[int, str] = {}
                 for tid in tenant_ids:
-                    tagged_by_fid.update(kpi_field_map_for_templates(tid))
+                    tagged_by_fid.update(kpi_field_map_for_templates(tid, template_ids))
                 if not tagged_by_fid:
                     return []
                 per_recap_pairs: dict[int, list[tuple[str | None, str | None]]] = {}

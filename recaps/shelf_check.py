@@ -26,15 +26,18 @@ from __future__ import annotations
 
 import logging
 import re
-import time
+import time as _stdlib_time
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
+from types import SimpleNamespace
 
 from django.db.models import Q
 from django.utils import timezone
 
 from recaps.photo_check import _KIND_WORDS
 from utils.ai_text import AiUnavailable, generate_vision_json
+
+time = SimpleNamespace(monotonic=_stdlib_time.monotonic)
 
 logger = logging.getLogger(__name__)
 

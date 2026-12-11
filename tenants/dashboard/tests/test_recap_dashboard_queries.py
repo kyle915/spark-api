@@ -836,6 +836,27 @@ class TestRecapDashboardQueries(DashboardGraphQLTestCase):
                 tenant=self.tenant,
                 created_by=system_user,
             )
+            product2 = event_models.Product.objects.create(
+                name="Second Sampled SKU",
+                product_type=product_type,
+                tenant=self.tenant,
+                created_by=system_user,
+            )
+            ft_num, _ = recap_models.CustomRecapFieldType.objects.get_or_create(
+                name="number",
+                defaults={"created_by": system_user},
+            )
+            sec_sales, _ = recap_models.RecapSection.objects.get_or_create(
+                name="Sales",
+                defaults={"created_by": system_user},
+            )
+            sold_field = recap_models.CustomField.objects.create(
+                name="Single cans sold",
+                custom_recap_template=template,
+                custom_field_type=ft_num,
+                recap_section=sec_sales,
+                created_by=system_user,
+            )
 
             approved_custom_recap = recap_models.CustomRecap.objects.create(
                 name="Approved custom recap",
@@ -854,6 +875,18 @@ class TestRecapDashboardQueries(DashboardGraphQLTestCase):
                 quantity=7,
                 created_by=system_user,
             )
+            recap_models.CustomRecapProductSample.objects.create(
+                custom_recap=approved_custom_recap,
+                product=product2,
+                quantity=5,
+                created_by=system_user,
+            )
+            recap_models.CustomFieldValue.objects.create(
+                custom_recap=approved_custom_recap,
+                custom_field=sold_field,
+                value="7",
+                created_by=system_user,
+            )
 
             unapproved_custom_recap = recap_models.CustomRecap.objects.create(
                 name="Unapproved custom recap",
@@ -870,6 +903,12 @@ class TestRecapDashboardQueries(DashboardGraphQLTestCase):
                 custom_recap=unapproved_custom_recap,
                 product=product,
                 quantity=99,
+                created_by=system_user,
+            )
+            recap_models.CustomFieldValue.objects.create(
+                custom_recap=unapproved_custom_recap,
+                custom_field=sold_field,
+                value="99",
                 created_by=system_user,
             )
 

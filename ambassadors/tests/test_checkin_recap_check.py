@@ -285,7 +285,10 @@ class TestCheckinRecapCheck(_RecapCheckForm):
 
         assert len(sent) == 1
         payload, timeout = sent[0]
-        assert payload["max_completion_tokens"] == ai_text._MIN_COMPLETION_TOKENS
+        assert payload["max_completion_tokens"] == ai_text._completion_cap(
+            recap_precheck._MODEL_MAX_TOKENS,
+            effort=payload.get("reasoning_effort"),
+        )
         assert timeout <= recap_precheck.MODEL_DEADLINE_SECONDS
         # The page stops waiting at 5 seconds; the server gives up first.
         assert recap_precheck.MODEL_DEADLINE_SECONDS < 5

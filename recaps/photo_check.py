@@ -241,8 +241,10 @@ def classify_photo(
     if not image_bytes or not (content_type or "").startswith("image/"):
         return _unavailable()
 
+    key = (getattr(settings, "OPENAI_API_KEY", "") or "").strip()
+    mode = "oai" if key else "vis"
     digest = hashlib.sha256(image_bytes).hexdigest()[:40]
-    cache_key = f"photo_check:v1:{digest}"
+    cache_key = f"photo_check:v1:{mode}:{digest}"
     cached = cache.get(cache_key)
     if isinstance(cached, dict) and cached.get("kind") in _KINDS:
         return _pack(
@@ -254,7 +256,6 @@ def classify_photo(
 
     kind: BucketKind | None = None
     product: bool | None = None
-    key = (getattr(settings, "OPENAI_API_KEY", "") or "").strip()
     if key:
         is_heic = "heic" in (content_type or "").lower() or "heif" in (content_type or "").lower()
         scaled_bytes = downscale_image_bytes(
