@@ -41,9 +41,11 @@ from recaps.products_sampled import (
 )
 from tenants.launch import (
     checkin_url,
+    clean_code_prefix,
     create_tenant_with_defaults,
     ensure_checkin_code,
     import_products,
+    mint_checkin_code,
     spark_form_url,
 )
 
@@ -54,6 +56,8 @@ CODE_PREFIX = "SON-"
 PROGRAM_NAME = "Event"
 PRODUCT_TYPE_NAME = "Motions"
 ROLE_ID_ADMIN = 2
+TEAM_RECAP_LABEL = "Submitted by Strength of Nature team"
+TEAM_RECAP_TITLE = "Strength of Nature · Client team recaps (no clock)"
 
 ALIAS_SLUGS = frozenset({TENANT_SLUG})
 ALIAS_NAMES = frozenset({"strength of nature"})
@@ -754,6 +758,7 @@ class Command(BaseCommand):
         self._pin_event_type(tenant, event_type, apply)
         self._location_mode(tenant, apply)
         self._checkin_code(tenant, apply, prefix)
+        self._team_recap_code(tenant, apply, prefix)
 
     def _upsert_template(
         self,
@@ -1048,5 +1053,62 @@ class Command(BaseCommand):
                 f"Check-in code set: {code}\n"
                 f"  Check-in: {checkin_url(code)}\n"
                 f"  Requests: {spark_form_url(slug)}"
+            )
+        )
+
+    def _team_recap_code(self, tenant, apply: bool, prefix: str = "") -> None:
+        base = (
+            getattr(settings, "PUBLIC_CHECKIN_BASE_URL", "")
+            or "https://client.igniteproductions.co"
+        ).rstrip("/")
+        existing = (getattr(tenant, "checkin_team_code", "") or "").strip()
+        if existing:
+            changed = []
+            if apply and not (getattr(tenant, "checkin_team_label", "") or "").strip():
+                tenant.checkin_team_label = TEAM_RECAP_LABEL
+                changed.append("checkin_team_label")
+            if apply and not (getattr(tenant, "checkin_team_title", "") or "").strip():
+                tenant.checkin_team_title = TEAM_RECAP_TITLE
+                changed.append("checkin_team_title")
+            if changed:
+                tenant.save(update_fields=[*changed, "updated_at"])
+            self.stdout.write(
+                f"Recap-only code already set: {existing}\n"
+                f"  Link: {base}/checkin/{existing}\n"
+                "  (no clock, counts in totals — left as-is)"
+            )
+            return
+
+        cleaned = clean_code_prefix(
+            prefix or CODE_PREFIX.rstrip("-"), name=TENANT_NAME, slug=TENANT_SLUG
+        )
+        if not apply:
+            self.stdout.write(
+                self.style.WARNING(
+                    f"DRY-RUN — would mint recap-only code {cleaned}-XXXXXX "
+                    "(no clock, counts in totals)\n"
+                    f"  Recap walk-up: {base}/checkin/{cleaned}-XXXXXX"
+                )
+            )
+            return
+
+        code = mint_checkin_code(cleaned)
+        tenant.checkin_team_code = code
+        if not (getattr(tenant, "checkin_team_label", "") or "").strip():
+            tenant.checkin_team_label = TEAM_RECAP_LABEL
+        if not (getattr(tenant, "checkin_team_title", "") or "").strip():
+            tenant.checkin_team_title = TEAM_RECAP_TITLE
+        tenant.save(
+            update_fields=[
+                "checkin_team_code",
+                "checkin_team_label",
+                "checkin_team_title",
+                "updated_at",
+            ]
+        )
+        self.stdout.write(
+            self.style.SUCCESS(
+                f"Recap-only code set: {code}\n"
+                f"  Recap walk-up (no clock): {checkin_url(code)}"
             )
         )

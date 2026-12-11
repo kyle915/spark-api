@@ -22,6 +22,8 @@ from recaps.management.commands.setup_strength_of_nature_checkin import (
     PROGRAM_NAME,
     ROLE_ID_ADMIN,
     SAMPLE_QTY_LAYOUT,
+    TEAM_RECAP_LABEL,
+    TEAM_RECAP_TITLE,
     TEMPLATE_NAME,
     TENANT_NAME,
     TENANT_SLUG,
@@ -57,6 +59,8 @@ class TestStrengthOfNatureSpec:
             "sampleQtyLabel": "Samples distributed",
             "sampleQtyTotalLabel": "Total samples distributed",
         }
+        assert TEAM_RECAP_LABEL == "Submitted by Strength of Nature team"
+        assert TEAM_RECAP_TITLE == "Strength of Nature · Client team recaps (no clock)"
 
     def test_photo_buckets(self):
         assert [b["name"] for b in PHOTO_BUCKETS] == [
@@ -189,6 +193,7 @@ class TestStrengthOfNatureSetupCommand(BaseGraphQLTestCase):
         assert not Tenant.objects.filter(slug=TENANT_SLUG).exists()
 
     def test_apply_creates_tenant_catalog_template_admin_links_and_preview(self):
+        from ambassadors import checkin_web
         from ambassadors.recap_preview import build_recap_preview
         from events.models import (
             EventStatus,
@@ -215,6 +220,12 @@ class TestStrengthOfNatureSetupCommand(BaseGraphQLTestCase):
         assert tenant.request_url_name == TENANT_SLUG
         assert tenant.auto_approve_requests is False
         assert tenant.checkin_code and tenant.checkin_code.startswith("SON-")
+        assert tenant.checkin_team_code and tenant.checkin_team_code.startswith("SON-")
+        assert tenant.checkin_team_code != tenant.checkin_code
+        assert tenant.checkin_team_label == TEAM_RECAP_LABEL
+        assert tenant.checkin_team_title == TEAM_RECAP_TITLE
+        assert checkin_web.is_recap_only_code(tenant.checkin_team_code, tenant) is True
+        assert checkin_web.is_third_party_code(tenant.checkin_team_code, tenant) is False
         assert tenant.checkin_location_mode == Tenant.CHECKIN_LOCATION_ADDRESS
         assert tenant.checkin_photo_buckets == {PROGRAM_NAME: PHOTO_BUCKETS}
         assert tenant.checkin_event_type is not None
@@ -274,9 +285,12 @@ class TestStrengthOfNatureSetupCommand(BaseGraphQLTestCase):
             "Consumer Sampling Pictures",
             "Expense Receipts",
         ]
+        team_preview = build_recap_preview(tenant.checkin_team_code)
+        assert team_preview["template"]["name"] == TEMPLATE_NAME
 
-        # Idempotent re-run: preserves checkin_code AND any extra SKU added later.
+        # Idempotent re-run: preserves BOTH codes AND any extra SKU added later.
         code = tenant.checkin_code
+        team_code = tenant.checkin_team_code
         ptype = ProductType.objects.get(tenant=tenant, name=PRODUCT_TYPE_NAME)
         Product.objects.create(
             tenant=tenant,
@@ -287,6 +301,7 @@ class TestStrengthOfNatureSetupCommand(BaseGraphQLTestCase):
         log2 = self._run(tenant="strength-of-nature", apply=True)
         tenant.refresh_from_db()
         assert tenant.checkin_code == code
+        assert tenant.checkin_team_code == team_code
         assert "already set" in log2
         assert Product.objects.filter(tenant=tenant).count() == 2
         ps_field.refresh_from_db()
