@@ -12,8 +12,10 @@ from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 import strawberry
 from asgiref.sync import sync_to_async
+from graphql import GraphQLError
 
 from ambassadors.payable_mileage import resolve_storage_unit
+from events.distributor_scope import user_distributor_ids
 from inventory.models import DemoKitCustody, InventoryMovement, StorageStockItem
 from inventory.service import (
     _ambassador_name,
@@ -26,6 +28,7 @@ from inventory.service import (
     upsert_storage_stock_item,
 )
 from pilot.models import WorkspaceAuditLog
+from recaps.data_portability import is_provider_agency_only_user
 from recaps.explain_schema import _scope
 from tenants.models import Tenant
 from utils.graphql.mixins import resolve_id_to_int
@@ -443,6 +446,19 @@ def execute_restock_shipment_request(
     return email_sent, msg, runway, audit_row
 
 
+def _assert_brand_inventory_access(
+    user: Any, target: int, *, is_admin: bool
+) -> None:
+    if is_admin:
+        return
+    if is_provider_agency_only_user(user, target) or bool(
+        user_distributor_ids(user, target)
+    ):
+        raise GraphQLError(
+            "Sample inventory management is restricted to full brand workspace members."
+        )
+
+
 @strawberry.type
 class InventoryQueries:
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
@@ -451,11 +467,13 @@ class InventoryQueries:
         info: strawberry.Info,
         tenant_id: strawberry.ID,
     ) -> InventoryWorkspaceDto | None:
-        target, is_staff = await _scope(info, tenant_id)
+        target, is_admin = await _scope(info, tenant_id)
         if target is None:
             return None
+        user = getattr(getattr(info.context, "request", None), "user", None)
 
         def _load():
+            _assert_brand_inventory_access(user, target, is_admin=bool(is_admin))
             tenant = Tenant.objects.filter(id=target).first()
             if tenant is None:
                 return None
@@ -463,7 +481,7 @@ class InventoryQueries:
             return InventoryWorkspaceDto(
                 tenant_id=strawberry.ID(str(tenant.id)),
                 tenant_name=tenant.name or "",
-                can_manage=bool(is_staff),
+                can_manage=bool(is_admin),
                 low_stock_count=ws["low_stock_count"],
                 total_cases_on_hand=ws["total_cases_on_hand"],
                 active_ba_kits=ws["active_ba_kits"],
@@ -481,10 +499,10 @@ class InventoryQueries:
                     for s in ws["stock_items"]
                 ],
                 recent_movements=[
-                    _movement_dto(m, is_staff=bool(is_staff))
+                    _movement_dto(m, is_staff=bool(is_admin))
                     for m in ws["movements"]
                 ],
-                kits=[_kit_dto(k, is_staff=bool(is_staff)) for k in ws["kits"]],
+                kits=[_kit_dto(k, is_staff=bool(is_admin)) for k in ws["kits"]],
             )
 
         return await sync_to_async(_load, thread_sensitive=True)()
@@ -598,19 +616,20 @@ class InventoryMutations:
         note: str = "",
     ) -> InventoryActionPayload:
         """Self-serve brand action to log an inbound replenishment shipment."""
-        target, _is_staff = await _scope(info, tenant_id)
+        target, is_admin = await _scope(info, tenant_id)
         if target is None:
             return InventoryActionPayload(
                 ok=False, message="Not authorized for this brand."
             )
-        qty = abs(int(quantity_delta or 0))
-        if qty <= 0 or qty > 10000:
-            return InventoryActionPayload(
-                ok=False, message="Enter a positive shipment quantity (1–10,000)."
-            )
-        actor = info.context.request.user
+        user = getattr(getattr(info.context, "request", None), "user", None)
 
         def _run():
+            _assert_brand_inventory_access(user, target, is_admin=bool(is_admin))
+            qty = abs(int(quantity_delta or 0))
+            if qty <= 0 or qty > 10000:
+                return InventoryActionPayload(
+                    ok=False, message="Enter a positive shipment quantity (1–10,000)."
+                )
             tenant = Tenant.objects.filter(id=target).first()
             if tenant is None:
                 return InventoryActionPayload(ok=False, message="Brand not found.")
@@ -622,7 +641,7 @@ class InventoryMutations:
                     quantity_delta=qty,
                     tracking_number=tracking_number,
                     note=(note or "Client inbound replenishment shipment").strip()[:400],
-                    actor=actor,
+                    actor=user,
                 )
             except Exception as exc:  # noqa: BLE001
                 return InventoryActionPayload(ok=False, message=str(exc))

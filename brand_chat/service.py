@@ -37,9 +37,11 @@ answer, tools used, tokens and estimated cost.
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import re
+import threading
 import time
 import uuid as uuid_lib
 from datetime import datetime, time as dtime, timedelta
@@ -395,6 +397,51 @@ def store_links(tenant_id: int, answer: str, runs: list[dict]) -> list[dict]:
             if len(out) >= MAX_STORE_LINKS:
                 return out
 
+    # Extract /store/<store_key> entity chips directly from POS store_weeks and
+    # store-grouped demo cost rollups when those stores are named in the answer.
+    if len(out) < MAX_STORE_LINKS:
+        payload_store_candidates: list[tuple[str, str]] = []
+        for run in runs:
+            if not run.get("ok"):
+                continue
+            rname = run.get("name")
+            data = (
+                run.get("payload")
+                if isinstance(run.get("payload"), dict)
+                else run.get("data")
+            )
+            if not isinstance(data, dict):
+                continue
+            if rname == "get_store_velocity_and_roi":
+                for sw in data.get("store_weeks") or []:
+                    if not isinstance(sw, dict):
+                        continue
+                    skey = str(sw.get("store_key") or "").strip()
+                    label = str(sw.get("store_label") or "").strip()
+                    if skey and len(label) >= 4:
+                        payload_store_candidates.append((label, skey))
+            elif rname == "get_demo_cost_summary":
+                run_args = run.get("args") if isinstance(run.get("args"), dict) else {}
+                group_by = str(data.get("group_by") or run_args.get("group_by") or "store").strip().lower()
+                if group_by == "store":
+                    for row in data.get("rollups") or []:
+                        if not isinstance(row, dict) or row.get("is_other_bucket"):
+                            continue
+                        skey = str(row.get("key") or "").strip()
+                        label = str(row.get("label") or "").strip()
+                        if (
+                            skey
+                            and skey != "other"
+                            and not skey.startswith("visit:")
+                            and len(label) >= 4
+                        ):
+                            payload_store_candidates.append((label, skey))
+        for label, skey in sorted(payload_store_candidates, key=lambda item: -len(item[0])):
+            if re.search(r"(?<!\w)" + re.escape(label.casefold()) + r"(?!\w)", lowered):
+                _add(label, f"/store/{quote(skey, safe='')}")
+            if len(out) >= MAX_STORE_LINKS:
+                return out
+
     # Attach grounded SKU scorecard links when catalog SKUs are named in the answer.
     if len(out) < MAX_STORE_LINKS and any(
         r["ok"] and r["name"] in _SKU_TOOLS for r in runs
@@ -614,23 +661,32 @@ def ask(
         )
         return text, ok
 
+    workspace_ctx = workspace_calendar_context(
+        tenant.name, today, is_admin=caller_is_admin, ops_mode=admin_ops
+    )
+    user_msg_content = (
+        user_message(question, today, current_path=clean_path or None) + scope_note
+    )
     messages = [
         {
             "role": "system",
             "content": system_prompt(
-                tenant.name, today, is_admin=caller_is_admin, ops_mode=admin_ops
+                tenant.name,
+                today,
+                is_admin=caller_is_admin,
+                ops_mode=admin_ops,
+                include_workspace_context=False,
             ),
         },
         *history,
         {
             "role": "user",
-            "content": user_message(question, today, current_path=clean_path or None)
-            + scope_note,
+            "content": f"{workspace_ctx}\n\n{user_msg_content}",
         },
     ]
     tool_defs = chat_tools.openai_tools(is_admin=admin_ops)
     role_tag = "ops" if admin_ops else ("adm" if caller_is_admin else "usr")
-    chat_cache_key = f"spark:chat:t{tenant.id}:{role_tag}"
+    chat_cache_key = f"spark:chat:v2:{role_tag}"
     prompt_tokens = completion_tokens = cached_tokens = reasoning_tokens = 0
     model = ""
     answer, used = "", []
@@ -779,6 +835,15 @@ _STREAMING_SYSTEM_ADDENDUM = (
 )
 
 
+def _fn_accepts_kwarg(fn: object, name: str) -> bool:
+    target = getattr(fn, "side_effect", None)
+    probe = target if callable(target) else fn
+    try:
+        return name in inspect.signature(probe).parameters  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+
+
 def ask_stream(
     user,
     tenant,
@@ -789,6 +854,7 @@ def ask_stream(
     ops_mode: bool = False,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    cancel_event: threading.Event | None = None,
 ):
     """Streaming variant of :func:`ask` backed by OpenAI's Responses API.
 
@@ -908,7 +974,19 @@ def ask_stream(
         )
         return text, ok
 
-    base_system = system_prompt(tenant.name, today, is_admin=caller_is_admin, ops_mode=admin_ops)
+    def _is_cancelled() -> bool:
+        return cancel_event is not None and cancel_event.is_set()
+
+    if _is_cancelled():
+        return
+
+    base_system = system_prompt(
+        tenant.name,
+        today,
+        is_admin=caller_is_admin,
+        ops_mode=admin_ops,
+        include_workspace_context=False,
+    )
     stream_instructions = (
         system_prompt(
             tenant.name,
@@ -926,18 +1004,14 @@ def ask_stream(
     workspace_ctx = workspace_calendar_context(
         tenant.name, today, is_admin=caller_is_admin, ops_mode=admin_ops
     )
-    input_items = [
-        *history,
-        {"role": "user", "content": user_msg_content},
-    ]
     stream_input_items = [
         *history,
         {"role": "user", "content": f"{workspace_ctx}\n\n{user_msg_content}"},
     ]
     tool_defs = chat_tools.openai_tools(is_admin=admin_ops)
     role_tag = "ops" if admin_ops else ("adm" if caller_is_admin else "usr")
-    chat_cache_key = f"spark:chat:t{tenant.id}:{role_tag}"
-    stream_cache_key = f"spark:chat:v2:{role_tag}"
+    chat_cache_key = f"spark:chat:v2:{role_tag}"
+    stream_cache_key = chat_cache_key
     prompt_tokens = completion_tokens = cached_tokens = reasoning_tokens = 0
     model = ""
     answer, used = "", []
@@ -947,6 +1021,21 @@ def ask_stream(
     _PII_HOLDBACK_CHARS = 36
     stream_result = None
 
+    iter_kwargs: dict = {
+        "max_tool_calls": conf.max_tool_calls(),
+        "max_rounds": conf.max_rounds(),
+        "timeout": conf.request_timeout_seconds(),
+        "deadline_seconds": conf.turn_deadline_seconds(),
+        "reasoning": True,
+        "tool_reasoning_effort": "low",
+        "prompt_cache_key": stream_cache_key,
+        "enable_code_interpreter": conf.code_interpreter_enabled(),
+    }
+    if cancel_event is not None and _fn_accepts_kwarg(
+        iter_responses_chat_with_tools, "cancel_event"
+    ):
+        iter_kwargs["cancel_event"] = cancel_event
+
     try:
         try:
             for kind, value in iter_responses_chat_with_tools(
@@ -954,15 +1043,10 @@ def ask_stream(
                 stream_input_items,
                 tool_defs,
                 run_tool,
-                max_tool_calls=conf.max_tool_calls(),
-                max_rounds=conf.max_rounds(),
-                timeout=conf.request_timeout_seconds(),
-                deadline_seconds=conf.turn_deadline_seconds(),
-                reasoning=True,
-                tool_reasoning_effort="low",
-                prompt_cache_key=stream_cache_key,
-                enable_code_interpreter=conf.code_interpreter_enabled(),
+                **iter_kwargs,
             ):
+                if _is_cancelled():
+                    return
                 if kind == "tool_start" and isinstance(value, dict):
                     t_name = str(value.get("name") or "")
                     if t_name == "code_interpreter":
@@ -1000,6 +1084,8 @@ def ask_stream(
                                 emitted_delta = True
                                 yield ("delta", {"text": safe_chunk})
                 elif kind == "result":
+                    if _is_cancelled() or getattr(value, "stopped", None) == "cancelled":
+                        return
                     if not admin_ops and raw_stream_buf:
                         scrubbed_full = scrubber.text(raw_stream_buf)
                         tail = scrubbed_full[emitted_scrubbed_len:]
@@ -1009,12 +1095,14 @@ def ask_stream(
                             yield ("delta", {"text": tail})
                     stream_result = value
         except AiUnavailable:
+            if _is_cancelled():
+                return
             if emitted_delta:
                 raise
             # Seamless fallback to Chat Completions when Responses API is unavailable.
             fallback_messages = [
                 {"role": "system", "content": base_system},
-                *input_items,
+                *stream_input_items,
             ]
             fallback_res = chat_with_tools(
                 fallback_messages,
@@ -1032,12 +1120,17 @@ def ask_stream(
             stream_result = fallback_res
             answer, used = _parse_answer(fallback_res.text)
         else:
+            if _is_cancelled() or getattr(stream_result, "stopped", None) == "cancelled":
+                return
             if stream_result is not None:
                 answer = (stream_result.text or "").strip()
                 used = list(dict.fromkeys(r["name"] for r in runs if r["ok"]))
                 if getattr(stream_result, "code_interpreter_outputs", None):
                     if "code_interpreter" not in used:
                         used.append("code_interpreter")
+
+        if _is_cancelled():
+            return
 
         if stream_result is not None:
             prompt_tokens = stream_result.prompt_tokens
@@ -1056,13 +1149,15 @@ def ask_stream(
         supplied = "\n".join(r["text"] for r in runs if r["ok"]) + ci_text + f"\nTODAY {today.isoformat()}\n" + earlier
         bad = unsupported(answer, supplied) if answer else []
         if answer and bad:
+            if _is_cancelled():
+                return
             yield (
                 "status",
                 {"stage": "verifying", "label": "Verifying figures against your data…"},
             )
             tool_summary_msgs = [
                 {"role": "system", "content": base_system},
-                *input_items,
+                *stream_input_items,
                 {
                     "role": "user",
                     "content": "TOOL DATA:\n" + "\n".join(f"[{r['name']}] {r['text']}" for r in runs if r["ok"]),
@@ -1097,11 +1192,23 @@ def ask_stream(
             if bad:
                 status, answer = BrandChatTurn.STATUS_NOT_GROUNDED, NOT_GROUNDED
     except AiUnavailable as exc:
+        if _is_cancelled():
+            return
         logger.info("brand chat stream unavailable tenant=%s: %s", tenant.id, exc)
         status, answer = BrandChatTurn.STATUS_FAILED, FAILED
     except Exception:  # noqa: BLE001
+        if _is_cancelled():
+            return
         logger.exception("brand chat stream failed tenant=%s", tenant.id)
         status, answer = BrandChatTurn.STATUS_FAILED, FAILED
+
+    if _is_cancelled():
+        logger.info(
+            "brand chat stream cancelled before persist tenant=%s user=%s",
+            tenant.id,
+            user.pk,
+        )
+        return
 
     if status == BrandChatTurn.STATUS_FAILED and not answer:
         answer = FAILED

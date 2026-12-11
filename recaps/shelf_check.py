@@ -27,6 +27,7 @@ from __future__ import annotations
 import logging
 import re
 import time as _stdlib_time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from types import SimpleNamespace
@@ -335,7 +336,13 @@ def compose_prompt(brand: str, product_names: list[str]) -> str:
     return "\n".join(lines)
 
 
-def read_shelf_image(image_bytes: bytes, *, brand: str, product_names: list[str]) -> dict:
+def read_shelf_image(
+    image_bytes: bytes,
+    *,
+    brand: str,
+    product_names: list[str],
+    service_tier: str | None = "flex",
+) -> dict:
     """One shelf photo → interpreted answer. Raises only ``AiUnavailable``
     (no key), like the receipt reader."""
     if not image_bytes:
@@ -349,7 +356,8 @@ def read_shelf_image(image_bytes: bytes, *, brand: str, product_names: list[str]
             schema=SHELF_SCHEMA,
             max_tokens=_MODEL_MAX_TOKENS,
             detail="high",
-            service_tier="flex",
+            reasoning_effort="low",
+            service_tier=service_tier,
             timeout=_MODEL_REQUEST_TIMEOUT,
         )
     except AiUnavailable:
@@ -436,8 +444,18 @@ def _product_names(tenant_id: int, cache: dict) -> list[str]:
     return cache[tenant_id]
 
 
-def _read_files(files, *, limit: int, max_seconds: float) -> dict:
-    """Read up to ``limit`` files within ``max_seconds`` and store each answer."""
+def _read_files(
+    files,
+    *,
+    limit: int,
+    max_seconds: float,
+    service_tier: str | None = "flex",
+) -> dict:
+    """Read up to ``limit`` files within ``max_seconds`` and store each answer.
+
+    GCS download, downscaling, and vision API calls run concurrently across up to
+    3 worker threads while every Django ORM read/write stays on the caller thread.
+    """
     from recaps.heic_conversion import display_blob_name, is_heic_blob
     from recaps.models import ShelfReading
     from recaps.pdf import downscale_image_bytes
@@ -448,98 +466,154 @@ def _read_files(files, *, limit: int, max_seconds: float) -> dict:
     consecutive_failures = 0
     products: dict[int, list[str]] = {}
     stopped = ""
-    for recap_file in files[:limit]:
-        if time.monotonic() - started > max_seconds:
-            stopped = "time"
-            break
-        if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-            stopped = "failures"
-            break
-        blob = extract_blob_name_from_url(str(recap_file.url)) or ""
-        if not blob:
-            counts["skipped"] += 1
-            continue
-        recap = recap_file.custom_recap
+
+    pending_list = list(files[:limit])
+
+    def _fetch_and_read(
+        source_blob: str, brand: str, prod_names: list[str]
+    ) -> tuple[str, object]:
         try:
-            source = display_blob_name(blob) if is_heic_blob(blob) else blob
-            data = download_blob_bytes(source)
+            data = download_blob_bytes(source_blob)
             if not data:
-                counts["errors"] += 1
-                continue
+                return ("error", None)
             data = downscale_image_bytes(data, max_dim=SHELF_MAX_DIM) or data
-            answer = read_shelf_image(
+            ans = read_shelf_image(
                 data,
-                brand=getattr(recap.tenant, "name", "") or "",
-                product_names=_product_names(recap.tenant_id, products),
+                brand=brand,
+                product_names=prod_names,
+                service_tier=service_tier,
             )
+            return ("ok", ans)
         except AiUnavailable:
-            # No API key: nothing can be read this run; leave everything unread.
-            return {**counts, "ai_unavailable": True, "stopped": "unavailable"}
+            return ("unavailable", None)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("shelf read failed for file %s: %s", recap_file.id, exc)
-            counts["errors"] += 1
-            continue
+            return ("exc", exc)
 
-        status = answer.pop("status")
-        telemetry = answer.pop("telemetry", None)
-        existing = ShelfReading.objects.filter(custom_recap_file=recap_file).first()
-        attempts = (existing.attempts if existing else 0) + 1
-        ShelfReading.objects.update_or_create(
-            custom_recap_file=recap_file,
-            defaults={"status": status, "attempts": attempts, **answer},
-        )
-        if status == "read" and isinstance(telemetry, dict):
-            save_shelf_telemetry(getattr(recap, "tenant_id", None), recap_file.id, telemetry)
-        if status == "read":
-            ev = getattr(recap, "event", None)
-            store_nm = _store_name(ev)
-            ev_day = _event_day(ev)
-            if (
-                answer.get("product_on_shelf") == NO
-                or answer.get("out_of_stock_gap") == YES
+    idx = 0
+    n_files = len(pending_list)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        while idx < n_files:
+            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                stopped = "failures"
+                break
+            batch_cap = min(3, MAX_CONSECUTIVE_FAILURES - consecutive_failures)
+            batch: list[tuple[object, object, str, str, list[str]]] = []
+            while idx < n_files and len(batch) < batch_cap:
+                if time.monotonic() - started > max_seconds:
+                    stopped = "time"
+                    break
+                recap_file = pending_list[idx]
+                idx += 1
+                blob = extract_blob_name_from_url(str(recap_file.url)) or ""
+                if not blob:
+                    counts["skipped"] += 1
+                    continue
+                recap = recap_file.custom_recap
+                source = display_blob_name(blob) if is_heic_blob(blob) else blob
+                brand = getattr(recap.tenant, "name", "") or ""
+                prod_names = list(_product_names(recap.tenant_id, products))
+                batch.append((recap_file, recap, source, brand, prod_names))
+            if not batch:
+                break
+
+            futures = [
+                pool.submit(_fetch_and_read, src, brand, pnames)
+                for (_rf, _rec, src, brand, pnames) in batch
+            ]
+            results = [f.result() for f in futures]
+
+            for (recap_file, recap, _src, _brand, _pnames), (kind, payload) in zip(
+                batch, results
             ):
-                try:
-                    from pilot.webhooks import dispatch_webhook_event
-
-                    dispatch_webhook_event(
-                        tenant_id=getattr(recap, "tenant_id", None),
-                        event_type="shelf.oos_detected",
-                        data={
-                            "fileId": str(recap_file.id),
-                            "recapUuid": str(getattr(recap, "uuid", "")),
-                            "storeName": store_nm,
-                            "eventDate": ev_day,
-                            "productOnShelf": answer.get("product_on_shelf"),
-                            "outOfStockGap": answer.get("out_of_stock_gap"),
-                            "priceTagVisible": answer.get("price_tag_visible"),
-                            "price": (
-                                f"{answer['price']:.2f}"
-                                if answer.get("price") is not None
-                                else None
-                            ),
-                            "facings": answer.get("facings"),
-                        },
+                if kind == "unavailable":
+                    # No API key: nothing can be read this run; leave everything unread.
+                    return {**counts, "ai_unavailable": True, "stopped": "unavailable"}
+                if kind == "error":
+                    counts["errors"] += 1
+                    continue
+                if kind == "exc":
+                    logger.warning(
+                        "shelf read failed for file %s: %s", recap_file.id, payload
                     )
-                except Exception:  # noqa: BLE001
-                    logger.debug("shelf.oos_detected webhook skipped file=%s", recap_file.id)
-            try:
-                from pilot.regional_alerts import dispatch_regional_shelf_alerts
+                    counts["errors"] += 1
+                    continue
 
-                dispatch_regional_shelf_alerts(
-                    tenant_id=getattr(recap, "tenant_id", None),
-                    store_name=store_nm,
-                    state_code=_event_state_code(ev),
-                    event_date=ev_day,
-                    product_on_shelf=answer.get("product_on_shelf"),
-                    out_of_stock_gap=answer.get("out_of_stock_gap"),
-                    price_tag_visible=answer.get("price_tag_visible"),
-                    observed_price=answer.get("price"),
-                    photo_url=str(getattr(recap_file, "url", "") or ""),
+                answer = dict(payload)  # type: ignore[arg-type]
+                status = answer.pop("status")
+                telemetry = answer.pop("telemetry", None)
+                existing = ShelfReading.objects.filter(
+                    custom_recap_file=recap_file
+                ).first()
+                attempts = (existing.attempts if existing else 0) + 1
+                ShelfReading.objects.update_or_create(
+                    custom_recap_file=recap_file,
+                    defaults={"status": status, "attempts": attempts, **answer},
                 )
-            except Exception:  # noqa: BLE001
-                logger.debug("regional shelf alert skipped file=%s", recap_file.id)
-        counts[status] += 1
-        consecutive_failures = consecutive_failures + 1 if status == "failed" else 0
+                if status == "read" and isinstance(telemetry, dict):
+                    save_shelf_telemetry(
+                        getattr(recap, "tenant_id", None), recap_file.id, telemetry
+                    )
+                if status == "read":
+                    ev = getattr(recap, "event", None)
+                    store_nm = _store_name(ev)
+                    ev_day = _event_day(ev)
+                    if (
+                        answer.get("product_on_shelf") == NO
+                        or answer.get("out_of_stock_gap") == YES
+                    ):
+                        try:
+                            from pilot.webhooks import dispatch_webhook_event
+
+                            dispatch_webhook_event(
+                                tenant_id=getattr(recap, "tenant_id", None),
+                                event_type="shelf.oos_detected",
+                                data={
+                                    "fileId": str(recap_file.id),
+                                    "recapUuid": str(getattr(recap, "uuid", "")),
+                                    "storeName": store_nm,
+                                    "eventDate": ev_day,
+                                    "productOnShelf": answer.get("product_on_shelf"),
+                                    "outOfStockGap": answer.get("out_of_stock_gap"),
+                                    "priceTagVisible": answer.get("price_tag_visible"),
+                                    "price": (
+                                        f"{answer['price']:.2f}"
+                                        if answer.get("price") is not None
+                                        else None
+                                    ),
+                                    "facings": answer.get("facings"),
+                                },
+                            )
+                        except Exception:  # noqa: BLE001
+                            logger.debug(
+                                "shelf.oos_detected webhook skipped file=%s",
+                                recap_file.id,
+                            )
+                    try:
+                        from pilot.regional_alerts import dispatch_regional_shelf_alerts
+
+                        dispatch_regional_shelf_alerts(
+                            tenant_id=getattr(recap, "tenant_id", None),
+                            store_name=store_nm,
+                            state_code=_event_state_code(ev),
+                            event_date=ev_day,
+                            product_on_shelf=answer.get("product_on_shelf"),
+                            out_of_stock_gap=answer.get("out_of_stock_gap"),
+                            price_tag_visible=answer.get("price_tag_visible"),
+                            observed_price=answer.get("price"),
+                            photo_url=str(getattr(recap_file, "url", "") or ""),
+                        )
+                    except Exception:  # noqa: BLE001
+                        logger.debug(
+                            "regional shelf alert skipped file=%s", recap_file.id
+                        )
+                counts[status] += 1
+                consecutive_failures = (
+                    consecutive_failures + 1 if status == "failed" else 0
+                )
+                if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                    stopped = "failures"
+            if stopped:
+                break
     return {**counts, "ai_unavailable": False, "stopped": stopped}
 
 
@@ -551,20 +625,45 @@ def read_pending_shelf_photos(
     max_seconds: float = DEFAULT_RUN_SECONDS,
 ) -> dict:
     """The cron: read unread shelf photos, within a count and time budget."""
+    from digest.cron_views import cron_advisory_lock
+
     limit = max(1, min(int(limit or DEFAULT_RUN_LIMIT), MAX_RUN_LIMIT))
     max_seconds = max(5.0, min(float(max_seconds or DEFAULT_RUN_SECONDS), MAX_RUN_SECONDS))
-    files = pending_shelf_files(tenant_id=tenant_id, since_days=since_days)
-    report = _read_files(files, limit=limit, max_seconds=max_seconds)
-    report["remaining"] = pending_shelf_files(
-        tenant_id=tenant_id, since_days=since_days
-    ).count()
-    return report
+    with cron_advisory_lock("recaps.read_pending_shelf_photos") as acquired:
+        if not acquired:
+            return {
+                "read": 0,
+                "unreadable": 0,
+                "failed": 0,
+                "skipped": 0,
+                "errors": 0,
+                "ai_unavailable": False,
+                "stopped": "locked",
+                "locked": True,
+                "skipped_reason": "locked",
+                "remaining": pending_shelf_files(
+                    tenant_id=tenant_id, since_days=since_days
+                ).count(),
+            }
+        files = pending_shelf_files(tenant_id=tenant_id, since_days=since_days)
+        report = _read_files(
+            files, limit=limit, max_seconds=max_seconds, service_tier="flex"
+        )
+        report["remaining"] = pending_shelf_files(
+            tenant_id=tenant_id, since_days=since_days
+        ).count()
+        return report
 
 
 def read_recap_shelf_photos(recap_id: int) -> dict:
     """Staff asked for one recap: read its unread shelf photos now."""
     files = pending_shelf_files(recap_id=recap_id)
-    return _read_files(files, limit=RECAP_RUN_LIMIT, max_seconds=RECAP_RUN_SECONDS)
+    return _read_files(
+        files,
+        limit=RECAP_RUN_LIMIT,
+        max_seconds=RECAP_RUN_SECONDS,
+        service_tier=None,
+    )
 
 
 # ─── Answers, with the staff correction on top ──────────────────────

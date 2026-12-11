@@ -866,7 +866,12 @@ def _tenant_kpi_totals_window(
     )
 
 
-def tenant_kpi_totals(tenant_id: int, year: int | None = None) -> TenantKpiTotals:
+def tenant_kpi_totals(
+    tenant_id: int,
+    year: int | None = None,
+    *,
+    distributor_ids: list[int] | None = None,
+) -> TenantKpiTotals:
     """Legacy + custom KPI totals for one tenant, summed field-by-field.
 
     THE single source of truth for this tenant's nine summable KPIs. Both
@@ -885,6 +890,10 @@ def tenant_kpi_totals(tenant_id: int, year: int | None = None) -> TenantKpiTotal
     year filter and the period comparison share one aggregation code path.
     """
     window = None if year is None else _year_bounds(year)
+    if distributor_ids:
+        return _tenant_kpi_totals_window(
+            tenant_id, window, distributor_ids=distributor_ids
+        )
     return _tenant_kpi_totals_window(tenant_id, window)
 
 
@@ -953,7 +962,10 @@ def _tenant_event_recap_counts_window(
 
 
 def tenant_event_recap_counts(
-    tenant_id: int, year: int | None = None
+    tenant_id: int,
+    year: int | None = None,
+    *,
+    distributor_ids: list[int] | None = None,
 ) -> tuple[int, int]:
     """``(event_count, recap_count)`` for one tenant — both DB counts.
 
@@ -974,6 +986,10 @@ def tenant_event_recap_counts(
     so the year filter and the period comparison share one count code path.
     """
     window = None if year is None else _year_bounds(year)
+    if distributor_ids:
+        return _tenant_event_recap_counts_window(
+            tenant_id, window, distributor_ids=distributor_ids
+        )
     return _tenant_event_recap_counts_window(tenant_id, window)
 
 
@@ -1302,7 +1318,11 @@ def _trend_window(year: int | None):
 
 
 def tenant_monthly_trend(
-    tenant_id: int, year: int | None = None, *, sales: bool = False
+    tenant_id: int,
+    year: int | None = None,
+    *,
+    sales: bool = False,
+    distributor_ids: list[int] | None = None,
 ) -> list[TenantKpiMonth]:
     """Calendar months of a tenant's activity, oldest → newest, zero-filled.
 
@@ -1391,6 +1411,18 @@ def tenant_monthly_trend(
         "custom_recap__",
     )
 
+    if distributor_ids:
+        from events.distributor_scope import recap_distributor_q
+
+        legacy_recaps = legacy_recaps.filter(recap_distributor_q(distributor_ids))
+        custom_recaps = custom_recaps.filter(recap_distributor_q(distributor_ids))
+        legacy_samples = legacy_samples.filter(
+            recap_distributor_q(distributor_ids, event_prefix="recap__event__")
+        )
+        custom_samples = custom_samples.filter(
+            recap_distributor_q(distributor_ids, event_prefix="custom_recap__event__")
+        )
+
     recap_counts: dict[str, int] = {}
     engagement_counts: dict[str, int] = {}
     for src in (legacy_recaps, custom_recaps):
@@ -1417,8 +1449,11 @@ def tenant_monthly_trend(
     conversion_months: dict[str, dict[str, int]] = {}
     if sales and num_months:
         w_end = None if end is None else (end - timedelta(days=1)).date()
+        conv_kw: dict = {"by_month": True}
+        if distributor_ids:
+            conv_kw["distributor_ids"] = distributor_ids
         conversion_months = conversion_window_totals(
-            tenant_id, start.date(), w_end, by_month=True
+            tenant_id, start.date(), w_end, **conv_kw
         )["months"]
 
     # Zero-fill every month in the window, oldest -> newest, so the series
@@ -1575,6 +1610,7 @@ def _legacy_market_kpis(
     window: tuple | None = None,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict[str, dict]:
     """Per-state legacy :class:`recaps.models.Recap` KPIs for one tenant."""
     from utils.graphql.territory import recap_chains_q, recap_states_q
@@ -1625,6 +1661,16 @@ def _legacy_market_kpis(
                 chains, is_custom=False, recap_prefix="recap__", event_prefix="recap__event__"
             )
         )
+    if distributor_ids:
+        from events.distributor_scope import recap_distributor_q
+
+        recaps = recaps.filter(recap_distributor_q(distributor_ids))
+        engagements = engagements.filter(
+            recap_distributor_q(distributor_ids, event_prefix="recap__event__")
+        )
+        samples = samples.filter(
+            recap_distributor_q(distributor_ids, event_prefix="recap__event__")
+        )
 
     eng_path = f"recap__{_LEGACY_STATE_PATH}"
     sample_path = f"recap__{_LEGACY_STATE_PATH}"
@@ -1655,6 +1701,7 @@ def _custom_market_kpis(
     window: tuple | None = None,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict[str, dict]:
     """Per-state custom :class:`recaps.models.CustomRecap` KPIs for one tenant."""
     from events.routing import extract_state_code
@@ -1696,6 +1743,13 @@ def _custom_market_kpis(
                 recap_prefix="custom_recap__",
                 event_prefix="custom_recap__event__",
             )
+        )
+    if distributor_ids:
+        from events.distributor_scope import recap_distributor_q
+
+        custom_recaps = custom_recaps.filter(recap_distributor_q(distributor_ids))
+        structured_samples_qs = structured_samples_qs.filter(
+            recap_distributor_q(distributor_ids, event_prefix="custom_recap__event__")
         )
 
     per_state: dict[str, dict] = {}
@@ -1755,6 +1809,14 @@ def _custom_market_kpis(
                     is_custom=True,
                     recap_prefix="custom_recap__",
                     event_prefix="custom_recap__event__",
+                )
+            )
+        if distributor_ids:
+            from events.distributor_scope import recap_distributor_q
+
+            cfv_qs = cfv_qs.filter(
+                recap_distributor_q(
+                    distributor_ids, event_prefix="custom_recap__event__"
                 )
             )
         rows = cfv_qs.values_list(
@@ -1827,6 +1889,7 @@ def tenant_market_performance(
     end: date | None = None,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> list[dict]:
     """Per-US-state KPI roll-up for one tenant, for the geographic heatmap."""
     from utils.graphql.territory import (
@@ -1844,6 +1907,10 @@ def tenant_market_performance(
         ev_qs = ev_qs.filter(ev_st_q)
     if ev_ch_q is not None:
         ev_qs = ev_qs.filter(ev_ch_q)
+    if distributor_ids:
+        from events.distributor_scope import event_distributor_q
+
+        ev_qs = ev_qs.filter(event_distributor_q(distributor_ids))
     event_counts = _grouped_count(ev_qs, "state__code")
 
     leg_qs = _approved_only(
@@ -1858,6 +1925,10 @@ def tenant_market_performance(
         leg_qs = leg_qs.filter(leg_st_q)
     if leg_ch_q is not None:
         leg_qs = leg_qs.filter(leg_ch_q)
+    if distributor_ids:
+        from events.distributor_scope import recap_distributor_q
+
+        leg_qs = leg_qs.filter(recap_distributor_q(distributor_ids))
     legacy_recap_counts = _grouped_count(leg_qs, _LEGACY_STATE_PATH)
 
     cust_qs = _approved_only(
@@ -1872,16 +1943,21 @@ def tenant_market_performance(
         cust_qs = cust_qs.filter(cust_st_q)
     if cust_ch_q is not None:
         cust_qs = cust_qs.filter(cust_ch_q)
+    if distributor_ids:
+        from events.distributor_scope import recap_distributor_q
+
+        cust_qs = cust_qs.filter(recap_distributor_q(distributor_ids))
     custom_recap_counts = _grouped_count(
         _with_custom_state(cust_qs),
         _CUSTOM_STATE_ANNOTATION,
     )
 
+    dist_kw = {"distributor_ids": distributor_ids} if distributor_ids else {}
     legacy_kpis = _legacy_market_kpis(
-        tenant_id, window=window, states=states, chains=chains
+        tenant_id, window=window, states=states, chains=chains, **dist_kw
     )
     custom_kpis = _custom_market_kpis(
-        tenant_id, window=window, states=states, chains=chains
+        tenant_id, window=window, states=states, chains=chains, **dist_kw
     )
 
     # Union every state code that showed up in any of the per-state maps.
@@ -2414,6 +2490,7 @@ def conversion_window_totals(
     approved_between: tuple | None = None,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict:
     """Retail + On-Premise CONV totals for one inclusive window.
 
@@ -2464,6 +2541,10 @@ def conversion_window_totals(
         legacy_base_qs = legacy_base_qs.filter(legacy_state_q)
     if legacy_chain_q is not None:
         legacy_base_qs = legacy_base_qs.filter(legacy_chain_q)
+    if distributor_ids:
+        from events.distributor_scope import recap_distributor_q
+
+        legacy_base_qs = legacy_base_qs.filter(recap_distributor_q(distributor_ids))
     legacy = (
         _approved_only(
             _filter_event_window(
@@ -2543,6 +2624,10 @@ def conversion_window_totals(
         custom_base_qs = custom_base_qs.filter(custom_state_q)
     if custom_chain_q is not None:
         custom_base_qs = custom_base_qs.filter(custom_chain_q)
+    if distributor_ids:
+        from events.distributor_scope import recap_distributor_q
+
+        custom_base_qs = custom_base_qs.filter(recap_distributor_q(distributor_ids))
     custom = (
         _approved_only(
             _filter_event_window(
@@ -2772,6 +2857,7 @@ def sales_program_metrics(
     w_end: date | None,
     *,
     approved_between: tuple | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict:
     """THE Torch-style ("sales" trend series) metric set for one window.
 
@@ -2784,9 +2870,10 @@ def sales_program_metrics(
     Period comparison all read this, so they agree with Conversion and the
     Monthly trend for the same dates.
     """
-    conv = conversion_window_totals(
-        tenant_id, w_start, w_end, detail=True, approved_between=approved_between
-    )
+    conv_kw: dict = {"detail": True, "approved_between": approved_between}
+    if distributor_ids:
+        conv_kw["distributor_ids"] = distributor_ids
+    conv = conversion_window_totals(tenant_id, w_start, w_end, **conv_kw)
     counted = [r for r in conv["recaps"] if r["counted"]]
     custom_ids = [r["id"] for r in counted if r["kind"] == "custom"]
     legacy_ids = [r["id"] for r in counted if r["kind"] == "legacy"]
@@ -2939,6 +3026,7 @@ def tenant_conversion_kpis(
     *,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict:
     """Retail + On-Premise conversion for an inclusive date window + prior twin.
 
@@ -2980,23 +3068,27 @@ def tenant_conversion_kpis(
 
     from recaps.report_cache import cached_tenant_report
 
-    cache_params = {
+    norm_dist = sorted({int(d) for d in distributor_ids}) if distributor_ids else []
+    cache_params: dict = {
         "start": start.isoformat(),
         "end": end.isoformat(),
         "states": sorted({(s or "").strip().upper() for s in (states or []) if (s or "").strip()}),
         "chains": sorted({(c or "").strip().casefold() for c in (chains or []) if (c or "").strip()}),
     }
+    if norm_dist:
+        cache_params["dist"] = norm_dist
 
     def _compute() -> dict:
         days = (end - start).days + 1
         prev_end = start - timedelta(days=1)
         prev_start = prev_end - timedelta(days=days - 1)
 
+        dist_kw = {"distributor_ids": norm_dist} if norm_dist else {}
         cur = conversion_window_totals(
-            tenant_id, start, end, states=states, chains=chains
+            tenant_id, start, end, states=states, chains=chains, **dist_kw
         )
         prev = conversion_window_totals(
-            tenant_id, prev_start, prev_end, states=states, chains=chains
+            tenant_id, prev_start, prev_end, states=states, chains=chains, **dist_kw
         )
         cur_sold, cur_sampled = cur["sold"], cur["base"]
         prev_sold, prev_sampled = prev["sold"], prev["base"]
@@ -3059,6 +3151,7 @@ def tenant_sku_pulse(
     limit: int = SKU_PULSE_LIMIT,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict:
     """Top catalog SKUs by samples handed out (approved recaps only).
 
@@ -3102,6 +3195,7 @@ def tenant_sku_pulse(
 
     norm_states = sorted(normalize_states(states))
     norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+    norm_dist = sorted({int(d) for d in distributor_ids}) if distributor_ids else []
     cache_params: dict = {
         "start": start.isoformat(),
         "end": end.isoformat(),
@@ -3111,6 +3205,8 @@ def tenant_sku_pulse(
         cache_params["states"] = norm_states
     if norm_chains:
         cache_params["chains"] = norm_chains
+    if norm_dist:
+        cache_params["dist"] = norm_dist
 
     def _compute() -> dict:
         window = _inclusive_dates_to_window(start, end)
@@ -3163,6 +3259,12 @@ def tenant_sku_pulse(
             custom_qs = custom_qs.filter(c_st_q)
         if c_ch_q is not None:
             custom_qs = custom_qs.filter(c_ch_q)
+        if norm_dist:
+            from events.distributor_scope import recap_distributor_q
+
+            custom_qs = custom_qs.filter(
+                recap_distributor_q(norm_dist, event_prefix="custom_recap__event__")
+            )
         custom_rows = custom_qs.values(
             "product_id", "product__name", "product__product_type__name"
         ).annotate(total=Coalesce(Sum("quantity"), 0))
@@ -3189,6 +3291,12 @@ def tenant_sku_pulse(
             legacy_qs = legacy_qs.filter(l_st_q)
         if l_ch_q is not None:
             legacy_qs = legacy_qs.filter(l_ch_q)
+        if norm_dist:
+            from events.distributor_scope import recap_distributor_q
+
+            legacy_qs = legacy_qs.filter(
+                recap_distributor_q(norm_dist, event_prefix="recap__event__")
+            )
         legacy_rows = legacy_qs.values(
             "product_id", "product__name", "product__product_type__name"
         ).annotate(total=Coalesce(Sum("quantity"), 0))

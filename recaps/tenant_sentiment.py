@@ -48,12 +48,14 @@ wraps the snapshot front door in ``sync_to_async``.
 
 from __future__ import annotations
 
-from utils.text_clip import clip_words
-import re
 from datetime import datetime
+import re
+
+from django.db.models import Q
 
 from recaps.models import ConsumerFeedback, CustomFieldValue
 from recaps.tenant_overview import _filter_year
+from utils.text_clip import clip_words
 
 # Hard upper bounds on the gathered prompt material. BOTH are enforced so the
 # prompt stays small whether the tenant has 3 snippets or 300,000: we stop as
@@ -188,17 +190,25 @@ _SENTIMENT_SYSTEM_PROMPT = (
 )
 
 
-def _clean_snippet(text: str | None) -> str | None:
-    """Collapse whitespace + length-trim a single snippet (None if empty).
+def _ba_names_for_row(first: str | None, last: str | None, external: str | None) -> list[str]:
+    names: list[str] = []
+    full = " ".join(part for part in ((first or "").strip(), (last or "").strip()) if part)
+    if full:
+        names.append(full)
+    ext = (external or "").strip()
+    if ext and ext not in names:
+        names.append(ext)
+    names.sort(key=len, reverse=True)
+    return names
 
-    Mirrors :func:`recaps.tenant_overview._clean_quote`: normalises all
-    internal whitespace runs to single spaces and trims to
-    :data:`MAX_SNIPPET_CHARS` (with an ellipsis) so one long note can't
-    dominate the prompt budget.
-    """
+
+def _clean_snippet(text: str | None, names: list[str] | None = None) -> str | None:
+    """Scrub PII/BA names, collapse whitespace, and trim to :data:`MAX_SNIPPET_CHARS`."""
     if not text:
         return None
-    cleaned = " ".join(str(text).split()).strip()
+    from recaps.feedback_themes import clean_comment
+
+    cleaned = clean_comment(text, names or [])
     if not cleaned:
         return None
     if len(cleaned) > MAX_SNIPPET_CHARS:
@@ -206,51 +216,109 @@ def _clean_snippet(text: str | None) -> str | None:
     return cleaned
 
 
-def _legacy_feedback_rows(tenant_id: int, year: int | None):
+def _legacy_feedback_rows(
+    tenant_id: int,
+    year: int | None,
+    *,
+    distributor_ids: list[int] | None = None,
+):
     """Most-recent-first legacy ``ConsumerFeedback`` free-text value tuples.
 
-    Scoped through the event (``recap__event__tenant_id`` — ``Recap`` has no
-    direct tenant FK), exactly like :func:`recaps.tenant_overview` and the
-    recap lists. Year-filtered on the feedback row's own ``created_at`` with the
-    shared half-open window. Only the feedback text columns are selected — no
-    Recap/feedback object is materialized — and ordering is newest-first so the
-    snippet cap keeps the freshest feedback.
+    Scoped through the event (``recap__event__tenant_id``) to approved,
+    non-archived, non-soft-deleted-request recaps on dashboard-visible events,
+    with optional distributor scoping and PII/BA-name scrubbing via
+    :func:`recaps.feedback_themes.clean_comment`.
     """
-    return (
-        _filter_year(
-            ConsumerFeedback.objects.filter(recap__event__tenant_id=tenant_id),
-            "created_at",
-            year,
+    qs = (
+        ConsumerFeedback.objects.filter(
+            recap__event__tenant_id=tenant_id,
+            recap__approved=True,
+            recap__archived_at__isnull=True,
+            recap__event__exclude_from_dashboard=False,
         )
+        .filter(
+            Q(recap__event__request__isnull=True)
+            | Q(recap__event__request__deleted_at__isnull=True)
+        )
+    )
+    if distributor_ids:
+        from events.distributor_scope import recap_distributor_q
+
+        qs = qs.filter(
+            recap_distributor_q(distributor_ids, event_prefix="recap__event__")
+        )
+    rows = (
+        _filter_year(qs, "created_at", year)
         .order_by("-created_at", "-id")
-        .values_list(*_LEGACY_FEEDBACK_FIELDS)
+        .values_list(
+            *_LEGACY_FEEDBACK_FIELDS,
+            "recap__ambassador__user__first_name",
+            "recap__ambassador__user__last_name",
+            "recap__external_ba_name",
+        )
         .iterator()
     )
-
-
-def _custom_feedback_rows(tenant_id: int, year: int | None):
-    """Most-recent-first custom feedback ``CustomFieldValue`` values.
-
-    Pulls ONLY the feedback-like value rows (``custom_field__name`` matched by
-    :data:`_CUSTOM_FEEDBACK_NAME_IREGEX` in SQL) on the custom recap's direct
-    tenant FK, year-filtered on the value row's own ``created_at`` — the same
-    bounded-slice approach :func:`recaps.tenant_overview._custom_kpis` uses for
-    KPI values. Newest-first so the snippet cap keeps the freshest feedback.
-    """
-    return (
-        _filter_year(
-            CustomFieldValue.objects.filter(
-                custom_recap__tenant_id=tenant_id,
-                custom_recap__exclude_from_aggregates=False,
-                custom_field__name__iregex=_CUSTOM_FEEDBACK_NAME_IREGEX,
-            ),
-            "created_at",
-            year,
+    for quotes, stories, feedback, decline, first, last, external in rows:
+        names = _ba_names_for_row(first, last, external)
+        yield tuple(
+            _clean_snippet(val, names) for val in (quotes, stories, feedback, decline)
         )
+
+
+def _custom_feedback_rows(
+    tenant_id: int,
+    year: int | None,
+    *,
+    distributor_ids: list[int] | None = None,
+):
+    """Most-recent-first custom feedback ``CustomFieldValue`` scrubbed strings.
+
+    Scoped to approved, non-archived, non-soft-deleted-request,
+    ``exclude_from_aggregates=False`` custom recaps on dashboard-visible events.
+    Excludes BA-name custom fields (:data:`recaps.scoped_ai._BA_NAME_FIELD_RE`)
+    and scrubs BA names + contact PII via :func:`recaps.feedback_themes.clean_comment`.
+    """
+    from recaps.scoped_ai import _BA_NAME_FIELD_RE
+
+    qs = (
+        CustomFieldValue.objects.filter(
+            custom_recap__tenant_id=tenant_id,
+            custom_recap__approved=True,
+            custom_recap__archived_at__isnull=True,
+            custom_recap__exclude_from_aggregates=False,
+            custom_recap__event__exclude_from_dashboard=False,
+            custom_field__name__iregex=_CUSTOM_FEEDBACK_NAME_IREGEX,
+        )
+        .filter(
+            Q(custom_recap__event__request__isnull=True)
+            | Q(custom_recap__event__request__deleted_at__isnull=True)
+        )
+    )
+    if distributor_ids:
+        from events.distributor_scope import recap_distributor_q
+
+        qs = qs.filter(
+            recap_distributor_q(distributor_ids, event_prefix="custom_recap__event__")
+        )
+    rows = (
+        _filter_year(qs, "created_at", year)
         .order_by("-created_at", "-id")
-        .values_list("value", flat=True)
+        .values_list(
+            "custom_field__name",
+            "value",
+            "custom_recap__ambassador__user__first_name",
+            "custom_recap__ambassador__user__last_name",
+            "custom_recap__external_ba_name",
+        )
         .iterator()
     )
+    for field_name, value, first, last, external in rows:
+        if _BA_NAME_FIELD_RE.search(field_name or ""):
+            continue
+        names = _ba_names_for_row(first, last, external)
+        cleaned = _clean_snippet(value, names)
+        if cleaned:
+            yield cleaned
 
 
 def gather_consumer_feedback(
@@ -258,6 +326,8 @@ def gather_consumer_feedback(
     year: int | None = None,
     max_snippets: int = DEFAULT_MAX_SNIPPETS,
     max_chars: int = DEFAULT_MAX_CHARS,
+    *,
+    distributor_ids: list[int] | None = None,
 ) -> list[str]:
     """Collect a tenant's free-text consumer-feedback snippets, hard-bounded.
 
@@ -309,16 +379,18 @@ def gather_consumer_feedback(
                 return True
         return False
 
+    dist_kw = {"distributor_ids": distributor_ids} if distributor_ids else {}
+
     # Legacy rows yield one tuple per feedback row (several columns); flatten
     # to individual texts, preserving the newest-first row order.
     def _legacy_texts():
-        for row in _legacy_feedback_rows(tenant_id, year):
+        for row in _legacy_feedback_rows(tenant_id, year, **dist_kw):
             for value in row:
                 yield value
 
     if _consume(_legacy_texts()):
         return snippets
-    _consume(_custom_feedback_rows(tenant_id, year))
+    _consume(_custom_feedback_rows(tenant_id, year, **dist_kw))
     return snippets
 
 
@@ -448,7 +520,12 @@ def _clean_sentiment_payload(raw: dict, snippets: list[str]) -> dict | None:
     }
 
 
-def build_tenant_sentiment(tenant_id: int, year: int | None = None) -> dict | None:
+def build_tenant_sentiment(
+    tenant_id: int,
+    year: int | None = None,
+    *,
+    distributor_ids: list[int] | None = None,
+) -> dict | None:
     """Gather feedback and produce the structured sentiment read (or None).
 
     Collects the tenant's consumer-feedback snippets via
@@ -468,7 +545,8 @@ def build_tenant_sentiment(tenant_id: int, year: int | None = None) -> dict | No
     single tenant's hiccup never raises.
     """
     try:
-        snippets = gather_consumer_feedback(tenant_id, year=year)
+        dist_kw = {"distributor_ids": distributor_ids} if distributor_ids else {}
+        snippets = gather_consumer_feedback(tenant_id, year=year, **dist_kw)
         if len(snippets) < MIN_SNIPPETS_FOR_SUMMARY:
             return None
 
@@ -493,7 +571,11 @@ def build_tenant_sentiment(tenant_id: int, year: int | None = None) -> dict | No
 
 
 def get_or_refresh_tenant_sentiment(
-    tenant_id: int, year: int | None = None, max_age_hours: int = 24
+    tenant_id: int,
+    year: int | None = None,
+    max_age_hours: int = 24,
+    *,
+    distributor_ids: list[int] | None = None,
 ) -> tuple[dict | None, datetime | None]:
     """Serve a fresh sentiment snapshot, else regenerate + persist; never raise.
 
@@ -511,6 +593,10 @@ def get_or_refresh_tenant_sentiment(
        a transient AI outage doesn't blank an already-populated card.
     4. If there's nothing to serve at all, return ``(None, None)``.
 
+    When ``distributor_ids`` is scoped, global ``TenantSentimentSnapshot`` rows
+    are NEVER read or written; the scoped read is cached via
+    :func:`recaps.report_cache.cached_tenant_report` instead.
+
     ``year`` partitions the cache (an all-time snapshot has ``year=None``; a
     per-year snapshot stores its year). NEVER raises: any DB/compute/AI error
     degrades to ``(None, None)`` (or the last-good fallback).
@@ -518,6 +604,30 @@ def get_or_refresh_tenant_sentiment(
     # Imported lazily so this module stays importable without Django apps
     # loaded (e.g. unit-testing the pure gather/cleaner functions).
     from django.utils import timezone
+
+    if distributor_ids:
+        from recaps.report_cache import cached_tenant_report
+
+        norm_dist = sorted({int(d) for d in distributor_ids})
+        try:
+            def _compute_scoped() -> tuple[dict | None, datetime | None]:
+                scoped_payload = build_tenant_sentiment(
+                    tenant_id, year=year, distributor_ids=norm_dist
+                )
+                if scoped_payload is None:
+                    return None, None
+                return scoped_payload, timezone.now()
+
+            return cached_tenant_report(
+                "tenant_sentiment",
+                int(tenant_id),
+                {"year": year, "dist": norm_dist},
+                _compute_scoped,
+                ttl=max(60, int(max_age_hours) * 3600),
+                should_cache=lambda pair: pair[0] is not None,
+            )
+        except Exception:
+            return None, None
 
     from tenants.models import TenantSentimentSnapshot
 

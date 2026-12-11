@@ -140,6 +140,18 @@ class StoreIndex:
     def is_planned(self, store_key: str) -> bool:
         return store_key in self.planned
 
+    def clone_identity(self) -> StoreIndex:
+        """Return a fresh StoreIndex sharing only copied identity maps."""
+        return StoreIndex(
+            by_request=dict(self.by_request),
+            by_event=dict(self.by_event),
+            by_place=dict(self.by_place),
+            by_retailer={k: set(v) for k, v in self.by_retailer.items()},
+            visits={},
+            last_visits={},
+            planned=set(),
+        )
+
     def store_for_event(
         self,
         *,
@@ -524,9 +536,9 @@ def _add_requestless_filed_events(index: StoreIndex, tenant_id: int | None) -> N
             index.by_event[pk] = next(iter(stores))
 
 
-def build_store_identity_index(tenant_id: int | None = None) -> StoreIndex:
-    """Unified store identity for both Request-backed ``s<pk>`` stores and
-    request-less filed-recap ``e<pk>`` stores."""
+def _compute_store_identity_index(tenant_id: int | None = None) -> StoreIndex:
+    """Compute unified store identity for both Request-backed ``s<pk>`` stores
+    and request-less filed-recap ``e<pk>`` stores."""
     from events.map_points import request_map_point_details
     from events.models import Request
 
@@ -570,6 +582,23 @@ def build_store_identity_index(tenant_id: int | None = None) -> StoreIndex:
     )
     _add_requestless_filed_events(index, tenant_id)
     return index
+
+
+def build_store_identity_index(tenant_id: int | None = None) -> StoreIndex:
+    """Unified store identity for both Request-backed ``s<pk>`` stores and
+    request-less filed-recap ``e<pk>`` stores."""
+    if tenant_id is None:
+        return _compute_store_identity_index(None)
+    from recaps.report_cache import cached_tenant_report
+
+    cached = cached_tenant_report(
+        "buildStoreIdentityIndex",
+        int(tenant_id),
+        {},
+        lambda: _compute_store_identity_index(int(tenant_id)),
+        deepcopy_result=False,
+    )
+    return cached.clone_identity()
 
 
 def _compute_store_index(tenant_id: int | None = None, *, now=None) -> StoreIndex:

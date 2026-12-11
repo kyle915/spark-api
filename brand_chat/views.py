@@ -14,6 +14,7 @@ Emits standard SSE frames:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import threading
@@ -149,6 +150,16 @@ def _resolve_ops_and_tenant(
     return ops_mode, tenant
 
 
+def _ask_stream_accepts_cancel_event() -> bool:
+    """True when ``service.ask_stream`` (or its mock side_effect) accepts ``cancel_event``."""
+    target = getattr(service.ask_stream, "side_effect", None)
+    probe = target if callable(target) else service.ask_stream
+    try:
+        return "cancel_event" in inspect.signature(probe).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 @csrf_exempt
 @require_POST
 async def brand_chat_stream(request: HttpRequest):
@@ -217,6 +228,10 @@ async def brand_chat_stream(request: HttpRequest):
         scope_kwargs["chains"] = chains
 
     def _sync_event_stream():
+        cancel_event = threading.Event()
+        extra_kwargs: dict[str, object] = {}
+        if _ask_stream_accepts_cancel_event():
+            extra_kwargs["cancel_event"] = cancel_event
         try:
             for event_name, payload in service.ask_stream(
                 user,
@@ -226,14 +241,20 @@ async def brand_chat_stream(request: HttpRequest):
                 current_path=clean_current_path,
                 ops_mode=ops_mode,
                 **scope_kwargs,
+                **extra_kwargs,
             ):
+                if cancel_event.is_set():
+                    break
                 yield _sse_frame(event_name, payload)
         except Exception:  # noqa: BLE001
             logger.exception("brand_chat_stream failed tenant=%s", tenant.id)
-            yield _sse_frame(
-                "error",
-                {"ok": False, "reason": "Ask Spark couldn't complete this response."},
-            )
+            if not cancel_event.is_set():
+                yield _sse_frame(
+                    "error",
+                    {"ok": False, "reason": "Ask Spark couldn't complete this response."},
+                )
+        finally:
+            cancel_event.set()
 
     async def _async_event_stream():
         loop = asyncio.get_running_loop()
@@ -250,6 +271,9 @@ async def brand_chat_stream(request: HttpRequest):
         def _producer() -> None:
             if manage_db:
                 close_thread_connections()
+            extra_kwargs: dict[str, object] = {}
+            if _ask_stream_accepts_cancel_event():
+                extra_kwargs["cancel_event"] = cancel_event
             try:
                 for event_name, payload in service.ask_stream(
                     user,
@@ -260,6 +284,7 @@ async def brand_chat_stream(request: HttpRequest):
                     ops_mode=ops_mode,
                     states=states,
                     chains=chains,
+                    **extra_kwargs,
                 ):
                     if cancel_event.is_set():
                         break

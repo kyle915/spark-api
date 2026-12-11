@@ -20,7 +20,6 @@ from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.views.decorators.http import require_GET
 
 from recaps.data_portability import (
-    BRAND_ONLY_DATASETS,
     VALID_DATASETS,
     build_client_dataset_table,
     is_provider_agency_only_user,
@@ -29,6 +28,23 @@ from recaps.data_portability import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _is_bi_export_denied_for_user(user, tenant_id: int) -> bool:
+    """Deny BI CSV exports for outside field-agency and distributor-scoped users.
+
+    Ignite admins are never restricted.
+    """
+    if user is None or not getattr(user, "is_authenticated", False):
+        return False
+    from events.distributor_scope import _is_ignite_admin, user_distributor_ids
+
+    if _is_ignite_admin(user):
+        return False
+    return bool(
+        is_provider_agency_only_user(user, tenant_id)
+        or user_distributor_ids(user, tenant_id)
+    )
 
 
 def _parse_date(raw: str | None) -> date | None:
@@ -69,13 +85,11 @@ def _resolve_tenant_for_bi_request(request: HttpRequest, *, dataset: str):
                 tenant = Tenant.objects.filter(id=conn.tenant_id).first()
                 if tenant is not None:
                     conn_user = getattr(conn, "user", None)
-                    if dataset in BRAND_ONLY_DATASETS and is_provider_agency_only_user(
-                        conn_user, tenant.id
-                    ):
+                    if _is_bi_export_denied_for_user(conn_user, tenant.id):
                         return None, JsonResponse(
                             {
                                 "ok": False,
-                                "error": "Outside field agencies and distributor accounts cannot export consolidated brand POS, rebate, or inventory datasets.",
+                                "error": "Outside field agencies and distributor accounts cannot export consolidated brand BI datasets.",
                             },
                             status=403,
                         )
@@ -98,11 +112,11 @@ def _resolve_tenant_for_bi_request(request: HttpRequest, *, dataset: str):
         return None, JsonResponse(
             {"ok": False, "error": "No authorized brand in scope."}, status=403
         )
-    if dataset in BRAND_ONLY_DATASETS and is_provider_agency_only_user(user, tenant.id):
+    if _is_bi_export_denied_for_user(user, tenant.id):
         return None, JsonResponse(
             {
                 "ok": False,
-                "error": "Outside field agencies cannot export consolidated brand POS or rebate datasets.",
+                "error": "Outside field agencies and distributor accounts cannot export consolidated brand BI datasets.",
             },
             status=403,
         )
@@ -126,6 +140,16 @@ def _handle_bi_csv_export(request: HttpRequest, dataset: str) -> HttpResponse:
     tenant, err_resp = _resolve_tenant_for_bi_request(request, dataset=ds)
     if err_resp is not None or tenant is None:
         return err_resp or JsonResponse({"ok": False, "error": "Unauthorized."}, status=401)
+    if not (request.GET.get("token") or "").strip():
+        req_user = getattr(request, "user", None)
+        if _is_bi_export_denied_for_user(req_user, tenant.id):
+            return JsonResponse(
+                {
+                    "ok": False,
+                    "error": "Outside field agencies and distributor accounts cannot export consolidated brand BI datasets.",
+                },
+                status=403,
+            )
 
     start_d = _parse_date(request.GET.get("start_date") or request.GET.get("startDate"))
     end_d = _parse_date(request.GET.get("end_date") or request.GET.get("endDate"))

@@ -974,14 +974,22 @@ def decrement_stock_for_case_drop(req) -> int:
             return 0
 
         req_prod_ids = set(
-            req.request_product.values_list("id", flat=True)
+            req.request_product.exclude(product_id__isnull=True).values_list(
+                "product_id", flat=True
+            )
             if hasattr(req, "request_product")
             else []
         )
         if req_prod_ids:
-            prod_matched = [it for it in candidates if it.product_id in req_prod_ids]
-            if prod_matched:
-                candidates = prod_matched
+            candidates = [it for it in candidates if it.product_id in req_prod_ids]
+            if not candidates:
+                untyped = [it for it in matched_market if it.product_id is None]
+                candidates = untyped if len(untyped) == 1 else []
+        elif len(candidates) > 1:
+            untyped = [it for it in matched_market if it.product_id is None]
+            candidates = untyped if len(untyped) == 1 else []
+        if not candidates:
+            return 0
 
         store_label = (
             (req.retailer.name if getattr(req, "retailer_id", None) and req.retailer else "")

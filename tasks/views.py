@@ -85,7 +85,7 @@ async def recap_approved_notify_view(request: HttpRequest) -> HttpResponse:
     # Imported lazily so the URLConf/handler stays importable even if recaps'
     # mutation module has heavier import-time costs, and to keep this module
     # dependency-light.
-    from asgiref.sync import sync_to_async
+    from utils.db import run_offthread
 
     from recaps import models
     from recaps.mutations import (
@@ -128,7 +128,7 @@ async def recap_approved_notify_view(request: HttpRequest) -> HttpResponse:
     try:
         # Same select_related the approve flow re-fetches with so the notify
         # (and PDF) work hits no extra queries.
-        recap = await sync_to_async(
+        recap = await run_offthread(
             model.objects.select_related(
                 "event",
                 "event__tenant",
@@ -141,8 +141,9 @@ async def recap_approved_notify_view(request: HttpRequest) -> HttpResponse:
                 "timezone",
                 "ambassador",
                 "ambassador__user",
-            ).get
-        )(id=recap_id)
+            ).get,
+            id=recap_id,
+        )
     except model.DoesNotExist:
         # The recap vanished between enqueue and handling — nothing to do, and
         # retrying won't help. 200 so the task is acked and not re-sent.
@@ -179,9 +180,8 @@ async def checkin_recap_finalize_view(request: HttpRequest) -> HttpResponse:
     if not _secret_ok(request):
         return HttpResponseForbidden("Forbidden")
 
-    from asgiref.sync import sync_to_async
-
     from ambassadors.finalize_recap import run_finalize_recap
+    from utils.db import run_offthread
 
     try:
         body = json.loads((request.body or b"").decode("utf-8") or "{}")
@@ -194,7 +194,7 @@ async def checkin_recap_finalize_view(request: HttpRequest) -> HttpResponse:
         return JsonResponse({"ok": False, "error": "bad-payload"}, status=200)
 
     try:
-        ok = await sync_to_async(run_finalize_recap)(recap_id)
+        ok = await run_offthread(run_finalize_recap, recap_id)
     except Exception:
         logger.exception("checkin-recap-finalize failed recap=%s", recap_id)
         # Non-200 so Cloud Tasks retries transient failures.
@@ -216,9 +216,8 @@ async def heic_convert_view(request: HttpRequest) -> HttpResponse:
     if not _secret_ok(request):
         return HttpResponseForbidden("Forbidden")
 
-    from asgiref.sync import sync_to_async
-
     from recaps.heic_conversion import run_heic_convert_payload
+    from utils.db import run_offthread
 
     try:
         body = json.loads((request.body or b"").decode("utf-8") or "{}")
@@ -230,7 +229,7 @@ async def heic_convert_view(request: HttpRequest) -> HttpResponse:
         return JsonResponse({"ok": False, "error": "bad-payload"}, status=200)
 
     try:
-        await sync_to_async(run_heic_convert_payload)(body)
+        await run_offthread(run_heic_convert_payload, body)
     except Exception:
         logger.exception("heic-convert failed payload=%s", body)
 
@@ -280,9 +279,8 @@ async def recap_deck_build_view(request: HttpRequest) -> HttpResponse:
     if not _secret_ok(request):
         return HttpResponseForbidden("Forbidden")
 
-    from asgiref.sync import sync_to_async
-
     from recap_decks.builder import finish_build
+    from utils.db import run_offthread
 
     try:
         body = json.loads((request.body or b"").decode("utf-8") or "{}")
@@ -292,7 +290,7 @@ async def recap_deck_build_view(request: HttpRequest) -> HttpResponse:
     if not isinstance(deck_id, int):
         return JsonResponse({"ok": False, "error": "bad-payload"}, status=200)
     try:
-        outcome = await sync_to_async(finish_build)(deck_id)
+        outcome = await run_offthread(finish_build, deck_id)
     except Exception:
         logger.exception("recap-deck-build failed deck=%s", deck_id)
         # 200: the cron picks the deck up again; no retry storm.
@@ -302,7 +300,7 @@ async def recap_deck_build_view(request: HttpRequest) -> HttpResponse:
 
 @csrf_exempt
 @require_http_methods(["POST"])
-def marketing_close_sync_view(request: HttpRequest) -> HttpResponse:
+async def marketing_close_sync_view(request: HttpRequest) -> HttpResponse:
     """POST `/api/tasks/marketing-close-sync`.
 
     Body JSON matches :func:`sales_assist.marketing_lead.queue_self_serve_close_sync`
@@ -313,6 +311,7 @@ def marketing_close_sync_view(request: HttpRequest) -> HttpResponse:
         return HttpResponseForbidden("Forbidden")
 
     from sales_assist.marketing_lead import run_self_serve_close_sync_job
+    from utils.db import run_offthread
 
     try:
         body = json.loads((request.body or b"").decode("utf-8") or "{}")
@@ -324,7 +323,7 @@ def marketing_close_sync_view(request: HttpRequest) -> HttpResponse:
         return JsonResponse({"ok": False, "error": "bad-payload"}, status=200)
 
     try:
-        result = run_self_serve_close_sync_job(body)
+        result = await run_offthread(run_self_serve_close_sync_job, body)
     except Exception:
         logger.exception(
             "marketing-close-sync failed tenant_id=%s", body.get("tenant_id")
@@ -346,9 +345,8 @@ async def resolve_event_map_point_view(request: HttpRequest) -> HttpResponse:
     if not _secret_ok(request):
         return HttpResponseForbidden("Forbidden")
 
-    from asgiref.sync import sync_to_async
-
     from events.recap_store_geocoder import resolve_event_store_location
+    from utils.db import run_offthread
 
     try:
         body = json.loads((request.body or b"").decode("utf-8") or "{}")
@@ -361,7 +359,7 @@ async def resolve_event_map_point_view(request: HttpRequest) -> HttpResponse:
         return JsonResponse({"ok": False, "error": "bad-payload"}, status=200)
 
     try:
-        res = await sync_to_async(resolve_event_store_location)(event_id)
+        res = await run_offthread(resolve_event_store_location, event_id)
     except Exception:  # noqa: BLE001
         logger.exception("resolve-event-map-point failed event_id=%s", event_id)
         return JsonResponse({"ok": False}, status=200)
@@ -382,9 +380,8 @@ async def refresh_weekly_summary_view(request: HttpRequest) -> HttpResponse:
     if not _secret_ok(request):
         return HttpResponseForbidden("Forbidden")
 
-    from asgiref.sync import sync_to_async
-
     from recaps.weekly_summary import refresh_finished_week_for_event
+    from utils.db import run_offthread
 
     try:
         body = json.loads((request.body or b"").decode("utf-8") or "{}")
@@ -399,8 +396,10 @@ async def refresh_weekly_summary_view(request: HttpRequest) -> HttpResponse:
     tenant_id = raw_tenant_id if isinstance(raw_tenant_id, int) else None
 
     try:
-        res = await sync_to_async(refresh_finished_week_for_event)(
-            event_id, tenant_id=tenant_id
+        res = await run_offthread(
+            refresh_finished_week_for_event,
+            event_id,
+            tenant_id=tenant_id,
         )
     except Exception:  # noqa: BLE001
         logger.exception("refresh-weekly-summary failed event_id=%s", event_id)

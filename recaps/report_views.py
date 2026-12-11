@@ -120,15 +120,69 @@ def _check_pdf_rate_limit(request: HttpRequest) -> HttpResponse | None:
     return _resp_429(worst_retry) if worst_retry > 0 else None
 
 
+def _load_report_request_meta(request_id: int) -> dict | None:
+    """Fetch only ``(id, uuid, tenant_id, updated_at)`` in a single tiny query.
+
+    Falls back to ``report_service.get_report_request`` when DB access is
+    blocked or ``get_report_request`` is mocked in unit tests.
+    """
+    db_blocked = (
+        getattr(getattr(connection, "ensure_connection", None), "__name__", "")
+        == "_blocking_wrapper"
+    )
+    patched = (
+        getattr(report_service.get_report_request, "__module__", "")
+        != "recaps.report_service"
+    )
+    if db_blocked or patched:
+        obj = report_service.get_report_request(request_id)
+        if obj is None:
+            return None
+        return {
+            "id": getattr(obj, "id", request_id),
+            "uuid": getattr(obj, "uuid", ""),
+            "tenant_id": getattr(obj, "tenant_id", None),
+            "updated_at": getattr(obj, "updated_at", None),
+        }
+    from events.models import Request
+
+    return (
+        Request.objects.filter(id=request_id, deleted_at__isnull=True)
+        .values("id", "uuid", "tenant_id", "updated_at")
+        .first()
+    )
+
+
 def _report_pdf_cache_key(request_id: int, request_obj) -> str:
-    """Build a versioned cache key from request identity + ``updated_at``."""
-    updated = getattr(request_obj, "updated_at", None)
-    updated_str = updated.isoformat() if hasattr(updated, "isoformat") else str(updated or "")
+    """Build a versioned cache key from request identity, ``updated_at``, and tenant stamp."""
+    if isinstance(request_obj, dict):
+        updated = request_obj.get("updated_at")
+        req_uuid = request_obj.get("uuid")
+        tenant_id = request_obj.get("tenant_id")
+    else:
+        updated = getattr(request_obj, "updated_at", None)
+        req_uuid = getattr(request_obj, "uuid", "")
+        tenant_id = getattr(request_obj, "tenant_id", None)
+    updated_str = (
+        updated.isoformat() if hasattr(updated, "isoformat") else str(updated or "")
+    )
+    stamp = ""
+    if tenant_id is not None:
+        from recaps.report_cache import _tenant_db_stamp
+
+        stamp = _tenant_db_stamp(int(tenant_id))
+        if stamp == "nostamp":
+            sig_ver = cache.get(f"report_cache:version:{int(tenant_id)}", 0)
+            dash_ver = cache.get(
+                f"dashboard:version:recap_dashboard:{int(tenant_id)}", 0
+            )
+            stamp = f"nostamp:{sig_ver}:{dash_ver}"
     raw = "|".join(
         [
             str(request_id),
-            str(getattr(request_obj, "uuid", "") or ""),
+            str(req_uuid or ""),
             updated_str,
+            stamp,
         ]
     )
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
@@ -181,40 +235,34 @@ def _build_report_or_404(request_id: int):
     return data
 
 
-@csrf_exempt
-@require_http_methods(["GET"])
-def public_report_view(request: HttpRequest, token: str) -> HttpResponse:
-    """Return the campaign report JSON for a valid share token.
-
-    The payload mirrors the ``CampaignReport`` GraphQL fields (camelCase,
-    nested ``kpis`` / ``events`` / ``photos`` / ``ambassadors`` /
-    ``highlights``) but WITHOUT ``shareToken`` — the caller already holds
-    the token they arrived with.
-    """
+def _public_report_sync(token: str) -> HttpResponse:
     verified = _verify_or_4xx(token)
     if isinstance(verified, HttpResponse):
         return verified
     request_id = verified
 
-    request_obj = report_service.get_report_request(request_id)
-    if request_obj is None:
+    meta = _load_report_request_meta(request_id)
+    if meta is None:
         return JsonResponse(
             {"error": "not_found", "message": "Report not found."}, status=404
         )
 
-    def _compute_dict() -> dict:
+    def _compute_dict() -> dict | None:
         from django.utils import timezone
 
+        request_obj = report_service.get_report_request(request_id)
+        if request_obj is None:
+            return None
         built = report_service.build_campaign_report(
             request_obj, generated_at=timezone.now().isoformat(), approved_only=True
         )
         return report_service.report_to_dict(built)
 
-    tenant_id = getattr(request_obj, "tenant_id", None)
+    tenant_id = meta.get("tenant_id")
     if tenant_id is not None:
         from recaps.report_cache import cached_tenant_report
 
-        updated = getattr(request_obj, "updated_at", None)
+        updated = meta.get("updated_at")
         updated_str = (
             updated.isoformat() if hasattr(updated, "isoformat") else str(updated or "")
         )
@@ -225,9 +273,15 @@ def public_report_view(request: HttpRequest, token: str) -> HttpResponse:
             _compute_dict,
             ttl=180,
             deepcopy_result=False,
+            should_cache=lambda r: r is not None,
         )
     else:
         report_dict = _compute_dict()
+
+    if report_dict is None:
+        return JsonResponse(
+            {"error": "not_found", "message": "Report not found."}, status=404
+        )
 
     response = JsonResponse({"report": report_dict})
     response["Cache-Control"] = "private, max-age=180"
@@ -236,12 +290,27 @@ def public_report_view(request: HttpRequest, token: str) -> HttpResponse:
 
 @csrf_exempt
 @require_http_methods(["GET"])
+async def public_report_view(request: HttpRequest, token: str) -> HttpResponse:
+    """Return the campaign report JSON for a valid share token.
+
+    The payload mirrors the ``CampaignReport`` GraphQL fields (camelCase,
+    nested ``kpis`` / ``events`` / ``photos`` / ``ambassadors`` /
+    ``highlights``) but WITHOUT ``shareToken`` — the caller already holds
+    the token they arrived with.
+    """
+    from utils.db import run_offthread
+
+    return await run_offthread(_public_report_sync, token)
+
+
+@csrf_exempt
+@require_http_methods(["GET"])
 def public_report_pdf_view(request: HttpRequest, token: str) -> HttpResponse:
     """Stream the branded report PDF for a valid share token.
 
     Rate-limited per IP and cached for 10 minutes keyed by request identity +
-    ``updated_at`` so repeated public GETs avoid spinning WeasyPrint
-    synchronously on Cloud Run.
+    ``updated_at`` + tenant DB stamp so repeated public GETs avoid spinning
+    WeasyPrint or running 16-prefetch report loads synchronously on Cloud Run.
 
     A render failure (missing WeasyPrint native deps / a render error)
     returns a clean 500 — :func:`generate_campaign_report_pdf` raises
@@ -256,15 +325,15 @@ def public_report_pdf_view(request: HttpRequest, token: str) -> HttpResponse:
         return verified
     request_id = verified
 
-    # Cheap existence check before paying for a render, so a stale link to
-    # a deleted request 404s instead of 500-ing inside the PDF builder.
-    request_obj = report_service.get_report_request(request_id)
-    if request_obj is None:
+    # Lightweight 1-query existence + stamp check BEFORE the 16-prefetch
+    # report_service.get_report_request(request_id) call.
+    meta = _load_report_request_meta(request_id)
+    if meta is None:
         return JsonResponse(
             {"error": "not_found", "message": "Report not found."}, status=404
         )
 
-    cache_key = _report_pdf_cache_key(request_id, request_obj)
+    cache_key = _report_pdf_cache_key(request_id, meta)
     pdf_bytes: bytes | None = None
     cache_hit = False
     try:

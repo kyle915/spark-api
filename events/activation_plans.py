@@ -20,7 +20,7 @@ from typing import Any, List
 
 import strawberry
 from asgiref.sync import sync_to_async
-from django.db.models import Exists, OuterRef, Q
+from django.db.models import Case, Count, Exists, IntegerField, OuterRef, Q, Sum, When
 from django.utils import timezone as dj_tz
 from graphql import GraphQLError
 from strawberry import relay
@@ -28,6 +28,7 @@ from strawberry import relay
 from events import models
 from events.inputs import BaseTenantInput
 from events.staffing_board import _accessible_tenants
+from utils.db import run_offthread
 from utils.graphql.inputs import SparkGraphQLInput
 from utils.graphql.mixins import (
     SparkGraphQLMixin,
@@ -737,35 +738,37 @@ class ApprovePlanPendingRequestsInput(SparkGraphQLInput):
     activation_plan_id: strawberry.ID
 
 
-def _pipeline_for_plan(plan_id: int) -> ActivationPlanPipeline:
-    """Aggregate pipeline counts for live (non-deleted) requests on a plan.
+def _empty_pipeline() -> ActivationPlanPipeline:
+    return ActivationPlanPipeline(
+        planned=0,
+        approved=0,
+        staffed=0,
+        executed=0,
+        verified=0,
+    )
+
+
+def _pipelines_by_plan_ids(
+    plan_ids: list[int],
+) -> dict[int, ActivationPlanPipeline]:
+    """Aggregate pipeline counts for live (non-deleted) requests across plans in ONE SQL query.
 
     Unstaffed Product Seeding / Case Drop stops (drop-only) do not require BA
     staffing or field recaps: once approved they count as ready/staffed, and
     once marked delivered (status__slug='done') they count as executed &
     verified.
     """
+    if not plan_ids:
+        return {}
     from recaps import models as rm
     from recaps.filed import custom_filed_q, legacy_filed_q
 
-    qs = models.Request.objects.filter(
-        activation_plan_id=plan_id, deleted_at__isnull=True
-    )
     drop_only_q = (
         Q(request_type__name__icontains="seed")
         | Q(request_type__name__icontains="case drop")
         | Q(request_type__name__icontains="case_drop")
         | Q(request_type__name__icontains="drop")
     ) & (Q(ba_count__isnull=True) | Q(ba_count__lte=0))
-
-    planned = qs.count()
-    approved = qs.filter(
-        status__slug__in=["approved", "scheduled", "done"]
-    ).count()
-    staffed = qs.filter(
-        Q(status__slug__in=["scheduled", "done"])
-        | (drop_only_q & Q(status__slug="approved"))
-    ).count()
 
     filed_legacy = rm.Recap.objects.filter(
         legacy_filed_q(),
@@ -777,12 +780,6 @@ def _pipeline_for_plan(plan_id: int) -> ActivationPlanPipeline:
         event__request_id=OuterRef("pk"),
         archived_at__isnull=True,
     )
-    executed = (
-        qs.annotate(has_filed=Exists(filed_legacy) | Exists(filed_custom))
-        .filter(Q(has_filed=True) | (drop_only_q & Q(status__slug="done")))
-        .count()
-    )
-
     verified_legacy = rm.Recap.objects.filter(
         legacy_filed_q(),
         event__request_id=OuterRef("pk"),
@@ -795,21 +792,84 @@ def _pipeline_for_plan(plan_id: int) -> ActivationPlanPipeline:
         approved=True,
         archived_at__isnull=True,
     )
-    verified = (
-        qs.annotate(
-            has_verified=Exists(verified_legacy) | Exists(verified_custom)
+
+    rows = (
+        models.Request.objects.filter(
+            activation_plan_id__in=plan_ids, deleted_at__isnull=True
         )
-        .filter(Q(has_verified=True) | (drop_only_q & Q(status__slug="done")))
-        .count()
+        .annotate(
+            _has_filed=Exists(filed_legacy) | Exists(filed_custom),
+            _has_verified=Exists(verified_legacy) | Exists(verified_custom),
+        )
+        .values("activation_plan_id")
+        .annotate(
+            planned=Count("id"),
+            approved=Sum(
+                Case(
+                    When(
+                        status__slug__in=["approved", "scheduled", "done"],
+                        then=1,
+                    ),
+                    default=0,
+                    output_field=IntegerField(),
+                )
+            ),
+            staffed=Sum(
+                Case(
+                    When(
+                        Q(status__slug__in=["scheduled", "done"])
+                        | (drop_only_q & Q(status__slug="approved")),
+                        then=1,
+                    ),
+                    default=0,
+                    output_field=IntegerField(),
+                )
+            ),
+            executed=Sum(
+                Case(
+                    When(
+                        Q(_has_filed=True)
+                        | (drop_only_q & Q(status__slug="done")),
+                        then=1,
+                    ),
+                    default=0,
+                    output_field=IntegerField(),
+                )
+            ),
+            verified=Sum(
+                Case(
+                    When(
+                        Q(_has_verified=True)
+                        | (drop_only_q & Q(status__slug="done")),
+                        then=1,
+                    ),
+                    default=0,
+                    output_field=IntegerField(),
+                )
+            ),
+        )
     )
 
-    return ActivationPlanPipeline(
-        planned=planned,
-        approved=approved,
-        staffed=staffed,
-        executed=executed,
-        verified=verified,
-    )
+    out: dict[int, ActivationPlanPipeline] = {
+        int(pid): _empty_pipeline() for pid in plan_ids
+    }
+    for row in rows:
+        pid = row.get("activation_plan_id")
+        if pid is None:
+            continue
+        out[int(pid)] = ActivationPlanPipeline(
+            planned=int(row["planned"] or 0),
+            approved=int(row["approved"] or 0),
+            staffed=int(row["staffed"] or 0),
+            executed=int(row["executed"] or 0),
+            verified=int(row["verified"] or 0),
+        )
+    return out
+
+
+def _pipeline_for_plan(plan_id: int) -> ActivationPlanPipeline:
+    """Aggregate pipeline counts for live (non-deleted) requests on one plan."""
+    return _pipelines_by_plan_ids([plan_id]).get(plan_id, _empty_pipeline())
 
 
 def _request_recaps_for_reporting(req, *, approved_only: bool) -> tuple[list, list]:
@@ -835,7 +895,10 @@ def _request_recaps_for_reporting(req, *, approved_only: bool) -> tuple[list, li
 
 
 def _outcomes_by_plan_ids(
-    plan_ids: list[int], *, approved_only: bool
+    plan_ids: list[int],
+    *,
+    approved_only: bool,
+    include_internal_labor: bool = False,
 ) -> dict[int, ActivationPlanOutcomeSummary]:
     """Bulk-compute live outcomes + channel counts for a batch of plan IDs."""
     if not plan_ids:
@@ -845,13 +908,26 @@ def _outcomes_by_plan_ids(
         _accumulate_custom,
         _accumulate_legacy,
         _confirmed_metrics_for,
-        report_request_queryset,
     )
 
+    # Lean KPI-only prefetch: skip recap_files, custom_recap_files,
+    # consumer_feedback, and ambassador__user so 50+ plans never load
+    # thousands of photo/comment blobs.
     requests = list(
-        report_request_queryset()
-        .filter(activation_plan_id__in=plan_ids, deleted_at__isnull=True)
+        models.Request.objects.filter(
+            activation_plan_id__in=plan_ids, deleted_at__isnull=True
+        )
         .select_related("status", "request_type")
+        .prefetch_related(
+            "event_set",
+            "event_set__recaps",
+            "event_set__recaps__consumer_engagements",
+            "event_set__recaps__product_samples",
+            "event_set__custom_recap",
+            "event_set__custom_recap__custom_recap_product_sample",
+            "event_set__custom_recap__custom_field_value__custom_field",
+            "event_set__custom_recap__custom_recap_template",
+        )
     )
 
     confirmed_by_tenant: dict[int | None, dict] = {}
@@ -895,7 +971,10 @@ def _outcomes_by_plan_ids(
             b["spend"] += _parse_money_float(
                 getattr(r, "account_spend_amount", None)
             )
-            b["spend"] += _parse_money_float(getattr(r, "total_earnings", None))
+            if include_internal_labor:
+                b["spend"] += _parse_money_float(
+                    getattr(r, "total_earnings", None)
+                )
         for cr in custom:
             if not getattr(cr, "exclude_from_aggregates", False):
                 _accumulate_custom(cr, b["kpis"], confirmed)
@@ -936,15 +1015,23 @@ def _serialize_plan(
     plan: models.ActivationPlan,
     *,
     approved_only: bool = False,
+    include_internal_labor: bool = False,
     outcomes_override: ActivationPlanOutcomeSummary | None = None,
+    pipeline_override: ActivationPlanPipeline | None = None,
 ) -> ActivationPlanType:
-    pipe = _pipeline_for_plan(plan.id)
+    pipe = (
+        pipeline_override
+        if pipeline_override is not None
+        else _pipeline_for_plan(plan.id)
+    )
     outcomes = (
         outcomes_override
         if outcomes_override is not None
-        else _outcomes_by_plan_ids([plan.id], approved_only=approved_only).get(
-            plan.id, _empty_outcomes()
-        )
+        else _outcomes_by_plan_ids(
+            [plan.id],
+            approved_only=approved_only,
+            include_internal_labor=include_internal_labor,
+        ).get(plan.id, _empty_outcomes())
     )
     owner = getattr(plan, "owner", None)
     owner_name = None
@@ -994,7 +1081,10 @@ def _week_monday_iso(dt_val) -> str | None:
 
 
 def _build_plan_results(
-    plan: models.ActivationPlan, *, approved_only: bool
+    plan: models.ActivationPlan,
+    *,
+    approved_only: bool,
+    include_internal_labor: bool = False,
 ) -> ActivationPlanResultsType:
     """Aggregate complete plan-scoped campaign outcomes, channels, photos & quotes."""
     from recaps.report_service import (
@@ -1091,7 +1181,8 @@ def _build_plan_results(
             _accumulate_legacy(r, req_kpis)
             _accumulate_legacy(r, total_kpis)
             total_spend += _parse_money_float(getattr(r, "account_spend_amount", None))
-            total_spend += _parse_money_float(getattr(r, "total_earnings", None))
+            if include_internal_labor:
+                total_spend += _parse_money_float(getattr(r, "total_earnings", None))
             r_uuid = str(getattr(r, "uuid", "") or "") or None
             for f in _all(r, "recap_files"):
                 _add_photo(
@@ -1547,19 +1638,25 @@ class ActivationPlanQueries:
                     : max(1, min(first or 50, 200))
                 ]
             )
+            plan_ids = [p.id for p in rows]
+            pipelines_map = _pipelines_by_plan_ids(plan_ids)
             outcomes_map = _outcomes_by_plan_ids(
-                [p.id for p in rows], approved_only=not is_admin
+                plan_ids,
+                approved_only=not is_admin,
+                include_internal_labor=is_admin,
             )
             return [
                 _serialize_plan(
                     p,
                     approved_only=not is_admin,
+                    include_internal_labor=is_admin,
                     outcomes_override=outcomes_map.get(p.id, _empty_outcomes()),
+                    pipeline_override=pipelines_map.get(p.id, _empty_pipeline()),
                 )
                 for p in rows
             ]
 
-        return await sync_to_async(_list)()
+        return await run_offthread(_list)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def activation_plan(
@@ -1591,9 +1688,13 @@ class ActivationPlanQueries:
                 ).exists()
                 if not ok:
                     return None
-            return _serialize_plan(plan, approved_only=not is_admin)
+            return _serialize_plan(
+                plan,
+                approved_only=not is_admin,
+                include_internal_labor=is_admin,
+            )
 
-        return await sync_to_async(_get)()
+        return await run_offthread(_get)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def activation_plan_results(
@@ -1625,9 +1726,13 @@ class ActivationPlanQueries:
                 ).exists()
                 if not ok:
                     return None
-            return _build_plan_results(plan, approved_only=not is_admin)
+            return _build_plan_results(
+                plan,
+                approved_only=not is_admin,
+                include_internal_labor=is_admin,
+            )
 
-        return await sync_to_async(_get, thread_sensitive=True)()
+        return await run_offthread(_get)
 
     @strawberry.field(permission_classes=[IsClientOrSparkAdmin])
     async def program_pacing(
@@ -1793,7 +1898,7 @@ class ActivationPlanQueries:
                 end_date=eff_end.isoformat() if eff_end else None,
             )
 
-        return await sync_to_async(_compute, thread_sensitive=True)()
+        return await run_offthread(_compute)
 
 
 def _create_plan_stop_record(
@@ -2085,7 +2190,7 @@ class ActivationPlanMutations:
 
             plan = await sync_to_async(_create)()
             serialized = await sync_to_async(_serialize_plan)(
-                plan, approved_only=not is_admin
+                plan, approved_only=not is_admin, include_internal_labor=is_admin
             )
             return build_mutation_response(
                 ActivationPlanDetailResponse,
@@ -2188,7 +2293,7 @@ class ActivationPlanMutations:
 
             plan = await sync_to_async(_update)()
             serialized = await sync_to_async(_serialize_plan)(
-                plan, approved_only=not is_admin
+                plan, approved_only=not is_admin, include_internal_labor=is_admin
             )
             return build_mutation_response(
                 ActivationPlanDetailResponse,
@@ -2283,7 +2388,7 @@ class ActivationPlanMutations:
 
             plan, updated = await sync_to_async(_attach)()
             serialized = await sync_to_async(_serialize_plan)(
-                plan, approved_only=not is_admin
+                plan, approved_only=not is_admin, include_internal_labor=is_admin
             )
             return build_mutation_response(
                 AttachRequestsToPlanResponse,
@@ -2398,7 +2503,7 @@ class ActivationPlanMutations:
                 _create_stop, thread_sensitive=True
             )()
             serialized = await sync_to_async(_serialize_plan)(
-                plan, approved_only=not is_admin
+                plan, approved_only=not is_admin, include_internal_labor=is_admin
             )
             return build_mutation_response(
                 AddPlanActivationResponse,
@@ -2483,7 +2588,7 @@ class ActivationPlanMutations:
                 _create_batch, thread_sensitive=True
             )()
             serialized = await sync_to_async(_serialize_plan)(
-                plan, approved_only=not is_admin
+                plan, approved_only=not is_admin, include_internal_labor=is_admin
             )
             created_count = len(uuids)
             failed_count = len(errs)
@@ -2841,7 +2946,9 @@ class ActivationPlanMutations:
             )()
             serialized = (
                 await sync_to_async(_serialize_plan)(
-                    plan, approved_only=not is_admin
+                    plan,
+                    approved_only=not is_admin,
+                    include_internal_labor=is_admin,
                 )
                 if plan is not None
                 else None
@@ -2982,7 +3089,7 @@ class ActivationPlanMutations:
 
             plan, count = await sync_to_async(_approve_all, thread_sensitive=True)()
             serialized = await sync_to_async(_serialize_plan)(
-                plan, approved_only=not is_admin
+                plan, approved_only=not is_admin, include_internal_labor=is_admin
             )
             return build_mutation_response(
                 ApprovePlanPendingRequestsResponse,

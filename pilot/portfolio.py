@@ -14,13 +14,20 @@ from decimal import Decimal
 import logging
 from typing import Any
 
-from django.db.models import Count, Q, Sum
+from django.db.models import Case, Count, DecimalField, Q, Sum, When
+from django.db.models.functions import Abs
 from django.utils import timezone
 
 from brand_insights.models import DemoBudgetTarget
 from events.cancelled import active_event_q
 from events.models import Event
-from pilot.models import BrandCostLine, RetailerSalesImport, WorkspaceMembership
+from pilot.models import (
+    BrandCostLine,
+    CanonicalVisit,
+    ProviderSourceInclusionRule,
+    RetailerSalesImport,
+    WorkspaceMembership,
+)
 from pilot.permissions import is_ignite_staff_user
 from recaps.models import CustomRecap, Recap
 from recaps.report_cache import cached_tenant_report
@@ -178,15 +185,44 @@ def _bulk_spend_by_tenant(
         return {}
     qs = BrandCostLine.objects.filter(
         tenant_id__in=tenant_ids,
+        canonical_visit__status=CanonicalVisit.STATUS_COMPLETED,
+        canonical_visit__exclude_from_aggregates=False,
         canonical_visit__visit_date__gte=eff_start,
         canonical_visit__visit_date__lte=eff_end,
         amount__isnull=False,
     )
     if not hasattr(qs, "values"):
         return {}
+
+    disabled_qs = ProviderSourceInclusionRule.objects.filter(
+        tenant_id__in=tenant_ids,
+        include_in_combined_reporting=False,
+    )
+    if hasattr(disabled_qs, "values_list"):
+        disabled_pairs = [
+            (int(tid), int(pid))
+            for tid, pid in disabled_qs.values_list("tenant_id", "provider_id")
+            if tid is not None and pid is not None
+        ]
+        if disabled_pairs:
+            excluded_q = Q()
+            for tid, pid in disabled_pairs:
+                excluded_q |= Q(
+                    tenant_id=tid,
+                    canonical_visit__primary_provider_id=pid,
+                )
+            qs = qs.filter(
+                Q(canonical_visit__primary_provider_id__isnull=True) | ~excluded_q
+            )
+
+    signed_amount = Case(
+        When(category=BrandCostLine.CAT_CREDIT, then=-Abs("amount")),
+        default=Abs("amount"),
+        output_field=DecimalField(max_digits=12, decimal_places=2),
+    )
     return {
         int(row["tenant_id"]): Decimal(row["total"] or 0)
-        for row in qs.values("tenant_id").annotate(total=Sum("amount"))
+        for row in qs.values("tenant_id").annotate(total=Sum(signed_amount))
         if row.get("tenant_id") is not None
     }
 

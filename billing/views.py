@@ -253,10 +253,7 @@ def _invoice_payload(invoice: models.Invoice) -> dict[str, Any]:
     }
 
 
-@csrf_exempt
-@require_http_methods(["GET"])
-def public_invoice_view(request: HttpRequest, token: str) -> HttpResponse:
-    """Return the invoice JSON for a valid share token."""
+def _public_invoice_sync(token: str) -> HttpResponse:
     verified = _verify_or_4xx(token)
     if isinstance(verified, HttpResponse):
         return verified
@@ -268,6 +265,15 @@ def public_invoice_view(request: HttpRequest, token: str) -> HttpResponse:
     invoice: models.Invoice = loaded
 
     return JsonResponse({"invoice": _invoice_payload(invoice)})
+
+
+@csrf_exempt
+@require_http_methods(["GET"])
+async def public_invoice_view(request: HttpRequest, token: str) -> HttpResponse:
+    """Return the invoice JSON for a valid share token."""
+    from utils.db import run_offthread
+
+    return await run_offthread(_public_invoice_sync, token)
 
 
 @csrf_exempt

@@ -295,6 +295,7 @@ def tenant_recap_field_totals(
     one_per_booth_day: bool | None = None,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> list[dict]:
     """``one_per_booth_day=None`` follows the brand's own setting
     (``Tenant.count_one_recap_per_booth_day``)."""
@@ -350,6 +351,10 @@ def tenant_recap_field_totals(
     )
     if ch_q is not None:
         qs = qs.filter(ch_q)
+    if distributor_ids:
+        from events.distributor_scope import recap_distributor_q
+
+        qs = qs.filter(recap_distributor_q(distributor_ids, prefix="custom_recap__event__"))
     base = qs.order_by("custom_recap_id", "id")
     if not one_per_booth_day:
         rows = base.values_list(

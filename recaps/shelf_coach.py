@@ -21,6 +21,8 @@ from recaps.shelf_check import (
     UNCLEAR,
     YES,
     interpret_shelf,
+    interpret_shelf_telemetry,
+    save_shelf_telemetry,
 )
 
 logger = logging.getLogger(__name__)
@@ -393,6 +395,8 @@ def coach_shelf_photo(
             if resolved_mode == MODE_SETUP
             else interpret_shelf(parsed)
         )
+        if resolved_mode == MODE_SHELF and answer.get("status") == "read":
+            answer["telemetry"] = interpret_shelf_telemetry(parsed)
     except AiUnavailable:
         return _unavailable()
     except Exception as exc:  # noqa: BLE001
@@ -431,12 +435,15 @@ def coach_shelf_photo(
     }
 
 
-def persist_shelf_reading(custom_recap_file, answer: dict) -> bool:
+def persist_shelf_reading(
+    custom_recap_file, answer: dict, *, parsed: dict | None = None
+) -> bool:
     """Upsert a ``ShelfReading`` for a filed photo. Returns True when saved.
 
     Only persists ``read`` / ``unreadable``. Never writes ``failed`` (leave
     for cron retry without burning attempts). Never overwrites a staff
-    correction.
+    correction. Also saves extended shelf telemetry (shelf level, adjacent
+    competitors, promo tag) when present on ``read`` results.
     """
     from recaps.models import ShelfReading, ShelfReadingCorrection
 
@@ -464,6 +471,22 @@ def persist_shelf_reading(custom_recap_file, answer: dict) -> bool:
         custom_recap_file=custom_recap_file,
         defaults={"status": status, "attempts": attempts, **fields},
     )
+    if status == ShelfReading.STATUS_READ:
+        telemetry = answer.get("telemetry")
+        if not isinstance(telemetry, dict):
+            if isinstance(parsed, dict):
+                telemetry = interpret_shelf_telemetry(parsed)
+            elif any(
+                k in answer
+                for k in ("shelfLevel", "adjacentCompetitors", "promoTagVisible")
+            ):
+                telemetry = interpret_shelf_telemetry({"isShelfPhoto": True, **answer})
+        if isinstance(telemetry, dict):
+            recap = getattr(custom_recap_file, "custom_recap", None)
+            tenant_id = getattr(recap, "tenant_id", None)
+            file_id = getattr(custom_recap_file, "id", None)
+            if file_id:
+                save_shelf_telemetry(tenant_id, int(file_id), telemetry)
     return True
 
 

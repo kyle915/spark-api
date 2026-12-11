@@ -113,7 +113,7 @@ def _scope_explain_qs(
     return qs
 
 
-def recap_facts(
+def _compute_recap_facts(
     tenant_id: int,
     start: date | None,
     end: date | None,
@@ -122,17 +122,6 @@ def recap_facts(
     chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
 ) -> list[dict]:
-    """One dict per recap: ``kind``, ``id``, ``event_id``, ``day``, ``store``
-    (the retailer name the store chart uses, may be blank), ``place`` (the
-    folded street address, blank when there is none), ``state``, ``city``,
-    ``consumers`` (None when the recap recorded none), and ``base`` /
-    ``units`` (None when the recap is not in the conversion rate).
-
-    When ``store`` is blank, ``title_place`` is the place a walk-in event
-    title names (blank when none) and ``title_place_kind`` is ``"venue"``
-    for an event activation, ``"named"`` for a store typed at check-in, the
-    same rule the by-store chart uses
-    (:func:`recaps.consumer_breakdown.place_from_walkin_title`)."""
     from events.map_points import is_lookup_worthy, normalise_address
     from events.market import parse_address_geo
     from events.retailer_aliases import accepted_alias_map
@@ -204,13 +193,18 @@ def recap_facts(
         if held is not None:
             held["consumers"] = int(row["consumers"] or 0)
 
+    conv_kw: dict = {
+        "detail": True,
+        "states": states,
+        "chains": chains,
+    }
+    if distributor_ids:
+        conv_kw["distributor_ids"] = distributor_ids
     conversion = conversion_window_totals(
         tenant_id,
         start,
         end,
-        detail=True,
-        states=states,
-        chains=chains,
+        **conv_kw,
     )
     for row in conversion.get("recaps", []):
         if not row.get("counted"):
@@ -220,6 +214,55 @@ def recap_facts(
             held["base"] = int(row["base"] or 0)
             held["units"] = int(row["units"] or 0)
     return list(rows.values())
+
+
+def recap_facts(
+    tenant_id: int,
+    start: date | None,
+    end: date | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+) -> list[dict]:
+    """One dict per recap: ``kind``, ``id``, ``event_id``, ``day``, ``store``
+    (the retailer name the store chart uses, may be blank), ``place`` (the
+    folded street address, blank when there is none), ``state``, ``city``,
+    ``consumers`` (None when the recap recorded none), and ``base`` /
+    ``units`` (None when the recap is not in the conversion rate).
+
+    When ``store`` is blank, ``title_place`` is the place a walk-in event
+    title names (blank when none) and ``title_place_kind`` is ``"venue"``
+    for an event activation, ``"named"`` for a store typed at check-in, the
+    same rule the by-store chart uses
+    (:func:`recaps.consumer_breakdown.place_from_walkin_title`)."""
+    from recaps.report_cache import cached_tenant_report
+    from utils.graphql.territory import normalize_chains, normalize_states
+
+    norm_states = sorted(normalize_states(states))
+    norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+    norm_dist = sorted({int(d) for d in distributor_ids}) if distributor_ids else []
+    cached = cached_tenant_report(
+        "recap_facts",
+        int(tenant_id),
+        {
+            "start": start.isoformat() if start else "",
+            "end": end.isoformat() if end else "",
+            "states": norm_states,
+            "chains": norm_chains,
+            "dist": norm_dist,
+        },
+        lambda: _compute_recap_facts(
+            tenant_id,
+            start,
+            end,
+            states=states,
+            chains=chains,
+            distributor_ids=distributor_ids,
+        ),
+        deepcopy_result=False,
+    )
+    return [dict(r) for r in cached]
 
 
 def pending_review(

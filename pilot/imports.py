@@ -13,9 +13,10 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from django.db import IntegrityError, transaction
-from django.db.models import Q
+from django.db.models import Exists, F, OuterRef, Q, Sum
 from django.utils import timezone
 
 from brand_insights.facts import store_identity
@@ -46,6 +47,7 @@ from pilot.models import (
 from pilot.permissions import ResolvedWorkspaceAccess, log_workspace_audit
 from recaps.models import CustomRecap
 from tenants.models import Tenant
+from utils.tz import apply_dst_aware_offset, iana_for_us_state
 
 IMPORT_PRESETS: dict[str, dict[str, str]] = {
     "agency_fieldpulse": {
@@ -398,6 +400,7 @@ def resolve_canonical_store(
     city: str,
     state_code: str,
     aliases: dict[str, str],
+    preloaded_retailers: list | None = None,
 ) -> tuple[dict[str, Any] | None, str | None, str | None, list[dict]]:
     """Resolve store fields onto a canonical store identity and optional
     events.Retailer row. Flags uncertain matches rather than guessing.
@@ -428,9 +431,13 @@ def resolve_canonical_store(
     )
 
     # Check existing Retailer rows in workspace for exact or ambiguous matches.
-    tenant_retailers = list(
-        Retailer.objects.select_related("location", "location__state").filter(
-            tenant=tenant
+    tenant_retailers = (
+        preloaded_retailers
+        if preloaded_retailers is not None
+        else list(
+            Retailer.objects.select_related("location", "location__state").filter(
+                tenant=tenant
+            )
         )
     )
     matched_retailer: Retailer | None = None
@@ -654,15 +661,20 @@ def find_matching_canonical_visit(
     return None, existing_sub
 
 
-def recompute_canonical_visit_metrics(visit: CanonicalVisit) -> CanonicalVisit:
+def recompute_canonical_visit_metrics(
+    visit: CanonicalVisit,
+    *,
+    excluded_provider_ids: set[int] | None = None,
+) -> CanonicalVisit:
     """Recompute CanonicalVisit rollup counts from active, included
     VisitSubmissionSources while honoring provider inclusion rules and
     historical aggregate exclusions."""
-    excluded_provider_ids = set(
-        ProviderSourceInclusionRule.objects.filter(
-            tenant=visit.tenant, include_in_combined_reporting=False
-        ).values_list("provider_id", flat=True)
-    )
+    if excluded_provider_ids is None:
+        excluded_provider_ids = set(
+            ProviderSourceInclusionRule.objects.filter(
+                tenant=visit.tenant, include_in_combined_reporting=False
+            ).values_list("provider_id", flat=True)
+        )
     subs = list(
         VisitSubmissionSource.objects.filter(canonical_visit=visit).exclude(
             recap_status=VisitSubmissionSource.RECAP_EXCLUDED
@@ -747,14 +759,76 @@ def recompute_canonical_visit_metrics(visit: CanonicalVisit) -> CanonicalVisit:
     return visit
 
 
+def _venue_local_visit_date(ev: Any, recap: CustomRecap, state_str: str) -> date:
+    """Resolve the event's calendar date in venue-local time."""
+    start_dt = getattr(ev, "start_time", None)
+    if start_dt is not None:
+        req = getattr(ev, "request", None)
+        tz_row = getattr(ev, "timezone", None) or (
+            getattr(req, "timezone", None) if req is not None else None
+        )
+        if tz_row is not None:
+            local_dt = apply_dst_aware_offset(start_dt, tz_row)
+            if local_dt is not None:
+                return local_dt.date()
+        elif state_str and start_dt.tzinfo is not None:
+            iana = iana_for_us_state(state_str)
+            if iana:
+                return start_dt.astimezone(ZoneInfo(iana)).date()
+        return (
+            timezone.localtime(start_dt).date()
+            if timezone.is_aware(start_dt)
+            else start_dt.date()
+        )
+    ev_date = getattr(ev, "date", None)
+    if ev_date is not None:
+        return ev_date.date() if isinstance(ev_date, datetime) else ev_date
+    return recap.created_at.date()
+
+
 def sync_existing_events_to_canonical_visits(tenant: Tenant) -> int:
     """Ensure legacy approved CustomRecaps on `tenant` are represented in
     `CanonicalVisit` so legacy managed workspaces and hybrid workspaces share
     one unified visit table without double-counting."""
+    # 1. Fast query syncing exclude_from_aggregates drift on existing visits.
+    drifted_rows = list(
+        CanonicalVisit.objects.filter(
+            tenant=tenant,
+            event__custom_recap__tenant=tenant,
+            event__custom_recap__approved=True,
+            event__custom_recap__archived_at__isnull=True,
+        )
+        .exclude(
+            exclude_from_aggregates=F(
+                "event__custom_recap__exclude_from_aggregates"
+            )
+        )
+        .values_list("id", "event__custom_recap__exclude_from_aggregates")
+    )
+    if drifted_rows:
+        now_ts = timezone.now()
+        to_exclude = {int(vid) for vid, flag in drifted_rows if bool(flag)}
+        to_include = {
+            int(vid)
+            for vid, flag in drifted_rows
+            if not bool(flag) and int(vid) not in to_exclude
+        }
+        if to_exclude:
+            CanonicalVisit.objects.filter(id__in=to_exclude).update(
+                exclude_from_aggregates=True, updated_at=now_ts
+            )
+        if to_include:
+            CanonicalVisit.objects.filter(id__in=to_include).update(
+                exclude_from_aggregates=False, updated_at=now_ts
+            )
+
+    # 2. Query ONLY unsynced approved CustomRecaps.
     recaps = list(
         CustomRecap.objects.select_related(
             "event",
             "event__request",
+            "event__timezone",
+            "event__request__timezone",
             "event__retailer",
             "event__event_type",
             "event__location",
@@ -762,18 +836,75 @@ def sync_existing_events_to_canonical_visits(tenant: Tenant) -> int:
             "retailer",
             "location",
             "state",
-        ).filter(
+        )
+        .filter(
             tenant=tenant,
             approved=True,
             archived_at__isnull=True,
+            event__isnull=False,
+        )
+        .filter(
+            ~Exists(
+                CanonicalVisit.objects.filter(
+                    tenant=tenant, event_id=OuterRef("event_id")
+                )
+            )
         )
     )
+    if not recaps:
+        return 0
+
+    # 3. Batch-extract custom-template KPIs for unsynced CustomRecaps.
+    from recaps.models import CustomFieldValue, CustomRecapProductSample
+    from recaps.tenant_overview import kpi_field_map_for_templates
+    from recaps.types import (
+        _consumers_sampled_from_fields,
+        _samples_given_from_fields,
+        _sold_units_from_fields,
+    )
+
+    recap_ids = [r.id for r in recaps]
+    template_ids = {
+        int(r.custom_recap_template_id)
+        for r in recaps
+        if getattr(r, "custom_recap_template_id", None) is not None
+    }
+    tagged_by_fid = kpi_field_map_for_templates(tenant.id, template_ids)
+
+    pairs_by_recap: dict[int, list[tuple[str | None, str | None]]] = {}
+    if tagged_by_fid:
+        for recap_id, field_id, value in (
+            CustomFieldValue.objects.filter(
+                custom_recap_id__in=recap_ids,
+                custom_field_id__in=list(tagged_by_fid),
+            )
+            .values_list("custom_recap_id", "custom_field_id", "value")
+            .iterator()
+        ):
+            pairs_by_recap.setdefault(int(recap_id), []).append(
+                (tagged_by_fid.get(int(field_id)), value)
+            )
+
+    structured_samples_by_recap: dict[int, int] = {
+        int(row["custom_recap_id"]): int(row["qty"] or 0)
+        for row in (
+            CustomRecapProductSample.objects.filter(
+                custom_recap_id__in=recap_ids
+            )
+            .values("custom_recap_id")
+            .annotate(qty=Sum("quantity"))
+        )
+        if row.get("custom_recap_id") is not None
+    }
+
     synced = 0
+    seen_event_ids: set[int] = set()
     for recap in recaps:
         ev = recap.event
-        if ev is None:
+        if ev is None or ev.id in seen_event_ids:
             continue
-        visit = CanonicalVisit.objects.filter(tenant=tenant, event=ev).first()
+        seen_event_ids.add(ev.id)
+
         ret_obj = recap.retailer or ev.retailer
         retailer_name = ret_obj.name if ret_obj else (recap.typed_store_name or "")
         loc_obj = recap.location or ev.location
@@ -786,60 +917,76 @@ def sync_existing_events_to_canonical_visits(tenant: Tenant) -> int:
             city_str,
             state_str,
         )
-        visit_date = (
-            timezone.localtime(ev.start_time).date()
-            if ev.start_time
-            else recap.created_at.date()
+        visit_date = _venue_local_visit_date(ev, recap, state_str)
+
+        pairs = pairs_by_recap.get(recap.id, [])
+        eng_fallback = (
+            int(recap.total_engagements)
+            if recap.total_engagements is not None
+            and int(recap.total_engagements) > 0
+            else None
         )
-        if visit is None:
-            visit = CanonicalVisit.objects.create(
-                tenant=tenant,
-                event=ev,
-                request=ev.request,
-                retailer=ret_obj,
-                event_type=ev.event_type,
-                store_key=s_key,
-                store_label=s_label,
-                chain_key=c_key,
-                chain_label=c_label,
-                address=recap.typed_store_address or ev.address or "",
-                city=city_str,
-                state_code=state_str,
-                market=city_str or state_str or "",
-                visit_date=visit_date,
-                start_time=ev.start_time,
-                end_time=ev.end_time,
-                shift_key=f"event:{ev.id}",
-                status=CanonicalVisit.STATUS_COMPLETED,
-                completed_at=recap.approved_at or recap.submitted_at or ev.end_time,
-                exclude_from_aggregates=bool(recap.exclude_from_aggregates),
-                consumers_sampled=recap.total_engagements,
-                total_engagements=recap.total_engagements,
-            )
-            VisitSubmissionSource.objects.get_or_create(
-                tenant=tenant,
-                canonical_visit=visit,
-                custom_recap=recap,
-                defaults={
-                    "source_kind": VisitSubmissionSource.KIND_PORTAL_RECAP,
-                    "recap_status": VisitSubmissionSource.RECAP_APPROVED,
-                    "exclude_from_aggregates": bool(
-                        recap.exclude_from_aggregates
-                    ),
-                    "consumers_sampled": recap.total_engagements,
-                },
-            )
-            synced += 1
+        cs = _consumers_sampled_from_fields(pairs) if pairs else None
+        sg = _samples_given_from_fields(pairs) if pairs else None
+        sold = _sold_units_from_fields(pairs) if pairs else None
+        struct_samples = structured_samples_by_recap.get(recap.id, 0)
+
+        consumers_sampled = int(cs) if cs is not None else eng_fallback
+        if sg is not None:
+            samples_distributed: int | None = int(sg)
+        elif struct_samples > 0:
+            samples_distributed = int(struct_samples)
+        elif consumers_sampled is not None:
+            samples_distributed = consumers_sampled
         else:
-            if visit.exclude_from_aggregates != bool(
-                recap.exclude_from_aggregates
-            ):
-                visit.exclude_from_aggregates = bool(
+            samples_distributed = None
+        rep_observed_units = int(sold) if sold is not None else None
+        total_engagements = (
+            eng_fallback if eng_fallback is not None else consumers_sampled
+        )
+
+        visit = CanonicalVisit.objects.create(
+            tenant=tenant,
+            event=ev,
+            request=ev.request,
+            retailer=ret_obj,
+            event_type=ev.event_type,
+            store_key=s_key,
+            store_label=s_label,
+            chain_key=c_key,
+            chain_label=c_label,
+            address=recap.typed_store_address or ev.address or "",
+            city=city_str,
+            state_code=state_str,
+            market=city_str or state_str or "",
+            visit_date=visit_date,
+            start_time=ev.start_time,
+            end_time=ev.end_time,
+            shift_key=f"event:{ev.id}",
+            status=CanonicalVisit.STATUS_COMPLETED,
+            completed_at=recap.approved_at or recap.submitted_at or ev.end_time,
+            exclude_from_aggregates=bool(recap.exclude_from_aggregates),
+            samples_distributed=samples_distributed,
+            consumers_sampled=consumers_sampled,
+            rep_observed_units=rep_observed_units,
+            total_engagements=total_engagements,
+        )
+        VisitSubmissionSource.objects.get_or_create(
+            tenant=tenant,
+            canonical_visit=visit,
+            custom_recap=recap,
+            defaults={
+                "source_kind": VisitSubmissionSource.KIND_PORTAL_RECAP,
+                "recap_status": VisitSubmissionSource.RECAP_APPROVED,
+                "exclude_from_aggregates": bool(
                     recap.exclude_from_aggregates
-                )
-                visit.save(
-                    update_fields=["exclude_from_aggregates", "updated_at"]
-                )
+                ),
+                "samples_distributed": samples_distributed,
+                "consumers_sampled": consumers_sampled,
+                "rep_observed_units": rep_observed_units,
+            },
+        )
+        synced += 1
     return synced
 
 
@@ -947,6 +1094,7 @@ def _analyze_import_rows(
     column_map: dict[str, str] | None = None,
     preset_key: str | None = None,
     confirm_column_map: bool = False,
+    preloaded_retailers: list | None = None,
 ) -> dict[str, Any]:
     headers, raw_rows = _parse_csv_rows(csv_text)
     if not headers:
@@ -986,6 +1134,15 @@ def _analyze_import_rows(
         et.name.strip().lower(): et
         for et in EventType.objects.filter(tenant=tenant)
     }
+    tenant_retailers = (
+        preloaded_retailers
+        if preloaded_retailers is not None
+        else list(
+            Retailer.objects.select_related("location", "location__state").filter(
+                tenant=tenant
+            )
+        )
+    )
 
     analyzed_rows: list[dict[str, Any]] = []
     # Track in-batch canonical keys so two rows in the same file for the same
@@ -1141,6 +1298,7 @@ def _analyze_import_rows(
             city=_cell("city"),
             state_code=_cell("state_code"),
             aliases=aliases,
+            preloaded_retailers=tenant_retailers,
         )
         if store_err_code == "missing_store":
             analyzed_rows.append(
@@ -1432,6 +1590,8 @@ def _apply_normalized_row_to_db(
     raw_row: dict[str, Any],
     normalized: dict[str, Any],
     is_historical: bool,
+    provider_excluded: bool | None = None,
+    excluded_provider_ids: set[int] | None = None,
 ) -> tuple[str, CanonicalVisit, VisitSubmissionSource, str]:
     store_info = normalized["store"]
     visit_date = date.fromisoformat(normalized["visit_date"])
@@ -1453,10 +1613,16 @@ def _apply_normalized_row_to_db(
         shift_key=shift_key,
     )
 
-    rule = ProviderSourceInclusionRule.objects.filter(
-        tenant=tenant, provider=provider
-    ).first()
-    provider_excluded = bool(rule and not rule.include_in_combined_reporting)
+    if provider_excluded is None:
+        if excluded_provider_ids is not None:
+            provider_excluded = provider.id in excluded_provider_ids
+        else:
+            rule = ProviderSourceInclusionRule.objects.filter(
+                tenant=tenant, provider=provider
+            ).first()
+            provider_excluded = bool(
+                rule and not rule.include_in_combined_reporting
+            )
 
     old_visit = (
         existing_sub.canonical_visit if existing_sub is not None else None
@@ -1509,7 +1675,9 @@ def _apply_normalized_row_to_db(
             existing_sub.row_fingerprint == fp
             and existing_sub.canonical_visit_id == visit.id
         ):
-            recompute_canonical_visit_metrics(visit)
+            recompute_canonical_visit_metrics(
+                visit, excluded_provider_ids=excluded_provider_ids
+            )
             return (
                 ProviderImportRow.STATUS_UNCHANGED,
                 visit,
@@ -1630,7 +1798,9 @@ def _apply_normalized_row_to_db(
             source_reference=product_ref,
         ).delete()
 
-    recompute_canonical_visit_metrics(visit)
+    recompute_canonical_visit_metrics(
+        visit, excluded_provider_ids=excluded_provider_ids
+    )
     recompute_visit_cost_summary(visit)
     if FinanceException.objects.filter(
         tenant=tenant, canonical_visit=visit
@@ -1642,7 +1812,9 @@ def _apply_normalized_row_to_db(
             canonical_visit=old_visit
         ).exclude(recap_status=VisitSubmissionSource.RECAP_EXCLUDED)
         if remaining_subs.exists():
-            recompute_canonical_visit_metrics(old_visit)
+            recompute_canonical_visit_metrics(
+                old_visit, excluded_provider_ids=excluded_provider_ids
+            )
         else:
             old_visit.samples_distributed = None
             old_visit.consumers_sampled = None
@@ -1736,6 +1908,11 @@ def commit_provider_import(
         effective_map = mapping_obj.column_map
         effective_preset = effective_preset or mapping_obj.preset_key
 
+    preloaded_retailers = list(
+        Retailer.objects.select_related("location", "location__state").filter(
+            tenant=access.tenant
+        )
+    )
     analysis = _analyze_import_rows(
         tenant=access.tenant,
         provider=provider,
@@ -1743,6 +1920,7 @@ def commit_provider_import(
         column_map=effective_map,
         preset_key=effective_preset,
         confirm_column_map=confirm_column_map,
+        preloaded_retailers=preloaded_retailers,
     )
 
     if save_mapping_name:
@@ -1766,13 +1944,19 @@ def commit_provider_import(
     else:
         idem = f"sha:{file_hash}:{timezone.now().strftime('%Y%m%d%H%M%S%f')}"
 
-    ProviderSourceInclusionRule.objects.get_or_create(
+    inclusion_rule, _ = ProviderSourceInclusionRule.objects.get_or_create(
         tenant=access.tenant,
         provider=provider,
         defaults={
             "include_in_combined_reporting": True,
             "updated_by": access.user,
         },
+    )
+    provider_excluded = not inclusion_rule.include_in_combined_reporting
+    excluded_provider_ids = set(
+        ProviderSourceInclusionRule.objects.filter(
+            tenant=access.tenant, include_in_combined_reporting=False
+        ).values_list("provider_id", flat=True)
     )
 
     try:
@@ -1833,6 +2017,8 @@ def commit_provider_import(
             raw_row=row_data["raw_row"],
             normalized=row_data["normalized_row"],
             is_historical=is_historical,
+            provider_excluded=provider_excluded,
+            excluded_provider_ids=excluded_provider_ids,
         )
         ProviderImportRow.objects.create(
             job=job,

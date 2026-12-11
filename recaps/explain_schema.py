@@ -386,23 +386,34 @@ class DashboardExplainQueries:
             return None
         if not staff and not clients_may_see():
             return None
+        req = getattr(info.context, "request", None)
+        user = getattr(req, "user", None)
 
         def _build():
+            from events.distributor_scope import user_distributor_ids
             from recaps import explain_text
             from recaps.sample_next import compute_sample_next, draft_sample_next
             from utils.graphql.territory import normalize_chains, normalize_states
 
             norm_states = sorted(normalize_states(states))
             norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+            dids = (
+                None
+                if staff
+                else (user_distributor_ids(user, target) if user is not None else None)
+            )
+            sample_kw: dict = {
+                "states": norm_states or None,
+                "chains": norm_chains or None,
+            }
+            if dids:
+                sample_kw["distributor_ids"] = dids
             items = compute_sample_next(
                 target,
                 _today(),
-                states=norm_states or None,
-                chains=norm_chains or None,
+                **sample_kw,
             )
-            scope_key = "all"
-            if norm_states or norm_chains:
-                scope_key = f"s:{','.join(norm_states)}|c:{','.join(norm_chains)}"[:120]
+            scope_key = _scoped_window_key("all", norm_states, norm_chains, dids)
             written = {
                 w.key: w.text
                 for w in explain_text.write(

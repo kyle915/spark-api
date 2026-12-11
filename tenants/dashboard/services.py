@@ -450,7 +450,9 @@ class DashboardQueriesService(SparkGraphQLMixin):
         # Distributor filter (supports single distributor_id and multiple distributor_ids)
         distributor_ids = self._resolve_distributor_filter_ids(filters)
         if distributor_ids:
-            queryset = queryset.filter(request__distributor_id__in=distributor_ids)
+            from events.distributor_scope import event_distributor_q
+
+            queryset = queryset.filter(event_distributor_q(distributor_ids))
 
         # State filter — events can hit `state_id` directly or via the
         # request → location → state chain. Accept either single id or
@@ -737,9 +739,9 @@ class DashboardQueriesService(SparkGraphQLMixin):
         # Distributor filter (supports single distributor_id and multiple distributor_ids)
         distributor_ids = self._resolve_distributor_filter_ids(filters)
         if distributor_ids:
-            queryset = queryset.filter(
-                event__request__distributor_id__in=distributor_ids
-            )
+            from events.distributor_scope import recap_distributor_q
+
+            queryset = queryset.filter(recap_distributor_q(distributor_ids))
 
         return queryset
 

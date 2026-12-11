@@ -1066,9 +1066,11 @@ def _compute_scorecard_sync(
     product_ids: list[int] | None,
     limit: int,
     skip_ai_themes: bool = False,
+    distributor_ids: list[int] | None = None,
 ) -> TenantSkuScorecard:
     api_key = "" if skip_ai_themes else (getattr(settings, "OPENAI_API_KEY", "") or "")
-    cache_params = {
+    norm_dist = sorted({int(d) for d in distributor_ids}) if distributor_ids else []
+    cache_params: dict = {
         "tenant_name": tenant_name,
         "start": start_d.isoformat() if start_d else None,
         "end": end_d.isoformat() if end_d else None,
@@ -1078,6 +1080,8 @@ def _compute_scorecard_sync(
         "limit": int(limit),
         "ai": bool(api_key),
     }
+    if norm_dist:
+        cache_params["dist"] = norm_dist
     cache_state = {"ai_failed": False}
     return cached_tenant_report(
         "tenant_sku_scorecard_v2",
@@ -1094,6 +1098,7 @@ def _compute_scorecard_sync(
             limit=limit,
             cache_state=cache_state,
             skip_ai_themes=skip_ai_themes,
+            distributor_ids=norm_dist or None,
         ),
         deepcopy_result=False,
         ttl=lambda _: (
@@ -1116,6 +1121,7 @@ def _compute_scorecard_uncached(
     limit: int,
     cache_state: dict[str, bool],
     skip_ai_themes: bool = False,
+    distributor_ids: list[int] | None = None,
 ) -> TenantSkuScorecard:
     all_products = list(
         Product.objects.filter(tenant_id=tenant_id)
@@ -1188,6 +1194,13 @@ def _compute_scorecard_uncached(
         custom_qs = custom_qs.filter(ch_custom_q)
     if ch_legacy_q is not None:
         legacy_qs = legacy_qs.filter(ch_legacy_q)
+    dist_q = None
+    if distributor_ids:
+        from events.distributor_scope import recap_distributor_q
+
+        dist_q = recap_distributor_q(distributor_ids)
+        custom_qs = custom_qs.filter(dist_q)
+        legacy_qs = legacy_qs.filter(dist_q)
 
     recaps: dict[str, dict] = {}
     custom_ids: list[int] = []
@@ -2140,6 +2153,9 @@ def _compute_scorecard_uncached(
                 prev_c_qs = prev_c_qs.filter(ch_custom_q)
             if ch_legacy_q is not None:
                 prev_l_qs = prev_l_qs.filter(ch_legacy_q)
+            if dist_q is not None:
+                prev_c_qs = prev_c_qs.filter(dist_q)
+                prev_l_qs = prev_l_qs.filter(dist_q)
 
             prev_c_rows = list(
                 prev_c_qs.values_list("id", "event_id", "total_engagements", "custom_recap_template_id")
@@ -2547,17 +2563,26 @@ class SkuScorecardQueries:
                     raise GraphQLError("Invalid product ID.") from exc
 
         eff_limit = DEFAULT_LIMIT if limit is None else max(1, min(int(limit), MAX_LIMIT))
+        req = getattr(info.context, "request", None)
+        user = getattr(req, "user", None)
+
+        def _build() -> TenantSkuScorecard:
+            from events.distributor_scope import user_distributor_ids
+
+            dids = user_distributor_ids(user, tenant.id) if user is not None else None
+            extra_kw = {"distributor_ids": dids} if dids else {}
+            return _compute_scorecard_sync(
+                tenant_id=tenant.id,
+                tenant_name=tenant.name or "",
+                start_d=start_d,
+                end_d=end_d,
+                states=states,
+                chains=chains,
+                product_ids=parsed_product_ids,
+                limit=eff_limit,
+                **extra_kw,
+            )
 
         from utils.db import run_offthread
 
-        return await run_offthread(
-            _compute_scorecard_sync,
-            tenant_id=tenant.id,
-            tenant_name=tenant.name or "",
-            start_d=start_d,
-            end_d=end_d,
-            states=states,
-            chains=chains,
-            product_ids=parsed_product_ids,
-            limit=eff_limit,
-        )
+        return await run_offthread(_build)

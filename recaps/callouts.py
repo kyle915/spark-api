@@ -166,6 +166,7 @@ def _quiet_state_callouts(
     states: list[str] | None = None,
     chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
+    active_rows: list[dict] | None = None,
 ) -> list[dict]:
     quiet_from = anchor - timedelta(weeks=QUIET_WEEKS) + timedelta(days=1)
     active_from = quiet_from - timedelta(weeks=ACTIVE_WEEKS)
@@ -174,7 +175,11 @@ def _quiet_state_callouts(
         for k, v in (("states", states), ("chains", chains), ("distributor_ids", distributor_ids))
         if v
     }
-    rows = recap_facts(tenant_id, active_from, anchor, **scope_kw)
+    rows = (
+        active_rows
+        if active_rows is not None
+        else recap_facts(tenant_id, active_from, anchor, **scope_kw)
+    )
     recent = [r for r in rows if r["day"] >= quiet_from]
     # Filed in the quiet window and not yet approved, per state.
     waiting: dict[str, int] = {}
@@ -336,18 +341,28 @@ def _week_drop_callouts(
     states: list[str] | None = None,
     chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
+    active_rows: list[dict] | None = None,
 ) -> list[dict]:
     # The last full Monday-to-Sunday week, and the one before it.
     # The week in progress is never judged: its recaps are still coming in.
     last_monday = week_start(anchor) - timedelta(days=7)
     earlier_monday = last_monday - timedelta(days=7)
     last_sunday = last_monday + timedelta(days=6)
-    scope_kw = {
-        k: v
-        for k, v in (("states", states), ("chains", chains), ("distributor_ids", distributor_ids))
-        if v
-    }
-    rows = recap_facts(tenant_id, earlier_monday, last_sunday, **scope_kw)
+    if active_rows is not None:
+        rows = [
+            r for r in active_rows if earlier_monday <= r["day"] <= last_sunday
+        ]
+    else:
+        scope_kw = {
+            k: v
+            for k, v in (
+                ("states", states),
+                ("chains", chains),
+                ("distributor_ids", distributor_ids),
+            )
+            if v
+        }
+        rows = recap_facts(tenant_id, earlier_monday, last_sunday, **scope_kw)
 
     def week(monday: date) -> tuple[int, int]:
         mine = [
@@ -432,6 +447,9 @@ def compute_callouts(
         for k, v in (("states", states), ("chains", chains), ("distributor_ids", distributor_ids))
         if v
     }
+    quiet_from = anchor - timedelta(weeks=QUIET_WEEKS) + timedelta(days=1)
+    active_from = quiet_from - timedelta(weeks=ACTIVE_WEEKS)
+    active_rows = recap_facts(tenant_id, active_from, anchor, **scope_kw)
     found += _store_callouts(
         recap_facts(tenant_id, start, end, **scope_kw),
         start,
@@ -444,6 +462,7 @@ def compute_callouts(
         states=states,
         chains=chains,
         distributor_ids=distributor_ids,
+        active_rows=active_rows,
     )
     found += _product_callouts(
         tenant_id,
@@ -459,6 +478,7 @@ def compute_callouts(
         states=states,
         chains=chains,
         distributor_ids=distributor_ids,
+        active_rows=active_rows,
     )
     found.sort(key=lambda c: (-c["severity"], c["key"]))
     return found[:MAX_CALLOUTS]

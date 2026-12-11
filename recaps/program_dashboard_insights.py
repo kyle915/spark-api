@@ -24,10 +24,10 @@ import logging
 from statistics import median
 from typing import Any
 
-from asgiref.sync import sync_to_async
 import strawberry
 
 from recaps.report_cache import REPORT_CACHE_TTL_SECONDS, cached_tenant_report
+from utils.db import run_offthread
 from utils.graphql.permissions import StrictIsAuthenticated
 
 logger = logging.getLogger(__name__)
@@ -1033,6 +1033,8 @@ def compute_program_dashboard_insights(
     *,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+    hide_spend: bool = False,
 ) -> dict[str, Any]:
     """Compute all 4 Program Dashboard Insights panels for a tenant & filter window."""
     from events.retailer_aliases import accepted_alias_map
@@ -1066,7 +1068,10 @@ def compute_program_dashboard_insights(
     chains_low = [c.casefold() for c in clean_chains]
 
     aliases = accepted_alias_map(tenant_id)
-    facts = recap_facts(tenant_id, start, end)
+    if distributor_ids:
+        facts = recap_facts(tenant_id, start, end, distributor_ids=distributor_ids)
+    else:
+        facts = recap_facts(tenant_id, start, end)
 
     filtered: list[tuple[dict[str, Any], str]] = []
     for fact in facts:
@@ -1394,9 +1399,11 @@ def compute_program_dashboard_insights(
             )
 
     # Brand demo spend (client-visible canonical visits; never BA payroll).
+    # Suppressed for distributor-scoped and outside field-agency users.
     brand_spend_total = 0.0
     has_brand_spend = False
-    if tot_visits > 0:
+    suppress_spend = bool(hide_spend or distributor_ids)
+    if not suppress_spend and tot_visits > 0:
         cv_qs = CanonicalVisit.objects.filter(
             tenant_id=tenant_id,
             exclude_from_aggregates=False,
@@ -1452,6 +1459,7 @@ def compute_program_dashboard_insights(
         rb["ft_den"] += ft_d
 
     # SKU scorecard (fast cached path, zero LLM calls).
+    sc_extra = {"distributor_ids": distributor_ids} if distributor_ids else {}
     scorecard = _compute_scorecard_sync(
         tenant_id=tenant_id,
         tenant_name=tenant_name,
@@ -1462,6 +1470,7 @@ def compute_program_dashboard_insights(
         product_ids=None,
         limit=MAX_QUADRANT_SKUS,
         skip_ai_themes=True,
+        **sc_extra,
     )
     sku_rows = [
         {
@@ -1559,15 +1568,28 @@ def compute_program_dashboard_insights(
 
     vision_telemetry_data: dict[str, Any] | None = None
     try:
+        import inspect
         from photo_library.vision_insights import build_vision_telemetry
 
-        vision_telemetry_data = build_vision_telemetry(
-            tenant_id,
-            start,
-            end,
-            states=clean_states or None,
-            chains=clean_chains or None,
-        )
+        if distributor_ids:
+            sig = inspect.signature(build_vision_telemetry)
+            if "distributor_ids" in sig.parameters:
+                vision_telemetry_data = build_vision_telemetry(
+                    tenant_id,
+                    start,
+                    end,
+                    states=clean_states or None,
+                    chains=clean_chains or None,
+                    distributor_ids=distributor_ids,
+                )
+        else:
+            vision_telemetry_data = build_vision_telemetry(
+                tenant_id,
+                start,
+                end,
+                states=clean_states or None,
+                chains=clean_chains or None,
+            )
     except Exception:  # noqa: BLE001 — fail-open so insights never crash on empty/untagged tenants
         logger.debug("vision telemetry build skipped tenant=%s", tenant_id, exc_info=True)
         vision_telemetry_data = None
@@ -2092,7 +2114,7 @@ class ProgramDashboardInsightsQueries:
         store action matrix, and repeat-visit before/after shelf progress."""
         from recaps.explain_schema import _scope
 
-        target, _staff = await _scope(info, tenant_id)
+        target, staff = await _scope(info, tenant_id)
         if target is None:
             return None
         start_d, end_d = _iso_date(start_date), _iso_date(end_date)
@@ -2102,14 +2124,42 @@ class ProgramDashboardInsightsQueries:
         clean_chains = sorted(
             {c.strip().casefold() for c in (chains or []) if c and c.strip()}
         )
+        req = getattr(info.context, "request", None)
+        user = getattr(req, "user", None)
 
         def _build() -> ProgramDashboardInsightsResult:
-            cache_params = {
+            from events.distributor_scope import user_distributor_ids
+            from recaps.data_portability import is_provider_agency_only_user
+
+            dids = (
+                None
+                if staff
+                else (user_distributor_ids(user, target) if user is not None else None)
+            )
+            hide_spend = bool(dids) or (
+                False
+                if staff
+                else (
+                    is_provider_agency_only_user(user, target)
+                    if user is not None
+                    else False
+                )
+            )
+            cache_params: dict[str, Any] = {
                 "start": start_d.isoformat() if start_d else None,
                 "end": end_d.isoformat() if end_d else None,
                 "states": clean_states,
                 "chains": clean_chains,
             }
+            if dids:
+                cache_params["dist"] = sorted({int(d) for d in dids})
+            if hide_spend:
+                cache_params["hide_spend"] = True
+            extra_kw: dict[str, Any] = {}
+            if dids:
+                extra_kw["distributor_ids"] = dids
+            if hide_spend:
+                extra_kw["hide_spend"] = True
             data = cached_tenant_report(
                 "tenant_program_dashboard_insights",
                 target,
@@ -2120,6 +2170,7 @@ class ProgramDashboardInsightsQueries:
                     end_d,
                     states=states,
                     chains=chains,
+                    **extra_kw,
                 ),
                 deepcopy_result=False,
                 ttl=REPORT_CACHE_TTL_SECONDS,
@@ -2127,7 +2178,7 @@ class ProgramDashboardInsightsQueries:
             return _hydrate_result(data)
 
         try:
-            return await sync_to_async(_build, thread_sensitive=True)()
+            return await run_offthread(_build)
         except Exception:  # noqa: BLE001
             logger.exception(
                 "tenantProgramDashboardInsights failed tenant=%s", target

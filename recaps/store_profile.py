@@ -35,7 +35,7 @@ import logging
 from datetime import date
 
 import strawberry
-from asgiref.sync import sync_to_async
+from utils.db import run_offthread
 from django.db.models import Sum
 from django.db.models.functions import Coalesce
 
@@ -1354,10 +1354,9 @@ class StoreProfileQueries:
         if target is None:
             return None
         try:
-            return await sync_to_async(
-                lambda: build_store_profile(target, store_key, staff=staff),
-                thread_sensitive=True,
-            )()
+            return await run_offthread(
+                lambda: build_store_profile(target, store_key, staff=staff)
+            )
         except Exception as exc:  # noqa: BLE001
             logger.exception("storeProfile failed tenant=%s: %s", target, exc)
             return None
@@ -1373,10 +1372,9 @@ class StoreProfileQueries:
         if target is None:
             return None
         try:
-            return await sync_to_async(
-                lambda: recap_store_key(target, str(recap_id), staff=staff),
-                thread_sensitive=True,
-            )()
+            return await run_offthread(
+                lambda: recap_store_key(target, str(recap_id), staff=staff)
+            )
         except Exception as exc:  # noqa: BLE001
             logger.exception("recapStoreKey failed tenant=%s: %s", target, exc)
             return None
@@ -1394,9 +1392,7 @@ class StoreProfileQueries:
         if target is None:
             return []
         try:
-            rows = await sync_to_async(
-                lambda: named_store_links(target), thread_sensitive=True
-            )()
+            rows = await run_offthread(lambda: named_store_links(target))
         except Exception as exc:  # noqa: BLE001
             logger.exception("tenantStoreLinks failed tenant=%s: %s", target, exc)
             return []

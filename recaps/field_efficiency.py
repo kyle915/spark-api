@@ -376,6 +376,7 @@ def tenant_field_efficiency(
     *,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict:
     from django.conf import settings
     from recaps.report_cache import cached_tenant_report
@@ -383,6 +384,7 @@ def tenant_field_efficiency(
 
     norm_states = sorted(normalize_states(states))
     norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+    norm_dist = sorted({int(d) for d in (distributor_ids or [])})
     cache_params: dict = {
         "start": start.isoformat() if start else None,
         "end": end.isoformat() if end else None,
@@ -392,12 +394,19 @@ def tenant_field_efficiency(
         cache_params["states"] = norm_states
     if norm_chains:
         cache_params["chains"] = norm_chains
+    if norm_dist:
+        cache_params["dist"] = norm_dist
     return cached_tenant_report(
         "tenant_field_efficiency",
         tenant_id,
         cache_params,
         lambda: _compute_tenant_field_efficiency(
-            tenant_id, start, end, states=norm_states, chains=norm_chains
+            tenant_id,
+            start,
+            end,
+            states=norm_states,
+            chains=norm_chains,
+            distributor_ids=norm_dist or None,
         ),
     )
 
@@ -409,6 +418,7 @@ def _compute_tenant_field_efficiency(
     *,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict:
     from events.pnl import event_pnl_rows
     from recaps.catalog_hygiene import clean_store_display_name
@@ -443,6 +453,12 @@ def _compute_tenant_field_efficiency(
         recaps_qs = recaps_qs.filter(ch_q_custom)
     if ch_q_legacy is not None:
         legacy_qs = legacy_qs.filter(ch_q_legacy)
+    if distributor_ids:
+        from events.distributor_scope import recap_distributor_q
+
+        dq = recap_distributor_q(distributor_ids)
+        recaps_qs = recaps_qs.filter(dq)
+        legacy_qs = legacy_qs.filter(dq)
     recaps = list(
         recaps_qs.select_related(
             "retailer",

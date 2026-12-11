@@ -78,7 +78,7 @@ from utils.ai_text import (
     generate_structured_answer,
     generate_summary,
 )
-from utils.db import fresh_db_connection
+from utils.db import fresh_db_connection, run_offthread
 from utils.graphql.inputs import SparkGraphQLInput
 from utils.graphql.mixins import SparkGraphQLMixin, resolve_id_to_int
 from utils.graphql.permissions import (
@@ -96,6 +96,24 @@ async def _run_report_offthread(fn):
     if connection.vendor == "sqlite" or connection.in_atomic_block:
         return await sync_to_async(fn, thread_sensitive=True)()
     return await sync_to_async(fresh_db_connection(fn), thread_sensitive=False)()
+
+
+def _caller_distributor_ids(
+    info: strawberry.Info,
+    tenant_id: int,
+    *,
+    is_admin: bool = False,
+) -> list[int] | None:
+    """Resolve assigned Distributor PKs for a non-admin caller, else None."""
+    if is_admin or info is None:
+        return None
+    req = getattr(info.context, "request", None)
+    user = getattr(req, "user", None) if req is not None else None
+    if user is None:
+        return None
+    from events.distributor_scope import user_distributor_ids
+
+    return user_distributor_ids(user, tenant_id)
 
 # System prompt for the executive-summary generator. Pins the persona +
 # the hard constraint that the model must only use the numbers we hand it
@@ -963,9 +981,11 @@ def _build_conversion_kpis(
     *,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> TenantConversionKpis:
+    dist_kw = {"distributor_ids": distributor_ids} if distributor_ids else {}
     data = tenant_conversion_kpis(
-        tenant_id, start=start, end=end, states=states, chains=chains
+        tenant_id, start=start, end=end, states=states, chains=chains, **dist_kw
     )
     return TenantConversionKpis(
         sold=int(data["sold"]),
@@ -1031,9 +1051,11 @@ def _build_sku_pulse(
     *,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> TenantSkuPulse:
+    dist_kw = {"distributor_ids": distributor_ids} if distributor_ids else {}
     data = tenant_sku_pulse(
-        tenant_id, start=start, end=end, states=states, chains=chains
+        tenant_id, start=start, end=end, states=states, chains=chains, **dist_kw
     )
     return TenantSkuPulse(
         mode=str(data.get("mode") or "none"),
@@ -1102,10 +1124,15 @@ def _build_client_today_completion(
     )
 
 
-def _build_tenant_kpis(tenant_id: int, year: int | None = None) -> TenantKpis:
+def _build_tenant_kpis(
+    tenant_id: int,
+    year: int | None = None,
+    *,
+    distributor_ids: list[int] | None = None,
+) -> TenantKpis:
     """Assemble the structured :class:`TenantKpis` for one tenant.
 
-    Synchronous Django ORM (the resolver wraps it in ``sync_to_async``).
+    Synchronous Django ORM (the resolver wraps it in ``run_offthread``).
     Pulls the headline counts, the nine summable KPIs, and the monthly
     trend from the shared helpers in :mod:`recaps.tenant_overview` so the
     figures match the plaintext overview exactly.
@@ -1117,22 +1144,27 @@ def _build_tenant_kpis(tenant_id: int, year: int | None = None) -> TenantKpis:
     """
     from recaps.report_cache import cached_tenant_report
 
+    norm_dist = sorted({int(d) for d in distributor_ids}) if distributor_ids else []
+    dist_kw = {"distributor_ids": norm_dist} if norm_dist else {}
+
     def _compute() -> TenantKpis:
-        event_count, recap_count = tenant_event_recap_counts(tenant_id, year)
+        event_count, recap_count = tenant_event_recap_counts(
+            tenant_id, year, **dist_kw
+        )
         from tenants.models import Tenant
 
-        totals = tenant_kpi_totals(tenant_id, year)
+        totals = tenant_kpi_totals(tenant_id, year, **dist_kw)
         program = tenant_trend_program(tenant_id)
         sales = program == Tenant.TREND_SERIES_SALES
         series, note = _trend_series_for(program)
-        trend = tenant_monthly_trend(tenant_id, year, sales=sales)
+        trend = tenant_monthly_trend(tenant_id, year, sales=sales, **dist_kw)
         metrics = None
         if sales:
             if tenant_tracks_dry_demos(tenant_id):
                 note = f"{note} {_SALES_DRY_DEMO_NOTE}"
             window = None if year is None else _year_bounds(year)
             metrics = sales_program_metrics(
-                tenant_id, *window_to_inclusive_dates(window)
+                tenant_id, *window_to_inclusive_dates(window), **dist_kw
             )
         return TenantKpis(
             events=event_count,
@@ -1162,10 +1194,13 @@ def _build_tenant_kpis(tenant_id: int, year: int | None = None) -> TenantKpis:
             program=_program_metrics_from_dict(metrics),
         )
 
+    cache_params: dict = {"year": year}
+    if norm_dist:
+        cache_params["dist"] = norm_dist
     return cached_tenant_report(
         "tenantKpis",
         int(tenant_id),
-        {"year": year},
+        cache_params,
         _compute,
         deepcopy_result=False,
     )
@@ -1304,6 +1339,7 @@ def _build_market_performance(
     end: date | None = None,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> list[MarketPerformance]:
     """Map the per-state dicts to :class:`MarketPerformance` GraphQL rows."""
     from recaps.report_cache import cached_tenant_report
@@ -1311,16 +1347,21 @@ def _build_market_performance(
 
     norm_states = sorted(normalize_states(states))
     norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+    norm_dist = sorted({int(d) for d in distributor_ids}) if distributor_ids else []
+    cache_params: dict = {
+        "year": year,
+        "start": start.isoformat() if start else None,
+        "end": end.isoformat() if end else None,
+        "states": norm_states,
+        "chains": norm_chains,
+    }
+    if norm_dist:
+        cache_params["dist"] = norm_dist
+    dist_kw = {"distributor_ids": norm_dist} if norm_dist else {}
     rows = cached_tenant_report(
         "tenant_market_performance",
         tenant_id,
-        {
-            "year": year,
-            "start": start.isoformat() if start else None,
-            "end": end.isoformat() if end else None,
-            "states": norm_states,
-            "chains": norm_chains,
-        },
+        cache_params,
         lambda: tenant_market_performance(
             tenant_id,
             year,
@@ -1328,6 +1369,7 @@ def _build_market_performance(
             end=end,
             states=norm_states or None,
             chains=norm_chains or None,
+            **dist_kw,
         ),
     )
     return [
@@ -2566,7 +2608,7 @@ class CampaignReportQueries:
             )
 
         try:
-            data = await sync_to_async(_build, thread_sensitive=True)()
+            data = await run_offthread(_build)
         except Exception:
             logger.exception(
                 "campaign_report_ai_summary load failed request_id=%s", identifier
@@ -2657,7 +2699,7 @@ class CampaignReportQueries:
             )
 
         try:
-            data = await sync_to_async(_build, thread_sensitive=True)()
+            data = await run_offthread(_build)
         except Exception:
             logger.exception(
                 "campaign_report_ai_answer load failed request_id=%s", identifier
@@ -2765,7 +2807,7 @@ class CampaignReportQueries:
             )
 
         try:
-            kind, payload = await sync_to_async(_build, thread_sensitive=True)()
+            kind, payload = await run_offthread(_build)
         except Exception:
             logger.exception(
                 "tenant_ai_answer load failed tenant=%s", target_tenant_id
@@ -2981,10 +3023,15 @@ class CampaignReportQueries:
 
             if not Tenant.objects.filter(id=target_tenant_id).exists():
                 return None
+            dids = _caller_distributor_ids(info, target_tenant_id)
+            if dids:
+                return _build_tenant_kpis(
+                    target_tenant_id, year, distributor_ids=dids
+                )
             return _build_tenant_kpis(target_tenant_id, year)
 
         try:
-            data = await sync_to_async(_build, thread_sensitive=True)()
+            data = await run_offthread(_build)
         except Exception:
             logger.exception(
                 "tenant_kpis failed tenant=%s year=%s", target_tenant_id, year
@@ -3134,12 +3181,19 @@ class CampaignReportQueries:
 
             if not Tenant.objects.filter(id=target_tenant_id).exists():
                 return None
+            dids = _caller_distributor_ids(info, target_tenant_id)
+            dist_kw = {"distributor_ids": dids} if dids else {}
             return _build_conversion_kpis(
-                target_tenant_id, start_d, end_d, states=states, chains=chains
+                target_tenant_id,
+                start_d,
+                end_d,
+                states=states,
+                chains=chains,
+                **dist_kw,
             )
 
         try:
-            data = await sync_to_async(_build, thread_sensitive=True)()
+            data = await run_offthread(_build)
         except Exception:
             logger.exception(
                 "tenant_conversion_kpis failed tenant=%s", target_tenant_id
@@ -3181,12 +3235,19 @@ class CampaignReportQueries:
 
             if not Tenant.objects.filter(id=target_tenant_id).exists():
                 return None
+            dids = _caller_distributor_ids(info, target_tenant_id)
+            dist_kw = {"distributor_ids": dids} if dids else {}
             return _build_sku_pulse(
-                target_tenant_id, start_d, end_d, states=states, chains=chains
+                target_tenant_id,
+                start_d,
+                end_d,
+                states=states,
+                chains=chains,
+                **dist_kw,
             )
 
         try:
-            data = await sync_to_async(_build, thread_sensitive=True)()
+            data = await run_offthread(_build)
         except Exception:
             logger.exception("tenant_sku_pulse failed tenant=%s", target_tenant_id)
             return empty
@@ -3393,6 +3454,8 @@ class CampaignReportQueries:
 
             if not Tenant.objects.filter(id=target_tenant_id).exists():
                 return None
+            dids = _caller_distributor_ids(info, target_tenant_id)
+            dist_kw = {"distributor_ids": dids} if dids else {}
             return _build_market_performance(
                 target_tenant_id,
                 year,
@@ -3400,10 +3463,11 @@ class CampaignReportQueries:
                 end=end_d,
                 states=states,
                 chains=chains,
+                **dist_kw,
             )
 
         try:
-            data = await sync_to_async(_build, thread_sensitive=True)()
+            data = await run_offthread(_build)
         except Exception:
             logger.exception(
                 "tenant_market_performance failed tenant=%s", target_tenant_id
@@ -3873,10 +3937,27 @@ class CampaignReportQueries:
         def _build():
             # Guard the tenant's existence so an admin passing an unknown id
             # degrades to null rather than summarizing over no tenant.
+            from recaps.tenant_sentiment import gather_consumer_feedback
             from tenants.models import Tenant, TenantSentimentSnapshot
 
             if not Tenant.objects.filter(id=target_tenant_id).exists():
                 return None
+
+            dids = _caller_distributor_ids(info, target_tenant_id)
+            if dids:
+                payload, generated_at = get_or_refresh_tenant_sentiment(
+                    target_tenant_id, year=year, distributor_ids=dids
+                )
+                if payload is None:
+                    return None
+                sample_size = len(
+                    gather_consumer_feedback(
+                        target_tenant_id, year=year, distributor_ids=dids
+                    )
+                )
+                return _build_tenant_sentiment_type(
+                    payload, sample_size, generated_at
+                )
 
             # Ensure a fresh (or last-good) snapshot exists, then read the
             # persisted row so we carry the authoritative sample_size. The
@@ -3900,7 +3981,7 @@ class CampaignReportQueries:
             )
 
         try:
-            return await sync_to_async(_build, thread_sensitive=True)()
+            return await run_offthread(_build)
         except Exception:
             logger.exception(
                 "tenant_sentiment failed tenant=%s year=%s", target_tenant_id, year
@@ -4933,26 +5014,33 @@ class ReportSubscriptionQueries:
 
             norm_states = sorted(normalize_states(states))
             norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+            dids = _caller_distributor_ids(info, target_tenant_id)
+            norm_dist = sorted({int(d) for d in dids}) if dids else []
+            cache_params: dict = {
+                "start": start_d.isoformat() if start_d else None,
+                "end": end_d.isoformat() if end_d else None,
+                "states": norm_states,
+                "chains": norm_chains,
+            }
+            if norm_dist:
+                cache_params["dist"] = norm_dist
+            dist_kw = {"distributor_ids": norm_dist} if norm_dist else {}
             return cached_tenant_report(
                 "tenant_recap_field_totals",
                 target_tenant_id,
-                {
-                    "start": start_d.isoformat() if start_d else None,
-                    "end": end_d.isoformat() if end_d else None,
-                    "states": norm_states,
-                    "chains": norm_chains,
-                },
+                cache_params,
                 lambda: tenant_recap_field_totals(
                     target_tenant_id,
                     start_d,
                     end_d,
                     states=norm_states or None,
                     chains=norm_chains or None,
+                    **dist_kw,
                 ),
             )
 
         try:
-            sections = await sync_to_async(_build, thread_sensitive=True)()
+            sections = await run_offthread(_build)
         except Exception as exc:  # noqa: BLE001
             logger.exception(
                 "tenantRecapFieldTotals failed tenant=%s: %s", target_tenant_id, exc
@@ -4991,12 +5079,14 @@ class ReportSubscriptionQueries:
         def _build():
             from recaps.field_efficiency import tenant_field_efficiency
 
+            dids = _caller_distributor_ids(info, target)
+            dist_kw = {"distributor_ids": dids} if dids else {}
             return tenant_field_efficiency(
-                target, start_d, end_d, states=states, chains=chains
+                target, start_d, end_d, states=states, chains=chains, **dist_kw
             )
 
         try:
-            data = await sync_to_async(_build, thread_sensitive=True)()
+            data = await run_offthread(_build)
         except Exception as exc:  # noqa: BLE001
             logger.exception("tenantFieldEfficiency failed tenant=%s: %s", target, exc)
             return None
@@ -5045,12 +5135,14 @@ class ReportSubscriptionQueries:
         def _build():
             from recaps.consumer_breakdown import tenant_consumer_breakdown
 
+            dids = _caller_distributor_ids(info, target)
+            dist_kw = {"distributor_ids": dids} if dids else {}
             return tenant_consumer_breakdown(
-                target, start_d, end_d, states=states, chains=chains
+                target, start_d, end_d, states=states, chains=chains, **dist_kw
             )
 
         try:
-            data = await sync_to_async(_build, thread_sensitive=True)()
+            data = await run_offthread(_build)
         except Exception as exc:  # noqa: BLE001
             logger.exception("tenantConsumerBreakdown failed tenant=%s: %s", target, exc)
             return None
@@ -5098,14 +5190,15 @@ class ReportSubscriptionQueries:
             return empty
         if target is None:
             return empty
-        paperwork = bool(include_paperwork) and _is_admin_access(
-            role_slug, is_staff, is_super, email
-        )
+        is_admin = _is_admin_access(role_slug, is_staff, is_super, email)
+        paperwork = bool(include_paperwork) and is_admin
         start_d, end_d = _iso_date(start_date), _iso_date(end_date)
 
         def _build():
             from recaps.photo_gallery import tenant_photo_gallery
 
+            dids = _caller_distributor_ids(info, target, is_admin=is_admin)
+            dist_kw = {"distributor_ids": dids} if dids else {}
             return tenant_photo_gallery(
                 target,
                 start=start_d,
@@ -5119,10 +5212,11 @@ class ReportSubscriptionQueries:
                 offset=offset,
                 states=states,
                 chains=chains,
+                **dist_kw,
             )
 
         try:
-            data = await sync_to_async(_build, thread_sensitive=True)()
+            data = await run_offthread(_build)
         except Exception as exc:  # noqa: BLE001
             logger.exception("tenantPhotoGallery failed tenant=%s: %s", target, exc)
             return empty
@@ -5902,9 +5996,7 @@ class ScheduledReportMutations:
             return tenant.name or "this brand"
 
         try:
-            tenant_name = await sync_to_async(
-                _generate_and_send, thread_sensitive=True
-            )()
+            tenant_name = await run_offthread(_generate_and_send)
         except Exception as exc:  # noqa: BLE001 — includes ClientMonthlyReportError
             logger.exception(
                 "sendTestClientReport failed for tenant=%s period=%s-%s: %s",

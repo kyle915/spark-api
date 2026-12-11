@@ -453,6 +453,8 @@ def build_cohort_matrix(
     states: list[str] | None = None,
     chains: list[str] | None = None,
     preloaded_facts: list[dict[str, Any]] | None = None,
+    distributor_ids: list[int] | None = None,
+    hide_spend: bool = False,
 ) -> dict[str, Any]:
     """Build Retailer Banner or Market cohort matrix from existing tables."""
     from recaps.report_cache import cached_tenant_report
@@ -461,6 +463,8 @@ def build_cohort_matrix(
     gb = "market" if (group_by or "").strip().lower() == "market" else "retailer"
     norm_states = sorted(normalize_states(states))
     norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+    norm_dist = sorted({int(d) for d in distributor_ids}) if distributor_ids else []
+    eff_hide_spend = bool(hide_spend or norm_dist)
     cache_params: dict[str, Any] = {
         "gb": gb,
         "start": start.isoformat() if start else None,
@@ -470,6 +474,10 @@ def build_cohort_matrix(
         cache_params["states"] = norm_states
     if norm_chains:
         cache_params["chains"] = norm_chains
+    if norm_dist:
+        cache_params["dist"] = norm_dist
+    if eff_hide_spend:
+        cache_params["hide_spend"] = True
 
     return cached_tenant_report(
         "tenant_cohort_matrix",
@@ -483,6 +491,8 @@ def build_cohort_matrix(
             states=norm_states,
             chains=norm_chains,
             preloaded_facts=preloaded_facts,
+            distributor_ids=norm_dist or None,
+            hide_spend=eff_hide_spend,
         ),
         deepcopy_result=False,
     )
@@ -497,6 +507,8 @@ def _build_cohort_matrix_uncached(
     states: list[str],
     chains: list[str],
     preloaded_facts: list[dict[str, Any]] | None = None,
+    distributor_ids: list[int] | None = None,
+    hide_spend: bool = False,
 ) -> dict[str, Any]:
     from events.retailer_aliases import accepted_alias_map
     from pilot.models import CanonicalVisit, RetailerSalesRow
@@ -518,11 +530,12 @@ def _build_cohort_matrix_uncached(
     target_msrp = float(msrp_dec) if msrp_dec is not None and msrp_dec > 0 else None
 
     aliases = accepted_alias_map(tenant_id)
-    facts = (
-        preloaded_facts
-        if preloaded_facts is not None
-        else recap_facts(tenant_id, start, end)
-    )
+    if preloaded_facts is not None:
+        facts = preloaded_facts
+    elif distributor_ids:
+        facts = recap_facts(tenant_id, start, end, distributor_ids=distributor_ids)
+    else:
+        facts = recap_facts(tenant_id, start, end)
     states_set = {s.upper() for s in states}
     chains_low = [c.casefold() for c in chains]
 
@@ -654,8 +667,10 @@ def _build_cohort_matrix_uncached(
                 buckets[ckey]["pos_units"] += float(reg_u or 0)
                 buckets[ckey]["pos_baseline"] += base_f
 
-    # Client-visible brand demo spend from CanonicalVisit (same spend shown on /buyer-report)
-    if store_key_cohort or event_ids:
+    # Client-visible brand demo spend from CanonicalVisit (same spend shown on /buyer-report).
+    # Suppressed for distributor-scoped and outside field-agency users.
+    suppress_spend = bool(hide_spend or distributor_ids)
+    if not suppress_spend and (store_key_cohort or event_ids):
         cv_qs = CanonicalVisit.objects.filter(
             tenant_id=tenant_id,
             exclude_from_aggregates=False,
@@ -723,7 +738,15 @@ def _build_cohort_matrix_uncached(
             if b["pos_baseline"] > 0
             else None
         )
-        spend = _round2(b["demo_spend"]) if b["has_spend"] and b["demo_spend"] > 0 else None
+        spend = (
+            None
+            if suppress_spend
+            else (
+                _round2(b["demo_spend"])
+                if b["has_spend"] and b["demo_spend"] > 0
+                else None
+            )
+        )
         cpu = (
             _round2(spend / b["units"])
             if spend is not None and b["units"] > 0
@@ -776,12 +799,14 @@ def build_repeat_visit_curve(
     states: list[str] | None = None,
     chains: list[str] | None = None,
     preloaded_all_facts: list[dict[str, Any]] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict[str, Any]:
     from recaps.report_cache import cached_tenant_report
     from utils.graphql.territory import normalize_chains, normalize_states
 
     norm_states = sorted(normalize_states(states))
     norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+    norm_dist = sorted({int(d) for d in distributor_ids}) if distributor_ids else []
     cache_params: dict[str, Any] = {
         "start": start.isoformat() if start else None,
         "end": end.isoformat() if end else None,
@@ -790,6 +815,8 @@ def build_repeat_visit_curve(
         cache_params["states"] = norm_states
     if norm_chains:
         cache_params["chains"] = norm_chains
+    if norm_dist:
+        cache_params["dist"] = norm_dist
 
     return cached_tenant_report(
         "tenant_repeat_visit_curve",
@@ -802,6 +829,7 @@ def build_repeat_visit_curve(
             states=norm_states,
             chains=norm_chains,
             preloaded_all_facts=preloaded_all_facts,
+            distributor_ids=norm_dist or None,
         ),
         deepcopy_result=False,
     )
@@ -815,6 +843,7 @@ def _build_repeat_visit_curve_uncached(
     states: list[str],
     chains: list[str],
     preloaded_all_facts: list[dict[str, Any]] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict[str, Any]:
     from events.retailer_aliases import accepted_alias_map
     from recaps.explain_facts import recap_facts
@@ -827,11 +856,12 @@ def _build_repeat_visit_curve_uncached(
     )
 
     # Load full lifetime approved history so Visit #1/#2/#3/#4+ is true ordinal at each door.
-    all_facts = (
-        preloaded_all_facts
-        if preloaded_all_facts is not None
-        else recap_facts(tenant_id, None, None)
-    )
+    if preloaded_all_facts is not None:
+        all_facts = preloaded_all_facts
+    elif distributor_ids:
+        all_facts = recap_facts(tenant_id, None, None, distributor_ids=distributor_ids)
+    else:
+        all_facts = recap_facts(tenant_id, None, None)
     if not all_facts:
         return {
             "start_date": start.isoformat() if start else None,
@@ -978,12 +1008,36 @@ class CohortAnalyticsQueries:
         """Side-by-side retailer banner or market cohort comparison matrix."""
         from recaps.explain_schema import _scope
 
-        target, _staff = await _scope(info, tenant_id)
+        target, staff = await _scope(info, tenant_id)
         if target is None:
             return None
         start_d, end_d = _iso_date(start_date), _iso_date(end_date)
+        req = getattr(info.context, "request", None)
+        user = getattr(req, "user", None)
 
         def _build():
+            from events.distributor_scope import user_distributor_ids
+            from recaps.data_portability import is_provider_agency_only_user
+
+            dids = (
+                None
+                if staff
+                else (user_distributor_ids(user, target) if user is not None else None)
+            )
+            hide_spend = bool(dids) or (
+                False
+                if staff
+                else (
+                    is_provider_agency_only_user(user, target)
+                    if user is not None
+                    else False
+                )
+            )
+            extra_kw: dict[str, Any] = {}
+            if dids:
+                extra_kw["distributor_ids"] = dids
+            if hide_spend:
+                extra_kw["hide_spend"] = True
             data = build_cohort_matrix(
                 target,
                 start_d,
@@ -991,6 +1045,7 @@ class CohortAnalyticsQueries:
                 group_by=group_by,
                 states=states,
                 chains=chains,
+                **extra_kw,
             )
             return CohortMatrixResult(
                 group_by=data["group_by"],
@@ -1025,14 +1080,24 @@ class CohortAnalyticsQueries:
         """Visit #1 vs #2 vs #3 vs #4+ repeat-visit curve & optimal rebook cadence."""
         from recaps.explain_schema import _scope
 
-        target, _staff = await _scope(info, tenant_id)
+        target, staff = await _scope(info, tenant_id)
         if target is None:
             return None
         start_d, end_d = _iso_date(start_date), _iso_date(end_date)
+        req = getattr(info.context, "request", None)
+        user = getattr(req, "user", None)
 
         def _build():
+            from events.distributor_scope import user_distributor_ids
+
+            dids = (
+                None
+                if staff
+                else (user_distributor_ids(user, target) if user is not None else None)
+            )
+            extra_kw = {"distributor_ids": dids} if dids else {}
             data = build_repeat_visit_curve(
-                target, start_d, end_d, states=states, chains=chains
+                target, start_d, end_d, states=states, chains=chains, **extra_kw
             )
             return RepeatVisitCurveResult(
                 start_date=data["start_date"],

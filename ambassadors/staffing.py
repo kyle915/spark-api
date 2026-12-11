@@ -30,17 +30,18 @@ from typing import List
 
 import strawberry
 from asgiref.sync import sync_to_async
-from graphql import GraphQLError
 
 from django.db.models import Prefetch
 
 from ambassadors.models import Ambassador, AmbassadorEvent
-from ambassadors.staffing_suggestions import suggest_ambassadors_for_event
+from ambassadors.staffing_suggestions import (
+    _event_when,
+    suggest_ambassadors_for_event,
+)
 from availability.models import AmbassadorAvailability
 from events.models import Event
 from utils.graphql.mixins import SparkGraphQLMixin
 from utils.graphql.permissions import (
-    IGNITE_EMAIL_DOMAIN,
     StrictIsAuthenticated,
     email_grants_ignite_admin,
     resolve_request_user_access,
@@ -139,22 +140,6 @@ def _haversine_miles(a_coords, b_coords) -> float | None:
     return round(_EARTH_RADIUS_MILES * c, 1)
 
 
-def _event_when(event: Event):
-    """Return (on_date, start_time, end_time) for availability matching.
-
-    Uses the event's start_time/end_time when present (preferred — they carry
-    the wall-clock window the BA's availability slots are modeled against),
-    falling back to `date` for the day. Returns ``(None, None, None)`` when
-    there's nothing to match — the caller maps that to ``is_available=None``.
-    """
-    start = getattr(event, "start_time", None)
-    end = getattr(event, "end_time", None) or getattr(event, "new_end_time", None)
-    day = start or getattr(event, "date", None) or end
-    if day is None or start is None or end is None:
-        return (None, None, None)
-    return (day.date(), start.time(), end.time())
-
-
 def _ba_is_available(slots, on_date, start_t, end_t) -> bool | None:
     """True/False from the BA's availability slots, or None when unknown.
 
@@ -233,7 +218,13 @@ class StaffingQueries:
 
         def _build() -> EventStaffing | None:
             # --- resolve the event (uuid OR pk), tenant-scoped --------------
-            event_qs = Event.objects.all()
+            event_qs = Event.objects.select_related(
+                "timezone",
+                "state",
+                "location__state",
+                "request__timezone",
+                "request__state",
+            )
             if scope_tenant_id is not None:
                 event_qs = event_qs.filter(tenant_id=scope_tenant_id)
             try:

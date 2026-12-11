@@ -70,7 +70,13 @@ def _market(city: str, state: str) -> str:
     return ", ".join(part for part in (city, state) if part)
 
 
-def _visited_stores(tenant_id: int, index, today: date) -> dict[str, dict]:
+def _visited_stores(
+    tenant_id: int,
+    index,
+    today: date,
+    *,
+    distributor_ids: list[int] | None = None,
+) -> dict[str, dict]:
     """Every store with a request: name, address, position, last visit and
     its approved results."""
     from django.db.models.functions import Coalesce
@@ -83,9 +89,14 @@ def _visited_stores(tenant_id: int, index, today: date) -> dict[str, dict]:
 
     stores: dict[str, dict] = {}
     needs_position: dict[str, int] = {}
-    requests = Request.objects.filter(
+    req_qs = Request.objects.filter(
         tenant_id=tenant_id, deleted_at__isnull=True
-    ).values_list("pk", "name", "retailer__name", "address", "coordinates", "state__code")
+    )
+    if distributor_ids:
+        req_qs = req_qs.filter(distributor_id__in=distributor_ids)
+    requests = req_qs.values_list(
+        "pk", "name", "retailer__name", "address", "coordinates", "state__code"
+    )
     for pk, name, retailer, address, coordinates, state in requests.iterator():
         key = index.store_for_request(pk)
         geo = parse_address_geo(address)
@@ -131,9 +142,12 @@ def _visited_stores(tenant_id: int, index, today: date) -> dict[str, dict]:
             stores[key]["last"] = max(seen)
 
     # Approved results, placed at a store the same way the map places them.
+    facts_kw = {"distributor_ids": distributor_ids} if distributor_ids else {}
     facts = [
         r
-        for r in recap_facts(tenant_id, today - timedelta(days=LOOKBACK_DAYS - 1), today)
+        for r in recap_facts(
+            tenant_id, today - timedelta(days=LOOKBACK_DAYS - 1), today, **facts_kw
+        )
         if r["base"]
     ]
     events = {
@@ -393,6 +407,7 @@ def compute_sample_next(
     *,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> list[dict]:
     """The ranked list. Each item: ``key``, ``kind``, ``name``, ``address``,
     ``market``, ``lat`` / ``lng`` (None when unknown), ``template`` (the
@@ -413,9 +428,17 @@ def compute_sample_next(
         return True
 
     index = build_store_index(tenant_id)
-    stores = _visited_stores(tenant_id, index, today)
+    stores = (
+        _visited_stores(tenant_id, index, today, distributor_ids=distributor_ids)
+        if distributor_ids
+        else _visited_stores(tenant_id, index, today)
+    )
     oos_keys = _recent_oos_store_keys(tenant_id, index, today)
-    pos_lift_by_store = _positive_pos_lift_by_store(tenant_id, set(stores.keys()), today)
+    pos_lift_by_store = (
+        {}
+        if distributor_ids
+        else _positive_pos_lift_by_store(tenant_id, set(stores.keys()), today)
+    )
     with_results = [s for s in stores.values() if s["base"] > 0]
     total_recaps = sum(s["recaps"] for s in with_results)
     total_base = sum(s["base"] for s in with_results)

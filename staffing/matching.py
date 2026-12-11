@@ -727,7 +727,14 @@ def compute_smart_ba_matches(
 
     if event_id is not None:
         event = (
-            Event.objects.select_related("state", "request", "request__state")
+            Event.objects.select_related(
+                "timezone",
+                "state",
+                "location__state",
+                "request",
+                "request__timezone",
+                "request__state",
+            )
             .filter(id=event_id, tenant_id=tenant_id)
             .first()
         )

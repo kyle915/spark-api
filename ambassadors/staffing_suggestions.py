@@ -70,9 +70,10 @@ degrades that one signal (or returns an empty list) rather than blowing up.
 
 from __future__ import annotations
 
+from datetime import time as dt_time
 import logging
 import math
-import uuid as uuid_lib
+from zoneinfo import ZoneInfo
 
 from django.db.models import Avg, Count
 
@@ -80,6 +81,7 @@ from ambassadors.models import Ambassador, AmbassadorEvent, AmbassadorRating
 from availability.models import AmbassadorAvailability
 from events.models import Event
 from jobs.models import TenantFavoriteAmbassador
+from utils.tz import apply_dst_aware_offset, iana_for_us_state
 
 log = logging.getLogger(__name__)
 
@@ -169,20 +171,63 @@ def _haversine_miles(a_coords, b_coords) -> float | None:
 
 
 def _event_when(event: Event):
-    """Return ``(on_date, start_time, end_time)`` for availability matching.
+    """Return ``(on_date, start_time, end_time)`` in venue-local wall-clock time.
 
-    Uses the event's ``start_time``/``end_time`` (the wall-clock window the
-    BA's availability slots are modeled against), falling back to ``new_end_time``
-    for the end. Returns ``(None, None, None)`` when there's no usable window —
-    the caller maps that to ``is_available=None`` AND drops the availability
-    weight for every BA. Mirrors ``ambassadors.staffing._event_when``.
+    Uses the event's ``start_time``/``end_time`` (falling back to
+    ``new_end_time`` for the end), converted to venue-local wall-clock time
+    via :func:`utils.tz.apply_dst_aware_offset` when a ``TimeZone`` row exists
+    on ``event`` or ``event.request``, or via the US state's dominant IANA zone
+    when a US state code is present on ``event.state``, ``event.location.state``,
+    or ``event.request.state``. When neither timezone nor state exists, keeps
+    the datetimes unshifted so bare UTC unit tests remain compatible. If
+    ``local_end`` crosses midnight into a later calendar date, clamps ``end_t``
+    to ``23:59:59`` so ``slot.covers`` never compares an inverted window.
+    Returns ``(None, None, None)`` when there's no usable window.
     """
     start = getattr(event, "start_time", None)
     end = getattr(event, "end_time", None) or getattr(event, "new_end_time", None)
     day = start or getattr(event, "date", None) or end
     if day is None or start is None or end is None:
         return (None, None, None)
-    return (day.date(), start.time(), end.time())
+
+    req = getattr(event, "request", None)
+    tz_row = getattr(event, "timezone", None) or (
+        getattr(req, "timezone", None) if req is not None else None
+    )
+    if tz_row is not None:
+        local_start = apply_dst_aware_offset(start, tz_row) or start
+        local_end = apply_dst_aware_offset(end, tz_row) or end
+    else:
+        loc = getattr(event, "location", None)
+        state_obj = (
+            getattr(event, "state", None)
+            or (getattr(loc, "state", None) if loc is not None else None)
+            or (getattr(req, "state", None) if req is not None else None)
+        )
+        state_code = (getattr(state_obj, "code", None) or "").strip().upper()
+        iana = iana_for_us_state(state_code) if state_code else None
+        if iana:
+            zi = ZoneInfo(iana)
+            local_start = (
+                start.astimezone(zi).replace(tzinfo=None)
+                if start.tzinfo is not None
+                else start
+            )
+            local_end = (
+                end.astimezone(zi).replace(tzinfo=None)
+                if end.tzinfo is not None
+                else end
+            )
+        else:
+            local_start = start
+            local_end = end
+
+    end_t = (
+        dt_time(23, 59, 59)
+        if local_end.date() > local_start.date()
+        else local_end.time()
+    )
+    return (local_start.date(), local_start.time(), end_t)
 
 
 def _ba_is_available(slots, on_date, start_t, end_t) -> bool | None:
@@ -468,9 +513,14 @@ def suggest_ambassadors_for_event(
         # this callable safe to use directly and guarantees a BA's brand
         # signals are aggregated for the event's own tenant.
         event = (
-            Event.objects.filter(id=event_id, tenant_id=tenant_id)
-            .only("id", "tenant_id", "coordinates", "date", "start_time",
-                  "end_time", "new_end_time")
+            Event.objects.select_related(
+                "timezone",
+                "state",
+                "location__state",
+                "request__timezone",
+                "request__state",
+            )
+            .filter(id=event_id, tenant_id=tenant_id)
             .first()
         )
         if event is None:

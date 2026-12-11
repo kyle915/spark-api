@@ -10,6 +10,7 @@ import strawberry
 from asgiref.sync import sync_to_async
 
 from django.conf import settings
+from utils.db import run_offthread
 from events.models import Event, EventType, Product, Retailer
 from pilot.actions import (
     build_weekly_buyer_store_report,
@@ -1643,7 +1644,7 @@ class PilotQueries:
                 )
             return out
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        return await run_offthread(_run)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def brand_cost_dashboard(

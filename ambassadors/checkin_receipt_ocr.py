@@ -29,6 +29,7 @@ import logging
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, wait as cf_wait
 from datetime import date, datetime
 from datetime import timezone as dt_timezone
 from decimal import Decimal, InvalidOperation
@@ -731,15 +732,20 @@ def find_multiple_receipt_blobs(
     if not uncached_receipts:
         return blocked
 
+    to_check = uncached_receipts[: max(0, int(max_uncached))]
+    if not to_check:
+        return blocked
+
     deadline = time.monotonic() + max(0.1, float(budget_seconds))
-    for entry in uncached_receipts[: max(0, int(max_uncached))]:
-        if time.monotonic() >= deadline - _MIN_REMAINING_SECONDS:
-            break
+
+    def _check_one(entry: dict) -> tuple[str, bool]:
         blob_name = entry["blob_name"]
         client_sha = entry["sha256"]
+        if time.monotonic() >= deadline - _MIN_REMAINING_SECONDS:
+            return blob_name, False
         raw = _download_blob_bytes(blob_name)
         if not raw:
-            continue
+            return blob_name, False
         blob_sha = hashlib.sha256(raw).hexdigest()
         # Re-check cache against true downloaded bytes SHA (catches a prior
         # /receipt-read that ran before blobName was sent).
@@ -777,8 +783,33 @@ def find_multiple_receipt_blobs(
                 sha256=blob_sha,
                 receipt_count=verdict,
             )
-        if verdict is not None and verdict >= 2:
-            blocked.append(blob_name)
+        return blob_name, bool(verdict is not None and verdict >= 2)
+
+    pool = ThreadPoolExecutor(max_workers=min(4, len(to_check)))
+    try:
+        futures = [
+            (entry["blob_name"], pool.submit(_check_one, entry))
+            for entry in to_check
+        ]
+        remaining = max(0.05, deadline - time.monotonic())
+        cf_wait([fut for _, fut in futures], timeout=remaining)
+        for blob_name, fut in futures:
+            if not fut.done():
+                fut.cancel()
+                continue
+            try:
+                _bn, is_multi = fut.result(timeout=0)
+            except Exception:  # noqa: BLE001
+                logger.debug(
+                    "checkin submit receipt check worker failed blob=%s",
+                    blob_name,
+                    exc_info=True,
+                )
+                continue
+            if is_multi:
+                blocked.append(blob_name)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     return blocked
 

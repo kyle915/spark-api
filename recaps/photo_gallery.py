@@ -74,6 +74,7 @@ def tenant_photo_gallery(
     offset: int = 0,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict:
     """One page of photos plus the filter choices that exist in the window.
 
@@ -84,6 +85,10 @@ def tenant_photo_gallery(
     from recaps.photo_picks import _related, effective_pick_q, is_effective_pick
 
     base = _base_queryset(tenant_id, start, end)
+    if distributor_ids:
+        from events.distributor_scope import recap_distributor_q
+
+        base = base.filter(recap_distributor_q(distributor_ids, prefix="custom_recap__event__"))
     if picks_only:
         base = base.filter(effective_pick_q())
     if not include_paperwork or picks_only:
@@ -101,7 +106,7 @@ def tenant_photo_gallery(
         },
         key=str.lower,
     )
-    states = sorted(
+    available_states = sorted(
         {
             (c or "").strip().upper()
             for c in base.values_list(
@@ -193,5 +198,5 @@ def tenant_photo_gallery(
         "total": total,
         "photos": photos,
         "categories": categories,
-        "states": states,
+        "states": available_states,
     }

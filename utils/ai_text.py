@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import inspect
 import json
 import logging
 import random
@@ -873,13 +874,25 @@ def generate_json(
 
 
 _HEIF_BRANDS = frozenset({b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1"})
+_VISION_DOWNSCALE_THRESHOLD_BYTES = 600_000
+_VISION_DOWNSCALE_MAX_DIM = 1600
+
+
+def _accepts_kwarg(fn: object, name: str) -> bool:
+    """True when ``fn`` (or a mock's callable ``side_effect``) explicitly accepts ``name``."""
+    target = getattr(fn, "side_effect", None)
+    probe = target if callable(target) else fn
+    try:
+        return name in inspect.signature(probe).parameters  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
 
 
 def _normalize_vision_image(
     image_bytes: bytes, content_type: str | None
 ) -> tuple[bytes, str]:
-    """Ensure OpenAI vision payloads never send raw `.HEIC`/`.HEIF` bytes or a
-    mismatched MIME header."""
+    """Ensure OpenAI vision payloads never send raw `.HEIC`/`.HEIF` bytes,
+    oversized multi-MB camera JPEGs/PNGs/WebPs, or a mismatched MIME header."""
     raw = image_bytes or b""
     ct_raw = (content_type or "").strip()
     ct_lower = ct_raw.lower()
@@ -912,6 +925,24 @@ def _normalize_vision_image(
         mime = ct_raw
     else:
         mime = "image/jpeg"
+
+    if (
+        not is_heic
+        and len(raw) > _VISION_DOWNSCALE_THRESHOLD_BYTES
+        and mime in ("image/jpeg", "image/png", "image/webp")
+    ):
+        try:
+            from recaps.pdf import downscale_image_bytes
+
+            shrunk = downscale_image_bytes(
+                raw, max_dim=_VISION_DOWNSCALE_MAX_DIM, quality=82
+            )
+            if shrunk and len(shrunk) < len(raw):
+                raw = shrunk
+                if raw.startswith(b"\xff\xd8\xff"):
+                    mime = "image/jpeg"
+        except Exception:  # noqa: BLE001
+            pass
     return raw, mime
 
 
@@ -1664,9 +1695,13 @@ def _post_sse_events(
     headers: dict,
     *,
     timeout: float,
+    cancel_event: threading.Event | None = None,
 ) -> Iterator[tuple[str, dict]]:
     """POST ``payload`` with ``stream: True`` and yield ``(event_name, json_data)``."""
     import requests  # noqa: PLC0415
+
+    if cancel_event is not None and cancel_event.is_set():
+        return
 
     stream_headers = {**headers, "Accept": "text/event-stream"}
     session = _http_session()
@@ -1674,6 +1709,8 @@ def _post_sse_events(
     response = None
     last_exc: AiUnavailable | None = None
     for attempt in range(_MAX_HTTP_RETRIES + 1):
+        if cancel_event is not None and cancel_event.is_set():
+            return
         try:
             response = session.post(
                 url,
@@ -1688,7 +1725,11 @@ def _post_sse_events(
             )
             delay = _retry_delay(attempt, None, budget_end - time.monotonic())
             if attempt < _MAX_HTTP_RETRIES and delay is not None:
-                time.sleep(delay)
+                if cancel_event is not None:
+                    if cancel_event.wait(delay):
+                        return
+                else:
+                    time.sleep(delay)
                 continue
             raise last_exc from exc
         except requests.exceptions.RequestException as exc:
@@ -1697,7 +1738,11 @@ def _post_sse_events(
             )
             delay = _retry_delay(attempt, None, budget_end - time.monotonic())
             if attempt < _MAX_HTTP_RETRIES and delay is not None:
-                time.sleep(delay)
+                if cancel_event is not None:
+                    if cancel_event.wait(delay):
+                        return
+                else:
+                    time.sleep(delay)
                 continue
             raise last_exc from exc
 
@@ -1719,7 +1764,11 @@ def _post_sse_events(
             )
             delay = _retry_delay(attempt, retry_after, budget_end - time.monotonic())
             if attempt < _MAX_HTTP_RETRIES and delay is not None:
-                time.sleep(delay)
+                if cancel_event is not None:
+                    if cancel_event.wait(delay):
+                        return
+                else:
+                    time.sleep(delay)
                 continue
             raise last_exc
         break
@@ -1728,6 +1777,9 @@ def _post_sse_events(
         raise last_exc or AiUnavailable("AI service request failed.", retryable=True, allow_fallback=False)
 
     try:
+        if cancel_event is not None and cancel_event.is_set():
+            response.close()
+            return
         if response.status_code >= 400:
             body_text = ""
             try:
@@ -1743,6 +1795,9 @@ def _post_sse_events(
         event_name = ""
         data_lines: list[str] = []
         for raw_line in response.iter_lines(decode_unicode=True):
+            if cancel_event is not None and cancel_event.is_set():
+                response.close()
+                return
             if raw_line is None:
                 continue
             line = raw_line.strip("\r")
@@ -1763,7 +1818,7 @@ def _post_sse_events(
                 event_name = line[6:].strip()
             elif line.startswith("data:"):
                 data_lines.append(line[5:].lstrip())
-        if data_lines:
+        if data_lines and not (cancel_event is not None and cancel_event.is_set()):
             raw_data = "\n".join(data_lines).strip()
             if raw_data and raw_data != "[DONE]":
                 try:
@@ -1792,6 +1847,8 @@ def iter_responses_chat_with_tools(
     tool_reasoning_effort: str | None = "low",
     prompt_cache_key: str | None = None,
     enable_code_interpreter: bool = False,
+    cancel_event: threading.Event | None = None,
+    store: bool | None = None,
     bypass_cap: bool = False,
 ) -> Iterator[tuple[str, object]]:
     """Same-thread streaming generator over OpenAI's Responses API with tools.
@@ -1799,7 +1856,9 @@ def iter_responses_chat_with_tools(
     Yields ``("tool_start", {"name": str, "args": dict})``,
     ``("delta", str)`` for each output text chunk, and finally
     ``("result", ChatResult)``. Chains multi-round tool execution via
-    ``previous_response_id`` so reasoning context carries across rounds.
+    ``previous_response_id`` when ``allow_tools`` is True (automatically
+    falling back to stateless ``store=False`` chaining if ``store=False`` is
+    requested or OpenAI rejects ``previous_response_id`` with HTTP 400).
     """
     headers = _auth_headers(bypass_cap=bypass_cap)
     result = ChatResult()
@@ -1812,6 +1871,12 @@ def iter_responses_chat_with_tools(
             {"type": "code_interpreter", "container": {"type": "auto"}},
         ]
 
+    stateless_mode = store is False
+    stateless_items: list[dict] = list(input_items)
+
+    def _is_cancelled() -> bool:
+        return cancel_event is not None and cancel_event.is_set()
+
     def _stream_round(
         model_name: str,
         round_input: list[dict],
@@ -1821,16 +1886,28 @@ def iter_responses_chat_with_tools(
         is_initial_tool_round: bool,
         use_code_interpreter: bool = enable_code_interpreter,
         allow_cache_retention: bool = True,
+        force_store_false: bool = False,
+        fallback_input: list[dict] | None = None,
     ) -> Iterator[tuple[str, object]]:
+        nonlocal stateless_mode
+
+        if _is_cancelled():
+            return
         active_tools = (
             resp_tools
             if use_code_interpreter
             else [t for t in resp_tools if t.get("type") != "code_interpreter"]
         )
+        effective_prev_id = None if (stateless_mode or force_store_false) else previous_response_id
+        effective_input = (
+            list(fallback_input)
+            if (effective_prev_id is None and previous_response_id is not None and fallback_input is not None)
+            else round_input
+        )
         payload: dict = {
             "model": model_name,
             "instructions": instructions,
-            "input": round_input,
+            "input": effective_input,
             "max_output_tokens": _completion_cap(max_tokens),
             "stream": True,
         }
@@ -1841,8 +1918,15 @@ def iter_responses_chat_with_tools(
                 payload["parallel_tool_calls"] = True
             if use_code_interpreter:
                 payload["include"] = ["code_interpreter_call.outputs"]
-        if previous_response_id:
-            payload["previous_response_id"] = previous_response_id
+        if effective_prev_id:
+            payload["previous_response_id"] = effective_prev_id
+        if (
+            store is False
+            or stateless_mode
+            or force_store_false
+            or (not allow_tools and effective_prev_id is None)
+        ):
+            payload["store"] = False
         effort = (
             tool_reasoning_effort
             if (is_initial_tool_round and allow_tools and tool_reasoning_effort)
@@ -1864,10 +1948,15 @@ def iter_responses_chat_with_tools(
         notified_ci = False
         round_t0 = time.perf_counter()
         try:
+            sse_kwargs: dict = {"timeout": per_request}
+            if cancel_event is not None and _accepts_kwarg(_post_sse_events, "cancel_event"):
+                sse_kwargs["cancel_event"] = cancel_event
             sse_iter = _post_sse_events(
-                OPENAI_RESPONSES_URL, payload, headers, timeout=per_request
+                OPENAI_RESPONSES_URL, payload, headers, **sse_kwargs
             )
             for event_name, data in sse_iter:
+                if _is_cancelled():
+                    return
                 ev = event_name or str(data.get("type") or "")
                 if ev in (
                     "response.code_interpreter_call.in_progress",
@@ -1889,28 +1978,80 @@ def iter_responses_chat_with_tools(
                     msg = err.get("message") if isinstance(err, dict) else str(err or "stream error")
                     raise AiUnavailable(f"AI service error: {msg}")
         except AiUnavailable as exc:
-            # If the selected model rejects code_interpreter or prompt_cache_retention with 400,
-            # cleanly retry once without them on the SAME model so Ask Spark never degrades.
+            if _is_cancelled():
+                return
+            exc_msg = str(exc).lower()
+            is_400 = getattr(exc, "status_code", None) == 400
+            has_feature_retry = use_code_interpreter or (
+                allow_cache_retention and "prompt_cache_retention" in payload
+            )
+            is_zdr_or_prev_err = (
+                "previous_response_id" in exc_msg
+                or "zero data" in exc_msg
+                or "zdr" in exc_msg
+                or ("store" in exc_msg and "false" in exc_msg)
+                or ("previous" in exc_msg and "not found" in exc_msg)
+            )
+            # ZDR / stateless fallback: retry statelessly with accumulated input + store=False.
             if (
                 not streamed_chunks
-                and getattr(exc, "status_code", None) == 400
-                and (
-                    use_code_interpreter
-                    or (allow_cache_retention and "prompt_cache_retention" in payload)
-                )
+                and is_400
+                and effective_prev_id is not None
+                and fallback_input is not None
+                and (is_zdr_or_prev_err or not has_feature_retry)
             ):
+                stateless_mode = True
+                yield from _stream_round(
+                    model_name,
+                    list(fallback_input),
+                    previous_response_id=None,
+                    allow_tools=allow_tools,
+                    is_initial_tool_round=is_initial_tool_round,
+                    use_code_interpreter=use_code_interpreter,
+                    allow_cache_retention=allow_cache_retention,
+                    force_store_false=True,
+                    fallback_input=None,
+                )
+                return
+            if (
+                not streamed_chunks
+                and is_400
+                and effective_prev_id is None
+                and "store" not in payload
+                and is_zdr_or_prev_err
+            ):
+                stateless_mode = True
                 yield from _stream_round(
                     model_name,
                     round_input,
-                    previous_response_id=previous_response_id,
+                    previous_response_id=None,
+                    allow_tools=allow_tools,
+                    is_initial_tool_round=is_initial_tool_round,
+                    use_code_interpreter=use_code_interpreter,
+                    allow_cache_retention=allow_cache_retention,
+                    force_store_false=True,
+                    fallback_input=None,
+                )
+                return
+            # If the selected model rejects code_interpreter or prompt_cache_retention with 400,
+            # cleanly retry once without them on the SAME model so Ask Spark never degrades.
+            if not streamed_chunks and is_400 and has_feature_retry:
+                yield from _stream_round(
+                    model_name,
+                    round_input,
+                    previous_response_id=effective_prev_id,
                     allow_tools=allow_tools,
                     is_initial_tool_round=is_initial_tool_round,
                     use_code_interpreter=False,
                     allow_cache_retention=False,
+                    force_store_false=force_store_false,
+                    fallback_input=fallback_input,
                 )
                 return
             raise
 
+        if _is_cancelled():
+            return
         if completed_resp is None:
             raise AiUnavailable("AI stream ended without a completed response.")
 
@@ -1956,12 +2097,22 @@ def iter_responses_chat_with_tools(
         resp_id = str(completed_resp.get("id") or "") or None
         yield ("_round_done", (resp_id, output_text, fn_calls))
 
+    if _is_cancelled():
+        result.stopped = "cancelled"
+        yield ("result", result)
+        return
+
     candidates = _model_candidates(reasoning=reasoning)
     model = candidates[0]
     resp_id: str | None = None
     output_text = ""
     fn_calls: list[dict] = []
     for idx, candidate in enumerate(candidates):
+        if _is_cancelled():
+            result.model = model
+            result.stopped = "cancelled"
+            yield ("result", result)
+            return
         emitted_delta = False
         try:
             model = candidate
@@ -1978,6 +2129,11 @@ def iter_responses_chat_with_tools(
                     if kind == "delta":
                         emitted_delta = True
                     yield (kind, value)
+            if _is_cancelled():
+                result.model = model
+                result.stopped = "cancelled"
+                yield ("result", result)
+                return
             break
         except AiUnavailable as exc:
             if (
@@ -1991,6 +2147,10 @@ def iter_responses_chat_with_tools(
     used = 0
     rounds = 0
     while True:
+        if _is_cancelled():
+            result.stopped = "cancelled"
+            yield ("result", result)
+            return
         if not fn_calls:
             result.text = output_text.strip()
             yield ("result", result)
@@ -1998,9 +2158,23 @@ def iter_responses_chat_with_tools(
         rounds += 1
         capped = False
         tool_outputs: list[dict] = []
+        round_fn_items: list[dict] = []
         for call in fn_calls:
+            if _is_cancelled():
+                result.stopped = "cancelled"
+                yield ("result", result)
+                return
             name = call.get("name") or ""
             call_id = call.get("call_id") or ""
+            raw_args = str(call.get("arguments") or "{}")
+            round_fn_items.append(
+                {
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": name,
+                    "arguments": raw_args,
+                }
+            )
             if used >= max_tool_calls:
                 capped = True
                 tool_outputs.append(
@@ -2017,12 +2191,16 @@ def iter_responses_chat_with_tools(
                 continue
             used += 1
             try:
-                args = json.loads(call.get("arguments") or "{}")
+                args = json.loads(raw_args)
                 if not isinstance(args, dict):
                     args = {}
             except ValueError:
                 args = {}
             yield ("tool_start", {"name": name, "args": args})
+            if _is_cancelled():
+                result.stopped = "cancelled"
+                yield ("result", result)
+                return
             output, ok = run_tool(name, args)
             result.runs.append(ToolRun(name, args, output, ok))
             tool_outputs.append(
@@ -2033,25 +2211,43 @@ def iter_responses_chat_with_tools(
                 }
             )
 
+        if _is_cancelled():
+            result.stopped = "cancelled"
+            yield ("result", result)
+            return
+
+        stateless_items.extend(round_fn_items)
+        stateless_items.extend(tool_outputs)
+
         out_of_time = (time.monotonic() - started) >= deadline_seconds
         last_round = capped or used >= max_tool_calls or rounds >= max_rounds or out_of_time
         if last_round:
             result.stopped = "deadline" if out_of_time else "tool_cap"
+        next_prev_id = None if stateless_mode else resp_id
+        next_input = list(stateless_items) if next_prev_id is None else tool_outputs
         try:
             for kind, value in _stream_round(
                 model,
-                tool_outputs,
-                previous_response_id=resp_id,
+                next_input,
+                previous_response_id=next_prev_id,
                 allow_tools=not last_round,
                 is_initial_tool_round=False,
+                fallback_input=list(stateless_items),
             ):
                 if kind == "_round_done":
                     resp_id, output_text, fn_calls = value  # type: ignore[misc]
                 else:
                     yield (kind, value)
         except AiUnavailable:
-            result.text = ""
-            result.stopped = "error"
+            if _is_cancelled():
+                result.stopped = "cancelled"
+            else:
+                result.text = ""
+                result.stopped = "error"
+            yield ("result", result)
+            return
+        if _is_cancelled():
+            result.stopped = "cancelled"
             yield ("result", result)
             return
         if last_round:
@@ -2077,6 +2273,8 @@ def stream_responses_chat_with_tools(
     prompt_cache_key: str | None = None,
     on_tool_start: Callable[[str, dict], None] | None = None,
     on_text_delta: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    store: bool | None = None,
     bypass_cap: bool = False,
 ) -> ChatResult:
     """Callback convenience wrapper around :func:`iter_responses_chat_with_tools`."""
@@ -2095,6 +2293,8 @@ def stream_responses_chat_with_tools(
         reasoning_effort=reasoning_effort,
         tool_reasoning_effort=tool_reasoning_effort,
         prompt_cache_key=prompt_cache_key,
+        cancel_event=cancel_event,
+        store=store,
         bypass_cap=bypass_cap,
     ):
         if kind == "tool_start" and on_tool_start is not None and isinstance(value, dict):

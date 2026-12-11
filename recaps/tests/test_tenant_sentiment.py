@@ -25,7 +25,6 @@ import pytest
 from django.utils import timezone
 
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
-from events import models as event_models
 from recaps import models as recap_models
 from recaps.tenant_sentiment import (
     MAX_SNIPPET_CHARS,
@@ -88,6 +87,7 @@ class TestGatherConsumerFeedback(AmbassadorsGraphQLTestCase):
         recap = recap_models.Recap.objects.create(
             name="legacy recap",
             event=event or self.event,
+            approved=True,
             created_by=self.system_user,
             updated_by=self.system_user,
         )
@@ -147,6 +147,7 @@ class TestGatherConsumerFeedback(AmbassadorsGraphQLTestCase):
             event=event,
             tenant=tenant,
             custom_recap_template=template,
+            approved=True,
             created_by=self.system_user,
         )
         cfv = recap_models.CustomFieldValue.objects.create(
@@ -386,7 +387,7 @@ class TestBuildTenantSentiment(AmbassadorsGraphQLTestCase):
 
     def _feedback(self, quotes):
         recap = recap_models.Recap.objects.create(
-            name="r", event=self.event,
+            name="r", event=self.event, approved=True,
             created_by=self.system_user, updated_by=self.system_user,
         )
         recap_models.ConsumerFeedback.objects.create(
@@ -474,7 +475,7 @@ class TestGetOrRefreshTenantSentiment(AmbassadorsGraphQLTestCase):
 
     def _feedback(self, quotes, when=None):
         recap = recap_models.Recap.objects.create(
-            name="r", event=self.event,
+            name="r", event=self.event, approved=True,
             created_by=self.system_user, updated_by=self.system_user,
         )
         cf = recap_models.ConsumerFeedback.objects.create(

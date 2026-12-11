@@ -32,6 +32,7 @@ Routes (mounted under ``/api/public/`` in ``events/urls.py``):
 from __future__ import annotations
 
 import base64
+from functools import wraps
 import json
 import logging
 import re
@@ -80,6 +81,17 @@ from events.checkin_tokens import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _offthread_view(fn):
+    """Run a sync Django view handler off Hypercorn's event-loop thread."""
+    from utils.db import run_offthread
+
+    @wraps(fn)
+    async def _wrapped(request: HttpRequest, *args, **kwargs) -> HttpResponse:
+        return await run_offthread(fn, request, *args, **kwargs)
+
+    return _wrapped
 
 # How far the public check-in link lets a BA date their own shift.
 # Backdating is the normal case; forward-dating is almost always a typo.
@@ -422,6 +434,7 @@ def _load_session(code: str, token: str):
 # --------------------------------------------------------------------------
 @csrf_exempt
 @require_http_methods(["GET"])
+@_offthread_view
 def public_checkin_context(request: HttpRequest, code: str) -> HttpResponse:
     kind, target = checkin_web.resolve_checkin_target(code)
     if kind is None:
@@ -500,6 +513,7 @@ PREVIEW_IP_WINDOW_S = 300
 
 @csrf_exempt
 @require_http_methods(["GET"])
+@_offthread_view
 def public_checkin_recap_preview(request: HttpRequest, code: str) -> HttpResponse:
     """What the recap will ask, before the BA clocks in.
 
@@ -532,6 +546,7 @@ def public_checkin_recap_preview(request: HttpRequest, code: str) -> HttpRespons
 # --------------------------------------------------------------------------
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_identify(request: HttpRequest, code: str) -> HttpResponse:
     ip = _client_ip(request)
     # Per-IP burst guard first — it's the real flood defence and costs nothing.
@@ -887,6 +902,7 @@ def public_checkin_identify(request: HttpRequest, code: str) -> HttpResponse:
 # --------------------------------------------------------------------------
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_unfiled_recaps(request: HttpRequest, code: str) -> HttpResponse:
     """Shifts this BA already clocked that still need a recap.
 
@@ -937,6 +953,7 @@ def public_checkin_unfiled_recaps(request: HttpRequest, code: str) -> HttpRespon
 # --------------------------------------------------------------------------
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_plan_gigs(request: HttpRequest, code: str) -> HttpResponse:
     """The brand's plan gigs on the picked date for the picked program.
 
@@ -1101,6 +1118,7 @@ def public_checkin_clock(request: HttpRequest, code: str) -> HttpResponse:
 # --------------------------------------------------------------------------
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_clear_clock(request: HttpRequest, code: str) -> HttpResponse:
     """Close a leftover open punch so the BA can start today's check-in.
 
@@ -1142,6 +1160,7 @@ def public_checkin_clear_clock(request: HttpRequest, code: str) -> HttpResponse:
 # --------------------------------------------------------------------------
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_my_shifts(request: HttpRequest, code: str) -> HttpResponse:
     """Recent shifts for the signed-in check-in session — worked hours and
     where each one stands (waiting on review / confirmed / hours approved /
@@ -1175,6 +1194,7 @@ _SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
 
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_upload_url(request: HttpRequest, code: str) -> HttpResponse:
     # BAs file up to ~100 photos; each shot may mint a signed URL 2–3 times on
     # flaky LTE. 250/5min was tight once the walk-up photo cap moved past 50.
@@ -1215,6 +1235,7 @@ def public_checkin_upload_url(request: HttpRequest, code: str) -> HttpResponse:
 
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_upload_photo(request: HttpRequest, code: str) -> HttpResponse:
     """API-relay fallback when direct browser PUT to GCS fails (e.g. Android
     Chrome ERR_UPLOAD_FILE_CHANGED, QUIC reset, or hostile store Wi-Fi blocking
@@ -1359,6 +1380,7 @@ def _image_bytes(raw: object) -> bytes:
 # --------------------------------------------------------------------------
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_photo_check(request: HttpRequest, code: str) -> HttpResponse:
     if _over_limit("photo-check-ip", _client_ip(request), limit=120, window=300):
         return _rate_limited()
@@ -1400,6 +1422,7 @@ SHELF_COACH_SESSION_LIMIT = 24  # per hour, one BA on one shift
 
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_shelf_coach(request: HttpRequest, code: str) -> HttpResponse:
     """Advisory shelf read for a walk-up photo. Never rejects the upload.
 
@@ -1524,6 +1547,7 @@ def _voice_template(event) -> tuple[list[dict], list[dict]]:
 
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_voice_draft(request: HttpRequest, code: str) -> HttpResponse:
     if _over_limit("voice-draft-ip", _client_ip(request), limit=VOICE_DRAFT_IP_LIMIT, window=300):
         return _rate_limited()
@@ -1544,6 +1568,7 @@ def public_checkin_voice_draft(request: HttpRequest, code: str) -> HttpResponse:
 
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_voice_transcribe(request: HttpRequest, code: str) -> HttpResponse:
     """A short recording of the BA talking about the shift → the transcript
     plus proposals for the form (the same shape as voice-draft).
@@ -1666,6 +1691,7 @@ PRODUCT_QA_TENANT_LIMIT = 300  # per hour, the whole brand
 
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_product_question(request: HttpRequest, code: str) -> HttpResponse:
     """A short answer to a product question, from this brand's notes, catalog
     and training material only. Refusals and "not configured" come back as a
@@ -1732,6 +1758,7 @@ def public_checkin_product_question(request: HttpRequest, code: str) -> HttpResp
 # --------------------------------------------------------------------------
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_credential_upload(request: HttpRequest, code: str) -> HttpResponse:
     """Allow an identified BA on /checkin/:code to upload a compliance doc
     (TABC/alcohol cert, food handler, ID) directly into their vault."""
@@ -1765,6 +1792,7 @@ def public_checkin_credential_upload(request: HttpRequest, code: str) -> HttpRes
 # --------------------------------------------------------------------------
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_tally_read(request: HttpRequest, code: str) -> HttpResponse:
     """Numbers read off a photo of a tally sheet, for the form's number
     fields. The ambassador accepts each one on the page; nothing is saved
@@ -1813,6 +1841,7 @@ def public_checkin_tally_read(request: HttpRequest, code: str) -> HttpResponse:
 # --------------------------------------------------------------------------
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_receipt_read(request: HttpRequest, code: str) -> HttpResponse:
     """Brand spend proposal and pre-submit store/date/duplicate advisories
     from a receipt photo dropped into an expense bucket.
@@ -1871,6 +1900,7 @@ def public_checkin_receipt_read(request: HttpRequest, code: str) -> HttpResponse
 # --------------------------------------------------------------------------
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_recap_check(request: HttpRequest, code: str) -> HttpResponse:
     """Things to fix or confirm in the answers, before the BA submits.
 
@@ -2035,6 +2065,7 @@ def _stale_template_error(data: dict, template) -> JsonResponse | None:
 
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_recap(request: HttpRequest, code: str) -> HttpResponse:
     if _over_limit("recap-ip", _client_ip(request), limit=20, window=300):
         return _rate_limited()
@@ -2279,6 +2310,7 @@ def _record_submit_checks(
 # --------------------------------------------------------------------------
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_recap_draft(request: HttpRequest, code: str) -> HttpResponse:
     """Store unsubmitted answers for this shift.
 
@@ -2327,6 +2359,7 @@ def public_checkin_recap_draft(request: HttpRequest, code: str) -> HttpResponse:
 # --------------------------------------------------------------------------
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_change_program(request: HttpRequest, code: str) -> HttpResponse:
     """Switch this BA's own walk-in event to another program on the link.
 
@@ -2416,6 +2449,7 @@ def _store_change_gate(request: HttpRequest, code: str, data: dict, scope: str):
 
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_store_lookup(request: HttpRequest, code: str) -> HttpResponse:
     """Where the BA is, before they confirm a store fix. Writes nothing.
 
@@ -2453,6 +2487,7 @@ def public_checkin_store_lookup(request: HttpRequest, code: str) -> HttpResponse
 
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_change_store(request: HttpRequest, code: str) -> HttpResponse:
     """Move this BA's own walk-in shift to the store they're really at.
 
@@ -2533,6 +2568,7 @@ def public_checkin_change_store(request: HttpRequest, code: str) -> HttpResponse
 # rate-limited per IP so it can't be used as a free bulk geocoder.
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_where(request: HttpRequest, code: str) -> HttpResponse:
     if _over_limit("where-ip", _client_ip(request), limit=30, window=300):
         return _rate_limited()
@@ -2576,6 +2612,7 @@ def public_checkin_where(request: HttpRequest, code: str) -> HttpResponse:
 # locationTracker). Do not describe this to clients as full-shift tracking.
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_ping(request: HttpRequest, code: str) -> HttpResponse:
     if _over_limit("ping-ip", _client_ip(request), limit=240, window=3600):
         return _rate_limited()
@@ -2632,6 +2669,7 @@ def _mileage_coords(data) -> list | None:
 # that records a true GPS trail.
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_mileage_start(request: HttpRequest, code: str) -> HttpResponse:
     if _over_limit("mileage-ip", _client_ip(request), limit=60, window=3600):
         return _rate_limited()
@@ -2654,6 +2692,7 @@ def public_checkin_mileage_start(request: HttpRequest, code: str) -> HttpRespons
 
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_mileage_stop(request: HttpRequest, code: str) -> HttpResponse:
     if _over_limit("mileage-ip", _client_ip(request), limit=60, window=3600):
         return _rate_limited()
@@ -2687,6 +2726,7 @@ def public_checkin_mileage_stop(request: HttpRequest, code: str) -> HttpResponse
 # so it lands on the admin map and the per-event trail with no new admin UI.
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_sampling_stop(request: HttpRequest, code: str) -> HttpResponse:
     if _over_limit("stop-ip", _client_ip(request), limit=120, window=3600):
         return _rate_limited()
@@ -2728,6 +2768,7 @@ def public_checkin_sampling_stop(request: HttpRequest, code: str) -> HttpRespons
 # on submit — the BA never re-types them.
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_payable_mileage(request: HttpRequest, code: str) -> HttpResponse:
     if _over_limit("paymile-ip", _client_ip(request), limit=60, window=3600):
         return _rate_limited()
@@ -2811,6 +2852,7 @@ def public_checkin_payable_mileage(request: HttpRequest, code: str) -> HttpRespo
 
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_client_event(request: HttpRequest, code: str) -> HttpResponse:
     """A phone reporting that something failed on the check-in page.
 
@@ -3024,6 +3066,7 @@ def public_checkin_shift_status(request: HttpRequest, code: str) -> HttpResponse
 # --------------------------------------------------------------------------
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_checkin_realtime_token(request: HttpRequest, code: str) -> HttpResponse:
     """Mint an ephemeral OpenAI Realtime WebRTC client secret for a hands-free
     post-shift spoken recap debrief. Auth via check-in session token."""
@@ -3204,6 +3247,7 @@ def _build_prep_audio_script(event, kit: dict, *, lang: str = "en") -> str:
 
 @csrf_exempt
 @require_http_methods(["GET", "POST"])
+@_offthread_view
 def public_checkin_prep_audio(request: HttpRequest, code: str) -> HttpResponse:
     """Return a cached EN/ES MP3 spoken Store Prep Brief (OpenAI TTS)."""
     import hashlib

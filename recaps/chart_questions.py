@@ -108,7 +108,15 @@ def chart_data(
     if chart == CHART_PRODUCT:
         from recaps.tenant_overview import tenant_sku_pulse
 
-        pulse_kw = {k: v for k, v in (("states", states), ("chains", chains)) if v}
+        pulse_kw = {
+            k: v
+            for k, v in (
+                ("states", states),
+                ("chains", chains),
+                ("distributor_ids", distributor_ids),
+            )
+            if v
+        }
         pulse = tenant_sku_pulse(tenant_id, start, end, **pulse_kw)
         rows = [(i["product"], i["samples"]) for i in pulse["items"]]
         rest = pulse["total_samples"] - sum(v for _, v in rows)
@@ -249,9 +257,11 @@ def answer_chart_question(
         return {"ok": True, "answered": False, "answer": NO_DATA, "reason": None}
 
     facts = fact_lines(data, start, end)
-    digest = explain_text.inputs_hash(
-        chart, facts, question.casefold(), norm_states, norm_chains
-    )
+    norm_dist = sorted({int(d) for d in distributor_ids}) if distributor_ids else []
+    digest_args = [chart, facts, question.casefold(), norm_states, norm_chains]
+    if norm_dist:
+        digest_args.append(norm_dist)
+    digest = explain_text.inputs_hash(*digest_args)
     window = f"{start.isoformat() if start else ''}:{end.isoformat() if end else ''}"
     scope_key = f"{chart}:{window}:{digest[:16]}"
     cached = explain_text.read_cached(tenant_id, KIND, scope_key, digest)
