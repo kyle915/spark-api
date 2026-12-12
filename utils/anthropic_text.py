@@ -173,7 +173,8 @@ def provider_routing_summary() -> dict[str, Any]:
             getattr(settings, "OPENAI_MODEL", "gpt-6.1-terra") or "gpt-6.1-terra"
         ).strip(),
         "openaiReasoningModel": (
-            getattr(settings, "OPENAI_MODEL_REASONING", "gpt-6.2-sol") or "gpt-6.2-sol"
+            getattr(settings, "OPENAI_MODEL_REASONING", "gpt-6.3-astra")
+            or "gpt-6.3-astra"
         ).strip(),
     }
 

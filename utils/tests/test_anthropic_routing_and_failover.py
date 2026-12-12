@@ -411,3 +411,41 @@ def test_claude_ask_spark_stream_fails_over_to_openai_before_deltas(settings, mo
         "https://api.anthropic.com/v1/messages",
         ai_text.OPENAI_RESPONSES_URL,
     ]
+
+
+def test_gpt_6_3_astra_guardrails_pricing_and_fallback_chain(settings, monkeypatch):
+    from brand_chat import conf as brand_chat_conf
+
+    settings.OPENAI_MODEL_REASONING = "gpt-6.3-astra"
+    assert ai_text._model_candidates(reasoning=True) == [
+        "gpt-6.3-astra",
+        "gpt-6.2-sol",
+        "gpt-6.1-terra",
+        "gpt-4o-mini",
+    ]
+    assert ai_text._resolve_service_tier("flex", "gpt-6.3-astra") is None
+    assert ai_text._resolve_prompt_cache_retention("gpt-6.3-astra") is None
+    assert ai_text._resolve_model_effort("gpt-6.3-astra", explicit_effort="none", small=False) == "low"
+    assert ai_telemetry.estimate_cost_usd(
+        "gpt-6.3-astra", input_tokens=1_000_000, cached_tokens=500_000, output_tokens=100_000
+    ) == pytest.approx(8.2, abs=0.01)
+    assert brand_chat_conf.input_price_per_million_usd("gpt-6.3-astra") == pytest.approx(8.00)
+    assert brand_chat_conf.cached_input_price_per_million_usd("gpt-6.3-astra") == pytest.approx(0.40)
+    assert brand_chat_conf.output_price_per_million_usd("gpt-6.3-astra") == pytest.approx(40.00)
+
+    # Automatic step-down from gpt-6.3-astra (404) -> gpt-6.2-sol
+    seen_models: list[str] = []
+
+    def fake_post(url, payload, headers, *, timeout):
+        seen_models.append(payload["model"])
+        if payload["model"] == "gpt-6.3-astra":
+            assert "service_tier" not in payload
+            assert "prompt_cache_retention" not in payload
+            raise ai_text.AiUnavailable("model_not_found", status_code=404, allow_fallback=True)
+        return _openai_msg("Fallback to 6.2 Sol succeeded.")
+
+    monkeypatch.setattr(ai_text, "_post_json", fake_post)
+    out = ai_text.generate_summary("Sys", "Usr", reasoning=True, service_tier="flex")
+    assert out == "Fallback to 6.2 Sol succeeded."
+    assert seen_models == ["gpt-6.3-astra", "gpt-6.2-sol"]
+

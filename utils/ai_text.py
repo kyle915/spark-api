@@ -148,6 +148,11 @@ def _supports_prompt_cache_key(model_name: str) -> bool:
 
 def _resolve_prompt_cache_retention(model_name: str) -> str | None:
     """Return configured extended prompt cache retention (e.g. ``'24h'``) when supported."""
+    m = (model_name or "").strip().lower()
+    # GPT-6.3 Astra supports 30m default / 12h cache retention (not "24h");
+    # omit the parameter so OpenAI applies automatic prompt caching with no 400 retry.
+    if m.startswith("gpt-6.3"):
+        return None
     retention = str(
         getattr(settings, "OPENAI_PROMPT_CACHE_RETENTION", "24h") or ""
     ).strip().lower()
@@ -186,6 +191,8 @@ def _apply_cache_and_privacy(
 def _supports_service_tier(model_name: str) -> bool:
     """True when the target OpenAI model supports ``service_tier='flex'``."""
     m = (model_name or "").strip().lower()
+    if m.startswith("gpt-6.3"):
+        return False
     return m.startswith(("gpt-6", "gpt-5", "o3", "o4"))
 
 
@@ -390,7 +397,7 @@ def _reasoning_model() -> str:
 def _model_candidates(*, small: bool = False, reasoning: bool = False) -> list[str]:
     """Ordered, deduplicated model chain for fallback resolution."""
     if reasoning:
-        raw = [_reasoning_model(), _configured_model(), _FALLBACK_MODEL]
+        raw = [_reasoning_model(), "gpt-6.2-sol", _configured_model(), _FALLBACK_MODEL]
     elif small:
         raw = [_small_model(), _FALLBACK_MODEL]
     else:

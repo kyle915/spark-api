@@ -57,6 +57,7 @@ _CTX_TENANT_NAME: contextvars.ContextVar[str] = contextvars.ContextVar(
 # Conservative USD per 1M token pricing estimates for telemetry visibility.
 # (input, cached_input, output)
 _MODEL_PRICING_PER_M: dict[str, tuple[float, float, float]] = {
+    "gpt-6.3-astra": (8.00, 0.40, 40.00),
     "gpt-6.2-sol": (2.00, 0.20, 8.00),
     "gpt-6.1-terra": (1.00, 0.10, 4.00),
     "gpt-5": (1.25, 0.125, 10.00),
