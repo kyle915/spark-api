@@ -31,7 +31,7 @@ READ-ONLY.
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from datetime import date
 
 from recaps.models import CustomFieldValue, CustomRecap
@@ -41,7 +41,11 @@ from recaps.tenant_overview import (
     _inclusive_dates_to_window,
     kpi_field_map_for_templates,
 )
-from recaps.types import _consumers_sampled_from_fields, _sold_units_from_fields
+from recaps.types import (
+    _consumers_sampled_from_fields,
+    _samples_given_from_fields,
+    _sold_units_from_fields,
+)
 
 WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 DAYPARTS = ["Morning", "Midday", "Afternoon", "Evening"]
@@ -188,6 +192,7 @@ def summarize_efficiency(rows: list[dict]) -> dict:
                     "sampled": row["sampled"],
                     "sold": row["sold"],
                     "hours": row["hours"],
+                    "samples_per_hour": row["samples_per_hour"],
                     "units_per_hour": row["units_per_hour"],
                     "conversion_pct": row["conversion_pct"],
                     "avg_units_per_visit": row["avg_units_per_visit"],
@@ -411,6 +416,89 @@ def tenant_field_efficiency(
     )
 
 
+_EVENT_ONLY_FIELDS = (
+    "event__id",
+    "event__name",
+    "event__date",
+    "event__start_time",
+    "event__end_time",
+    "event__address",
+    "event__timezone_id",
+    "event__timezone__code",
+    "event__timezone__name",
+    "event__state_id",
+    "event__state__code",
+    "event__retailer_id",
+    "event__retailer__name",
+    "event__event_type_id",
+    "event__event_type__name",
+    "event__request_id",
+    "event__request__retailer_id",
+    "event__request__retailer__name",
+    "event__request__retailer_name",
+)
+
+
+def _clock_hours_by_event(
+    event_ids: set[int],
+    sched_hours_by_event: dict[int, float],
+) -> dict[int, float]:
+    """Lightweight staffed-hours lookup per event using only ``AmbassadorEvent``
+    and ``Attendance`` + already-loaded ``Event`` scheduled durations.
+
+    Avoids ``events.pnl.event_pnl_rows`` (which also pulls AmbassadorJob rates,
+    expense receipts, InvoiceLineItems, and ProviderAgreements).
+    """
+    if not event_ids:
+        return {}
+    from ambassadors.models import AmbassadorEvent, Attendance
+
+    id_list = list(event_ids)
+    roster: dict[int, set[int]] = defaultdict(set)
+    for ev_id, amb_id in AmbassadorEvent.objects.filter(
+        event_id__in=id_list, is_approved=True
+    ).values_list("event_id", "ambassador_id"):
+        if ev_id is not None and amb_id is not None:
+            roster[int(ev_id)].add(int(amb_id))
+
+    ins: dict[tuple[int, int], object] = {}
+    outs: dict[tuple[int, int], object] = {}
+    clocked_bas: dict[int, set[int]] = defaultdict(set)
+    for ev_id, amb_id, src, when in Attendance.objects.filter(
+        event_id__in=id_list,
+        source__name__in=["clock_in", "clock_out"],
+    ).values_list("event_id", "ambassador_id", "source__name", "clock_time"):
+        if ev_id is None or amb_id is None or when is None:
+            continue
+        key = (int(ev_id), int(amb_id))
+        if src == "clock_in":
+            if key not in ins or when < ins[key]:
+                ins[key] = when
+        else:
+            if key not in outs or when > outs[key]:
+                outs[key] = when
+        if key in ins and key in outs:
+            clocked_bas[int(ev_id)].add(int(amb_id))
+
+    hours_by_event: dict[int, float] = {}
+    for ev_id in event_ids:
+        bas = roster.get(ev_id) or clocked_bas.get(ev_id)
+        if not bas:
+            continue
+        sched = sched_hours_by_event.get(ev_id)
+        total_h = 0.0
+        for amb_id in bas:
+            key = (ev_id, amb_id)
+            t_in, t_out = ins.get(key), outs.get(key)
+            if t_in is not None and t_out is not None and t_out > t_in:
+                total_h += (t_out - t_in).total_seconds() / 3600.0
+            elif ev_id in roster and sched is not None:
+                total_h += sched
+        if total_h > 0:
+            hours_by_event[ev_id] = round(total_h, 2)
+    return hours_by_event
+
+
 def _compute_tenant_field_efficiency(
     tenant_id: int,
     start: date | None,
@@ -420,7 +508,6 @@ def _compute_tenant_field_efficiency(
     chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
 ) -> dict:
-    from events.pnl import event_pnl_rows
     from recaps.catalog_hygiene import clean_store_display_name
     from recaps.models import ConsumerEngagements, Recap
     from utils.graphql.territory import recap_chains_q, recap_states_q
@@ -469,6 +556,14 @@ def _compute_tenant_field_efficiency(
             "event__event_type",
             "event__request",
             "event__request__retailer",
+        ).only(
+            "id",
+            "custom_recap_template_id",
+            "store_number",
+            "retailer_id",
+            "retailer__name",
+            "event_id",
+            *_EVENT_ONLY_FIELDS,
         )
     )
     legacy_recaps = list(
@@ -481,6 +576,14 @@ def _compute_tenant_field_efficiency(
             "event__event_type",
             "event__request",
             "event__request__retailer",
+        ).only(
+            "id",
+            "total_engagements",
+            "products_sold",
+            "retailer_id",
+            "retailer__name",
+            "event_id",
+            *_EVENT_ONLY_FIELDS,
         )
     )
     if not recaps and not legacy_recaps:
@@ -519,18 +622,19 @@ def _compute_tenant_field_efficiency(
             )
 
     all_recap_objs = [*recaps, *legacy_recaps]
-    # Clocked hours per event. Bound the P&L pull to the recaps' own dates so
-    # an all-time report does not scan every event the brand ever had.
-    event_dates = [
-        (getattr(r.event, "date", None) or getattr(r.event, "start_time", None))
-        for r in all_recap_objs
-        if r.event is not None
-    ]
-    event_dates = [d.date() for d in event_dates if d is not None]
-    hours_by_event: dict[int, float] = {}
-    if event_dates:
-        for row in event_pnl_rows(tenant_id, min(event_dates), max(event_dates)):
-            hours_by_event[row["event_id"]] = float(row.get("hours") or 0)
+    event_ids: set[int] = set()
+    sched_hours_by_event: dict[int, float] = {}
+    for r in all_recap_objs:
+        ev = r.event
+        if ev is None:
+            continue
+        ev_id = int(ev.id)
+        event_ids.add(ev_id)
+        if ev_id not in sched_hours_by_event:
+            st, en = getattr(ev, "start_time", None), getattr(ev, "end_time", None)
+            if st is not None and en is not None and en > st:
+                sched_hours_by_event[ev_id] = (en - st).total_seconds() / 3600.0
+    hours_by_event = _clock_hours_by_event(event_ids, sched_hours_by_event)
 
     # Accepted store-name aliases ("HEB" shown as "H-E-B"); usually empty.
     from events.retailer_aliases import accepted_alias_map
@@ -572,7 +676,11 @@ def _compute_tenant_field_efficiency(
     banners_seen: set[str] = set()
     for r in recaps:
         fields = pairs.get(r.id, [])
-        sampled = _consumers_sampled_from_fields(fields) or 0
+        sampled = (
+            _consumers_sampled_from_fields(fields)
+            or _samples_given_from_fields(fields)
+            or 0
+        )
         sold = _sold_units_from_fields(fields) or 0
         wd, hr, hours = _event_when_hours(r)
         store = _resolve_efficiency_store(r, aliases)

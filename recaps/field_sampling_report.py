@@ -99,12 +99,40 @@ def _ytd_window() -> tuple[datetime, datetime]:
     return start, now
 
 
+def _apply_event_territory_and_distributor(
+    qs,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+):
+    if not states and not chains and not distributor_ids:
+        return qs
+    from events.distributor_scope import event_distributor_q
+    from utils.graphql.territory import event_chains_q, event_states_q
+
+    st_q = event_states_q(states, prefix="")
+    if st_q is not None:
+        qs = qs.filter(st_q)
+    ch_q = event_chains_q(chains, prefix="")
+    if ch_q is not None:
+        qs = qs.filter(ch_q)
+    if distributor_ids:
+        qs = qs.filter(event_distributor_q(distributor_ids))
+    return qs
+
+
 def _windowed_recaps(
     tenant_id: int,
     start: datetime,
     end: datetime,
     event_type_id: int | None = None,
     market: str | None = None,
+    *,
+    approved_only: bool = False,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ):
     """The ONE recap set every count on this report is built from — the SKU
     rows and the headline samples figure both read it, so the headline can
@@ -115,12 +143,30 @@ def _windowed_recaps(
     event type, optionally one metro label. Unlike the metro breakdown, an
     event whose name doesn't follow the "<Market> — <Corridor>" convention is
     KEPT when no market filter is set: it has no metro, but its samples still
-    happened.
+    happened. Archived recaps are always excluded; ``approved_only=True``
+    enforces ``approved=True`` (for client-facing views).
     """
-    base = CustomRecap.objects.filter(tenant_id=tenant_id)
+    base = CustomRecap.objects.filter(
+        tenant_id=tenant_id,
+        archived_at__isnull=True,
+    )
+    if approved_only:
+        base = base.filter(approved=True)
     if event_type_id is not None:
         base = base.filter(event__event_type_id=event_type_id)
     windowed = _filter_event_window(base, "event__", (start, end))
+    if states or chains or distributor_ids:
+        from recaps.tenant_overview import _apply_recap_territory_and_distributor
+
+        windowed = _apply_recap_territory_and_distributor(
+            windowed,
+            is_custom=True,
+            recap_prefix="",
+            event_prefix="event__",
+            states=states,
+            chains=chains,
+            distributor_ids=distributor_ids,
+        )
 
     if market is not None:
         recap_ids = [
@@ -177,6 +223,11 @@ def sku_breakdown(
     end: datetime,
     event_type_id: int | None = None,
     market: str | None = None,
+    *,
+    approved_only: bool = False,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict:
     """Per-SKU sample totals for one tenant/window, with an honest fallback.
 
@@ -198,7 +249,17 @@ def sku_breakdown(
     ``market`` optionally restricts to one metro label (parsed the same
     way :func:`recaps.tenant_overview.tenant_metro_breakdown` does).
     """
-    windowed = _windowed_recaps(tenant_id, start, end, event_type_id, market)
+    windowed = _windowed_recaps(
+        tenant_id,
+        start,
+        end,
+        event_type_id,
+        market,
+        approved_only=approved_only,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    )
 
     structured = (
         CustomRecapProductSample.objects.filter(custom_recap__in=windowed)
@@ -253,6 +314,11 @@ def samples_per_hour(
     end: datetime,
     event_type_id: int | None = None,
     market: str | None = None,
+    *,
+    approved_only: bool = False,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict:
     """Total samples ÷ total labor hours for one tenant/window.
 
@@ -282,8 +348,28 @@ def samples_per_hour(
     """
     from events.pnl import event_pnl_rows
 
-    windowed = _windowed_recaps(tenant_id, start, end, event_type_id, market)
-    sku = sku_breakdown(tenant_id, start, end, event_type_id, market)
+    windowed = _windowed_recaps(
+        tenant_id,
+        start,
+        end,
+        event_type_id,
+        market,
+        approved_only=approved_only,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    )
+    sku = sku_breakdown(
+        tenant_id,
+        start,
+        end,
+        event_type_id,
+        market,
+        approved_only=approved_only,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    )
     if sku["mode"] == "quantity":
         samples = sum(item["total"] for item in sku["items"])
         basis = "units"
@@ -294,6 +380,12 @@ def samples_per_hour(
     if event_type_id is not None:
         events_qs = events_qs.filter(event_type_id=event_type_id)
     events_qs = _filter_event_window(events_qs, "", (start, end))
+    events_qs = _apply_event_territory_and_distributor(
+        events_qs,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    )
     if market is not None:
         qualifying_ids = {
             eid
@@ -327,6 +419,10 @@ def locations_hit(
     end: datetime,
     event_type_id: int | None = None,
     market: str | None = None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> list[dict]:
     """Distinct stops actually run in [start, end) — one row per event
     whose name follows the "<Market> — <Corridor> · <date>" convention;
@@ -338,6 +434,12 @@ def locations_hit(
     if event_type_id is not None:
         qs = qs.filter(event_type_id=event_type_id)
     qs = _filter_event_window(qs, "", (start, end))
+    qs = _apply_event_territory_and_distributor(
+        qs,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    )
 
     rows = []
     for name, evtdate, address in qs.values_list("name", "_evtdate", "address"):
@@ -363,6 +465,10 @@ def upcoming_shifts(
     event_type_id: int | None = None,
     market: str | None = None,
     days: int = 7,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict:
     """This tenant's next ``days`` days of scheduled shifts — ALWAYS
     relative to right now, independent of whatever historical window the
@@ -383,6 +489,12 @@ def upcoming_shifts(
     )
     if event_type_id is not None:
         qs = qs.filter(event_type_id=event_type_id)
+    qs = _apply_event_territory_and_distributor(
+        qs,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    )
     qs = qs.order_by("start_time")
 
     items = []
@@ -408,6 +520,11 @@ def field_callouts(
     end: datetime,
     event_type_id: int | None = None,
     market: str | None = None,
+    *,
+    approved_only: bool = False,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> list[dict]:
     """Free-text BA notes/feedback from recaps in [start, end), tagged with
     their event's date/market/corridor — the deterministic, no-AI "things
@@ -418,10 +535,27 @@ def field_callouts(
     cleaned text (mirrors :func:`recaps.tenant_sentiment.
     gather_consumer_feedback`'s dedup posture).
     """
-    base = CustomRecap.objects.filter(tenant_id=tenant_id)
+    base = CustomRecap.objects.filter(
+        tenant_id=tenant_id,
+        archived_at__isnull=True,
+    )
+    if approved_only:
+        base = base.filter(approved=True)
     if event_type_id is not None:
         base = base.filter(event__event_type_id=event_type_id)
     windowed = _filter_event_window(base, "event__", (start, end))
+    if states or chains or distributor_ids:
+        from recaps.tenant_overview import _apply_recap_territory_and_distributor
+
+        windowed = _apply_recap_territory_and_distributor(
+            windowed,
+            is_custom=True,
+            recap_prefix="",
+            event_prefix="event__",
+            states=states,
+            chains=chains,
+            distributor_ids=distributor_ids,
+        )
 
     placement: dict[int, tuple[str | None, str | None, object]] = {}
     for recap_id, name, evtdate in windowed.values_list(
@@ -476,6 +610,11 @@ def build_field_sampling_report(
     end: datetime,
     event_type_id: int | None = None,
     market: str | None = None,
+    *,
+    approved_only: bool = False,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict:
     """Everything the Field Sampling Report page needs, in one call:
     samples/hour, YTD + selected-window SKU breakdowns, locations hit,
@@ -488,19 +627,54 @@ def build_field_sampling_report(
     days from now, regardless of both.
     """
     ytd_start, ytd_end = _ytd_window()
+    scope_kw = {
+        "states": states,
+        "chains": chains,
+        "distributor_ids": distributor_ids,
+    }
     return {
         "samples_per_hour": samples_per_hour(
-            tenant_id, start, end, event_type_id, market
+            tenant_id,
+            start,
+            end,
+            event_type_id,
+            market,
+            approved_only=approved_only,
+            **scope_kw,
         ),
         "ytd_sku_breakdown": sku_breakdown(
-            tenant_id, ytd_start, ytd_end, event_type_id, market
+            tenant_id,
+            ytd_start,
+            ytd_end,
+            event_type_id,
+            market,
+            approved_only=approved_only,
+            **scope_kw,
         ),
         "week_sku_breakdown": sku_breakdown(
-            tenant_id, start, end, event_type_id, market
+            tenant_id,
+            start,
+            end,
+            event_type_id,
+            market,
+            approved_only=approved_only,
+            **scope_kw,
         ),
-        "locations_hit": locations_hit(tenant_id, start, end, event_type_id, market),
-        "upcoming": upcoming_shifts(tenant_id, event_type_id, market),
-        "callouts": field_callouts(tenant_id, start, end, event_type_id, market),
+        "locations_hit": locations_hit(
+            tenant_id, start, end, event_type_id, market, **scope_kw
+        ),
+        "upcoming": upcoming_shifts(
+            tenant_id, event_type_id, market, **scope_kw
+        ),
+        "callouts": field_callouts(
+            tenant_id,
+            start,
+            end,
+            event_type_id,
+            market,
+            approved_only=approved_only,
+            **scope_kw,
+        ),
     }
 
 

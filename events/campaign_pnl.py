@@ -13,13 +13,13 @@ from __future__ import annotations
 from datetime import date as _date
 
 import strawberry
-from asgiref.sync import sync_to_async
 from strawberry.relay import to_base64
 
 from events.models import Event
-from utils.graphql.permissions import IsClientOrSparkAdmin
-from utils.graphql.mixins import resolve_id_to_int
 from events.staffing_board import _accessible_tenants
+from utils.db import run_offthread
+from utils.graphql.mixins import resolve_id_to_int
+from utils.graphql.permissions import IsClientOrSparkAdmin
 
 
 def _per(cost: float, count: int) -> float | None:
@@ -96,6 +96,93 @@ class CampaignCostReport:
     unbilled_estimated_revenue: float = 0.0
 
 
+def _compute_tenant_cost_row(
+    tid: int,
+    tenant_name: str,
+    start: _date,
+    end: _date,
+) -> dict | None:
+    """Compute one tenant's campaign cost rollup (and raw totals for aggregation)."""
+    from events.pnl import event_pnl_rows
+
+    ev_rows = event_pnl_rows(tid, start, end)
+    if not ev_rows:
+        return None
+    labor = sum(r["labor_cost"] for r in ev_rows)
+    spend = sum(r["spend"] for r in ev_rows)
+    total = sum(r["total_cost"] for r in ev_rows)
+    hours = sum(r["hours"] for r in ev_rows)
+    shifts = sum(r["ba_count"] for r in ev_rows)
+    missing = sum(1 for r in ev_rows if r.get("missing_rates"))
+
+    billable_vals = [
+        float(r["billable_revenue"])
+        for r in ev_rows
+        if r.get("billable_revenue") is not None
+    ]
+    invoiced_vals = [
+        float(r["invoiced_revenue"])
+        for r in ev_rows
+        if r.get("invoiced_revenue") is not None
+    ]
+    row_billable = round(sum(billable_vals), 2) if billable_vals else None
+    row_invoiced = round(sum(invoiced_vals), 2) if invoiced_vals else None
+    if row_billable is not None:
+        row_margin = round(row_billable - total, 2)
+        row_margin_pct = (
+            round((row_margin / row_billable) * 100.0, 1)
+            if row_billable > 0
+            else None
+        )
+    else:
+        row_margin = None
+        row_margin_pct = None
+
+    unbilled_rows = [r for r in ev_rows if not r.get("is_billed")]
+    row_unbilled_count = len(unbilled_rows)
+    row_unbilled_est = round(
+        sum(
+            float(r["billable_revenue"])
+            for r in unbilled_rows
+            if r.get("billable_revenue") is not None
+        ),
+        2,
+    )
+    produced = _program_output(tid, start, end)
+    return {
+        "labor": labor,
+        "spend": spend,
+        "total": total,
+        "billable": row_billable,
+        "invoiced": row_invoiced,
+        "unbilled_count": row_unbilled_count,
+        "unbilled_est": row_unbilled_est,
+        "row": CampaignCostRow(
+            samples=produced["samples"],
+            engagements=produced["engagements"],
+            units_sold=produced["units_sold"],
+            cost_per_sample=_per(total, produced["samples"]),
+            cost_per_engagement=_per(total, produced["engagements"]),
+            cost_per_unit_sold=_per(total, produced["units_sold"]),
+            tenant_id=to_base64("TenantType", tid),
+            tenant_name=tenant_name or "(unnamed)",
+            events=len(ev_rows),
+            shifts=shifts,
+            hours=round(hours, 2),
+            labor_cost=round(labor, 2),
+            spend=round(spend, 2),
+            total_cost=round(total, 2),
+            events_missing_rates=missing,
+            billable_revenue=row_billable,
+            invoiced_revenue=row_invoiced,
+            gross_margin=row_margin,
+            gross_margin_pct=row_margin_pct,
+            unbilled_events_count=row_unbilled_count,
+            unbilled_estimated_revenue=row_unbilled_est,
+        ),
+    }
+
+
 @strawberry.type
 class CampaignPnlQueries:
     @strawberry.field(permission_classes=[IsClientOrSparkAdmin])
@@ -109,7 +196,7 @@ class CampaignPnlQueries:
         """Per-campaign (brand) cost roll-up over [start_date, end_date].
         Tenant-scoped; labor + spend are real, margin is left to the caller."""
         user = info.context.request.user
-        is_admin, allowed = await _accessible_tenants(user)
+        is_admin, _allowed = await _accessible_tenants(user)
         resolved_tid = None
         if tenant_id is not None:
             try:
@@ -118,7 +205,7 @@ class CampaignPnlQueries:
                 resolved_tid = None
 
         def _go():
-            from events.pnl import event_pnl_rows
+            from recaps.report_cache import cached_tenant_report
 
             try:
                 start = _date.fromisoformat(str(start_date))
@@ -126,6 +213,111 @@ class CampaignPnlQueries:
             except (TypeError, ValueError):
                 return CampaignCostReport(
                     start_date=str(start_date), end_date=str(end_date), rows=[]
+                )
+
+            # Internal BA labor pay is strictly Ignite ops-only; never expose
+            # ambassador hourly pay as brand cost to client or agency roles.
+            if not is_admin:
+                return CampaignCostReport(
+                    start_date=start.isoformat(),
+                    end_date=end.isoformat(),
+                    rows=[],
+                )
+
+            def _compute_for_tenants(target_ids: set[int]) -> CampaignCostReport:
+                if not target_ids:
+                    return CampaignCostReport(
+                        start_date=start.isoformat(),
+                        end_date=end.isoformat(),
+                        rows=[],
+                    )
+                from tenants.models import Tenant
+
+                names = dict(
+                    Tenant.objects.filter(id__in=target_ids).values_list("id", "name")
+                )
+
+                rows: list[CampaignCostRow] = []
+                t_labor = t_spend = t_total = 0.0
+                t_billable = t_invoiced = 0.0
+                any_billable = any_invoiced = False
+                t_unbilled_count = 0
+                t_unbilled_est = 0.0
+                start_iso = start.isoformat()
+                end_iso = end.isoformat()
+                for tid in sorted(target_ids):
+                    tname = names.get(tid) or "(unnamed)"
+                    entry = cached_tenant_report(
+                        "campaignCostTenantRow",
+                        tid,
+                        {"s": start_iso, "e": end_iso, "adm": True},
+                        lambda _tid=tid, _name=tname: _compute_tenant_cost_row(
+                            _tid, _name, start, end
+                        ),
+                        deepcopy_result=False,
+                    )
+                    if entry is None:
+                        continue
+                    t_labor += entry["labor"]
+                    t_spend += entry["spend"]
+                    t_total += entry["total"]
+                    if entry["billable"] is not None:
+                        t_billable += entry["billable"]
+                        any_billable = True
+                    if entry["invoiced"] is not None:
+                        t_invoiced += entry["invoiced"]
+                        any_invoiced = True
+                    t_unbilled_count += entry["unbilled_count"]
+                    t_unbilled_est += entry["unbilled_est"]
+                    rows.append(entry["row"])
+
+                rows.sort(key=lambda r: r.total_cost, reverse=True)
+                rep_billable = round(t_billable, 2) if any_billable else None
+                rep_invoiced = round(t_invoiced, 2) if any_invoiced else None
+                if rep_billable is not None:
+                    rep_margin = round(rep_billable - t_total, 2)
+                    rep_margin_pct = (
+                        round((rep_margin / rep_billable) * 100.0, 1)
+                        if rep_billable > 0
+                        else None
+                    )
+                else:
+                    rep_margin = None
+                    rep_margin_pct = None
+                return CampaignCostReport(
+                    start_date=start_iso,
+                    end_date=end_iso,
+                    rows=rows,
+                    total_labor=round(t_labor, 2),
+                    total_spend=round(t_spend, 2),
+                    total_cost=round(t_total, 2),
+                    billable_revenue=rep_billable,
+                    invoiced_revenue=rep_invoiced,
+                    gross_margin=rep_margin,
+                    gross_margin_pct=rep_margin_pct,
+                    unbilled_events_count=t_unbilled_count,
+                    unbilled_estimated_revenue=round(t_unbilled_est, 2),
+                )
+
+            if resolved_tid is not None:
+                return cached_tenant_report(
+                    "campaignCost",
+                    resolved_tid,
+                    {"s": start.isoformat(), "e": end.isoformat(), "adm": True},
+                    lambda: _compute_for_tenants(
+                        {
+                            t
+                            for t in Event.objects.filter(
+                                tenant_id=resolved_tid,
+                                date__date__gte=start,
+                                date__date__lte=end,
+                            )
+                            .values_list("tenant_id", flat=True)
+                            .distinct()
+                            if t is not None
+                        }
+                    ),
+                    deepcopy_result=False,
                 )
 
             # Which tenants are in scope AND actually have events in range.
@@ -137,140 +329,6 @@ class CampaignPnlQueries:
                 .distinct()
             )
             tenant_ids = {t for t in tid_qs if t is not None}
-            if resolved_tid is not None:
-                tenant_ids &= {resolved_tid}
-            # Internal BA labor pay is strictly Ignite ops-only; never expose
-            # ambassador hourly pay as brand cost to client or agency roles.
-            if not is_admin:
-                return CampaignCostReport(
-                    start_date=start.isoformat(),
-                    end_date=end.isoformat(),
-                    rows=[],
-                )
-            if not tenant_ids:
-                return CampaignCostReport(
-                    start_date=start.isoformat(), end_date=end.isoformat(), rows=[]
-                )
+            return _compute_for_tenants(tenant_ids)
 
-            from tenants.models import Tenant
-
-            names = dict(
-                Tenant.objects.filter(id__in=tenant_ids).values_list("id", "name")
-            )
-
-            rows: list[CampaignCostRow] = []
-            t_labor = t_spend = t_total = 0.0
-            t_billable = t_invoiced = 0.0
-            any_billable = any_invoiced = False
-            t_unbilled_count = 0
-            t_unbilled_est = 0.0
-            for tid in tenant_ids:
-                ev_rows = event_pnl_rows(tid, start, end)
-                if not ev_rows:
-                    continue
-                labor = sum(r["labor_cost"] for r in ev_rows)
-                spend = sum(r["spend"] for r in ev_rows)
-                total = sum(r["total_cost"] for r in ev_rows)
-                hours = sum(r["hours"] for r in ev_rows)
-                shifts = sum(r["ba_count"] for r in ev_rows)
-                missing = sum(1 for r in ev_rows if r.get("missing_rates"))
-
-                billable_vals = [
-                    float(r["billable_revenue"])
-                    for r in ev_rows
-                    if r.get("billable_revenue") is not None
-                ]
-                invoiced_vals = [
-                    float(r["invoiced_revenue"])
-                    for r in ev_rows
-                    if r.get("invoiced_revenue") is not None
-                ]
-                row_billable = round(sum(billable_vals), 2) if billable_vals else None
-                row_invoiced = round(sum(invoiced_vals), 2) if invoiced_vals else None
-                if row_billable is not None:
-                    row_margin = round(row_billable - total, 2)
-                    row_margin_pct = (
-                        round((row_margin / row_billable) * 100.0, 1)
-                        if row_billable > 0
-                        else None
-                    )
-                    t_billable += row_billable
-                    any_billable = True
-                else:
-                    row_margin = None
-                    row_margin_pct = None
-                if row_invoiced is not None:
-                    t_invoiced += row_invoiced
-                    any_invoiced = True
-
-                unbilled_rows = [r for r in ev_rows if not r.get("is_billed")]
-                row_unbilled_count = len(unbilled_rows)
-                row_unbilled_est = round(
-                    sum(
-                        float(r["billable_revenue"])
-                        for r in unbilled_rows
-                        if r.get("billable_revenue") is not None
-                    ),
-                    2,
-                )
-                t_unbilled_count += row_unbilled_count
-                t_unbilled_est += row_unbilled_est
-
-                t_labor += labor
-                t_spend += spend
-                t_total += total
-                produced = _program_output(tid, start, end)
-                rows.append(
-                    CampaignCostRow(
-                        samples=produced["samples"],
-                        engagements=produced["engagements"],
-                        units_sold=produced["units_sold"],
-                        cost_per_sample=_per(total, produced["samples"]),
-                        cost_per_engagement=_per(total, produced["engagements"]),
-                        cost_per_unit_sold=_per(total, produced["units_sold"]),
-                        tenant_id=to_base64("TenantType", tid),
-                        tenant_name=names.get(tid) or "(unnamed)",
-                        events=len(ev_rows),
-                        shifts=shifts,
-                        hours=round(hours, 2),
-                        labor_cost=round(labor, 2),
-                        spend=round(spend, 2),
-                        total_cost=round(total, 2),
-                        events_missing_rates=missing,
-                        billable_revenue=row_billable,
-                        invoiced_revenue=row_invoiced,
-                        gross_margin=row_margin,
-                        gross_margin_pct=row_margin_pct,
-                        unbilled_events_count=row_unbilled_count,
-                        unbilled_estimated_revenue=row_unbilled_est,
-                    )
-                )
-            rows.sort(key=lambda r: r.total_cost, reverse=True)
-            rep_billable = round(t_billable, 2) if any_billable else None
-            rep_invoiced = round(t_invoiced, 2) if any_invoiced else None
-            if rep_billable is not None:
-                rep_margin = round(rep_billable - t_total, 2)
-                rep_margin_pct = (
-                    round((rep_margin / rep_billable) * 100.0, 1)
-                    if rep_billable > 0
-                    else None
-                )
-            else:
-                rep_margin = None
-                rep_margin_pct = None
-            return CampaignCostReport(
-                start_date=start.isoformat(),
-                end_date=end.isoformat(),
-                rows=rows,
-                total_labor=round(t_labor, 2),
-                total_spend=round(t_spend, 2),
-                total_cost=round(t_total, 2),
-                billable_revenue=rep_billable,
-                invoiced_revenue=rep_invoiced,
-                gross_margin=rep_margin,
-                gross_margin_pct=rep_margin_pct,
-                unbilled_events_count=t_unbilled_count,
-                unbilled_estimated_revenue=round(t_unbilled_est, 2),
-            )
-
-        return await sync_to_async(_go)()
+        return await run_offthread(_go)

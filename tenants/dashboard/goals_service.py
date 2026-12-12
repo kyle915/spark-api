@@ -128,15 +128,17 @@ def upsert_goals(
 
 
 # ---------------------------------------------------------------------------
-# Current values (from events + ConsumerEngagements)
+# Current values (from events + legacy ConsumerEngagements + CustomRecap)
 # ---------------------------------------------------------------------------
 
 def _event_date_range_q(start_date: date, end_date: date) -> Q:
-    """Q object to filter events by date range (date, start_time, or request date)."""
+    """Index-friendly Q object to filter events by date range (date, start_time, or request date)."""
+    from utils.date_bounds import date_range_q
+
     return (
-        Q(date__date__gte=start_date, date__date__lte=end_date)
-        | Q(start_time__date__gte=start_date, start_time__date__lte=end_date)
-        | Q(request__date__date__gte=start_date, request__date__date__lte=end_date)
+        date_range_q("date", start=start_date, end=end_date)
+        | date_range_q("start_time", start=start_date, end=end_date)
+        | date_range_q("request__date", start=start_date, end=end_date)
     )
 
 
@@ -149,32 +151,79 @@ def get_current_values_for_user(
     """
     Compute current (actual) values for a user in the given date range.
 
-    Events: tenant + rmm_asigned=user + date in range.
-    Consumer metrics: aggregated from ConsumerEngagements for recaps of those events.
+    Events: tenant + rmm_asigned=user + date in range (excluding soft-deleted
+    requests, dashboard-excluded events, and agency-only events).
+    Consumer metrics: aggregated from approved, non-archived legacy
+    ConsumerEngagements AND CustomRecap KPI field values for those events.
     """
+    from recaps.aggregates import client_counted_q, exclude_non_aggregate_recaps
+    from recaps.models import CustomFieldValue
+    from recaps.tenant_overview import (
+        _add_audience_from_pairs,
+        kpi_field_map_for_templates,
+    )
+    from recaps.types import _consumers_sampled_from_fields
+
     date_q = _event_date_range_q(start_date, end_date)
-    events_qs = Event.objects.exclude(
-        request__deleted_at__isnull=False
-    ).filter(
-        tenant_id=tenant_id,
-        rmm_asigned_id=user_id,
-    ).filter(date_q)
-    events_with_recaps = events_qs.filter(recaps__isnull=False).distinct()
+    events_qs = (
+        Event.objects.exclude(request__deleted_at__isnull=False)
+        .filter(
+            tenant_id=tenant_id,
+            rmm_asigned_id=user_id,
+            exclude_from_dashboard=False,
+        )
+        .filter(date_q)
+    )
+    events_qs = exclude_non_aggregate_recaps(events_qs, "")
 
     current_events_count = events_qs.count()
 
     agg = ConsumerEngagements.objects.filter(
-        recap__event__in=events_with_recaps
+        client_counted_q("recap__"),
+        recap__event__in=events_qs,
     ).aggregate(
         total_consumers=Sum("total_consumer", default=0),
         brand_aware=Sum("brand_aware_consumers", default=0),
         willing=Sum("willing_to_purchase_consumers", default=0),
         first_time=Sum("first_time_consumers", default=0),
     )
-    total_consumers = agg["total_consumers"] or 0
-    brand_aware = agg["brand_aware"] or 0
-    willing = agg["willing"] or 0
-    first_time = agg["first_time"] or 0
+
+    custom_consumers = 0
+    custom_audience = {
+        "first_time_consumers": 0,
+        "brand_aware_consumers": 0,
+        "willing_to_purchase": 0,
+    }
+    tagged_by_fid = kpi_field_map_for_templates(tenant_id)
+    if tagged_by_fid:
+        cfv_rows = (
+            exclude_non_aggregate_recaps(
+                CustomFieldValue.objects.filter(
+                    client_counted_q("custom_recap__"),
+                    custom_field_id__in=list(tagged_by_fid),
+                    custom_recap__tenant_id=tenant_id,
+                    custom_recap__event__in=events_qs,
+                ),
+                "custom_recap__event__",
+            )
+            .values_list("custom_recap_id", "custom_field_id", "value")
+            .order_by("custom_recap_id")
+        )
+        per_recap: dict[int, list[tuple[str | None, str | None]]] = {}
+        for recap_id, field_id, value in cfv_rows.iterator():
+            per_recap.setdefault(recap_id, []).append(
+                (tagged_by_fid.get(int(field_id)), value)
+            )
+        for pairs in per_recap.values():
+            _add_audience_from_pairs(pairs, custom_audience)
+            cs = _consumers_sampled_from_fields(pairs)
+            if cs is not None:
+                custom_consumers += int(cs)
+
+    total_consumers = (agg["total_consumers"] or 0) + custom_consumers
+    brand_aware = (agg["brand_aware"] or 0) + custom_audience["brand_aware_consumers"]
+    willing = (agg["willing"] or 0) + custom_audience["willing_to_purchase"]
+    first_time = (agg["first_time"] or 0) + custom_audience["first_time_consumers"]
 
     brand_awareness_pct = clamp_percentage(
         (brand_aware / total_consumers * 100) if total_consumers else 0.0

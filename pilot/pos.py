@@ -944,11 +944,23 @@ def build_retailer_pos_measurement(
 
     # Index all historical matched rows by (store_key, product_id) for trailing
     # non-demo baseline fallback when baseline_units wasn't provided inline.
-    all_hist_qs = RetailerSalesRow.objects.filter(
-        tenant=access.tenant,
-        sales_import__is_active_version=True,
-        match_status=RetailerSalesRow.MATCH_MATCHED,
-    ).exclude(week_start__isnull=True)
+    all_hist_qs = (
+        RetailerSalesRow.objects.filter(
+            tenant=access.tenant,
+            sales_import__is_active_version=True,
+            match_status=RetailerSalesRow.MATCH_MATCHED,
+        )
+        .exclude(week_start__isnull=True)
+        .only(
+            "id",
+            "store_key",
+            "product_id",
+            "week_start",
+            "register_units",
+            "has_pack_change",
+            "has_stockout",
+        )
+    )
     if store_key:
         all_hist_qs = all_hist_qs.filter(store_key=store_key)
     all_hist_matched = list(all_hist_qs.order_by("week_start"))

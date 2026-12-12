@@ -888,6 +888,27 @@ def _event_state_code(event) -> str:
     return ""
 
 
+_SHELF_SUMMARY_FILE_ONLY_FIELDS = (
+    "id",
+    "custom_recap_id",
+    "shelf_reading__id",
+    "shelf_reading__custom_recap_file_id",
+    "shelf_reading__status",
+    "shelf_reading__product_on_shelf",
+    "shelf_reading__facings",
+    "shelf_reading__price_tag_visible",
+    "shelf_reading__price",
+    "shelf_reading__out_of_stock_gap",
+    "shelf_correction__id",
+    "shelf_correction__custom_recap_file_id",
+    "shelf_correction__product_on_shelf",
+    "shelf_correction__facings",
+    "shelf_correction__price_tag_visible",
+    "shelf_correction__price",
+    "shelf_correction__out_of_stock_gap",
+)
+
+
 def shelf_summary(
     tenant_id: int,
     start: date | None,
@@ -904,6 +925,47 @@ def shelf_summary(
     answer. ``unread_visits`` are visits whose shelf photos have none yet.
     No ambassador, no staff note.
     """
+    from recaps.report_cache import cached_tenant_report
+    from utils.graphql.territory import normalize_chains, normalize_states
+
+    norm_states = sorted(normalize_states(states))
+    norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+    norm_dist = sorted({int(d) for d in distributor_ids}) if distributor_ids else []
+    cache_params: dict = {
+        "start": start.isoformat() if start else None,
+        "end": end.isoformat() if end else None,
+    }
+    if norm_states:
+        cache_params["states"] = norm_states
+    if norm_chains:
+        cache_params["chains"] = norm_chains
+    if norm_dist:
+        cache_params["dist"] = norm_dist
+
+    return cached_tenant_report(
+        "shelf_summary",
+        tenant_id,
+        cache_params,
+        lambda: _shelf_summary_uncached(
+            tenant_id,
+            start,
+            end,
+            states=norm_states or None,
+            chains=norm_chains or None,
+            distributor_ids=norm_dist or None,
+        ),
+    )
+
+
+def _shelf_summary_uncached(
+    tenant_id: int,
+    start: date | None,
+    end: date | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+) -> dict:
     from events.distributor_scope import recap_distributor_q
     from recaps.models import CustomRecap, CustomRecapFile
     from recaps.tenant_overview import (
@@ -932,6 +994,15 @@ def shelf_summary(
         recaps = recaps.filter(recap_distributor_q(distributor_ids))
     recap_ids = list(recaps.values_list("id", flat=True).distinct())
 
+    counts = {"visits": 0, "on_shelf": 0, "not_found": 0, "unclear": 0, "price_tag": 0}
+    if not recap_ids:
+        return {
+            **counts,
+            "unread_visits": 0,
+            "not_found_stores": [],
+            "not_found_more": 0,
+        }
+
     by_recap: dict[int, list[dict | None]] = {}
     files = (
         CustomRecapFile.objects.filter(
@@ -940,6 +1011,7 @@ def shelf_summary(
         )
         .filter(_image_q())
         .select_related("shelf_reading", "shelf_correction")
+        .only(*_SHELF_SUMMARY_FILE_ONLY_FIELDS)
     )
     for recap_file in files:
         by_recap.setdefault(recap_file.custom_recap_id, []).append(
@@ -949,7 +1021,6 @@ def shelf_summary(
             )
         )
 
-    counts = {"visits": 0, "on_shelf": 0, "not_found": 0, "unclear": 0, "price_tag": 0}
     unread_visits = 0
     not_found_ids: list[int] = []
     for recap_id, answers in by_recap.items():

@@ -354,7 +354,9 @@ def tenant_recap_field_totals(
     if distributor_ids:
         from events.distributor_scope import recap_distributor_q
 
-        qs = qs.filter(recap_distributor_q(distributor_ids, prefix="custom_recap__event__"))
+        qs = qs.filter(
+            recap_distributor_q(distributor_ids, event_prefix="custom_recap__event__")
+        )
     base = qs.order_by("custom_recap_id", "id")
     if not one_per_booth_day:
         rows = base.values_list(

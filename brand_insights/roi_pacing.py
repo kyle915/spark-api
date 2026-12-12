@@ -244,7 +244,11 @@ def _visits_qs(
 
 
 def _spent_for_visits(
-    visits, *, today: date, visit_ids: list[int] | None = None
+    visits,
+    *,
+    today: date,
+    visit_ids: list[int] | None = None,
+    lines_by_visit: dict[int, list[BrandCostLine]] | None = None,
 ) -> tuple[Decimal, int]:
     """Return (spent, incomplete_visit_count) for the given visit queryset or list.
 
@@ -260,10 +264,13 @@ def _spent_for_visits(
     if not resolved_ids:
         return ZERO, 0
 
-    lines = BrandCostLine.objects.filter(canonical_visit_id__in=resolved_ids)
-    by_visit: dict[int, list[BrandCostLine]] = {}
-    for line in lines:
-        by_visit.setdefault(line.canonical_visit_id, []).append(line)
+    if lines_by_visit is None:
+        lines = BrandCostLine.objects.filter(canonical_visit_id__in=resolved_ids)
+        by_visit: dict[int, list[BrandCostLine]] = {}
+        for line in lines:
+            by_visit.setdefault(line.canonical_visit_id, []).append(line)
+    else:
+        by_visit = lines_by_visit
 
     spent = ZERO
     incomplete = 0
@@ -297,6 +304,60 @@ def _spent_for_visits(
     return quantize_money(spent), incomplete
 
 
+def _load_open_rebooks(
+    access: ResolvedWorkspaceAccess,
+) -> list[StoreRecommendationAction]:
+    qs = StoreRecommendationAction.objects.filter(
+        tenant=access.tenant,
+        action_type=StoreRecommendationAction.ACTION_REBOOK,
+        budget_amount__isnull=False,
+    ).exclude(
+        status__in={
+            StoreRecommendationAction.STATUS_COMPLETED,
+            StoreRecommendationAction.STATUS_CANCELLED,
+            StoreRecommendationAction.STATUS_DECLINED,
+        }
+    )
+    if access.is_provider_scoped and access.provider_id:
+        qs = qs.filter(provider_id=access.provider_id)
+    return list(qs)
+
+
+def _committed_from_preloaded(
+    *,
+    visits: list[CanonicalVisit],
+    lines_by_visit: dict[int, list[BrandCostLine]],
+    open_rebooks: list[StoreRecommendationAction],
+    start: date,
+    end: date,
+    today: date,
+) -> Decimal:
+    """Pure committed-spend rollup from preloaded visits, cost lines, and rebooks."""
+    committed = ZERO
+    for visit in visits:
+        if visit.visit_date < today:
+            continue
+        if visit.status not in {
+            CanonicalVisit.STATUS_SCHEDULED,
+            CanonicalVisit.STATUS_IN_PROGRESS,
+        }:
+            continue
+        v_lines = lines_by_visit.get(visit.id, ())
+        if any(line.amount is not None for line in v_lines):
+            continue
+        if visit.cached_cost_incomplete or visit.cached_total_cost is None:
+            if visit.cached_supported_cost and visit.cached_supported_cost > ZERO:
+                committed += quantize_money(visit.cached_supported_cost)
+
+    for action in open_rebooks:
+        if action.target_date is None or (start <= action.target_date <= end):
+            if action.outcome_visit_id:
+                continue
+            committed += quantize_money(action.budget_amount or ZERO)
+
+    return quantize_money(committed)
+
+
 def _committed_amount(
     access: ResolvedWorkspaceAccess,
     start: date,
@@ -311,7 +372,7 @@ def _committed_amount(
     Skips visits that already contributed known ``BrandCostLine`` amounts to
     spent, so incomplete cache estimates are never double-counted.
     """
-    future = (
+    future = list(
         _visits_qs(access, start, end, states=states, chains=chains)
         .filter(visit_date__gte=today)
         .filter(
@@ -321,45 +382,22 @@ def _committed_amount(
             }
         )
     )
-    future_ids = list(future.values_list("id", flat=True))
-    already_in_spent = set(
-        BrandCostLine.objects.filter(
+    future_ids = [v.id for v in future]
+    lines_by_visit: dict[int, list[BrandCostLine]] = {}
+    if future_ids:
+        for line in BrandCostLine.objects.filter(
             canonical_visit_id__in=future_ids,
             amount__isnull=False,
-        ).values_list("canonical_visit_id", flat=True)
+        ):
+            lines_by_visit.setdefault(line.canonical_visit_id, []).append(line)
+    return _committed_from_preloaded(
+        visits=future,
+        lines_by_visit=lines_by_visit,
+        open_rebooks=_load_open_rebooks(access),
+        start=start,
+        end=end,
+        today=today,
     )
-    committed = ZERO
-    for visit in future:
-        if visit.id in already_in_spent:
-            continue
-        if visit.cached_cost_incomplete or visit.cached_total_cost is None:
-            # Prefer agreement demo fee cache when present; else skip unknown.
-            if visit.cached_supported_cost and visit.cached_supported_cost > ZERO:
-                committed += quantize_money(visit.cached_supported_cost)
-        # Fully costed future visits already count in spent; skipped above.
-
-    open_rebooks = StoreRecommendationAction.objects.filter(
-        tenant=access.tenant,
-        action_type=StoreRecommendationAction.ACTION_REBOOK,
-        budget_amount__isnull=False,
-    ).exclude(
-        status__in={
-            StoreRecommendationAction.STATUS_COMPLETED,
-            StoreRecommendationAction.STATUS_CANCELLED,
-            StoreRecommendationAction.STATUS_DECLINED,
-        }
-    )
-    if access.is_provider_scoped and access.provider_id:
-        open_rebooks = open_rebooks.filter(provider_id=access.provider_id)
-    for action in open_rebooks:
-        # Count rebook budgets targeting this month (or undated).
-        if action.target_date is None or (start <= action.target_date <= end):
-            # Skip if a return visit was already linked (avoid double count).
-            if action.outcome_visit_id:
-                continue
-            committed += quantize_money(action.budget_amount or ZERO)
-
-    return quantize_money(committed)
 
 
 def _pace_status(
@@ -386,23 +424,35 @@ def _pace_status(
     return "on_track", "Spending is within about 15% of expected pace."
 
 
-def load_targets(tenant_id: int, month: date) -> list[ScopeTarget]:
+def _load_targets_for_months(
+    tenant_id: int, month_starts: list[date]
+) -> dict[date, list[ScopeTarget]]:
     from brand_insights.models import DemoBudgetTarget
 
-    rows = DemoBudgetTarget.objects.filter(tenant_id=tenant_id, month=month).order_by(
-        "scope_type", "scope_key"
-    )
-    return [
-        ScopeTarget(
-            scope_type=r.scope_type,
-            scope_key=r.scope_key,
-            scope_label=r.scope_label or r.scope_key or r.scope_type,
-            target_amount=quantize_money(r.target_amount),
-            notes=r.notes or "",
-            uuid=str(r.uuid),
+    by_month: dict[date, list[ScopeTarget]] = {m: [] for m in month_starts}
+    if not month_starts:
+        return by_month
+    rows = DemoBudgetTarget.objects.filter(
+        tenant_id=tenant_id, month__in=month_starts
+    ).order_by("month", "scope_type", "scope_key")
+    for r in rows:
+        ms = r.month.replace(day=1)
+        by_month.setdefault(ms, []).append(
+            ScopeTarget(
+                scope_type=r.scope_type,
+                scope_key=r.scope_key,
+                scope_label=r.scope_label or r.scope_key or r.scope_type,
+                target_amount=quantize_money(r.target_amount),
+                notes=r.notes or "",
+                uuid=str(r.uuid),
+            )
         )
-        for r in rows
-    ]
+    return by_month
+
+
+def load_targets(tenant_id: int, month: date) -> list[ScopeTarget]:
+    month_start = month.replace(day=1)
+    return _load_targets_for_months(tenant_id, [month_start]).get(month_start, [])
 
 
 def workspace_target(targets: list[ScopeTarget]) -> Decimal | None:
@@ -412,17 +462,69 @@ def workspace_target(targets: list[ScopeTarget]) -> Decimal | None:
     return None
 
 
-def compute_budget_pacing(
+def _month_starts_ending_at(anchor: date, months: int) -> list[date]:
+    month_starts: list[date] = []
+    y, m = anchor.year, anchor.month
+    for _ in range(max(1, min(int(months), 12))):
+        month_starts.append(date(y, m, 1))
+        m -= 1
+        if m == 0:
+            m = 12
+            y -= 1
+    month_starts.reverse()
+    return month_starts
+
+
+def _load_bulk_pacing_bundle(
     access: ResolvedWorkspaceAccess,
     *,
-    month: date | None = None,
-    today: date | None = None,
+    month_starts: list[date],
     states: list[str] | None = None,
     chains: list[str] | None = None,
+) -> dict[str, Any]:
+    """Fetch visits, cost lines, open rebooks, and budget targets across ``month_starts``
+    in 4 flat queries total (replacing 6+ per-month queries)."""
+    overall_start = month_starts[0]
+    _, overall_end = month_bounds(month_starts[-1])
+    all_visits = list(
+        _visits_qs(access, overall_start, overall_end, states=states, chains=chains)
+    )
+    visits_by_month: dict[date, list[CanonicalVisit]] = {m: [] for m in month_starts}
+    for v in all_visits:
+        ms = v.visit_date.replace(day=1)
+        if ms in visits_by_month:
+            visits_by_month[ms].append(v)
+
+    lines_by_visit: dict[int, list[BrandCostLine]] = {}
+    if all_visits:
+        for line in BrandCostLine.objects.filter(
+            canonical_visit_id__in=[v.id for v in all_visits]
+        ):
+            lines_by_visit.setdefault(line.canonical_visit_id, []).append(line)
+
+    open_rebooks = _load_open_rebooks(access)
+    targets_by_month = _load_targets_for_months(access.tenant.id, month_starts)
+    return {
+        "month_starts": month_starts,
+        "visits_by_month": visits_by_month,
+        "lines_by_visit": lines_by_visit,
+        "open_rebooks": open_rebooks,
+        "targets_by_month": targets_by_month,
+    }
+
+
+def _compute_pacing_from_preloaded(
+    access: ResolvedWorkspaceAccess,
+    *,
+    month_start: date,
+    today: date,
+    visits_list: list[CanonicalVisit],
+    lines_by_visit: dict[int, list[BrandCostLine]],
+    open_rebooks: list[StoreRecommendationAction],
+    targets: list[ScopeTarget],
     include_ntb: bool = True,
+    ntb_maps: tuple[dict[int, tuple[int, int]], dict[str, tuple[int, int]]] | None = None,
 ) -> PacingSummary:
-    today = today or timezone.localdate()
-    month_start = (month or today).replace(day=1)
     start, end = month_bounds(month_start)
     days_in_month = end.day
     elapsed_days = max(1, min((today - start).days + 1, days_in_month))
@@ -432,21 +534,29 @@ def compute_budget_pacing(
         elapsed_days = days_in_month
     elapsed_pct = quantize_money(Decimal(elapsed_days) / Decimal(days_in_month))
 
-    visits = _visits_qs(access, start, end, states=states, chains=chains)
-    visits_list = list(visits)
     visit_count = len(visits_list)
     spent, incomplete = _spent_for_visits(
-        visits_list, today=today, visit_ids=[v.id for v in visits_list]
+        visits_list,
+        today=today,
+        visit_ids=[v.id for v in visits_list],
+        lines_by_visit=lines_by_visit,
     )
-    committed = _committed_amount(
-        access, start, end, today, states=states, chains=chains
+    committed = _committed_from_preloaded(
+        visits=visits_list,
+        lines_by_visit=lines_by_visit,
+        open_rebooks=open_rebooks,
+        start=start,
+        end=end,
+        today=today,
     )
-    # Spent = known costs (past + complete). Committed = incomplete future
-    # estimates + open rebook budgets. No overlap between the two.
     projected = quantize_money(spent + committed)
 
     if include_ntb and visit_count > 0:
-        ntb_by_ev, ntb_by_sk = _load_ntb_maps_for_window(access.tenant.id, start, end)
+        ntb_by_ev, ntb_by_sk = (
+            ntb_maps
+            if ntb_maps is not None
+            else _load_ntb_maps_for_window(access.tenant.id, start, end)
+        )
         ft_num, ft_den = _sum_ntb_for_visits(visits_list, ntb_by_ev, ntb_by_sk)
         ntb_c, ntb_pct, cost_ntb = compute_ntb_economics(
             ft_num=ft_num, ft_den=ft_den, spend=spent
@@ -455,11 +565,7 @@ def compute_budget_pacing(
         ft_den = 0
         ntb_c, ntb_pct, cost_ntb = 0, None, None
 
-    targets = load_targets(access.tenant.id, month_start)
     target = workspace_target(targets)
-    # Elapsed expectation is for the pacing tick / UI only. Status compares
-    # full-month projected spend+commit against the full monthly target so a
-    # fully booked mid-month program is on_track, not over_booked.
     expected = (
         quantize_money(target * elapsed_pct) if target is not None else None
     )
@@ -491,6 +597,32 @@ def compute_budget_pacing(
     )
 
 
+def compute_budget_pacing(
+    access: ResolvedWorkspaceAccess,
+    *,
+    month: date | None = None,
+    today: date | None = None,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    include_ntb: bool = True,
+) -> PacingSummary:
+    today = today or timezone.localdate()
+    month_start = (month or today).replace(day=1)
+    bundle = _load_bulk_pacing_bundle(
+        access, month_starts=[month_start], states=states, chains=chains
+    )
+    return _compute_pacing_from_preloaded(
+        access,
+        month_start=month_start,
+        today=today,
+        visits_list=bundle["visits_by_month"].get(month_start, []),
+        lines_by_visit=bundle["lines_by_visit"],
+        open_rebooks=bundle["open_rebooks"],
+        targets=bundle["targets_by_month"].get(month_start, []),
+        include_ntb=include_ntb,
+    )
+
+
 def _group_identity(visit: CanonicalVisit, group_by: GroupBy) -> tuple[str, str]:
     if group_by == "market":
         key = (visit.market or visit.state_code or "unknown").strip() or "unknown"
@@ -519,28 +651,31 @@ def compute_monthly_pacing_trend(
     today: date | None = None,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    preloaded_bundle: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Return chronological 6-month budget pacing history ending at ``end_month``."""
+    """Return chronological 6-month budget pacing history ending at ``end_month``
+    using a single bulk 6-month fetch (no per-month DB loop)."""
     ref_today = today or timezone.localdate()
     anchor = (end_month or ref_today).replace(day=1)
-    month_starts: list[date] = []
-    y, m = anchor.year, anchor.month
-    for _ in range(max(1, min(int(months), 12))):
-        month_starts.append(date(y, m, 1))
-        m -= 1
-        if m == 0:
-            m = 12
-            y -= 1
-    month_starts.reverse()
+    month_starts = _month_starts_ending_at(anchor, months)
+    bundle = (
+        preloaded_bundle
+        if preloaded_bundle is not None
+        else _load_bulk_pacing_bundle(
+            access, month_starts=month_starts, states=states, chains=chains
+        )
+    )
 
     out: list[dict[str, Any]] = []
     for ms in month_starts:
-        p = compute_budget_pacing(
+        p = _compute_pacing_from_preloaded(
             access,
-            month=ms,
+            month_start=ms,
             today=ref_today,
-            states=states,
-            chains=chains,
+            visits_list=bundle["visits_by_month"].get(ms, []),
+            lines_by_visit=bundle["lines_by_visit"],
+            open_rebooks=bundle["open_rebooks"],
+            targets=bundle["targets_by_month"].get(ms, []),
             include_ntb=False,
         )
         out.append(
@@ -559,6 +694,67 @@ def compute_monthly_pacing_trend(
     return out
 
 
+def compute_pacing_leaderboard_and_trend(
+    access: ResolvedWorkspaceAccess,
+    *,
+    month: date | None = None,
+    group_by: GroupBy = "retailer",
+    sort_by: Literal["units_per_dollar", "revenue_per_dollar"] = "units_per_dollar",
+    months: int = 6,
+    today: date | None = None,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+) -> tuple[PacingSummary, list[LeaderboardRow], list[dict[str, Any]]]:
+    """Compute current-month pacing, ROI leaderboard, and 6-month trend sharing
+    one bulk 6-month visit/cost/rebook/target fetch and one NTB lookup."""
+    ref_today = today or timezone.localdate()
+    anchor = (month or ref_today).replace(day=1)
+    month_starts = _month_starts_ending_at(anchor, months)
+    bundle = _load_bulk_pacing_bundle(
+        access, month_starts=month_starts, states=states, chains=chains
+    )
+    anchor_visits = bundle["visits_by_month"].get(anchor, [])
+    start, end = month_bounds(anchor)
+    ntb_maps = (
+        _load_ntb_maps_for_window(access.tenant.id, start, end)
+        if anchor_visits
+        else ({}, {})
+    )
+    pacing = _compute_pacing_from_preloaded(
+        access,
+        month_start=anchor,
+        today=ref_today,
+        visits_list=anchor_visits,
+        lines_by_visit=bundle["lines_by_visit"],
+        open_rebooks=bundle["open_rebooks"],
+        targets=bundle["targets_by_month"].get(anchor, []),
+        include_ntb=True,
+        ntb_maps=ntb_maps,
+    )
+    board = compute_roi_leaderboard(
+        access,
+        month=anchor,
+        group_by=group_by,
+        sort_by=sort_by,
+        today=ref_today,
+        states=states,
+        chains=chains,
+        preloaded_visits=anchor_visits,
+        preloaded_lines_by_visit=bundle["lines_by_visit"],
+        preloaded_ntb_maps=ntb_maps,
+    )
+    trend = compute_monthly_pacing_trend(
+        access,
+        end_month=anchor,
+        months=months,
+        today=ref_today,
+        states=states,
+        chains=chains,
+        preloaded_bundle=bundle,
+    )
+    return pacing, board, trend
+
+
 def compute_roi_leaderboard(
     access: ResolvedWorkspaceAccess,
     *,
@@ -568,19 +764,31 @@ def compute_roi_leaderboard(
     today: date | None = None,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    preloaded_visits: list[CanonicalVisit] | None = None,
+    preloaded_lines_by_visit: dict[int, list[BrandCostLine]] | None = None,
+    preloaded_ntb_maps: (
+        tuple[dict[int, tuple[int, int]], dict[str, tuple[int, int]]] | None
+    ) = None,
 ) -> list[LeaderboardRow]:
     today = today or timezone.localdate()
     month_start = (month or today).replace(day=1)
     start, end = month_bounds(month_start)
-    visits = list(_visits_qs(access, start, end, states=states, chains=chains))
+    visits = (
+        preloaded_visits
+        if preloaded_visits is not None
+        else list(_visits_qs(access, start, end, states=states, chains=chains))
+    )
     if not visits:
         return []
 
-    visit_ids = [v.id for v in visits]
-    lines = list(BrandCostLine.objects.filter(canonical_visit_id__in=visit_ids))
-    lines_by_visit: dict[int, list[BrandCostLine]] = {}
-    for line in lines:
-        lines_by_visit.setdefault(line.canonical_visit_id, []).append(line)
+    if preloaded_lines_by_visit is not None:
+        lines_by_visit = preloaded_lines_by_visit
+    else:
+        visit_ids = [v.id for v in visits]
+        lines = list(BrandCostLine.objects.filter(canonical_visit_id__in=visit_ids))
+        lines_by_visit = {}
+        for line in lines:
+            lines_by_visit.setdefault(line.canonical_visit_id, []).append(line)
 
     # POS sales for the month window (matched rows from active import versions only).
     sales_qs = RetailerSalesRow.objects.filter(
@@ -616,7 +824,11 @@ def compute_roi_leaderboard(
                 bucket["dollars"] += dollars
 
     buckets: dict[str, dict[str, Any]] = {}
-    ntb_by_ev, ntb_by_sk = _load_ntb_maps_for_window(access.tenant.id, start, end)
+    ntb_by_ev, ntb_by_sk = (
+        preloaded_ntb_maps
+        if preloaded_ntb_maps is not None
+        else _load_ntb_maps_for_window(access.tenant.id, start, end)
+    )
 
     for visit in visits:
         if group_by == "sku":

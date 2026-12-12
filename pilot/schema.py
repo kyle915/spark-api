@@ -1375,7 +1375,7 @@ class PilotQueries:
                 products=products,
             )
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        return await run_offthread(_run)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def provider_import_workspace(
@@ -1731,6 +1731,7 @@ class PilotQueries:
                 access.tenant.id,
                 {
                     "scope": scope_key,
+                    "cvc": bool(access.can_view_brand_consolidated),
                     "gb": group_by,
                     "s": period_start,
                     "e": period_end,
@@ -1743,7 +1744,7 @@ class PilotQueries:
                 deepcopy_result=False,
             )
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        return await run_offthread(_run)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def finance_exception_queue(
@@ -1861,7 +1862,7 @@ class PilotQueries:
                 ],
             )
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        return await run_offthread(_run)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def finance_exception_dispute_pack(
@@ -2175,6 +2176,7 @@ class PilotQueries:
                 access.tenant.id,
                 {
                     "scope": scope_key,
+                    "cvc": bool(access.can_view_brand_consolidated),
                     "s": period_start,
                     "e": period_end,
                     "sk": store_key,
@@ -2187,7 +2189,7 @@ class PilotQueries:
                 deepcopy_result=False,
             )
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        return await run_offthread(_run)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def store_recommendation_actions(
@@ -2354,7 +2356,7 @@ class PilotQueries:
                 ],
             )
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        return await run_offthread(_run)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def weekly_buyer_store_report(
@@ -2424,6 +2426,7 @@ class PilotQueries:
                 access.tenant.id,
                 {
                     "scope": scope_key,
+                    "cvc": bool(access.can_view_brand_consolidated),
                     "s": period_start,
                     "e": period_end,
                     "rf": retailer_filter,
@@ -2437,7 +2440,7 @@ class PilotQueries:
                 deepcopy_result=False,
             )
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        return await run_offthread(_run)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def export_weekly_buyer_report(
@@ -2936,15 +2939,26 @@ class PilotQueries:
                     ],
                 )
 
+            scope_key = (
+                f"prov:{access.provider.id}"
+                if access.is_provider_scoped and access.provider
+                else ("prov:none" if access.is_provider_scoped else "brand")
+            )
             return cached_tenant_report(
                 "executiveSnapshot",
                 access.tenant.id,
-                {"y": year, "m": month, "cm": can_manage},
+                {
+                    "scope": scope_key,
+                    "cvc": bool(access.can_view_brand_consolidated),
+                    "y": year,
+                    "m": month,
+                    "cm": can_manage,
+                },
                 _compute,
                 deepcopy_result=False,
             )
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        return await run_offthread(_run)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def regional_alert_subscriptions(

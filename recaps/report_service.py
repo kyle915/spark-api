@@ -40,11 +40,10 @@ from dataclasses import dataclass, field
 
 from events.models import Request
 from recaps.types import (
-    _samples_given_from_fields,
     _consumers_sampled_from_fields,
-    _is_giveaway_name,
     _is_image_url,
-    _sold_units_from_fields,
+    _samples_given_from_fields,
+    _sold_unit_lines,
 )
 from utils.gcs import extract_blob_name_from_url, public_url
 
@@ -294,31 +293,25 @@ def _accumulate_custom(
     kpis.brand_aware_consumers += int(eng["brand_aware_consumers"])
     kpis.willing_to_purchase += int(eng["willing_to_purchase_consumers"])
 
-    # Sold units from cans/packs custom fields. We add the whole sum to
-    # productsSold (the generic "units moved" headline) and, when the
-    # template separates cans vs packs, split them onto cansSold/packsSold.
-    sold = _sold_units_from_fields(pairs)
-    if sold is not None:
-        kpis.products_sold += int(sold)
-    for name, value in pairs:
-        label = (name or "").lower()
-        parsed = _leading_int(value)
-        if parsed is None:
-            continue
-        decided = metric_mapping.confirmed_metric_of(name)
-        if decided is not None:
-            # Staff confirmed this field: singles and packs by that
-            # confirmation, never by the word "can" or "pack" in its label.
-            if decided == metric_mapping.UNITS_SOLD_SINGLE:
-                kpis.cans_sold += int(parsed)
-            elif decided == metric_mapping.UNITS_SOLD_PACK:
-                kpis.packs_sold += int(parsed)
-        elif _is_giveaway_name(name):
-            continue  # cans handed out free are not sold
-        elif re.search(r"\bcans?\b", label):
-            kpis.cans_sold += int(parsed)
-        elif re.search(r"\bpacks?\b", label):
-            kpis.packs_sold += int(parsed)
+    # Sold units from _sold_unit_lines (shared with sales_program_metrics and
+    # _custom_kpis_window) so inventory/remaining/giveaway/rollup fields never
+    # inflate cansSold or packsSold.
+    sold_lines = _sold_unit_lines(pairs)
+    if sold_lines:
+        kpis.products_sold += sum(count for _, count in sold_lines)
+        for name, count in sold_lines:
+            decided = metric_mapping.confirmed_metric_of(name)
+            if decided is not None:
+                # Staff confirmed this field: singles and packs by that
+                # confirmation, never by the word "can" or "pack" in its label.
+                if decided == metric_mapping.UNITS_SOLD_SINGLE:
+                    kpis.cans_sold += count
+                elif decided == metric_mapping.UNITS_SOLD_PACK:
+                    kpis.packs_sold += count
+            elif re.search(r"\bcans?\b", name, re.IGNORECASE):
+                kpis.cans_sold += count
+            elif re.search(r"\bpacks?\b", name, re.IGNORECASE):
+                kpis.packs_sold += count
 
     structured_samples = sum(
         int(getattr(s, "quantity", 0) or 0)

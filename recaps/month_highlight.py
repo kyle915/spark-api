@@ -40,13 +40,15 @@ READ-ONLY.
 from __future__ import annotations
 
 import calendar
+import hashlib
+import json
 import logging
 import re
 from datetime import date
 
 import strawberry
-from asgiref.sync import sync_to_async
 
+from utils.db import run_offthread
 from utils.graphql.permissions import StrictIsAuthenticated
 
 logger = logging.getLogger(__name__)
@@ -199,7 +201,16 @@ def pick_quote(comments, liked_quotes: list[str] | None = None):
     return candidates[0][2]
 
 
-def _pick_photo(tenant_id: int, start: date, end: date, preferred_ids: list[int]):
+def _pick_photo(
+    tenant_id: int,
+    start: date,
+    end: date,
+    preferred_ids: list[int],
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+):
     """Staff pins first, then the scorer's picks by score, then the first
     photo in a sampling or table bucket. Within each step the best store's
     recaps come before the rest of the month. Never paperwork, never a
@@ -217,6 +228,31 @@ def _pick_photo(tenant_id: int, start: date, end: date, preferred_ids: list[int]
         .exclude(staff_pick__choice="unpinned")
         .select_related("file_recap_category", "custom_recap")
     )
+    if states or chains or distributor_ids:
+        from events.distributor_scope import recap_distributor_q
+        from utils.graphql.territory import recap_chains_q, recap_states_q
+
+        st_q = recap_states_q(
+            states,
+            recap_prefix="custom_recap__",
+            event_prefix="custom_recap__event__",
+        )
+        if st_q is not None:
+            base = base.filter(st_q)
+        ch_q = recap_chains_q(
+            chains,
+            is_custom=True,
+            recap_prefix="custom_recap__",
+            event_prefix="custom_recap__event__",
+        )
+        if ch_q is not None:
+            base = base.filter(ch_q)
+        if distributor_ids:
+            base = base.filter(
+                recap_distributor_q(
+                    distributor_ids, event_prefix="custom_recap__event__"
+                )
+            )
     oldest = ("custom_recap__event__date", "custom_recap_id", "id")
     by_score = (F("photo_score__score").desc(nulls_last=True), *oldest)
     picks = base.filter(effective_pick_q())
@@ -316,23 +352,86 @@ def quote_draft(comment):
     )
 
 
-def build_month_highlight(tenant_id: int, raw_month) -> MonthHighlight | None:
-    from recaps import explain_text
-    from recaps.explain_facts import recap_facts
-    from recaps.feedback_themes import gather_comments
-    from recaps.store_places import store_header, tenant_places
+def build_month_highlight(
+    tenant_id: int,
+    raw_month,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+) -> MonthHighlight | None:
+    from recaps.report_cache import cached_tenant_report
+    from utils.graphql.territory import normalize_chains, normalize_states
 
     bounds = parse_month(raw_month)
     if bounds is None:
         return None
     start, end = bounds
-    facts = recap_facts(tenant_id, start, end)
+    month = f"{start.year:04d}-{start.month:02d}"
+    norm_states = sorted(normalize_states(states))
+    norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+    norm_dist = sorted({int(d) for d in distributor_ids}) if distributor_ids else []
+    cache_params: dict = {"month": month}
+    if norm_states:
+        cache_params["states"] = norm_states
+    if norm_chains:
+        cache_params["chains"] = norm_chains
+    if norm_dist:
+        cache_params["dist"] = norm_dist
+
+    return cached_tenant_report(
+        "month_highlight",
+        tenant_id,
+        cache_params,
+        lambda: _build_month_highlight_uncached(
+            tenant_id,
+            start,
+            end,
+            month,
+            states=norm_states or None,
+            chains=norm_chains or None,
+            distributor_ids=norm_dist or None,
+        ),
+        deepcopy_result=False,
+    )
+
+
+def _build_month_highlight_uncached(
+    tenant_id: int,
+    start: date,
+    end: date,
+    month: str,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+) -> MonthHighlight | None:
+    from recaps import explain_text
+    from recaps.explain_facts import recap_facts
+    from recaps.feedback_themes import gather_comments
+    from recaps.store_places import store_header, tenant_places
+
+    facts = recap_facts(
+        tenant_id,
+        start,
+        end,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    )
     if len(facts) < MIN_MONTH_RECAPS:
         return None
 
     places = tenant_places(tenant_id)
     store = pick_store(facts, places.for_event_ids(f["event_id"] for f in facts))
-    comments, _cut = gather_comments(tenant_id, start, end)
+    comments, _cut = gather_comments(
+        tenant_id,
+        start,
+        end,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    )
     linked_comments = []
     top = (store or {}).get("top")
     if top is not None:
@@ -382,11 +481,19 @@ def build_month_highlight(tenant_id: int, raw_month) -> MonthHighlight | None:
         )
 
     label = f"{calendar.month_name[start.month]} {start.year}"
-    month = f"{start.year:04d}-{start.month:02d}"
+    text_scope = month
+    if states or chains or distributor_ids:
+        digest = hashlib.sha256(
+            json.dumps(
+                {"s": states or [], "c": chains or [], "d": distributor_ids or []},
+                sort_keys=True,
+            ).encode()
+        ).hexdigest()[:16]
+        text_scope = f"{month}:{digest}"
     drafts = [caption_draft(label, store, len(facts))]
     if chosen is not None:
         drafts.append(quote_draft(chosen))
-    written = {item.key: item for item in explain_text.write(tenant_id, KIND, month, drafts)}
+    written = {item.key: item for item in explain_text.write(tenant_id, KIND, text_scope, drafts)}
     caption = written["caption"]
 
     quote_type = None
@@ -406,7 +513,15 @@ def build_month_highlight(tenant_id: int, raw_month) -> MonthHighlight | None:
         recaps=len(facts),
         store=store_type,
         quote=quote_type,
-        photo=_pick_photo(tenant_id, start, end, preferred),
+        photo=_pick_photo(
+            tenant_id,
+            start,
+            end,
+            preferred,
+            states=states,
+            chains=chains,
+            distributor_ids=distributor_ids,
+        ),
     )
 
 
@@ -414,7 +529,12 @@ def build_month_highlight(tenant_id: int, raw_month) -> MonthHighlight | None:
 class MonthHighlightQueries:
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def month_highlight(
-        self, info: strawberry.Info, tenant_id: strawberry.ID, month: str
+        self,
+        info: strawberry.Info,
+        tenant_id: strawberry.ID,
+        month: str,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> MonthHighlight | None:
         """The highlight for a brand and a "YYYY-MM" month. Null when the
         month has too little to show, so the screen shows nothing."""
@@ -423,10 +543,23 @@ class MonthHighlightQueries:
         target, _staff = await _scope(info, tenant_id)
         if target is None:
             return None
+
+        user = getattr(getattr(info.context, "request", None), "user", None)
+
+        def _build() -> MonthHighlight | None:
+            from events.distributor_scope import user_distributor_ids
+
+            dids = user_distributor_ids(user, target) if user is not None else None
+            return build_month_highlight(
+                target,
+                month,
+                states=states,
+                chains=chains,
+                distributor_ids=dids,
+            )
+
         try:
-            return await sync_to_async(
-                lambda: build_month_highlight(target, month), thread_sensitive=True
-            )()
+            return await run_offthread(_build)
         except Exception as exc:  # noqa: BLE001
             logger.exception("monthHighlight failed tenant=%s: %s", target, exc)
             return None

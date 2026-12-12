@@ -1,12 +1,9 @@
 """Client-facing counts use approved recaps on live requests.
 
-The client campaign report, its share link and PDF, and the client Home
-headline tiles (eventDashboard) counted recaps still awaiting review, while
-the Program-KPIs sections under the tiles did not: one page disagreed with
-itself. The campaign report also leaves archived recaps out (its existing
-client bar); the Home tiles match the Program-KPIs sections, which count an
-approved recap that was later archived. Runs through the real ``schema_clients`` surface with the full
-field set the web app selects (outage lesson), plus the public views.
+The campaign report, its share link and PDF, and the client Home headline tiles
+(eventDashboard) all count approved, non-archived recaps on live requests so
+every client surface agrees. Runs through the real ``schema_clients`` surface
+with the full field set the web app selects (outage lesson), plus the public views.
 
 Ignite staff keep every recap, as before.
 """
@@ -113,8 +110,8 @@ class TestClientCountsApprovedOnly(AmbassadorsGraphQLTestCase):
         event_models.Event.objects.filter(id=self.event.id).update(request=self.request)
 
         # Legacy: approved 100 consumers, needs-review 40, approved-then-archived 7.
-        # The campaign report leaves the archived one out; the Home tiles
-        # count it, like the Program-KPIs sections under them.
+        # Every client surface (campaign report, Home tiles, and Program KPIs)
+        # excludes both needs-review and archived recaps.
         self._legacy(consumers=100, approved=True)
         self._legacy(consumers=40, approved=False)
         archived = self._legacy(consumers=7, approved=True)
@@ -232,7 +229,7 @@ class TestClientCountsApprovedOnly(AmbassadorsGraphQLTestCase):
     async def test_client_home_tiles_count_approved_only(self):
         data = await self._query(EVENT_DASHBOARD, self._window(), self.client_user)
         metrics = data["eventDashboard"]["metrics"]
-        assert metrics["consumersSampled"] == 100 + 7 + 30
+        assert metrics["consumersSampled"] == 100 + 30
         assert metrics["totalEvents"] == 1
 
     @pytest.mark.asyncio

@@ -677,9 +677,8 @@ class TestSummaryAndThemes(AmbassadorsGraphQLTestCase):
     async def test_breakdown_counts_the_events_behind_the_total(self):
         data = await self._run(BREAKDOWN, self._window(self.tenant), self.client_user)
         breakdown = data["tenantConsumerBreakdown"]
-        # 40 + 25 + 10 legacy, 30 custom, and the archived recap's 5: the
-        # dashboard total counts archived recaps today.
-        assert breakdown["total"] == 110
+        # 40 + 25 + 10 legacy + 30 custom (the archived recap's 5 stays out).
+        assert breakdown["total"] == 105
         # Store one, two and three. The custom recap shares store two.
         assert breakdown["events"] == 3
 
@@ -716,7 +715,7 @@ class TestSummaryAndThemes(AmbassadorsGraphQLTestCase):
             )
 
         breakdown_total, kpi_total = await sync_to_async(_dashboard)()
-        assert facts["consumers_sampled"] == breakdown_total == kpi_total == 110
+        assert facts["consumers_sampled"] == breakdown_total == kpi_total == 105
         assert facts["events_run"] == 3
         assert facts["brand"] == "Alpha Brand"
         texts = [c["text"] for c in facts["consumer_comments"]]
@@ -799,8 +798,8 @@ class TestSummaryAndThemes(AmbassadorsGraphQLTestCase):
         week = data["weeklyClientSummaries"]
         assert (week["weekStart"], week["weekEnd"]) == (self.start, self.end)
         rows = {r["tenantName"]: r for r in week["rows"]}
-        # 3 legacy + the archived one + the custom recap; 1 waiting for review.
-        assert rows["Alpha Brand"]["approvedRecaps"] == 5
+        # 3 legacy + the custom recap (archived recap excluded); 1 waiting for review.
+        assert rows["Alpha Brand"]["approvedRecaps"] == 4
         assert rows["Alpha Brand"]["pendingRecaps"] == 1
         assert rows["Alpha Brand"]["summary"] is None
         assert rows["Beta Brand"]["approvedRecaps"] == 1

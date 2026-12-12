@@ -287,10 +287,9 @@ class TestAiBrandScope(AmbassadorsGraphQLTestCase):
         assert "ARCHIVED ALPHA QUOTE" not in prompt
         assert "DELETED ALPHA QUOTE" not in prompt
         assert "Alpha Deleted Store" not in prompt
-        # 10 approved + 5 approved-then-archived. The dashboard totals count
-        # archived recaps today and the overview reads the same totals; the
-        # 7 awaiting review and the 3 under a deleted request stay out.
-        assert "Total engagements: 15" in prompt
+        # 10 approved only; the approved-then-archived 5, the 7 awaiting review,
+        # and the 3 under a deleted request stay out.
+        assert "Total engagements: 10" in prompt
         assert "Rivera" not in prompt
 
     @pytest.mark.asyncio

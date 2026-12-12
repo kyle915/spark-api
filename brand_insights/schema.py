@@ -25,6 +25,7 @@ from pilot.entitlements import (
     is_client_billing_launched,
     resolve_brand_entitlements,
 )
+from utils.db import run_offthread
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import StrictIsAuthenticated
 
@@ -312,7 +313,7 @@ class BrandInsightQueries:
             )
 
         try:
-            return await sync_to_async(_build, thread_sensitive=True)()
+            return await run_offthread(_build)
         except Exception:  # noqa: BLE001
             logger.exception("tenantStoreInsights failed tenant=%s", target)
             return None
@@ -339,7 +340,7 @@ class BrandInsightQueries:
             ]
 
         try:
-            return await sync_to_async(_build, thread_sensitive=True)()
+            return await run_offthread(_build)
         except Exception:  # noqa: BLE001
             logger.exception("brandInsightReview failed")
             return None
@@ -580,64 +581,15 @@ def _target_item(t) -> DemoBudgetTargetItem:
     )
 
 
-def _pacing_payload(
-    access,
+def _serialize_pacing_bundle(
+    pacing,
+    board,
+    trend,
     *,
-    month_raw: str | None,
     group_by: str,
     sort_by: str,
-    states: list[str] | None = None,
-    chains: list[str] | None = None,
-):
-    from brand_insights.roi_pacing import (
-        compute_budget_pacing,
-        compute_monthly_pacing_trend,
-        compute_roi_leaderboard,
-        parse_month,
-    )
-
-    month = parse_month(month_raw)
-    gb = group_by if group_by in {"retailer", "market", "sku"} else "retailer"
-    sb = (
-        sort_by
-        if sort_by in {"units_per_dollar", "revenue_per_dollar"}
-        else "units_per_dollar"
-    )
-
-    def _compute():
-        pacing = compute_budget_pacing(access, month=month, states=states, chains=chains)
-        board = compute_roi_leaderboard(
-            access,
-            month=month,
-            group_by=gb,  # type: ignore[arg-type]
-            sort_by=sb,  # type: ignore[arg-type]
-            states=states,
-            chains=chains,
-        )
-        trend = compute_monthly_pacing_trend(
-            access, end_month=month, months=6, states=states, chains=chains
-        )
-        return pacing, board, trend
-
-    if access.can_view_brand_consolidated and not access.is_provider_scoped:
-        from recaps.report_cache import cached_tenant_report
-
-        pacing, board, trend = cached_tenant_report(
-            "roi_pacing_and_leaderboard",
-            access.tenant.id,
-            {
-                "month": month.isoformat() if month else None,
-                "gb": gb,
-                "sb": sb,
-                "states": sorted(states) if states else [],
-                "chains": sorted(chains, key=str.casefold) if chains else [],
-                "can_edit": bool(getattr(access, "can_manage_workspace", False)),
-            },
-            _compute,
-            deepcopy_result=False,
-        )
-    else:
-        pacing, board, trend = _compute()
+    can_edit_budget: bool,
+) -> DemoBudgetPacingAndLeaderboard:
     return DemoBudgetPacingAndLeaderboard(
         month=pacing.month.isoformat(),
         month_end=pacing.month_end.isoformat(),
@@ -659,7 +611,7 @@ def _pacing_payload(
         pace_note=pacing.pace_note,
         visit_count=pacing.visit_count,
         incomplete_cost_visits=pacing.incomplete_cost_visits,
-        can_edit_budget=pacing.can_edit_budget,
+        can_edit_budget=can_edit_budget,
         targets=[_target_item(t) for t in pacing.targets],
         leaderboard=[
             RoiLeaderboardRow(
@@ -690,8 +642,8 @@ def _pacing_payload(
             )
             for r in board
         ],
-        group_by=gb,
-        sort_by=sb,
+        group_by=group_by,
+        sort_by=sort_by,
         monthly_trend=[MonthlyPacingPoint(**pt) for pt in trend],
         ntb_consumers=pacing.ntb_consumers,
         ntb_share_pct=pacing.ntb_share_pct,
@@ -700,6 +652,47 @@ def _pacing_payload(
             if pacing.cost_per_ntb_trier is not None
             else None
         ),
+    )
+
+
+def _pacing_payload(
+    access,
+    *,
+    month_raw: str | None,
+    group_by: str,
+    sort_by: str,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+):
+    from brand_insights.roi_pacing import (
+        _can_edit,
+        compute_pacing_leaderboard_and_trend,
+        parse_month,
+    )
+
+    month = parse_month(month_raw)
+    gb = group_by if group_by in {"retailer", "market", "sku"} else "retailer"
+    sb = (
+        sort_by
+        if sort_by in {"units_per_dollar", "revenue_per_dollar"}
+        else "units_per_dollar"
+    )
+    pacing, board, trend = compute_pacing_leaderboard_and_trend(
+        access,
+        month=month,
+        group_by=gb,  # type: ignore[arg-type]
+        sort_by=sb,  # type: ignore[arg-type]
+        months=6,
+        states=states,
+        chains=chains,
+    )
+    return _serialize_pacing_bundle(
+        pacing,
+        board,
+        trend,
+        group_by=gb,
+        sort_by=sb,
+        can_edit_budget=_can_edit(access),
     )
 
 
@@ -720,6 +713,12 @@ class BrandInsightPacingQueries:
         workspace. Null when the caller has no access."""
 
         def _build():
+            from brand_insights.roi_pacing import (
+                _can_edit,
+                compute_pacing_leaderboard_and_trend,
+                parse_month,
+            )
+            from recaps.report_cache import cached_tenant_report
             from utils.graphql.territory import normalize_chains, normalize_states
 
             access = _access_or_none(info, tenant_id)
@@ -733,8 +732,14 @@ class BrandInsightPacingQueries:
                 # Provider-scoped members still see their own visits' pacing.
                 if not access.is_provider_scoped:
                     return None
-            from recaps.report_cache import cached_tenant_report
 
+            parsed_month = parse_month(month)
+            gb = group_by if group_by in {"retailer", "market", "sku"} else "retailer"
+            sb = (
+                sort_by
+                if sort_by in {"units_per_dollar", "revenue_per_dollar"}
+                else "units_per_dollar"
+            )
             norm_states = sorted(normalize_states(states))
             norm_chains = sorted(normalize_chains(chains), key=str.casefold)
             scope_key = (
@@ -742,30 +747,43 @@ class BrandInsightPacingQueries:
                 if access.is_provider_scoped and access.provider
                 else ("prov:none" if access.is_provider_scoped else "brand")
             )
-            return cached_tenant_report(
+            # Cache pure data without baking caller-specific ``can_edit_budget``
+            # into the stored GraphQL object so Brand Admins can never leak
+            # ``canEditBudget=True`` to Brand Viewers while still sharing cache.
+            pacing, board, trend = cached_tenant_report(
                 "demoBudgetPacingAndLeaderboard",
                 access.tenant.id,
                 {
                     "scope": scope_key,
-                    "m": month,
-                    "gb": group_by,
-                    "sb": sort_by,
+                    "cvc": bool(access.can_view_brand_consolidated),
+                    "m": parsed_month.isoformat(),
+                    "gb": gb,
+                    "sb": sb,
                     "st": norm_states,
                     "ch": norm_chains,
                 },
-                lambda: _pacing_payload(
+                lambda: compute_pacing_leaderboard_and_trend(
                     access,
-                    month_raw=month,
-                    group_by=group_by,
-                    sort_by=sort_by,
+                    month=parsed_month,
+                    group_by=gb,  # type: ignore[arg-type]
+                    sort_by=sb,  # type: ignore[arg-type]
+                    months=6,
                     states=norm_states or None,
                     chains=norm_chains or None,
                 ),
                 deepcopy_result=False,
             )
+            return _serialize_pacing_bundle(
+                pacing,
+                board,
+                trend,
+                group_by=gb,
+                sort_by=sb,
+                can_edit_budget=_can_edit(access),
+            )
 
         try:
-            return await sync_to_async(_build, thread_sensitive=True)()
+            return await run_offthread(_build)
         except Exception:  # noqa: BLE001
             logger.exception("demoBudgetPacingAndLeaderboard failed")
             return None
@@ -786,39 +804,61 @@ class BrandInsightPacingQueries:
         from pilot.permissions import is_ignite_staff_user
 
         def _build():
+            from django.utils import timezone
+            from recaps.report_cache import cached_tenant_report
+
             user = info.context.request.user
             if not is_ignite_staff_user(user):
                 return None
             access = _access_or_none(info, tenant_id)
             if access is None:
                 return None
-            queue = build_today_attention_queue(access)
-            return TodayAttentionQueue(
-                total_count=queue.total_count,
-                buckets=[
-                    TodayAttentionBucket(
-                        key=b.key,
-                        label=b.label,
-                        count=b.count,
-                        items=[
-                            TodayAttentionItem(
-                                bucket=i.bucket,
-                                title=i.title,
-                                subtitle=i.subtitle,
-                                severity=i.severity,
-                                action_url=i.action_url,
-                                action_label=i.action_label,
-                                ref_id=i.ref_id,
-                            )
-                            for i in b.items
-                        ],
-                    )
-                    for b in queue.buckets
-                ],
+            scope_key = (
+                f"prov:{access.provider.id}"
+                if access.is_provider_scoped and access.provider
+                else ("prov:none" if access.is_provider_scoped else "brand")
+            )
+
+            def _compute() -> TodayAttentionQueue:
+                queue = build_today_attention_queue(access)
+                return TodayAttentionQueue(
+                    total_count=queue.total_count,
+                    buckets=[
+                        TodayAttentionBucket(
+                            key=b.key,
+                            label=b.label,
+                            count=b.count,
+                            items=[
+                                TodayAttentionItem(
+                                    bucket=i.bucket,
+                                    title=i.title,
+                                    subtitle=i.subtitle,
+                                    severity=i.severity,
+                                    action_url=i.action_url,
+                                    action_label=i.action_label,
+                                    ref_id=i.ref_id,
+                                )
+                                for i in b.items
+                            ],
+                        )
+                        for b in queue.buckets
+                    ],
+                )
+
+            return cached_tenant_report(
+                "todayAttentionQueue",
+                access.tenant.id,
+                {
+                    "scope": scope_key,
+                    "day": timezone.localdate().isoformat(),
+                },
+                _compute,
+                ttl=60,
+                deepcopy_result=False,
             )
 
         try:
-            return await sync_to_async(_build, thread_sensitive=True)()
+            return await run_offthread(_build)
         except Exception:  # noqa: BLE001
             logger.exception("todayAttentionQueue failed")
             return None
@@ -970,6 +1010,9 @@ class BrandInsightPacingMutations:
                     discarded_count=0,
                     fingerprints=[],
                 )
+            from recaps.report_cache import bump_tenant_report_cache
+
+            bump_tenant_report_cache(access.tenant.id)
             return TodayAttentionDiscardResult(
                 ok=True,
                 reason=None,

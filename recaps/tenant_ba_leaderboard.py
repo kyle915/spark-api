@@ -58,11 +58,13 @@ Everything here is synchronous Django ORM — the GraphQL resolver in
 
 from __future__ import annotations
 
+from collections import defaultdict
 import logging
 
-from django.db.models import Avg, Count, Sum
+from django.db.models import Avg, Count, Q, Sum
+from django.utils import timezone
 
-from ambassadors.models import Ambassador, AmbassadorEvent, AmbassadorRating
+from ambassadors.models import Ambassador, AmbassadorEvent, AmbassadorRating, Attendance
 from recaps.models import (
     ConsumerEngagements,
     CustomFieldValue,
@@ -77,7 +79,11 @@ from recaps.tenant_overview import (
     _filter_window,
     kpi_field_map_for_templates,
 )
-from recaps.types import _consumers_sampled_from_fields
+from recaps.types import (
+    _consumers_sampled_from_fields,
+    _samples_given_from_fields,
+    _sold_units_from_fields,
+)
 
 log = logging.getLogger(__name__)
 
@@ -85,36 +91,17 @@ log = logging.getLogger(__name__)
 # still returns a bounded, sortable list; we log when the tail is dropped.
 MAX_LEADERBOARD_ROWS = 100
 
-# Reliability / on-time metric: DELIBERATELY OMITTED for the MVP.
-#
-# The leaderboard shape carries ``reliability_pct`` (always None today) so a
-# clean on-time signal can light it up later with no schema change — but the
-# current attendance data does NOT cleanly support it:
-#
-#   * ``ambassadors.models.Attendance`` stamps ``clock_time`` with
-#     ``timezone.now()`` at clock-in and the create path
-#     (``_record_attendance``) leaves ``attendace_type`` / ``attendance_status``
-#     NULL, so neither the clock kind nor a status is reliably populated.
-#   * ``AttendanceStatus`` is a free-form, per-tenant lookup whose default
-#     templates are administrative (Pending / Approved / Declined) — there is
-#     no fixed on-time / late / no-show vocabulary to read.
-#   * There is no scheduled-start field stored on the attendance row to
-#     compare a clock-in against; ``Event.start_time`` is nullable, so any
-#     "late" derivation would need a nullable join + an arbitrary grace window
-#     — exactly the messy metric we were asked NOT to force.
-#   * ``Recap.late`` is a self/admin-flagged per-recap boolean, not an
-#     attendance-derived on-time measure.
-#
-# So reliability stays None/omitted rather than shipping a misleading number.
-RELIABILITY_SUPPORTED = False
+RELIABILITY_SUPPORTED = True
+
+_CANCELLED_STATUS_SLUGS = frozenset({"cancelled", "canceled", "rejected", "declined"})
 
 
-def _ba_display_name(ambassador) -> str:
+def _ba_display_name(ambassador, *, mask_email: bool = False) -> str:
     """Human-readable BA name from the linked user, with stable fallbacks.
 
     Copies :func:`recaps.report_service._ba_display_name`: "First Last" when
-    present, else the user's email, else a generic placeholder — so a BA's
-    name reads the same on the leaderboard as on the campaign report roster.
+    present, else the user's email (staff only — omitted when ``mask_email=True``
+    so client portals never receive raw BA email PII), else a generic placeholder.
     """
     user = getattr(ambassador, "user", None)
     if user is not None:
@@ -128,10 +115,71 @@ def _ba_display_name(ambassador) -> str:
         ).strip()
         if full:
             return full
-        email = getattr(user, "email", None)
-        if email:
-            return email
+        if not mask_email:
+            email = getattr(user, "email", None)
+            if email:
+                return email
     return "(ambassador)"
+
+
+def _scope_event_qs(
+    qs,
+    *,
+    prefix: str = "event__",
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+):
+    if not states and not chains and not distributor_ids:
+        return qs
+    from events.distributor_scope import recap_distributor_q
+    from utils.graphql.territory import event_chains_q, event_states_q
+
+    st_q = event_states_q(states, prefix=prefix)
+    if st_q is not None:
+        qs = qs.filter(st_q)
+    ch_q = event_chains_q(chains, prefix=prefix)
+    if ch_q is not None:
+        qs = qs.filter(ch_q)
+    if distributor_ids:
+        qs = qs.filter(recap_distributor_q(distributor_ids, event_prefix=prefix))
+    return qs
+
+
+def _scope_recap_qs(
+    qs,
+    *,
+    is_custom: bool,
+    recap_prefix: str = "",
+    event_prefix: str = "event__",
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+    approved_only: bool = False,
+):
+    if approved_only:
+        qs = qs.filter(**{f"{recap_prefix}approved": True})
+    if not states and not chains and not distributor_ids:
+        return qs
+    from events.distributor_scope import recap_distributor_q
+    from utils.graphql.territory import recap_chains_q, recap_states_q
+
+    st_q = recap_states_q(
+        states, recap_prefix=recap_prefix, event_prefix=event_prefix
+    )
+    if st_q is not None:
+        qs = qs.filter(st_q)
+    ch_q = recap_chains_q(
+        chains,
+        is_custom=is_custom,
+        recap_prefix=recap_prefix,
+        event_prefix=event_prefix,
+    )
+    if ch_q is not None:
+        qs = qs.filter(ch_q)
+    if distributor_ids:
+        qs = qs.filter(recap_distributor_q(distributor_ids, event_prefix=event_prefix))
+    return qs
 
 
 def _count_by_ambassador(queryset) -> dict[int, int]:
@@ -186,41 +234,41 @@ def _ratings_by_ambassador(queryset) -> dict[int, tuple[float, int]]:
     return out
 
 
-def _shifts_worked(tenant_id: int, window: tuple | None) -> dict[int, int]:
-    """Per-BA shift count: tenant-scoped :class:`AmbassadorEvent` roster rows.
-
-    One roster row == one BA assigned to one of the tenant's events == one
-    shift worked. Scoped by the roster row's own ``tenant_id`` (non-null,
-    indexed, equal to the event's tenant) and windowed on the EVENT date
-    (:func:`_filter_event_window`, the hero + KPI basis) so a shift counts in
-    the period it was WORKED, not when the roster row was created — a BA's
-    roster rows for OTHER brands are never counted. All-time (``window=None``)
-    is untouched.
-    """
-    return _count_by_ambassador(
-        _filter_event_window(
-            AmbassadorEvent.objects.filter(tenant_id=tenant_id),
-            "event__",
-            window,
-        )
+def _shifts_worked(
+    tenant_id: int,
+    window: tuple | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+) -> dict[int, int]:
+    """Per-BA shift count: tenant-scoped :class:`AmbassadorEvent` roster rows."""
+    qs = _filter_event_window(
+        AmbassadorEvent.objects.filter(tenant_id=tenant_id),
+        "event__",
+        window,
     )
+    qs = _scope_event_qs(
+        qs,
+        prefix="event__",
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    )
+    return _count_by_ambassador(qs)
 
 
-def _recaps_filed(tenant_id: int, window: tuple | None) -> dict[int, int]:
-    """Per-BA recap count across BOTH recap shapes, tenant-scoped.
-
-    Legacy :class:`recaps.models.Recap` is scoped through the event
-    (``event__tenant_id`` — it has no direct tenant FK) and custom
-    :class:`recaps.models.CustomRecap` via its direct ``tenant_id``; both are
-    restricted to rows with a real ``ambassador`` FK (external typed-name
-    credits have no rankable id) and windowed on the EVENT date
-    (:func:`_filter_event_window`, the hero + KPI basis) so a recap counts in
-    the period its event happened, not when the row was created/imported. The
-    two per-BA maps are summed so a BA who filed both shapes gets credit for
-    each, matching the recap-count headline in
-    :func:`recaps.tenant_overview.tenant_event_recap_counts`.
-    """
-    legacy = _count_by_ambassador(
+def _recaps_filed(
+    tenant_id: int,
+    window: tuple | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+    approved_only: bool = False,
+) -> dict[int, int]:
+    """Per-BA recap count across BOTH recap shapes, tenant-scoped."""
+    legacy_qs = _scope_recap_qs(
         _filter_event_window(
             Recap.objects.filter(
                 event__tenant_id=tenant_id,
@@ -229,9 +277,14 @@ def _recaps_filed(tenant_id: int, window: tuple | None) -> dict[int, int]:
             ),
             "event__",
             window,
-        )
+        ),
+        is_custom=False,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+        approved_only=approved_only,
     )
-    custom = _count_by_ambassador(
+    custom_qs = _scope_recap_qs(
         _filter_event_window(
             CustomRecap.objects.filter(
                 tenant_id=tenant_id,
@@ -241,52 +294,57 @@ def _recaps_filed(tenant_id: int, window: tuple | None) -> dict[int, int]:
             ),
             "event__",
             window,
-        )
+        ),
+        is_custom=True,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+        approved_only=approved_only,
     )
+    legacy = _count_by_ambassador(legacy_qs)
+    custom = _count_by_ambassador(custom_qs)
     merged: dict[int, int] = dict(legacy)
     for ambassador_id, n in custom.items():
         merged[ambassador_id] = merged.get(ambassador_id, 0) + n
     return merged
 
 
-def _ratings(tenant_id: int, window: tuple | None) -> dict[int, tuple[float, int]]:
-    """Per-BA ``(avg_score, count)`` over the tenant's gig ratings.
-
-    :class:`ambassadors.models.AmbassadorRating` carries its own ``tenant_id``
-    (captured from the gig at create time), so scoping by it keeps a BA's
-    ratings from OTHER brands out — even for the same BA. Windowed on the
-    rating's own ``created_at`` — deliberately NOT the event date (unlike
-    shifts/recaps): ``AmbassadorRating.event`` is nullable (general, non-gig
-    ratings exist), so an event-date window would silently drop those; a
-    rating's timing is genuinely when it was given. Both admin- and
-    client-authored ratings count toward the BA's average (the ``by_client``
-    flag only governs UI visibility, not the performance mean).
-    """
-    return _ratings_by_ambassador(
-        _filter_window(
-            AmbassadorRating.objects.filter(tenant_id=tenant_id),
-            "created_at",
-            window,
-        )
+def _ratings(
+    tenant_id: int,
+    window: tuple | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+) -> dict[int, tuple[float, int]]:
+    """Per-BA ``(avg_score, count)`` over the tenant's gig ratings."""
+    qs = _filter_window(
+        AmbassadorRating.objects.filter(tenant_id=tenant_id),
+        "created_at",
+        window,
     )
+    if states or chains or distributor_ids:
+        qs = _scope_event_qs(
+            qs,
+            prefix="event__",
+            states=states,
+            chains=chains,
+            distributor_ids=distributor_ids,
+        )
+    return _ratings_by_ambassador(qs)
 
 
-def _names_for(ambassador_ids: set[int]) -> dict[int, str]:
-    """``{ambassador_id: display_name}`` for a set of BA ids, one query.
-
-    ``select_related('user')`` so the name resolution
-    (:func:`_ba_display_name`) reads first/last/email without a per-BA query.
-    A bounded lookup over only the BAs that actually appear in the
-    leaderboard. Returns an empty map on failure (callers fall back to a
-    placeholder name rather than raising).
-    """
+def _names_for(
+    ambassador_ids: set[int], *, mask_email: bool = False
+) -> dict[int, str]:
+    """``{ambassador_id: display_name}`` for a set of BA ids, one query."""
     if not ambassador_ids:
         return {}
     try:
         rows = Ambassador.objects.filter(id__in=ambassador_ids).select_related(
             "user"
         )
-        return {ba.id: _ba_display_name(ba) for ba in rows}
+        return {ba.id: _ba_display_name(ba, mask_email=mask_email) for ba in rows}
     except Exception:  # noqa: BLE001 — name lookup must never sink the list.
         log.exception("tenant_ba_leaderboard: name lookup failed")
         return {}
@@ -337,72 +395,247 @@ def _sum_by_ambassador(queryset, sum_field: str, ambassador_path: str = "ambassa
     return out
 
 
-def _consumers_reached(tenant_id: int, window: tuple | None) -> dict[int, int]:
-    """Per-BA consumers reached across legacy ConsumerEngagements + CustomRecap."""
-    merged = _sum_by_ambassador(
-        _filter_event_window(
-            ConsumerEngagements.objects.filter(
-                recap__event__tenant_id=tenant_id,
-                recap__ambassador__isnull=False,
-                recap__archived_at__isnull=True,
-            ),
-            "recap__event__",
-            window,
-        ),
-        "total_consumer",
-        ambassador_path="recap__ambassador_id",
-    )
-    try:
-        custom_qs = _filter_event_window(
-            CustomRecap.objects.filter(
-                tenant_id=tenant_id,
-                ambassador__isnull=False,
-                archived_at__isnull=True,
-                exclude_from_aggregates=False,
-            ),
-            "event__",
-            window,
-        )
-        zero_eng_recap_to_ba: dict[int, int] = {}
-        for rid, ba_id, eng in custom_qs.values_list(
-            "id", "ambassador_id", "total_engagements"
-        ):
-            if ba_id is None:
-                continue
-            eng_val = int(eng or 0)
-            if eng_val > 0:
-                merged[int(ba_id)] = merged.get(int(ba_id), 0) + eng_val
-            else:
-                zero_eng_recap_to_ba[int(rid)] = int(ba_id)
+def _resolve_banner(aliases: dict[str, str], *candidates: str | None) -> str:
+    """Resolve a normalized retailer banner key (lowercased, store number stripped)."""
+    from recaps.catalog_hygiene import clean_store_display_name
 
-        if zero_eng_recap_to_ba:
-            tagged_by_fid = kpi_field_map_for_templates(tenant_id)
+    for raw in candidates:
+        if not raw:
+            continue
+        cleaned = clean_store_display_name(raw, aliases, strip_store_number=True)
+        if cleaned:
+            return cleaned.casefold()
+    return ""
+
+
+def _recap_metrics_and_banners(
+    tenant_id: int,
+    window: tuple | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+    approved_only: bool = False,
+) -> dict:
+    """Single-pass per-recap rollup for consumers, units sold, banner-normalized
+    conversion bases, and per-BA recapped event ids."""
+    from events.retailer_aliases import accepted_alias_map
+
+    recaps_filed: dict[int, int] = {}
+    consumers_reached: dict[int, int] = {}
+    units_sold: dict[int, int] = {}
+    ba_conv: dict[int, list[int]] = {}
+    banner_totals: dict[str, list[int]] = {}
+    ba_banner_totals: dict[int, dict[str, list[int]]] = defaultdict(dict)
+    recap_events_by_ba: dict[int, set[int]] = defaultdict(set)
+
+    try:
+        aliases = accepted_alias_map(tenant_id)
+    except Exception:  # noqa: BLE001
+        aliases = {}
+
+    def _record_conv(ba_id: int | None, banner: str, sampled: int, sold: int) -> None:
+        if sampled <= 0 or sold > sampled:
+            return
+        if banner:
+            bt = banner_totals.setdefault(banner, [0, 0])
+            bt[0] += sold
+            bt[1] += sampled
+        if ba_id is not None:
+            bc = ba_conv.setdefault(ba_id, [0, 0])
+            bc[0] += sold
+            bc[1] += sampled
+            if banner:
+                bb = ba_banner_totals[ba_id].setdefault(banner, [0, 0])
+                bb[0] += sold
+                bb[1] += sampled
+
+    # 1. Legacy Recaps (include ambassador_id=None rows for brand banner avg!)
+    try:
+        legacy_qs = _scope_recap_qs(
+            _filter_event_window(
+                Recap.objects.filter(
+                    event__tenant_id=tenant_id,
+                    archived_at__isnull=True,
+                ),
+                "event__",
+                window,
+            ),
+            is_custom=False,
+            states=states,
+            chains=chains,
+            distributor_ids=distributor_ids,
+            approved_only=approved_only,
+        )
+        legacy_rows = list(
+            legacy_qs.values_list(
+                "id",
+                "ambassador_id",
+                "event_id",
+                "total_engagements",
+                "products_sold",
+                "retailer__name",
+                "event__retailer__name",
+                "event__request__retailer__name",
+                "event__request__retailer_name",
+            )
+        )
+        ce_by_recap: dict[int, int] = {}
+        if legacy_rows:
+            for rid, tot in (
+                ConsumerEngagements.objects.filter(
+                    recap_id__in=[r[0] for r in legacy_rows]
+                )
+                .values("recap_id")
+                .annotate(_v=Sum("total_consumer"))
+                .values_list("recap_id", "_v")
+            ):
+                ce_by_recap[int(rid)] = max(0, int(tot or 0))
+        for (
+            rid,
+            ba_id,
+            ev_id,
+            tot_eng,
+            prod_sold,
+            r_ret,
+            ev_ret,
+            req_ret,
+            req_name,
+        ) in legacy_rows:
+            ce_val = ce_by_recap.get(int(rid), 0)
+            sampled = ce_val or max(0, int(tot_eng or 0))
+            sold = max(0, int(prod_sold or 0))
+            banner = _resolve_banner(aliases, r_ret, ev_ret, req_ret, req_name)
+            ba_int = int(ba_id) if ba_id is not None else None
+            if ba_int is not None:
+                recaps_filed[ba_int] = recaps_filed.get(ba_int, 0) + 1
+                if ce_val > 0:
+                    consumers_reached[ba_int] = (
+                        consumers_reached.get(ba_int, 0) + ce_val
+                    )
+                elif sampled > 0:
+                    consumers_reached[ba_int] = (
+                        consumers_reached.get(ba_int, 0) + sampled
+                    )
+                if sold > 0:
+                    units_sold[ba_int] = units_sold.get(ba_int, 0) + sold
+                if ev_id is not None:
+                    recap_events_by_ba[ba_int].add(int(ev_id))
+            _record_conv(ba_int, banner, sampled, sold)
+    except Exception:  # noqa: BLE001
+        log.exception("tenant_ba_leaderboard: legacy recap metrics failed")
+
+    # 2. Custom Recaps
+    try:
+        custom_qs = _scope_recap_qs(
+            _filter_event_window(
+                CustomRecap.objects.filter(
+                    tenant_id=tenant_id,
+                    archived_at__isnull=True,
+                    exclude_from_aggregates=False,
+                ),
+                "event__",
+                window,
+            ),
+            is_custom=True,
+            states=states,
+            chains=chains,
+            distributor_ids=distributor_ids,
+            approved_only=approved_only,
+        )
+        custom_rows = list(
+            custom_qs.values_list(
+                "id",
+                "ambassador_id",
+                "event_id",
+                "custom_recap_template_id",
+                "total_engagements",
+                "retailer__name",
+                "typed_store_name",
+                "event__retailer__name",
+                "event__request__retailer__name",
+                "event__request__retailer_name",
+            )
+        )
+        per_recap_fields: dict[int, list[tuple[str | None, str | None]]] = {}
+        if custom_rows:
+            tpl_ids = {int(r[3]) for r in custom_rows if r[3] is not None}
+            tagged_by_fid = kpi_field_map_for_templates(tenant_id, tpl_ids)
             if tagged_by_fid:
-                per_recap: dict[int, list[tuple[str | None, str | None]]] = {}
                 for rid, fid, val in (
                     CustomFieldValue.objects.filter(
-                        custom_recap_id__in=list(zero_eng_recap_to_ba),
+                        custom_recap_id__in=[r[0] for r in custom_rows],
                         custom_field_id__in=list(tagged_by_fid),
                     )
                     .values_list("custom_recap_id", "custom_field_id", "value")
-                    .iterator()
+                    .order_by("custom_recap_id", "id")
+                    .iterator(chunk_size=5000)
                 ):
-                    per_recap.setdefault(int(rid), []).append(
+                    per_recap_fields.setdefault(int(rid), []).append(
                         (tagged_by_fid.get(int(fid)), val)
                     )
-                for rid, pairs in per_recap.items():
-                    sampled = _consumers_sampled_from_fields(pairs)
-                    if sampled and sampled > 0:
-                        ba_id = zero_eng_recap_to_ba[rid]
-                        merged[ba_id] = merged.get(ba_id, 0) + int(sampled)
+
+        for (
+            rid,
+            ba_id,
+            ev_id,
+            _tpl_id,
+            tot_eng,
+            r_ret,
+            typed_store,
+            ev_ret,
+            req_ret,
+            req_name,
+        ) in custom_rows:
+            fields = per_recap_fields.get(int(rid), [])
+            eng_val = max(0, int(tot_eng or 0))
+            sampled_fields = (
+                _consumers_sampled_from_fields(fields)
+                or _samples_given_from_fields(fields)
+                or 0
+            )
+            sampled = eng_val if eng_val > 0 else max(0, int(sampled_fields))
+            sold = max(0, int(_sold_units_from_fields(fields) or 0))
+            banner = _resolve_banner(
+                aliases, r_ret, typed_store, ev_ret, req_ret, req_name
+            )
+            ba_int = int(ba_id) if ba_id is not None else None
+            if ba_int is not None:
+                recaps_filed[ba_int] = recaps_filed.get(ba_int, 0) + 1
+                if sampled > 0:
+                    consumers_reached[ba_int] = (
+                        consumers_reached.get(ba_int, 0) + sampled
+                    )
+                if sold > 0:
+                    units_sold[ba_int] = units_sold.get(ba_int, 0) + sold
+                if ev_id is not None:
+                    recap_events_by_ba[ba_int].add(int(ev_id))
+            _record_conv(ba_int, banner, sampled, sold)
     except Exception:  # noqa: BLE001
-        log.exception("tenant_ba_leaderboard: custom consumers aggregation failed")
-    return merged
+        log.exception("tenant_ba_leaderboard: custom recap metrics failed")
+
+    return {
+        "recaps_filed": recaps_filed,
+        "consumers_reached": consumers_reached,
+        "units_sold": units_sold,
+        "ba_conv": ba_conv,
+        "banner_totals": banner_totals,
+        "ba_banner_totals": ba_banner_totals,
+        "recap_events_by_ba": recap_events_by_ba,
+    }
 
 
-def _samples_distributed(tenant_id: int, window: tuple | None) -> dict[int, int]:
+def _samples_distributed(
+    tenant_id: int,
+    window: tuple | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+    approved_only: bool = False,
+) -> dict[int, int]:
     """Per-BA samples from legacy ProductSamples + custom structured samples."""
-    legacy = _sum_by_ambassador(
+    legacy_qs = _scope_recap_qs(
         _filter_event_window(
             ProductSamples.objects.filter(
                 recap__event__tenant_id=tenant_id,
@@ -412,10 +645,15 @@ def _samples_distributed(tenant_id: int, window: tuple | None) -> dict[int, int]
             "recap__event__",
             window,
         ),
-        "quantity",
-        ambassador_path="recap__ambassador_id",
+        is_custom=False,
+        recap_prefix="recap__",
+        event_prefix="recap__event__",
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+        approved_only=approved_only,
     )
-    custom = _sum_by_ambassador(
+    custom_qs = _scope_recap_qs(
         _filter_event_window(
             CustomRecapProductSample.objects.filter(
                 custom_recap__tenant_id=tenant_id,
@@ -426,13 +664,175 @@ def _samples_distributed(tenant_id: int, window: tuple | None) -> dict[int, int]
             "custom_recap__event__",
             window,
         ),
-        "quantity",
-        ambassador_path="custom_recap__ambassador_id",
+        is_custom=True,
+        recap_prefix="custom_recap__",
+        event_prefix="custom_recap__event__",
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+        approved_only=approved_only,
+    )
+    legacy = _sum_by_ambassador(
+        legacy_qs, "quantity", ambassador_path="recap__ambassador_id"
+    )
+    custom = _sum_by_ambassador(
+        custom_qs, "quantity", ambassador_path="custom_recap__ambassador_id"
     )
     merged = dict(legacy)
     for ba_id, n in custom.items():
         merged[ba_id] = merged.get(ba_id, 0) + n
     return merged
+
+
+def _hours_and_reliability(
+    tenant_id: int,
+    window: tuple | None,
+    *,
+    recap_events_by_ba: dict[int, set[int]],
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+) -> tuple[dict[int, float], dict[int, float]]:
+    """Compute per-BA ``(hours_worked, reliability_pct)`` from approved
+    ``AmbassadorEvent`` assignments + ``Attendance`` clock punches.
+
+    * ``hours_worked``: sum of actual ``(last clock_out - first clock_in)``
+      durations per ``(event, ambassador)``, falling back to the event's
+      scheduled ``(end_time - start_time)`` for completed/past approved shifts
+      without a no-show alert.
+    * ``reliability_pct``: ``completed / assigned * 100`` (1 dp) across past
+      or no-show-alerted approved shifts (``AmbassadorEvent.is_approved=True``),
+      where a shift counts as completed when the BA clocked in or filed a
+      non-archived recap for that event. Unapproved applications
+      (``is_approved=False``) are excluded from the denominator.
+    """
+    hours_by_ba: dict[int, float] = {}
+    reliability_by_ba: dict[int, float] = {}
+    try:
+        now = timezone.now()
+        ae_qs = (
+            _filter_event_window(
+                AmbassadorEvent.objects.filter(
+                    tenant_id=tenant_id,
+                    is_approved=True,
+                ),
+                "event__",
+                window,
+            )
+            .filter(
+                Q(event__request__isnull=True)
+                | Q(event__request__deleted_at__isnull=True)
+            )
+            .exclude(event__status__slug__in=_CANCELLED_STATUS_SLUGS)
+            .exclude(event__request__status__slug__in=_CANCELLED_STATUS_SLUGS)
+        )
+        ae_qs = _scope_event_qs(
+            ae_qs,
+            prefix="event__",
+            states=states,
+            chains=chains,
+            distributor_ids=distributor_ids,
+        )
+        approved_rows = list(
+            ae_qs.values_list(
+                "ambassador_id",
+                "event_id",
+                "event__date",
+                "event__start_time",
+                "event__end_time",
+                "no_show_alerted_at",
+            )
+        )
+
+        event_ids: set[int] = {int(r[1]) for r in approved_rows if r[1] is not None}
+        for ev_set in recap_events_by_ba.values():
+            event_ids.update(ev_set)
+        if not event_ids:
+            return hours_by_ba, reliability_by_ba
+
+        any_attendance: set[tuple[int, int]] = set()
+        ins: dict[tuple[int, int], object] = {}
+        outs: dict[tuple[int, int], object] = {}
+        for ev_id, amb_id, src, when in Attendance.objects.filter(
+            event_id__in=list(event_ids),
+            ambassador_id__isnull=False,
+        ).values_list("event_id", "ambassador_id", "source__name", "clock_time"):
+            if ev_id is None or amb_id is None:
+                continue
+            key = (int(ev_id), int(amb_id))
+            any_attendance.add(key)
+            if when is None:
+                continue
+            if src == "clock_in":
+                if key not in ins or when < ins[key]:
+                    ins[key] = when
+            elif src == "clock_out":
+                if key not in outs or when > outs[key]:
+                    outs[key] = when
+
+        # Track unique (ba_id, event_id) pairs so duplicate roster rows don't double-count.
+        seen_pairs: set[tuple[int, int]] = set()
+        assigned_past: dict[int, set[int]] = defaultdict(set)
+        completed_past: dict[int, set[int]] = defaultdict(set)
+
+        for ba_id, ev_id, ev_date, st, en, no_show_at in approved_rows:
+            if ba_id is None or ev_id is None:
+                continue
+            ba_i, ev_i = int(ba_id), int(ev_id)
+            if (ba_i, ev_i) in seen_pairs:
+                continue
+            seen_pairs.add((ba_i, ev_i))
+
+            key = (ev_i, ba_i)
+            has_recap = ev_i in recap_events_by_ba.get(ba_i, set())
+            has_att = key in any_attendance
+            eff_dt = st or ev_date
+            is_past = eff_dt is not None and eff_dt <= now
+
+            if is_past or no_show_at is not None or has_att or has_recap:
+                assigned_past[ba_i].add(ev_i)
+                if has_att or has_recap:
+                    completed_past[ba_i].add(ev_i)
+
+            t_in, t_out = ins.get(key), outs.get(key)
+            if t_in is not None and t_out is not None and t_out > t_in:
+                hours_by_ba[ba_i] = (
+                    hours_by_ba.get(ba_i, 0.0)
+                    + (t_out - t_in).total_seconds() / 3600.0
+                )
+            elif (
+                st is not None
+                and en is not None
+                and en > st
+                and no_show_at is None
+                and (is_past or has_recap)
+            ):
+                hours_by_ba[ba_i] = (
+                    hours_by_ba.get(ba_i, 0.0)
+                    + (en - st).total_seconds() / 3600.0
+                )
+
+        # Include real clock pairs on recapped events where no approved AmbassadorEvent existed.
+        for (ev_i, ba_i), t_in in ins.items():
+            if (ba_i, ev_i) in seen_pairs:
+                continue
+            t_out = outs.get((ev_i, ba_i))
+            if t_out is not None and t_out > t_in:
+                hours_by_ba[ba_i] = (
+                    hours_by_ba.get(ba_i, 0.0)
+                    + (t_out - t_in).total_seconds() / 3600.0
+                )
+
+        for ba_i, assigned_events in assigned_past.items():
+            if assigned_events:
+                comp = len(completed_past.get(ba_i, set()))
+                reliability_by_ba[ba_i] = round(
+                    (comp / len(assigned_events)) * 100.0, 1
+                )
+    except Exception:  # noqa: BLE001
+        log.exception("tenant_ba_leaderboard: hours/reliability aggregation failed")
+
+    return hours_by_ba, reliability_by_ba
 
 
 def tenant_ba_leaderboard(
@@ -441,48 +841,46 @@ def tenant_ba_leaderboard(
     *,
     start=None,
     end=None,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+    approved_only: bool = False,
+    mask_email: bool = False,
 ) -> list[dict]:
     """Rank the BAs who worked for ONE tenant by performance.
 
-    Returns a list of per-BA dicts, best first, each shaped::
-
-        {
-            "ba_id": int,
-            "name": str,
-            "shifts_worked": int,        # tenant roster rows
-            "recaps_filed": int,         # legacy + custom recaps, this tenant
-            "avg_rating": float | None,  # None when the BA has no rating
-            "ratings_count": int,
-            "reliability_pct": int | None,  # always None today (see module docs)
-        }
-
-    A BA is included when they have ANY activity FOR THIS TENANT — a recap
-    filed for the tenant's events, a roster/shift on the tenant's events, OR
-    a rating on the tenant's gigs. EVERY metric is scoped to this tenant, so
-    a BA who also works for other brands contributes only their work for
-    *this* one here.
-
-    ``year=None`` is all-time; ``year=Y`` restricts every metric to its own
-    ``created_at`` within calendar year ``Y`` (reusing
-    :func:`recaps.tenant_overview._filter_year`).
-
-    Ordering: ``avg_rating`` desc (unrated BAs last), then ``recaps_filed``
-    desc, then ``shifts_worked`` desc, with a stable ``ba_id`` tiebreak. The
-    result is capped at :data:`MAX_LEADERBOARD_ROWS`; the drop is logged.
-
-    Never raises: a failing sub-query degrades that metric to zero/unrated
-    (see the ``_*`` helpers) and an unexpected error yields an empty list,
-    matching the never-raise posture of the rest of the report surface. Only
-    real Spark BAs are ranked; free-text ``external_ba_name`` credits are
-    excluded (no stable id to rank/de-dupe).
+    Returns a list of per-BA dicts, best first, including zero-migration
+    efficiency, reliability, and banner-normalized conversion metrics.
     """
     window = _coerce_event_window(year=year, start=start, end=end)
+    scope_kw = {
+        "states": states,
+        "chains": chains,
+        "distributor_ids": distributor_ids,
+    }
     try:
-        shifts = _shifts_worked(tenant_id, window)
-        recaps = _recaps_filed(tenant_id, window)
-        ratings = _ratings(tenant_id, window)
-        consumers = _consumers_reached(tenant_id, window)
-        samples = _samples_distributed(tenant_id, window)
+        shifts = _shifts_worked(tenant_id, window, **scope_kw)
+        recap_data = _recap_metrics_and_banners(
+            tenant_id, window, approved_only=approved_only, **scope_kw
+        )
+        recaps = recap_data["recaps_filed"]
+        consumers = recap_data["consumers_reached"]
+        units_sold_map = recap_data["units_sold"]
+        ba_conv = recap_data["ba_conv"]
+        banner_totals = recap_data["banner_totals"]
+        ba_banner_totals = recap_data["ba_banner_totals"]
+        recap_events_by_ba = recap_data["recap_events_by_ba"]
+
+        ratings = _ratings(tenant_id, window, **scope_kw)
+        samples = _samples_distributed(
+            tenant_id, window, approved_only=approved_only, **scope_kw
+        )
+        hours_by_ba, reliability_by_ba = _hours_and_reliability(
+            tenant_id,
+            window,
+            recap_events_by_ba=recap_events_by_ba,
+            **scope_kw,
+        )
     except Exception:  # noqa: BLE001 — belt-and-suspenders; helpers already guard.
         log.exception(
             "tenant_ba_leaderboard: aggregation failed for tenant %s", tenant_id
@@ -491,12 +889,17 @@ def tenant_ba_leaderboard(
 
     # The BA universe is every id that showed up in ANY tenant-scoped source.
     ba_ids: set[int] = (
-        set(shifts) | set(recaps) | set(ratings) | set(consumers) | set(samples)
+        set(shifts)
+        | set(recaps)
+        | set(ratings)
+        | set(consumers)
+        | set(samples)
+        | set(units_sold_map)
     )
     if not ba_ids:
         return []
 
-    names = _names_for(ba_ids)
+    names = _names_for(ba_ids, mask_email=mask_email)
 
     entries: list[dict] = []
     for ba_id in ba_ids:
@@ -507,18 +910,66 @@ def tenant_ba_leaderboard(
         else:
             avg_rating = None
             ratings_count = 0
+
+        ba_consumers = consumers.get(ba_id, 0)
+        ba_samples = samples.get(ba_id, 0)
+        ba_units = units_sold_map.get(ba_id, 0)
+
+        conv_pair = ba_conv.get(ba_id)
+        if conv_pair and conv_pair[1] > 0:
+            conversion_pct: float | None = round(
+                (conv_pair[0] / conv_pair[1]) * 100.0, 1
+            )
+        else:
+            conversion_pct = None
+
+        raw_hours = hours_by_ba.get(ba_id, 0.0)
+        hours_worked = round(raw_hours, 1)
+        samples_base = ba_samples if ba_samples > 0 else ba_consumers
+        samples_per_hour = (
+            round(samples_base / raw_hours, 1) if raw_hours > 0 else None
+        )
+        units_per_hour = (
+            round(ba_units / raw_hours, 1) if raw_hours > 0 else None
+        )
+
+        # Banner-normalized conversion delta (percentage points vs brand average
+        # at the exact same retailer banners this BA worked).
+        conv_vs_banner: float | None = None
+        ba_banners = ba_banner_totals.get(ba_id)
+        if ba_banners:
+            tot_ba_sampled = 0
+            tot_ba_sold = 0
+            expected_sold = 0.0
+            for bkey, (b_sold, b_sampled) in ba_banners.items():
+                brand_bt = banner_totals.get(bkey)
+                if not brand_bt or brand_bt[1] <= 0 or b_sampled <= 0:
+                    continue
+                tot_ba_sampled += b_sampled
+                tot_ba_sold += b_sold
+                expected_sold += b_sampled * (brand_bt[0] / brand_bt[1])
+            if tot_ba_sampled > 0:
+                actual_b_pct = (tot_ba_sold / tot_ba_sampled) * 100.0
+                expected_b_pct = (expected_sold / tot_ba_sampled) * 100.0
+                conv_vs_banner = round(actual_b_pct - expected_b_pct, 1)
+
         entries.append(
             {
                 "ba_id": ba_id,
                 "name": names.get(ba_id) or "(ambassador)",
                 "shifts_worked": shifts.get(ba_id, 0),
                 "recaps_filed": recaps.get(ba_id, 0),
-                "consumers_reached": consumers.get(ba_id, 0),
-                "samples_distributed": samples.get(ba_id, 0),
+                "consumers_reached": ba_consumers,
+                "samples_distributed": ba_samples,
+                "units_sold": ba_units,
+                "conversion_pct": conversion_pct,
+                "hours_worked": hours_worked,
+                "samples_per_hour": samples_per_hour,
+                "units_per_hour": units_per_hour,
                 "avg_rating": avg_rating,
                 "ratings_count": ratings_count,
-                # Omitted for the MVP — see RELIABILITY_SUPPORTED.
-                "reliability_pct": None,
+                "reliability_pct": reliability_by_ba.get(ba_id),
+                "conversion_vs_banner_avg_pts": conv_vs_banner,
             }
         )
 

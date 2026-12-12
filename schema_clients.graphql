@@ -1595,7 +1595,13 @@ type BaLeaderboardEntry {
   samplesDistributed: Int!
   avgRating: Float
   ratingsCount: Int!
-  reliabilityPct: Int
+  reliabilityPct: Float
+  unitsSold: Int!
+  conversionPct: Float
+  hoursWorked: Float!
+  samplesPerHour: Float
+  unitsPerHour: Float
+  conversionVsBannerAvgPts: Float
 }
 
 type BaProductQa {
@@ -2737,6 +2743,18 @@ input CatalogRowInput {
   sku: String = null
   imageUrl: String = null
   productType: String = null
+}
+
+type ChangeDriver {
+  dimension: String!
+  key: String!
+  label: String!
+  metric: String!
+  delta: Float!
+  priorValue: Float!
+  currentValue: Float!
+  direction: String!
+  shareOfChangePct: Float
 }
 
 input ChangeUserPasswordInput {
@@ -5575,6 +5593,7 @@ type EfficiencyHeatmapCell {
   sampled: Int!
   sold: Int!
   hours: Float!
+  samplesPerHour: Float
   unitsPerHour: Float
   conversionPct: Float
   avgUnitsPerVisit: Float
@@ -10154,20 +10173,20 @@ type Query {
   tenantAiAnswer(tenantId: ID!, question: String!, recapId: ID = null, eventId: ID = null): TenantAiAnswer!
   tenantKpiExplanation(tenantId: ID!, metric: String!, year: Int = null): TenantKpiExplanation
   tenantKpiStatus(tenantId: ID!, year: Int = null): TenantKpiStatus!
-  tenantKpis(tenantId: ID!, year: Int = null): TenantKpis!
+  tenantKpis(tenantId: ID!, year: Int = null, states: [String!] = null, chains: [String!] = null): TenantKpis!
   tenantActivationBreakdown(tenantId: ID!, startDate: String = null, endDate: String = null): TenantActivationBreakdown!
   tenantProgramHealth(tenantId: ID!, startDate: String = null, endDate: String = null): TenantProgramHealth!
   tenantConversionKpis(tenantId: ID!, startDate: String!, endDate: String!, states: [String!] = null, chains: [String!] = null): TenantConversionKpis!
   tenantSkuPulse(tenantId: ID!, startDate: String!, endDate: String!, states: [String!] = null, chains: [String!] = null): TenantSkuPulse!
-  tenantFieldCadence(tenantId: ID!): TenantFieldCadence!
-  clientTodayCompletion(tenantId: ID!, lookbackDays: Int = null): ClientTodayCompletion!
-  tenantKpiComparison(tenantId: ID!, period: String! = "month"): TenantKpiComparison
+  tenantFieldCadence(tenantId: ID!, states: [String!] = null, chains: [String!] = null): TenantFieldCadence!
+  clientTodayCompletion(tenantId: ID!, lookbackDays: Int = null, states: [String!] = null, chains: [String!] = null): ClientTodayCompletion!
+  tenantKpiComparison(tenantId: ID!, period: String! = "month", states: [String!] = null, chains: [String!] = null): TenantKpiComparison
   tenantMarketPerformance(tenantId: ID!, year: Int = null, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): [MarketPerformance!]!
   tenantMetroBreakdown(tenantId: ID!, startDate: String!, endDate: String!, eventTypeId: ID = null): TenantMetroBreakdown!
-  tenantFieldSamplingReport(tenantId: ID!, startDate: String!, endDate: String!, eventTypeId: ID = null, market: String = null): FieldSamplingReport!
-  tenantBaLeaderboard(tenantId: ID!, year: Int = null, startDate: String = null, endDate: String = null): [BaLeaderboardEntry!]!
-  tenantGoals(tenantId: ID!, year: Int = null): TenantGoals!
-  tenantInsights(tenantId: ID!, startDate: String = null, endDate: String = null): TenantInsights!
+  tenantFieldSamplingReport(tenantId: ID!, startDate: String!, endDate: String!, eventTypeId: ID = null, market: String = null, states: [String!] = null, chains: [String!] = null): FieldSamplingReport!
+  tenantBaLeaderboard(tenantId: ID!, year: Int = null, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): [BaLeaderboardEntry!]!
+  tenantGoals(tenantId: ID!, year: Int = null, states: [String!] = null, chains: [String!] = null): TenantGoals!
+  tenantInsights(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): TenantInsights!
   tenantWeeklyNarration(tenantId: ID!): TenantWeeklyNarration
   tenantSentiment(tenantId: ID!, year: Int = null): TenantSentiment
   recapQualityFlags(recapId: ID!, isCustom: Boolean! = false): RecapQualityResult!
@@ -10210,7 +10229,7 @@ type Query {
   tenantProgramDashboardInsights(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): ProgramDashboardInsightsResult
   tenantVoiceIntelligence(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): TenantVoiceIntelligence!
   clientSheetSyncConfig(tenantId: ID!): ClientSheetSyncConfig
-  monthHighlight(tenantId: ID!, month: String!): MonthHighlight
+  monthHighlight(tenantId: ID!, month: String!, states: [String!] = null, chains: [String!] = null): MonthHighlight
   myNotificationPreferences(audience: String = null): [NotificationPreferenceItem!]!
   myDigestTerritoryScope: DigestTerritoryScope!
   clientChannelWebhooks(tenantId: ID!): [ClientChannelWebhook!]!
@@ -14213,6 +14232,16 @@ type TenantGoalItem {
   current: Int!
   pacePct: Float!
   last7: Int!
+  expectedPacePct: Float!
+  paceGapPts: Float!
+  paceStatus: String!
+  projectedYearEnd: Int!
+  projectedHitDate: String
+  remainingNeeded: Int!
+  requiredMonthlyRate: Int!
+  avgPerDemo: Float
+  estimatedDemosNeeded: Int
+  scheduledDemosRemaining: Int!
 }
 
 type TenantGoals {
@@ -16280,6 +16309,8 @@ type WhatChanged {
   source: String!
   previousStartDate: String
   previousEndDate: String
+  conversionDeltaPts: Float
+  drivers: [ChangeDriver!]!
 }
 
 type WingspanPayment {

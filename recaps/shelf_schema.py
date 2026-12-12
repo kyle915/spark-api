@@ -571,23 +571,38 @@ class ShelfCheckQueries:
         Reads stored shelf readings, shelf photos, store signals, and competitor
         mentions without invoking any LLM or exposing staff notes / BA PII.
         """
+        import inspect
+        from utils.db import run_offthread
+
         try:
             target = resolve_id_to_int(str(tenant_id).strip())
         except Exception:  # noqa: BLE001
             return _empty_hub("unavailable")
-        is_admin, allowed = await _accessible_tenants(info.context.request.user)
+        user = info.context.request.user
+        is_admin, allowed = await _accessible_tenants(user)
         if not is_admin and target not in (allowed or set()):
             return _empty_hub("unavailable")
 
         def _build() -> ShelfVoiceHub:
+            from events.distributor_scope import user_distributor_ids
             from recaps.shelf_voice_hub import build_shelf_voice_hub
+
+            dids = user_distributor_ids(user, target)
+            hub_kwargs: dict = {"states": states, "chains": chains}
+            if dids:
+                params = inspect.signature(build_shelf_voice_hub).parameters
+                accepts_dist = "distributor_ids" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+                if not accepts_dist:
+                    return _empty_hub("unavailable")
+                hub_kwargs["distributor_ids"] = dids
 
             data = build_shelf_voice_hub(
                 target,
                 _parse_date(start_date),
                 _parse_date(end_date),
-                states=states,
-                chains=chains,
+                **hub_kwargs,
             )
             return ShelfVoiceHub(
                 status=data["status"],
@@ -643,7 +658,7 @@ class ShelfCheckQueries:
             )
 
         try:
-            return await sync_to_async(_build, thread_sensitive=True)()
+            return await run_offthread(_build)
         except Exception:  # noqa: BLE001
             logger.exception("shelfVoiceHub failed tenant=%s", target)
             return _empty_hub("unavailable")

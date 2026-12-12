@@ -69,7 +69,6 @@ from recaps.report_service import (
 from recaps.types import (
     _consumers_sampled_from_fields,
     _is_dry_demo_from_fields,
-    _is_giveaway_name,
     _people_engaged_from_fields,
     _samples_given_from_fields,
     _sold_unit_lines,
@@ -408,6 +407,29 @@ def _apply_recap_territory_and_distributor(
         queryset = queryset.filter(
             recap_distributor_q(distributor_ids, event_prefix=event_prefix)
         )
+    return queryset
+
+
+def _apply_request_territory_and_distributor(
+    queryset,
+    *,
+    prefix: str = "",
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+):
+    if not states and not chains and not distributor_ids:
+        return queryset
+    from utils.graphql.territory import request_chains_q, request_states_q
+
+    st_q = request_states_q(states, prefix=prefix)
+    if st_q is not None:
+        queryset = queryset.filter(st_q)
+    ch_q = request_chains_q(chains, prefix=prefix)
+    if ch_q is not None:
+        queryset = queryset.filter(ch_q)
+    if distributor_ids:
+        queryset = queryset.filter(**{f"{prefix}distributor_id__in": distributor_ids})
     return queryset
 
 
@@ -777,26 +799,20 @@ def _custom_kpis_window(
         if samples_given is not None:
             samples_given_total += int(samples_given)
 
-        sold = _sold_units_from_fields(pairs)
-        if sold is not None:
-            out["products_sold"] += int(sold)
-        for name, value in pairs:
-            label = (name or "").lower()
-            parsed = _leading_int(value)
-            if parsed is None:
-                continue
-            decided = metric_mapping.confirmed_metric_of(name)
-            if decided is not None:
-                if decided == metric_mapping.UNITS_SOLD_SINGLE:
-                    out["cans_sold"] += parsed
-                elif decided == metric_mapping.UNITS_SOLD_PACK:
-                    out["packs_sold"] += parsed
-            elif _is_giveaway_name(name):
-                continue  # cans handed out free are not sold
-            elif re.search(r"\bcans?\b", label):
-                out["cans_sold"] += parsed
-            elif re.search(r"\bpacks?\b", label):
-                out["packs_sold"] += parsed
+        sold_lines = _sold_unit_lines(pairs)
+        if sold_lines:
+            out["products_sold"] += sum(count for _, count in sold_lines)
+            for name, count in sold_lines:
+                decided = metric_mapping.confirmed_metric_of(name)
+                if decided is not None:
+                    if decided == metric_mapping.UNITS_SOLD_SINGLE:
+                        out["cans_sold"] += count
+                    elif decided == metric_mapping.UNITS_SOLD_PACK:
+                        out["packs_sold"] += count
+                elif _CANS_RE.search(name):
+                    out["cans_sold"] += count
+                elif _PACKS_RE.search(name):
+                    out["packs_sold"] += count
 
     # Samples distributed = consumers sampled (kyle's rule: one sample per
     # person sampled, fleet-wide). `out["consumers_reached"]` is the summed
@@ -870,6 +886,8 @@ def tenant_kpi_totals(
     tenant_id: int,
     year: int | None = None,
     *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
 ) -> TenantKpiTotals:
     """Legacy + custom KPI totals for one tenant, summed field-by-field.
@@ -890,11 +908,14 @@ def tenant_kpi_totals(
     year filter and the period comparison share one aggregation code path.
     """
     window = None if year is None else _year_bounds(year)
+    scope_kw: dict = {}
+    if states:
+        scope_kw["states"] = states
+    if chains:
+        scope_kw["chains"] = chains
     if distributor_ids:
-        return _tenant_kpi_totals_window(
-            tenant_id, window, distributor_ids=distributor_ids
-        )
-    return _tenant_kpi_totals_window(tenant_id, window)
+        scope_kw["distributor_ids"] = distributor_ids
+    return _tenant_kpi_totals_window(tenant_id, window, **scope_kw)
 
 
 def _tenant_event_recap_counts_window(
@@ -947,24 +968,44 @@ def _tenant_event_recap_counts_window(
         chains=chains,
         distributor_ids=distributor_ids,
     )
-    legacy_recap_count = legacy_recaps.count()
-    custom_recap_count = custom_recaps.count()
-    # "Events" = events that actually produced a recap (kyle: "we only did 6
-    # events" = the 6 with recaps), NOT every scheduled event — a tenant whose
-    # season was bulk-imported (Stone House Bread, 75 scheduled) should show
-    # the events it ran, not its calendar. Distinct event ids across both recap
-    # shapes; the id sets are small (bounded by recap count), so no recap row
-    # is materialized.
-    event_ids = set(
-        legacy_recaps.values_list("event_id", flat=True)
-    ) | set(custom_recaps.values_list("event_id", flat=True))
-    return len(event_ids), legacy_recap_count + custom_recap_count
+    legacy_agg = legacy_recaps.aggregate(
+        recaps=Count("id"),
+        events=Count("event_id", distinct=True),
+    )
+    custom_agg = custom_recaps.aggregate(
+        recaps=Count("id"),
+        events=Count("event_id", distinct=True),
+    )
+    legacy_recap_count = int(legacy_agg["recaps"] or 0)
+    custom_recap_count = int(custom_agg["recaps"] or 0)
+    legacy_event_count = int(legacy_agg["events"] or 0)
+    custom_event_count = int(custom_agg["events"] or 0)
+    # "Events" = distinct events that actually produced an approved recap
+    # across BOTH recap shapes (never transferring event_id lists into Python).
+    # In the common single-shape case this stays strictly 2 aggregate queries;
+    # when both legacy and custom recaps exist in-window, deduct shared events
+    # via Exists so union semantics stay exact.
+    if legacy_event_count and custom_event_count:
+        overlap = (
+            Event.objects.filter(tenant_id=tenant_id)
+            .filter(
+                Exists(legacy_recaps.filter(event_id=OuterRef("pk"))),
+                Exists(custom_recaps.filter(event_id=OuterRef("pk"))),
+            )
+            .count()
+        )
+        event_count = legacy_event_count + custom_event_count - overlap
+    else:
+        event_count = legacy_event_count + custom_event_count
+    return event_count, legacy_recap_count + custom_recap_count
 
 
 def tenant_event_recap_counts(
     tenant_id: int,
     year: int | None = None,
     *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
 ) -> tuple[int, int]:
     """``(event_count, recap_count)`` for one tenant — both DB counts.
@@ -986,11 +1027,14 @@ def tenant_event_recap_counts(
     so the year filter and the period comparison share one count code path.
     """
     window = None if year is None else _year_bounds(year)
+    scope_kw: dict = {}
+    if states:
+        scope_kw["states"] = states
+    if chains:
+        scope_kw["chains"] = chains
     if distributor_ids:
-        return _tenant_event_recap_counts_window(
-            tenant_id, window, distributor_ids=distributor_ids
-        )
-    return _tenant_event_recap_counts_window(tenant_id, window)
+        scope_kw["distributor_ids"] = distributor_ids
+    return _tenant_event_recap_counts_window(tenant_id, window, **scope_kw)
 
 
 # ---------------------------------------------------------------------------
@@ -1151,7 +1195,14 @@ _COMPARISON_WINDOW_BUILDERS = {
 }
 
 
-def _period_totals(tenant_id: int, window: tuple) -> dict:
+def _period_totals(
+    tenant_id: int,
+    window: tuple,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+) -> dict:
     """The full KPI roll-up for one period window as a plain dict.
 
     Combines the event/recap COUNTs and the nine summable KPIs over the SAME
@@ -1162,15 +1213,31 @@ def _period_totals(tenant_id: int, window: tuple) -> dict:
     the ``TenantKpiTotals`` GraphQL type carries (``events`` / ``recaps`` +
     the nine KPI fields).
     """
-    event_count, recap_count = _tenant_event_recap_counts_window(tenant_id, window)
-    totals = _tenant_kpi_totals_window(tenant_id, window)
+    scope_kw: dict = {}
+    if states:
+        scope_kw["states"] = states
+    if chains:
+        scope_kw["chains"] = chains
+    if distributor_ids:
+        scope_kw["distributor_ids"] = distributor_ids
+    event_count, recap_count = _tenant_event_recap_counts_window(
+        tenant_id, window, **scope_kw
+    )
+    totals = _tenant_kpi_totals_window(tenant_id, window, **scope_kw)
     out = {"events": event_count, "recaps": recap_count}
     for f in dataclass_fields(TenantKpiTotals):
         out[f.name] = int(getattr(totals, f.name, 0) or 0)
     return out
 
 
-def tenant_kpi_comparison(tenant_id: int, period: str = "month") -> dict:
+def tenant_kpi_comparison(
+    tenant_id: int,
+    period: str = "month",
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+) -> dict:
     """"This period vs last" KPI deltas for one tenant — both periods, full set.
 
     Picks the most recent COMPLETE period of the requested granularity and
@@ -1211,14 +1278,21 @@ def tenant_kpi_comparison(tenant_id: int, period: str = "month") -> dict:
         period = "month"
     builder = _COMPARISON_WINDOW_BUILDERS[period]
     cur_window, cur_label, prev_window, prev_label = builder()
-    current = _period_totals(tenant_id, cur_window)
-    previous = _period_totals(tenant_id, prev_window)
+    scope_kw: dict = {}
+    if states:
+        scope_kw["states"] = states
+    if chains:
+        scope_kw["chains"] = chains
+    if distributor_ids:
+        scope_kw["distributor_ids"] = distributor_ids
+    current = _period_totals(tenant_id, cur_window, **scope_kw)
+    previous = _period_totals(tenant_id, prev_window, **scope_kw)
     if tenant_trend_program(tenant_id) == Tenant.TREND_SERIES_SALES:
         current["program"] = sales_program_metrics(
-            tenant_id, *window_to_inclusive_dates(cur_window)
+            tenant_id, *window_to_inclusive_dates(cur_window), **scope_kw
         )
         previous["program"] = sales_program_metrics(
-            tenant_id, *window_to_inclusive_dates(prev_window)
+            tenant_id, *window_to_inclusive_dates(prev_window), **scope_kw
         )
     prev_recaps = (previous.get("program") or previous)["recaps"]
     cur_recaps = (current.get("program") or current)["recaps"]
@@ -1322,6 +1396,8 @@ def tenant_monthly_trend(
     year: int | None = None,
     *,
     sales: bool = False,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
 ) -> list[TenantKpiMonth]:
     """Calendar months of a tenant's activity, oldest → newest, zero-filled.
@@ -1411,16 +1487,42 @@ def tenant_monthly_trend(
         "custom_recap__",
     )
 
-    if distributor_ids:
-        from events.distributor_scope import recap_distributor_q
-
-        legacy_recaps = legacy_recaps.filter(recap_distributor_q(distributor_ids))
-        custom_recaps = custom_recaps.filter(recap_distributor_q(distributor_ids))
-        legacy_samples = legacy_samples.filter(
-            recap_distributor_q(distributor_ids, event_prefix="recap__event__")
+    if states or chains or distributor_ids:
+        legacy_recaps = _apply_recap_territory_and_distributor(
+            legacy_recaps,
+            is_custom=False,
+            recap_prefix="",
+            event_prefix="event__",
+            states=states,
+            chains=chains,
+            distributor_ids=distributor_ids,
         )
-        custom_samples = custom_samples.filter(
-            recap_distributor_q(distributor_ids, event_prefix="custom_recap__event__")
+        custom_recaps = _apply_recap_territory_and_distributor(
+            custom_recaps,
+            is_custom=True,
+            recap_prefix="",
+            event_prefix="event__",
+            states=states,
+            chains=chains,
+            distributor_ids=distributor_ids,
+        )
+        legacy_samples = _apply_recap_territory_and_distributor(
+            legacy_samples,
+            is_custom=False,
+            recap_prefix="recap__",
+            event_prefix="recap__event__",
+            states=states,
+            chains=chains,
+            distributor_ids=distributor_ids,
+        )
+        custom_samples = _apply_recap_territory_and_distributor(
+            custom_samples,
+            is_custom=True,
+            recap_prefix="custom_recap__",
+            event_prefix="custom_recap__event__",
+            states=states,
+            chains=chains,
+            distributor_ids=distributor_ids,
         )
 
     recap_counts: dict[str, int] = {}
@@ -1450,6 +1552,10 @@ def tenant_monthly_trend(
     if sales and num_months:
         w_end = None if end is None else (end - timedelta(days=1)).date()
         conv_kw: dict = {"by_month": True}
+        if states:
+            conv_kw["states"] = states
+        if chains:
+            conv_kw["chains"] = chains
         if distributor_ids:
             conv_kw["distributor_ids"] = distributor_ids
         conversion_months = conversion_window_totals(
@@ -1603,6 +1709,31 @@ def _grouped_sum_state_or_address(
     return out
 
 
+def _grouped_count_state_or_address(
+    queryset, state_path: str, address_path: str
+) -> dict[str, int]:
+    """``{state_code: COUNT(*)}`` like :func:`_grouped_count`, falling back
+    to :func:`events.routing.extract_state_code` on ``address_path`` when
+    ``state_path`` is blank — matching :func:`_grouped_sum_state_or_address`
+    and :func:`_custom_market_kpis` so address-only events never display KPIs
+    with ``event_count=0, recap_count=0``.
+    """
+    from events.routing import extract_state_code
+
+    rows = (
+        queryset.values(state_path, address_path)
+        .annotate(_v=Count("id"))
+        .values_list(state_path, address_path, "_v")
+    )
+    out: dict[str, int] = {}
+    for code, address, value in rows:
+        code = code or extract_state_code(address)
+        if not code:
+            continue
+        out[code] = out.get(code, 0) + int(value or 0)
+    return out
+
+
 def _legacy_market_kpis(
     tenant_id: int,
     year: int | None = None,
@@ -1683,14 +1814,30 @@ def _legacy_market_kpis(
                 per_state.get(code, {}).get(field, 0) + value
             )
 
-    _merge(_grouped_sum(recaps, _LEGACY_STATE_PATH, "total_engagements"),
-           "total_engagements")
-    _merge(_grouped_sum(recaps, _LEGACY_STATE_PATH, "products_sold"),
-           "products_sold")
-    _merge(_grouped_sum(engagements, eng_path, "total_consumer"),
-           "consumers_reached")
-    _merge(_grouped_sum(samples, sample_path, "quantity"),
-           "samples_distributed")
+    _merge(
+        _grouped_sum_state_or_address(
+            recaps, _LEGACY_STATE_PATH, "event__address", "total_engagements"
+        ),
+        "total_engagements",
+    )
+    _merge(
+        _grouped_sum_state_or_address(
+            recaps, _LEGACY_STATE_PATH, "event__address", "products_sold"
+        ),
+        "products_sold",
+    )
+    _merge(
+        _grouped_sum_state_or_address(
+            engagements, eng_path, "recap__event__address", "total_consumer"
+        ),
+        "consumers_reached",
+    )
+    _merge(
+        _grouped_sum_state_or_address(
+            samples, sample_path, "recap__event__address", "quantity"
+        ),
+        "samples_distributed",
+    )
     return per_state
 
 
@@ -1835,10 +1982,12 @@ def _custom_market_kpis(
             )
             entry["pairs"].append((tagged_by_fid.get(int(field_id)), value))
 
-    # Per-state free-text "consumers sampled" total, the structured-sample
-    # fallback source (kept separate from consumers_reached so the fallback
-    # mirrors _custom_kpis' sampled_total).
+    # Per-state free-text "consumers sampled" and "samples given out" totals
+    # so samples_distributed follows the exact same precedence as
+    # tenant_kpi_totals / _custom_kpis_window: consumers_reached FIRST ->
+    # samples_given_total -> structured_samples.
     sampled_by_state: dict[str, int] = {}
+    samples_given_by_state: dict[str, int] = {}
 
     for entry in per_recap.values():
         # Prefer the event's State FK; when it's blank, fall back to parsing
@@ -1865,18 +2014,29 @@ def _custom_market_kpis(
                 sampled_by_state.get(code, 0) + int(consumers_sampled)
             )
 
+        samples_given = _samples_given_from_fields(pairs)
+        if samples_given is not None:
+            samples_given_by_state[code] = (
+                samples_given_by_state.get(code, 0) + int(samples_given)
+            )
+
         sold = _sold_units_from_fields(pairs)
         if sold is not None:
             bucket["products_sold"] = bucket.get("products_sold", 0) + int(sold)
 
-    # samples_distributed per state prefers that state's structured
-    # quantities, else falls back to its summed free-text "consumers
-    # sampled" (mirrors _custom_kpis.out["samples_distributed"]).
-    for code in set(structured_by_state) | set(sampled_by_state):
+    # samples_distributed per state matches _custom_kpis_window precedence:
+    # consumers_reached FIRST -> samples_given_total -> structured_samples.
+    for code in (
+        set(sampled_by_state)
+        | set(samples_given_by_state)
+        | set(structured_by_state)
+    ):
         if not code:
             continue
         _bucket(code)["samples_distributed"] = (
-            structured_by_state.get(code, 0) or sampled_by_state.get(code, 0)
+            sampled_by_state.get(code, 0)
+            or samples_given_by_state.get(code, 0)
+            or structured_by_state.get(code, 0)
         )
     return per_state
 
@@ -1911,7 +2071,7 @@ def tenant_market_performance(
         from events.distributor_scope import event_distributor_q
 
         ev_qs = ev_qs.filter(event_distributor_q(distributor_ids))
-    event_counts = _grouped_count(ev_qs, "state__code")
+    event_counts = _grouped_count_state_or_address(ev_qs, "state__code", "address")
 
     leg_qs = _approved_only(
         _filter_event_window(
@@ -1929,7 +2089,9 @@ def tenant_market_performance(
         from events.distributor_scope import recap_distributor_q
 
         leg_qs = leg_qs.filter(recap_distributor_q(distributor_ids))
-    legacy_recap_counts = _grouped_count(leg_qs, _LEGACY_STATE_PATH)
+    legacy_recap_counts = _grouped_count_state_or_address(
+        leg_qs, _LEGACY_STATE_PATH, "event__address"
+    )
 
     cust_qs = _approved_only(
         _filter_event_window(
@@ -1947,9 +2109,10 @@ def tenant_market_performance(
         from events.distributor_scope import recap_distributor_q
 
         cust_qs = cust_qs.filter(recap_distributor_q(distributor_ids))
-    custom_recap_counts = _grouped_count(
+    custom_recap_counts = _grouped_count_state_or_address(
         _with_custom_state(cust_qs),
         _CUSTOM_STATE_ANNOTATION,
+        "event__address",
     )
 
     dist_kw = {"distributor_ids": distributor_ids} if distributor_ids else {}
@@ -2019,6 +2182,11 @@ def tenant_metro_breakdown(
     start,
     end,
     event_type_id: int | None = None,
+    *,
+    approved_only: bool = True,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict:
     """Week-by-metro-market KPI roll-up for tenants whose events follow the
     "<Market> — <Corridor> · <date>" naming convention (see
@@ -2053,10 +2221,24 @@ def tenant_metro_breakdown(
     naming convention returns ``{"metros": [], "weeks": []}`` — the
     frontend uses an empty ``metros`` list to hide the whole section.
     """
-    base = CustomRecap.objects.filter(tenant_id=tenant_id)
+    base = CustomRecap.objects.filter(
+        tenant_id=tenant_id,
+        archived_at__isnull=True,
+    )
     if event_type_id is not None:
         base = base.filter(event__event_type_id=event_type_id)
     windowed = _filter_event_window(base, "event__", (start, end))
+    if approved_only:
+        windowed = _approved_only(windowed, "")
+    windowed = _apply_recap_territory_and_distributor(
+        windowed,
+        is_custom=True,
+        recap_prefix="",
+        event_prefix="event__",
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    )
 
     # One bounded pass: id + the two fields needed to place the row, plus
     # the typed engagement column (cheap — no need for a second query just
@@ -2132,6 +2314,7 @@ def tenant_metro_breakdown(
             )
 
     sampled_totals: dict[tuple[str, int, int], int] = {}
+    samples_given_totals: dict[tuple[str, int, int], int] = {}
     products_totals: dict[tuple[str, int, int], int] = {}
     for recap_id, pairs in per_recap_pairs.items():
         key = placement.get(recap_id)
@@ -2140,6 +2323,11 @@ def tenant_metro_breakdown(
         consumers_sampled = _consumers_sampled_from_fields(pairs)
         if consumers_sampled is not None:
             sampled_totals[key] = sampled_totals.get(key, 0) + int(consumers_sampled)
+        samples_given = _samples_given_from_fields(pairs)
+        if samples_given is not None:
+            samples_given_totals[key] = samples_given_totals.get(key, 0) + int(
+                samples_given
+            )
         sold = _sold_units_from_fields(pairs)
         if sold is not None:
             products_totals[key] = products_totals.get(key, 0) + int(sold)
@@ -2159,10 +2347,13 @@ def tenant_metro_breakdown(
                 "event_count": counts[key]["event_count"],
                 "recap_count": counts[key]["recap_count"],
                 "consumers_reached": consumers_reached,
-                # Prefers structured sample quantities; falls back to the
-                # free-text sampled-consumer count when this bucket logged
-                # no structured samples — mirrors _custom_market_kpis.
-                "samples_distributed": structured_totals.get(key, 0) or consumers_reached,
+                # Matches tenant_kpi_totals / _custom_kpis_window precedence:
+                # consumers_reached FIRST -> samples_given_total -> structured_samples.
+                "samples_distributed": (
+                    consumers_reached
+                    or samples_given_totals.get(key, 0)
+                    or structured_totals.get(key, 0)
+                ),
                 "products_sold": products_totals.get(key, 0),
                 "total_engagements": engagement_totals.get(key, 0),
             }
@@ -2220,7 +2411,13 @@ def _activation_bucket_for_type_name(name: str | None) -> tuple[str, str]:
 
 
 def _walkup_activation_counts(
-    tenant_id: int, start: date | None, end: date | None
+    tenant_id: int,
+    start: date | None,
+    end: date | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict[str, int]:
     """Request-less events with an approved, non-archived recap, per bucket.
 
@@ -2232,6 +2429,7 @@ def _walkup_activation_counts(
     event_types: dict[int, str | None] = {}
     sources = (
         (
+            True,
             CustomRecap.objects.filter(tenant_id=tenant_id),
             Coalesce(
                 "event__event_type__name",
@@ -2240,12 +2438,13 @@ def _walkup_activation_counts(
             ),
         ),
         (
+            False,
             Recap.objects.filter(event__tenant_id=tenant_id),
             F("event__event_type__name"),
         ),
     )
-    for queryset, type_expr in sources:
-        rows = (
+    for is_custom, queryset, type_expr in sources:
+        scoped = _apply_recap_territory_and_distributor(
             _approved_only(
                 _filter_event_window(
                     queryset.filter(
@@ -2255,8 +2454,16 @@ def _walkup_activation_counts(
                     window,
                 ),
                 "",
-            )
-            .annotate(_walkup_type=type_expr)
+            ),
+            is_custom=is_custom,
+            recap_prefix="",
+            event_prefix="event__",
+            states=states,
+            chains=chains,
+            distributor_ids=distributor_ids,
+        )
+        rows = (
+            scoped.annotate(_walkup_type=type_expr)
             .values_list("event_id", "_walkup_type")
             .order_by("event_id", "id")
         )
@@ -2277,6 +2484,10 @@ def tenant_activation_breakdown(
     tenant_id: int,
     start: date | None = None,
     end: date | None = None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict:
     """Server-side activation-type counts for one tenant.
 
@@ -2300,6 +2511,12 @@ def tenant_activation_breakdown(
         tenant_id=tenant_id,
         deleted_at__isnull=True,
     ).filter(_ACTIVATION_STATUS_Q)
+    qs = _apply_request_territory_and_distributor(
+        qs,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    )
 
     if start is not None or end is not None:
         from utils.date_bounds import date_range_q
@@ -2339,7 +2556,16 @@ def tenant_activation_breakdown(
     if Tenant.objects.filter(
         id=tenant_id, activation_mix_includes_walkups=True
     ).exists():
-        for key, count in _walkup_activation_counts(tenant_id, start, end).items():
+        scope_kw: dict = {}
+        if states:
+            scope_kw["states"] = states
+        if chains:
+            scope_kw["chains"] = chains
+        if distributor_ids:
+            scope_kw["distributor_ids"] = distributor_ids
+        for key, count in _walkup_activation_counts(
+            tenant_id, start, end, **scope_kw
+        ).items():
             bucket_counts[key] = bucket_counts.get(key, 0) + count
 
     buckets = [
@@ -2358,6 +2584,10 @@ def tenant_program_health(
     tenant_id: int,
     start: date | None = None,
     end: date | None = None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict:
     """Scheduled → filed → approved funnel for one tenant + date window.
 
@@ -2384,6 +2614,12 @@ def tenant_program_health(
         tenant_id=tenant_id,
         deleted_at__isnull=True,
     ).filter(_ACTIVATION_STATUS_Q)
+    qs = _apply_request_territory_and_distributor(
+        qs,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    )
 
     if start is not None or end is not None:
         from utils.date_bounds import date_range_q
@@ -2857,6 +3093,8 @@ def sales_program_metrics(
     w_end: date | None,
     *,
     approved_between: tuple | None = None,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
 ) -> dict:
     """THE Torch-style ("sales" trend series) metric set for one window.
@@ -2871,6 +3109,10 @@ def sales_program_metrics(
     Monthly trend for the same dates.
     """
     conv_kw: dict = {"detail": True, "approved_between": approved_between}
+    if states:
+        conv_kw["states"] = states
+    if chains:
+        conv_kw["chains"] = chains
     if distributor_ids:
         conv_kw["distributor_ids"] = distributor_ids
     conv = conversion_window_totals(tenant_id, w_start, w_end, **conv_kw)
@@ -2977,7 +3219,13 @@ def _choice_values(raw: str | None) -> list[str]:
 
 
 def emails_collected_metrics(
-    tenant_id: int, w_start: date | None, w_end: date | None
+    tenant_id: int,
+    w_start: date | None,
+    w_end: date | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict:
     """Email sign-ups BAs recorded, across every program, for one window.
 
@@ -2987,17 +3235,25 @@ def emails_collected_metrics(
     figure, never folded into consumers sampled or reach.
     """
     window = _inclusive_dates_to_window(w_start, w_end)
-    rows = _approved_only(
-        _filter_event_window(
-            CustomFieldValue.objects.filter(
-                custom_recap__tenant_id=tenant_id,
-                custom_recap__archived_at__isnull=True,
-                custom_field__name__iexact=EMAILS_COLLECTED_FIELD,
+    rows = _apply_recap_territory_and_distributor(
+        _approved_only(
+            _filter_event_window(
+                CustomFieldValue.objects.filter(
+                    custom_recap__tenant_id=tenant_id,
+                    custom_recap__archived_at__isnull=True,
+                    custom_field__name__iexact=EMAILS_COLLECTED_FIELD,
+                ),
+                "custom_recap__event__",
+                window,
             ),
-            "custom_recap__event__",
-            window,
+            "custom_recap__",
         ),
-        "custom_recap__",
+        is_custom=True,
+        recap_prefix="custom_recap__",
+        event_prefix="custom_recap__event__",
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
     ).values_list("custom_recap_id", "value")
     per_recap: dict[int, int] = {}
     for recap_id, value in rows:
@@ -3357,7 +3613,13 @@ def tenant_sku_pulse(
     return cached_tenant_report("tenant_sku_pulse", tenant_id, cache_params, _compute)
 
 
-def tenant_field_cadence(tenant_id: int) -> dict:
+def tenant_field_cadence(
+    tenant_id: int,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+) -> dict:
     """This-week field pulse: scheduled next 7d vs approved recaps last 7d.
 
     Scheduled uses Tracker Request.date (confirmed/completed) for today→+6.
@@ -3370,11 +3632,21 @@ def tenant_field_cadence(tenant_id: int) -> dict:
     approved_start = today - timedelta(days=6)
     approved_end = today
 
+    scope_kw: dict = {}
+    if states:
+        scope_kw["states"] = states
+    if chains:
+        scope_kw["chains"] = chains
+    if distributor_ids:
+        scope_kw["distributor_ids"] = distributor_ids
+
     scheduled = tenant_program_health(
-        tenant_id, start=schedule_start, end=schedule_end
+        tenant_id, start=schedule_start, end=schedule_end, **scope_kw
     )["scheduled"]
     window = _inclusive_dates_to_window(approved_start, approved_end)
-    _, approved_recaps = _tenant_event_recap_counts_window(tenant_id, window)
+    _, approved_recaps = _tenant_event_recap_counts_window(
+        tenant_id, window, **scope_kw
+    )
     return {
         "scheduled_next_7": int(scheduled),
         "approved_recaps_last_7": int(approved_recaps),

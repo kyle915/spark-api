@@ -72,14 +72,25 @@ def event_states_q(states: list[str] | None, *, prefix: str = "") -> Q | None:
         return None
     q = Q()
     for code in codes:
+        no_explicit_state = Q(
+            **{
+                f"{prefix}state__isnull": True,
+                f"{prefix}location__isnull": True,
+            }
+        )
         q |= (
             Q(**{f"{prefix}state__code__iexact": code})
             | Q(**{f"{prefix}location__state__code__iexact": code})
             | Q(**{f"{prefix}retailer__location__state__code__iexact": code})
             | Q(**{f"{prefix}request__state__code__iexact": code})
             | Q(**{f"{prefix}request__location__state__code__iexact": code})
-            | Q(**{f"{prefix}address__icontains": f", {code}"})
-            | Q(**{f"{prefix}address__icontains": f" {code} "})
+            | (
+                no_explicit_state
+                & (
+                    Q(**{f"{prefix}address__icontains": f", {code}"})
+                    | Q(**{f"{prefix}address__icontains": f" {code} "})
+                )
+            )
         )
     return q
 

@@ -24,6 +24,26 @@ logger = logging.getLogger(__name__)
 
 
 @strawberry.type
+class ChangeDriver:
+    """One structured volume or conversion driver behind ``WhatChanged``."""
+
+    # "chain" | "state" | "sku"
+    dimension: str
+    # Filterable key: retailer banner name, 2-letter state code, or SKU name.
+    key: str
+    label: str
+    # "sampled" | "conversion"
+    metric: str
+    # Unit delta for "sampled" or percentage-point delta for "conversion".
+    delta: float
+    prior_value: float
+    current_value: float
+    # "up" | "down"
+    direction: str
+    share_of_change_pct: float | None = None
+
+
+@strawberry.type
 class WhatChanged:
     """One or two sentences comparing a window with the one before it.
     ``text`` is empty when there is too little data to compare."""
@@ -33,6 +53,8 @@ class WhatChanged:
     source: str
     previous_start_date: str | None = None
     previous_end_date: str | None = None
+    conversion_delta_pts: float | None = None
+    drivers: list[ChangeDriver] = strawberry.field(default_factory=list)
 
 
 @strawberry.type
@@ -219,6 +241,10 @@ class DashboardExplainQueries:
                 source=written.source,
                 previous_start_date=facts["previous_start"].isoformat(),
                 previous_end_date=facts["previous_end"].isoformat(),
+                conversion_delta_pts=facts.get("conversion_delta_pts"),
+                drivers=[
+                    ChangeDriver(**d) for d in (facts.get("drivers") or [])
+                ],
             )
 
         try:

@@ -20,7 +20,9 @@ because the aggregation is synchronous Django ORM.
 
 from __future__ import annotations
 
+import inspect
 import logging
+import math
 from datetime import date, datetime, timedelta
 from typing import Literal, assert_never
 
@@ -65,7 +67,9 @@ from recaps.tenant_overview import (
     tenant_monthly_trend,
     tenant_program_health,
     tenant_sku_pulse,
+    _event_date_expr,
     _inclusive_dates_to_window,
+    _tenant_event_recap_counts_window,
     _tenant_kpi_totals_window,
     _year_bounds,
     sales_program_metrics,
@@ -96,6 +100,41 @@ async def _run_report_offthread(fn):
     if connection.vendor == "sqlite" or connection.in_atomic_block:
         return await sync_to_async(fn, thread_sensitive=True)()
     return await sync_to_async(fresh_db_connection(fn), thread_sensitive=False)()
+
+
+def _call_with_supported_kwargs(fn, *args, **kwargs):
+    """Forward optional scope kwargs (``states``, ``chains``, ``distributor_ids``)
+    only when ``fn`` explicitly accepts them (or accepts ``**kwargs``)."""
+    if not kwargs:
+        return fn(*args)
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(*args, **kwargs)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return fn(*args, **kwargs)
+    filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
+    return fn(*args, **filtered)
+
+
+def _normalize_scope_filters(
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+) -> tuple[list[str], list[str], list[int], dict]:
+    from utils.graphql.territory import normalize_chains, normalize_states
+
+    norm_states = sorted(normalize_states(states))
+    norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+    norm_dist = sorted({int(d) for d in (distributor_ids or [])})
+    scope_kw: dict = {}
+    if norm_states:
+        scope_kw["states"] = norm_states
+    if norm_chains:
+        scope_kw["chains"] = norm_chains
+    if norm_dist:
+        scope_kw["distributor_ids"] = norm_dist
+    return norm_states, norm_chains, norm_dist, scope_kw
 
 
 def _caller_distributor_ids(
@@ -1084,8 +1123,15 @@ def _empty_field_cadence() -> TenantFieldCadence:
     )
 
 
-def _build_field_cadence(tenant_id: int) -> TenantFieldCadence:
-    data = tenant_field_cadence(tenant_id)
+def _build_field_cadence(
+    tenant_id: int,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+) -> TenantFieldCadence:
+    _ns, _nc, _nd, scope_kw = _normalize_scope_filters(states, chains, distributor_ids)
+    data = _call_with_supported_kwargs(tenant_field_cadence, tenant_id, **scope_kw)
     return TenantFieldCadence(
         scheduled_next_7=int(data["scheduled_next_7"]),
         approved_recaps_last_7=int(data["approved_recaps_last_7"]),
@@ -1109,12 +1155,20 @@ def _empty_client_today_completion(
 
 
 def _build_client_today_completion(
-    tenant_id: int, *, lookback_days: int = CLIENT_TODAY_COMPLETION_LOOKBACK_DAYS
+    tenant_id: int,
+    *,
+    lookback_days: int = CLIENT_TODAY_COMPLETION_LOOKBACK_DAYS,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> ClientTodayCompletion:
     """Server rollup for Client Today completion % (uncapped request counts)."""
     end = timezone.localdate()
     start = end - timedelta(days=max(0, int(lookback_days)))
-    data = tenant_program_health(tenant_id, start=start, end=end)
+    _ns, _nc, _nd, scope_kw = _normalize_scope_filters(states, chains, distributor_ids)
+    data = _call_with_supported_kwargs(
+        tenant_program_health, tenant_id, start=start, end=end, **scope_kw
+    )
     return ClientTodayCompletion(
         scheduled=int(data["scheduled"]),
         filed=int(data["filed"]),
@@ -1128,6 +1182,8 @@ def _build_tenant_kpis(
     tenant_id: int,
     year: int | None = None,
     *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
 ) -> TenantKpis:
     """Assemble the structured :class:`TenantKpis` for one tenant.
@@ -1144,27 +1200,41 @@ def _build_tenant_kpis(
     """
     from recaps.report_cache import cached_tenant_report
 
-    norm_dist = sorted({int(d) for d in distributor_ids}) if distributor_ids else []
-    dist_kw = {"distributor_ids": norm_dist} if norm_dist else {}
+    norm_states, norm_chains, norm_dist, scope_kw = _normalize_scope_filters(
+        states, chains, distributor_ids
+    )
 
     def _compute() -> TenantKpis:
-        event_count, recap_count = tenant_event_recap_counts(
-            tenant_id, year, **dist_kw
-        )
+        window = None if year is None else _year_bounds(year)
+        if norm_states or norm_chains:
+            event_count, recap_count = _tenant_event_recap_counts_window(
+                tenant_id, window, **scope_kw
+            )
+            totals = _tenant_kpi_totals_window(tenant_id, window, **scope_kw)
+        else:
+            event_count, recap_count = _call_with_supported_kwargs(
+                tenant_event_recap_counts, tenant_id, year, **scope_kw
+            )
+            totals = _call_with_supported_kwargs(
+                tenant_kpi_totals, tenant_id, year, **scope_kw
+            )
         from tenants.models import Tenant
 
-        totals = tenant_kpi_totals(tenant_id, year, **dist_kw)
         program = tenant_trend_program(tenant_id)
         sales = program == Tenant.TREND_SERIES_SALES
         series, note = _trend_series_for(program)
-        trend = tenant_monthly_trend(tenant_id, year, sales=sales, **dist_kw)
+        trend = _call_with_supported_kwargs(
+            tenant_monthly_trend, tenant_id, year, sales=sales, **scope_kw
+        )
         metrics = None
         if sales:
             if tenant_tracks_dry_demos(tenant_id):
                 note = f"{note} {_SALES_DRY_DEMO_NOTE}"
-            window = None if year is None else _year_bounds(year)
-            metrics = sales_program_metrics(
-                tenant_id, *window_to_inclusive_dates(window), **dist_kw
+            metrics = _call_with_supported_kwargs(
+                sales_program_metrics,
+                tenant_id,
+                *window_to_inclusive_dates(window),
+                **scope_kw,
             )
         return TenantKpis(
             events=event_count,
@@ -1195,6 +1265,10 @@ def _build_tenant_kpis(
         )
 
     cache_params: dict = {"year": year}
+    if norm_states:
+        cache_params["states"] = norm_states
+    if norm_chains:
+        cache_params["chains"] = norm_chains
     if norm_dist:
         cache_params["dist"] = norm_dist
     return cached_tenant_report(
@@ -1286,16 +1360,34 @@ def _kpi_totals_from_dict(data: dict) -> TenantKpiTotals:
 
 
 def _build_tenant_kpi_comparison(
-    tenant_id: int, period: str
+    tenant_id: int,
+    period: str,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> TenantKpiComparison:
     """Assemble the :class:`TenantKpiComparison` for one tenant + granularity."""
     from recaps.report_cache import cached_tenant_report
 
+    norm_states, norm_chains, norm_dist, scope_kw = _normalize_scope_filters(
+        states, chains, distributor_ids
+    )
+    cache_params: dict = {"period": period}
+    if norm_states:
+        cache_params["states"] = norm_states
+    if norm_chains:
+        cache_params["chains"] = norm_chains
+    if norm_dist:
+        cache_params["dist"] = norm_dist
+
     data = cached_tenant_report(
         "tenant_kpi_comparison",
         tenant_id,
-        {"period": period},
-        lambda: tenant_kpi_comparison(tenant_id, period),
+        cache_params,
+        lambda: _call_with_supported_kwargs(
+            tenant_kpi_comparison, tenant_id, period, **scope_kw
+        ),
     )
     return TenantKpiComparison(
         period=data["period"],
@@ -1507,7 +1599,13 @@ class BaLeaderboardEntry:
     samples_distributed: int
     avg_rating: float | None
     ratings_count: int
-    reliability_pct: int | None = None
+    reliability_pct: float | None = None
+    units_sold: int = 0
+    conversion_pct: float | None = None
+    hours_worked: float = 0.0
+    samples_per_hour: float | None = None
+    units_per_hour: float | None = None
+    conversion_vs_banner_avg_pts: float | None = None
 
 
 def _build_ba_leaderboard(
@@ -1516,19 +1614,45 @@ def _build_ba_leaderboard(
     *,
     start: date | None = None,
     end: date | None = None,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+    approved_only: bool = False,
+    mask_email: bool = False,
 ) -> list[BaLeaderboardEntry]:
     """Map the per-BA leaderboard dicts to :class:`BaLeaderboardEntry` rows."""
     from recaps.report_cache import cached_tenant_report
 
+    norm_states, norm_chains, norm_dist, scope_kw = _normalize_scope_filters(
+        states, chains, distributor_ids
+    )
+    cache_params: dict = {
+        "year": year,
+        "start": start.isoformat() if start else None,
+        "end": end.isoformat() if end else None,
+        "approved": bool(approved_only),
+        "mask": bool(mask_email),
+    }
+    if norm_states:
+        cache_params["states"] = norm_states
+    if norm_chains:
+        cache_params["chains"] = norm_chains
+    if norm_dist:
+        cache_params["dist"] = norm_dist
+
     rows = cached_tenant_report(
         "tenant_ba_leaderboard",
         tenant_id,
-        {
-            "year": year,
-            "start": start.isoformat() if start else None,
-            "end": end.isoformat() if end else None,
-        },
-        lambda: tenant_ba_leaderboard(tenant_id, year, start=start, end=end),
+        cache_params,
+        lambda: tenant_ba_leaderboard(
+            tenant_id,
+            year,
+            start=start,
+            end=end,
+            approved_only=approved_only,
+            mask_email=mask_email,
+            **scope_kw,
+        ),
     )
     return [
         BaLeaderboardEntry(
@@ -1540,7 +1664,13 @@ def _build_ba_leaderboard(
             samples_distributed=int(row.get("samples_distributed", 0) or 0),
             avg_rating=row["avg_rating"],
             ratings_count=row["ratings_count"],
-            reliability_pct=row["reliability_pct"],
+            reliability_pct=row.get("reliability_pct"),
+            units_sold=int(row.get("units_sold", 0) or 0),
+            conversion_pct=row.get("conversion_pct"),
+            hours_worked=float(row.get("hours_worked", 0.0) or 0.0),
+            samples_per_hour=row.get("samples_per_hour"),
+            units_per_hour=row.get("units_per_hour"),
+            conversion_vs_banner_avg_pts=row.get("conversion_vs_banner_avg_pts"),
         )
         for row in rows
     ]
@@ -1608,6 +1738,16 @@ class TenantGoalItem:
     current: int
     pace_pct: float
     last_7: int = 0
+    expected_pace_pct: float = 0.0
+    pace_gap_pts: float = 0.0
+    pace_status: str = "on_track"
+    projected_year_end: int = 0
+    projected_hit_date: str | None = None
+    remaining_needed: int = 0
+    required_monthly_rate: int = 0
+    avg_per_demo: float | None = None
+    estimated_demos_needed: int | None = None
+    scheduled_demos_remaining: int = 0
 
 
 @strawberry.type
@@ -1636,40 +1776,278 @@ def _pace_pct(current: int, target: int) -> float:
     return round(current / target * 100, 1)
 
 
-def _build_tenant_goals(tenant_id: int, year: int) -> TenantGoals:
-    """Assemble :class:`TenantGoals` for one tenant + calendar year.
+_GOAL_CANCELLED_STATUS_SLUGS = frozenset(
+    {"cancelled", "canceled", "rejected", "declined"}
+)
 
-    Synchronous Django ORM (the resolver wraps it in ``sync_to_async``).
-    Loads the (tenant, year) :class:`tenants.models.TenantGoal` — a MISSING
-    row is treated as all-zero targets, never an error — and the live
-    actuals for that same year via
-    :func:`recaps.tenant_overview.tenant_kpi_totals`, then builds one
-    :class:`TenantGoalItem` per goal-tracked headline KPI.
-    """
+
+def _scheduled_demos_remaining_qs(
+    tenant_id: int,
+    year: int,
+    today: date,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+):
+    """Upcoming scheduled/booked non-cancelled ``Event`` queryset through Dec 31."""
+    from django.db.models import Q
+    from events.models import Event
+
+    if year < today.year:
+        return Event.objects.none()
+    start_d = today if year == today.year else date(year, 1, 1)
+    end_d = date(year, 12, 31)
+    start_dt, end_dt = _inclusive_dates_to_window(start_d, end_d)
+    qs = (
+        Event.objects.filter(
+            tenant_id=tenant_id,
+            exclude_from_dashboard=False,
+        )
+        .filter(Q(request__isnull=True) | Q(request__deleted_at__isnull=True))
+        .exclude(status__slug__in=_GOAL_CANCELLED_STATUS_SLUGS)
+        .exclude(request__status__slug__in=_GOAL_CANCELLED_STATUS_SLUGS)
+        .annotate(_eff_dt=_event_date_expr(""))
+        .filter(_eff_dt__gte=start_dt, _eff_dt__lt=end_dt)
+    )
+    if states:
+        from utils.graphql.territory import event_states_q
+
+        st_q = event_states_q(states, prefix="")
+        if st_q is not None:
+            qs = qs.filter(st_q)
+    if chains:
+        from utils.graphql.territory import event_chains_q
+
+        ch_q = event_chains_q(chains, prefix="")
+        if ch_q is not None:
+            qs = qs.filter(ch_q)
+    if distributor_ids:
+        from events.distributor_scope import event_distributor_q
+
+        qs = qs.filter(event_distributor_q(distributor_ids))
+    return qs
+
+
+def _compute_goal_forecast(
+    *,
+    year: int,
+    today: date,
+    target: int,
+    current: int,
+    recent_30: int,
+    completed_demos: int,
+    scheduled_demos_remaining: int,
+    fallback_val_90: int = 0,
+    fallback_demos_90: int = 0,
+) -> dict:
+    """Pure annual goal forecast calculator (pace gap, ETA, required run-rate, demos needed)."""
+    year_start = date(year, 1, 1)
+    year_end = date(year, 12, 31)
+    days_in_year = (year_end - year_start).days + 1
+    pace = _pace_pct(current, target)
+
+    if year < today.year:
+        expected_pace_pct = 100.0
+        remaining_days = 0
+        daily_rate = 0.0
+        projected_year_end = current
+    elif year > today.year:
+        expected_pace_pct = 0.0
+        remaining_days = days_in_year
+        daily_rate = 0.0
+        projected_year_end = current
+    else:
+        elapsed_days = max(1, (today - year_start).days + 1)
+        remaining_days = max(0, (year_end - today).days)
+        expected_pace_pct = round((elapsed_days / days_in_year) * 100.0, 1)
+        ytd_rate = current / elapsed_days
+        trail_start = max(year_start, today - timedelta(days=29))
+        trail_days = max(1, (today - trail_start).days + 1)
+        trail_rate = recent_30 / trail_days
+        daily_rate = (
+            ytd_rate if elapsed_days <= 30 else (0.5 * ytd_rate + 0.5 * trail_rate)
+        )
+        projected_year_end = int(round(current + daily_rate * remaining_days))
+
+    remaining_needed = max(0, target - current) if target > 0 else 0
+    pace_gap_pts = round(pace - expected_pace_pct, 1) if target > 0 else 0.0
+
+    if target <= 0:
+        pace_status = "on_track"
+    elif pace >= 100.0:
+        pace_status = "met"
+    elif pace_gap_pts >= 5.0:
+        pace_status = "ahead"
+    elif pace_gap_pts >= -5.0:
+        pace_status = "on_track"
+    elif pace_gap_pts >= -15.0:
+        pace_status = "at_risk"
+    else:
+        pace_status = "behind"
+
+    projected_hit_date: str | None = None
+    if target > 0 and current < target and daily_rate > 0:
+        days_to_hit = math.ceil(remaining_needed / daily_rate)
+        if days_to_hit <= 3650:
+            projected_hit_date = (today + timedelta(days=days_to_hit)).isoformat()
+
+    if remaining_needed <= 0 or year < today.year:
+        required_monthly_rate = 0
+    elif year > today.year:
+        required_monthly_rate = int(round(remaining_needed / 12.0))
+    elif remaining_days <= 0:
+        required_monthly_rate = remaining_needed
+    else:
+        required_monthly_rate = int(
+            round(remaining_needed / max(1.0, remaining_days / 30.4375))
+        )
+
+    avg_per_demo: float | None = None
+    if completed_demos > 0 and current > 0:
+        avg_per_demo = round(current / completed_demos, 1)
+    elif fallback_demos_90 > 0 and fallback_val_90 > 0:
+        avg_per_demo = round(fallback_val_90 / fallback_demos_90, 1)
+
+    estimated_demos_needed: int | None = None
+    if target > 0 and avg_per_demo is not None and avg_per_demo > 0:
+        estimated_demos_needed = math.ceil(remaining_needed / avg_per_demo)
+
+    return {
+        "pace_pct": pace,
+        "expected_pace_pct": expected_pace_pct,
+        "pace_gap_pts": pace_gap_pts,
+        "pace_status": pace_status,
+        "projected_year_end": projected_year_end,
+        "projected_hit_date": projected_hit_date,
+        "remaining_needed": remaining_needed,
+        "required_monthly_rate": required_monthly_rate,
+        "avg_per_demo": avg_per_demo,
+        "estimated_demos_needed": estimated_demos_needed,
+        "scheduled_demos_remaining": int(scheduled_demos_remaining),
+    }
+
+
+def _build_tenant_goals(
+    tenant_id: int,
+    year: int,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+    today: date | None = None,
+) -> TenantGoals:
+    """Assemble :class:`TenantGoals` with annual forecasting, hit-date ETA,
+    and required demo run-rate for one tenant + calendar year."""
+    from recaps.report_cache import cached_tenant_report
     from tenants.models import TenantGoal
 
-    goal = TenantGoal.objects.filter(tenant_id=tenant_id, year=year).first()
-    totals = tenant_kpi_totals(tenant_id, year=year)
-    today = timezone.localdate()
-    recent = _tenant_kpi_totals_window(
-        tenant_id, _inclusive_dates_to_window(today - timedelta(days=6), today)
+    ref_today = today or timezone.localdate()
+    norm_states, norm_chains, norm_dist, scope_kw = _normalize_scope_filters(
+        states, chains, distributor_ids
     )
 
-    items: list[TenantGoalItem] = []
-    for metric, label, target_field, current_field in _TENANT_GOAL_METRICS:
-        target = int(getattr(goal, target_field, 0) or 0) if goal else 0
-        current = int(getattr(totals, current_field, 0) or 0)
-        items.append(
-            TenantGoalItem(
-                metric=metric,
-                label=label,
+    def _compute() -> TenantGoals:
+        goal = TenantGoal.objects.filter(tenant_id=tenant_id, year=year).first()
+        year_window = _year_bounds(year)
+        if norm_states or norm_chains:
+            totals = _tenant_kpi_totals_window(tenant_id, year_window, **scope_kw)
+        else:
+            totals = _call_with_supported_kwargs(
+                tenant_kpi_totals, tenant_id, year=year, **scope_kw
+            )
+        recent_7 = _tenant_kpi_totals_window(
+            tenant_id,
+            _inclusive_dates_to_window(ref_today - timedelta(days=6), ref_today),
+            **scope_kw,
+        )
+        if year == ref_today.year:
+            trail30_start = max(date(year, 1, 1), ref_today - timedelta(days=29))
+            recent_30 = _tenant_kpi_totals_window(
+                tenant_id,
+                _inclusive_dates_to_window(trail30_start, ref_today),
+                **scope_kw,
+            )
+        else:
+            recent_30 = totals
+
+        ev_count, rec_count = _tenant_event_recap_counts_window(
+            tenant_id, year_window, **scope_kw
+        )
+        completed_demos = ev_count or rec_count
+
+        totals_90 = None
+        demos_90 = 0
+        if completed_demos == 0 and year == ref_today.year:
+            w90 = _inclusive_dates_to_window(ref_today - timedelta(days=89), ref_today)
+            ev90, rec90 = _tenant_event_recap_counts_window(
+                tenant_id, w90, **scope_kw
+            )
+            demos_90 = ev90 or rec90
+            if demos_90 > 0:
+                totals_90 = _tenant_kpi_totals_window(tenant_id, w90, **scope_kw)
+
+        scheduled_remaining = _scheduled_demos_remaining_qs(
+            tenant_id, year, ref_today, **scope_kw
+        ).count()
+
+        items: list[TenantGoalItem] = []
+        for metric, label, target_field, current_field in _TENANT_GOAL_METRICS:
+            target = int(getattr(goal, target_field, 0) or 0) if goal else 0
+            current = int(getattr(totals, current_field, 0) or 0)
+            r30 = int(getattr(recent_30, current_field, 0) or 0)
+            v90 = (
+                int(getattr(totals_90, current_field, 0) or 0)
+                if totals_90 is not None
+                else 0
+            )
+            fc = _compute_goal_forecast(
+                year=year,
+                today=ref_today,
                 target=target,
                 current=current,
-                pace_pct=_pace_pct(current, target),
-                last_7=int(getattr(recent, current_field, 0) or 0),
+                recent_30=r30,
+                completed_demos=completed_demos,
+                scheduled_demos_remaining=scheduled_remaining,
+                fallback_val_90=v90,
+                fallback_demos_90=demos_90,
             )
-        )
-    return TenantGoals(year=year, items=items)
+            items.append(
+                TenantGoalItem(
+                    metric=metric,
+                    label=label,
+                    target=target,
+                    current=current,
+                    pace_pct=fc["pace_pct"],
+                    last_7=int(getattr(recent_7, current_field, 0) or 0),
+                    expected_pace_pct=fc["expected_pace_pct"],
+                    pace_gap_pts=fc["pace_gap_pts"],
+                    pace_status=fc["pace_status"],
+                    projected_year_end=fc["projected_year_end"],
+                    projected_hit_date=fc["projected_hit_date"],
+                    remaining_needed=fc["remaining_needed"],
+                    required_monthly_rate=fc["required_monthly_rate"],
+                    avg_per_demo=fc["avg_per_demo"],
+                    estimated_demos_needed=fc["estimated_demos_needed"],
+                    scheduled_demos_remaining=fc["scheduled_demos_remaining"],
+                )
+            )
+        return TenantGoals(year=year, items=items)
+
+    cache_params: dict = {"year": year, "today": ref_today.isoformat()}
+    if norm_states:
+        cache_params["states"] = norm_states
+    if norm_chains:
+        cache_params["chains"] = norm_chains
+    if norm_dist:
+        cache_params["dist"] = norm_dist
+    return cached_tenant_report(
+        "tenant_goals",
+        int(tenant_id),
+        cache_params,
+        _compute,
+        deepcopy_result=False,
+    )
 
 
 @strawberry.type
@@ -2501,11 +2879,27 @@ def _build_field_sampling_report_type(
     end: datetime,
     event_type_id: int | None = None,
     market: str | None = None,
+    *,
+    approved_only: bool = False,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> FieldSamplingReport:
     """Map :func:`recaps.field_sampling_report.build_field_sampling_report`'s
     dict shape to GraphQL rows.
     """
-    data = build_field_sampling_report(tenant_id, start, end, event_type_id, market)
+    _ns, _nc, _nd, scope_kw = _normalize_scope_filters(states, chains, distributor_ids)
+    if approved_only:
+        scope_kw["approved_only"] = True
+    data = _call_with_supported_kwargs(
+        build_field_sampling_report,
+        tenant_id,
+        start,
+        end,
+        event_type_id,
+        market,
+        **scope_kw,
+    )
     return FieldSamplingReport(
         samples_per_hour=SamplesPerHour(**data["samples_per_hour"]),
         ytd_sku_breakdown=SkuBreakdown(
@@ -2979,37 +3373,10 @@ class CampaignReportQueries:
         info: strawberry.Info,
         tenant_id: strawberry.ID,
         year: int | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> TenantKpis:
-        """Structured per-tenant KPI roll-up for dashboard / pop-up charts.
-
-        The visual companion to :meth:`tenant_ai_answer`: same tenant data,
-        but returned as numbers (headline counts, the nine summable KPIs,
-        and an activity trend) instead of an AI prose answer. Numbers come
-        from the shared :func:`recaps.tenant_overview.tenant_kpi_totals`
-        source of truth, so they match the text overview exactly.
-
-        The optional ``year`` filter scopes the whole roll-up to one
-        calendar year (the dashboard's This-year / specific-year selector):
-
-        * **Omitted / null** — ALL-TIME: every figure spans the tenant's
-          whole history and ``monthly_trend`` is the trailing twelve months
-          (the original, unchanged behavior the Ask-AI overview and the
-          Insights cron also rely on).
-        * **A year ``Y``** — every figure is restricted to recaps whose
-          ``created_at`` falls in calendar year ``Y`` and ``monthly_trend``
-          becomes that year's months (Jan→Dec for a past year, Jan→current
-          month for the current year).
-
-        Tenant scoping is identical to :meth:`tenant_ai_answer`
-        (:meth:`_CampaignReportService.resolve_target_tenant_id`):
-        client-role users may ONLY read their own tenant — the ``tenant_id``
-        argument is overridden to their own; admins (spark-admin / staff /
-        superuser / ``@igniteproductions.co``) may target any tenant.
-
-        Never raises: a missing or out-of-scope tenant, or any aggregation
-        error, resolves to a zeroed :class:`TenantKpis` (empty
-        ``monthly_trend``) rather than a GraphQL error.
-        """
+        """Structured per-tenant KPI roll-up for dashboard / pop-up charts."""
         service = _CampaignReportService()
         target_tenant_id = await service.resolve_target_tenant_id(info, tenant_id)
         if target_tenant_id is None:
@@ -3024,11 +3391,14 @@ class CampaignReportQueries:
             if not Tenant.objects.filter(id=target_tenant_id).exists():
                 return None
             dids = _caller_distributor_ids(info, target_tenant_id)
+            scope_kw: dict = {}
+            if states:
+                scope_kw["states"] = states
+            if chains:
+                scope_kw["chains"] = chains
             if dids:
-                return _build_tenant_kpis(
-                    target_tenant_id, year, distributor_ids=dids
-                )
-            return _build_tenant_kpis(target_tenant_id, year)
+                scope_kw["distributor_ids"] = dids
+            return _build_tenant_kpis(target_tenant_id, year, **scope_kw)
 
         try:
             data = await run_offthread(_build)
@@ -3259,6 +3629,8 @@ class CampaignReportQueries:
         self,
         info: strawberry.Info,
         tenant_id: strawberry.ID,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> TenantFieldCadence:
         """Scheduled next 7 days vs approved recaps last 7 days.
 
@@ -3275,10 +3647,16 @@ class CampaignReportQueries:
 
             if not Tenant.objects.filter(id=target_tenant_id).exists():
                 return None
-            return _build_field_cadence(target_tenant_id)
+            dids = _caller_distributor_ids(info, target_tenant_id)
+            return _build_field_cadence(
+                target_tenant_id,
+                states=states,
+                chains=chains,
+                distributor_ids=dids,
+            )
 
         try:
-            data = await sync_to_async(_build, thread_sensitive=True)()
+            data = await run_offthread(_build)
         except Exception:
             logger.exception(
                 "tenant_field_cadence failed tenant=%s", target_tenant_id
@@ -3293,16 +3671,10 @@ class CampaignReportQueries:
         info: strawberry.Info,
         tenant_id: strawberry.ID,
         lookback_days: int | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> ClientTodayCompletion:
-        """Client Today recap-completion scalars (``scheduled`` / ``filed``).
-
-        Defaults to the past :data:`CLIENT_TODAY_COMPLETION_LOOKBACK_DAYS`
-        calendar days through today (inclusive). Counts are ORM aggregates —
-        not a capped ``requests(first: N)`` edge list — so fill rate stays
-        honest for busy tenants. Filed excludes empty clock-out shells
-        (see :mod:`recaps.filed`). Tenant scoping matches
-        :meth:`tenant_program_health`.
-        """
+        """Client Today recap-completion scalars (``scheduled`` / ``filed``)."""
         days = (
             CLIENT_TODAY_COMPLETION_LOOKBACK_DAYS
             if lookback_days is None
@@ -3322,12 +3694,17 @@ class CampaignReportQueries:
 
             if not Tenant.objects.filter(id=target_tenant_id).exists():
                 return None
+            dids = _caller_distributor_ids(info, target_tenant_id)
             return _build_client_today_completion(
-                target_tenant_id, lookback_days=days
+                target_tenant_id,
+                lookback_days=days,
+                states=states,
+                chains=chains,
+                distributor_ids=dids,
             )
 
         try:
-            data = await sync_to_async(_build, thread_sensitive=True)()
+            data = await run_offthread(_build)
         except Exception:
             logger.exception(
                 "client_today_completion failed tenant=%s", target_tenant_id
@@ -3342,52 +3719,31 @@ class CampaignReportQueries:
         info: strawberry.Info,
         tenant_id: strawberry.ID,
         period: str = "month",
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> TenantKpiComparison | None:
-        """"This period vs last" KPI deltas for one tenant — both periods.
-
-        The backend companion to :meth:`tenant_kpis`: where that scopes only
-        by calendar YEAR (so the frontend can't build a month-over-month
-        delta across the full nine-KPI set alone), this returns BOTH the most
-        recent COMPLETE period of the requested granularity and the complete
-        period immediately before it, each a full :class:`TenantKpiTotals`,
-        leaving the % deltas to the frontend.
-
-        ``period`` is ``"month"`` (default), ``"quarter"``, or ``"year"``;
-        any other value is treated as ``"month"`` by the underlying builder.
-
-        COMPLETE periods only: ``current`` is the most recent period that has
-        fully ELAPSED (never the in-progress current month/quarter/year,
-        which would manufacture a false drop), and ``previous`` is the
-        complete period before it — e.g. for a mid-June-2026 "now",
-        ``month`` → "May 2026" vs "Apr 2026" (see
-        :func:`recaps.tenant_overview.tenant_kpi_comparison`).
-
-        Tenant scoping is identical to :meth:`tenant_kpis`
-        (:meth:`_CampaignReportService.resolve_target_tenant_id`):
-        client-role users may ONLY read their own tenant — the ``tenant_id``
-        argument is overridden to their own; admins (spark-admin / staff /
-        superuser / ``@igniteproductions.co``) may target any tenant.
-
-        Never raises: a missing or out-of-scope tenant, or any aggregation
-        error, resolves to ``null`` rather than a GraphQL error.
-        """
+        """"This period vs last" KPI deltas for one tenant — both periods."""
         service = _CampaignReportService()
         target_tenant_id = await service.resolve_target_tenant_id(info, tenant_id)
         if target_tenant_id is None:
             return None
 
         def _build():
-            # Guard the tenant's existence the same way tenant_kpis does, so
-            # an admin passing an unknown id degrades to null instead of
-            # comparing periods over no tenant.
             from tenants.models import Tenant
 
             if not Tenant.objects.filter(id=target_tenant_id).exists():
                 return None
-            return _build_tenant_kpi_comparison(target_tenant_id, period)
+            dids = _caller_distributor_ids(info, target_tenant_id)
+            return _build_tenant_kpi_comparison(
+                target_tenant_id,
+                period,
+                states=states,
+                chains=chains,
+                distributor_ids=dids,
+            )
 
         try:
-            return await sync_to_async(_build, thread_sensitive=True)()
+            return await run_offthread(_build)
         except Exception:
             logger.exception(
                 "tenant_kpi_comparison failed tenant=%s period=%s",
@@ -3565,33 +3921,17 @@ class CampaignReportQueries:
         end_date: str,
         event_type_id: strawberry.ID | None = None,
         market: str | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> FieldSamplingReport:
         """Consolidated Field Sampling Report: samples/hour, YTD +
         selected-window SKU breakdowns, locations hit, next-7-days
-        upcoming shifts, and the deterministic call-outs feed. See
-        :func:`recaps.field_sampling_report.build_field_sampling_report`.
-
-        ``start_date``/``end_date`` are ISO date strings (YYYY-MM-DD)
-        scoping the "this window" figures (SKU breakdown, samples/hour,
-        locations, call-outs) — INCLUSIVE of both days. ``event_type_id``
-        optionally restricts to one EventType; ``market`` optionally
-        restricts to one metro label (see
-        :func:`recaps.tenant_overview.tenant_metro_breakdown` for how
-        metro labels are derived). YTD is always Jan 1 of the current
-        year through now; ``upcoming`` is always the real next 7 days from
-        now — both independent of ``start_date``/``end_date``/``market``.
-
-        Tenant scoping is identical to :meth:`tenant_kpis`
-        (:meth:`_CampaignReportService.resolve_target_tenant_id`).
-
-        Never raises: a missing/out-of-scope tenant, an unparseable date,
-        or any aggregation error resolves to an EMPTY report (see
-        :func:`_empty_field_sampling_report`) rather than a GraphQL error.
-        """
+        upcoming shifts, and the deterministic call-outs feed."""
         service = _CampaignReportService()
         target_tenant_id = await service.resolve_target_tenant_id(info, tenant_id)
         if target_tenant_id is None:
             return _empty_field_sampling_report()
+        is_staff = await service.is_staff_caller(info)
 
         try:
             start_d = datetime.fromisoformat(start_date).date()
@@ -3622,12 +3962,21 @@ class CampaignReportQueries:
             end_dt = anchor.replace(
                 year=end_d.year, month=end_d.month, day=end_d.day
             ) + timedelta(days=1)
+            dids = _caller_distributor_ids(info, target_tenant_id, is_admin=is_staff)
             return _build_field_sampling_report_type(
-                target_tenant_id, start_dt, end_dt, et_id, market
+                target_tenant_id,
+                start_dt,
+                end_dt,
+                et_id,
+                market,
+                approved_only=not is_staff,
+                states=states,
+                chains=chains,
+                distributor_ids=dids,
             )
 
         try:
-            data = await sync_to_async(_build, thread_sensitive=True)()
+            data = await run_offthread(_build)
         except Exception:
             logger.exception(
                 "tenant_field_sampling_report failed tenant=%s", target_tenant_id
@@ -3644,38 +3993,15 @@ class CampaignReportQueries:
         year: int | None = None,
         start_date: str | None = None,
         end_date: str | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> list[BaLeaderboardEntry]:
-        """Per-BA performance leaderboard for ONE tenant.
-
-        Returns one :class:`BaLeaderboardEntry` per Brand Ambassador who
-        worked for the tenant — anyone with a recap filed for the tenant's
-        events, a roster/shift on them, or a rating on the tenant's gigs —
-        ranked by ``avg_rating`` desc (unrated last), then ``recaps_filed``
-        desc, then ``shifts_worked`` desc, capped at the builder's top-N.
-        EVERY metric is scoped to this tenant (a BA's work for other brands is
-        not counted), via
-        :func:`recaps.tenant_ba_leaderboard.tenant_ba_leaderboard`.
-
-        The optional ``year`` scopes every metric to one calendar year,
-        identical to :meth:`tenant_kpis`:
-
-        * **Omitted / null** — ALL-TIME across the tenant's whole history.
-        * **A year ``Y``** — only activity whose ``created_at`` falls in
-          calendar year ``Y``.
-
-        Tenant scoping is identical to :meth:`tenant_kpis`
-        (:meth:`_CampaignReportService.resolve_target_tenant_id`):
-        client-role users may ONLY read their own tenant — the ``tenant_id``
-        argument is overridden to their own; admins (spark-admin / staff /
-        superuser / ``@igniteproductions.co``) may target any tenant.
-
-        Never raises: a missing or out-of-scope tenant, or any aggregation
-        error, resolves to an empty list rather than a GraphQL error.
-        """
+        """Per-BA performance leaderboard for ONE tenant."""
         service = _CampaignReportService()
         target_tenant_id = await service.resolve_target_tenant_id(info, tenant_id)
         if target_tenant_id is None:
             return []
+        is_staff = await service.is_staff_caller(info)
 
         start_d: date | None = None
         end_d: date | None = None
@@ -3688,19 +4014,25 @@ class CampaignReportQueries:
             return []
 
         def _build():
-            # Guard the tenant's existence the same way tenant_kpis does, so
-            # an admin passing an unknown id degrades to an empty list instead
-            # of aggregating over no tenant.
             from tenants.models import Tenant
 
             if not Tenant.objects.filter(id=target_tenant_id).exists():
                 return None
+            dids = _caller_distributor_ids(info, target_tenant_id, is_admin=is_staff)
             return _build_ba_leaderboard(
-                target_tenant_id, year, start=start_d, end=end_d
+                target_tenant_id,
+                year,
+                start=start_d,
+                end=end_d,
+                states=states,
+                chains=chains,
+                distributor_ids=dids,
+                approved_only=not is_staff,
+                mask_email=not is_staff,
             )
 
         try:
-            data = await sync_to_async(_build, thread_sensitive=True)()
+            data = await run_offthread(_build)
         except Exception:
             logger.exception(
                 "tenant_ba_leaderboard failed tenant=%s", target_tenant_id
@@ -3717,28 +4049,10 @@ class CampaignReportQueries:
         info: strawberry.Info,
         tenant_id: strawberry.ID,
         year: int | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> TenantGoals:
-        """Pace-to-target for one client's headline KPIs in a given year.
-
-        Loads the client's annual targets (``tenants.models.TenantGoal``
-        for the (tenant, year) pair — a MISSING row is treated as all-zero
-        targets) and the live actuals for that same year (via
-        :func:`recaps.tenant_overview.tenant_kpi_totals`), and returns one
-        :class:`TenantGoalItem` per goal-tracked headline KPI with its
-        target, current actual, and pace percentage.
-
-        ``year`` defaults to the CURRENT calendar year when omitted/null.
-
-        Tenant scoping is identical to :meth:`tenant_kpis`
-        (:meth:`_CampaignReportService.resolve_target_tenant_id`):
-        client-role users may ONLY read their own tenant — the ``tenant_id``
-        argument is overridden to their own; admins (spark-admin / staff /
-        superuser / ``@igniteproductions.co``) may target any tenant.
-
-        Never raises: a missing or out-of-scope tenant, or any aggregation
-        error, resolves to ``TenantGoals(year=<year>, items=[])`` rather
-        than a GraphQL error.
-        """
+        """Pace-to-target and annual forecasting for one client's headline KPIs."""
         resolved_year = year if year is not None else timezone.now().year
 
         service = _CampaignReportService()
@@ -3747,17 +4061,22 @@ class CampaignReportQueries:
             return TenantGoals(year=resolved_year, items=[])
 
         def _build():
-            # Guard the tenant's existence the same way tenant_kpis does, so
-            # an admin passing an unknown id degrades to empty items instead
-            # of reporting actuals/targets over no tenant.
             from tenants.models import Tenant
 
             if not Tenant.objects.filter(id=target_tenant_id).exists():
                 return None
-            return _build_tenant_goals(target_tenant_id, resolved_year)
+            dids = _caller_distributor_ids(info, target_tenant_id)
+            scope_kw: dict = {}
+            if states:
+                scope_kw["states"] = states
+            if chains:
+                scope_kw["chains"] = chains
+            if dids:
+                scope_kw["distributor_ids"] = dids
+            return _build_tenant_goals(target_tenant_id, resolved_year, **scope_kw)
 
         try:
-            data = await sync_to_async(_build, thread_sensitive=True)()
+            data = await run_offthread(_build)
         except Exception:
             logger.exception(
                 "tenant_goals failed tenant=%s year=%s",
@@ -3777,31 +4096,10 @@ class CampaignReportQueries:
         tenant_id: strawberry.ID,
         start_date: str | None = None,
         end_date: str | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> TenantInsights:
-        """Proactive "what's notable" insights for a client's dashboard.
-
-        ``start_date`` / ``end_date`` (inclusive ``YYYY-MM-DD``) scope the cards of tenants
-        on the ``sales`` trend series to the page range; other tenants keep
-        their whole-program buckets.
-
-        A FIXED, deterministic set of headline buckets about the tenant's
-        whole program (reach, sampling, sales, new audience, momentum),
-        surfaced WITHOUT the user asking. Computed LIVE via
-        :func:`recaps.tenant_insights.build_insight_buckets` — there is no AI
-        call and no snapshot read — so the buckets stay in lockstep with the
-        live ``tenantKpis`` charts (a cached/stale bucket beside a live chart
-        would mismatch). ``generated_at`` is simply the time of this read.
-
-        Tenant scoping is identical to :meth:`tenant_kpis`
-        (:meth:`_CampaignReportService.resolve_target_tenant_id`):
-        client-role users may ONLY read their own tenant — the ``tenant_id``
-        argument is overridden to their own; admins (spark-admin / staff /
-        superuser / ``@igniteproductions.co``) may target any tenant.
-
-        Never raises: a missing or out-of-scope tenant, or any failure,
-        resolves to ``TenantInsights(generated_at=None, items=[])`` rather than
-        a GraphQL error.
-        """
+        """Proactive "what's notable" insights for a client's dashboard."""
         service = _CampaignReportService()
         target_tenant_id = await service.resolve_target_tenant_id(info, tenant_id)
         if target_tenant_id is None:
@@ -3818,25 +4116,40 @@ class CampaignReportQueries:
         start, end = _parse(start_date), _parse(end_date)
 
         def _build():
-            # Guard the tenant's existence so an admin passing an unknown id
-            # degrades to empty rather than computing buckets over no tenant.
             from recaps.report_cache import cached_tenant_report
             from tenants.models import Tenant
 
             if not Tenant.objects.filter(id=target_tenant_id).exists():
                 return None
+            dids = _caller_distributor_ids(info, target_tenant_id)
+            norm_states, norm_chains, norm_dist, scope_kw = _normalize_scope_filters(
+                states, chains, dids
+            )
+            cache_params: dict = {
+                "start": start.isoformat() if start else None,
+                "end": end.isoformat() if end else None,
+            }
+            if norm_states:
+                cache_params["states"] = norm_states
+            if norm_chains:
+                cache_params["chains"] = norm_chains
+            if norm_dist:
+                cache_params["dist"] = norm_dist
             return cached_tenant_report(
                 "tenant_insights",
                 target_tenant_id,
-                {
-                    "start": start.isoformat() if start else None,
-                    "end": end.isoformat() if end else None,
-                },
-                lambda: build_insight_buckets_scoped(target_tenant_id, start, end),
+                cache_params,
+                lambda: _call_with_supported_kwargs(
+                    build_insight_buckets_scoped,
+                    target_tenant_id,
+                    start,
+                    end,
+                    **scope_kw,
+                ),
             )
 
         try:
-            built = await sync_to_async(_build, thread_sensitive=True)()
+            built = await run_offthread(_build)
         except Exception:
             logger.exception("tenant_insights failed tenant=%s", target_tenant_id)
             return _empty_tenant_insights()
@@ -4830,6 +5143,7 @@ class EfficiencyHeatmapCell:
     sampled: int
     sold: int
     hours: float
+    samples_per_hour: float | None = None
     units_per_hour: float | None = None
     conversion_pct: float | None = None
     avg_units_per_visit: float | None = None

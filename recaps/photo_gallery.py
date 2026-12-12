@@ -88,7 +88,9 @@ def tenant_photo_gallery(
     if distributor_ids:
         from events.distributor_scope import recap_distributor_q
 
-        base = base.filter(recap_distributor_q(distributor_ids, prefix="custom_recap__event__"))
+        base = base.filter(
+            recap_distributor_q(distributor_ids, event_prefix="custom_recap__event__")
+        )
     if picks_only:
         base = base.filter(effective_pick_q())
     if not include_paperwork or picks_only:

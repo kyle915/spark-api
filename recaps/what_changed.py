@@ -182,6 +182,265 @@ def _product_move(cur: list[dict], prev: list[dict]) -> dict | None:
     return best
 
 
+# Minimum volume move (samples) to surface as a structured driver.
+DRIVER_MIN_SAMPLE_DELTA = 10
+MAX_STRUCTURED_DRIVERS = 6
+
+
+def _overall_conversion_delta_pts(
+    cur: list[dict], prev: list[dict]
+) -> float | None:
+    cur_c = [r for r in cur if r["base"]]
+    prev_c = [r for r in prev if r["base"]]
+    if len(cur_c) < MIN_RECAPS or len(prev_c) < MIN_RECAPS:
+        return None
+    now = _conv(sum(r["units"] for r in cur_c), sum(r["base"] for r in cur_c))
+    before = _conv(sum(r["units"] for r in prev_c), sum(r["base"] for r in prev_c))
+    if now is None or before is None:
+        return None
+    return round(now - before, 1)
+
+
+def _structured_drivers(
+    *,
+    cur: list[dict],
+    prev: list[dict],
+    cur_all: list[dict],
+    prev_all: list[dict],
+    cur_products: list[dict],
+    prev_products: list[dict],
+    total_sampled_delta: int,
+    before_total: int,
+    conversion_delta_pts: float | None,
+) -> list[dict]:
+    """Compute top structured volume (``sampled``) and conversion
+    (``conversion``) drivers across retailer banner (``chain``), ``state``,
+    and ``sku`` — simultaneously, with no mutual exclusion."""
+    candidates: list[tuple[float, dict]] = []
+
+    all_state_codes = {
+        r["state"] for r in (cur_all + prev_all) if r.get("state")
+    }
+    st_names = state_names(all_state_codes) if all_state_codes else {}
+
+    def _share(delta_val: float, total_val: float) -> float | None:
+        if not total_val:
+            return None
+        return round((delta_val / total_val) * 100.0, 1)
+
+    def _add_sampled(
+        dimension: str,
+        key: str,
+        label: str,
+        prior_v: int,
+        cur_v: int,
+        denom_delta: int,
+    ) -> None:
+        delta = cur_v - prior_v
+        if abs(delta) < DRIVER_MIN_SAMPLE_DELTA:
+            return
+        impact = (abs(delta) / max(before_total, 1)) * 100.0
+        candidates.append(
+            (
+                impact,
+                {
+                    "dimension": dimension,
+                    "key": key,
+                    "label": label,
+                    "metric": "sampled",
+                    "delta": float(delta),
+                    "prior_value": float(prior_v),
+                    "current_value": float(cur_v),
+                    "direction": "up" if delta > 0 else "down",
+                    "share_of_change_pct": _share(float(delta), float(denom_delta)),
+                },
+            )
+        )
+
+    # 1. Sampled drivers by Retailer Banner ("chain")
+    cur_chain = _sum_by(cur, lambda r: r["store"].casefold())
+    prev_chain = _sum_by(prev, lambda r: r["store"].casefold())
+    chain_labels = {
+        r["store"].casefold(): r["store"] for r in prev + cur if r.get("store")
+    }
+    for ck, lbl in chain_labels.items():
+        _add_sampled(
+            "chain",
+            lbl,
+            lbl,
+            prev_chain.get(ck, 0),
+            cur_chain.get(ck, 0),
+            total_sampled_delta,
+        )
+
+    # 2. Sampled drivers by State ("state")
+    cur_state = _sum_by(cur, lambda r: r["state"])
+    prev_state = _sum_by(prev, lambda r: r["state"])
+    for st in {s for s in set(cur_state) | set(prev_state) if s}:
+        _add_sampled(
+            "state",
+            st,
+            st_names.get(st, st),
+            prev_state.get(st, 0),
+            cur_state.get(st, 0),
+            total_sampled_delta,
+        )
+
+    # 3. Sampled drivers by SKU ("sku")
+    cur_p_map = {p["label"]: p for p in cur_products if p.get("label")}
+    prev_p_map = {p["label"]: p for p in prev_products if p.get("label")}
+    total_sku_delta = sum(int(p.get("samples") or 0) for p in cur_products) - sum(
+        int(p.get("samples") or 0) for p in prev_products
+    )
+    for sku_label in set(cur_p_map) | set(prev_p_map):
+        c_s = int((cur_p_map.get(sku_label) or {}).get("samples") or 0)
+        p_s = int((prev_p_map.get(sku_label) or {}).get("samples") or 0)
+        _add_sampled("sku", sku_label, sku_label, p_s, c_s, total_sku_delta)
+
+    # 4. Conversion drivers by Chain and State
+    cur_c = [r for r in cur_all if r["base"]]
+    prev_c = [r for r in prev_all if r["base"]]
+    total_cur_base = sum(r["base"] for r in cur_c)
+
+    def _conv_buckets(rows: list[dict], key_fn, label_fn) -> dict[str, dict]:
+        out: dict[str, dict] = {}
+        for r in rows:
+            k = key_fn(r)
+            if not k:
+                continue
+            b = out.setdefault(
+                k, {"label": label_fn(r), "recaps": 0, "base": 0, "units": 0}
+            )
+            b["recaps"] += 1
+            b["base"] += r["base"]
+            b["units"] += r["units"]
+        return out
+
+    def _collect_conv_drivers(
+        dimension: str,
+        cur_b: dict[str, dict],
+        prev_b: dict[str, dict],
+        key_for_bucket,
+    ) -> None:
+        for bk, c in cur_b.items():
+            p = prev_b.get(bk)
+            if p is None:
+                continue
+            if min(c["recaps"], p["recaps"]) < STORE_MIN_RECAPS:
+                continue
+            if min(c["base"], p["base"]) < STORE_MIN_BASE:
+                continue
+            c_rate = _conv(c["units"], c["base"])
+            p_rate = _conv(p["units"], p["base"])
+            if c_rate is None or p_rate is None:
+                continue
+            delta_pts = round(c_rate - p_rate, 1)
+            if abs(delta_pts) < CONVERSION_MIN_POINTS:
+                continue
+            share_pct = None
+            if (
+                conversion_delta_pts is not None
+                and abs(conversion_delta_pts) >= 0.1
+                and total_cur_base > 0
+            ):
+                weighted_contrib = delta_pts * (c["base"] / total_cur_base)
+                share_pct = round(
+                    (weighted_contrib / conversion_delta_pts) * 100.0, 1
+                )
+            impact = abs(delta_pts) * 2.5
+            candidates.append(
+                (
+                    impact,
+                    {
+                        "dimension": dimension,
+                        "key": key_for_bucket(bk, c),
+                        "label": c["label"],
+                        "metric": "conversion",
+                        "delta": float(delta_pts),
+                        "prior_value": float(p_rate),
+                        "current_value": float(c_rate),
+                        "direction": "up" if delta_pts > 0 else "down",
+                        "share_of_change_pct": share_pct,
+                    },
+                )
+            )
+
+    _collect_conv_drivers(
+        "chain",
+        _conv_buckets(
+            cur_c,
+            lambda r: r["store"].casefold() if r.get("store") else "",
+            lambda r: r["store"],
+        ),
+        _conv_buckets(
+            prev_c,
+            lambda r: r["store"].casefold() if r.get("store") else "",
+            lambda r: r["store"],
+        ),
+        lambda _bk, c: c["label"],
+    )
+    _collect_conv_drivers(
+        "state",
+        _conv_buckets(
+            cur_c,
+            lambda r: r.get("state") or "",
+            lambda r: st_names.get(r["state"], r["state"]),
+        ),
+        _conv_buckets(
+            prev_c,
+            lambda r: r.get("state") or "",
+            lambda r: st_names.get(r["state"], r["state"]),
+        ),
+        lambda bk, _c: bk,
+    )
+
+    # 5. Conversion drivers by SKU (when per-SKU sold counts exist)
+    for sku_label, cp in cur_p_map.items():
+        pp = prev_p_map.get(sku_label)
+        if pp is None:
+            continue
+        if cp.get("sold") is None or pp.get("sold") is None:
+            continue
+        if min(int(cp.get("sold_recaps") or 0), int(pp.get("sold_recaps") or 0)) < STORE_MIN_RECAPS:
+            continue
+        c_s, p_s = int(cp.get("samples") or 0), int(pp.get("samples") or 0)
+        if min(c_s, p_s) < STORE_MIN_BASE:
+            continue
+        c_rate = _conv(int(cp["sold"]), c_s)
+        p_rate = _conv(int(pp["sold"]), p_s)
+        if c_rate is None or p_rate is None:
+            continue
+        delta_pts = round(c_rate - p_rate, 1)
+        if abs(delta_pts) < CONVERSION_MIN_POINTS:
+            continue
+        candidates.append(
+            (
+                abs(delta_pts) * 2.5,
+                {
+                    "dimension": "sku",
+                    "key": sku_label,
+                    "label": sku_label,
+                    "metric": "conversion",
+                    "delta": float(delta_pts),
+                    "prior_value": float(p_rate),
+                    "current_value": float(c_rate),
+                    "direction": "up" if delta_pts > 0 else "down",
+                    "share_of_change_pct": None,
+                },
+            )
+        )
+
+    candidates.sort(
+        key=lambda item: (
+            -item[0],
+            -abs(item[1]["delta"]),
+            item[1]["dimension"],
+            item[1]["key"].casefold(),
+        )
+    )
+    return [d for _, d in candidates[:MAX_STRUCTURED_DRIVERS]]
+
+
 def compute_what_changed(
     tenant_id: int,
     start: date | None,
@@ -214,26 +473,37 @@ def compute_what_changed(
     change = round((now - before) / before * 100)
     level = abs(change) < LEVEL_PCT
     conversion = _conversion_move(cur_all, prev_all)
-    product = None
-    if conversion is None:
-        product = _product_move(
-            product_facts(
-                tenant_id,
-                start,
-                end,
-                states=states,
-                chains=chains,
-                distributor_ids=distributor_ids,
-            ),
-            product_facts(
-                tenant_id,
-                prev_start,
-                prev_end,
-                states=states,
-                chains=chains,
-                distributor_ids=distributor_ids,
-            ),
-        )
+    conversion_delta_pts = _overall_conversion_delta_pts(cur_all, prev_all)
+    # Always load product facts so SKU volume + conversion drivers are never
+    # masked when conversion also moves.
+    cur_products = product_facts(
+        tenant_id,
+        start,
+        end,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    )
+    prev_products = product_facts(
+        tenant_id,
+        prev_start,
+        prev_end,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    )
+    product = _product_move(cur_products, prev_products)
+    drivers = _structured_drivers(
+        cur=cur,
+        prev=prev,
+        cur_all=cur_all,
+        prev_all=prev_all,
+        cur_products=cur_products,
+        prev_products=prev_products,
+        total_sampled_delta=now - before,
+        before_total=before,
+        conversion_delta_pts=conversion_delta_pts,
+    )
     return {
         "days": (end - start).days + 1,
         "previous_start": prev_start,
@@ -246,7 +516,9 @@ def compute_what_changed(
         "recaps_before": len(prev),
         "driver": None if level else _driver(cur, prev, now - before),
         "conversion": conversion,
+        "conversion_delta_pts": conversion_delta_pts,
         "product": product,
+        "drivers": drivers,
     }
 
 
