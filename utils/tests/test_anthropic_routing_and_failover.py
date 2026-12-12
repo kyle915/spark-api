@@ -512,3 +512,11 @@ def test_live_ai_diagnostic_probes_openai_frontier_fast_and_claude(settings, mon
     assert by_tier["prose_and_chat"]["configured"] is False
 
 
+def test_ai_telemetry_and_ping_urls_resolve_cleanly():
+    from django.urls import resolve
+
+    assert resolve("/api/admin/ai-telemetry").url_name == "admin-ai-telemetry"
+    assert resolve("/api/admin/ai-telemetry/ping").url_name == "admin-ai-telemetry-ping"
+
+
+
