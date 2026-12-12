@@ -73,32 +73,38 @@ def anthropic_messages_url() -> str:
 
 
 def _provider_pref(setting_name: str) -> str:
-    raw = str(getattr(settings, setting_name, "auto") or "auto").strip().lower()
+    raw = str(getattr(settings, setting_name, "openai") or "openai").strip().lower()
     if raw in ("anthropic", "claude"):
         return "anthropic"
-    if raw in ("openai", "gpt"):
-        return "openai"
-    return "auto"
+    if raw == "auto":
+        return "auto"
+    return "openai"
 
 
 def should_use_anthropic_for_prose() -> bool:
-    """True when prose helpers should route to Claude first."""
+    """True when prose helpers should route to Claude first.
+
+    Defaults to OpenAI primary (``AI_PROSE_PROVIDER="openai"``) so GPT-6.3
+    Astra / GPT-6.1 Terra stay primary while Claude serves as hot failover.
+    Explicitly setting ``AI_PROSE_PROVIDER="anthropic"`` (or ``"auto"``)
+    routes prose to Claude first whenever ``ANTHROPIC_API_KEY`` is set.
+    """
     if not anthropic_configured():
         return False
     pref = _provider_pref("AI_PROSE_PROVIDER")
-    if pref == "openai":
-        return False
-    return True
+    return pref in ("anthropic", "auto")
 
 
 def should_use_anthropic_for_chat() -> bool:
-    """True when Ask Spark tool-chat helpers should route to Claude first."""
+    """True when Ask Spark tool-chat helpers should route to Claude first.
+
+    Defaults to OpenAI primary (``AI_ASK_SPARK_PROVIDER="openai"``) so Ask
+    Spark runs on GPT-6.3 Astra with automatic Claude failover.
+    """
     if not anthropic_configured():
         return False
     pref = _provider_pref("AI_ASK_SPARK_PROVIDER")
-    if pref == "openai":
-        return False
-    return True
+    return pref in ("anthropic", "auto")
 
 
 def cross_provider_failover_enabled() -> bool:

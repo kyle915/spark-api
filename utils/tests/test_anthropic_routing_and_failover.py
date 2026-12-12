@@ -21,8 +21,8 @@ def _clean_cache_and_keys(settings):
     settings.ANTHROPIC_MODEL = "claude-sonnet-5-5"
     settings.ANTHROPIC_MODEL_SMALL = "claude-haiku-5-5"
     settings.ANTHROPIC_FALLBACK_MODEL = "claude-haiku-5-5"
-    settings.AI_PROSE_PROVIDER = "auto"
-    settings.AI_ASK_SPARK_PROVIDER = "auto"
+    settings.AI_PROSE_PROVIDER = "openai"
+    settings.AI_ASK_SPARK_PROVIDER = "openai"
     settings.AI_CROSS_PROVIDER_FAILOVER = True
     settings.OPENAI_DAILY_SPEND_CAP_USD = 50.0
     yield
@@ -86,8 +86,36 @@ def test_unset_anthropic_key_keeps_openai_100_percent_unchanged(monkeypatch):
     assert snap["providers"]["askSparkProvider"] == "openai"
 
 
+def test_default_openai_primary_even_when_anthropic_key_is_set(settings, monkeypatch):
+    """OpenAI (GPT-6.3 Astra / 6.1 Terra) stays primary by default with Claude as hot failover."""
+    settings.ANTHROPIC_API_KEY = "sk-ant-test-key"
+    settings.OPENAI_MODEL_REASONING = "gpt-6.3-astra"
+    seen: list[tuple[str, str]] = []
+
+    def fake_post(url, payload, headers, *, timeout):
+        seen.append((url, payload["model"]))
+        return _openai_msg("Served by GPT-6.3 Astra primary.")
+
+    monkeypatch.setattr(ai_text, "_post_json", fake_post)
+    assert anthropic_text.anthropic_configured() is True
+    assert anthropic_text.should_use_anthropic_for_prose() is False
+    assert anthropic_text.should_use_anthropic_for_chat() is False
+
+    out = ai_text.generate_summary("System", "Summarize Q4.", reasoning=True)
+    assert out == "Served by GPT-6.3 Astra primary."
+    assert seen == [(ai_text.OPENAI_CHAT_COMPLETIONS_URL, "gpt-6.3-astra")]
+
+    snap = ai_telemetry.get_ai_telemetry_snapshot(hours=24)
+    assert snap["providers"]["openaiConfigured"] is True
+    assert snap["providers"]["anthropicConfigured"] is True
+    assert snap["providers"]["proseProvider"] == "openai"
+    assert snap["providers"]["askSparkProvider"] == "openai"
+
+
 def test_claude_prose_summary_uses_prompt_caching_and_logs_telemetry(settings, monkeypatch):
     settings.ANTHROPIC_API_KEY = "sk-ant-test-key"
+    settings.AI_PROSE_PROVIDER = "anthropic"
+    settings.AI_ASK_SPARK_PROVIDER = "anthropic"
     captured: list[tuple[str, dict, dict]] = []
 
     def fake_post(url, payload, headers, *, timeout):
@@ -121,6 +149,7 @@ def test_claude_prose_summary_uses_prompt_caching_and_logs_telemetry(settings, m
 
 def test_claude_small_prose_routes_to_haiku_5_5_and_falls_back_on_404(settings, monkeypatch):
     settings.ANTHROPIC_API_KEY = "sk-ant-test-key"
+    settings.AI_PROSE_PROVIDER = "anthropic"
     models_tried: list[str] = []
 
     def fake_post(url, payload, headers, *, timeout):
@@ -137,6 +166,7 @@ def test_claude_small_prose_routes_to_haiku_5_5_and_falls_back_on_404(settings, 
 
 def test_claude_prose_fails_over_to_openai_on_outage(settings, monkeypatch):
     settings.ANTHROPIC_API_KEY = "sk-ant-test-key"
+    settings.AI_PROSE_PROVIDER = "anthropic"
     seen_urls: list[str] = []
 
     def fake_post(url, payload, headers, *, timeout):
@@ -229,6 +259,7 @@ def test_daily_spend_cap_never_fails_over_across_providers(settings, monkeypatch
 
 def test_claude_chat_with_tools_multi_round_and_structured_schema(settings, monkeypatch):
     settings.ANTHROPIC_API_KEY = "sk-ant-test-key"
+    settings.AI_ASK_SPARK_PROVIDER = "anthropic"
     tools = [
         ai_text.strict_function_tool(
             "get_program_kpis",
@@ -309,6 +340,7 @@ def test_claude_chat_with_tools_multi_round_and_structured_schema(settings, monk
 
 def test_claude_ask_spark_sse_streaming_with_tool_round_and_failover(settings, monkeypatch):
     settings.ANTHROPIC_API_KEY = "sk-ant-test-key"
+    settings.AI_ASK_SPARK_PROVIDER = "anthropic"
     tools = [
         ai_text.strict_function_tool(
             "top_stores",
@@ -371,6 +403,7 @@ def test_claude_ask_spark_sse_streaming_with_tool_round_and_failover(settings, m
 
 def test_claude_ask_spark_stream_fails_over_to_openai_before_deltas(settings, monkeypatch):
     settings.ANTHROPIC_API_KEY = "sk-ant-test-key"
+    settings.AI_ASK_SPARK_PROVIDER = "anthropic"
     seen_urls: list[str] = []
 
     def fake_sse(url, payload, headers, *, timeout, cancel_event=None):

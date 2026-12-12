@@ -776,10 +776,12 @@ OPENAI_MODEL_SMALL = env("OPENAI_MODEL_SMALL", default="gpt-6.1-terra")
 # the account.
 OPENAI_MODEL_REASONING = env("OPENAI_MODEL_REASONING", default="gpt-6.3-astra")
 # Optional Anthropic Claude layer (utils/anthropic_text.py). Off by default
-# until ANTHROPIC_API_KEY is set in Cloud Run. When configured with the default
-# "auto" strategy, Claude handles client-facing executive prose + Ask Spark
-# streaming/tool-chat with prompt caching, and OpenAI <-> Claude automatically
-# fail over to each other on outages or rate limits.
+# until ANTHROPIC_API_KEY is set in Cloud Run. OpenAI (gpt-6.3-astra for
+# reasoning/Ask Spark/executive prose, gpt-6.1-terra for fast/extraction/OCR)
+# remains the primary provider across Spark, with Claude acting as automatic
+# hot failover on OpenAI outages/rate limits. Set AI_PROSE_PROVIDER or
+# AI_ASK_SPARK_PROVIDER to "anthropic" to explicitly route either lane to
+# Claude first.
 ANTHROPIC_API_KEY = env("ANTHROPIC_API_KEY", default="")
 ANTHROPIC_API_BASE_URL = env(
     "ANTHROPIC_API_BASE_URL", default="https://api.anthropic.com/v1"
@@ -788,8 +790,8 @@ ANTHROPIC_API_VERSION = env("ANTHROPIC_API_VERSION", default="2023-06-01")
 ANTHROPIC_MODEL = env("ANTHROPIC_MODEL", default="claude-sonnet-5-5")
 ANTHROPIC_MODEL_SMALL = env("ANTHROPIC_MODEL_SMALL", default="claude-haiku-5-5")
 ANTHROPIC_FALLBACK_MODEL = env("ANTHROPIC_FALLBACK_MODEL", default="claude-haiku-5-5")
-AI_PROSE_PROVIDER = env("AI_PROSE_PROVIDER", default="auto")
-AI_ASK_SPARK_PROVIDER = env("AI_ASK_SPARK_PROVIDER", default="auto")
+AI_PROSE_PROVIDER = env("AI_PROSE_PROVIDER", default="openai")
+AI_ASK_SPARK_PROVIDER = env("AI_ASK_SPARK_PROVIDER", default="openai")
 AI_CROSS_PROVIDER_FAILOVER = env.bool("AI_CROSS_PROVIDER_FAILOVER", default=True)
 # OpenAI Flex service tier (~50% lower token cost) for non-interactive cron/bulk
 # jobs. Automatically retries without flex if rejected or capacity-constrained.
