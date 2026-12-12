@@ -203,9 +203,9 @@ class TestClientRecapDraft(AmbassadorsGraphQLTestCase):
             if isinstance(reply, Exception):
                 raise reply
             return reply or _reply(
-                "Deck Brand sampled 755 consumers across 3 events in Oct 1 – Oct 31, 2026.",
+                "Deck Brand sampled 200 consumers across 2 events in Oct 1 – Oct 31, 2026.",
                 [
-                    "Costco had 755 consumers sampled.",
+                    "Costco had 200 consumers sampled.",
                     "Consumers liked the peach flavor.",
                     "Every recap in the period was approved.",
                 ],
@@ -244,15 +244,13 @@ class TestClientRecapDraft(AmbassadorsGraphQLTestCase):
             {"tenantId": str(self.tenant.id), "startDate": START, "endDate": END},
             self.admin,
         )
-        # 120 + 80 approved, plus 555 on an approved recap that was later
-        # archived: the dashboard roll-ups count it today, and the draft
-        # prints what the dashboard prints. The 999 awaiting review and the
-        # 333 from September stay out.
-        assert numbers["Consumers sampled"] == breakdown["tenantConsumerBreakdown"]["total"] == 755
-        assert numbers["Approved recaps"] == 3 and numbers["Events"] == 3
+        # 120 + 80 approved only; the 555 on an archived recap, the 999
+        # awaiting review, and the 333 from September stay out.
+        assert numbers["Consumers sampled"] == breakdown["tenantConsumerBreakdown"]["total"] == 200
+        assert numbers["Approved recaps"] == 2 and numbers["Events"] == 2
         assert "Cans sold" not in numbers, "a zero the form does not collect is left out"
-        assert draft["stores"] == [{"label": "Costco", "value": 755}]
-        assert draft["states"] == [{"label": "CA", "value": 755}]
+        assert draft["stores"] == [{"label": "Costco", "value": 200}]
+        assert draft["states"] == [{"label": "CA", "value": 200}]
         assert draft["period"] == "Oct 1 – Oct 31, 2026"
 
         # One model call, and what it was given.
@@ -263,12 +261,12 @@ class TestClientRecapDraft(AmbassadorsGraphQLTestCase):
             assert hidden not in prompt, hidden
         assert "Rivera" not in prompt and "Jordan" not in prompt
         assert "the brand ambassador ran out of cups" in prompt
-        assert '"value": 755' in prompt, "numbers are handed over, labelled"
+        assert '"value": 200' in prompt, "numbers are handed over, labelled"
         assert "Never add, subtract, divide" in prompt
         assert "Do not name or describe any person" in prompt
 
         assert draft["textSource"] == "model"
-        assert draft["summary"].startswith("Deck Brand sampled 755 consumers")
+        assert draft["summary"].startswith("Deck Brand sampled 200 consumers")
         assert len(draft["takeaways"]) == 3
         assert all("Rivera" not in q for q in draft["quotes"])
         assert "Rivera" not in json.dumps(draft)
@@ -280,20 +278,20 @@ class TestClientRecapDraft(AmbassadorsGraphQLTestCase):
             self.admin,
             reply=_reply(
                 "Deck Brand reached 4,500 consumers, a 37% lift.",
-                ["Costco had 755 consumers sampled.", "Sales rose 12%.", "Peach was popular."],
+                ["Costco had 200 consumers sampled.", "Sales rose 12%.", "Peach was popular."],
             ),
         )
         draft = payload["draft"]
         assert draft["textSource"] == "fallback"
         assert "4,500" not in draft["summary"] and "37%" not in draft["summary"]
-        assert "3 events" in draft["summary"] and "Consumers sampled: 755." in draft["summary"]
+        assert "2 events" in draft["summary"] and "Consumers sampled: 200." in draft["summary"]
 
         # A sound summary with one invented takeaway keeps the rest.
         payload, _prompts = await self._create(
             self.admin,
             reply=_reply(
-                "Deck Brand sampled 755 consumers in Oct 1 – Oct 31, 2026.",
-                ["Costco had 755 consumers sampled.", "Sales rose 12%.", "Peach was popular."],
+                "Deck Brand sampled 200 consumers in Oct 1 – Oct 31, 2026.",
+                ["Costco had 200 consumers sampled.", "Sales rose 12%.", "Peach was popular."],
             ),
         )
         draft = payload["draft"]
@@ -306,12 +304,12 @@ class TestClientRecapDraft(AmbassadorsGraphQLTestCase):
         payload, _prompts = await self._create(
             self.admin,
             reply=_reply(
-                "Jordan Rivera sampled 755 consumers at Costco.",
-                ["Costco had 755 consumers sampled.", "Peach was popular.", "Cups ran short."],
+                "Jordan Rivera sampled 200 consumers at Costco.",
+                ["Costco had 200 consumers sampled.", "Peach was popular.", "Cups ran short."],
             ),
         )
         assert "Rivera" not in payload["draft"]["summary"]
-        assert "the brand ambassador sampled 755" in payload["draft"]["summary"]
+        assert "the brand ambassador sampled 200" in payload["draft"]["summary"]
 
     @pytest.mark.asyncio
     async def test_without_the_model_staff_still_get_a_draft_to_edit(self, settings):
@@ -324,8 +322,8 @@ class TestClientRecapDraft(AmbassadorsGraphQLTestCase):
         assert payload["ok"] is True
         draft = payload["draft"]
         assert draft["textSource"] == "fallback"
-        assert "Deck Brand ran 3 events in Oct 1 – Oct 31, 2026" in draft["summary"]
-        assert any("Costco had the most consumers sampled: 755" in t for t in draft["takeaways"])
+        assert "Deck Brand ran 2 events in Oct 1 – Oct 31, 2026" in draft["summary"]
+        assert any("Costco had the most consumers sampled: 200" in t for t in draft["takeaways"])
 
         # The service is down mid-call: same result.
         settings.OPENAI_API_KEY = "test-key"

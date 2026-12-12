@@ -1036,12 +1036,13 @@ def test_goals_service_date_range_is_sargable_and_sql_compiles():
 class TestWave14PostgresIntegration:
     def test_event_states_q_does_not_false_match_short_state_codes_in_address(self):
         from django.contrib.auth import get_user_model
+        from tenants.models import Role, Tenant
 
         User = get_user_model()
+        role, _ = Role.objects.get_or_create(slug="spark_admin", defaults={"name": "Spark Admin"})
         sys_user = User.objects.create_user(
-            username="w14_geo_sys", email="w14_geo@test.local", password="pw"
+            username="w14_geo_sys", email="w14_geo@test.local", password="pw", role=role
         )
-        from tenants.models import Tenant
 
         tenant = Tenant.objects.create(name="Wave14 Geo", created_by=sys_user)
         tx = event_models.State.objects.create(
@@ -1150,11 +1151,12 @@ class TestWave14PostgresIntegration:
 
     def test_client_counted_q_and_metro_breakdown_exclude_archived_and_unapproved(self):
         from django.contrib.auth import get_user_model
-        from tenants.models import Tenant
+        from tenants.models import Role, Tenant
 
         User = get_user_model()
+        role, _ = Role.objects.get_or_create(slug="spark_admin", defaults={"name": "Spark Admin"})
         user = User.objects.create_user(
-            username="w14_arch_sys", email="w14_arch@test.local", password="pw"
+            username="w14_arch_sys", email="w14_arch@test.local", password="pw", role=role
         )
         tenant = Tenant.objects.create(name="Wave14 Archive", created_by=user)
         et = event_models.EventType.objects.create(
@@ -1217,11 +1219,12 @@ class TestWave14PostgresIntegration:
     def test_goals_service_includes_custom_recaps_and_excludes_archived_unapproved(self):
         from django.contrib.auth import get_user_model
         from tenants.dashboard.goals_service import get_current_values_for_user
-        from tenants.models import Tenant
+        from tenants.models import Role, Tenant
 
         User = get_user_model()
+        role, _ = Role.objects.get_or_create(slug="spark_admin", defaults={"name": "Spark Admin"})
         rmm = User.objects.create_user(
-            username="w14_goals_rmm", email="w14_goals@test.local", password="pw"
+            username="w14_goals_rmm", email="w14_goals@test.local", password="pw", role=role
         )
         tenant = Tenant.objects.create(name="Wave14 Goals", created_by=rmm)
         et = event_models.EventType.objects.create(
