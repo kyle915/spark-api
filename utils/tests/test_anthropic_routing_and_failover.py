@@ -519,4 +519,96 @@ def test_ai_telemetry_and_ping_urls_resolve_cleanly():
     assert resolve("/api/admin/ai-telemetry/ping").url_name == "admin-ai-telemetry-ping"
 
 
+def test_post_sse_events_decodes_utf8_even_without_charset_header(monkeypatch):
+    """OpenAI sends text/event-stream without charset; requests defaults to ISO-8859-1."""
+    import io
+
+    import requests
+
+    utf8_text = "I\u2019m Spark\u2019s Ignite Ops assistant \u2014 I don\u2019t guess."
+    sse_bytes = (
+        b"event: response.output_text.delta\n"
+        + b"data: "
+        + json.dumps(
+            {"type": "response.output_text.delta", "delta": utf8_text},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        + b"\n\n"
+    )
+
+    resp = requests.Response()
+    resp.status_code = 200
+    resp.headers["Content-Type"] = "text/event-stream"
+    # Mirror requests' RFC 2616 text/* default that previously produced mojibake.
+    resp.encoding = "ISO-8859-1"
+    resp.raw = io.BytesIO(sse_bytes)
+
+    class FakeSession:
+        def post(self, *args, **kwargs):
+            return resp
+
+    monkeypatch.setattr(ai_text, "_http_session", lambda: FakeSession())
+    events = list(
+        ai_text._post_sse_events(
+            ai_text.OPENAI_RESPONSES_URL,
+            {"model": "gpt-6.2-sol", "stream": True},
+            {"Authorization": "Bearer sk-test"},
+            timeout=10.0,
+        )
+    )
+    assert len(events) == 1
+    ev_name, payload = events[0]
+    assert ev_name == "response.output_text.delta"
+    assert payload["delta"] == utf8_text
+    assert "\u00e2\u0080" not in payload["delta"]
+
+
+def test_repair_utf8_mojibake_heals_saved_turns_and_preserves_clean_unicode():
+    import datetime as dt
+    from types import SimpleNamespace
+
+    from brand_chat import schema as brand_chat_schema
+    from brand_chat import service as brand_chat_service
+
+    broken = (
+        "I\u00e2\u0080\u0099m Spark\u00e2\u0080\u0099s Ignite Ops & Brand Intelligence "
+        "assistant. I don\u00e2\u0080\u0099t have access \u00e2\u0080\u0094 caf\u00c3\u00a9."
+    )
+    expected = (
+        "I\u2019m Spark\u2019s Ignite Ops & Brand Intelligence "
+        "assistant. I don\u2019t have access \u2014 caf\u00e9."
+    )
+    assert ai_text.repair_utf8_mojibake(broken) == expected
+    clean = "I\u2019m \u2022 100% \u2014 caf\u00e9"
+    assert ai_text.repair_utf8_mojibake(clean) == clean
+
+    fake_row = SimpleNamespace(
+        uuid="11111111-1111-1111-1111-111111111111",
+        conversation="22222222-2222-2222-2222-222222222222",
+        question="What\u00e2\u0080\u0099s my top store?",
+        answer=broken,
+        status="answered",
+        sources=[],
+        links=[],
+        created_at=dt.datetime(2026, 12, 12, 18, 0, tzinfo=dt.timezone.utc),
+    )
+    serialized = brand_chat_service.serialize_turn_dict(fake_row)
+    assert serialized["question"] == "What\u2019s my top store?"
+    assert serialized["answer"] == expected
+    gql_turn = brand_chat_schema._turn_type(fake_row)
+    assert gql_turn.question == "What\u2019s my top store?"
+    assert gql_turn.answer == expected
+
+
+def test_default_frontier_reasoning_model_is_gpt_6_2_sol():
+    from config import settings as raw_settings
+
+    assert raw_settings.OPENAI_MODEL_REASONING == "gpt-6.2-sol"
+    summary = anthropic_text.provider_routing_summary()
+    assert summary["openaiReasoningModel"] == "gpt-6.2-sol"
+    assert ai_text._resolve_service_tier("flex", "gpt-6.2-sol") == "flex"
+    assert ai_text._resolve_prompt_cache_retention("gpt-6.2-sol") == "24h"
+
+
+
 

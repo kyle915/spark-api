@@ -1889,6 +1889,26 @@ def _responses_tools(chat_tools: list[dict]) -> list[dict]:
     return out
 
 
+_UTF8_LATIN1_RUN_RE = re.compile(r"[\u00c2-\u00f4][\u0080-\u00bf]+")
+
+
+def repair_utf8_mojibake(text: str) -> str:
+    """Losslessly repair UTF-8 byte sequences that were mis-decoded as ISO-8859-1."""
+    if not text or not any(
+        marker in text for marker in ("\u00e2\u0080", "\u00e2\u0086", "\u00c3", "\u00c2")
+    ):
+        return text
+
+    def _fix_run(match: re.Match[str]) -> str:
+        chunk = match.group(0)
+        try:
+            return chunk.encode("latin-1").decode("utf-8")
+        except UnicodeError:
+            return chunk
+
+    return _UTF8_LATIN1_RUN_RE.sub(_fix_run, text)
+
+
 def _post_sse_events(
     url: str,
     payload: dict,
@@ -1992,15 +2012,20 @@ def _post_sse_events(
                 status_code=response.status_code,
                 allow_fallback=response.status_code not in (*_RETRYABLE_STATUS_CODES, 401, 403),
             )
+        response.encoding = "utf-8"
         event_name = ""
         data_lines: list[str] = []
-        for raw_line in response.iter_lines(decode_unicode=True):
+        for raw_line in response.iter_lines(decode_unicode=False):
             if cancel_event is not None and cancel_event.is_set():
                 response.close()
                 return
             if raw_line is None:
                 continue
-            line = raw_line.strip("\r")
+            if isinstance(raw_line, (bytes, bytearray)):
+                decoded_line = bytes(raw_line).decode("utf-8", errors="replace")
+            else:
+                decoded_line = repair_utf8_mojibake(str(raw_line))
+            line = decoded_line.strip("\r")
             if not line:
                 if data_lines:
                     raw_data = "\n".join(data_lines).strip()

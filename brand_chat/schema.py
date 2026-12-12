@@ -251,11 +251,13 @@ def _gap_type(gap) -> SparkHelpGapType:
 
 
 def _turn_type(row) -> BrandChatTurnType:
+    from utils.ai_text import repair_utf8_mojibake
+
     return BrandChatTurnType(
         id=strawberry.ID(str(row.uuid)),
         conversation_id=strawberry.ID(str(row.conversation)),
-        question=row.question,
-        answer=row.answer,
+        question=repair_utf8_mojibake(row.question or ""),
+        answer=repair_utf8_mojibake(row.answer or ""),
         status=row.status,
         sources=[
             BrandChatSource(

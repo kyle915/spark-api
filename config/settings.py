@@ -770,13 +770,13 @@ OPENAI_MODEL = env("OPENAI_MODEL", default="gpt-6.1-terra")
 # checks, SKU Scorecard / Shelf & Voice theme clustering) also run on
 # gpt-6.1-terra with reasoning_effort="low" via small=True in utils/ai_text.py.
 OPENAI_MODEL_SMALL = env("OPENAI_MODEL_SMALL", default="gpt-6.1-terra")
-# Higher-reasoning flagship model for multi-step synthesis workloads: Ask Spark,
+# Higher-reasoning frontier model for multi-step synthesis workloads: Ask Spark,
 # campaign executive summaries / Q&A, and Sales Assist outreach drafts.
-# Falls back to gpt-6.2-sol -> OPENAI_MODEL -> gpt-4o-mini if unavailable on
-# the account.
-OPENAI_MODEL_REASONING = env("OPENAI_MODEL_REASONING", default="gpt-6.3-astra")
+# Defaults to gpt-6.2-sol ($2/$0.20 cached/$8 per 1M tokens, 24h prompt cache
+# + Flex tier support); falls back to OPENAI_MODEL -> gpt-4o-mini if unavailable.
+OPENAI_MODEL_REASONING = env("OPENAI_MODEL_REASONING", default="gpt-6.2-sol")
 # Optional Anthropic Claude layer (utils/anthropic_text.py). Off by default
-# until ANTHROPIC_API_KEY is set in Cloud Run. OpenAI (gpt-6.3-astra for
+# until ANTHROPIC_API_KEY is set in Cloud Run. OpenAI (gpt-6.2-sol for
 # reasoning/Ask Spark/executive prose, gpt-6.1-terra for fast/extraction/OCR)
 # remains the primary provider across Spark, with Claude acting as automatic
 # hot failover on OpenAI outages/rate limits. Set AI_PROSE_PROVIDER or

@@ -51,6 +51,8 @@ from zoneinfo import ZoneInfo
 from django.db.models import Sum
 from django.utils import timezone
 
+from utils.ai_text import repair_utf8_mojibake
+
 from . import conf
 from .dates import (
     align_tool_args,
@@ -542,10 +544,14 @@ def _history_messages(user_id: int, tenant_id: int, conversation) -> tuple[list[
     )
     rows.reverse()
     messages: list[dict] = []
+    answers: list[str] = []
     for row in rows:
-        messages.append({"role": "user", "content": row.question})
-        messages.append({"role": "assistant", "content": row.answer})
-    return messages, [r.answer for r in rows]
+        q_clean = repair_utf8_mojibake(row.question or "")
+        a_clean = repair_utf8_mojibake(row.answer or "")
+        messages.append({"role": "user", "content": q_clean})
+        messages.append({"role": "assistant", "content": a_clean})
+        answers.append(a_clean)
+    return messages, answers
 
 
 def _new_conversation_id(raw) -> uuid_lib.UUID:
@@ -755,7 +761,7 @@ def ask(
 
     if status == BrandChatTurn.STATUS_FAILED and not answer:
         answer = FAILED
-    cleaned_answer = strip_links(answer)
+    cleaned_answer = strip_links(repair_utf8_mojibake(answer))
     answer = (cleaned_answer if admin_ops else scrubber.text(cleaned_answer))[:MAX_ANSWER_CHARS]
     if status == BrandChatTurn.STATUS_ANSWERED:
         turn.sources = build_sources(runs, used, is_admin=admin_ops)
@@ -802,8 +808,8 @@ def serialize_turn_dict(row) -> dict:
     return {
         "id": str(row.uuid),
         "conversationId": str(row.conversation),
-        "question": row.question,
-        "answer": row.answer,
+        "question": repair_utf8_mojibake(row.question or ""),
+        "answer": repair_utf8_mojibake(row.answer or ""),
         "status": row.status,
         "sources": [
             {
@@ -1212,7 +1218,7 @@ def ask_stream(
 
     if status == BrandChatTurn.STATUS_FAILED and not answer:
         answer = FAILED
-    cleaned_stream_answer = strip_links(answer)
+    cleaned_stream_answer = strip_links(repair_utf8_mojibake(answer))
     answer = (
         cleaned_stream_answer if admin_ops else scrubber.text(cleaned_stream_answer)
     )[:MAX_ANSWER_CHARS]

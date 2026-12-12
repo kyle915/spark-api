@@ -329,7 +329,9 @@ async def brand_chat_stream(request: HttpRequest):
         if isinstance(request, WSGIRequest)
         else _async_event_stream()
     )
-    response = StreamingHttpResponse(stream, content_type="text/event-stream")
+    response = StreamingHttpResponse(
+        stream, content_type="text/event-stream; charset=utf-8"
+    )
     response["Cache-Control"] = "no-cache, no-transform"
     response["X-Accel-Buffering"] = "no"
     return response
