@@ -145,6 +145,8 @@ class CreateJobInput(BaseNameableInput):
 @strawberry.input
 class UpdateJobInput(CreateJobInput):
     id: strawberry.ID
+    hourly_rate: float | None = None
+    total_hours: float | None = None
 
 
 @strawberry.enum

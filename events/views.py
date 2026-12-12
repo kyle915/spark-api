@@ -39,6 +39,7 @@ from typing import Any
 
 from asgiref.sync import async_to_sync
 from django.core.signing import BadSignature, SignatureExpired, TimestampSigner
+from django.db import transaction
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
@@ -457,21 +458,24 @@ def public_approval_view(request: HttpRequest, token: str) -> HttpResponse:
     action = (body.get("action") or "").strip().lower()
     reason = (body.get("reason") or "").strip()
 
+    def _status_slug(target: models.Request) -> str:
+        return (
+            (
+                models.RequestStatus.objects.filter(id=target.status_id)
+                .values_list("slug", flat=True)
+                .first()
+                or ""
+            )
+            .strip()
+            .lower()
+            if target.status_id
+            else ""
+        )
+
     # Idempotency: if the request was already moved, return its current
     # state instead of erroring. The client UI uses this to render a
     # "Already approved by ..." message gracefully on re-clicks.
-    current_status = (
-        (
-            models.RequestStatus.objects.filter(id=req.status_id)
-            .values_list("slug", flat=True)
-            .first()
-            or ""
-        )
-        .strip()
-        .lower()
-        if req.status_id
-        else ""
-    )
+    current_status = _status_slug(req)
     if current_status in {"cancelled", "canceled", "archived", "suspended"}:
         return JsonResponse(
             {
@@ -495,13 +499,50 @@ def public_approval_view(request: HttpRequest, token: str) -> HttpResponse:
 
     if action == "approve":
         try:
-            _do_approve(req, recipient_email)
-        except Exception as exc:
+            with transaction.atomic():
+                locked = (
+                    models.Request.objects.select_for_update()
+                    .filter(id=req.id, deleted_at__isnull=True)
+                    .first()
+                )
+                if locked is None:
+                    return JsonResponse(
+                        {"error": "not_found", "message": "Request not found."},
+                        status=404,
+                    )
+                locked_status = _status_slug(locked)
+                if locked_status in {"cancelled", "canceled", "archived", "suspended"}:
+                    return JsonResponse(
+                        {
+                            "error": "cancelled",
+                            "message": "This request has been cancelled and can no longer be approved or declined.",
+                            "request": _serialize_request_for_public(locked),
+                            "recipientEmail": recipient_email,
+                            "alreadyResolved": True,
+                        },
+                        status=409,
+                    )
+                if locked_status in {"approved", "declined"}:
+                    return JsonResponse(
+                        {
+                            "request": _serialize_request_for_public(locked),
+                            "recipientEmail": recipient_email,
+                            "alreadyResolved": True,
+                        },
+                        status=200,
+                    )
+                req.status_id = locked.status_id
+                _do_approve(req, recipient_email)
+        except Exception:
             logger.exception(
                 "public_approval: approve failed for request_id=%s", req.id
             )
             return JsonResponse(
-                {"error": "approve_failed", "message": str(exc)}, status=500
+                {
+                    "error": "approve_failed",
+                    "message": "Could not approve this request right now. Please try again shortly.",
+                },
+                status=500,
             )
         req.refresh_from_db()
         return JsonResponse(
@@ -522,13 +563,50 @@ def public_approval_view(request: HttpRequest, token: str) -> HttpResponse:
                 status=400,
             )
         try:
-            _do_decline(req, recipient_email, reason)
-        except Exception as exc:
+            with transaction.atomic():
+                locked = (
+                    models.Request.objects.select_for_update()
+                    .filter(id=req.id, deleted_at__isnull=True)
+                    .first()
+                )
+                if locked is None:
+                    return JsonResponse(
+                        {"error": "not_found", "message": "Request not found."},
+                        status=404,
+                    )
+                locked_status = _status_slug(locked)
+                if locked_status in {"cancelled", "canceled", "archived", "suspended"}:
+                    return JsonResponse(
+                        {
+                            "error": "cancelled",
+                            "message": "This request has been cancelled and can no longer be approved or declined.",
+                            "request": _serialize_request_for_public(locked),
+                            "recipientEmail": recipient_email,
+                            "alreadyResolved": True,
+                        },
+                        status=409,
+                    )
+                if locked_status in {"approved", "declined"}:
+                    return JsonResponse(
+                        {
+                            "request": _serialize_request_for_public(locked),
+                            "recipientEmail": recipient_email,
+                            "alreadyResolved": True,
+                        },
+                        status=200,
+                    )
+                req.status_id = locked.status_id
+                _do_decline(req, recipient_email, reason)
+        except Exception:
             logger.exception(
                 "public_approval: decline failed for request_id=%s", req.id
             )
             return JsonResponse(
-                {"error": "decline_failed", "message": str(exc)}, status=500
+                {
+                    "error": "decline_failed",
+                    "message": "Could not decline this request right now. Please try again shortly.",
+                },
+                status=500,
             )
         req.refresh_from_db()
         return JsonResponse(

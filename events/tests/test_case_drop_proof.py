@@ -6,6 +6,7 @@ import json
 
 import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import connection
 from django.test import Client
 from django.utils import timezone as dj_tz
 
@@ -19,6 +20,27 @@ from events.case_drop_proof import (
     verify_case_drop_token,
 )
 from events.tests.base import EventsGraphQLTestCase
+
+_IS_SQLITE = connection.vendor == "sqlite"
+
+
+@pytest.fixture(autouse=True)
+def enable_db_access_for_all_tests(request):
+    """Avoid forcing Postgres ArrayField migrations on SQLite for fast unit tests."""
+    if not _IS_SQLITE and request.node.get_closest_marker("django_db"):
+        request.getfixturevalue("db")
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _apply_migrations_for_reused_db(request):
+    if _IS_SQLITE:
+        return
+    request.getfixturevalue("django_db_setup")
+    blocker = request.getfixturevalue("django_db_blocker")
+    from django.core.management import call_command
+
+    with blocker.unblock():
+        call_command("migrate", interactive=False, verbosity=0)
 
 
 def test_carrier_tracking_detection_ups_fedex_usps_dhl_and_url():
@@ -78,6 +100,10 @@ def test_case_drop_token_roundtrip_and_tamper_rejected():
         verify_case_drop_token(tok + "tampered")
 
 
+@pytest.mark.skipif(
+    _IS_SQLITE,
+    reason="Full migration DB tests require PostgreSQL (ArrayField default=list).",
+)
 @pytest.mark.django_db(transaction=True)
 class TestCaseDropPublicQrProof(EventsGraphQLTestCase):
     @pytest.fixture(autouse=True)
@@ -156,7 +182,9 @@ class TestCaseDropPublicQrProof(EventsGraphQLTestCase):
         # 3) Follow-up multipart photo upload attaches photo & surfaces in Plan Results gallery.
         uploaded_blobs: list[tuple[str, str]] = []
 
-        def _fake_upload(data: bytes, blob_name: str, content_type: str = "image/jpeg"):
+        def _fake_upload(blob_name: str, data: bytes, content_type: str = "image/jpeg"):
+            assert isinstance(blob_name, str)
+            assert isinstance(data, (bytes, bytearray))
             uploaded_blobs.append((blob_name, content_type))
             return blob_name
 

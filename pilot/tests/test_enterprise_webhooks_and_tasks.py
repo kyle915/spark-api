@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from unittest.mock import MagicMock, patch
 
@@ -84,7 +85,7 @@ def test_new_cloud_task_handlers_enforce_secret_and_dispatch():
         task_views.send_push_view,
     ):
         bad_req = rf.post("/api/tasks/test", data="{}", content_type="application/json")
-        assert view_fn(bad_req).status_code == 403
+        assert asyncio.run(view_fn(bad_req)).status_code == 403
 
     req = rf.post(
         "/api/tasks/webhook-deliver",
@@ -103,7 +104,7 @@ def test_new_cloud_task_handlers_enforce_secret_and_dispatch():
     with patch(
         "pilot.webhooks.deliver_webhook_task_payload", return_value=fake_delivery
     ) as mock_deliv:
-        resp = task_views.webhook_deliver_view(req)
+        resp = asyncio.run(task_views.webhook_deliver_view(req))
     assert resp.status_code == 200
     assert json.loads(resp.content)["ok"] is True
     mock_deliv.assert_called_once()

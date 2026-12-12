@@ -16,6 +16,9 @@ from __future__ import annotations
 import logging
 from datetime import date
 
+from django.conf import settings
+from django.core.cache import cache
+from django.db import connection
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.views.decorators.http import require_GET
 
@@ -26,8 +29,113 @@ from recaps.data_portability import (
     render_dataset_csv,
     verify_bi_feed_token,
 )
+from utils.abuse.identity import client_ip
+from utils.abuse.limiter import hit as limiter_hit
 
 logger = logging.getLogger(__name__)
+
+_BI_EXPORT_IP_PER_MIN = 30
+_BI_EXPORT_IP_PER_HOUR = 240
+_BI_EXPORT_TOKEN_PER_MIN = 30
+_BI_EXPORT_TOKEN_PER_HOUR = 240
+
+
+def _bi_rate_limit_429(retry_after: int) -> JsonResponse:
+    resp = JsonResponse(
+        {
+            "ok": False,
+            "error": "rate_limited",
+            "message": "Too many export requests — please slow down and try again shortly.",
+        },
+        status=429,
+    )
+    resp["Retry-After"] = str(max(int(retry_after), 1))
+    resp["Cache-Control"] = "no-store"
+    return resp
+
+
+def _check_bi_export_rate_limit(request: HttpRequest) -> HttpResponse | None:
+    """Enforce per-IP and per-token rate limits on BI CSV exports."""
+    import hashlib
+    import time
+
+    if not getattr(settings, "ABUSE_GUARDRAILS_ENABLED", True):
+        return None
+    if not getattr(settings, "ABUSE_HTTP_RATE_LIMIT_ENABLED", True):
+        return None
+
+    ip = client_ip(request)
+    ip_min = int(getattr(settings, "BI_EXPORT_IP_PER_MINUTE", _BI_EXPORT_IP_PER_MIN))
+    ip_hr = int(getattr(settings, "BI_EXPORT_IP_PER_HOUR", _BI_EXPORT_IP_PER_HOUR))
+    tok_min = int(
+        getattr(settings, "BI_EXPORT_TOKEN_PER_MINUTE", _BI_EXPORT_TOKEN_PER_MIN)
+    )
+    tok_hr = int(
+        getattr(settings, "BI_EXPORT_TOKEN_PER_HOUR", _BI_EXPORT_TOKEN_PER_HOUR)
+    )
+
+    rules: list[tuple[str, int, int]] = [
+        (f"pub:bi_export:ip:{ip}:1m", ip_min, 60),
+        (f"pub:bi_export:ip:{ip}:1h", ip_hr, 3600),
+    ]
+    raw_token = (
+        (request.GET.get("token") or "").strip()
+        or (request.META.get("HTTP_AUTHORIZATION") or "").strip()
+    )
+    if raw_token:
+        tok_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()[:16]
+        rules.extend(
+            [
+                (f"pub:bi_export:tok:{tok_hash}:1m", tok_min, 60),
+                (f"pub:bi_export:tok:{tok_hash}:1h", tok_hr, 3600),
+            ]
+        )
+
+    active = [(k[:200], lim, win) for k, lim, win in rules if lim > 0]
+    if not active:
+        return None
+
+    db_blocked = (
+        getattr(getattr(connection, "ensure_connection", None), "__name__", "")
+        == "_blocking_wrapper"
+    )
+    degraded = db_blocked
+    worst_retry = 0
+    if not db_blocked:
+        for key, lim, win in active:
+            try:
+                res = limiter_hit(key, lim, win)
+            except Exception:  # noqa: BLE001
+                degraded = True
+                break
+            if res.degraded:
+                degraded = True
+                break
+            if not res.allowed and res.retry_after > worst_retry:
+                worst_retry = res.retry_after
+        if not degraded:
+            return _bi_rate_limit_429(worst_retry) if worst_retry > 0 else None
+
+    now = time.time()
+    worst_retry = 0
+    try:
+        for key, lim, win in active:
+            bucket = int(now // win)
+            retry_after = int((bucket + 1) * win - now) + 1
+            ckey = f"rl:v1:{key}:{bucket}"
+            if cache.add(ckey, 1, timeout=win + 5):
+                count = 1
+            else:
+                try:
+                    count = int(cache.incr(ckey))
+                except Exception:  # noqa: BLE001
+                    count = int(cache.get(ckey) or 0) + 1
+                    cache.set(ckey, count, timeout=win + 5)
+            if count > lim and retry_after > worst_retry:
+                worst_retry = retry_after
+    except Exception:  # noqa: BLE001 — fail open if cache errors
+        return None
+    return _bi_rate_limit_429(worst_retry) if worst_retry > 0 else None
 
 
 def _is_bi_export_denied_for_user(user, tenant_id: int) -> bool:
@@ -126,6 +234,10 @@ def _resolve_tenant_for_bi_request(request: HttpRequest, *, dataset: str):
 def _handle_bi_csv_export(request: HttpRequest, dataset: str) -> HttpResponse:
     from recaps.report_cache import cached_tenant_report
     from utils.graphql.territory import normalize_chains, normalize_states
+
+    limited = _check_bi_export_rate_limit(request)
+    if limited is not None:
+        return limited
 
     ds = (dataset or "").strip().lower()
     if ds not in VALID_DATASETS:

@@ -17,7 +17,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import inspect
 import json
 from datetime import date, datetime, timedelta, timezone as dt_tz
 from decimal import Decimal
@@ -470,7 +472,11 @@ def test_cron_views_return_200_skipped_locked_when_lock_held():
                 "/internal/cron/refresh-product-knowledge?action=refresh_all",
             ),
         ):
-            resp = view_cls.as_view()(rf.post(url, **hdrs))
+            view_fn = view_cls.as_view()
+            req = rf.post(url, **hdrs)
+            resp = view_fn(req)
+            if inspect.iscoroutine(resp):
+                resp = asyncio.run(resp)
             assert resp.status_code == 200, url
             assert json.loads(resp.content) == {"ok": True, "skipped": "locked"}
 
@@ -732,7 +738,7 @@ def test_public_receipt_submit_and_campaign_submit_enforce_rate_limits():
                 content_type="application/json",
                 REMOTE_ADDR="203.0.113.10",
             )
-            resp = receipts_views.public_receipt_submit_view(req, token)
+            resp = asyncio.run(receipts_views.public_receipt_submit_view(req, token))
             assert resp.status_code == 200
 
         req_blocked = rf.post(
@@ -741,7 +747,9 @@ def test_public_receipt_submit_and_campaign_submit_enforce_rate_limits():
             content_type="application/json",
             REMOTE_ADDR="203.0.113.10",
         )
-        resp_429 = receipts_views.public_receipt_submit_view(req_blocked, token)
+        resp_429 = asyncio.run(
+            receipts_views.public_receipt_submit_view(req_blocked, token)
+        )
         assert resp_429.status_code == 429
         assert int(resp_429["Retry-After"]) >= 1
 
@@ -781,7 +789,12 @@ def test_public_receipt_submit_and_campaign_submit_enforce_rate_limits():
                 content_type="application/json",
                 REMOTE_ADDR=f"203.0.113.{20 + idx}",
             )
-            assert receipts_views.public_campaign_submit_view(req, "summer-rebate").status_code == 200
+            assert (
+                asyncio.run(
+                    receipts_views.public_campaign_submit_view(req, "summer-rebate")
+                ).status_code
+                == 200
+            )
 
         req_blocked = rf.post(
             "/api/public/campaigns/summer-rebate/submit",
@@ -789,7 +802,9 @@ def test_public_receipt_submit_and_campaign_submit_enforce_rate_limits():
             content_type="application/json",
             REMOTE_ADDR="203.0.113.99",
         )
-        resp_429 = receipts_views.public_campaign_submit_view(req_blocked, "summer-rebate")
+        resp_429 = asyncio.run(
+            receipts_views.public_campaign_submit_view(req_blocked, "summer-rebate")
+        )
         assert resp_429.status_code == 429
         assert int(resp_429["Retry-After"]) >= 1
 
@@ -819,13 +834,17 @@ def test_public_invoice_and_report_pdf_views_cache_and_rate_limit():
         patch("billing.views._load_invoice_or_404", return_value=inv_obj),
         patch("billing.views.generate_invoice_pdf", return_value=b"%PDF-1.7-INV") as mock_pdf,
     ):
-        r1 = billing_views.public_invoice_pdf_view(
-            rf.get(f"/api/public/invoice/{inv_token}/pdf", REMOTE_ADDR="198.51.100.1"),
-            inv_token,
+        r1 = asyncio.run(
+            billing_views.public_invoice_pdf_view(
+                rf.get(f"/api/public/invoice/{inv_token}/pdf", REMOTE_ADDR="198.51.100.1"),
+                inv_token,
+            )
         )
-        r2 = billing_views.public_invoice_pdf_view(
-            rf.get(f"/api/public/invoice/{inv_token}/pdf", REMOTE_ADDR="198.51.100.1"),
-            inv_token,
+        r2 = asyncio.run(
+            billing_views.public_invoice_pdf_view(
+                rf.get(f"/api/public/invoice/{inv_token}/pdf", REMOTE_ADDR="198.51.100.1"),
+                inv_token,
+            )
         )
         assert r1.status_code == 200 and r1.content == b"%PDF-1.7-INV"
         assert r1["X-PDF-Cache"] == "MISS"
@@ -835,17 +854,21 @@ def test_public_invoice_and_report_pdf_views_cache_and_rate_limit():
 
         # Mutation bumps updated_at -> cache bust triggers fresh render
         inv_obj.updated_at = datetime(2026, 12, 9, 10, 5, tzinfo=dt_tz.utc)
-        r3 = billing_views.public_invoice_pdf_view(
-            rf.get(f"/api/public/invoice/{inv_token}/pdf", REMOTE_ADDR="198.51.100.1"),
-            inv_token,
+        r3 = asyncio.run(
+            billing_views.public_invoice_pdf_view(
+                rf.get(f"/api/public/invoice/{inv_token}/pdf", REMOTE_ADDR="198.51.100.1"),
+                inv_token,
+            )
         )
         assert r3.status_code == 200 and r3["X-PDF-Cache"] == "MISS"
         assert mock_pdf.call_count == 2
 
         # 4th request within 1 minute hits 429 with Retry-After
-        r4 = billing_views.public_invoice_pdf_view(
-            rf.get(f"/api/public/invoice/{inv_token}/pdf", REMOTE_ADDR="198.51.100.1"),
-            inv_token,
+        r4 = asyncio.run(
+            billing_views.public_invoice_pdf_view(
+                rf.get(f"/api/public/invoice/{inv_token}/pdf", REMOTE_ADDR="198.51.100.1"),
+                inv_token,
+            )
         )
         assert r4.status_code == 429
         assert int(r4["Retry-After"]) >= 1
@@ -871,13 +894,17 @@ def test_public_invoice_and_report_pdf_views_cache_and_rate_limit():
             return_value=b"%PDF-1.7-REP",
         ) as mock_rep_pdf,
     ):
-        p1 = report_views.public_report_pdf_view(
-            rf.get(f"/api/public/report/{rep_token}/pdf", REMOTE_ADDR="198.51.100.2"),
-            rep_token,
+        p1 = asyncio.run(
+            report_views.public_report_pdf_view(
+                rf.get(f"/api/public/report/{rep_token}/pdf", REMOTE_ADDR="198.51.100.2"),
+                rep_token,
+            )
         )
-        p2 = report_views.public_report_pdf_view(
-            rf.get(f"/api/public/report/{rep_token}/pdf", REMOTE_ADDR="198.51.100.2"),
-            rep_token,
+        p2 = asyncio.run(
+            report_views.public_report_pdf_view(
+                rf.get(f"/api/public/report/{rep_token}/pdf", REMOTE_ADDR="198.51.100.2"),
+                rep_token,
+            )
         )
         assert p1.status_code == 200 and p1.content == b"%PDF-1.7-REP"
         assert p1["X-PDF-Cache"] == "MISS"
@@ -886,16 +913,20 @@ def test_public_invoice_and_report_pdf_views_cache_and_rate_limit():
         assert mock_rep_pdf.call_count == 1
 
         req_obj.updated_at = datetime(2026, 12, 9, 11, 5, tzinfo=dt_tz.utc)
-        p3 = report_views.public_report_pdf_view(
-            rf.get(f"/api/public/report/{rep_token}/pdf", REMOTE_ADDR="198.51.100.2"),
-            rep_token,
+        p3 = asyncio.run(
+            report_views.public_report_pdf_view(
+                rf.get(f"/api/public/report/{rep_token}/pdf", REMOTE_ADDR="198.51.100.2"),
+                rep_token,
+            )
         )
         assert p3.status_code == 200 and p3["X-PDF-Cache"] == "MISS"
         assert mock_rep_pdf.call_count == 2
 
-        p4 = report_views.public_report_pdf_view(
-            rf.get(f"/api/public/report/{rep_token}/pdf", REMOTE_ADDR="198.51.100.2"),
-            rep_token,
+        p4 = asyncio.run(
+            report_views.public_report_pdf_view(
+                rf.get(f"/api/public/report/{rep_token}/pdf", REMOTE_ADDR="198.51.100.2"),
+                rep_token,
+            )
         )
         assert p4.status_code == 429
         assert int(p4["Retry-After"]) >= 1

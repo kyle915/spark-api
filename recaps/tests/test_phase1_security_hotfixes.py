@@ -1,5 +1,6 @@
 """Unit regression tests for Phase 1 security, tenant isolation, and crash hotfixes."""
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -27,7 +28,11 @@ def test_public_recap_views_block_unapproved_and_archived():
     for bad_recap in (unapproved, archived):
         with patch.object(share_views, "load_shared_recap", return_value=bad_recap):
             r_json = share_views.public_recap_view(rf.get(f"/api/public/recap/{token}"), token)
-            r_pdf = share_views.public_recap_pdf_view(rf.get(f"/api/public/recap/{token}/pdf"), token)
+            r_pdf = asyncio.run(
+                share_views.public_recap_pdf_view(
+                    rf.get(f"/api/public/recap/{token}/pdf"), token
+                )
+            )
             r_sign = share_views.public_recap_signoff_view(
                 rf.post(
                     f"/api/public/recap/{token}/signoff",

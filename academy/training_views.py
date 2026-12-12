@@ -13,11 +13,12 @@ shared Postgres-backed ``utils.abuse.limiter`` for multi-instance parity.
 
 from __future__ import annotations
 
+from functools import wraps
 import json
 import logging
 import re
 
-from django.http import HttpRequest, JsonResponse
+from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
@@ -35,9 +36,21 @@ from academy.readiness import (
     upload_public_credential_document,
 )
 from documents.models import AmbassadorDocument, DocumentStatus
+from utils.abuse.identity import client_ip as abuse_client_ip
 from utils.abuse.limiter import hit as abuse_hit
 
 logger = logging.getLogger(__name__)
+
+
+def _offthread_view(fn):
+    """Run a sync Django view handler off Hypercorn's event-loop thread."""
+    from utils.db import run_offthread
+
+    @wraps(fn)
+    async def _wrapped(request: HttpRequest, *args, **kwargs) -> HttpResponse:
+        return await run_offthread(fn, request, *args, **kwargs)
+
+    return _wrapped
 
 # youtu.be/<id>, youtube.com/watch?v=<id>, /embed/<id>, /shorts/<id>
 _YOUTUBE_RE = re.compile(
@@ -71,10 +84,7 @@ def embed_url(url: str) -> str | None:
 
 
 def _client_ip(request: HttpRequest) -> str:
-    xff = (request.META.get("HTTP_X_FORWARDED_FOR") or "").strip()
-    if xff:
-        return xff.split(",")[0].strip()[:64] or "unknown"
-    return (request.META.get("REMOTE_ADDR") or "unknown")[:64]
+    return (abuse_client_ip(request) or "unknown")[:64]
 
 
 def _rate_limited(bucket: str, key: str, *, limit: int, window_seconds: int) -> bool:
@@ -186,6 +196,7 @@ def _quiz_payload(hub: TrainingHub) -> dict:
 
 
 @require_http_methods(["GET"])
+@_offthread_view
 def public_training_hub(request: HttpRequest, code: str) -> JsonResponse:
     """Everything the public Brand Training Hub needs, in one offline-cacheable call."""
     from ambassadors import product_qa
@@ -221,6 +232,7 @@ def public_training_hub(request: HttpRequest, code: str) -> JsonResponse:
 
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_training_question(request: HttpRequest, code: str) -> JsonResponse:
     """Pre-shift AI Brand Coach Q&A grounded strictly in this brand's material."""
     from ambassadors import product_qa
@@ -306,6 +318,7 @@ def public_training_question(request: HttpRequest, code: str) -> JsonResponse:
 
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_training_status(request: HttpRequest, code: str) -> JsonResponse:
     """Look up a BA's certification + uploaded compliance doc statuses (no PII leaked)."""
     ip = _client_ip(request)
@@ -365,6 +378,7 @@ def public_training_status(request: HttpRequest, code: str) -> JsonResponse:
 
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_training_quiz_submit(request: HttpRequest, code: str) -> JsonResponse:
     """Grade readiness check + attestation and issue a versioned BrandCertification."""
     ip = _client_ip(request)
@@ -431,6 +445,7 @@ def public_training_quiz_submit(request: HttpRequest, code: str) -> JsonResponse
 
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_training_credential_upload(request: HttpRequest, code: str) -> JsonResponse:
     """Public multipart credential upload (TABC, food handler, ID) onto AmbassadorDocument."""
     ip = _client_ip(request)
@@ -467,6 +482,7 @@ def public_training_credential_upload(request: HttpRequest, code: str) -> JsonRe
 
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_training_realtime_token(request: HttpRequest, code: str) -> JsonResponse:
     """Mint an ephemeral OpenAI Realtime WebRTC client secret for live spoken
     Brand Pitch Coaching & shopper objection roleplay inside `/training/:code`."""

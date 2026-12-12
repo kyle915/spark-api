@@ -31,12 +31,60 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 
-from asgiref.sync import sync_to_async
 from django.db import connection, connections
 from django.db.utils import InterfaceError, OperationalError
 from django.http import HttpRequest
 from django.utils.decorators import sync_and_async_middleware
-from gqlauth.core.middlewares import USER_OR_ERROR_KEY, UserOrError, get_user_or_error
+from gqlauth.core.constants import JWT_PREFIX
+from gqlauth.core.middlewares import (
+    USER_OR_ERROR_KEY,
+    UserOrError,
+    anon_user,
+    get_user_or_error,
+)
+from gqlauth.core.types_ import GQLAuthError, GQLAuthErrors
+from gqlauth.core.utils import app_settings
+from gqlauth.settings_type import token_finder as default_token_finder
+from utils.db import run_offthread
+
+
+def _has_jwt_token(request: HttpRequest) -> bool:
+    """Return True iff the request carries a token the configured JWT finder accepts.
+
+    Pure in-memory check so non-JWT requests (public endpoints, media redirects,
+    OAuth/Bearer MCP calls, health checks, cron jobs) stay completely on the
+    ASGI event loop without touching any worker thread or DB connection.
+    """
+    finder = getattr(app_settings, "JWT_TOKEN_FINDER", default_token_finder)
+    if finder is default_token_finder:
+        meta = getattr(request, "META", None) or {}
+        auth = meta.get("HTTP_AUTHORIZATION") or ""
+        if not auth:
+            headers = getattr(request, "headers", None)
+            if headers is not None:
+                auth = (
+                    headers.get("authorization")
+                    or headers.get("Authorization")
+                    or ""
+                )
+        return bool(
+            auth
+            and auth.startswith(JWT_PREFIX)
+            and auth[len(JWT_PREFIX) :].strip(" ")
+        )
+    return bool(finder(request))
+
+
+def _attach_missing_token(request: HttpRequest) -> None:
+    if not hasattr(request, USER_OR_ERROR_KEY):
+        setattr(
+            request,
+            USER_OR_ERROR_KEY,
+            UserOrError(
+                user=anon_user,
+                error=GQLAuthError(code=GQLAuthErrors.MISSING_TOKEN),
+            ),
+        )
 
 
 def _ensure_usable_connection() -> None:
@@ -119,19 +167,24 @@ def django_jwt_middleware(get_response: Callable):
             setattr(request, USER_OR_ERROR_KEY, user_or_error)
 
     if asyncio.iscoroutinefunction(get_response):
-        async_logic = sync_to_async(logic)
-        async_release = sync_to_async(_release_ephemeral_connections)
 
         async def middleware(request: HttpRequest):
+            if not _has_jwt_token(request):
+                _attach_missing_token(request)
+                return await get_response(request)
+
+            await run_offthread(logic, request)
             try:
-                await async_logic(request)
                 return await get_response(request)
             finally:
-                await async_release()
+                await run_offthread(_release_ephemeral_connections)
 
     else:
 
         def middleware(request: HttpRequest):  # type: ignore[misc]
+            if not _has_jwt_token(request):
+                _attach_missing_token(request)
+                return get_response(request)
             try:
                 logic(request)
                 return get_response(request)

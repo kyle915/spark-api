@@ -31,18 +31,21 @@ the message — is final.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from datetime import timedelta
 import json
 import logging
+import operator
 import re
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import timedelta
+from functools import reduce
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
 from django.db import IntegrityError
-from django.db.models import F
+from django.db.models import F, Q
 from django.utils import timezone
 
 # Shared with the reminder emails and the no-show nudge so every BA message
@@ -292,7 +295,245 @@ def _clock(dt, zone: ZoneInfo) -> str:
     return f"{hour} {suffix}" if local.minute == 0 else f"{hour}:{local.minute:02d} {suffix}"
 
 
-def message_for(*, kind: str, ambassador, event, url: str) -> str:
+def _clock_state_from_fact(fact: dict | None) -> dict:
+    """Convert one ``clock_facts`` entry to the ``clock_state`` dict shape."""
+    if not fact:
+        return {"state": "not_started", "clockInAt": None, "clockOutAt": None}
+    latest_kind = fact.get("latest_kind") or ""
+    if latest_kind == "clock_in":
+        state = "clocked_in"
+    elif latest_kind == "clock_out":
+        state = "clocked_out"
+    else:
+        state = "not_started"
+    first_in = fact.get("first_in")
+    last_out = fact.get("last_out")
+    return {
+        "state": state,
+        "clockInAt": first_in.isoformat() if first_in is not None else None,
+        "clockOutAt": last_out.isoformat() if last_out is not None else None,
+    }
+
+
+def _filed_recap_pairs(
+    event_ids: set[int], ambassador_ids: set[int]
+) -> set[tuple[int, int]]:
+    """Batch-preload ``(ambassador_id, event_id)`` pairs with a filed recap (2 queries)."""
+    if not event_ids or not ambassador_ids:
+        return set()
+    from recaps.filed import custom_filed_q, legacy_filed_q
+    from recaps.models import CustomRecap, Recap
+
+    filed: set[tuple[int, int]] = set(
+        CustomRecap.objects.filter(
+            event_id__in=event_ids,
+            ambassador_id__in=ambassador_ids,
+        )
+        .filter(custom_filed_q())
+        .values_list("ambassador_id", "event_id")
+    )
+    filed |= set(
+        Recap.objects.filter(
+            event_id__in=event_ids,
+            ambassador_id__in=ambassador_ids,
+        )
+        .filter(legacy_filed_q())
+        .values_list("ambassador_id", "event_id")
+    )
+    return filed
+
+
+def _dismissed_recap_sets(
+    event_ids: set[int], events_by_id: dict[int, object]
+) -> tuple[set[int], set[tuple[int, int]]]:
+    """Batch-preload dismissed event IDs + ``(ambassador_id, event_id)`` pairs (1 query)."""
+    from recaps.dismissals import active_dismissals
+
+    dismissed_events: set[int] = {
+        eid
+        for eid, ev in events_by_id.items()
+        if getattr(getattr(ev, "tenant", None), "checkin_timesheet_only", False)
+    }
+    dismissed_pairs: set[tuple[int, int]] = set()
+    if not event_ids:
+        return dismissed_events, dismissed_pairs
+    for d_event_id, d_amb_id in (
+        active_dismissals()
+        .filter(event_id__in=event_ids)
+        .values_list("event_id", "ambassador_id")
+    ):
+        if d_amb_id is None:
+            dismissed_events.add(d_event_id)
+        else:
+            dismissed_pairs.add((d_amb_id, d_event_id))
+    return dismissed_events, dismissed_pairs
+
+
+def _preload_training_urls_for_pre_shift(
+    candidates: list[tuple[str, object, object]], *, now=None
+) -> dict[tuple[int, int], str]:
+    """Batch-preload ``(tenant_id, ambassador_id) -> training_url`` for pre-shift SMS.
+
+    Returns ``""`` when no brand quiz check link is needed (no hub, no active quiz,
+    or BA is already validly certified) and the public training URL otherwise.
+    Runs in at most 3 queries regardless of candidate count.
+    """
+    from ambassadors.checkin_web import is_unbranded_photos_only_checkin
+    from ambassadors.models import ShiftSms
+
+    targets: list[tuple[int, object]] = []
+    seen_keys: set[tuple[int, int]] = set()
+    for kind, ambassador, event in candidates:
+        if kind != ShiftSms.KIND_PRE_SHIFT:
+            continue
+        tenant = getattr(event, "tenant", None)
+        tenant_id = getattr(event, "tenant_id", None)
+        amb_id = getattr(ambassador, "id", None)
+        if not tenant_id or not amb_id or is_unbranded_photos_only_checkin(tenant):
+            continue
+        key = (int(tenant_id), int(amb_id))
+        if key not in seen_keys:
+            seen_keys.add(key)
+            targets.append((int(tenant_id), ambassador))
+
+    result: dict[tuple[int, int], str] = {key: "" for key in seen_keys}
+    if not targets:
+        return result
+
+    try:
+        from academy.models import (
+            BrandCertification,
+            TrainingHub,
+            TrainingQuizQuestion,
+        )
+        from academy.readiness import (
+            _cert_is_valid_for_hub,
+            normalize_email,
+            normalize_phone_digits,
+            public_training_url_for_code,
+        )
+
+        ref_now = now or timezone.now()
+        tenant_ids = {tid for tid, _ in targets}
+        hub_by_tenant: dict[int, TrainingHub] = {}
+        for hub in TrainingHub.objects.filter(
+            tenant_id__in=tenant_ids, is_active=True
+        ).order_by("tenant_id", "id"):
+            hub_by_tenant.setdefault(int(hub.tenant_id), hub)
+        if not hub_by_tenant:
+            return result
+
+        quiz_hub_ids = set(
+            TrainingQuizQuestion.objects.filter(
+                hub_id__in=[h.id for h in hub_by_tenant.values()],
+                is_active=True,
+            ).values_list("hub_id", flat=True)
+        )
+        quiz_tenants = {
+            tid: hub for tid, hub in hub_by_tenant.items() if hub.id in quiz_hub_ids
+        }
+        if not quiz_tenants:
+            return result
+
+        scoped_targets = [
+            (tid, amb) for tid, amb in targets if tid in quiz_tenants
+        ]
+        amb_ids: set[int] = set()
+        emails: set[str] = set()
+        phones: set[str] = set()
+        target_identities: list[tuple[int, int, str, str]] = []
+        for tid, amb in scoped_targets:
+            aid = int(amb.id)
+            clean_email = normalize_email(
+                getattr(getattr(amb, "user", None), "email", "")
+            )
+            digits = normalize_phone_digits(getattr(amb, "phone", ""))
+            amb_ids.add(aid)
+            if clean_email:
+                emails.add(clean_email)
+            if digits:
+                phones.add(digits)
+            target_identities.append((tid, aid, clean_email, digits))
+
+        identity_parts: list[Q] = []
+        if amb_ids:
+            identity_parts.append(Q(ambassador_id__in=amb_ids))
+        for em in sorted(emails):
+            identity_parts.append(Q(ba_email__iexact=em))
+        if phones:
+            identity_parts.append(Q(ba_phone__in=phones))
+
+        by_amb_id: dict[tuple[int, int], tuple[int, BrandCertification]] = {}
+        by_email: dict[tuple[int, str], tuple[int, BrandCertification]] = {}
+        by_phone: dict[tuple[int, str], tuple[int, BrandCertification]] = {}
+        if identity_parts:
+            identity_q = reduce(operator.or_, identity_parts)
+            certs = (
+                BrandCertification.objects.filter(
+                    tenant_id__in=list(quiz_tenants.keys()),
+                    revoked_at__isnull=True,
+                )
+                .filter(identity_q)
+                .order_by("-quiz_version", "-certified_at", "-id")
+                .only(
+                    "id",
+                    "tenant_id",
+                    "ambassador_id",
+                    "ba_email",
+                    "ba_phone",
+                    "quiz_version",
+                    "certified_at",
+                    "expires_at",
+                    "revoked_at",
+                )
+            )
+            for rank, cert in enumerate(certs):
+                ctid = int(cert.tenant_id)
+                if cert.ambassador_id:
+                    by_amb_id.setdefault((ctid, int(cert.ambassador_id)), (rank, cert))
+                c_email = normalize_email(getattr(cert, "ba_email", ""))
+                if c_email:
+                    by_email.setdefault((ctid, c_email), (rank, cert))
+                c_phone = normalize_phone_digits(getattr(cert, "ba_phone", ""))
+                if c_phone:
+                    by_phone.setdefault((ctid, c_phone), (rank, cert))
+
+        url_by_tenant = {
+            tid: public_training_url_for_code(hub.code)
+            for tid, hub in quiz_tenants.items()
+        }
+        for tid, aid, clean_email, digits in target_identities:
+            matched: list[tuple[int, BrandCertification]] = []
+            hit = by_amb_id.get((tid, aid))
+            if hit is not None:
+                matched.append(hit)
+            if clean_email:
+                hit = by_email.get((tid, clean_email))
+                if hit is not None:
+                    matched.append(hit)
+            if digits:
+                hit = by_phone.get((tid, digits))
+                if hit is not None:
+                    matched.append(hit)
+            best_cert = min(matched, key=lambda item: item[0])[1] if matched else None
+            certified, _needs_recert = _cert_is_valid_for_hub(
+                best_cert, quiz_tenants[tid], ref_now
+            )
+            if not certified and url_by_tenant.get(tid):
+                result[(tid, aid)] = url_by_tenant[tid]
+    except Exception:  # noqa: BLE001 — SMS still goes out without check link
+        logger.debug("shift sms: batched training url preload skipped", exc_info=True)
+    return result
+
+
+def message_for(
+    *,
+    kind: str,
+    ambassador,
+    event,
+    url: str,
+    training_url: str | None = None,
+) -> str:
     from ambassadors.checkin_web import (
         is_unbranded_photos_only_checkin,
         scrub_unbranded_checkin_text,
@@ -317,16 +558,24 @@ def message_for(*, kind: str, ambassador, event, url: str) -> str:
                 f"Clock in, clock out, and add your photos here: {url} {_OPT_OUT}"
             )
         training_bit = ""
-        try:
-            tenant_id = getattr(event, "tenant_id", None)
-            if tenant_id:
-                from academy.readiness import cert_status_for_ba
+        if training_url is not None:
+            if training_url:
+                training_bit = f" Brand check: {training_url}"
+        else:
+            try:
+                tenant_id = getattr(event, "tenant_id", None)
+                if tenant_id:
+                    from academy.readiness import cert_status_for_ba
 
-                st = cert_status_for_ba(tenant_id, ambassador=ambassador)
-                if st.get("hasQuiz") and not st.get("certified") and st.get("trainingUrl"):
-                    training_bit = f" Brand check: {st['trainingUrl']}"
-        except Exception:  # noqa: BLE001 — SMS still goes out without check link
-            training_bit = ""
+                    st = cert_status_for_ba(tenant_id, ambassador=ambassador)
+                    if (
+                        st.get("hasQuiz")
+                        and not st.get("certified")
+                        and st.get("trainingUrl")
+                    ):
+                        training_bit = f" Brand check: {st['trainingUrl']}"
+            except Exception:  # noqa: BLE001 — SMS still goes out without check link
+                training_bit = ""
         return (
             f"Ignite: Hi {first}, your {brand} shift at {venue} {when}. "
             f"Clock in and out and file your recap here: {url}{training_bit} {_OPT_OUT}"
@@ -359,10 +608,10 @@ def events_from():
 
 
 def _pre_shift_candidates(now):
-    from ambassadors.checkin_web import clock_state
+    from ambassadors.attendance_hours import clock_facts
     from ambassadors.models import AmbassadorEvent, ShiftSms
 
-    rosters = (
+    rosters = list(
         AmbassadorEvent.objects.select_related(
             "event", "event__tenant", "event__timezone", "ambassador", "ambassador__user"
         )
@@ -375,11 +624,17 @@ def _pre_shift_candidates(now):
         )
         .order_by("event__start_time")
     )
+    if not rosters:
+        return
+    event_ids = {r.event_id for r in rosters if r.event_id is not None}
+    facts = clock_facts(event_ids)
     floor = events_from()
     for roster in rosters:
         if floor is not None and roster.event.start_time < floor:
             continue
-        state = clock_state(ambassador_id=roster.ambassador_id, event_id=roster.event_id)
+        state = _clock_state_from_fact(
+            facts.get((roster.event_id, roster.ambassador_id))
+        )
         if state.get("state") != "not_started":
             continue  # already there
         yield ShiftSms.KIND_PRE_SHIFT, roster.ambassador, roster.event
@@ -390,7 +645,13 @@ def _min_shift() -> timedelta | None:
     return timedelta(minutes=minutes) if minutes > 0 else None
 
 
-def _is_short_walk_in(state: dict, *, event, ambassador_id) -> bool:
+def _is_short_walk_in(
+    state: dict,
+    *,
+    event,
+    ambassador_id,
+    approved_pairs: set[tuple[int, int]] | None = None,
+) -> bool:
     """A walk-in shift clocked in and out in under SHIFT_SMS_MIN_SHIFT_MINUTES.
 
     Walk-in means the event has no request behind it and this ambassador has
@@ -412,6 +673,8 @@ def _is_short_walk_in(state: dict, *, event, ambassador_id) -> bool:
     ended = parse_datetime(state["clockOutAt"]) if state.get("clockOutAt") else None
     if started is None or ended is None or ended - started >= minimum:
         return False
+    if approved_pairs is not None:
+        return (ambassador_id, event.id) not in approved_pairs
     from ambassadors.models import AmbassadorEvent
 
     booked = AmbassadorEvent.objects.filter(
@@ -423,11 +686,12 @@ def _is_short_walk_in(state: dict, *, event, ambassador_id) -> bool:
 def _recap_candidates(now):
     """(kind, ambassador, event) for everyone who clocked in, has finished,
     and has no recap on file."""
-    from ambassadors.checkin_web import clock_state
-    from ambassadors.models import Ambassador, Attendance, ShiftSms
+    from django.utils.dateparse import parse_datetime
+
+    from ambassadors.attendance_hours import clock_facts
+    from ambassadors.checkin_web import is_unbranded_photos_only_checkin
+    from ambassadors.models import Ambassador, AmbassadorEvent, Attendance, ShiftSms
     from events.models import Event
-    from recaps.dismissals import is_recap_dismissed
-    from recaps.filed import has_filed_recap
 
     pairs = list(
         Attendance.objects.filter(
@@ -443,18 +707,32 @@ def _recap_candidates(now):
     )
     if not pairs:
         return
+    event_ids = {event_id for _, event_id in pairs}
+    ambassador_ids = {ambassador_id for ambassador_id, _ in pairs}
     events = {
         e.id: e
         for e in Event.objects.select_related("tenant", "timezone").filter(
-            id__in={event_id for _, event_id in pairs}
+            id__in=event_ids
         )
     }
     ambassadors = {
         a.id: a
         for a in Ambassador.objects.select_related("user").filter(
-            id__in={ambassador_id for ambassador_id, _ in pairs}
+            id__in=ambassador_ids
         )
     }
+
+    # O(1) batched preloads across all candidate pairs (zero per-shift queries).
+    facts = clock_facts(event_ids)
+    approved_pairs: set[tuple[int, int]] = set(
+        AmbassadorEvent.objects.filter(
+            event_id__in=event_ids,
+            ambassador_id__in=ambassador_ids,
+            is_approved=True,
+        ).values_list("ambassador_id", "event_id")
+    )
+    filed_pairs = _filed_recap_pairs(event_ids, ambassador_ids)
+    dismissed_events, dismissed_pairs = _dismissed_recap_sets(event_ids, events)
 
     floor = events_from()
     for ambassador_id, event_id in pairs:
@@ -462,24 +740,18 @@ def _recap_candidates(now):
         ambassador = ambassadors.get(ambassador_id)
         if event is None or ambassador is None:
             continue
-        from ambassadors.checkin_web import is_unbranded_photos_only_checkin
-
         if is_unbranded_photos_only_checkin(getattr(event, "tenant", None)):
             continue
-        state = clock_state(ambassador_id=ambassador_id, event_id=event_id)
+        state = _clock_state_from_fact(facts.get((event_id, ambassador_id)))
         if floor is not None:
             # A walk-up event may carry no start time: its first clock-in is
             # when it began.
-            from django.utils.dateparse import parse_datetime as _parse
-
             began = getattr(event, "start_time", None) or (
-                _parse(state["clockInAt"]) if state.get("clockInAt") else None
+                parse_datetime(state["clockInAt"]) if state.get("clockInAt") else None
             )
             if began is None or began < floor:
                 continue
         if state.get("state") == "clocked_out" and state.get("clockOutAt"):
-            from django.utils.dateparse import parse_datetime
-
             finished = parse_datetime(state["clockOutAt"])
         else:
             # Still on the clock: only "finished" once the event itself ended.
@@ -488,7 +760,12 @@ def _recap_candidates(now):
                 continue
         if finished is None or finished > now - RECAP_GRACE:
             continue
-        if _is_short_walk_in(state, event=event, ambassador_id=ambassador_id):
+        if _is_short_walk_in(
+            state,
+            event=event,
+            ambassador_id=ambassador_id,
+            approved_pairs=approved_pairs,
+        ):
             continue
         age = now - finished
         if age <= RECAP_DUE_MAX_AGE:
@@ -503,10 +780,10 @@ def _recap_candidates(now):
             kind = ShiftSms.KIND_RECAP_MORNING
         else:
             continue
-        if has_filed_recap(ambassador_id=ambassador_id, event_id=event_id):
+        if (ambassador_id, event_id) in filed_pairs:
             continue
         # Staff said no recap is owed for this shift: no text, either kind.
-        if is_recap_dismissed(ambassador_id=ambassador_id, event_id=event_id):
+        if event_id in dismissed_events or (ambassador_id, event_id) in dismissed_pairs:
             continue
         yield kind, ambassador, event
 
@@ -517,6 +794,7 @@ def send_shift_sms(*, now=None, dry_run: bool = False, send=None, opted_out=None
     only — the log is read by people)."""
     from ambassadors.draft_reminders import standing_checkin_url
     from ambassadors.models import ShiftSms
+    from digest.cron_views import cron_advisory_lock
 
     now = now or timezone.now()
     send = send or send_quo_sms
@@ -539,117 +817,192 @@ def send_shift_sms(*, now=None, dry_run: bool = False, send=None, opted_out=None
     if not dry_run and not live:
         return {**counts, "enabled": False, "preview": preview}
 
-    candidates = [*_pre_shift_candidates(now), *_recap_candidates(now)]
-    for kind, ambassador, event in candidates:
-        existing = ShiftSms.objects.filter(
-            kind=kind, ambassador_id=ambassador.id, event_id=event.id
-        ).first()
-        # Only a send that failed for a temporary reason, with attempts left,
-        # is picked up again. Sent, pending and finally-failed rows are done.
-        retry_row = (
-            existing
-            if existing is not None
-            and existing.status == ShiftSms.STATUS_RETRY
-            and existing.attempts < MAX_SEND_ATTEMPTS
-            else None
-        )
-        if existing is not None and retry_row is None:
-            counts["already_sent"] += 1
-            continue
-        if getattr(ambassador, "sms_opt_out", False):
-            counts["skipped_opt_out"] += 1
-            continue
-        to = normalize_us_phone(getattr(ambassador, "phone", None))
-        if not to:
-            counts["skipped_no_phone"] += 1
-            continue
-        url = standing_checkin_url(event)
-        if not url:
-            counts["skipped_no_link"] += 1
-            continue
-        body = message_for(kind=kind, ambassador=ambassador, event=event, url=url)
+    lock_ctx = (
+        nullcontext(True)
+        if dry_run
+        else cron_advisory_lock("shift_sms_dispatch")
+    )
+    with lock_ctx as acquired:
+        if not acquired:
+            return {
+                **counts,
+                "enabled": live,
+                "preview": preview,
+                "locked": True,
+                "skipped_reason": "locked",
+            }
 
-        if dry_run:
-            counts["would_send"] += 1
-            preview.append(f"{kind} → {_first_name(ambassador)} (…{to[-4:]}): {body}")
-            continue
+        candidates = [*_pre_shift_candidates(now), *_recap_candidates(now)]
 
-        try:
-            stopped = opted_out(to)
-        except Exception:  # noqa: BLE001 — hold the text, try next run
-            logger.warning("shift sms: could not read Quo replies for event=%s", event.id, exc_info=True)
-            counts["held_opt_out_unknown"] += 1
-            continue
-        if stopped:
-            _record_opt_out(ambassador)
-            counts["skipped_opt_out"] += 1
-            continue
+        # Batch-preload existing ShiftSms rows + pre-shift BA training URLs.
+        existing_by_key: dict[tuple[str, int, int], ShiftSms] = {}
+        if candidates:
+            cand_kinds = {kind for kind, _, _ in candidates}
+            cand_amb_ids = {amb.id for _, amb, _ in candidates}
+            cand_event_ids = {ev.id for _, _, ev in candidates}
+            for row in ShiftSms.objects.filter(
+                kind__in=cand_kinds,
+                ambassador_id__in=cand_amb_ids,
+                event_id__in=cand_event_ids,
+            ).order_by("id"):
+                existing_by_key.setdefault(
+                    (row.kind, row.ambassador_id, row.event_id), row
+                )
 
-        if retry_row is not None:
-            # Claim the retry atomically: the row goes back to pending with
-            # one more attempt counted, and only if no other run got there
-            # first — so an overlapping run cannot send it a second time.
-            claimed = ShiftSms.objects.filter(
-                id=retry_row.id,
-                status=ShiftSms.STATUS_RETRY,
-                attempts=retry_row.attempts,
-            ).update(
-                status=ShiftSms.STATUS_PENDING,
-                attempts=F("attempts") + 1,
-                to_number=to,
-                body=body,
+        training_urls = _preload_training_urls_for_pre_shift(candidates, now=now)
+        # Per-run memoization of Quo opt-out lookups keyed by normalized E.164 phone.
+        opt_out_cache: dict[str, bool] = {}
+        opt_out_failed_phones: set[str] = set()
+        recorded_opt_out_ids: set[int] = set()
+
+        for kind, ambassador, event in candidates:
+            key = (kind, ambassador.id, event.id)
+            existing = existing_by_key.get(key)
+            # Only a send that failed for a temporary reason, with attempts left,
+            # is picked up again. Sent, pending and finally-failed rows are done.
+            retry_row = (
+                existing
+                if existing is not None
+                and existing.status == ShiftSms.STATUS_RETRY
+                and existing.attempts < MAX_SEND_ATTEMPTS
+                else None
             )
-            if not claimed:
+            if existing is not None and retry_row is None:
                 counts["already_sent"] += 1
                 continue
-            row = retry_row
-            attempts = retry_row.attempts + 1
-        else:
-            try:
-                row = ShiftSms.objects.create(
-                    kind=kind,
-                    ambassador=ambassador,
-                    event=event,
-                    tenant_id=event.tenant_id,
+            if (
+                getattr(ambassador, "sms_opt_out", False)
+                or ambassador.id in recorded_opt_out_ids
+            ):
+                counts["skipped_opt_out"] += 1
+                continue
+            to = normalize_us_phone(getattr(ambassador, "phone", None))
+            if not to:
+                counts["skipped_no_phone"] += 1
+                continue
+            url = standing_checkin_url(event)
+            if not url:
+                counts["skipped_no_link"] += 1
+                continue
+            preloaded_training_url = (
+                training_urls.get((int(event.tenant_id), int(ambassador.id)), "")
+                if kind == ShiftSms.KIND_PRE_SHIFT and getattr(event, "tenant_id", None)
+                else ""
+            )
+            body = message_for(
+                kind=kind,
+                ambassador=ambassador,
+                event=event,
+                url=url,
+                training_url=preloaded_training_url,
+            )
+
+            if dry_run:
+                counts["would_send"] += 1
+                preview.append(
+                    f"{kind} → {_first_name(ambassador)} (…{to[-4:]}): {body}"
+                )
+                continue
+
+            if to in opt_out_failed_phones:
+                counts["held_opt_out_unknown"] += 1
+                continue
+            if to in opt_out_cache:
+                stopped = opt_out_cache[to]
+            else:
+                try:
+                    stopped = bool(opted_out(to))
+                except Exception:  # noqa: BLE001 — hold the text, try next run
+                    logger.warning(
+                        "shift sms: could not read Quo replies for event=%s",
+                        event.id,
+                        exc_info=True,
+                    )
+                    opt_out_failed_phones.add(to)
+                    counts["held_opt_out_unknown"] += 1
+                    continue
+                opt_out_cache[to] = stopped
+            if stopped:
+                if ambassador.id not in recorded_opt_out_ids:
+                    _record_opt_out(ambassador)
+                    recorded_opt_out_ids.add(ambassador.id)
+                counts["skipped_opt_out"] += 1
+                continue
+
+            if retry_row is not None:
+                # Claim the retry atomically: the row goes back to pending with
+                # one more attempt counted, and only if no other run got there
+                # first — so an overlapping run cannot send it a second time.
+                claimed = ShiftSms.objects.filter(
+                    id=retry_row.id,
+                    status=ShiftSms.STATUS_RETRY,
+                    attempts=retry_row.attempts,
+                ).update(
+                    status=ShiftSms.STATUS_PENDING,
+                    attempts=F("attempts") + 1,
                     to_number=to,
                     body=body,
                 )
-            except IntegrityError:
-                counts["already_sent"] += 1  # another run reserved it first
-                continue
-            attempts = 1
-        try:
-            provider_id = send(to=to, body=body)
-        except Exception as exc:  # noqa: BLE001 — one number must not stop the run
-            if is_opt_out_error(exc):
-                _record_opt_out(ambassador)
-            will_retry = (
-                is_transient_send_error(exc) and attempts < MAX_SEND_ATTEMPTS
-            )
-            logger.warning(
-                "shift sms failed kind=%s event=%s attempt=%s will_retry=%s",
-                kind,
-                event.id,
-                attempts,
-                will_retry,
-                exc_info=True,
-            )
-            ShiftSms.objects.filter(id=row.id).update(
-                status=(
+                if not claimed:
+                    counts["already_sent"] += 1
+                    continue
+                row = retry_row
+                attempts = retry_row.attempts + 1
+                row.status = ShiftSms.STATUS_PENDING
+                row.attempts = attempts
+            else:
+                try:
+                    row = ShiftSms.objects.create(
+                        kind=kind,
+                        ambassador=ambassador,
+                        event=event,
+                        tenant_id=event.tenant_id,
+                        to_number=to,
+                        body=body,
+                    )
+                except IntegrityError:
+                    counts["already_sent"] += 1  # another run reserved it first
+                    continue
+                attempts = 1
+            existing_by_key[key] = row
+            try:
+                provider_id = send(to=to, body=body)
+            except Exception as exc:  # noqa: BLE001 — one number must not stop the run
+                if is_opt_out_error(exc):
+                    opt_out_cache[to] = True
+                    if ambassador.id not in recorded_opt_out_ids:
+                        _record_opt_out(ambassador)
+                        recorded_opt_out_ids.add(ambassador.id)
+                will_retry = (
+                    is_transient_send_error(exc) and attempts < MAX_SEND_ATTEMPTS
+                )
+                logger.warning(
+                    "shift sms failed kind=%s event=%s attempt=%s will_retry=%s",
+                    kind,
+                    event.id,
+                    attempts,
+                    will_retry,
+                    exc_info=True,
+                )
+                new_status = (
                     ShiftSms.STATUS_RETRY if will_retry else ShiftSms.STATUS_FAILED
-                ),
-                error=str(exc)[:500],
+                )
+                ShiftSms.objects.filter(id=row.id).update(
+                    status=new_status,
+                    error=str(exc)[:500],
+                )
+                row.status = new_status
+                counts["failed"] += 1
+                if will_retry:
+                    counts["will_retry"] += 1
+                continue
+            ShiftSms.objects.filter(id=row.id).update(
+                status=ShiftSms.STATUS_SENT,
+                provider_id=provider_id or "",
+                error="",
+                sent_at=timezone.now(),
             )
-            counts["failed"] += 1
-            if will_retry:
-                counts["will_retry"] += 1
-            continue
-        ShiftSms.objects.filter(id=row.id).update(
-            status=ShiftSms.STATUS_SENT,
-            provider_id=provider_id or "",
-            error="",
-            sent_at=timezone.now(),
-        )
-        counts["sent"] += 1
+            row.status = ShiftSms.STATUS_SENT
+            counts["sent"] += 1
 
     return {**counts, "enabled": live, "preview": preview}

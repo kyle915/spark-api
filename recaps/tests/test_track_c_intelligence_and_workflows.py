@@ -211,6 +211,7 @@ def test_mcp_and_chat_tools_isolation_and_new_tools():
         "ops_recap_sla_breaches",
         "ops_low_stock_runway_portfolio",
         "ops_overdue_kits_and_compliance_queue",
+        "ops_ba_schedule_conflicts",
     }
     # Admin Ops tools MUST NEVER leak into brand MCP or client-facing openai_tools()
     assert ops_names.isdisjoint(set(mcp_tools.TOOLS.keys()))

@@ -276,9 +276,7 @@ async def public_invoice_view(request: HttpRequest, token: str) -> HttpResponse:
     return await run_offthread(_public_invoice_sync, token)
 
 
-@csrf_exempt
-@require_http_methods(["GET"])
-def public_invoice_pdf_view(request: HttpRequest, token: str) -> HttpResponse:
+def _public_invoice_pdf_sync(request: HttpRequest, token: str) -> HttpResponse:
     """Stream the branded invoice PDF for a valid share token.
 
     Rate-limited per IP and cached for 10 minutes keyed by invoice identity +
@@ -319,12 +317,16 @@ def public_invoice_pdf_view(request: HttpRequest, token: str) -> HttpResponse:
     if pdf_bytes is None:
         try:
             pdf_bytes = generate_invoice_pdf(invoice_id)
-        except InvoicePdfError as exc:
+        except (InvoicePdfError, Exception):
             logger.exception(
                 "invoice_pdf: render failed for invoice_id=%s", invoice_id
             )
             return JsonResponse(
-                {"error": "pdf_failed", "message": str(exc)}, status=500
+                {
+                    "error": "pdf_failed",
+                    "message": "Failed to render invoice PDF. Please try again shortly.",
+                },
+                status=500,
             )
         try:
             if pdf_bytes:
@@ -338,6 +340,15 @@ def public_invoice_pdf_view(request: HttpRequest, token: str) -> HttpResponse:
     )
     response["X-PDF-Cache"] = "HIT" if cache_hit else "MISS"
     return response
+
+
+@csrf_exempt
+@require_http_methods(["GET"])
+async def public_invoice_pdf_view(request: HttpRequest, token: str) -> HttpResponse:
+    """Async off-thread wrapper for branded invoice PDF streaming."""
+    from utils.db import run_offthread
+
+    return await run_offthread(_public_invoice_pdf_sync, request, token)
 
 
 __all__ = ["public_invoice_view", "public_invoice_pdf_view"]

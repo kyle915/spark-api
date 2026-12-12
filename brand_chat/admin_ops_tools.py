@@ -13,14 +13,18 @@ Covers:
    estimated sample stock runway or below low-stock threshold.
 4. ``ops_overdue_kits_and_compliance_queue`` — overdue demo kits held by BAs +
    pending/expiring/expired compliance credential counts and top items.
+5. ``ops_ba_schedule_conflicts`` — upcoming cross-brand BA double-bookings,
+   <30m tight turnarounds, and >=40h weekly overtime warnings across active brands.
 """
 
 from __future__ import annotations
 
+from collections import defaultdict
 from datetime import datetime, time as dtime, timedelta
+from types import SimpleNamespace
 from urllib.parse import urlparse
 
-from django.db.models import Exists, OuterRef, Q
+from django.db.models import Count, Exists, OuterRef, Q
 from django.utils import timezone
 
 from spark_mcp import tools as mcp
@@ -95,7 +99,7 @@ def ops_unstaffed_weekend_shifts(
     has_approved_ba = AmbassadorEvent.objects.filter(
         event_id=OuterRef("pk"), is_approved=True
     )
-    qs = (
+    base_qs = (
         Event.objects.filter(
             active_event_q(""),
             start_time__gte=start_dt,
@@ -105,18 +109,26 @@ def ops_unstaffed_weekend_shifts(
         )
         .annotate(_has_ba=Exists(has_approved_ba))
         .filter(_has_ba=False)
-        .select_related("tenant", "retailer", "state")
-        .order_by("start_time")
     )
     if tenant_only:
-        qs = qs.filter(tenant_id=ctx.tenant_id)
+        base_qs = base_qs.filter(tenant_id=ctx.tenant_id)
 
-    total = qs.count()
-    rows = []
+    # Aggregate true total, by_brand, and brands_affected across the FULL
+    # queryset before slicing sample rows.
     by_brand: dict[str, int] = {}
-    for ev in qs[:30]:
+    total = 0
+    for row in base_qs.values("tenant__name").annotate(cnt=Count("id")):
+        bname = row.get("tenant__name") or "Unknown"
+        cnt = int(row.get("cnt") or 0)
+        by_brand[bname] = by_brand.get(bname, 0) + cnt
+        total += cnt
+
+    rows = []
+    for ev in (
+        base_qs.select_related("tenant", "retailer", "state")
+        .order_by("start_time")[:30]
+    ):
         bname = ev.tenant.name if ev.tenant else "Unknown"
-        by_brand[bname] = by_brand.get(bname, 0) + 1
         rows.append(
             {
                 "brand": bname,
@@ -141,7 +153,7 @@ def ops_unstaffed_weekend_shifts(
             "by_brand": brand_summary[:15],
             "shifts": rows,
         },
-        len(rows),
+        total,
     )
 
 
@@ -149,7 +161,11 @@ def ops_recap_sla_breaches(ctx: mcp.ToolContext, args: dict) -> tuple[dict, int]
     """Cross-brand SLA breaches: pending requests >72h, missing recaps >72h, unapproved recaps >72h."""
     from events.missing_recaps_gate import missing_recaps_disabled_for_tenant
     from events.models import Request
-    from recaps.filed import missing_recap_events_queryset
+    from recaps.filed import (
+        custom_filed_q,
+        legacy_filed_q,
+        missing_recap_events_queryset,
+    )
     from recaps.models import CustomRecap, Recap
     from tenants.models import Tenant
 
@@ -160,21 +176,30 @@ def ops_recap_sla_breaches(ctx: mcp.ToolContext, args: dict) -> tuple[dict, int]
     opt_tid = ctx.tenant_id if tenant_only else None
     active_tenant_ids = Tenant.active().values("id")
 
-    # 1. Pending approval requests older than sla_hours
-    req_qs = Request.objects.filter(
+    # 1. Pending approval requests older than sla_hours (full-queryset counts)
+    req_base_qs = Request.objects.filter(
         deleted_at__isnull=True,
         tenant_id__in=active_tenant_ids,
         status__slug__in=("pending", "queue"),
         created_at__lte=cutoff,
-    ).select_related("tenant", "retailer")
+    )
     if opt_tid is not None:
-        req_qs = req_qs.filter(tenant_id=opt_tid)
-    req_total = req_qs.count()
+        req_base_qs = req_base_qs.filter(tenant_id=opt_tid)
+
     req_by_brand: dict[str, int] = {}
+    req_total = 0
+    for row in req_base_qs.values("tenant__name").annotate(cnt=Count("id")):
+        bname = row.get("tenant__name") or "Unknown"
+        cnt = int(row.get("cnt") or 0)
+        req_by_brand[bname] = req_by_brand.get(bname, 0) + cnt
+        req_total += cnt
+
     req_sample = []
-    for r in req_qs.order_by("created_at")[:25]:
+    for r in (
+        req_base_qs.select_related("tenant", "retailer")
+        .order_by("created_at")[:25]
+    ):
         bname = r.tenant.name if r.tenant else "Unknown"
-        req_by_brand[bname] = req_by_brand.get(bname, 0) + 1
         req_sample.append(
             {
                 "brand": bname,
@@ -184,19 +209,34 @@ def ops_recap_sla_breaches(ctx: mcp.ToolContext, args: dict) -> tuple[dict, int]
             }
         )
 
-    # 2. Completed shifts missing a filed recap > sla_hours
-    missing_qs = (
-        missing_recap_events_queryset(lookback_days=30, tenant_id=opt_tid)
-        .filter(end_time__lte=cutoff, tenant_id__in=active_tenant_ids)
-        .select_related("tenant", "retailer")
-    )
-    missing_rows = []
+    # 2. Completed shifts missing a filed recap > sla_hours (full-queryset counts)
+    missing_base_qs = missing_recap_events_queryset(
+        lookback_days=30, tenant_id=opt_tid
+    ).filter(end_time__lte=cutoff, tenant_id__in=active_tenant_ids)
+
     missing_by_brand: dict[str, int] = {}
-    for ev in missing_qs.order_by("end_time")[:40]:
+    missing_total = 0
+    # Keep "id" in values_list so missing_recap_events_queryset's Max()
+    # annotation stays grouped per Event rather than collapsing per tenant.
+    for _ev_id, bname, slug, req_slug in missing_base_qs.values_list(
+        "id", "tenant__name", "tenant__slug", "tenant__request_url_name"
+    ):
+        if (slug or req_slug) and missing_recaps_disabled_for_tenant(
+            SimpleNamespace(slug=slug, request_url_name=req_slug)
+        ):
+            continue
+        label = bname or "Unknown"
+        missing_by_brand[label] = missing_by_brand.get(label, 0) + 1
+        missing_total += 1
+
+    missing_rows = []
+    for ev in (
+        missing_base_qs.select_related("tenant", "retailer")
+        .order_by("end_time")[:40]
+    ):
         if ev.tenant and missing_recaps_disabled_for_tenant(ev.tenant):
             continue
         bname = ev.tenant.name if ev.tenant else "Unknown"
-        missing_by_brand[bname] = missing_by_brand.get(bname, 0) + 1
         if len(missing_rows) < 20:
             missing_rows.append(
                 {
@@ -207,14 +247,16 @@ def ops_recap_sla_breaches(ctx: mcp.ToolContext, args: dict) -> tuple[dict, int]
                 }
             )
 
-    # 3. Unapproved recaps waiting review > sla_hours
+    # 3. Unapproved filed recaps waiting review > sla_hours (exclude empty stubs)
     custom_unapp = CustomRecap.objects.filter(
+        custom_filed_q(),
         approved=False,
         archived_at__isnull=True,
         tenant_id__in=active_tenant_ids,
         created_at__lte=cutoff,
     )
     legacy_unapp = Recap.objects.filter(
+        legacy_filed_q(),
         approved=False,
         archived_at__isnull=True,
         event__tenant_id__in=active_tenant_ids,
@@ -234,7 +276,7 @@ def ops_recap_sla_breaches(ctx: mcp.ToolContext, args: dict) -> tuple[dict, int]
                 for k, v in sorted(req_by_brand.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
             ],
             "pending_requests_sample": req_sample[:10],
-            "missing_recaps_breaching_sla": sum(missing_by_brand.values()),
+            "missing_recaps_breaching_sla": missing_total,
             "missing_recaps_by_brand": [
                 {"brand": k, "count": v}
                 for k, v in sorted(missing_by_brand.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
@@ -242,7 +284,7 @@ def ops_recap_sla_breaches(ctx: mcp.ToolContext, args: dict) -> tuple[dict, int]
             "missing_recaps_sample": missing_rows[:10],
             "unapproved_recaps_breaching_sla": unapproved_overdue,
         },
-        req_total + sum(missing_by_brand.values()) + unapproved_overdue,
+        req_total + missing_total + unapproved_overdue,
     )
 
 
@@ -407,4 +449,273 @@ def ops_overdue_kits_and_compliance_queue(
             "compliance_urgent_items": urgent_docs,
         },
         total,
+    )
+
+
+WEEKLY_OVERTIME_THRESHOLD_HOURS = 40.0
+
+
+def ops_ba_schedule_conflicts(
+    ctx: mcp.ToolContext, args: dict
+) -> tuple[dict, int]:
+    """Cross-brand BA double-bookings, <30m tight turnarounds, and >=40h weekly overtime."""
+    from ambassadors.models import AmbassadorEvent
+    from events.calendar_staffing import (
+        CROSS_BRAND_TIGHT_TURNAROUND_MIN,
+        _classify_shift_conflict,
+        _event_scheduled_hours,
+        _format_hhmm_window,
+        _shift_bounds_utc,
+        _user_display_name,
+    )
+    from events.cancelled import active_event_q, event_is_called_off
+    from events.venue_day import venue_local_date
+    from jobs.models import Job
+    from staffing.conflicts import (
+        ASSUMED_SHIFT_HOURS,
+        MIN_TRAVEL_BUFFER_MINUTES,
+        _norm_address,
+    )
+    from tenants.models import Tenant
+
+    today = mcp._ops_today()
+    raw_days = args.get("days_ahead")
+    try:
+        days_ahead = max(1, min(30, int(raw_days if raw_days is not None else 7)))
+    except (TypeError, ValueError):
+        days_ahead = 7
+    tenant_only = bool(args.get("current_brand_only"))
+
+    start_d = today
+    end_d = today + timedelta(days=days_ahead)
+    # Expand to full Mon–Sun ISO weeks covering [start_d, end_d] for >=40h overtime.
+    week_lo = start_d - timedelta(days=start_d.weekday())
+    week_hi = end_d + timedelta(days=(6 - end_d.weekday()))
+    buf_lo = week_lo - timedelta(days=1)
+    buf_hi = week_hi + timedelta(days=1)
+
+    bookings = list(
+        AmbassadorEvent.objects.select_related(
+            "ambassador",
+            "ambassador__user",
+            "event",
+            "event__tenant",
+            "event__timezone",
+            "event__status",
+            "event__request",
+            "event__request__status",
+            "event__retailer",
+        )
+        .filter(
+            active_event_q("event__"),
+            ~Q(event__status__slug="archived"),
+            ~Q(event__request__status__slug="archived"),
+            is_approved=True,
+            ambassador__isnull=False,
+            event__isnull=False,
+            event__co_activation_host__isnull=True,
+            event__tenant_id__in=Tenant.active().values("id"),
+        )
+        .filter(
+            Q(event__start_time__date__range=(buf_lo, buf_hi))
+            | Q(
+                event__start_time__isnull=True,
+                event__date__date__range=(buf_lo, buf_hi),
+            )
+        )
+        .order_by("event__start_time", "event__date", "id")
+    )
+
+    event_ids = sorted({int(ae.event_id) for ae in bookings if ae.event_id})
+    job_hours_by_event: dict[int, float] = {}
+    if event_ids:
+        for ev_id, tot_hrs in (
+            Job.objects.filter(event_id__in=event_ids, deleted_at__isnull=True)
+            .order_by("created_at", "id")
+            .values_list("event_id", "total_hours")
+        ):
+            if ev_id is not None and tot_hrs is not None and float(tot_hrs) > 0:
+                job_hours_by_event[int(ev_id)] = float(tot_hrs)
+
+    shifts_by_amb: dict[int, list[tuple[object, object]]] = defaultdict(list)
+    amb_meta: dict[int, tuple[str, str]] = {}
+    seen_amb_ev: set[tuple[int, int]] = set()
+
+    for ae in bookings:
+        ev = getattr(ae, "event", None)
+        amb = getattr(ae, "ambassador", None)
+        if ev is None or amb is None or not getattr(ev, "id", None):
+            continue
+        if event_is_called_off(ev):
+            continue
+        apk = int(amb.id)
+        epk = int(ev.id)
+        if (apk, epk) in seen_amb_ev:
+            continue
+        ev_day = venue_local_date(ev)
+        if ev_day is None or not (week_lo <= ev_day <= week_hi):
+            continue
+        seen_amb_ev.add((apk, epk))
+        if apk not in amb_meta:
+            amb_meta[apk] = (
+                str(amb.uuid),
+                _user_display_name(getattr(amb, "user", None)) or "Ambassador",
+            )
+        shifts_by_amb[apk].append((ev_day, ev))
+
+    double_bookings: list[dict] = []
+    tight_turnarounds: list[dict] = []
+    overtime_warnings: list[dict] = []
+    affected_amb_ids: set[int] = set()
+    tight_min = min(CROSS_BRAND_TIGHT_TURNAROUND_MIN, MIN_TRAVEL_BUFFER_MINUTES)
+
+    def _ev_addr(ev) -> str:
+        addr = _norm_address(getattr(ev, "address", None))
+        if not addr and getattr(ev, "request_id", None):
+            addr = _norm_address(
+                getattr(getattr(ev, "request", None), "address", None)
+            )
+        return addr
+
+    def _ev_brand(ev) -> str:
+        return (
+            getattr(getattr(ev, "tenant", None), "name", None) or "Unknown"
+        ).strip()
+
+    def _ev_label(ev) -> str:
+        return (
+            getattr(ev, "name", None)
+            or getattr(getattr(ev, "retailer", None), "name", None)
+            or "Shift"
+        ).strip()
+
+    for apk, day_events in shifts_by_amb.items():
+        amb_uuid, ba_name = amb_meta[apk]
+
+        # 1. Pairwise overlap & <30m tight-turnaround scan inside [start_d, end_d].
+        timed: list[tuple[object, object, datetime, datetime]] = []
+        for ev_day, ev in day_events:
+            s_utc, e_utc = _shift_bounds_utc(ev)
+            if s_utc is None or e_utc is None:
+                continue
+            if e_utc == s_utc:
+                hrs = _event_scheduled_hours(ev, job_hours_by_event) or float(
+                    ASSUMED_SHIFT_HOURS
+                )
+                e_utc = s_utc + timedelta(hours=hrs)
+            timed.append((ev_day, ev, s_utc, e_utc))
+        timed.sort(key=lambda item: (item[2], item[3], int(item[1].id)))
+
+        for i in range(len(timed)):
+            day_a, ev_a, a_start, a_end = timed[i]
+            for j in range(i + 1, len(timed)):
+                day_b, ev_b, b_start, b_end = timed[j]
+                if (b_start - a_end).total_seconds() >= tight_min * 60:
+                    break
+                # Only report conflicts touching the requested [start_d, end_d] window.
+                if not (
+                    (start_d <= day_a <= end_d) or (start_d <= day_b <= end_d)
+                ):
+                    continue
+                if tenant_only and (
+                    ev_a.tenant_id != ctx.tenant_id
+                    and ev_b.tenant_id != ctx.tenant_id
+                ):
+                    continue
+                kind_gap = _classify_shift_conflict(a_start, a_end, b_start, b_end)
+                if kind_gap is None:
+                    continue
+                kind, gap_min = kind_gap
+                cross_brand = ev_a.tenant_id != ev_b.tenant_id
+                if kind == "tight" and not cross_brand:
+                    addr_a, addr_b = _ev_addr(ev_a), _ev_addr(ev_b)
+                    if addr_a and addr_b and addr_a == addr_b:
+                        continue
+                entry = {
+                    "ambassador_uuid": amb_uuid,
+                    "ambassador_name": ba_name,
+                    "date": min(day_a, day_b).isoformat(),
+                    "cross_brand": cross_brand,
+                    "brand_a": _ev_brand(ev_a),
+                    "event_a_uuid": str(ev_a.uuid),
+                    "event_a_name": _ev_label(ev_a),
+                    "window_a": _format_hhmm_window(ev_a),
+                    "brand_b": _ev_brand(ev_b),
+                    "event_b_uuid": str(ev_b.uuid),
+                    "event_b_name": _ev_label(ev_b),
+                    "window_b": _format_hhmm_window(ev_b),
+                }
+                affected_amb_ids.add(apk)
+                if kind == "overlap":
+                    double_bookings.append(entry)
+                else:
+                    entry["gap_minutes"] = gap_min
+                    tight_turnarounds.append(entry)
+
+        # 2. Weekly >=40h overtime scan across all active brands (Mon–Sun weeks).
+        by_week: dict[object, list[tuple[object, float]]] = defaultdict(list)
+        for ev_day, ev in day_events:
+            wk_mon = ev_day - timedelta(days=ev_day.weekday())
+            hrs = _event_scheduled_hours(ev, job_hours_by_event)
+            if hrs <= 0:
+                hrs = float(ASSUMED_SHIFT_HOURS)
+            by_week[wk_mon].append((ev, hrs))
+
+        for wk_mon, wk_items in by_week.items():
+            wk_sun = wk_mon + timedelta(days=6)
+            if wk_sun < start_d or wk_mon > end_d:
+                continue
+            wk_hours = round(sum(h for _, h in wk_items), 2)
+            if wk_hours < WEEKLY_OVERTIME_THRESHOLD_HOURS:
+                continue
+            if tenant_only and not any(
+                ev.tenant_id == ctx.tenant_id for ev, _ in wk_items
+            ):
+                continue
+            brands = sorted({_ev_brand(ev) for ev, _ in wk_items})
+            affected_amb_ids.add(apk)
+            overtime_warnings.append(
+                {
+                    "ambassador_uuid": amb_uuid,
+                    "ambassador_name": ba_name,
+                    "week_start": wk_mon.isoformat(),
+                    "week_end": wk_sun.isoformat(),
+                    "total_hours": wk_hours,
+                    "overtime_hours": round(
+                        wk_hours - WEEKLY_OVERTIME_THRESHOLD_HOURS, 2
+                    ),
+                    "shift_count": len(wk_items),
+                    "brands": brands,
+                    "cross_brand": len(brands) > 1,
+                }
+            )
+
+    double_bookings.sort(key=lambda r: (r["date"], r["ambassador_name"]))
+    tight_turnarounds.sort(
+        key=lambda r: (r["gap_minutes"], r["date"], r["ambassador_name"])
+    )
+    overtime_warnings.sort(
+        key=lambda r: (-r["total_hours"], r["week_start"], r["ambassador_name"])
+    )
+
+    total_issues = (
+        len(double_bookings) + len(tight_turnarounds) + len(overtime_warnings)
+    )
+    return (
+        {
+            "window": f"next {days_ahead} days",
+            "start_date": start_d.isoformat(),
+            "end_date": end_d.isoformat(),
+            "tight_turnaround_threshold_minutes": tight_min,
+            "overtime_threshold_hours": WEEKLY_OVERTIME_THRESHOLD_HOURS,
+            "total_conflicts": len(double_bookings) + len(tight_turnarounds),
+            "double_bookings_count": len(double_bookings),
+            "tight_turnarounds_count": len(tight_turnarounds),
+            "overtime_warnings_count": len(overtime_warnings),
+            "ambassadors_affected": len(affected_amb_ids),
+            "double_bookings": double_bookings[:25],
+            "tight_turnarounds": tight_turnarounds[:25],
+            "overtime_warnings": overtime_warnings[:25],
+        },
+        total_issues,
     )

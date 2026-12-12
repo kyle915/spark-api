@@ -1691,11 +1691,7 @@ class SendWalkupDraftRemindersView(View):
     dry_run ("1"/"true"/"yes").
     """
 
-    def post(self, request: HttpRequest) -> HttpResponse:
-        deny = _check_secret(request)
-        if deny is not None:
-            return deny
-
+    def _run_sync(self, request: HttpRequest) -> HttpResponse:
         def _int(name: str, default: int) -> int | None:
             raw = request.GET.get(name) or request.POST.get(name)
             if raw is None or raw == "":
@@ -1727,14 +1723,17 @@ class SendWalkupDraftRemindersView(View):
         if dry_run:
             cmd_args.append("--dry-run")
         out = io.StringIO()
-        try:
-            call_command("send_walkup_draft_reminders", *cmd_args, stdout=out)
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("Walk-up draft reminders cron failed")
-            return JsonResponse(
-                {"ok": False, "error": "command-failed", "detail": str(exc), "log": out.getvalue()},
-                status=500,
-            )
+        with cron_advisory_lock("walkup-draft-reminders") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                call_command("send_walkup_draft_reminders", *cmd_args, stdout=out)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Walk-up draft reminders cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": "command-failed", "detail": str(exc), "log": out.getvalue()},
+                    status=500,
+                )
         return JsonResponse(
             {
                 "ok": True,
@@ -1745,7 +1744,15 @@ class SendWalkupDraftRemindersView(View):
             }
         )
 
-    def get(self, request: HttpRequest) -> HttpResponse:
+    async def post(self, request: HttpRequest) -> HttpResponse:
+        from utils.db import run_offthread
+
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+        return await run_offthread(self._run_sync, request)
+
+    async def get(self, request: HttpRequest) -> HttpResponse:
         deny = _check_secret(request)
         if deny is not None:
             return deny
@@ -3739,8 +3746,10 @@ class ReadRecapReceiptsView(View):
                 {"ok": True, "report": report, "reconciled": reconciled_summary, "flags": flag_report}
             )
 
-    def post(self, request: HttpRequest) -> HttpResponse:
-        return self._run(request)
+    async def post(self, request: HttpRequest) -> HttpResponse:
+        from utils.db import run_offthread
+
+        return await run_offthread(self._run, request)
 
 
 @method_decorator(csrf_exempt, name="dispatch")
@@ -3777,22 +3786,27 @@ class ReadShelfPhotosView(View):
             read_pending_shelf_photos,
         )
 
-        try:
-            report = read_pending_shelf_photos(
-                tenant_id=_int("tenant_id", None),
-                since_days=max(1, min(_int("since_days", 45) or 45, 365)),
-                limit=_int("limit", DEFAULT_RUN_LIMIT) or DEFAULT_RUN_LIMIT,
-                max_seconds=_int("max_seconds", DEFAULT_RUN_SECONDS) or DEFAULT_RUN_SECONDS,
-            )
-        except Exception as exc:  # noqa: BLE001 — surface to caller
-            logger.exception("Read shelf photos cron failed")
-            return JsonResponse(
-                {"ok": False, "error": "read-failed", "detail": str(exc)}, status=500
-            )
-        return JsonResponse({"ok": True, "report": report})
+        with cron_advisory_lock("read-shelf-photos") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                report = read_pending_shelf_photos(
+                    tenant_id=_int("tenant_id", None),
+                    since_days=max(1, min(_int("since_days", 45) or 45, 365)),
+                    limit=_int("limit", DEFAULT_RUN_LIMIT) or DEFAULT_RUN_LIMIT,
+                    max_seconds=_int("max_seconds", DEFAULT_RUN_SECONDS) or DEFAULT_RUN_SECONDS,
+                )
+            except Exception as exc:  # noqa: BLE001 — surface to caller
+                logger.exception("Read shelf photos cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": "read-failed", "detail": str(exc)}, status=500
+                )
+            return JsonResponse({"ok": True, "report": report})
 
-    def post(self, request: HttpRequest) -> HttpResponse:
-        return self._run(request)
+    async def post(self, request: HttpRequest) -> HttpResponse:
+        from utils.db import run_offthread
+
+        return await run_offthread(self._run, request)
 
 
 @method_decorator(csrf_exempt, name="dispatch")
@@ -3823,26 +3837,31 @@ class BuildRecapDecksView(View):
 
         from recap_decks.builder import finish_pending_builds
 
-        try:
-            report = finish_pending_builds(
-                max_decks=max(1, min(_int("max_decks", 5), 20)),
-                max_seconds=max(10, min(_int("max_seconds", 240), 800)),
-            )
-        except Exception as exc:  # noqa: BLE001 — surface to caller
-            logger.exception("Build recap decks cron failed")
-            return JsonResponse(
-                {"ok": False, "error": "build-failed", "detail": str(exc)}, status=500
-            )
-        return JsonResponse({"ok": True, "report": report})
+        with cron_advisory_lock("build-recap-decks") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                report = finish_pending_builds(
+                    max_decks=max(1, min(_int("max_decks", 5), 20)),
+                    max_seconds=max(10, min(_int("max_seconds", 240), 800)),
+                )
+            except Exception as exc:  # noqa: BLE001 — surface to caller
+                logger.exception("Build recap decks cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": "build-failed", "detail": str(exc)}, status=500
+                )
+            return JsonResponse({"ok": True, "report": report})
 
-    def get(self, request: HttpRequest) -> HttpResponse:
+    async def get(self, request: HttpRequest) -> HttpResponse:
         deny = _check_secret(request)
         if deny is not None:
             return deny
         return JsonResponse({"ok": True, "endpoint": "build-recap-decks"})
 
-    def post(self, request: HttpRequest) -> HttpResponse:
-        return self._run(request)
+    async def post(self, request: HttpRequest) -> HttpResponse:
+        from utils.db import run_offthread
+
+        return await run_offthread(self._run, request)
 
 
 @method_decorator(csrf_exempt, name="dispatch")
@@ -3884,27 +3903,32 @@ class ScoreRecapPhotosView(View):
             score_pending_photos,
         )
 
-        try:
-            report = score_pending_photos(
-                tenant_id=_int("tenant_id", None),
-                since_days=max(1, min(_int("since_days", DEFAULT_SINCE_DAYS) or DEFAULT_SINCE_DAYS, 730)),
-                limit=max(1, min(_int("limit", DEFAULT_RUN_RECAPS) or DEFAULT_RUN_RECAPS, 200)),
-                max_photos=max(
-                    1, min(_int("max_photos", DEFAULT_RUN_PHOTOS) or DEFAULT_RUN_PHOTOS, MAX_RUN_PHOTOS)
-                ),
-                max_seconds=max(
-                    10, min(_int("max_seconds", DEFAULT_RUN_SECONDS) or DEFAULT_RUN_SECONDS, 800)
-                ),
-            )
-        except Exception as exc:  # noqa: BLE001 — surface to caller
-            logger.exception("Score recap photos cron failed")
-            return JsonResponse(
-                {"ok": False, "error": "score-failed", "detail": str(exc)}, status=500
-            )
-        return JsonResponse({"ok": True, "report": report})
+        with cron_advisory_lock("score-recap-photos") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                report = score_pending_photos(
+                    tenant_id=_int("tenant_id", None),
+                    since_days=max(1, min(_int("since_days", DEFAULT_SINCE_DAYS) or DEFAULT_SINCE_DAYS, 730)),
+                    limit=max(1, min(_int("limit", DEFAULT_RUN_RECAPS) or DEFAULT_RUN_RECAPS, 200)),
+                    max_photos=max(
+                        1, min(_int("max_photos", DEFAULT_RUN_PHOTOS) or DEFAULT_RUN_PHOTOS, MAX_RUN_PHOTOS)
+                    ),
+                    max_seconds=max(
+                        10, min(_int("max_seconds", DEFAULT_RUN_SECONDS) or DEFAULT_RUN_SECONDS, 800)
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001 — surface to caller
+                logger.exception("Score recap photos cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": "score-failed", "detail": str(exc)}, status=500
+                )
+            return JsonResponse({"ok": True, "report": report})
 
-    def post(self, request: HttpRequest) -> HttpResponse:
-        return self._run(request)
+    async def post(self, request: HttpRequest) -> HttpResponse:
+        from utils.db import run_offthread
+
+        return await run_offthread(self._run, request)
 
 
 @method_decorator(csrf_exempt, name="dispatch")
@@ -3947,19 +3971,22 @@ class RegenerateRecapPdfsView(View):
             kwargs["apply"] = True
 
         out = io.StringIO()
-        try:
-            call_command("regenerate_recap_pdfs", stdout=out, **kwargs)
-        except Exception as exc:  # noqa: BLE001 — surface to caller
-            logger.exception("Regenerate recap PDFs cron failed")
-            return JsonResponse(
-                {
-                    "ok": False,
-                    "error": "command-failed",
-                    "detail": str(exc),
-                    "log": out.getvalue(),
-                },
-                status=500,
-            )
+        with cron_advisory_lock("regenerate-recap-pdfs") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                call_command("regenerate_recap_pdfs", stdout=out, **kwargs)
+            except Exception as exc:  # noqa: BLE001 — surface to caller
+                logger.exception("Regenerate recap PDFs cron failed")
+                return JsonResponse(
+                    {
+                        "ok": False,
+                        "error": "command-failed",
+                        "detail": str(exc),
+                        "log": out.getvalue(),
+                    },
+                    status=500,
+                )
         log = out.getvalue()
         report = None
         for line in log.splitlines():
@@ -3970,8 +3997,10 @@ class RegenerateRecapPdfsView(View):
                     report = None
         return JsonResponse({"ok": True, "report": report, "log": log})
 
-    def post(self, request: HttpRequest) -> HttpResponse:
-        return self._run(request)
+    async def post(self, request: HttpRequest) -> HttpResponse:
+        from utils.db import run_offthread
+
+        return await run_offthread(self._run, request)
 
 
 @method_decorator(csrf_exempt, name="dispatch")
@@ -12543,28 +12572,36 @@ class SendShiftSmsView(View):
     Params: dry_run ("1"/"true"/"yes") — list who is due, send nothing.
     """
 
-    def post(self, request: HttpRequest) -> HttpResponse:
-        deny = _check_secret(request)
-        if deny is not None:
-            return deny
+    def _run_sync(self, request: HttpRequest) -> HttpResponse:
         dry_run = (
             request.GET.get("dry_run") or request.POST.get("dry_run") or ""
         ).lower() in ("1", "true", "yes", "on")
         out = io.StringIO()
-        try:
-            call_command(
-                "send_shift_sms", *(["--dry-run"] if dry_run else []), stdout=out
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("Shift SMS cron failed")
-            return JsonResponse(
-                {"ok": False, "error": "command-failed", "detail": str(exc),
-                 "log": out.getvalue()},
-                status=500,
-            )
+        with cron_advisory_lock("shift-sms") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                call_command(
+                    "send_shift_sms", *(["--dry-run"] if dry_run else []), stdout=out
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Shift SMS cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": "command-failed", "detail": str(exc),
+                     "log": out.getvalue()},
+                    status=500,
+                )
         return JsonResponse({"ok": True, "dry_run": dry_run, "log": out.getvalue()})
 
-    def get(self, request: HttpRequest) -> HttpResponse:
+    async def post(self, request: HttpRequest) -> HttpResponse:
+        from utils.db import run_offthread
+
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+        return await run_offthread(self._run_sync, request)
+
+    async def get(self, request: HttpRequest) -> HttpResponse:
         deny = _check_secret(request)
         if deny is not None:
             return deny
@@ -12582,28 +12619,36 @@ class SyncSheetStaffingView(View):
     Params: dry_run ("1"/"true"/"yes") — read and match, store nothing.
     """
 
-    def post(self, request: HttpRequest) -> HttpResponse:
-        deny = _check_secret(request)
-        if deny is not None:
-            return deny
+    def _run_sync(self, request: HttpRequest) -> HttpResponse:
         dry_run = (
             request.GET.get("dry_run") or request.POST.get("dry_run") or ""
         ).lower() in ("1", "true", "yes", "on")
         out = io.StringIO()
-        try:
-            call_command(
-                "sync_sheet_staffing", *(["--dry-run"] if dry_run else []), stdout=out
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("Sheet staffing sync cron failed")
-            return JsonResponse(
-                {"ok": False, "error": "command-failed", "detail": str(exc),
-                 "log": out.getvalue()},
-                status=500,
-            )
+        with cron_advisory_lock("sync-sheet-staffing") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                call_command(
+                    "sync_sheet_staffing", *(["--dry-run"] if dry_run else []), stdout=out
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Sheet staffing sync cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": "command-failed", "detail": str(exc),
+                     "log": out.getvalue()},
+                    status=500,
+                )
         return JsonResponse({"ok": True, "dry_run": dry_run, "log": out.getvalue()})
 
-    def get(self, request: HttpRequest) -> HttpResponse:
+    async def post(self, request: HttpRequest) -> HttpResponse:
+        from utils.db import run_offthread
+
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+        return await run_offthread(self._run_sync, request)
+
+    async def get(self, request: HttpRequest) -> HttpResponse:
         deny = _check_secret(request)
         if deny is not None:
             return deny
@@ -12716,11 +12761,7 @@ class PrebuildFeedbackThemesView(View):
     max_seconds (int).
     """
 
-    def post(self, request: HttpRequest) -> HttpResponse:
-        deny = _check_secret(request)
-        if deny is not None:
-            return deny
-
+    def _run_sync(self, request: HttpRequest) -> HttpResponse:
         def _param(name: str) -> str:
             return (request.GET.get(name) or request.POST.get(name) or "").strip()
 
@@ -12732,18 +12773,29 @@ class PrebuildFeedbackThemesView(View):
             if value.isdigit():
                 args += [flag, value]
         out = io.StringIO()
-        try:
-            call_command("prebuild_feedback_themes", *args, stdout=out, stderr=out)
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("Feedback themes prebuild cron failed")
-            return JsonResponse(
-                {"ok": False, "error": "command-failed", "detail": str(exc),
-                 "log": out.getvalue()},
-                status=500,
-            )
+        with cron_advisory_lock("prebuild-feedback-themes") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                call_command("prebuild_feedback_themes", *args, stdout=out, stderr=out)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Feedback themes prebuild cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": "command-failed", "detail": str(exc),
+                     "log": out.getvalue()},
+                    status=500,
+                )
         return JsonResponse({"ok": True, "dry_run": dry_run, "log": out.getvalue()})
 
-    def get(self, request: HttpRequest) -> HttpResponse:
+    async def post(self, request: HttpRequest) -> HttpResponse:
+        from utils.db import run_offthread
+
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+        return await run_offthread(self._run_sync, request)
+
+    async def get(self, request: HttpRequest) -> HttpResponse:
         deny = _check_secret(request)
         if deny is not None:
             return deny
@@ -12763,11 +12815,7 @@ class GeocodeEventsView(View):
     events to look up this run.
     """
 
-    def post(self, request: HttpRequest) -> HttpResponse:
-        deny = _check_secret(request)
-        if deny is not None:
-            return deny
-
+    def _run_sync(self, request: HttpRequest) -> HttpResponse:
         def _param(name: str) -> str:
             return (request.GET.get(name) or request.POST.get(name) or "").strip()
 
@@ -12784,18 +12832,29 @@ class GeocodeEventsView(View):
                     {"ok": False, "error": f"invalid-{name}"}, status=400
                 )
         out = io.StringIO()
-        try:
-            call_command("geocode_events", *args, stdout=out)
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("Geocode events cron failed")
-            return JsonResponse(
-                {"ok": False, "error": "command-failed", "detail": str(exc),
-                 "log": out.getvalue()},
-                status=500,
-            )
+        with cron_advisory_lock("geocode-events") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                call_command("geocode_events", *args, stdout=out)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Geocode events cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": "command-failed", "detail": str(exc),
+                     "log": out.getvalue()},
+                    status=500,
+                )
         return JsonResponse({"ok": True, "dry_run": dry_run, "log": out.getvalue()})
 
-    def get(self, request: HttpRequest) -> HttpResponse:
+    async def post(self, request: HttpRequest) -> HttpResponse:
+        from utils.db import run_offthread
+
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+        return await run_offthread(self._run_sync, request)
+
+    async def get(self, request: HttpRequest) -> HttpResponse:
         deny = _check_secret(request)
         if deny is not None:
             return deny
@@ -12814,11 +12873,7 @@ class GeocodeAccountMapView(View):
     Params: execute ("1"/"true"/"yes"), tenant (int id), limit (int).
     """
 
-    def post(self, request: HttpRequest) -> HttpResponse:
-        deny = _check_secret(request)
-        if deny is not None:
-            return deny
-
+    def _run_sync(self, request: HttpRequest) -> HttpResponse:
         def _param(name: str) -> str:
             return (request.GET.get(name) or request.POST.get(name) or "").strip()
 
@@ -12850,18 +12905,29 @@ class GeocodeAccountMapView(View):
                     {"ok": False, "error": "invalid-limit"}, status=400
                 )
         out = io.StringIO()
-        try:
-            call_command("geocode_account_map", *args, stdout=out)
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("Geocode account map cron failed")
-            return JsonResponse(
-                {"ok": False, "error": "command-failed", "detail": str(exc),
-                 "log": out.getvalue()},
-                status=500,
-            )
+        with cron_advisory_lock("geocode-account-map") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                call_command("geocode_account_map", *args, stdout=out)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Geocode account map cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": "command-failed", "detail": str(exc),
+                     "log": out.getvalue()},
+                    status=500,
+                )
         return JsonResponse({"ok": True, "executed": execute, "log": out.getvalue()})
 
-    def get(self, request: HttpRequest) -> HttpResponse:
+    async def post(self, request: HttpRequest) -> HttpResponse:
+        from utils.db import run_offthread
+
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+        return await run_offthread(self._run_sync, request)
+
+    async def get(self, request: HttpRequest) -> HttpResponse:
         deny = _check_secret(request)
         if deny is not None:
             return deny
@@ -13123,16 +13189,18 @@ class ShiftOpsTickView(View):
     skips subsequent reminders.
     """
 
-    def post(self, request: HttpRequest) -> HttpResponse:
+    async def post(self, request: HttpRequest) -> HttpResponse:
         deny = _check_secret(request)
         if deny is not None:
             return deny
 
+        import inspect
         from django.db import connections
         from django.http import QueryDict
         from digest.models import record_cron_run
         from staffing.cron import NoShowCascadeCronView
         from timeclock.cron import ClockLinksCronView
+        from utils.db import run_offthread
 
         raw_dry = (
             request.GET.get("dry_run") or request.POST.get("dry_run") or ""
@@ -13155,10 +13223,7 @@ class ShiftOpsTickView(View):
             ),
         ]
 
-        results: dict[str, dict[str, Any]] = {}
-        failed: list[str] = []
-
-        for step_name, view_cls, extra_params in steps:
+        def _invoke_sync_step(view_fn, sub_req: HttpRequest) -> HttpResponse:
             for conn in connections.all(initialized_only=True):
                 if not conn.in_atomic_block:
                     try:
@@ -13166,6 +13231,12 @@ class ShiftOpsTickView(View):
                             conn.close()
                     except Exception:  # noqa: BLE001
                         conn.close()
+            return view_fn(sub_req)
+
+        results: dict[str, dict[str, Any]] = {}
+        failed: list[str] = []
+
+        for step_name, view_cls, extra_params in steps:
             sub = HttpRequest()
             sub.method = "POST"
             sub.path = f"/internal/cron/{step_name}"
@@ -13179,7 +13250,13 @@ class ShiftOpsTickView(View):
             sub._body = b""  # noqa: SLF001
 
             try:
-                resp = view_cls.as_view()(sub)
+                view_fn = view_cls.as_view()
+                if inspect.iscoroutinefunction(view_fn) or getattr(
+                    view_fn, "view_is_async", False
+                ):
+                    resp = await view_fn(sub)
+                else:
+                    resp = await run_offthread(_invoke_sync_step, view_fn, sub)
                 status_code = int(getattr(resp, "status_code", 500) or 500)
             except Exception as exc:  # noqa: BLE001
                 logger.exception("shift-ops-tick step %s crashed", step_name)
@@ -13197,7 +13274,7 @@ class ShiftOpsTickView(View):
                     failed.append(step_name)
 
             try:
-                record_cron_run(step_name, status=status_code)
+                await run_offthread(record_cron_run, step_name, status=status_code)
             except Exception:  # noqa: BLE001
                 logger.warning(
                     "shift-ops-tick could not record heartbeat for %s",
@@ -13215,7 +13292,7 @@ class ShiftOpsTickView(View):
             status=200 if not failed else 500,
         )
 
-    def get(self, request: HttpRequest) -> HttpResponse:
+    async def get(self, request: HttpRequest) -> HttpResponse:
         deny = _check_secret(request)
         if deny is not None:
             return deny

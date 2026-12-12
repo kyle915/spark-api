@@ -400,6 +400,15 @@ def _extract_upload_from_request(
                 },
                 status=400,
             )
+        file_size = getattr(photo_file, "size", None)
+        if isinstance(file_size, int) and file_size > _MAX_PHOTO_BYTES:
+            return JsonResponse(
+                {
+                    "error": "too_large",
+                    "message": "Photo exceeds the 15 MB limit.",
+                },
+                status=413,
+            )
         data = photo_file.read()
         if len(data) > _MAX_PHOTO_BYTES:
             return JsonResponse(
@@ -439,6 +448,11 @@ def _extract_upload_from_request(
         )
     if "," in img_b64 and img_b64.startswith("data:"):
         img_b64 = img_b64.split(",", 1)[1]
+    if len(img_b64) > (_MAX_PHOTO_BYTES * 4) // 3 + 64:
+        return JsonResponse(
+            {"error": "too_large", "message": "Photo exceeds the 15 MB limit."},
+            status=413,
+        )
     try:
         data = base64.b64decode(img_b64, validate=True)
     except (binascii.Error, ValueError):
@@ -492,7 +506,7 @@ def public_case_drop_confirm_view(request: HttpRequest, token: str) -> HttpRespo
         ext = _ALLOWED_IMAGE_TYPES[photo_ct]
         blob_name = f"case-drops/{req.tenant_id}/{req.id}/{uuid.uuid4().hex}.{ext}"
         try:
-            upload_bytes(photo_bytes, blob_name, content_type=photo_ct)
+            upload_bytes(blob_name, photo_bytes, content_type=photo_ct)
         except Exception:
             logger.exception("case drop photo upload failed request_id=%s", req.id)
             return JsonResponse(

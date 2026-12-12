@@ -178,12 +178,12 @@ class ExtensionApprovalView(View):
             result = resolve_extension(
                 ext, approve=(action == "approve"), reason=decision_reason,
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             logger.exception("public extension resolve failed token-ext=%s", ext.id)
             return _page(
                 "Something went wrong",
-                f"<h1>Something went wrong</h1><p class='row'>{escape(str(exc))}"
-                "</p><p class='row'>Try the Spark dashboard.</p>",
+                "<h1>Something went wrong</h1><p class='row'>We couldn't save your decision right now. "
+                "Please try again or use the Spark dashboard.</p>",
                 status=500,
             )
         # Fire the BA's decision push on a detached daemon thread — this is a

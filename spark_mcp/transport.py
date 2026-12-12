@@ -126,8 +126,7 @@ def _decode_header_value(value: str) -> str:
     return value
 
 
-@csrf_exempt
-def mcp_view(request: HttpRequest) -> HttpResponse:
+def _mcp_view_sync(request: HttpRequest) -> HttpResponse:
     if not conf.enabled():
         return JsonResponse({"error": "AI connections are turned off."}, status=503)
     if request.method != "POST":
@@ -227,6 +226,13 @@ def mcp_view(request: HttpRequest) -> HttpResponse:
 
     _touch(connection)
     return _dispatch(connection, era, version, msg_id, method, params)
+
+
+@csrf_exempt
+async def mcp_view(request: HttpRequest) -> HttpResponse:
+    from utils.db import run_offthread
+
+    return await run_offthread(_mcp_view_sync, request)
 
 
 def _touch(connection: McpConnection) -> None:

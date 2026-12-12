@@ -24,7 +24,8 @@ from django.utils.decorators import method_decorator
 from django.views import View
 from django.views.decorators.csrf import csrf_exempt
 
-from digest.cron_views import _check_secret, _concise_exc
+from digest.cron_views import _check_secret, _concise_exc, cron_advisory_lock
+from utils.db import run_offthread
 
 logger = logging.getLogger(__name__)
 
@@ -40,10 +41,7 @@ def _flag(request: HttpRequest, name: str, default: bool = False) -> bool:
 
 @method_decorator(csrf_exempt, name="dispatch")
 class SendDailyRetailRollupView(View):
-    def post(self, request: HttpRequest) -> HttpResponse:
-        deny = _check_secret(request)
-        if deny is not None:
-            return deny
+    def _run_sync(self, request: HttpRequest) -> HttpResponse:
         tenant = _param(request, "tenant")
         preview_to = _param(request, "preview_to")
         include_html = _flag(request, "include_html")
@@ -72,32 +70,40 @@ class SendDailyRetailRollupView(View):
             args += ["--html-file", html_path]
 
         out = io.StringIO()
-        try:
-            call_command("send_daily_retail_rollup", *args, stdout=out)
-        except Exception as exc:  # noqa: BLE001 — surface to caller
-            logger.exception("Daily retail roll-up cron failed")
-            return JsonResponse(
-                {"ok": False, "error": "command-failed", "detail": _concise_exc(exc), "log": out.getvalue()},
-                status=500,
-            )
-        finally:
-            html = ""
-            if html_path:
-                with open(html_path, encoding="utf-8") as fh:
-                    html = fh.read()
-                os.unlink(html_path)
+        with cron_advisory_lock("send-daily-retail-rollup") as acquired:
+            if not acquired:
+                if html_path and os.path.exists(html_path):
+                    os.unlink(html_path)
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                call_command("send_daily_retail_rollup", *args, stdout=out)
+            except Exception as exc:  # noqa: BLE001 — surface to caller
+                logger.exception("Daily retail roll-up cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": "command-failed", "detail": _concise_exc(exc), "log": out.getvalue()},
+                    status=500,
+                )
+            finally:
+                html = ""
+                if html_path and os.path.exists(html_path):
+                    with open(html_path, encoding="utf-8") as fh:
+                        html = fh.read()
+                    os.unlink(html_path)
         body = {"ok": True, "dry_run": dry_run, "log": out.getvalue()}
         if include_html:
             body["html"] = html
         return JsonResponse(body)
 
-
-@method_decorator(csrf_exempt, name="dispatch")
-class SetDailyRetailRollupView(View):
-    def post(self, request: HttpRequest) -> HttpResponse:
+    async def post(self, request: HttpRequest) -> HttpResponse:
         deny = _check_secret(request)
         if deny is not None:
             return deny
+        return await run_offthread(self._run_sync, request)
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class SetDailyRetailRollupView(View):
+    def _run_sync(self, request: HttpRequest) -> HttpResponse:
         tenant = _param(request, "tenant")
         if not tenant:
             return JsonResponse({"ok": False, "error": "tenant is required"}, status=400)
@@ -117,6 +123,12 @@ class SetDailyRetailRollupView(View):
                 status=400,
             )
         return JsonResponse({"ok": True, "applied": apply, "log": out.getvalue()})
+
+    async def post(self, request: HttpRequest) -> HttpResponse:
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+        return await run_offthread(self._run_sync, request)
 
 
 ROLLUP_VIEWS = {

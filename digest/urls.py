@@ -8,6 +8,7 @@ secret check. Every hit is wrapped to record a CronRun heartbeat
 """
 
 import functools
+import inspect
 
 from django.urls import path
 from django.views.decorators.csrf import csrf_exempt
@@ -20,6 +21,24 @@ from .rollup_cron_views import ROLLUP_VIEWS
 
 
 def _heartbeat(name, view_callable):
+    if inspect.iscoroutinefunction(view_callable) or getattr(
+        view_callable, "view_is_async", False
+    ):
+
+        @functools.wraps(view_callable)
+        async def wrapped(request, *args, **kwargs):
+            from utils.db import run_offthread
+
+            response = await view_callable(request, *args, **kwargs)
+            # Skip auth denials (401/403) — those are "someone hit it without the
+            # secret", not a real run of the job.
+            status = getattr(response, "status_code", 0)
+            if status not in (401, 403):
+                await run_offthread(record_cron_run, name, status=status)
+            return response
+
+        return wrapped
+
     @functools.wraps(view_callable)
     def wrapped(request, *args, **kwargs):
         response = view_callable(request, *args, **kwargs)

@@ -4,6 +4,7 @@ parity, buyer inquiry limiter kwargs, and schema drift guardrails.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest import mock
@@ -54,7 +55,7 @@ def test_sheets_mirror_task_endpoint_requires_secret_and_dispatches(settings, mo
         data=json.dumps({"request_id": 7}),
         content_type="application/json",
     )
-    assert sheets_mirror_request_view(bad_req).status_code == 403
+    assert asyncio.run(sheets_mirror_request_view(bad_req)).status_code == 403
 
     called: list[int] = []
     monkeypatch.setattr(
@@ -67,7 +68,7 @@ def test_sheets_mirror_task_endpoint_requires_secret_and_dispatches(settings, mo
         content_type="application/json",
         HTTP_X_TASKS_SECRET="s3cr3t-tasks-token",
     )
-    resp = sheets_mirror_request_view(good_req)
+    resp = asyncio.run(sheets_mirror_request_view(good_req))
     assert resp.status_code == 200
     assert json.loads(resp.content)["ok"] is True
     assert called == [7]
@@ -114,7 +115,7 @@ def test_generate_thumbs_task_endpoint_auth_and_batch(settings, monkeypatch):
         content_type="application/json",
         HTTP_X_TASKS_SECRET="wrong",
     )
-    assert generate_thumbs_view(bad).status_code == 403
+    assert asyncio.run(generate_thumbs_view(bad)).status_code == 403
 
     seen: list[tuple[str, tuple[int, ...], bool]] = []
     monkeypatch.setattr(
@@ -130,7 +131,7 @@ def test_generate_thumbs_task_endpoint_auth_and_batch(settings, monkeypatch):
         content_type="application/json",
         HTTP_X_TASKS_SECRET="thumb-secret",
     )
-    ok = generate_thumbs_view(ok_req)
+    ok = asyncio.run(generate_thumbs_view(ok_req))
     assert ok.status_code == 200
     body = json.loads(ok.content)
     assert body["ok"] is True

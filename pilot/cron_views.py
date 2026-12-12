@@ -29,10 +29,8 @@ def _check_secret(request: HttpRequest) -> HttpResponse | None:
 class SendWeeklyBuyerDigestView(View):
     """POST `/internal/cron/send-weekly-buyer-digest`."""
 
-    def post(self, request: HttpRequest) -> HttpResponse:
-        deny = _check_secret(request)
-        if deny is not None:
-            return deny
+    def _run_sync(self, request: HttpRequest) -> HttpResponse:
+        from digest.cron_views import cron_advisory_lock
 
         def _bool(name: str, default: bool = False) -> bool:
             raw = (request.GET.get(name) or request.POST.get(name) or "").lower()
@@ -79,19 +77,22 @@ class SendWeeklyBuyerDigestView(View):
             cmd_args.extend(["--period-end", period_end])
 
         out = io.StringIO()
-        try:
-            call_command("send_weekly_buyer_digest", *cmd_args, stdout=out)
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("Weekly buyer digest cron failed")
-            return JsonResponse(
-                {
-                    "ok": False,
-                    "error": "command-failed",
-                    "detail": str(exc),
-                    "log": out.getvalue(),
-                },
-                status=500,
-            )
+        with cron_advisory_lock("send-weekly-buyer-digest") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                call_command("send_weekly_buyer_digest", *cmd_args, stdout=out)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Weekly buyer digest cron failed")
+                return JsonResponse(
+                    {
+                        "ok": False,
+                        "error": "command-failed",
+                        "detail": str(exc),
+                        "log": out.getvalue(),
+                    },
+                    status=500,
+                )
         return JsonResponse(
             {
                 "ok": True,
@@ -103,7 +104,15 @@ class SendWeeklyBuyerDigestView(View):
             }
         )
 
-    def get(self, request: HttpRequest) -> HttpResponse:
+    async def post(self, request: HttpRequest) -> HttpResponse:
+        from utils.db import run_offthread
+
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+        return await run_offthread(self._run_sync, request)
+
+    async def get(self, request: HttpRequest) -> HttpResponse:
         deny = _check_secret(request)
         if deny is not None:
             return deny
@@ -114,10 +123,8 @@ class SendWeeklyBuyerDigestView(View):
 class ProcessPosFeedDropsView(View):
     """POST `/internal/cron/process-pos-feed-drops`."""
 
-    def post(self, request: HttpRequest) -> HttpResponse:
-        deny = _check_secret(request)
-        if deny is not None:
-            return deny
+    def _run_sync(self, request: HttpRequest) -> HttpResponse:
+        from digest.cron_views import cron_advisory_lock
 
         tenant = request.GET.get("tenant") or request.POST.get("tenant")
         limit = request.GET.get("limit") or request.POST.get("limit") or "50"
@@ -142,19 +149,22 @@ class ProcessPosFeedDropsView(View):
             cmd_args.extend(["--tenant", str(tenant)])
 
         out = io.StringIO()
-        try:
-            call_command("process_pos_feed_drops", *cmd_args, stdout=out)
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("Process POS feed drops cron failed")
-            return JsonResponse(
-                {
-                    "ok": False,
-                    "error": "command-failed",
-                    "detail": str(exc),
-                    "log": out.getvalue(),
-                },
-                status=500,
-            )
+        with cron_advisory_lock("process-pos-feed-drops") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                call_command("process_pos_feed_drops", *cmd_args, stdout=out)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Process POS feed drops cron failed")
+                return JsonResponse(
+                    {
+                        "ok": False,
+                        "error": "command-failed",
+                        "detail": str(exc),
+                        "log": out.getvalue(),
+                    },
+                    status=500,
+                )
         return JsonResponse(
             {
                 "ok": True,
@@ -164,7 +174,15 @@ class ProcessPosFeedDropsView(View):
             }
         )
 
-    def get(self, request: HttpRequest) -> HttpResponse:
+    async def post(self, request: HttpRequest) -> HttpResponse:
+        from utils.db import run_offthread
+
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+        return await run_offthread(self._run_sync, request)
+
+    async def get(self, request: HttpRequest) -> HttpResponse:
         deny = _check_secret(request)
         if deny is not None:
             return deny
@@ -175,10 +193,8 @@ class ProcessPosFeedDropsView(View):
 class SendSavedViewDigestsView(View):
     """POST `/internal/cron/send-saved-view-digests`."""
 
-    def post(self, request: HttpRequest) -> HttpResponse:
-        deny = _check_secret(request)
-        if deny is not None:
-            return deny
+    def _run_sync(self, request: HttpRequest) -> HttpResponse:
+        from digest.cron_views import cron_advisory_lock
 
         dry_run = (request.GET.get("dry_run") or request.POST.get("dry_run") or "").lower() in (
             "1",
@@ -208,17 +224,28 @@ class SendSavedViewDigestsView(View):
             cmd_args.extend(["--view-uuid", view_uuid])
 
         out = io.StringIO()
-        try:
-            call_command("send_saved_view_digests", *cmd_args, stdout=out)
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("Saved view digests cron failed")
-            return JsonResponse(
-                {"ok": False, "error": "command-failed", "detail": str(exc), "log": out.getvalue()},
-                status=500,
-            )
+        with cron_advisory_lock("send-saved-view-digests") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                call_command("send_saved_view_digests", *cmd_args, stdout=out)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Saved view digests cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": "command-failed", "detail": str(exc), "log": out.getvalue()},
+                    status=500,
+                )
         return JsonResponse({"ok": True, "dry_run": dry_run, "force": force, "log": out.getvalue()})
 
-    def get(self, request: HttpRequest) -> HttpResponse:
+    async def post(self, request: HttpRequest) -> HttpResponse:
+        from utils.db import run_offthread
+
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+        return await run_offthread(self._run_sync, request)
+
+    async def get(self, request: HttpRequest) -> HttpResponse:
         deny = _check_secret(request)
         if deny is not None:
             return deny
@@ -229,10 +256,8 @@ class SendSavedViewDigestsView(View):
 class SendMonthlyExecutiveSnapshotsView(View):
     """POST `/internal/cron/send-monthly-executive-snapshots`."""
 
-    def post(self, request: HttpRequest) -> HttpResponse:
-        deny = _check_secret(request)
-        if deny is not None:
-            return deny
+    def _run_sync(self, request: HttpRequest) -> HttpResponse:
+        from digest.cron_views import cron_advisory_lock
 
         dry_run = (request.GET.get("dry_run") or request.POST.get("dry_run") or "").lower() in (
             "1",
@@ -262,17 +287,28 @@ class SendMonthlyExecutiveSnapshotsView(View):
             cmd_args.extend(["--month", month_param])
 
         out = io.StringIO()
-        try:
-            call_command("send_monthly_executive_snapshots", *cmd_args, stdout=out)
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("Monthly executive snapshots cron failed")
-            return JsonResponse(
-                {"ok": False, "error": "command-failed", "detail": str(exc), "log": out.getvalue()},
-                status=500,
-            )
+        with cron_advisory_lock("send-monthly-executive-snapshots") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                call_command("send_monthly_executive_snapshots", *cmd_args, stdout=out)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Monthly executive snapshots cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": "command-failed", "detail": str(exc), "log": out.getvalue()},
+                    status=500,
+                )
         return JsonResponse({"ok": True, "dry_run": dry_run, "force": force, "log": out.getvalue()})
 
-    def get(self, request: HttpRequest) -> HttpResponse:
+    async def post(self, request: HttpRequest) -> HttpResponse:
+        from utils.db import run_offthread
+
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+        return await run_offthread(self._run_sync, request)
+
+    async def get(self, request: HttpRequest) -> HttpResponse:
         deny = _check_secret(request)
         if deny is not None:
             return deny

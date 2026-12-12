@@ -1,11 +1,18 @@
-import strawberry
-from django.db import transaction
-from django.db.models import Model
-from django.db.models.deletion import ProtectedError
-from strawberry import relay
-from graphql import GraphQLError
-from asgiref.sync import sync_to_async
+from datetime import datetime, timedelta
+from decimal import Decimal
 import logging
+import math
+
+import strawberry
+from asgiref.sync import sync_to_async
+from django.conf import settings as dj_settings
+from django.db import transaction
+from django.db.models import Model, Q
+from django.db.models.deletion import ProtectedError
+from django.utils import timezone as dj_timezone
+from django.utils.dateparse import parse_datetime
+from graphql import GraphQLError
+from strawberry import relay
 
 from jobs import models, inputs, types
 from jobs.envelopes import (
@@ -853,6 +860,96 @@ class RateMutations:
         return await RateMutationService.update(input, info)
 
 
+def _validate_job_hourly_rate(raw: float | None) -> Decimal | None:
+    """Validate optional hourlyRate on UpdateJobInput (finite, $0.01..$500.00)."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise GraphQLError("hourlyRate must be a finite number between 0.01 and 500.00.")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise GraphQLError(
+            "hourlyRate must be a finite number between 0.01 and 500.00."
+        ) from exc
+    if not math.isfinite(val) or val < 0.01 or val > 500.0:
+        raise GraphQLError("hourlyRate must be a finite number between 0.01 and 500.00.")
+    return Decimal(str(round(val, 2)))
+
+
+def _validate_job_total_hours(raw: float | None) -> Decimal | None:
+    """Validate optional totalHours on UpdateJobInput (finite, 0.25..24.00)."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise GraphQLError("totalHours must be a finite number between 0.25 and 24.00.")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise GraphQLError(
+            "totalHours must be a finite number between 0.25 and 24.00."
+        ) from exc
+    if not math.isfinite(val) or val < 0.25 or val > 24.0:
+        raise GraphQLError("totalHours must be a finite number between 0.25 and 24.00.")
+    return Decimal(str(round(val, 2)))
+
+
+def _parse_job_datetime(raw) -> datetime | None:
+    """Parse an ISO datetime string or datetime instance with consistent tz awareness."""
+    if raw is None:
+        return None
+    dt: datetime | None
+    if isinstance(raw, datetime):
+        dt = raw
+    elif isinstance(raw, str) and raw.strip():
+        dt = parse_datetime(raw.strip())
+    else:
+        return None
+    if dt is not None and dj_timezone.is_naive(dt) and getattr(dj_settings, "USE_TZ", True):
+        dt = dj_timezone.make_aware(dt)
+    return dt
+
+
+def _get_or_create_hourly_rate_for_job(
+    *, tenant_id: int, amount: Decimal, actor
+) -> models.Rate:
+    """Get/create a tenant-scoped Hourly RateType and Rate matching ``amount``.
+
+    Never mutates an existing shared ``Rate`` row in-place so unrelated jobs
+    and shifts pointing to the previous rate remain untouched.
+    """
+    rate_type = (
+        models.RateType.objects.filter(tenant_id=tenant_id, name__iexact="hourly")
+        .order_by("id")
+        .first()
+    )
+    if rate_type is None:
+        rate_type = models.RateType.objects.create(
+            name="Hourly",
+            tenant_id=tenant_id,
+            created_by=actor,
+            updated_by=actor,
+        )
+    rate_obj = (
+        models.Rate.objects.filter(
+            tenant_id=tenant_id,
+            rate_type=rate_type,
+            amount=amount,
+        )
+        .order_by("id")
+        .first()
+    )
+    if rate_obj is None:
+        rate_obj = models.Rate.objects.create(
+            tenant_id=tenant_id,
+            rate_type=rate_type,
+            amount=amount,
+            created_by=actor,
+            updated_by=actor,
+        )
+    return rate_obj
+
+
 # Job Mutations
 class JobMutationService(BaseMutationService):
     """Service for job mutations."""
@@ -864,6 +961,115 @@ class JobMutationService(BaseMutationService):
         """Get the model for the service."""
         return models.Job
 
+    async def validations(self):
+        await super().validations()
+        _validate_job_hourly_rate(getattr(self.input, "hourly_rate", None))
+        _validate_job_total_hours(getattr(self.input, "total_hours", None))
+
+    async def save(self) -> Model:
+        """Save create/update atomically, persisting optional hourlyRate & totalHours."""
+        is_update: bool = hasattr(self.input, "id") and self.input.id is not None
+        if not is_update:
+            return await super().save()
+
+        await self.validations()
+
+        model_id = getattr(self.input, "id", None)
+        try:
+            resolved_id = resolve_id_to_int(model_id)
+        except (TypeError, ValueError, GraphQLError):
+            raise GraphQLError(f"Invalid ID: {model_id}")
+
+        hourly_rate_dec = _validate_job_hourly_rate(
+            getattr(self.input, "hourly_rate", None)
+        )
+        total_hours_dec = _validate_job_total_hours(
+            getattr(self.input, "total_hours", None)
+        )
+        input_start_dt = _parse_job_datetime(getattr(self.input, "start_date", None))
+        input_end_dt = _parse_job_datetime(getattr(self.input, "end_date", None))
+
+        params = self.input.to_dict(["tenant_id", "id"])
+        for key, value in list(params.items()):
+            if key.endswith("_id") and value is not None:
+                try:
+                    params[key] = resolve_id_to_int(value)
+                except (TypeError, ValueError, GraphQLError):
+                    raise GraphQLError(f"Invalid {key}: {value}")
+
+        def _update_atomic() -> models.Job:
+            with transaction.atomic():
+                try:
+                    model = models.Job.objects.select_for_update(of=("self",)).get(
+                        id=resolved_id
+                    )
+                except models.Job.DoesNotExist as exc:
+                    raise GraphQLError("Job not found.") from exc
+
+                old_rate_id = model.rate_id
+                old_start_date = model.start_date
+                old_end_date = model.end_date
+
+                if self.user:
+                    model.updated_by = self.user
+
+                for key, value in params.items():
+                    if key == "hourly_rate" and hourly_rate_dec is not None:
+                        setattr(model, key, hourly_rate_dec)
+                    elif key == "total_hours" and total_hours_dec is not None:
+                        setattr(model, key, total_hours_dec)
+                    else:
+                        setattr(model, key, value)
+
+                model.tenant_id = self.tenant_id
+                actor = self.user or model.updated_by or model.created_by
+
+                rate_obj: models.Rate | None = None
+                if hourly_rate_dec is not None:
+                    rate_obj = _get_or_create_hourly_rate_for_job(
+                        tenant_id=self.tenant_id,
+                        amount=hourly_rate_dec,
+                        actor=actor,
+                    )
+                    model.rate = rate_obj
+                    model.hourly_rate = hourly_rate_dec
+
+                if total_hours_dec is not None:
+                    model.total_hours = total_hours_dec
+                    eff_start = (
+                        input_start_dt
+                        if input_start_dt is not None
+                        else _parse_job_datetime(old_start_date)
+                    )
+                    old_end_cmp = _parse_job_datetime(old_end_date)
+                    explicit_new_end = input_end_dt is not None and (
+                        old_end_cmp is None or input_end_dt != old_end_cmp
+                    )
+                    if eff_start is not None and not explicit_new_end:
+                        if input_start_dt is not None:
+                            model.start_date = eff_start
+                        model.end_date = eff_start + timedelta(
+                            hours=float(total_hours_dec)
+                        )
+
+                model.save()
+
+                if hourly_rate_dec is not None and rate_obj is not None:
+                    aj_q = Q(rate__isnull=True)
+                    if old_rate_id is not None:
+                        aj_q |= Q(rate_id=old_rate_id)
+                    models.AmbassadorJob.objects.filter(job_id=model.id).filter(
+                        aj_q
+                    ).update(
+                        rate=rate_obj,
+                        updated_by=actor,
+                        updated_at=dj_timezone.now(),
+                    )
+
+                return model
+
+        return await sync_to_async(_update_atomic)()
+
     @classmethod
     async def update(
         cls,
@@ -874,18 +1080,28 @@ class JobMutationService(BaseMutationService):
         model_field_name: str | None = None,
         update_message: str | None = None,
     ) -> types.JobDetailResponse:
-        job_id = resolve_id_to_int(input.id)
-        original_job = await sync_to_async(
-            models.Job.objects.select_related("event").get
-        )(id=job_id)
+        original_job = None
+        try:
+            job_id = resolve_id_to_int(input.id)
+            original_job = await sync_to_async(
+                models.Job.objects.select_related("event").get
+            )(id=job_id)
+        except (models.Job.DoesNotExist, TypeError, ValueError, GraphQLError):
+            original_job = None
 
-        relevant_fields_before = {
-            "address": original_job.address,
-            "rate_id": original_job.rate_id,
-            "extension_rate": original_job.extension_rate,
-            "start_date": original_job.start_date,
-            "end_date": original_job.end_date,
-        }
+        relevant_fields_before = (
+            {
+                "address": original_job.address,
+                "rate_id": original_job.rate_id,
+                "hourly_rate": original_job.hourly_rate,
+                "total_hours": original_job.total_hours,
+                "extension_rate": original_job.extension_rate,
+                "start_date": original_job.start_date,
+                "end_date": original_job.end_date,
+            }
+            if original_job is not None
+            else None
+        )
 
         response = await super().update(
             input,
@@ -906,12 +1122,14 @@ class JobMutationService(BaseMutationService):
         relevant_fields_after = {
             "address": updated_job.address,
             "rate_id": updated_job.rate_id,
+            "hourly_rate": updated_job.hourly_rate,
+            "total_hours": updated_job.total_hours,
             "extension_rate": updated_job.extension_rate,
             "start_date": updated_job.start_date,
             "end_date": updated_job.end_date,
         }
 
-        if relevant_fields_before != relevant_fields_after:
+        if relevant_fields_before is not None and relevant_fields_before != relevant_fields_after:
             await _notify_updated_ambassadors_for_job(updated_job.id)
 
         # Keep the linked Event's dates in lock-step with the job's. The mobile
@@ -920,7 +1138,7 @@ class JobMutationService(BaseMutationService):
         # this an edited gig's approved booking silently fails to appear on the
         # BA's Today/Upcoming (the job says one date, the event another). Only
         # fires when the dates actually changed.
-        if (
+        if relevant_fields_before is not None and (
             relevant_fields_before["start_date"] != relevant_fields_after["start_date"]
             or relevant_fields_before["end_date"] != relevant_fields_after["end_date"]
         ):

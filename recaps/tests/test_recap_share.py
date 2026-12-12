@@ -1,5 +1,7 @@
 """Share-token round-trip + public recap URL / view contract."""
 
+import asyncio
+
 from django.test import RequestFactory
 from django.urls import resolve, reverse
 
@@ -72,7 +74,7 @@ def test_public_recap_view_rejects_bad_token():
 
 def test_public_recap_pdf_view_rejects_bad_token():
     req = RequestFactory().get("/api/public/recap/not-a-token/pdf")
-    resp = share_views.public_recap_pdf_view(req, "not-a-token")
+    resp = asyncio.run(share_views.public_recap_pdf_view(req, "not-a-token"))
     assert resp.status_code == 400
 
 

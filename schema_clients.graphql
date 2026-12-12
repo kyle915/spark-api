@@ -15412,6 +15412,8 @@ input UpdateJobInput {
   eventId: ID!
   rateId: ID = null
   id: ID!
+  hourlyRate: Float = null
+  totalHours: Float = null
 }
 
 input UpdateJobPreferencesInput {

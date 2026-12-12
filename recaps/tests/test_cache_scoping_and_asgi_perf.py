@@ -393,7 +393,9 @@ def test_jwt_middleware_releases_ephemeral_connections_in_finally_not_mid_reques
         patch("utils.jwt_middleware.connections") as mock_conns,
     ):
         mock_conns.all.return_value = [eph, pers]
-        resp = mw_sync(rf.get("/api/v615204/graphql/clients"))
+        resp = mw_sync(
+            rf.get("/api/v615204/graphql/clients", HTTP_AUTHORIZATION="JWT test-token")
+        )
     assert resp.status_code == 200
     assert events_order == ["view", "close:0"]
     pers.close.assert_not_called()
@@ -414,7 +416,14 @@ def test_jwt_middleware_releases_ephemeral_connections_in_finally_not_mid_reques
     ):
         mock_conns.all.return_value = [eph_async]
         with pytest.raises(RuntimeError, match="resolver boom"):
-            asyncio.run(mw_async(rf.get("/api/v615204/graphql/clients")))
+            asyncio.run(
+                mw_async(
+                    rf.get(
+                        "/api/v615204/graphql/clients",
+                        HTTP_AUTHORIZATION="JWT test-token",
+                    )
+                )
+            )
     assert events_order == ["async_view", "close:0"]
 
 

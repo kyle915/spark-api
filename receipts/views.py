@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from functools import wraps
 import hashlib
 import json
 import logging
@@ -59,6 +60,17 @@ from utils.abuse.limiter import hit as limiter_hit
 from utils.gcs import extract_blob_name_from_url, public_url, upload_bytes
 
 logger = logging.getLogger(__name__)
+
+
+def _offthread_view(fn):
+    """Run a sync Django view handler off Hypercorn's event-loop thread."""
+    from utils.db import run_offthread
+
+    @wraps(fn)
+    async def _wrapped(request: HttpRequest, *args, **kwargs) -> HttpResponse:
+        return await run_offthread(fn, request, *args, **kwargs)
+
+    return _wrapped
 
 # Per-IP and per-token/campaign upload rate limits to prevent unauthenticated
 # vision/OCR spend floods on the public receipt submit endpoints.
@@ -252,6 +264,7 @@ def _event_display_payload(event: Event) -> dict[str, Any]:
 
 @csrf_exempt
 @require_http_methods(["GET"])
+@_offthread_view
 def public_receipt_event_view(request: HttpRequest, token: str) -> HttpResponse:
     """GET — resolve a token to the event/brand display info for the page."""
     verified = _verify_or_4xx(token)
@@ -284,6 +297,15 @@ def _extract_image(request: HttpRequest) -> tuple[bytes, str] | HttpResponse:
             return JsonResponse(
                 {"error": "image_required", "message": "No receipt image was attached."},
                 status=400,
+            )
+        upload_size = getattr(upload, "size", None)
+        if isinstance(upload_size, int) and upload_size > _MAX_IMAGE_BYTES:
+            return JsonResponse(
+                {
+                    "error": "too_large",
+                    "message": "Receipt image is too large (max 15MB).",
+                },
+                status=413,
             )
         raw = upload.read()
         declared_type = (getattr(upload, "content_type", "") or "").lower()
@@ -418,6 +440,7 @@ def _build_receipt_fields(request: HttpRequest) -> dict[str, Any]:
 
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_receipt_submit_view(request: HttpRequest, token: str) -> HttpResponse:
     """POST — store the receipt image to GCS and create a pending receipt."""
     token_hash = hashlib.sha256((token or "").encode("utf-8")).hexdigest()[:16]
@@ -686,6 +709,7 @@ def _duplicate_flag(campaign, image_sha256: str, fields: dict) -> tuple[bool, st
 
 @csrf_exempt
 @require_http_methods(["GET"])
+@_offthread_view
 def public_campaign_view(request: HttpRequest, slug: str) -> HttpResponse:
     """GET — resolve a campaign slug to its public display info."""
     loaded = _load_campaign_or_404(slug)
@@ -698,6 +722,7 @@ def public_campaign_view(request: HttpRequest, slug: str) -> HttpResponse:
 
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_campaign_precheck_view(request: HttpRequest, slug: str) -> HttpResponse:
     """POST — instant OCR scan & pre-fill for a shopper's picked receipt photo."""
     clean_slug = (slug or "").strip().lower()[:64] or "unknown"
@@ -790,6 +815,7 @@ def public_campaign_precheck_view(request: HttpRequest, slug: str) -> HttpRespon
 
 @csrf_exempt
 @require_http_methods(["POST"])
+@_offthread_view
 def public_campaign_submit_view(
     request: HttpRequest, slug: str
 ) -> HttpResponse:
@@ -951,6 +977,7 @@ def public_campaign_submit_view(
 
 @csrf_exempt
 @require_http_methods(["GET"])
+@_offthread_view
 def public_campaign_claim_status_view(
     request: HttpRequest, slug: str, token: str
 ) -> HttpResponse:

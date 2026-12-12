@@ -10,9 +10,10 @@ cron runs cannot repeat it.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from datetime import timedelta
 import html
 import logging
-from datetime import timedelta
 
 from django.conf import settings
 from django.utils import timezone
@@ -96,12 +97,16 @@ def send_walkup_draft_reminders(
     """Send at most one reminder per unsubmitted, answered draft.
 
     Returns a counts dict; ``sent`` only counts stamped sends (or, in
-    dry-run, drafts that would be sent).
+    dry-run, drafts that would be sent). Guarded by a Postgres advisory lock
+    and atomic per-draft claim (``reminder_sent_at__isnull=True``) so
+    overlapping hourly cron runs can never double-email a BA.
     """
-    from ambassadors.checkin_web import clock_state
+    from ambassadors.attendance_hours import clock_facts
     from ambassadors.models import WalkupRecapDraft
-    from recaps.dismissals import is_recap_dismissed
-    from recaps.filed import has_filed_recap
+    from digest.cron_views import cron_advisory_lock
+    from recaps.dismissals import active_dismissals
+    from recaps.filed import custom_filed_q, legacy_filed_q
+    from recaps.models import CustomRecap, Recap
     from utils.mailer import valid_recipient_emails
 
     now = now or timezone.now()
@@ -109,21 +114,9 @@ def send_walkup_draft_reminders(
     max_age_hours = max(grace_hours + 1, int(max_age_hours))
     send = send_email or _send_email
 
-    drafts = list(
-        WalkupRecapDraft.objects.select_related(
-            "event", "event__tenant", "ambassador", "ambassador__user"
-        )
-        .filter(
-            reminder_sent_at__isnull=True,
-            updated_at__lte=now - timedelta(hours=grace_hours),
-            updated_at__gte=now - timedelta(hours=max_age_hours),
-        )
-        .order_by("updated_at")
-    )
-
     counts = {
         "sent": 0,
-        "candidates": len(drafts),
+        "candidates": 0,
         "skipped_filed": 0,
         # Staff dismissed the shift as owing no recap — nobody is chased.
         "skipped_dismissed": 0,
@@ -135,75 +128,164 @@ def send_walkup_draft_reminders(
         # User.email is a @walkup.spark placeholder, so every one of them
         # lands here — this reminder is email-only and cannot reach them.
         "skipped_no_email": 0,
+        "skipped_already_sent": 0,
         "failed": 0,
     }
 
-    for draft in drafts:
-        if not draft_has_answers(draft.payload):
-            counts["skipped_empty"] += 1
-            continue
-        # A filed shift-scope recap means this draft's job is done. An
-        # "additional" draft is a second filing: filing the first recap
-        # does not clear it (submit clears the scope it filed), so its
-        # presence still means unsubmitted answers.
-        if draft.scope == "shift" and has_filed_recap(
-            ambassador_id=draft.ambassador_id, event_id=draft.event_id
-        ):
-            counts["skipped_filed"] += 1
-            continue
-        if is_recap_dismissed(
-            ambassador_id=draft.ambassador_id, event_id=draft.event_id
-        ):
-            counts["skipped_dismissed"] += 1
-            continue
+    lock_ctx = (
+        nullcontext(True)
+        if dry_run
+        else cron_advisory_lock("walkup_draft_reminders")
+    )
+    with lock_ctx as acquired:
+        if not acquired:
+            return {**counts, "locked": True, "skipped_reason": "locked"}
 
-        state = clock_state(
-            ambassador_id=draft.ambassador_id, event_id=draft.event_id
-        )
-        clocked_out = state.get("state") == "clocked_out"
-        if not clocked_out and not _shift_passed(draft.event, now):
-            counts["skipped_open_shift"] += 1
-            continue
-
-        url = standing_checkin_url(draft.event)
-        user = getattr(draft.ambassador, "user", None)
-        emails = valid_recipient_emails([getattr(user, "email", "") or ""])
-        if not url or not emails:
-            counts["skipped_no_contact"] += 1
-            if not emails:
-                counts["skipped_no_email"] += 1
-            continue
-
-        event = draft.event
-        venue = html.escape((getattr(event, "name", None) or "your shift")[:120])
-        first = html.escape(
-            (getattr(user, "first_name", "") or "").strip() or "there"
-        )
-        subject = "Your recap draft is still waiting"
-        body_html = f"""
-        <p>Hi {first},</p>
-        <p>Your recap for <strong>{venue}</strong> was saved as a draft but
-        never submitted. Open your check-in link and it will be right where
-        you left it:</p>
-        <p><a href="{html.escape(url)}">Finish your recap</a></p>
-        <p style="color:#888">This is the only reminder we'll send about
-        this draft.</p>
-        """
-
-        if dry_run:
-            counts["sent"] += 1
-            continue
-        try:
-            send(to_email=emails[0], subject=subject, body_html=body_html)
-        except Exception:  # noqa: BLE001 — one BA must not abort the run
-            logger.warning(
-                "walk-up draft reminder failed draft=%s", draft.id, exc_info=True
+        drafts = list(
+            WalkupRecapDraft.objects.select_related(
+                "event", "event__tenant", "ambassador", "ambassador__user"
             )
-            counts["failed"] += 1
-            continue
-        WalkupRecapDraft.objects.filter(id=draft.id).update(
-            reminder_sent_at=timezone.now()
+            .filter(
+                reminder_sent_at__isnull=True,
+                updated_at__lte=now - timedelta(hours=grace_hours),
+                updated_at__gte=now - timedelta(hours=max_age_hours),
+            )
+            .order_by("updated_at")
         )
-        counts["sent"] += 1
+        counts["candidates"] = len(drafts)
+        if not drafts:
+            return counts
+
+        # O(1) batched preloads across all candidate drafts (eliminates N+1).
+        event_ids = {d.event_id for d in drafts if d.event_id is not None}
+        shift_event_ids = {
+            d.event_id
+            for d in drafts
+            if d.scope == "shift" and d.event_id is not None
+        }
+        shift_ambassador_ids = {
+            d.ambassador_id
+            for d in drafts
+            if d.scope == "shift" and d.ambassador_id is not None
+        }
+
+        filed_pairs: set[tuple[int, int]] = set()
+        if shift_event_ids and shift_ambassador_ids:
+            filed_pairs |= set(
+                CustomRecap.objects.filter(
+                    event_id__in=shift_event_ids,
+                    ambassador_id__in=shift_ambassador_ids,
+                )
+                .filter(custom_filed_q())
+                .values_list("ambassador_id", "event_id")
+            )
+            filed_pairs |= set(
+                Recap.objects.filter(
+                    event_id__in=shift_event_ids,
+                    ambassador_id__in=shift_ambassador_ids,
+                )
+                .filter(legacy_filed_q())
+                .values_list("ambassador_id", "event_id")
+            )
+
+        dismissed_events: set[int] = {
+            d.event_id
+            for d in drafts
+            if d.event_id is not None
+            and getattr(getattr(d.event, "tenant", None), "checkin_timesheet_only", False)
+        }
+        dismissed_pairs: set[tuple[int, int]] = set()
+        if event_ids:
+            for d_event_id, d_amb_id in (
+                active_dismissals()
+                .filter(event_id__in=event_ids)
+                .values_list("event_id", "ambassador_id")
+            ):
+                if d_amb_id is None:
+                    dismissed_events.add(d_event_id)
+                else:
+                    dismissed_pairs.add((d_amb_id, d_event_id))
+
+        facts = clock_facts(event_ids) if event_ids else {}
+
+        for draft in drafts:
+            if not draft_has_answers(draft.payload):
+                counts["skipped_empty"] += 1
+                continue
+            # A filed shift-scope recap means this draft's job is done. An
+            # "additional" draft is a second filing: filing the first recap
+            # does not clear it (submit clears the scope it filed), so its
+            # presence still means unsubmitted answers.
+            if (
+                draft.scope == "shift"
+                and (draft.ambassador_id, draft.event_id) in filed_pairs
+            ):
+                counts["skipped_filed"] += 1
+                continue
+            if (
+                draft.event_id in dismissed_events
+                or (draft.ambassador_id, draft.event_id) in dismissed_pairs
+            ):
+                counts["skipped_dismissed"] += 1
+                continue
+
+            fact = facts.get((draft.event_id, draft.ambassador_id))
+            clocked_out = bool(fact and fact.get("latest_kind") == "clock_out")
+            if not clocked_out and not _shift_passed(draft.event, now):
+                counts["skipped_open_shift"] += 1
+                continue
+
+            url = standing_checkin_url(draft.event)
+            user = getattr(draft.ambassador, "user", None)
+            emails = valid_recipient_emails([getattr(user, "email", "") or ""])
+            if not url or not emails:
+                counts["skipped_no_contact"] += 1
+                if not emails:
+                    counts["skipped_no_email"] += 1
+                continue
+
+            event = draft.event
+            venue = html.escape((getattr(event, "name", None) or "your shift")[:120])
+            first = html.escape(
+                (getattr(user, "first_name", "") or "").strip() or "there"
+            )
+            subject = "Your recap draft is still waiting"
+            body_html = f"""
+            <p>Hi {first},</p>
+            <p>Your recap for <strong>{venue}</strong> was saved as a draft but
+            never submitted. Open your check-in link and it will be right where
+            you left it:</p>
+            <p><a href="{html.escape(url)}">Finish your recap</a></p>
+            <p style="color:#888">This is the only reminder we'll send about
+            this draft.</p>
+            """
+
+            if dry_run:
+                counts["sent"] += 1
+                continue
+
+            # Atomically claim this draft before sending so overlapping cron
+            # workers can never send two emails for the same draft.
+            claim_ts = timezone.now()
+            claimed = WalkupRecapDraft.objects.filter(
+                id=draft.id,
+                reminder_sent_at__isnull=True,
+            ).update(reminder_sent_at=claim_ts)
+            if not claimed:
+                counts["skipped_already_sent"] += 1
+                continue
+            try:
+                send(to_email=emails[0], subject=subject, body_html=body_html)
+            except Exception:  # noqa: BLE001 — one BA must not abort the run
+                WalkupRecapDraft.objects.filter(
+                    id=draft.id,
+                    reminder_sent_at=claim_ts,
+                ).update(reminder_sent_at=None)
+                logger.warning(
+                    "walk-up draft reminder failed draft=%s", draft.id, exc_info=True
+                )
+                counts["failed"] += 1
+                continue
+            counts["sent"] += 1
 
     return counts

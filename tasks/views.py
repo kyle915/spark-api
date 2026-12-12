@@ -416,7 +416,7 @@ async def refresh_weekly_summary_view(request: HttpRequest) -> HttpResponse:
 
 @csrf_exempt
 @require_http_methods(["POST"])
-def sheets_mirror_request_view(request: HttpRequest) -> HttpResponse:
+async def sheets_mirror_request_view(request: HttpRequest) -> HttpResponse:
     """POST `/api/tasks/sheets-mirror-request`.
 
     Body JSON: ``{"request_id": int}``. Mirrors one Request row to its tenant's
@@ -428,6 +428,7 @@ def sheets_mirror_request_view(request: HttpRequest) -> HttpResponse:
     if not _secret_ok(request):
         return HttpResponseForbidden("Forbidden")
 
+    from utils.db import run_offthread
     from utils.sheets_mirror import mirror_request_by_id
 
     try:
@@ -441,7 +442,7 @@ def sheets_mirror_request_view(request: HttpRequest) -> HttpResponse:
         return JsonResponse({"ok": False, "error": "bad-payload"}, status=200)
 
     try:
-        ok = mirror_request_by_id(request_id)
+        ok = await run_offthread(mirror_request_by_id, request_id)
     except Exception:  # noqa: BLE001
         logger.exception("sheets-mirror-request failed request_id=%s", request_id)
         return JsonResponse({"ok": False}, status=200)
@@ -451,7 +452,7 @@ def sheets_mirror_request_view(request: HttpRequest) -> HttpResponse:
 
 @csrf_exempt
 @require_http_methods(["POST"])
-def generate_thumbs_view(request: HttpRequest) -> HttpResponse:
+async def generate_thumbs_view(request: HttpRequest) -> HttpResponse:
     """POST `/api/tasks/generate-thumbs`.
 
     Body JSON: ``{"blobs": [str, ...], "widths"?: [400, 800], "prefer_webp"?: bool}``.
@@ -461,6 +462,7 @@ def generate_thumbs_view(request: HttpRequest) -> HttpResponse:
     if not _secret_ok(request):
         return HttpResponseForbidden("Forbidden")
 
+    from utils.db import run_offthread
     from utils.thumb_views import ALLOWED_WIDTHS, ensure_photo_thumbs
 
     try:
@@ -497,20 +499,26 @@ def generate_thumbs_view(request: HttpRequest) -> HttpResponse:
 
     prefer_webp = bool(body.get("prefer_webp", True))
 
-    generated = 0
-    for blob in dict.fromkeys(blobs):
-        try:
-            written = ensure_photo_thumbs(blob, widths=widths, prefer_webp=prefer_webp)
-            generated += len(written)
-        except Exception:  # noqa: BLE001
-            logger.warning("generate-thumbs failed for blob=%r", blob, exc_info=True)
+    def _run_thumbs() -> int:
+        count = 0
+        for blob in dict.fromkeys(blobs):
+            try:
+                written = ensure_photo_thumbs(
+                    blob, widths=widths, prefer_webp=prefer_webp
+                )
+                count += len(written)
+            except Exception:  # noqa: BLE001
+                logger.warning("generate-thumbs failed for blob=%r", blob, exc_info=True)
+        return count
+
+    generated = await run_offthread(_run_thumbs)
 
     return JsonResponse({"ok": True, "blobs": len(blobs), "generated": generated})
 
 
 @csrf_exempt
 @require_http_methods(["POST"])
-def webhook_deliver_view(request: HttpRequest) -> HttpResponse:
+async def webhook_deliver_view(request: HttpRequest) -> HttpResponse:
     """POST `/api/tasks/webhook-deliver`.
 
     Delivers one outbound webhook attempt via ``pilot.webhooks.deliver_webhook_task_payload``
@@ -522,6 +530,7 @@ def webhook_deliver_view(request: HttpRequest) -> HttpResponse:
         return HttpResponseForbidden("Forbidden")
 
     from pilot.webhooks import deliver_webhook_task_payload
+    from utils.db import run_offthread
 
     try:
         body = json.loads((request.body or b"").decode("utf-8") or "{}")
@@ -540,7 +549,8 @@ def webhook_deliver_view(request: HttpRequest) -> HttpResponse:
         return JsonResponse({"ok": False, "error": "missing-fields"}, status=200)
 
     try:
-        delivery = deliver_webhook_task_payload(
+        delivery = await run_offthread(
+            deliver_webhook_task_payload,
             endpoint_uuid=endpoint_uuid,
             event_type=event_type,
             data=data,
@@ -562,12 +572,13 @@ def webhook_deliver_view(request: HttpRequest) -> HttpResponse:
 
 @csrf_exempt
 @require_http_methods(["POST"])
-def regional_alert_dispatch_view(request: HttpRequest) -> HttpResponse:
+async def regional_alert_dispatch_view(request: HttpRequest) -> HttpResponse:
     """POST `/api/tasks/regional-alert-dispatch`."""
     if not _secret_ok(request):
         return HttpResponseForbidden("Forbidden")
 
     from pilot.regional_alerts import dispatch_regional_shelf_alerts
+    from utils.db import run_offthread
 
     try:
         body = json.loads((request.body or b"").decode("utf-8") or "{}")
@@ -578,7 +589,8 @@ def regional_alert_dispatch_view(request: HttpRequest) -> HttpResponse:
         return JsonResponse({"ok": False, "error": "bad-payload"}, status=200)
 
     try:
-        count = dispatch_regional_shelf_alerts(
+        count = await run_offthread(
+            dispatch_regional_shelf_alerts,
             tenant_id=int(body["tenant_id"]),
             store_name=str(body.get("store_name") or ""),
             state_code=str(body.get("state_code") or ""),
@@ -599,10 +611,12 @@ def regional_alert_dispatch_view(request: HttpRequest) -> HttpResponse:
 
 @csrf_exempt
 @require_http_methods(["POST"])
-def calendar_sync_ambassador_view(request: HttpRequest) -> HttpResponse:
+async def calendar_sync_ambassador_view(request: HttpRequest) -> HttpResponse:
     """POST `/api/tasks/calendar-sync-ambassador`."""
     if not _secret_ok(request):
         return HttpResponseForbidden("Forbidden")
+
+    from utils.db import run_offthread
 
     try:
         body = json.loads((request.body or b"").decode("utf-8") or "{}")
@@ -616,7 +630,7 @@ def calendar_sync_ambassador_view(request: HttpRequest) -> HttpResponse:
     try:
         from events.jobs.google_calendar_jobs import EventGoogleCalendarJob
 
-        EventGoogleCalendarJob(event_id).send_to_ambassadors()
+        await run_offthread(lambda: EventGoogleCalendarJob(event_id).send_to_ambassadors())
     except Exception:  # noqa: BLE001
         logger.warning("calendar-sync-ambassador failed event=%s", event_id, exc_info=True)
         return JsonResponse({"ok": False}, status=200)
@@ -626,10 +640,12 @@ def calendar_sync_ambassador_view(request: HttpRequest) -> HttpResponse:
 
 @csrf_exempt
 @require_http_methods(["POST"])
-def notify_nearby_bas_view(request: HttpRequest) -> HttpResponse:
+async def notify_nearby_bas_view(request: HttpRequest) -> HttpResponse:
     """POST `/api/tasks/notify-nearby-bas`."""
     if not _secret_ok(request):
         return HttpResponseForbidden("Forbidden")
+
+    from utils.db import run_offthread
 
     try:
         body = json.loads((request.body or b"").decode("utf-8") or "{}")
@@ -643,7 +659,7 @@ def notify_nearby_bas_view(request: HttpRequest) -> HttpResponse:
     try:
         from jobs.notifications import _run_notify_nearby_bas_task
 
-        _run_notify_nearby_bas_task(job_id)
+        await run_offthread(_run_notify_nearby_bas_task, job_id)
     except Exception:  # noqa: BLE001
         logger.warning("notify-nearby-bas failed job=%s", job_id, exc_info=True)
         return JsonResponse({"ok": False}, status=200)
@@ -653,10 +669,12 @@ def notify_nearby_bas_view(request: HttpRequest) -> HttpResponse:
 
 @csrf_exempt
 @require_http_methods(["POST"])
-def send_push_view(request: HttpRequest) -> HttpResponse:
+async def send_push_view(request: HttpRequest) -> HttpResponse:
     """POST `/api/tasks/send-push`."""
     if not _secret_ok(request):
         return HttpResponseForbidden("Forbidden")
+
+    from utils.db import run_offthread
 
     try:
         body = json.loads((request.body or b"").decode("utf-8") or "{}")
@@ -669,7 +687,8 @@ def send_push_view(request: HttpRequest) -> HttpResponse:
     try:
         from ambassadors.push import _send_push_to_user_sync
 
-        _send_push_to_user_sync(
+        await run_offthread(
+            _send_push_to_user_sync,
             body["user_id"],
             title=str(body.get("title") or ""),
             body=str(body.get("body") or ""),

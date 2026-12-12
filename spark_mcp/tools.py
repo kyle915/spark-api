@@ -36,7 +36,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, timedelta
 
-from django.db.models import Count, Q
+from django.db.models import Count, Exists, OuterRef, Q
 
 from . import conf
 
@@ -2402,9 +2402,10 @@ def _year_elapsed_pct(year: int, today: date) -> float:
 def get_activation_plan_pacing(ctx: ToolContext, args: dict) -> tuple[dict, int]:
     """Active ActivationPlan progress, PlanRecapLink counts, and annual TenantGoal pacing."""
     from events.activation_plans import _outcomes_by_plan_ids, _pipeline_for_plan
-    from events.models import ActivationPlan
+    from events.models import ActivationPlan, Request
     from recaps.models import PlanRecapLink
     from recaps.report_types import _build_tenant_goals
+    from utils.graphql.territory import request_chains_q, request_states_q
 
     today = _ops_today()
     raw_stage = str(args.get("stage") or "active").strip().lower()
@@ -2414,10 +2415,80 @@ def get_activation_plan_pacing(ctx: ToolContext, args: dict) -> tuple[dict, int]
             "stage must be one of: active, all, draft, proposed, completed."
         )
     year = _int_arg(args, "year", today.year, 2020, 2100)
+    raw_month = _clean_text_arg(args.get("month"), "month")
+    fm_month = raw_month or "all"
+    yr_elapsed = _year_elapsed_pct(year, today)
 
+    state_arg = _clean_state_arg(args.get("state"))
+    chain_arg = _clean_text_arg(args.get("chain"), "chain")
+    states = _effective_states(ctx, arg_state=state_arg, arg_states=args.get("states"))
+    chains = _effective_chains(ctx, arg_chain=chain_arg, arg_chains=args.get("chains"))
+    dist_ids = _effective_distributor_ids(ctx)
+
+    # Agency & distributor isolation: consolidated brand-wide budget/spend is
+    # hidden from distributor-scoped callers and outside field agencies.
+    can_view_consolidated_spend = True
+    if dist_ids:
+        can_view_consolidated_spend = False
+    else:
+        try:
+            _brand_workspace_access(ctx)
+        except ToolInputError:
+            can_view_consolidated_spend = False
+        except RuntimeError as exc:
+            if "Database access not allowed" not in str(exc):
+                raise
+
+    empty_fm_plans: dict = {
+        "has_plans": False,
+        "period": fm_month,
+        "total_events": 0,
+        "summary": {},
+        "rows": [],
+    }
+    if _is_impossible_scope(states, chains):
+        return (
+            {
+                "brand": ctx.tenant_name,
+                "stage_filter": raw_stage,
+                "as_of": today.isoformat(),
+                "consolidated_spend_hidden": not can_view_consolidated_spend,
+                "plan_count": 0,
+                "off_pace_plan_count": 0,
+                "field_plan_recap_links_count": 0,
+                "plans": [],
+                "field_marketing_plans": empty_fm_plans,
+                "annual_goals": {
+                    "year": year,
+                    "year_elapsed_pct": yr_elapsed,
+                    "has_targets": False,
+                    "items": [],
+                },
+            },
+            0,
+        )
+
+    has_scope = bool(dist_ids or states or chains)
     plan_qs = ActivationPlan.objects.filter(tenant_id=ctx.tenant_id)
     if raw_stage != "all":
         plan_qs = plan_qs.filter(stage=raw_stage)
+    if has_scope:
+        req_scope = Request.objects.filter(
+            activation_plan_id=OuterRef("pk"),
+            deleted_at__isnull=True,
+        )
+        if dist_ids:
+            req_scope = req_scope.filter(distributor_id__in=dist_ids)
+        if states:
+            st_q = request_states_q(states)
+            if st_q is not None:
+                req_scope = req_scope.filter(st_q)
+        if chains:
+            ch_q = request_chains_q(chains)
+            if ch_q is not None:
+                req_scope = req_scope.filter(ch_q)
+        plan_qs = plan_qs.filter(Exists(req_scope))
+
     plans = list(plan_qs.order_by("-start_date", "-created_at")[:20])
     plan_ids = [p.id for p in plans]
 
@@ -2435,14 +2506,28 @@ def get_activation_plan_pacing(ctx: ToolContext, args: dict) -> tuple[dict, int]
         recap__approved=True,
         recap__archived_at__isnull=True,
     )
+    link_scope_q = Q()
+    if dist_ids:
+        link_scope_q &= Q(plan__request__distributor_id__in=dist_ids)
+    if states:
+        st_link_q = request_states_q(states, prefix="plan__request__")
+        if st_link_q is not None:
+            link_scope_q &= st_link_q
+    if chains:
+        ch_link_q = request_chains_q(chains, prefix="plan__request__")
+        if ch_link_q is not None:
+            link_scope_q &= ch_link_q
+
     links_by_activation_plan: dict[int, int] = {}
     if plan_ids:
+        per_plan_links_qs = PlanRecapLink.objects.filter(
+            plan__tenant_id=ctx.tenant_id,
+            plan__request__activation_plan_id__in=plan_ids,
+        )
+        if has_scope:
+            per_plan_links_qs = per_plan_links_qs.filter(link_scope_q)
         for row in (
-            PlanRecapLink.objects.filter(
-                plan__tenant_id=ctx.tenant_id,
-                plan__request__activation_plan_id__in=plan_ids,
-            )
-            .filter(approved_link_q)
+            per_plan_links_qs.filter(approved_link_q)
             .values("plan__request__activation_plan_id")
             .annotate(cnt=Count("id"))
         ):
@@ -2450,11 +2535,10 @@ def get_activation_plan_pacing(ctx: ToolContext, args: dict) -> tuple[dict, int]
             if ap_id is not None:
                 links_by_activation_plan[int(ap_id)] = int(row["cnt"] or 0)
 
-    tenant_field_plan_links = (
-        PlanRecapLink.objects.filter(plan__tenant_id=ctx.tenant_id)
-        .filter(approved_link_q)
-        .count()
-    )
+    tenant_links_qs = PlanRecapLink.objects.filter(plan__tenant_id=ctx.tenant_id)
+    if has_scope:
+        tenant_links_qs = tenant_links_qs.filter(link_scope_q)
+    tenant_field_plan_links = tenant_links_qs.filter(approved_link_q).count()
 
     def _ratio_pct(actual: float | int, target: float | int | None) -> float | None:
         if target is None or float(target) <= 0:
@@ -2489,6 +2573,32 @@ def get_activation_plan_pacing(ctx: ToolContext, args: dict) -> tuple[dict, int]
         else:
             pacing_status = "on_track"
 
+        targets_block: dict = {
+            "target_count": p.target_count,
+            "target_samples": p.target_samples,
+            "target_units_sold": p.target_units_sold,
+            "target_cases": p.target_cases,
+        }
+        actuals_block: dict = {
+            "activations_verified": pipe.verified,
+            "activations_executed": pipe.executed,
+            "samples_distributed": samples_actual,
+            "consumers_sampled": consumers_actual,
+            "units_sold": units_actual,
+            "cases_committed": cases_actual,
+            "conversion_pct": getattr(out, "conversion_pct", None),
+        }
+        completion_block: dict = {
+            "count_pct": count_pct,
+            "samples_pct": samples_pct,
+            "units_sold_pct": units_pct,
+            "cases_pct": cases_pct,
+        }
+        if can_view_consolidated_spend:
+            targets_block["budget_dollars"] = budget_target
+            actuals_block["actual_spend_usd"] = spend_actual
+            completion_block["budget_utilization_pct"] = budget_pct
+
         plan_rows.append(
             {
                 "plan_name": p.name,
@@ -2507,35 +2617,19 @@ def get_activation_plan_pacing(ctx: ToolContext, args: dict) -> tuple[dict, int]
                     "verified": pipe.verified,
                     "linked_field_recaps": links_by_activation_plan.get(p.id, 0),
                 },
-                "targets": {
-                    "target_count": p.target_count,
-                    "target_samples": p.target_samples,
-                    "target_units_sold": p.target_units_sold,
-                    "target_cases": p.target_cases,
-                    "budget_dollars": budget_target,
-                },
-                "actuals": {
-                    "activations_verified": pipe.verified,
-                    "activations_executed": pipe.executed,
-                    "samples_distributed": samples_actual,
-                    "consumers_sampled": consumers_actual,
-                    "units_sold": units_actual,
-                    "cases_committed": cases_actual,
-                    "actual_spend_usd": spend_actual,
-                    "conversion_pct": getattr(out, "conversion_pct", None),
-                },
-                "completion_pct": {
-                    "count_pct": count_pct,
-                    "samples_pct": samples_pct,
-                    "units_sold_pct": units_pct,
-                    "cases_pct": cases_pct,
-                    "budget_utilization_pct": budget_pct,
-                },
+                "targets": targets_block,
+                "actuals": actuals_block,
+                "completion_pct": completion_block,
             }
         )
 
-    tenant_goals = _build_tenant_goals(ctx.tenant_id, year)
-    yr_elapsed = _year_elapsed_pct(year, today)
+    tenant_goals = _build_tenant_goals(
+        ctx.tenant_id,
+        year,
+        states=states,
+        chains=chains,
+        distributor_ids=dist_ids,
+    )
     goal_items = [
         {
             "metric": item.metric,
@@ -2547,84 +2641,96 @@ def get_activation_plan_pacing(ctx: ToolContext, args: dict) -> tuple[dict, int]
             "gap_vs_year_elapsed_pts": (
                 round(item.pace_pct - yr_elapsed, 1) if item.target > 0 else None
             ),
+            "expected_pace_pct": getattr(item, "expected_pace_pct", yr_elapsed),
+            "pace_gap_pts": getattr(
+                item,
+                "pace_gap_pts",
+                round(item.pace_pct - yr_elapsed, 1) if item.target > 0 else 0.0,
+            ),
+            "pace_status": getattr(item, "pace_status", "on_track"),
+            "projected_year_end": getattr(item, "projected_year_end", item.current),
+            "projected_hit_date": getattr(item, "projected_hit_date", None),
+            "remaining_needed": getattr(
+                item,
+                "remaining_needed",
+                max(0, item.target - item.current) if item.target > 0 else 0,
+            ),
+            "required_monthly_rate": getattr(item, "required_monthly_rate", 0),
+            "avg_per_demo": getattr(item, "avg_per_demo", None),
+            "estimated_demos_needed": getattr(item, "estimated_demos_needed", None),
+            "scheduled_demos_remaining": getattr(item, "scheduled_demos_remaining", 0),
         }
         for item in (tenant_goals.items or [])
     ]
     has_goal_targets = any(g["target"] > 0 for g in goal_items)
 
-    raw_month = _clean_text_arg(args.get("month"), "month")
-    fm_month = raw_month or "all"
-    field_marketing_plans: dict = {
-        "has_plans": False,
-        "period": fm_month,
-        "total_events": 0,
-        "summary": {},
-        "rows": [],
-    }
-    try:
-        from events.field_marketing import FieldMarketingError, build_board
-        from events.models import FieldMarketingEvent
-        from tenants.models import Tenant
+    field_marketing_plans: dict = dict(empty_fm_plans)
+    if can_view_consolidated_spend and not dist_ids:
+        try:
+            from events.field_marketing import FieldMarketingError, build_board
+            from events.models import FieldMarketingEvent
+            from tenants.models import Tenant
 
-        tenant_obj = Tenant.objects.filter(id=ctx.tenant_id).first()
-        if tenant_obj is not None and (
-            raw_month
-            or FieldMarketingEvent.objects.filter(
-                tenant_id=ctx.tenant_id, deleted_at__isnull=True
-            ).exists()
-        ):
-            try:
-                board = build_board(tenant_obj, month=fm_month)
-            except FieldMarketingError as exc:
-                raise ToolInputError(str(exc)) from exc
-            board_events = list(board.get("events") or [])
-            fm_summary = {
-                k["key"]: {
-                    "label": k["label"],
-                    "planned": k["planned"],
-                    "logged": k["logged"],
-                    "unit": k["unit"],
-                    **({"monthly_target": k["target"]} if fm_month != "all" else {}),
+            tenant_obj = Tenant.objects.filter(id=ctx.tenant_id).first()
+            if tenant_obj is not None and (
+                raw_month
+                or FieldMarketingEvent.objects.filter(
+                    tenant_id=ctx.tenant_id, deleted_at__isnull=True
+                ).exists()
+            ):
+                try:
+                    board = build_board(tenant_obj, month=fm_month)
+                except FieldMarketingError as exc:
+                    raise ToolInputError(str(exc)) from exc
+                board_events = list(board.get("events") or [])
+                fm_summary = {
+                    k["key"]: {
+                        "label": k["label"],
+                        "planned": k["planned"],
+                        "logged": k["logged"],
+                        "unit": k["unit"],
+                        **({"monthly_target": k["target"]} if fm_month != "all" else {}),
+                    }
+                    for k in (board.get("kpis") or [])
+                    if isinstance(k, dict) and k.get("key")
                 }
-                for k in (board.get("kpis") or [])
-                if isinstance(k, dict) and k.get("key")
-            }
-            fm_rows = [
-                {
-                    "name": ev.get("name") or "",
-                    "market": ev.get("market_label") or ev.get("market") or "",
-                    "activity": ev.get("activity_label") or ev.get("activity") or "",
-                    "starts_on": ev.get("starts_on"),
-                    "days": ev.get("days"),
-                    "status": ev.get("status"),
-                    "planned_full_cans": ev.get("planned_full_cans"),
-                    "logged_full_cans": ev.get("logged_full_cans"),
-                    "planned_pour_samples": ev.get("planned_pour_samples"),
-                    "logged_pour_samples": ev.get("logged_pour_samples"),
-                    "logged_days": ev.get("logged_days"),
-                    "planned_emails": ev.get("planned_emails"),
-                    "logged_emails": ev.get("logged_emails"),
-                    "results_counted": ev.get("results_counted"),
+                fm_rows = [
+                    {
+                        "name": ev.get("name") or "",
+                        "market": ev.get("market_label") or ev.get("market") or "",
+                        "activity": ev.get("activity_label") or ev.get("activity") or "",
+                        "starts_on": ev.get("starts_on"),
+                        "days": ev.get("days"),
+                        "status": ev.get("status"),
+                        "planned_full_cans": ev.get("planned_full_cans"),
+                        "logged_full_cans": ev.get("logged_full_cans"),
+                        "planned_pour_samples": ev.get("planned_pour_samples"),
+                        "logged_pour_samples": ev.get("logged_pour_samples"),
+                        "logged_days": ev.get("logged_days"),
+                        "planned_emails": ev.get("planned_emails"),
+                        "logged_emails": ev.get("logged_emails"),
+                        "results_counted": ev.get("results_counted"),
+                    }
+                    for ev in board_events[:25]
+                ]
+                field_marketing_plans = {
+                    "has_plans": bool(board_events),
+                    "period": board.get("month_label") or fm_month,
+                    "total_events": len(board_events),
+                    "summary": fm_summary,
+                    "rows": fm_rows,
                 }
-                for ev in board_events[:25]
-            ]
-            field_marketing_plans = {
-                "has_plans": bool(board_events),
-                "period": board.get("month_label") or fm_month,
-                "total_events": len(board_events),
-                "summary": fm_summary,
-                "rows": fm_rows,
-            }
-    except ToolInputError:
-        raise
-    except Exception:  # noqa: BLE001
-        pass
+        except ToolInputError:
+            raise
+        except Exception:  # noqa: BLE001
+            pass
 
     return (
         {
             "brand": ctx.tenant_name,
             "stage_filter": raw_stage,
             "as_of": today.isoformat(),
+            "consolidated_spend_hidden": not can_view_consolidated_spend,
             "plan_count": len(plan_rows),
             "off_pace_plan_count": sum(
                 1 for r in plan_rows if r["pacing_status"] == "off_pace"
@@ -2949,6 +3055,8 @@ def get_period_change_drivers(ctx: ToolContext, args: dict) -> tuple[dict, int]:
                 "start_date": start.isoformat(),
                 "end_date": end.isoformat(),
                 "available": False,
+                "conversion_delta_pts": None,
+                "drivers": [],
                 "message": (
                     "Not enough approved recaps in either the selected period or the "
                     "equal-length preceding period to attribute change drivers."
@@ -2967,6 +3075,21 @@ def get_period_change_drivers(ctx: ToolContext, args: dict) -> tuple[dict, int]:
         summary_text = ""
     prev_start = facts.get("previous_start")
     prev_end = facts.get("previous_end")
+    structured_drivers = [
+        {
+            "dimension": d.get("dimension"),
+            "key": d.get("key"),
+            "label": d.get("label"),
+            "metric": d.get("metric"),
+            "delta": d.get("delta"),
+            "prior_value": d.get("prior_value"),
+            "current_value": d.get("current_value"),
+            "direction": d.get("direction"),
+            "share_of_change_pct": d.get("share_of_change_pct"),
+        }
+        for d in (facts.get("drivers") or [])
+        if isinstance(d, dict)
+    ]
     return (
         {
             "brand": ctx.tenant_name,
@@ -2986,9 +3109,11 @@ def get_period_change_drivers(ctx: ToolContext, args: dict) -> tuple[dict, int]:
             "is_about_level": bool(facts.get("level")),
             "recaps": facts.get("recaps"),
             "recaps_before": facts.get("recaps_before"),
+            "conversion_delta_pts": facts.get("conversion_delta_pts"),
             "volume_driver": facts.get("driver"),
             "conversion_driver": facts.get("conversion"),
             "product_driver": facts.get("product"),
+            "drivers": structured_drivers,
             "summary": summary_text,
             "basis": (
                 "Deterministic period-over-period attribution comparing approved recaps "
@@ -2996,7 +3121,7 @@ def get_period_change_drivers(ctx: ToolContext, args: dict) -> tuple[dict, int]:
                 "(state, store, new/lost doors, conversion shift, and SKU sample shifts)."
             ),
         },
-        1,
+        max(1, len(structured_drivers)),
     )
 
 
@@ -3361,10 +3486,12 @@ TOOLS: dict[str, Tool] = {
             "get_activation_plan_pacing",
             "Activation plan & goal pacing",
             "Active ActivationPlan progress against target_count, target_samples, "
-            "target_units_sold, target_cases, and budget_dollars alongside window "
-            "time-elapsed %, linked field-plan recaps, field marketing plan pacing "
-            "(planned vs logged cans, pour samples, sponsorship days, retail support, "
-            "consumer emails), and annual TenantGoal progress.",
+            "target_units_sold, target_cases, and (for full brand members) budget_dollars "
+            "alongside window time-elapsed %, linked field-plan recaps, field marketing "
+            "plan pacing, and annual TenantGoal forecasting (expected_pace_pct, pace_gap_pts, "
+            "pace_status, projected_year_end, projected_hit_date, remaining_needed, "
+            "required_monthly_rate, avg_per_demo, estimated_demos_needed, "
+            "scheduled_demos_remaining).",
             {
                 "type": "object",
                 "properties": {
@@ -3382,6 +3509,14 @@ TOOLS: dict[str, Tool] = {
                     "month": {
                         "type": "string",
                         "description": "Optional YYYY-MM month filter for field marketing plans (default all).",
+                    },
+                    "state": {
+                        "type": "string",
+                        "description": "Optional two-letter state code (e.g. CA, TX) to scope plans and annual goals.",
+                    },
+                    "chain": {
+                        "type": "string",
+                        "description": "Optional retailer banner name filter to scope plans and annual goals.",
                     },
                 },
                 "additionalProperties": False,
@@ -3491,9 +3626,11 @@ TOOLS: dict[str, Tool] = {
             "get_period_change_drivers",
             "Period change drivers",
             "Deterministic period-over-period attribution explaining why consumers "
-            "sampled, conversion %, or SKU sampling moved compared with the equal-length "
-            "preceding window (by state, store, new/lost doors, conversion move, or "
-            "product shift). Default last 30 days.",
+            "sampled, conversion % (conversion_delta_pts), or SKU sampling moved "
+            "compared with the equal-length preceding window, including ranked "
+            "structured drivers (dimension, key, label, metric, delta, prior_value, "
+            "current_value, direction, share_of_change_pct) across chain, state, and SKU. "
+            "Default last 30 days.",
             {
                 "type": "object",
                 "properties": {

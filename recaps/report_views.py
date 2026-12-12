@@ -303,9 +303,7 @@ async def public_report_view(request: HttpRequest, token: str) -> HttpResponse:
     return await run_offthread(_public_report_sync, token)
 
 
-@csrf_exempt
-@require_http_methods(["GET"])
-def public_report_pdf_view(request: HttpRequest, token: str) -> HttpResponse:
+def _public_report_pdf_sync(request: HttpRequest, token: str) -> HttpResponse:
     """Stream the branded report PDF for a valid share token.
 
     Rate-limited per IP and cached for 10 minutes keyed by request identity +
@@ -347,12 +345,16 @@ def public_report_pdf_view(request: HttpRequest, token: str) -> HttpResponse:
     if pdf_bytes is None:
         try:
             pdf_bytes = generate_campaign_report_pdf(request_id)
-        except CampaignReportPdfError as exc:
+        except (CampaignReportPdfError, Exception):
             logger.exception(
                 "campaign_report_pdf: render failed for request_id=%s", request_id
             )
             return JsonResponse(
-                {"error": "pdf_failed", "message": str(exc)}, status=500
+                {
+                    "error": "pdf_failed",
+                    "message": "Failed to render campaign report PDF. Please try again shortly.",
+                },
+                status=500,
             )
         try:
             if pdf_bytes:
@@ -366,3 +368,12 @@ def public_report_pdf_view(request: HttpRequest, token: str) -> HttpResponse:
     )
     response["X-PDF-Cache"] = "HIT" if cache_hit else "MISS"
     return response
+
+
+@csrf_exempt
+@require_http_methods(["GET"])
+async def public_report_pdf_view(request: HttpRequest, token: str) -> HttpResponse:
+    """Async off-thread wrapper for branded campaign report PDF streaming."""
+    from utils.db import run_offthread
+
+    return await run_offthread(_public_report_pdf_sync, request, token)

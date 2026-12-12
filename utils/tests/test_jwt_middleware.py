@@ -99,7 +99,10 @@ class JwtMiddlewareStaleConnectionTests(SimpleTestCase):
         self.assertIs(result, ok)
 
     def test_middleware_attaches_user_or_error_sync_and_async(self):
-        request = self.factory.get("/api/v615204/graphql/clients")
+        request = self.factory.get(
+            "/api/v615204/graphql/clients",
+            HTTP_AUTHORIZATION="JWT test-token",
+        )
         ok = UserOrError()
 
         def get_response(_request):
@@ -115,7 +118,10 @@ class JwtMiddlewareStaleConnectionTests(SimpleTestCase):
         self.assertIs(getattr(request, USER_OR_ERROR_KEY), ok)
         self.assertEqual(response.status_code, 200)
 
-        async_request = self.factory.get("/api/v615204/graphql/clients")
+        async_request = self.factory.get(
+            "/api/v615204/graphql/clients",
+            HTTP_AUTHORIZATION="JWT test-token",
+        )
 
         async def async_get_response(_request):
             return MagicMock(status_code=200)
@@ -129,6 +135,32 @@ class JwtMiddlewareStaleConnectionTests(SimpleTestCase):
         async_resilient.assert_called_once_with(async_request)
         self.assertIs(getattr(async_request, USER_OR_ERROR_KEY), ok)
         self.assertEqual(async_response.status_code, 200)
+
+    def test_non_jwt_requests_fast_path_without_thread_hop_or_db(self):
+        from gqlauth.core.types_ import GQLAuthErrors
+
+        async def async_get_response(_request):
+            return MagicMock(status_code=200)
+
+        async_middleware = django_jwt_middleware(async_get_response)
+        for req in (
+            self.factory.get("/api/public/media/o/tok/a.jpg"),
+            self.factory.post("/mcp", HTTP_AUTHORIZATION="Bearer mcp-oauth-token"),
+            self.factory.get("/healthz", HTTP_AUTHORIZATION="JWT   "),
+        ):
+            with (
+                patch("utils.jwt_middleware._get_user_or_error_resilient") as resilient,
+                patch("utils.jwt_middleware.run_offthread") as offthread,
+                patch("utils.jwt_middleware._release_ephemeral_connections") as release,
+            ):
+                resp = asyncio.run(async_middleware(req))
+
+            self.assertEqual(resp.status_code, 200)
+            resilient.assert_not_called()
+            offthread.assert_not_called()
+            release.assert_not_called()
+            uoe = getattr(req, USER_OR_ERROR_KEY)
+            self.assertEqual(uoe.error.message, GQLAuthErrors.MISSING_TOKEN.value)
 
     def test_does_not_retry_on_pool_timeout(self):
         import psycopg_pool
@@ -153,7 +185,10 @@ class JwtMiddlewareStaleConnectionTests(SimpleTestCase):
         conn.close.assert_not_called()
 
     def test_releases_ephemeral_conn_max_age_zero_after_jwt_load(self):
-        request = self.factory.get("/api/v615204/graphql/clients")
+        request = self.factory.get(
+            "/api/v615204/graphql/clients",
+            HTTP_AUTHORIZATION="JWT test-token",
+        )
         ok = UserOrError()
         ephemeral_conn = MagicMock(
             settings_dict={"CONN_MAX_AGE": 0},

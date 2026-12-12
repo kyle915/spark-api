@@ -4430,10 +4430,10 @@ class PilotMutations:
                     and req.user.is_authenticated
                     else None
                 )
-                ip_addr = (
-                    req.META.get("HTTP_X_FORWARDED_FOR", "").split(",")[0].strip()
-                    or req.META.get("REMOTE_ADDR", "127.0.0.1")
-                )
+                from utils.abuse.identity import client_ip as _abuse_client_ip
+
+                resolved_ip = _abuse_client_ip(req)
+                ip_addr = "127.0.0.1" if resolved_ip == "unknown" else resolved_ip
                 ua = req.META.get("HTTP_USER_AGENT", "spark-self-serve")
                 marketing_attribution = {
                     "utm_source": utm_source,

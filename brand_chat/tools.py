@@ -840,6 +840,29 @@ ADMIN_OPS_TOOLS: dict[str, ChatTool] = {
             "/people/compliance",
             "Compliance Queue",
         ),
+        ChatTool(
+            "ops_ba_schedule_conflicts",
+            "BA schedule conflicts & overtime",
+            "Ignite Admin Ops only: scan upcoming shifts across all active brands "
+            "for cross-brand BA double-bookings, <30m tight turnarounds, and "
+            ">=40h weekly overtime warnings.",
+            {
+                "type": "object",
+                "properties": {
+                    "days_ahead": {
+                        "type": "integer",
+                        "description": "Number of upcoming days to scan (1-30, default 7).",
+                    },
+                    "current_brand_only": {
+                        "type": "boolean",
+                        "description": "Set true to limit reported conflicts to BAs scheduled on the active brand; false (default) scans all brands.",
+                    },
+                },
+            },
+            ops_tools.ops_ba_schedule_conflicts,
+            "/schedule",
+            "Calendar Staffing",
+        ),
     ]
 }
 

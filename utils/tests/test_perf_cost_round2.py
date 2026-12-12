@@ -188,13 +188,13 @@ def test_store_evidence_batch_matches_single_store_helper():
 def test_shift_ops_tick_guards_secret_and_records_step_heartbeats():
     rf = RequestFactory()
     unauth = rf.post("/internal/cron/shift-ops-tick")
-    assert ShiftOpsTickView.as_view()(unauth).status_code == 401
+    assert asyncio.run(ShiftOpsTickView.as_view()(unauth)).status_code == 401
 
     authed = rf.post(
         "/internal/cron/shift-ops-tick?dry_run=true",
         HTTP_X_CRON_SECRET="test-cron-secret-xyz",
     )
-    resp = ShiftOpsTickView.as_view()(authed)
+    resp = asyncio.run(ShiftOpsTickView.as_view()(authed))
     assert resp.status_code == 200
     recorded = set(CronRun.objects.values_list("name", flat=True))
     assert {

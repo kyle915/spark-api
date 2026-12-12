@@ -210,8 +210,7 @@ def _resolve_heic_jpg_sibling(blob: str, name: str) -> str:
     return blob
 
 
-@require_GET
-def media_object(request: HttpRequest, token: str, name: str = "") -> HttpResponse:
+def _media_object_sync(request: HttpRequest, token: str, name: str = "") -> HttpResponse:
     """Private-media reader. See module docstring."""
     try:
         blob = private_media.verify_token(token)
@@ -255,3 +254,13 @@ def media_object(request: HttpRequest, token: str, name: str = "") -> HttpRespon
     # unconverted HEIC siblings on demand so full-size views never 404.
     blob = _resolve_heic_jpg_sibling(blob, name)
     return _signed_redirect(blob)
+
+
+@require_GET
+async def media_object(
+    request: HttpRequest, token: str, name: str = ""
+) -> HttpResponse:
+    """Async off-thread private-media reader (GCS + HEIC self-heal + thumbs)."""
+    from utils.db import run_offthread
+
+    return await run_offthread(_media_object_sync, request, token, name)

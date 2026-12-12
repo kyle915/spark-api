@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from datetime import date, timedelta
 from decimal import Decimal
@@ -494,8 +495,12 @@ class TestWave9AiTerritoryAndCaching(AmbassadorsGraphQLTestCase):
             "recaps.share_views.render_shared_recap_pdf",
             return_value=b"%PDF-1.4 wave9",
         ) as mock_render:
-            r1 = public_recap_pdf_view(rf.get(f"/api/public/recap/{token}/pdf"), token)
-            r2 = public_recap_pdf_view(rf.get(f"/api/public/recap/{token}/pdf"), token)
+            r1 = asyncio.run(
+                public_recap_pdf_view(rf.get(f"/api/public/recap/{token}/pdf"), token)
+            )
+            r2 = asyncio.run(
+                public_recap_pdf_view(rf.get(f"/api/public/recap/{token}/pdf"), token)
+            )
         assert r1.status_code == 200
         assert r2.status_code == 200
         assert r1["X-PDF-Cache"] == "MISS"

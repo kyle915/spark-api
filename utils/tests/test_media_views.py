@@ -1,5 +1,7 @@
 """Inline recap-video playback redirects."""
 
+import asyncio
+
 from django.test import RequestFactory
 from django.urls import resolve
 
@@ -110,10 +112,12 @@ class TestMediaObjectHeicSelfHeal:
             PRIVATE_MEDIA_TOKEN_KEYS="k1:secret",
         ):
             token = private_media.mint_token("recaps/abc/IMG_77.jpg")
-            resp = media_views.media_object(
-                RequestFactory().get(f"/api/public/media/o/{token}/IMG_77.jpg"),
-                token,
-                "IMG_77.jpg",
+            resp = asyncio.run(
+                media_views.media_object(
+                    RequestFactory().get(f"/api/public/media/o/{token}/IMG_77.jpg"),
+                    token,
+                    "IMG_77.jpg",
+                )
             )
 
         assert resp.status_code == 302
