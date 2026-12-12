@@ -1309,7 +1309,7 @@ async def _is_client_only_user(info: strawberry.Info) -> bool:
     if user is None or not getattr(user, "is_authenticated", False):
         return False
     role_slug, is_staff, is_super, email = await resolve_request_user_access(
-        user
+        user, request=request
     )
     # A removed Ignite admin (on IGNITE_ADMIN_EXCLUDE) is no longer privileged:
     # treat them as a restricted user here so they get the approved-only view,
@@ -1569,6 +1569,42 @@ async def _custom_recaps_list_queryset(
     return queryset
 
 
+def _recap_photos_count_annotation(*, exclude_paperwork: bool):
+    """Correlated scalar Subquery counting visible image RecapFiles per Recap."""
+    recap_photos_count_sq = (
+        models.RecapFile.objects.filter(
+            types.visible_photo_file_q("file", exclude_paperwork=exclude_paperwork),
+            recap_id=OuterRef("pk"),
+        )
+        .order_by()
+        .values("recap_id")
+        .annotate(_cnt=Count("id"))
+        .values("_cnt")[:1]
+    )
+    return Coalesce(
+        Subquery(recap_photos_count_sq, output_field=IntegerField()),
+        Value(0),
+    )
+
+
+def _custom_recap_photos_count_annotation(*, exclude_paperwork: bool):
+    """Correlated scalar Subquery counting visible image CustomRecapFiles per CustomRecap."""
+    custom_photos_count_sq = (
+        models.CustomRecapFile.objects.filter(
+            types.visible_photo_file_q("url", exclude_paperwork=exclude_paperwork),
+            custom_recap_id=OuterRef("pk"),
+        )
+        .order_by()
+        .values("custom_recap_id")
+        .annotate(_cnt=Count("id"))
+        .values("_cnt")[:1]
+    )
+    return Coalesce(
+        Subquery(custom_photos_count_sq, output_field=IntegerField()),
+        Value(0),
+    )
+
+
 @strawberry.type
 class RecapQueries:
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
@@ -1600,10 +1636,12 @@ class RecapQueries:
         queryset = with_recap_type(
             queryset, getattr(filters, "recap_type", None) if filters else None
         )
+        client_only = await _is_client_only_user(info)
         # List cards only need hero + count + flat event labels.
-        # Use a correlated scalar Subquery for `_recap_files_count` instead of a
-        # full-table `LEFT OUTER JOIN + GROUP BY` so `queryset.count()` stays an
-        # index scan and file counts only run on the <= 50 returned page rows.
+        # Use a correlated scalar Subquery for `_recap_files_count` and
+        # `_recap_photos_count` instead of a full-table `LEFT OUTER JOIN +
+        # GROUP BY` so `queryset.count()` stays an index scan and file counts
+        # only run on the <= 50 returned page rows.
         recap_files_count_sq = (
             models.RecapFile.objects.filter(recap_id=OuterRef("pk"))
             .order_by()
@@ -1635,19 +1673,16 @@ class RecapQueries:
                 _recap_files_count=Coalesce(
                     Subquery(recap_files_count_sq, output_field=IntegerField()),
                     Value(0),
-                )
+                ),
+                _recap_photos_count=_recap_photos_count_annotation(
+                    exclude_paperwork=client_only
+                ),
             )
             .prefetch_related(
                 Prefetch(
                     "recap_files",
                     queryset=models.RecapFile.objects.filter(
-                        Q(file__iendswith=".jpg")
-                        | Q(file__iendswith=".jpeg")
-                        | Q(file__iendswith=".png")
-                        | Q(file__iendswith=".webp")
-                        | Q(file__iendswith=".gif")
-                        | Q(file__iendswith=".heic")
-                        | Q(file__iendswith=".heif")
+                        types.visible_photo_file_q("file")
                     )
                     .select_related("file_recap_category", "file_type")
                     .order_by("id"),
@@ -1833,6 +1868,7 @@ class RecapQueries:
         queryset = with_recap_type(
             queryset, getattr(filters, "recap_type", None) if filters else None
         )
+        client_only = await _is_client_only_user(info)
         needs_full_fields = _selection_requests_node_field(info, "customField")
         needs_samples = _selection_requests_node_field(
             info, "customRecapProductSample"
@@ -1868,13 +1904,7 @@ class RecapQueries:
             Prefetch(
                 "custom_recap_files",
                 queryset=models.CustomRecapFile.objects.filter(
-                    Q(url__iendswith=".jpg")
-                    | Q(url__iendswith=".jpeg")
-                    | Q(url__iendswith=".png")
-                    | Q(url__iendswith=".webp")
-                    | Q(url__iendswith=".gif")
-                    | Q(url__iendswith=".heic")
-                    | Q(url__iendswith=".heif")
+                    types.visible_photo_file_q("url")
                 )
                 .select_related("file_type", "file_recap_category")
                 .order_by("id"),
@@ -1938,7 +1968,10 @@ class RecapQueries:
                 _custom_recap_files_count=Coalesce(
                     Subquery(custom_files_count_sq, output_field=IntegerField()),
                     Value(0),
-                )
+                ),
+                _custom_recap_photos_count=_custom_recap_photos_count_annotation(
+                    exclude_paperwork=client_only
+                ),
             )
             .prefetch_related(*list_prefetches)
         )

@@ -13,9 +13,10 @@ straight into any brand's queue in one click.
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone as dt_timezone
 
-from django.db.models import Count, Q
+from django.db.models import Count, Min, Q
+from django.db.models.functions import Coalesce
 from django.http import HttpRequest, JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
@@ -33,6 +34,174 @@ from tenants.models import ARCHIVED_NAME_PREFIX, Tenant
 from tenants.types import _tenant_image_url
 from utils.graphql.permissions import user_grants_ignite_admin
 
+_KIND_PRIORITY: dict[str, int] = {
+    "approval": 0,
+    "recap": 1,
+    "walkup": 2,
+    "receipt": 3,
+}
+
+_KIND_TARGET_PATH: dict[str, str] = {
+    "approval": "/approvals",
+    "recap": "/recaps/list?status=pending",
+    "walkup": "/walkups",
+    "receipt": "/receipts",
+}
+
+
+def _to_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if timezone.is_naive(dt):
+        return timezone.make_aware(dt, dt_timezone.utc)
+    return dt.astimezone(dt_timezone.utc)
+
+
+def format_age_label(age_hours: float | None) -> str:
+    """Format a pending item's age in hours as a concise label (e.g. '5d', '18h', '45m', '<1m')."""
+    if age_hours is None:
+        return ""
+    hours = max(0.0, float(age_hours))
+    if hours >= 24.0:
+        return f"{int(hours // 24)}d"
+    if hours >= 1.0:
+        return f"{int(hours)}h"
+    minutes = int(hours * 60)
+    if minutes < 1:
+        return "<1m"
+    return f"{minutes}m"
+
+
+def _record_oldest(
+    oldest_by_tid: dict[int, dict[str, datetime]],
+    tid: int,
+    kind: str,
+    ts: datetime | None,
+) -> None:
+    dt = _to_utc(ts)
+    if dt is None:
+        return
+    per_kind = oldest_by_tid[tid]
+    prev = per_kind.get(kind)
+    if prev is None or dt < prev:
+        per_kind[kind] = dt
+
+
+def _is_overdue_candidate(
+    kind: str, dt: datetime, *, cutoff72: datetime, cutoff24: datetime
+) -> bool:
+    if kind == "approval":
+        return dt <= cutoff72
+    if kind == "recap":
+        return dt <= cutoff24
+    return False
+
+
+def _pick_oldest_pending(
+    per_kind: dict[str, datetime] | None,
+    *,
+    now: datetime,
+) -> tuple[dict, datetime | None, bool]:
+    """Select the single oldest actionable item for one brand.
+
+    Prefers strictly older timestamps; on exact ties prefers overdue
+    approvals/recaps, then queue priority (approval > recap > walkup > receipt).
+    """
+    empty = {
+        "oldestPendingAt": None,
+        "oldestPendingHours": None,
+        "oldestPendingAgeLabel": "",
+        "oldestPendingKind": None,
+        "oldestPendingTargetPath": None,
+    }
+    if not per_kind:
+        return empty, None, False
+
+    now_utc = _to_utc(now)
+    assert now_utc is not None
+    cutoff72 = now_utc - timedelta(hours=72)
+    cutoff24 = now_utc - timedelta(hours=24)
+
+    best_kind: str | None = None
+    best_dt: datetime | None = None
+    best_overdue = False
+    best_rank: tuple[datetime, int, int] | None = None
+
+    for kind, raw_dt in per_kind.items():
+        if kind not in _KIND_PRIORITY:
+            continue
+        dt = _to_utc(raw_dt)
+        if dt is None:
+            continue
+        is_overdue = _is_overdue_candidate(
+            kind, dt, cutoff72=cutoff72, cutoff24=cutoff24
+        )
+        rank = (dt, 0 if is_overdue else 1, _KIND_PRIORITY[kind])
+        if best_rank is None or rank < best_rank:
+            best_rank = rank
+            best_kind = kind
+            best_dt = dt
+            best_overdue = is_overdue
+
+    if best_kind is None or best_dt is None:
+        return empty, None, False
+
+    raw_hours = max(0.0, (now_utc - best_dt).total_seconds() / 3600.0)
+    return (
+        {
+            "oldestPendingAt": best_dt.isoformat(),
+            "oldestPendingHours": round(raw_hours, 1),
+            "oldestPendingAgeLabel": format_age_label(raw_hours),
+            "oldestPendingKind": best_kind,
+            "oldestPendingTargetPath": _KIND_TARGET_PATH[best_kind],
+        },
+        best_dt,
+        best_overdue,
+    )
+
+
+def _pick_global_oldest_item(
+    returned_brands: list[dict],
+    oldest_meta_by_uuid: dict[str, tuple[datetime | None, bool]],
+) -> dict | None:
+    """Pick the single oldest outstanding item across all returned brands."""
+    best_brand: dict | None = None
+    best_rank: tuple[datetime, int, int, int, str] | None = None
+
+    for brand in returned_brands:
+        dt, is_overdue = oldest_meta_by_uuid.get(brand["uuid"], (None, False))
+        kind = brand.get("oldestPendingKind")
+        if dt is None or kind not in _KIND_PRIORITY:
+            continue
+        rank = (
+            dt,
+            0 if is_overdue else 1,
+            _KIND_PRIORITY[kind],
+            -int(brand.get("urgencyScore") or 0),
+            (brand.get("name") or "").lower(),
+        )
+        if best_rank is None or rank < best_rank:
+            best_rank = rank
+            best_brand = brand
+
+    if best_brand is None:
+        return None
+
+    return {
+        "tenantUuid": best_brand["uuid"],
+        "tenantId": best_brand["id"],
+        "tenantName": best_brand["name"],
+        "tenantSlug": best_brand["tenantSlug"],
+        "requestUrlName": best_brand["requestUrlName"],
+        "logo": best_brand["logo"],
+        "checkinCode": best_brand["checkinCode"],
+        "oldestPendingAt": best_brand["oldestPendingAt"],
+        "oldestPendingHours": best_brand["oldestPendingHours"],
+        "oldestPendingAgeLabel": best_brand["oldestPendingAgeLabel"],
+        "oldestPendingKind": best_brand["oldestPendingKind"],
+        "targetPath": best_brand["oldestPendingTargetPath"],
+    }
+
 
 def _empty_bucket() -> dict[str, int]:
     return {
@@ -46,34 +215,19 @@ def _empty_bucket() -> dict[str, int]:
     }
 
 
-def get_cross_tenant_ops_triage(*, now=None, limit: int = 25) -> dict:
-    """Compute cross-tenant actionable queue counts across active brands."""
-    now = now or timezone.now()
-    cutoff72 = now - timedelta(hours=72)
-    cutoff24 = now - timedelta(hours=24)
-
-    by_tid: dict[int, dict[str, int]] = defaultdict(_empty_bucket)
-
-    # 1. Requests waiting on approval + >72h SLA breaches
-    approval_rows = (
+def _build_triage_querysets(*, cutoff72: datetime, cutoff24: datetime):
+    """Build the 5 batched GROUP BY querysets (exposed for SQL compilation tests)."""
+    approval_qs = (
         Request.objects.filter(deleted_at__isnull=True, tenant_id__isnull=False)
         .filter(_status_q(*APPROVAL_SLUGS))
         .values("tenant_id")
         .annotate(
             pending=Count("pk"),
             overdue=Count("pk", filter=Q(created_at__lte=cutoff72)),
+            oldest=Min("created_at"),
         )
     )
-    for row in approval_rows:
-        tid = row["tenant_id"]
-        if tid is None:
-            continue
-        bucket = by_tid[int(tid)]
-        bucket["pendingApprovals"] += int(row["pending"] or 0)
-        bucket["overdueApprovals72h"] += int(row["overdue"] or 0)
-
-    # 2. Legacy recaps awaiting review + >24h aging
-    legacy_recap_rows = (
+    legacy_recap_qs = (
         Recap.objects.filter(
             legacy_filed_q(),
             approved=False,
@@ -88,18 +242,10 @@ def get_cross_tenant_ops_triage(*, now=None, limit: int = 25) -> dict:
                 filter=Q(submited_at__lte=cutoff24)
                 | Q(submited_at__isnull=True, created_at__lte=cutoff24),
             ),
+            oldest=Min(Coalesce("submited_at", "created_at")),
         )
     )
-    for row in legacy_recap_rows:
-        tid = row["event__tenant_id"]
-        if tid is None:
-            continue
-        bucket = by_tid[int(tid)]
-        bucket["recapsNeedsReview"] += int(row["pending"] or 0)
-        bucket["overdueRecaps24h"] += int(row["overdue"] or 0)
-
-    # 3. Custom recaps awaiting review + >24h aging
-    custom_recap_rows = (
+    custom_recap_qs = (
         CustomRecap.objects.filter(
             custom_filed_q(),
             approved=False,
@@ -114,34 +260,22 @@ def get_cross_tenant_ops_triage(*, now=None, limit: int = 25) -> dict:
                 filter=Q(submitted_at__lte=cutoff24)
                 | Q(submitted_at__isnull=True, created_at__lte=cutoff24),
             ),
+            oldest=Min(Coalesce("submitted_at", "created_at")),
         )
     )
-    for row in custom_recap_rows:
-        tid = row["event__tenant_id"]
-        if tid is None:
-            continue
-        bucket = by_tid[int(tid)]
-        bucket["recapsNeedsReview"] += int(row["pending"] or 0)
-        bucket["overdueRecaps24h"] += int(row["overdue"] or 0)
-
-    # 4. Walk-up shifts awaiting confirmation
-    walkup_rows = (
+    walkup_qs = (
         AmbassadorEvent.objects.filter(
             source=AmbassadorEvent.SOURCE_WALKUP,
             is_approved=False,
             tenant_id__isnull=False,
         )
         .values("tenant_id")
-        .annotate(pending=Count("pk"))
+        .annotate(
+            pending=Count("pk"),
+            oldest=Min("created_at"),
+        )
     )
-    for row in walkup_rows:
-        tid = row["tenant_id"]
-        if tid is None:
-            continue
-        by_tid[int(tid)]["pendingWalkups"] += int(row["pending"] or 0)
-
-    # 5. Consumer receipts awaiting review or validated awaiting payout
-    receipt_rows = (
+    receipt_qs = (
         ConsumerReceipt.objects.filter(
             status__in=(
                 ConsumerReceipt.STATUS_PENDING,
@@ -160,15 +294,93 @@ def get_cross_tenant_ops_triage(*, now=None, limit: int = 25) -> dict:
                     paid_at__isnull=True,
                 ),
             ),
+            oldest=Min("submitted_at"),
         )
     )
+    return approval_qs, legacy_recap_qs, custom_recap_qs, walkup_qs, receipt_qs
+
+
+def get_cross_tenant_ops_triage(*, now=None, limit: int = 25) -> dict:
+    """Compute cross-tenant actionable queue counts across active brands."""
+    now_utc = _to_utc(now or timezone.now())
+    assert now_utc is not None
+    cutoff72 = now_utc - timedelta(hours=72)
+    cutoff24 = now_utc - timedelta(hours=24)
+
+    by_tid: dict[int, dict[str, int]] = defaultdict(_empty_bucket)
+    oldest_by_tid: dict[int, dict[str, datetime]] = defaultdict(dict)
+
+    (
+        approval_rows,
+        legacy_recap_rows,
+        custom_recap_rows,
+        walkup_rows,
+        receipt_rows,
+    ) = _build_triage_querysets(cutoff72=cutoff72, cutoff24=cutoff24)
+
+    # 1. Requests waiting on approval + >72h SLA breaches
+    for row in approval_rows:
+        tid = row["tenant_id"]
+        if tid is None:
+            continue
+        tid_int = int(tid)
+        pending = int(row["pending"] or 0)
+        bucket = by_tid[tid_int]
+        bucket["pendingApprovals"] += pending
+        bucket["overdueApprovals72h"] += int(row["overdue"] or 0)
+        if pending > 0:
+            _record_oldest(oldest_by_tid, tid_int, "approval", row.get("oldest"))
+
+    # 2. Legacy recaps awaiting review + >24h aging
+    for row in legacy_recap_rows:
+        tid = row["event__tenant_id"]
+        if tid is None:
+            continue
+        tid_int = int(tid)
+        pending = int(row["pending"] or 0)
+        bucket = by_tid[tid_int]
+        bucket["recapsNeedsReview"] += pending
+        bucket["overdueRecaps24h"] += int(row["overdue"] or 0)
+        if pending > 0:
+            _record_oldest(oldest_by_tid, tid_int, "recap", row.get("oldest"))
+
+    # 3. Custom recaps awaiting review + >24h aging
+    for row in custom_recap_rows:
+        tid = row["event__tenant_id"]
+        if tid is None:
+            continue
+        tid_int = int(tid)
+        pending = int(row["pending"] or 0)
+        bucket = by_tid[tid_int]
+        bucket["recapsNeedsReview"] += pending
+        bucket["overdueRecaps24h"] += int(row["overdue"] or 0)
+        if pending > 0:
+            _record_oldest(oldest_by_tid, tid_int, "recap", row.get("oldest"))
+
+    # 4. Walk-up shifts awaiting confirmation
+    for row in walkup_rows:
+        tid = row["tenant_id"]
+        if tid is None:
+            continue
+        tid_int = int(tid)
+        pending = int(row["pending"] or 0)
+        by_tid[tid_int]["pendingWalkups"] += pending
+        if pending > 0:
+            _record_oldest(oldest_by_tid, tid_int, "walkup", row.get("oldest"))
+
+    # 5. Consumer receipts awaiting review or validated awaiting payout
     for row in receipt_rows:
         tid = row["tenant_id"]
         if tid is None:
             continue
-        bucket = by_tid[int(tid)]
-        bucket["pendingReceipts"] += int(row["pending"] or 0)
-        bucket["awaitingPayoutReceipts"] += int(row["awaiting_payout"] or 0)
+        tid_int = int(tid)
+        pending = int(row["pending"] or 0)
+        awaiting = int(row["awaiting_payout"] or 0)
+        bucket = by_tid[tid_int]
+        bucket["pendingReceipts"] += pending
+        bucket["awaitingPayoutReceipts"] += awaiting
+        if pending + awaiting > 0:
+            _record_oldest(oldest_by_tid, tid_int, "receipt", row.get("oldest"))
 
     active_tids = [
         tid
@@ -204,6 +416,7 @@ def get_cross_tenant_ops_triage(*, now=None, limit: int = 25) -> dict:
     totals["brandsWithWork"] = 0
 
     brands: list[dict] = []
+    oldest_meta_by_uuid: dict[str, tuple[datetime | None, bool]] = {}
     for tenant in tenants:
         counts = by_tid[tenant.pk]
         total_actionable = (
@@ -239,10 +452,17 @@ def get_cross_tenant_ops_triage(*, now=None, limit: int = 25) -> dict:
         totals["totalActionable"] += total_actionable
         totals["brandsWithWork"] += 1
 
+        oldest_fields, oldest_dt, oldest_overdue = _pick_oldest_pending(
+            oldest_by_tid.get(tenant.pk),
+            now=now_utc,
+        )
+        tenant_uuid_str = str(tenant.uuid)
+        oldest_meta_by_uuid[tenant_uuid_str] = (oldest_dt, oldest_overdue)
+
         brands.append(
             {
                 "id": to_base64("TenantType", tenant.pk),
-                "uuid": str(tenant.uuid),
+                "uuid": tenant_uuid_str,
                 "name": tenant.name,
                 "tenantSlug": tenant.slug,
                 "requestUrlName": tenant.request_url_name,
@@ -257,6 +477,7 @@ def get_cross_tenant_ops_triage(*, now=None, limit: int = 25) -> dict:
                 "awaitingPayoutReceipts": counts["awaitingPayoutReceipts"],
                 "totalActionable": total_actionable,
                 "urgencyScore": urgency_score,
+                **oldest_fields,
             }
         )
 
@@ -268,11 +489,15 @@ def get_cross_tenant_ops_triage(*, now=None, limit: int = 25) -> dict:
         )
     )
 
+    returned_brands = brands[:limit]
+    oldest_item = _pick_global_oldest_item(returned_brands, oldest_meta_by_uuid)
+
     return {
         "ok": True,
         "totals": totals,
-        "brands": brands[:limit],
-        "generatedAt": now.isoformat(),
+        "brands": returned_brands,
+        "oldestItem": oldest_item,
+        "generatedAt": now_utc.isoformat(),
     }
 
 

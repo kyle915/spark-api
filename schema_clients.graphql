@@ -4834,6 +4834,7 @@ type CustomRecap implements Node {
   heroImageUrl: String
   recapType: String!
   customRecapFilesCount: Int!
+  customRecapPhotosCount: Int!
   shareToken: String!
   eventDate: String
   eventAddress: String
@@ -10801,6 +10802,7 @@ type Recap implements Node {
   recapFileId: ID
   recapFiles: [RecapFile!]!
   recapFilesCount: Int!
+  recapPhotosCount: Int!
   heroFile: RecapFile
   ambassadors: [Ambassador!]! @deprecated(reason: "Use ambassador instead.")
   requestStoreManagers: [RequestStoreManager!]!

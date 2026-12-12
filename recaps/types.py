@@ -9,6 +9,7 @@ import strawberry
 from strawberry.dataloader import DataLoader
 from strawberry.relay import Node
 from typing import Iterable, List
+from django.db.models import Q
 from strawberry.scalars import JSON
 
 from events import types as event_types
@@ -597,6 +598,95 @@ def _is_image_url(url: str | None) -> bool:
     """True when the resolved URL ends in a browser-renderable image
     extension (jpg/jpeg/png/webp/gif). Mirrors the frontend isImage."""
     return bool(url and _IMAGE_URL_RE.search(url))
+
+
+# Exact image extensions used by the list-card photo prefetch and photo counts.
+_VISIBLE_PHOTO_EXTENSIONS: tuple[str, ...] = (
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".webp",
+    ".gif",
+    ".heic",
+    ".heif",
+)
+
+# Categories hidden from client/external photo counts: paperwork/receipts
+# plus explicit internal/staff-only buckets.
+_CLIENT_HIDDEN_PHOTO_CATEGORY_RE = re.compile(
+    rf"{_PAPERWORK_CATEGORY_RE.pattern}|internal|staff[\s_-]*only",
+    re.IGNORECASE,
+)
+
+
+def visible_photo_file_q(
+    field_name: str, *, exclude_paperwork: bool = False
+) -> Q:
+    """ORM predicate matching visible image files on RecapFile/CustomRecapFile.
+
+    When ``exclude_paperwork`` is True (client/external viewers), excludes
+    receipt, expense/spend, invoice, mileage, paperwork, signature, and
+    internal/staff-only categories while keeping uncategorized photos.
+    """
+    img_q = Q()
+    for ext in _VISIBLE_PHOTO_EXTENSIONS:
+        img_q |= Q(**{f"{field_name}__iendswith": ext})
+    if exclude_paperwork:
+        img_q &= Q(file_recap_category__isnull=True) | ~Q(
+            file_recap_category__name__iregex=_CLIENT_HIDDEN_PHOTO_CATEGORY_RE.pattern
+        )
+    return img_q
+
+
+def _is_visible_photo_path(raw) -> bool:
+    if not raw:
+        return False
+    path = getattr(raw, "name", None) or str(raw)
+    if not path:
+        return False
+    clean = path.split("?", 1)[0].split("#", 1)[0].strip().lower()
+    return clean.endswith(_VISIBLE_PHOTO_EXTENSIONS)
+
+
+def _is_client_hidden_photo_file(f) -> bool:
+    """True when a recap file sits in a receipt/paperwork/internal-only bucket."""
+    state = getattr(f, "_state", None)
+    cache = getattr(state, "fields_cache", None) or {}
+    category = cache.get("file_recap_category")
+    if category is None:
+        category = getattr(f, "__dict__", {}).get("file_recap_category")
+    name = getattr(category, "name", None) if category is not None else None
+    return bool(name and _CLIENT_HIDDEN_PHOTO_CATEGORY_RE.search(name))
+
+
+def _category_is_loaded(f) -> bool:
+    if getattr(f, "file_recap_category_id", None) is None:
+        return True
+    state = getattr(f, "_state", None)
+    cache = getattr(state, "fields_cache", None) or {}
+    return (
+        "file_recap_category" in cache
+        or "file_recap_category" in getattr(f, "__dict__", {})
+    )
+
+
+def _count_visible_photos(
+    files: Iterable,
+    *,
+    path_attr: str,
+    exclude_paperwork: bool,
+) -> int:
+    count = 0
+    for f in files:
+        raw = getattr(f, "__dict__", {}).get(path_attr)
+        if raw is None:
+            raw = getattr(f, path_attr, None)
+        if not _is_visible_photo_path(raw):
+            continue
+        if exclude_paperwork and _is_client_hidden_photo_file(f):
+            continue
+        count += 1
+    return count
 
 
 async def _request_confirmed_metrics(info) -> dict:
@@ -1503,6 +1593,35 @@ class Recap(Node):
         )()
 
     @strawberry.field
+    async def recap_photos_count(self, info: strawberry.Info) -> int:
+        """Count of visible image photos linked to this recap.
+
+        Counts only image files (.jpg/.jpeg/.png/.webp/.gif/.heic/.heif) and,
+        for client/external callers, excludes receipt/paperwork/internal-only
+        categories. List queryset annotates ``_recap_photos_count`` via a
+        correlated scalar Subquery (zero N+1); falls back to prefetched files
+        or a direct COUNT query when accessed outside the list resolver.
+        """
+        annotated = getattr(self, "_recap_photos_count", None)
+        if annotated is not None:
+            return int(annotated)
+        exclude_paperwork = not await _request_is_admin(info)
+        cached = _prefetched(self, "recap_files")
+        if cached is not None and (
+            not exclude_paperwork or all(_category_is_loaded(f) for f in cached)
+        ):
+            return _count_visible_photos(
+                cached, path_attr="file", exclude_paperwork=exclude_paperwork
+            )
+        return await sync_to_async(
+            lambda: models.RecapFile.objects.filter(
+                visible_photo_file_q("file", exclude_paperwork=exclude_paperwork),
+                recap=self,
+            ).count(),
+            thread_sensitive=True,
+        )()
+
+    @strawberry.field
     async def hero_file(self) -> RecapFile | None:
         """First renderable image attached to this recap, if any.
 
@@ -2140,6 +2259,35 @@ class CustomRecap(Node):
             return len(cached)
         return await sync_to_async(
             lambda: self.custom_recap_files.count(),
+            thread_sensitive=True,
+        )()
+
+    @strawberry.field
+    async def custom_recap_photos_count(self, info: strawberry.Info) -> int:
+        """Count of visible image photos attached to this custom recap.
+
+        Counts only image files (.jpg/.jpeg/.png/.webp/.gif/.heic/.heif) and,
+        for client/external callers, excludes receipt/paperwork/internal-only
+        categories. List queryset annotates ``_custom_recap_photos_count`` via
+        a correlated scalar Subquery (zero N+1); falls back to prefetched
+        files or a direct COUNT query when accessed outside the list resolver.
+        """
+        annotated = getattr(self, "_custom_recap_photos_count", None)
+        if annotated is not None:
+            return int(annotated)
+        exclude_paperwork = not await _request_is_admin(info)
+        cached = _prefetched(self, "custom_recap_files")
+        if cached is not None and (
+            not exclude_paperwork or all(_category_is_loaded(f) for f in cached)
+        ):
+            return _count_visible_photos(
+                cached, path_attr="url", exclude_paperwork=exclude_paperwork
+            )
+        return await sync_to_async(
+            lambda: models.CustomRecapFile.objects.filter(
+                visible_photo_file_q("url", exclude_paperwork=exclude_paperwork),
+                custom_recap=self,
+            ).count(),
             thread_sensitive=True,
         )()
 
