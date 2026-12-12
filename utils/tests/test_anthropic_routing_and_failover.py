@@ -449,3 +449,33 @@ def test_gpt_6_3_astra_guardrails_pricing_and_fallback_chain(settings, monkeypat
     assert out == "Fallback to 6.2 Sol succeeded."
     assert seen_models == ["gpt-6.3-astra", "gpt-6.2-sol"]
 
+
+def test_live_ai_diagnostic_probes_openai_frontier_fast_and_claude(settings, monkeypatch):
+    from utils.ai_telemetry_views import run_live_ai_diagnostics
+
+    settings.OPENAI_API_KEY = "sk-proj-1234567890abcd"
+    settings.OPENAI_MODEL = "gpt-6.1-terra"
+    settings.OPENAI_MODEL_REASONING = "gpt-6.3-astra"
+    settings.ANTHROPIC_API_KEY = ""
+
+    def fake_post(url, payload, headers, *, timeout):
+        assert "openai.com" in url
+        return {
+            "model": payload["model"],
+            "choices": [{"message": {"role": "assistant", "content": "OK"}}],
+            "usage": {"prompt_tokens": 8, "completion_tokens": 4},
+        }
+
+    monkeypatch.setattr(ai_text, "_post_json", fake_post)
+    diag = run_live_ai_diagnostics()
+    assert diag["allConfiguredHealthy"] is True
+    by_tier = {p["tier"]: p for p in diag["probes"]}
+    assert by_tier["frontier_reasoning"]["ok"] is True
+    assert by_tier["frontier_reasoning"]["resolvedModel"] == "gpt-6.3-astra"
+    assert by_tier["frontier_reasoning"]["keyHint"] == "sk-pro…abcd"
+    assert by_tier["fast_extraction"]["ok"] is True
+    assert by_tier["fast_extraction"]["resolvedModel"] == "gpt-6.1-terra"
+    assert by_tier["prose_and_chat"]["status"] == "standby"
+    assert by_tier["prose_and_chat"]["configured"] is False
+
+
