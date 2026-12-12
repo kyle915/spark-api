@@ -70,7 +70,8 @@ _FALLBACK_MODEL = "gpt-4o-mini"
 
 # Transient HTTP errors retried with exponential backoff on the SAME model
 # (instead of silently downgrading GPT-6 to gpt-4o-mini on transient blips).
-_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+# Includes 529 (Anthropic overloaded) for shared transport retry behavior.
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504, 529})
 _MAX_HTTP_RETRIES = 2
 _VALID_VISION_DETAILS = frozenset({"low", "high", "auto"})
 
@@ -501,6 +502,22 @@ def _chat_messages(system: str, user: str) -> list[dict]:
     ]
 
 
+def _record_provider_failover(from_provider: str, to_provider: str, kind: str) -> None:
+    logger.warning(
+        "AI provider failover %s -> %s (kind=%s)", from_provider, to_provider, kind
+    )
+    try:
+        from utils.ai_telemetry import record_ai_event
+
+        record_ai_event(
+            kind=f"failover:{kind}",
+            model=f"{from_provider}->{to_provider}",
+            fallback=True,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def generate_summary(
     system: str,
     user: str,
@@ -515,63 +532,100 @@ def generate_summary(
 ) -> str:
     """Generate a short piece of text from a system + user prompt.
 
-    Args:
-        system: The system prompt (role/persona + constraints).
-        user: The user prompt (the actual content to summarize).
-        max_tokens: Cap on the completion length.
-
-    Returns:
-        The assistant message text (stripped).
+    Routes to Anthropic Claude when ``ANTHROPIC_API_KEY`` is configured (and
+    ``AI_PROSE_PROVIDER != "openai"``), with transparent bidirectional
+    OpenAI <-> Claude failover when ``AI_CROSS_PROVIDER_FAILOVER`` is enabled.
+    When ``ANTHROPIC_API_KEY`` is unset, uses OpenAI identically to before.
 
     Raises:
-        AiUnavailable: If ``OPENAI_API_KEY`` is unset, or the HTTP call /
-            response parsing fails for any reason. The message is always
-            safe to show a user — it never contains the API key.
+        AiUnavailable: If no configured provider succeeds or the daily spend
+            cap is exceeded. The message is always safe to show a user.
     """
-    headers = _auth_headers(bypass_cap=bypass_cap)
+    from utils import anthropic_text
 
-    def _ask(model_name: str) -> str:
-        # Use ``max_completion_tokens`` (not the deprecated ``max_tokens``)
-        # and omit ``temperature`` so the SAME call works for both standard
-        # chat models (gpt-4o-mini) and the newer GPT-5 / GPT-6 reasoning family,
-        # which reject ``max_tokens`` and any non-default temperature.
-        effort = _resolve_model_effort(
-            model_name, explicit_effort=reasoning_effort, small=small
-        )
-        payload = {
-            "model": model_name,
-            "messages": _chat_messages(system, user),
-            "max_completion_tokens": _completion_cap(max_tokens, effort=effort),
-        }
-        if effort and _supports_reasoning_effort(model_name):
-            payload["reasoning_effort"] = effort
-        _apply_cache_and_privacy(
-            payload,
-            model_name=model_name,
-            kind="sum",
-            system_seed=system,
-            prompt_cache_key=prompt_cache_key,
-        )
-        tier = _resolve_service_tier(service_tier, model_name)
-        if tier:
-            payload["service_tier"] = tier
-        t0 = time.perf_counter()
-        body = _post_json_with_tier(
-            OPENAI_CHAT_COMPLETIONS_URL,
-            payload,
-            headers,
-            timeout=DEFAULT_TIMEOUT_SECONDS,
-        )
-        _log_usage(
-            "summary",
-            model_name,
-            _extract_usage_details(body),
-            service_tier=tier,
-            latency_ms=int((time.perf_counter() - t0) * 1000),
-        )
-        return _extract_message_text(body)
+    def _run_openai() -> str:
+        headers = _auth_headers(bypass_cap=bypass_cap)
 
-    return _with_model_fallback(_ask, small=small, reasoning=reasoning)
+        def _ask(model_name: str) -> str:
+            effort = _resolve_model_effort(
+                model_name, explicit_effort=reasoning_effort, small=small
+            )
+            payload = {
+                "model": model_name,
+                "messages": _chat_messages(system, user),
+                "max_completion_tokens": _completion_cap(max_tokens, effort=effort),
+            }
+            if effort and _supports_reasoning_effort(model_name):
+                payload["reasoning_effort"] = effort
+            _apply_cache_and_privacy(
+                payload,
+                model_name=model_name,
+                kind="sum",
+                system_seed=system,
+                prompt_cache_key=prompt_cache_key,
+            )
+            tier = _resolve_service_tier(service_tier, model_name)
+            if tier:
+                payload["service_tier"] = tier
+            t0 = time.perf_counter()
+            body = _post_json_with_tier(
+                OPENAI_CHAT_COMPLETIONS_URL,
+                payload,
+                headers,
+                timeout=DEFAULT_TIMEOUT_SECONDS,
+            )
+            _log_usage(
+                "summary",
+                model_name,
+                _extract_usage_details(body),
+                service_tier=tier,
+                latency_ms=int((time.perf_counter() - t0) * 1000),
+            )
+            return _extract_message_text(body)
+
+        return _with_model_fallback(_ask, small=small, reasoning=reasoning)
+
+    use_claude = anthropic_text.should_use_anthropic_for_prose() or (
+        anthropic_text.anthropic_configured() and not anthropic_text.openai_configured()
+    )
+    if use_claude:
+        try:
+            return anthropic_text.anthropic_generate_summary(
+                system,
+                user,
+                max_tokens=max_tokens,
+                small=small,
+                reasoning=reasoning,
+                bypass_cap=bypass_cap,
+            )
+        except AiUnavailable as exc:
+            if (
+                anthropic_text.is_spend_cap_error(exc)
+                or not anthropic_text.cross_provider_failover_enabled()
+                or not anthropic_text.openai_configured()
+            ):
+                raise
+            _record_provider_failover("anthropic", "openai", "summary")
+            return _run_openai()
+
+    try:
+        return _run_openai()
+    except AiUnavailable as exc:
+        if (
+            anthropic_text.is_spend_cap_error(exc)
+            or not anthropic_text.cross_provider_failover_enabled()
+            or not anthropic_text.anthropic_configured()
+        ):
+            raise
+        _record_provider_failover("openai", "anthropic", "summary")
+        return anthropic_text.anthropic_generate_summary(
+            system,
+            user,
+            max_tokens=max_tokens,
+            small=small,
+            reasoning=reasoning,
+            bypass_cap=bypass_cap,
+        )
 
 
 # JSON Schema for the structured Q&A response (OpenAI "structured outputs").
@@ -653,6 +707,44 @@ def generate_structured_answer(
             ``(text, None)``. The text answer must always work; the chart is
             a bonus.
     """
+    from utils import anthropic_text
+
+    use_claude = anthropic_text.should_use_anthropic_for_prose() or (
+        anthropic_text.anthropic_configured() and not anthropic_text.openai_configured()
+    )
+    if use_claude:
+        # Validate Anthropic key + daily spend cap up front before catching errors.
+        anthropic_text.anthropic_headers(bypass_cap=bypass_cap)
+        try:
+            return anthropic_text.anthropic_generate_structured_answer(
+                system,
+                user,
+                max_tokens=max_tokens,
+                reasoning=reasoning,
+                bypass_cap=bypass_cap,
+            )
+        except Exception as exc:
+            if anthropic_text.is_spend_cap_error(exc):
+                raise
+            if (
+                anthropic_text.cross_provider_failover_enabled()
+                and anthropic_text.openai_configured()
+            ):
+                _record_provider_failover("anthropic", "openai", "structured_answer")
+            else:
+                fallback_kwargs_claude: dict = {
+                    "max_tokens": max_tokens,
+                    "reasoning": reasoning,
+                    "service_tier": service_tier,
+                    "prompt_cache_key": prompt_cache_key,
+                }
+                if bypass_cap:
+                    fallback_kwargs_claude["bypass_cap"] = True
+                return (
+                    generate_summary(system, user, **fallback_kwargs_claude),
+                    None,
+                )
+
     # Read the key and enforce the spend cap up front so an unconfigured /
     # over-cap service raises AiUnavailable *before* we attempt (and then
     # swallow) the structured call — otherwise the fallback would just
@@ -710,6 +802,22 @@ def generate_structured_answer(
     try:
         return _with_model_fallback(_ask, reasoning=reasoning)
     except Exception:
+        if (
+            not use_claude
+            and anthropic_text.cross_provider_failover_enabled()
+            and anthropic_text.anthropic_configured()
+        ):
+            _record_provider_failover("openai", "anthropic", "structured_answer")
+            try:
+                return anthropic_text.anthropic_generate_structured_answer(
+                    system,
+                    user,
+                    max_tokens=max_tokens,
+                    reasoning=reasoning,
+                    bypass_cap=bypass_cap,
+                )
+            except Exception:
+                pass
         # ANY structured-path failure (HTTP/model error incl. a model that
         # rejects json_schema, empty completion, bad/garbled JSON) degrades
         # to the plain text answer. We deliberately catch broadly — the text
@@ -787,6 +895,30 @@ def generate_json(
             fall back to an empty result without a try/except around the parse
             path.
     """
+    from utils import anthropic_text
+
+    # When only Anthropic is configured (no OpenAI key), serve JSON via Claude directly.
+    if (
+        models is None
+        and not anthropic_text.openai_configured()
+        and anthropic_text.anthropic_configured()
+    ):
+        anthropic_text.anthropic_headers(bypass_cap=bypass_cap)
+        try:
+            return anthropic_text.anthropic_generate_json(
+                system,
+                user,
+                schema=schema,
+                schema_name=schema_name,
+                max_tokens=max_tokens,
+                small=small,
+                reasoning=reasoning,
+                timeout=timeout,
+                bypass_cap=bypass_cap,
+            )
+        except Exception:
+            return None
+
     # Read the key and enforce the spend cap up front so an unconfigured /
     # over-cap service raises AiUnavailable here rather than being swallowed
     # into the None return below.
@@ -866,6 +998,26 @@ def generate_json(
             return None
         return _with_model_fallback(_ask, small=small, reasoning=reasoning)
     except Exception:
+        if (
+            models is None
+            and anthropic_text.cross_provider_failover_enabled()
+            and anthropic_text.anthropic_configured()
+        ):
+            _record_provider_failover("openai", "anthropic", "json")
+            try:
+                return anthropic_text.anthropic_generate_json(
+                    system,
+                    user,
+                    schema=schema,
+                    schema_name=schema_name,
+                    max_tokens=max_tokens,
+                    small=small,
+                    reasoning=reasoning,
+                    timeout=timeout,
+                    bypass_cap=bypass_cap,
+                )
+            except Exception:
+                return None
         # ANY mid-flight failure (HTTP/model error incl. a model that rejects
         # json_schema, empty completion, bad/garbled JSON, non-object result)
         # degrades to None. The unconfigured-key guard already raised
@@ -1378,6 +1530,39 @@ def chat_with_tools(
     """
     import time as _time
 
+    from utils import anthropic_text
+
+    def _run_claude_chat() -> ChatResult:
+        return anthropic_text.anthropic_chat_with_tools(
+            messages,
+            tools,
+            run_tool,
+            max_tool_calls=max_tool_calls,
+            max_rounds=max_rounds,
+            max_tokens=max_tokens,
+            timeout=timeout,
+            deadline_seconds=deadline_seconds,
+            response_schema=response_schema,
+            allow_tools=allow_tools,
+            reasoning=reasoning,
+            bypass_cap=bypass_cap,
+        )
+
+    use_claude_chat = anthropic_text.should_use_anthropic_for_chat() or (
+        anthropic_text.anthropic_configured() and not anthropic_text.openai_configured()
+    )
+    if use_claude_chat:
+        try:
+            return _run_claude_chat()
+        except AiUnavailable as exc:
+            if (
+                anthropic_text.is_spend_cap_error(exc)
+                or not anthropic_text.cross_provider_failover_enabled()
+                or not anthropic_text.openai_configured()
+            ):
+                raise
+            _record_provider_failover("anthropic", "openai", "chat_tools")
+
     headers = _auth_headers(bypass_cap=bypass_cap)
     result = ChatResult()
     started = _time.monotonic()
@@ -1471,6 +1656,14 @@ def chat_with_tools(
             break
         except AiUnavailable as exc:
             if not getattr(exc, "allow_fallback", True) or idx == len(candidates) - 1:
+                if (
+                    not use_claude_chat
+                    and not anthropic_text.is_spend_cap_error(exc)
+                    and anthropic_text.cross_provider_failover_enabled()
+                    and anthropic_text.anthropic_configured()
+                ):
+                    _record_provider_failover("openai", "anthropic", "chat_tools")
+                    return _run_claude_chat()
                 raise
     assert message is not None
     result.model = model
@@ -1860,6 +2053,46 @@ def iter_responses_chat_with_tools(
     falling back to stateless ``store=False`` chaining if ``store=False`` is
     requested or OpenAI rejects ``previous_response_id`` with HTTP 400).
     """
+    from utils import anthropic_text
+
+    def _iter_claude_stream() -> Iterator[tuple[str, object]]:
+        yield from anthropic_text.iter_anthropic_chat_with_tools(
+            instructions,
+            input_items,
+            tools,
+            run_tool,
+            max_tool_calls=max_tool_calls,
+            max_rounds=max_rounds,
+            max_tokens=max_tokens,
+            timeout=timeout,
+            deadline_seconds=deadline_seconds,
+            reasoning=reasoning,
+            cancel_event=cancel_event,
+            bypass_cap=bypass_cap,
+        )
+
+    use_claude_stream = anthropic_text.should_use_anthropic_for_chat() or (
+        anthropic_text.anthropic_configured() and not anthropic_text.openai_configured()
+    )
+    if use_claude_stream:
+        claude_emitted = False
+        try:
+            for kind, value in _iter_claude_stream():
+                if kind in ("delta", "tool_start"):
+                    claude_emitted = True
+                yield (kind, value)
+            return
+        except AiUnavailable as exc:
+            if (
+                claude_emitted
+                or (cancel_event is not None and cancel_event.is_set())
+                or anthropic_text.is_spend_cap_error(exc)
+                or not anthropic_text.cross_provider_failover_enabled()
+                or not anthropic_text.openai_configured()
+            ):
+                raise
+            _record_provider_failover("anthropic", "openai", "stream_chat")
+
     headers = _auth_headers(bypass_cap=bypass_cap)
     result = ChatResult()
     started = time.monotonic()
@@ -2141,6 +2374,17 @@ def iter_responses_chat_with_tools(
                 or not getattr(exc, "allow_fallback", True)
                 or idx == len(candidates) - 1
             ):
+                if (
+                    not use_claude_stream
+                    and not emitted_delta
+                    and not _is_cancelled()
+                    and not anthropic_text.is_spend_cap_error(exc)
+                    and anthropic_text.cross_provider_failover_enabled()
+                    and anthropic_text.anthropic_configured()
+                ):
+                    _record_provider_failover("openai", "anthropic", "stream_chat")
+                    yield from _iter_claude_stream()
+                    return
                 raise
     result.model = model
 

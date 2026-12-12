@@ -758,7 +758,7 @@ GOOGLE_OAUTH_AUDIENCES = list(
     dict.fromkeys(_env_google_audiences + _required_google_audiences)
 )
 
-# OpenAI is the only AI provider (utils/ai_text.py): Ask AI, report
+# OpenAI is the default AI provider (utils/ai_text.py): Ask AI, report
 # summaries, store suggestions, photo checks, voice drafts, tenant insights.
 # OPENAI_API_KEY defaults to "" so the app boots without it; when unset the
 # AI features say they are not configured. OPENAI_MODEL is overridable per
@@ -774,6 +774,22 @@ OPENAI_MODEL_SMALL = env("OPENAI_MODEL_SMALL", default="gpt-6.1-terra")
 # campaign executive summaries / Q&A, and Sales Assist outreach drafts.
 # Falls back to OPENAI_MODEL -> gpt-4o-mini if unavailable on the account.
 OPENAI_MODEL_REASONING = env("OPENAI_MODEL_REASONING", default="gpt-6.2-sol")
+# Optional Anthropic Claude layer (utils/anthropic_text.py). Off by default
+# until ANTHROPIC_API_KEY is set in Cloud Run. When configured with the default
+# "auto" strategy, Claude handles client-facing executive prose + Ask Spark
+# streaming/tool-chat with prompt caching, and OpenAI <-> Claude automatically
+# fail over to each other on outages or rate limits.
+ANTHROPIC_API_KEY = env("ANTHROPIC_API_KEY", default="")
+ANTHROPIC_API_BASE_URL = env(
+    "ANTHROPIC_API_BASE_URL", default="https://api.anthropic.com/v1"
+)
+ANTHROPIC_API_VERSION = env("ANTHROPIC_API_VERSION", default="2023-06-01")
+ANTHROPIC_MODEL = env("ANTHROPIC_MODEL", default="claude-sonnet-5-5")
+ANTHROPIC_MODEL_SMALL = env("ANTHROPIC_MODEL_SMALL", default="claude-haiku-5-5")
+ANTHROPIC_FALLBACK_MODEL = env("ANTHROPIC_FALLBACK_MODEL", default="claude-haiku-5-5")
+AI_PROSE_PROVIDER = env("AI_PROSE_PROVIDER", default="auto")
+AI_ASK_SPARK_PROVIDER = env("AI_ASK_SPARK_PROVIDER", default="auto")
+AI_CROSS_PROVIDER_FAILOVER = env.bool("AI_CROSS_PROVIDER_FAILOVER", default=True)
 # OpenAI Flex service tier (~50% lower token cost) for non-interactive cron/bulk
 # jobs. Automatically retries without flex if rejected or capacity-constrained.
 OPENAI_FLEX_TIER_ENABLED = env.bool("OPENAI_FLEX_TIER_ENABLED", default=True)

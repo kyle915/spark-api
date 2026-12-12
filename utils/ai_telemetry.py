@@ -75,6 +75,11 @@ _MODEL_PRICING_PER_M: dict[str, tuple[float, float, float]] = {
     "gpt-image-1.5": (5.00, 1.25, 40.00),
     "gpt-image-1": (5.00, 1.25, 40.00),
     "gpt-image-1-mini": (2.00, 0.50, 8.00),
+    "claude-sonnet-5-5": (2.00, 0.10, 10.00),
+    "claude-haiku-5-5": (0.10, 0.01, 0.50),
+    "claude-sonnet-4-6": (3.00, 0.30, 15.00),
+    "claude-haiku-4-5": (1.00, 0.10, 5.00),
+    "claude-opus-4": (15.00, 1.50, 75.00),
 }
 _DEFAULT_PRICING = (1.00, 0.10, 4.00)
 
@@ -525,6 +530,13 @@ def get_ai_telemetry_snapshot(*, hours: int = 24) -> dict[str, Any]:
         db_24h_spend, _ = _read_db_spend_usd(hours=24, now=now)
         daily_spend_usd = round(max(rolling_24h_cache_spend, db_24h_spend), 4)
 
+    try:
+        from utils.anthropic_text import provider_routing_summary
+
+        providers_meta = provider_routing_summary()
+    except Exception:  # noqa: BLE001
+        providers_meta = {}
+
     return {
         "windowHours": hours,
         "calls": calls,
@@ -547,6 +559,7 @@ def get_ai_telemetry_snapshot(*, hours: int = 24) -> dict[str, Any]:
             getattr(settings, "OPENAI_PROMPT_CACHE_RETENTION", "24h") or ""
         ),
         "storeDisabled": not bool(getattr(settings, "OPENAI_STORE_DEFAULT", False)),
+        "providers": providers_meta,
         "byFeature": _sorted_rows(by_feature),
         "byModel": _sorted_rows(by_model),
         "byTenant": _sorted_rows(by_tenant),
