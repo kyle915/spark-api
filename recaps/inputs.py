@@ -217,6 +217,23 @@ class DeleteCustomRecapFileInput(SparkGraphQLInput):
 
 
 @strawberry.input
+class RecategorizeCustomRecapFileInput(SparkGraphQLInput):
+    """Move a single CustomRecapFile into another FileRecapCategory bucket.
+
+    Staff/admin-only, tenant-scoped counterpart to DeleteCustomRecapFileInput.
+    Accepts ``id`` (CustomRecapFile Relay global ID, numeric ID, or UUID),
+    non-empty ``category_name`` (matched case-insensitively on the recap's
+    tenant, creating a tenant-scoped ``FileRecapCategory`` when needed), and
+    optional ``category_id`` (resolved strictly within the recap's tenant first
+    when supplied). Returns the parent ``CustomRecap`` so Relay updates cleanly.
+    """
+
+    id: strawberry.ID  # the CustomRecapFile global id, numeric id, or uuid
+    category_name: str
+    category_id: strawberry.ID | None = None
+
+
+@strawberry.input
 class AddRecapFileInput(SparkGraphQLInput):
     """Attach a single already-uploaded blob to an existing recap.
 

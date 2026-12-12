@@ -61,7 +61,7 @@ from recaps.pdf import (
 
 ensure_relay_mutation()
 
-from recaps.mutation_parts.file_categories import (  # noqa: F401
+from recaps.mutation_parts.file_categories import (  # noqa: F401, E402
     _FILE_CATEGORY_ROLE_ALIASES,
     _FILE_CATEGORY_SENTINEL_KEYWORDS,
     _FILE_CATEGORY_SENTINEL_NAMES,
@@ -72,13 +72,13 @@ from recaps.mutation_parts.file_categories import (  # noqa: F401
     _resolve_file_recap_category,
     _resolve_role_file_recap_category,
 )
-from recaps.mutation_parts.pdf_helpers import (  # noqa: F401
+from recaps.mutation_parts.pdf_helpers import (  # noqa: F401, E402
     _ensure_recap_pdf_for_notify,
     _find_reusable_pdf_file,
     _render_and_store_recap_pdf_sync,
     _resolve_recap_pdf_attachment,
 )
-from recaps.mutation_parts.notify import (  # noqa: F401
+from recaps.mutation_parts.notify import (  # noqa: F401, E402
     _compute_recap_data_quality_flags,
     _guard_recap_data_quality,
     _kick_recap_approved_notify,
@@ -89,7 +89,7 @@ from recaps.mutation_parts.notify import (  # noqa: F401
     _send_recap_data_quality_alert,
     _thread_recap_approved_notify,
 )
-from recaps.mutation_parts.exports import (
+from recaps.mutation_parts.exports import (  # noqa: E402
     EXPORT_SCOPE_ADMIN,
     EXPORT_SCOPE_CLIENT,
     RecapExportMixin,
@@ -98,6 +98,50 @@ from recaps.mutation_parts.exports import (
 
 User = get_user_model()
 logger = logging.getLogger(__name__)
+
+
+def _find_custom_recap_file_by_flexible_id(raw_id) -> models.CustomRecapFile | None:
+    """Resolve a CustomRecapFile by Relay global ID, numeric ID, or UUID."""
+    from django.core.exceptions import ValidationError as _DjangoValidationError
+
+    qs = models.CustomRecapFile.objects.select_related(
+        "custom_recap", "file_recap_category"
+    )
+    try:
+        file_pk = resolve_id_to_int(raw_id)
+    except (TypeError, ValueError, GraphQLError):
+        file_pk = None
+    if file_pk is not None:
+        return qs.filter(id=file_pk).first()
+    raw_text = str(raw_id or "").strip()
+    if not raw_text:
+        return None
+    try:
+        return qs.filter(uuid=raw_text).first()
+    except (TypeError, ValueError, _DjangoValidationError):
+        return None
+
+
+def _find_tenant_file_category_by_flexible_id(
+    raw_id, *, tenant_id: int
+) -> models.FileRecapCategory | None:
+    """Resolve a FileRecapCategory strictly within ``tenant_id`` by ID or UUID."""
+    from django.core.exceptions import ValidationError as _DjangoValidationError
+
+    qs = models.FileRecapCategory.objects.filter(tenant_id=tenant_id)
+    try:
+        cat_pk = resolve_id_to_int(raw_id)
+    except (TypeError, ValueError, GraphQLError):
+        cat_pk = None
+    if cat_pk is not None:
+        return qs.filter(id=cat_pk).first()
+    raw_text = str(raw_id or "").strip()
+    if not raw_text:
+        return None
+    try:
+        return qs.filter(uuid=raw_text).first()
+    except (TypeError, ValueError, _DjangoValidationError):
+        return None
 
 
 def _get_event_by_flexible_id(raw_id, qs=None):
@@ -3796,6 +3840,117 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
 
         return await remove()
 
+    async def recategorize_custom_recap_file(self) -> models.CustomRecap:
+        """Move one CustomRecapFile into a target FileRecapCategory bucket.
+
+        Ignite staff/admin-only and strictly tenant-scoped:
+          - Ambassadors are rejected outright.
+          - Brand clients are rejected (cross-tenant probes receive the
+            non-existence-leaking "Custom recap not found." denial, and
+            same-tenant brand clients receive "Only Ignite staff can
+            recategorize recap files.").
+          - When ``category_id`` is provided, it MUST belong to the custom
+            recap's tenant (cross-tenant or missing category IDs are rejected).
+          - Otherwise ``category_name`` must be non-empty (<= 100 chars) and
+            resolves case-insensitively on the recap's tenant, creating a
+            tenant-scoped ``FileRecapCategory`` when none matches yet.
+          - Runs DB work off-thread via ``run_offthread`` inside
+            ``transaction.atomic()`` and returns the parent ``CustomRecap``.
+        """
+        if not isinstance(self.input, inputs.RecategorizeCustomRecapFileInput):
+            raise GraphQLError("Invalid input type.")
+
+        from utils.db import run_offthread
+
+        recap_file = await run_offthread(
+            _find_custom_recap_file_by_flexible_id, self.input.id
+        )
+        if recap_file is None:
+            raise GraphQLError("Recap file not found.")
+
+        custom_recap = recap_file.custom_recap
+        if custom_recap is None:
+            raise GraphQLError("This file isn't attached to a custom recap.")
+
+        await self._assert_caller_authorized_for_recap_tenant(
+            custom_recap.tenant_id,
+            action="recategorize files on",
+            block_ambassadors=True,
+            record_label="Custom recap",
+        )
+        if not await self._caller_is_admin():
+            raise GraphQLError("Only Ignite staff can recategorize recap files.")
+
+        tenant_id = custom_recap.tenant_id
+        if tenant_id is None:
+            raise GraphQLError("Custom recap not found.")
+
+        raw_cat_id = self.input.category_id
+        has_cat_id = raw_cat_id is not None and str(raw_cat_id).strip() != ""
+        clean_name = (self.input.category_name or "").strip()
+
+        if not has_cat_id:
+            if not clean_name:
+                raise GraphQLError("Category name is required.")
+            if len(clean_name) > 100:
+                raise GraphQLError(
+                    "Category name must be 100 characters or fewer."
+                )
+
+        old_cat_name = getattr(recap_file.file_recap_category, "name", None)
+        actor = self.user if getattr(self.user, "pk", None) else None
+
+        def _apply() -> tuple[models.CustomRecap, str]:
+            with transaction.atomic():
+                if has_cat_id:
+                    category = _find_tenant_file_category_by_flexible_id(
+                        raw_cat_id, tenant_id=tenant_id
+                    )
+                    if category is None:
+                        raise GraphQLError("File category not found.")
+                else:
+                    category = (
+                        models.FileRecapCategory.objects.filter(
+                            tenant_id=tenant_id, name__iexact=clean_name
+                        )
+                        .order_by("id")
+                        .first()
+                    )
+                    if category is None:
+                        category = models.FileRecapCategory.objects.create(
+                            tenant_id=tenant_id,
+                            name=clean_name,
+                            created_by=actor,
+                            updated_by=actor,
+                        )
+
+                file_row = models.CustomRecapFile.objects.select_for_update().get(
+                    id=recap_file.id
+                )
+                file_row.file_recap_category = category
+                file_row.updated_by = actor
+                file_row.save(
+                    update_fields=[
+                        "file_recap_category",
+                        "updated_by",
+                        "updated_at",
+                    ]
+                )
+                parent = models.CustomRecap.objects.get(id=custom_recap.id)
+                return parent, category.name
+
+        updated_recap, new_cat_name = await run_offthread(_apply)
+        logger.info(
+            "recategorize_custom_recap_file: actor=%s file_id=%s custom_recap_id=%s tenant_id=%s old_category=%r new_category=%r",
+            getattr(actor, "id", None),
+            recap_file.id,
+            custom_recap.id,
+            tenant_id,
+            old_cat_name,
+            new_cat_name,
+        )
+        return updated_recap
+
     async def set_custom_recap_file_category(self) -> models.CustomRecap:
         """Move one CustomRecapFile into a different section.
 
@@ -7235,6 +7390,38 @@ class RecapMutations:
                 types.CustomRecapDetailResponse,
                 success=True,
                 message="File removed from recap.",
+                input_obj=input,
+                custom_recap=custom_recap,
+            )
+        except GraphQLError as e:
+            return build_mutation_response(
+                types.CustomRecapDetailResponse,
+                success=False,
+                message=str(e),
+                input_obj=input,
+            )
+
+    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    async def recategorize_custom_recap_file(
+        self,
+        info: strawberry.Info,
+        input: inputs.RecategorizeCustomRecapFileInput,
+    ) -> types.CustomRecapDetailResponse:
+        """Move a custom-recap file into a target FileRecapCategory bucket.
+
+        Ignite staff/admin-only and tenant-scoped. Resolves ``categoryId`` first
+        within the recap's tenant or matches/creates ``categoryName``
+        case-insensitively on the recap's tenant, then returns the parent custom
+        recap so Relay updates the Evidences gallery cleanly.
+        """
+        try:
+            service = RecapMutationService.with_input(input)
+            await service.set_user(info)
+            custom_recap = await service.recategorize_custom_recap_file()
+            return build_mutation_response(
+                types.CustomRecapDetailResponse,
+                success=True,
+                message="File recategorized.",
                 input_obj=input,
                 custom_recap=custom_recap,
             )

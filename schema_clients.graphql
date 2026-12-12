@@ -2473,6 +2473,9 @@ type CalendarBaWeekRow {
   isComplianceReady: Boolean!
   readinessMissing: [String!]!
   shifts: [CalendarStaffingShift!]!
+  crossBrandConflictCount: Int!
+  crossBrandConflictSummary: String
+  crossBrandWeeklyHours: Float!
 }
 
 type CalendarCoverRequest {
@@ -2520,6 +2523,8 @@ type CalendarStaffingShift {
   neededCount: Int!
   assignedCount: Int!
   isLiveNow: Boolean!
+  crossBrandConflictCount: Int!
+  crossBrandConflictSummary: String
 }
 
 type CalendarStaffingWeekPayload {
@@ -8203,6 +8208,7 @@ type Mutation {
   markPayrollPaid(input: ApprovePayrollInput!): PayrollActionResponse!
   unapprovePayrollHours(input: ApprovePayrollInput!): PayrollActionResponse!
   reconcileWingspanPayrollApprovals(startDate: String!, endDate: String!, dryRun: Boolean! = false): WingspanReconcileResult!
+  setShiftPayrollRate(eventUuid: String!, ambassadorUuid: String!, hourlyRate: Float!): SetShiftPayrollRatePayload!
   markHoursFlagReviewed(input: MarkHoursFlagReviewedInput!): HoursFlagReviewResponse!
   saveStoreLogisticsNotes(input: SaveStoreLogisticsNotesInput!): SaveStoreLogisticsNotesPayload!
   createRequestsWave(input: CreateRequestsWaveInput!): CreateRequestsWaveResponse!
@@ -8307,6 +8313,7 @@ type Mutation {
   addCustomRecapFile(input: AddCustomRecapFileInput!): CustomRecapDetailResponse!
   removeRecapFile(input: RemoveRecapFileInput!): RecapDetailResponse!
   deleteCustomRecapFile(input: DeleteCustomRecapFileInput!): CustomRecapDetailResponse!
+  recategorizeCustomRecapFile(input: RecategorizeCustomRecapFileInput!): CustomRecapDetailResponse!
   setCustomRecapFileCategory(input: SetCustomRecapFileCategoryInput!): CustomRecapDetailResponse!
   deleteRecapFile(input: DeleteRecapFileInput!): RecapFileDetailResponse!
   approveRecap(input: ApproveRecapInput!): RecapDetailResponse!
@@ -11331,6 +11338,13 @@ type RecapTypeCounts {
   types: [RecapTypeCount!]!
 }
 
+input RecategorizeCustomRecapFileInput {
+  clientMutationId: ID = null
+  id: ID!
+  categoryName: String!
+  categoryId: ID = null
+}
+
 type ReceiptCampaignAnalytics {
   startDate: String
   endDate: String
@@ -12738,6 +12752,14 @@ type SetScheduledReportEnabledResponse {
   message: String!
   enabled: Boolean!
   clientMutationId: ID
+}
+
+type SetShiftPayrollRatePayload {
+  ok: Boolean!
+  eventUuid: String!
+  ambassadorUuid: String!
+  hourlyRate: Float!
+  message: String!
 }
 
 input ShareRecapByEmailInput {

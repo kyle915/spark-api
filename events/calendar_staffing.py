@@ -19,7 +19,7 @@ Returns the entire staffing week in a constant number of batched ORM queries
 
 from __future__ import annotations
 
-from datetime import date as _date, datetime, timedelta
+from datetime import date as _date, datetime, timedelta, timezone as _dt_tz
 
 import strawberry
 from asgiref.sync import sync_to_async
@@ -30,21 +30,23 @@ from strawberry.relay import to_base64
 
 from ambassadors.attendance_hours import clock_facts, rate_map, scheduled_hours, worked_hours
 from documents.readiness import compute_ba_shift_readiness
-from events.cancelled import active_event_q
+from events.cancelled import active_event_q, event_is_called_off
 from events.live_board import (
     NO_SHOW_GRACE_MIN,
     OPEN_SHIFT_LOOKBACK_HOURS,
     _open_shift_event_ids,
 )
 from events.staffing_board import _iso, _venue_local
-from events.venue_day import venue_local_date
+from events.venue_day import venue_local_date, venue_zone
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import IsSparkAdminAccess, require_ignite_admin
+from utils.tz import resolve_zoneinfo
 
 DEFAULT_HOURLY_RATE = 25.0
 MAX_WEEK_DAYS = 62
 MAX_WEEK_EVENTS = 800
 MAX_COVER_REQUESTS = 50
+CROSS_BRAND_TIGHT_TURNAROUND_MIN = 30
 
 
 @strawberry.type
@@ -65,6 +67,8 @@ class CalendarStaffingShift:
     needed_count: int = 1
     assigned_count: int = 0
     is_live_now: bool = False
+    cross_brand_conflict_count: int = 0
+    cross_brand_conflict_summary: str | None = None
 
 
 @strawberry.type
@@ -79,6 +83,9 @@ class CalendarBaWeekRow:
     is_compliance_ready: bool = True
     readiness_missing: list[str] = strawberry.field(default_factory=list)
     shifts: list[CalendarStaffingShift] = strawberry.field(default_factory=list)
+    cross_brand_conflict_count: int = 0
+    cross_brand_conflict_summary: str | None = None
+    cross_brand_weekly_hours: float = 0.0
 
 
 @strawberry.type
@@ -221,6 +228,197 @@ def _event_shift_status(
     return "scheduled"
 
 
+def _status_slug(obj) -> str:
+    return (getattr(getattr(obj, "status", None), "slug", None) or "").strip().lower()
+
+
+def _utc_datetime(val) -> datetime | None:
+    if not isinstance(val, datetime):
+        return None
+    if val.tzinfo is None:
+        return val.replace(tzinfo=_dt_tz.utc)
+    return val.astimezone(_dt_tz.utc)
+
+
+def _shift_bounds_utc(ev) -> tuple[datetime | None, datetime | None]:
+    req = getattr(ev, "request", None) if getattr(ev, "request_id", None) else None
+    start = _utc_datetime(
+        getattr(ev, "start_time", None) or getattr(req, "start_time", None)
+    )
+    if start is None:
+        return None, None
+    end = _utc_datetime(_event_end(ev) or getattr(req, "end_time", None))
+    if end is None or end < start:
+        end = start
+    return start, end
+
+
+def _other_shift_hours(ev) -> float:
+    start, end = _shift_bounds_utc(ev)
+    if start is not None and end is not None and end > start:
+        return round((end - start).total_seconds() / 3600.0, 2)
+    return 0.0
+
+
+def _format_hhmm_window(other_ev, *, fallback_ev=None) -> str:
+    start, end = _shift_bounds_utc(other_ev)
+    if start is None:
+        return ""
+    tz_row = (
+        getattr(other_ev, "timezone", None)
+        if getattr(other_ev, "timezone_id", None)
+        else None
+    )
+    zi = resolve_zoneinfo(tz_row)
+    if zi is None and fallback_ev is not None:
+        fb_tz = (
+            getattr(fallback_ev, "timezone", None)
+            if getattr(fallback_ev, "timezone_id", None)
+            else None
+        )
+        zi = resolve_zoneinfo(fb_tz)
+    if zi is None:
+        zi = venue_zone(other_ev)
+    s_loc = start.astimezone(zi)
+    if end is not None and end > start:
+        e_loc = end.astimezone(zi)
+        return f"{s_loc.strftime('%H:%M')}–{e_loc.strftime('%H:%M')}"
+    return s_loc.strftime("%H:%M")
+
+
+def _classify_shift_conflict(
+    a_start: datetime,
+    a_end: datetime,
+    b_start: datetime,
+    b_end: datetime,
+) -> tuple[str, int] | None:
+    """Return ``("overlap", 0)`` or ``("tight", gap_minutes)`` or ``None``."""
+    if a_end > a_start and b_end > b_start:
+        if a_start < b_end and b_start < a_end:
+            return ("overlap", 0)
+    else:
+        if (
+            a_start == b_start
+            or (a_end == a_start and b_start <= a_start < b_end)
+            or (b_end == b_start and a_start <= b_start < a_end)
+        ):
+            return ("overlap", 0)
+
+    if b_end <= a_start:
+        gap_seconds = (a_start - b_end).total_seconds()
+    else:
+        gap_seconds = (b_start - a_end).total_seconds()
+
+    if 0 <= gap_seconds < CROSS_BRAND_TIGHT_TURNAROUND_MIN * 60:
+        return ("tight", max(0, int(round(gap_seconds / 60.0))))
+    return None
+
+
+def _evaluate_shift_cross_brand_conflicts(
+    ev, other_events: list
+) -> tuple[int, str | None, int, int]:
+    """Return ``(conflict_count, summary, overlap_count, tight_count)``."""
+    a_start, a_end = _shift_bounds_utc(ev)
+    if a_start is None or a_end is None or not other_events:
+        return 0, None, 0, 0
+
+    ev_id = int(ev.id)
+    ev_tid = getattr(ev, "tenant_id", None)
+
+    overlaps: list[tuple[datetime, object]] = []
+    tights: list[tuple[int, datetime, object]] = []
+
+    for other_ev in other_events:
+        other_id = getattr(other_ev, "id", None)
+        if other_id is None or int(other_id) == ev_id:
+            continue
+        other_tid = getattr(other_ev, "tenant_id", None)
+        if ev_tid is not None and other_tid is not None and other_tid == ev_tid:
+            continue
+        b_start, b_end = _shift_bounds_utc(other_ev)
+        if b_start is None or b_end is None:
+            continue
+        kind_gap = _classify_shift_conflict(a_start, a_end, b_start, b_end)
+        if kind_gap is None:
+            continue
+        kind, gap_min = kind_gap
+        if kind == "overlap":
+            overlaps.append((b_start, other_ev))
+        else:
+            tights.append((gap_min, b_start, other_ev))
+
+    total = len(overlaps) + len(tights)
+    if total == 0:
+        return 0, None, 0, 0
+
+    if overlaps:
+        overlaps.sort(key=lambda item: item[0])
+        n = len(overlaps)
+        noun = "other brand shift" if n == 1 else "other brand shifts"
+        win = _format_hhmm_window(overlaps[0][1], fallback_ev=ev)
+        base = f"Overlap: {n} {noun} ({win})" if win else f"Overlap: {n} {noun}"
+        if tights:
+            m = len(tights)
+            t_noun = "tight turnaround" if m == 1 else "tight turnarounds"
+            summary = f"{base} + {m} {t_noun}"
+        else:
+            summary = base
+    else:
+        tights.sort(key=lambda item: (item[0], item[1]))
+        min_gap, _, first_ev = tights[0]
+        m = len(tights)
+        if m == 1:
+            win = _format_hhmm_window(first_ev, fallback_ev=ev)
+            summary = (
+                f"Tight turnaround: {min_gap}m from other brand shift ({win})"
+                if win
+                else f"Tight turnaround: {min_gap}m from other brand shift"
+            )
+        else:
+            summary = f"Tight turnaround: {min_gap}m from {m} other brand shifts"
+
+    return total, summary, len(overlaps), len(tights)
+
+
+def cross_brand_bookings_queryset(
+    *,
+    ambassador_ids: list[int],
+    tenant_pk: int,
+    buf_lo: _date,
+    buf_hi: _date,
+):
+    """Single batched ORM query fetching active approved shifts on *other* brands."""
+    from ambassadors.models import AmbassadorEvent
+
+    return (
+        AmbassadorEvent.objects.select_related(
+            "event",
+            "event__tenant",
+            "event__timezone",
+            "event__status",
+            "event__request",
+            "event__request__status",
+        )
+        .filter(
+            active_event_q("event__"),
+            ~Q(event__tenant_id=tenant_pk),
+            ~Q(event__status__slug="archived"),
+            ~Q(event__request__status__slug="archived"),
+            ambassador_id__in=ambassador_ids,
+            is_approved=True,
+            event__co_activation_host__isnull=True,
+        )
+        .filter(
+            Q(event__start_time__date__range=(buf_lo, buf_hi))
+            | Q(
+                event__start_time__isnull=True,
+                event__date__date__range=(buf_lo, buf_hi),
+            )
+        )
+        .order_by("event__start_time", "event__date", "id")
+    )
+
+
 def _build_shift_dto(
     ev,
     *,
@@ -231,6 +429,8 @@ def _build_shift_dto(
     needed_count: int,
     assigned_count: int,
     is_live_now: bool,
+    cross_brand_conflict_count: int = 0,
+    cross_brand_conflict_summary: str | None = None,
 ) -> CalendarStaffingShift:
     start = getattr(ev, "start_time", None)
     end = _event_end(ev)
@@ -256,6 +456,8 @@ def _build_shift_dto(
         needed_count=int(needed_count),
         assigned_count=int(assigned_count),
         is_live_now=bool(is_live_now),
+        cross_brand_conflict_count=int(cross_brand_conflict_count),
+        cross_brand_conflict_summary=cross_brand_conflict_summary,
     )
 
 
@@ -475,6 +677,70 @@ def build_calendar_staffing_week_sync(
         else {}
     )
 
+    # 9) Cross-brand conflict & weekly hours detection (single batched query when
+    #    scoped to a single brand; in-memory comparison across loaded events when
+    #    viewing all brands combined).
+    other_brand_events_by_amb: dict[int, list] = {}
+    cross_brand_hours_by_amb: dict[int, float] = {}
+    if week_amb_ids:
+        if tenant_pk is not None:
+            seen_cross: set[tuple[int, int]] = set()
+            for other_ae in cross_brand_bookings_queryset(
+                ambassador_ids=sorted(week_amb_ids),
+                tenant_pk=tenant_pk,
+                buf_lo=buf_lo,
+                buf_hi=buf_hi,
+            ):
+                apk_raw = getattr(other_ae, "ambassador_id", None)
+                if apk_raw is None:
+                    continue
+                apk = int(apk_raw)
+                if apk not in week_amb_ids:
+                    continue
+                if not getattr(other_ae, "is_approved", True):
+                    continue
+                other_ev = getattr(other_ae, "event", None)
+                other_eid_raw = getattr(other_ev, "id", None) if other_ev is not None else None
+                if other_ev is None or other_eid_raw is None:
+                    continue
+                other_eid = int(other_eid_raw)
+                if getattr(other_ev, "tenant_id", None) == tenant_pk:
+                    continue
+                if getattr(other_ev, "co_activation_host_id", None) is not None:
+                    continue
+                if event_is_called_off(other_ev):
+                    continue
+                if _status_slug(other_ev) == "archived":
+                    continue
+                other_req = (
+                    getattr(other_ev, "request", None)
+                    if getattr(other_ev, "request_id", None)
+                    else None
+                )
+                if other_req is not None and _status_slug(other_req) == "archived":
+                    continue
+                if (apk, other_eid) in seen_cross:
+                    continue
+                seen_cross.add((apk, other_eid))
+                other_brand_events_by_amb.setdefault(apk, []).append(other_ev)
+                other_day = venue_local_date(other_ev)
+                if other_day is not None and start <= other_day <= end:
+                    cross_brand_hours_by_amb[apk] = (
+                        cross_brand_hours_by_amb.get(apk, 0.0)
+                        + _other_shift_hours(other_ev)
+                    )
+        else:
+            # All-brands view: every brand's shifts are already loaded in week_events,
+            # so row.total_hours already covers all brands (cross_brand_weekly_hours stays
+            # 0.0 to avoid double-counting), while cross-brand conflicts across different
+            # tenants are still detected in-memory at zero extra SQL cost.
+            for ev in week_events:
+                for ae in approved_by_event.get(int(ev.id), []):
+                    if ae.ambassador_id:
+                        other_brand_events_by_amb.setdefault(
+                            int(ae.ambassador_id), []
+                        ).append(ev)
+
     # Accumulators for daily labor totals, open shifts, and per-BA rows.
     daily_acc: dict[str, dict[str, float | int]] = {
         d.isoformat(): {
@@ -546,6 +812,12 @@ def build_calendar_staffing_week_sync(
             day_bucket["total_hours"] += shift_hours
             day_bucket["estimated_pay"] += shift_pay
 
+            cb_count, cb_summary, cb_overlaps, cb_tights = (
+                _evaluate_shift_cross_brand_conflicts(
+                    ev, other_brand_events_by_amb.get(apk, [])
+                )
+            )
+
             shift_dto = _build_shift_dto(
                 ev,
                 day_iso=day_iso,
@@ -555,6 +827,8 @@ def build_calendar_staffing_week_sync(
                 needed_count=needed,
                 assigned_count=assigned,
                 is_live_now=ba_live,
+                cross_brand_conflict_count=cb_count,
+                cross_brand_conflict_summary=cb_summary,
             )
 
             bucket = ba_buckets.get(apk)
@@ -569,6 +843,10 @@ def build_calendar_staffing_week_sync(
                     "total_hours": 0.0,
                     "estimated_pay": 0.0,
                     "last_rate": ba_rate,
+                    "cb_conflict_count": 0,
+                    "cb_overlaps": 0,
+                    "cb_tights": 0,
+                    "cb_summaries": [],
                 }
                 ba_buckets[apk] = bucket
 
@@ -576,6 +854,11 @@ def build_calendar_staffing_week_sync(
             bucket["total_hours"] += shift_hours
             bucket["estimated_pay"] += shift_pay
             bucket["last_rate"] = ba_rate
+            bucket["cb_conflict_count"] += cb_count
+            bucket["cb_overlaps"] += cb_overlaps
+            bucket["cb_tights"] += cb_tights
+            if cb_summary:
+                bucket["cb_summaries"].append(cb_summary)
 
     ba_rows: list[CalendarBaWeekRow] = []
     for apk, bucket in ba_buckets.items():
@@ -592,6 +875,24 @@ def build_calendar_staffing_week_sync(
             bucket["shifts"],
             key=lambda s: (s.date, s.start_time or "", s.event_name.casefold()),
         )
+        row_cb_count = int(bucket["cb_conflict_count"])
+        row_cb_summaries = bucket["cb_summaries"]
+        row_cb_summary: str | None = None
+        if row_cb_count > 0:
+            if len(row_cb_summaries) == 1:
+                row_cb_summary = row_cb_summaries[0]
+            else:
+                parts: list[str] = []
+                if bucket["cb_overlaps"]:
+                    n_ov = int(bucket["cb_overlaps"])
+                    parts.append(f"{n_ov} {'overlap' if n_ov == 1 else 'overlaps'}")
+                if bucket["cb_tights"]:
+                    n_ti = int(bucket["cb_tights"])
+                    parts.append(
+                        f"{n_ti} {'tight turnaround' if n_ti == 1 else 'tight turnarounds'}"
+                    )
+                if parts:
+                    row_cb_summary = f"{', '.join(parts)} across other brands"
         ba_rows.append(
             CalendarBaWeekRow(
                 ambassador_id=strawberry.ID(to_base64("AmbassadorType", apk)),
@@ -604,6 +905,11 @@ def build_calendar_staffing_week_sync(
                 is_compliance_ready=bool(rd.is_ready) if rd is not None else True,
                 readiness_missing=list(rd.missing_items) if rd is not None else [],
                 shifts=sorted_shifts,
+                cross_brand_conflict_count=row_cb_count,
+                cross_brand_conflict_summary=row_cb_summary,
+                cross_brand_weekly_hours=round(
+                    float(cross_brand_hours_by_amb.get(apk, 0.0)), 2
+                ),
             )
         )
     ba_rows.sort(key=lambda r: (-r.total_hours, r.name.casefold(), r.ambassador_uuid))

@@ -1161,17 +1161,17 @@ def public_checkin_clear_clock(request: HttpRequest, code: str) -> HttpResponse:
 
 
 # --------------------------------------------------------------------------
-# POST my-shifts (the BA's own recent shifts: hours + approval/paid status)
+# POST my-shifts (recent worked shifts + upcoming shifts + personal BA feed)
 # --------------------------------------------------------------------------
 @csrf_exempt
 @require_http_methods(["POST"])
 @_offthread_view
 def public_checkin_my_shifts(request: HttpRequest, code: str) -> HttpResponse:
-    """Recent shifts for the signed-in check-in session — worked hours and
-    where each one stands (waiting on review / confirmed / hours approved /
-    paid). Session-token gated like every other post-identify endpoint, and
-    scoped to the link's tenant. Returns no rates or dollar amounts: the
-    identity behind a check-in session is a phone number, not a login."""
+    """Recent shifts, upcoming approved shifts (with 1-tap ``.ics`` links), and
+    personal live BA calendar feed URLs for the signed-in check-in session.
+    Session-token gated like every other post-identify endpoint, and scoped to
+    the link's tenant. Returns no rates or dollar amounts: the identity behind
+    a check-in session is a phone number, not a login."""
     from ambassadors import checkin_history
 
     if _over_limit("my-shifts-ip", _client_ip(request), limit=40, window=300):
@@ -1183,7 +1183,9 @@ def public_checkin_my_shifts(request: HttpRequest, code: str) -> HttpResponse:
     event, ambassador = loaded
     try:
         payload = checkin_history.shift_history_for(
-            ambassador=ambassador, tenant=event.tenant
+            ambassador=ambassador,
+            tenant=event.tenant,
+            request=request,
         )
     except Exception:  # noqa: BLE001
         logger.exception("checkin my-shifts failed code=%s", code)

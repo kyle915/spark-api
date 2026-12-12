@@ -14,12 +14,16 @@ flags how many shifts were rate-less so the admin sees the gap.
 from __future__ import annotations
 
 import logging
+import math
+import uuid as _uuid
 from collections import defaultdict
 from datetime import date as _date
 from datetime import datetime, timedelta
 from datetime import timezone as _dt_tz
+from decimal import Decimal
 
 import strawberry
+from graphql import GraphQLError
 from strawberry import relay
 from asgiref.sync import sync_to_async
 from django.conf import settings
@@ -27,7 +31,11 @@ from django.db import transaction
 from django.db.models import Sum
 
 from events.models import Event
-from utils.graphql.permissions import IsSparkAdminAccess
+from utils.graphql.permissions import (
+    IsSparkAdminAccess,
+    _is_admin_access,
+    resolve_request_user_access,
+)
 from utils.graphql.mixins import resolve_id_to_int
 from events.staffing_board import _accessible_tenants
 
@@ -1007,6 +1015,263 @@ class WingspanReconcileResult:
     message: str = ""
 
 
+MAX_SHIFT_HOURLY_RATE = 500.0
+
+
+@strawberry.type
+class SetShiftPayrollRatePayload:
+    """Result of setting or overriding a single shift's hourly payroll rate."""
+
+    ok: bool
+    event_uuid: str
+    ambassador_uuid: str
+    hourly_rate: float
+    message: str = ""
+
+
+def _validate_shift_hourly_rate(hourly_rate: float) -> Decimal:
+    """Validate and normalize a shift hourly rate into a 2-decimal ``Decimal``.
+
+    Rejects booleans, non-finite values (NaN / Inf), non-positive rates, and
+    values above ``$500.00/hr`` (sanity cap against accidental typos).
+    """
+    if (
+        isinstance(hourly_rate, bool)
+        or not isinstance(hourly_rate, (int, float))
+        or not math.isfinite(hourly_rate)
+    ):
+        raise GraphQLError("Hourly rate must be a finite number.")
+    if hourly_rate <= 0:
+        raise GraphQLError("Hourly rate must be greater than $0.")
+    if hourly_rate > MAX_SHIFT_HOURLY_RATE:
+        raise GraphQLError(
+            f"Hourly rate cannot exceed ${MAX_SHIFT_HOURLY_RATE:.2f}."
+        )
+    rate_decimal = Decimal(f"{float(hourly_rate):.2f}")
+    if rate_decimal <= Decimal("0"):
+        raise GraphQLError("Hourly rate must be at least $0.01.")
+    if rate_decimal > Decimal(f"{MAX_SHIFT_HOURLY_RATE:.2f}"):
+        raise GraphQLError(
+            f"Hourly rate cannot exceed ${MAX_SHIFT_HOURLY_RATE:.2f}."
+        )
+    return rate_decimal
+
+
+def _parse_shift_uuid(raw_uuid: str, *, label: str) -> str:
+    text = str(raw_uuid or "").strip()
+    if not text:
+        raise GraphQLError(f"{label} UUID is required.")
+    try:
+        return str(_uuid.UUID(text))
+    except (TypeError, ValueError) as exc:
+        raise GraphQLError(f"Invalid {label.lower()} UUID.") from exc
+
+
+def _set_shift_payroll_rate_sync(
+    *,
+    event_uuid: str,
+    ambassador_uuid: str,
+    rate_decimal: Decimal,
+    actor_user=None,
+) -> dict:
+    """Persist an hourly rate for ``(event, ambassador)`` with zero migrations.
+
+    ``ambassadors.attendance_hours.rate_map`` and ``events.pnl.event_pnl_rows``
+    read the booked hourly rate from ``AmbassadorJob.rate.amount`` (latest
+    ``AmbassadorJob`` by ``created_at`` wins). This helper:
+      1. Finds or creates a tenant-scoped ``Hourly`` ``RateType`` and a
+         ``Rate`` matching ``rate_decimal`` (never mutates a shared ``Rate``
+         row in-place, so other shifts are unaffected).
+      2. If one or more ``AmbassadorJob`` rows already exist for
+         ``(event, ambassador)``, re-points every matching row to ``rate_obj``.
+      3. Otherwise (e.g., walk-up shift with an ``AmbassadorEvent`` but no
+         ``Job``/``AmbassadorJob``), finds an existing non-deleted ``Job`` on
+         the event or creates a minimal linked ``Job`` with all ``NOT NULL``
+         columns satisfied, then creates an ``Accepted`` ``AmbassadorJob``
+         pointing to ``rate_obj``.
+    """
+    from django.contrib.auth import get_user_model
+
+    from ambassadors.models import Ambassador
+    from jobs.models import AmbassadorJob, Job, JobTitle, Rate, RateType, Status
+
+    UserModel = get_user_model()
+
+    with transaction.atomic():
+        event = (
+            Event.objects.select_for_update(of=("self",))
+            .select_related("tenant", "created_by")
+            .filter(uuid=event_uuid)
+            .first()
+        )
+        if event is None:
+            raise GraphQLError("Event not found.")
+        tenant = event.tenant
+        if tenant is None:
+            raise GraphQLError("Event has no tenant.")
+
+        ambassador = (
+            Ambassador.objects.select_related("user", "created_by")
+            .filter(uuid=ambassador_uuid)
+            .first()
+        )
+        if ambassador is None:
+            raise GraphQLError("Ambassador not found.")
+
+        actor = None
+        actor_pk = getattr(actor_user, "pk", None)
+        if actor_pk is not None:
+            actor = UserModel.objects.filter(pk=actor_pk).first()
+        if actor is None:
+            actor_email = (getattr(actor_user, "email", "") or "").strip()
+            if actor_email:
+                actor = UserModel.objects.filter(email__iexact=actor_email).first()
+        if actor is None and getattr(event, "created_by_id", None):
+            actor = event.created_by
+        if actor is None and getattr(ambassador, "user_id", None):
+            actor = ambassador.user
+        if actor is None and getattr(ambassador, "created_by_id", None):
+            actor = ambassador.created_by
+        if actor is None:
+            raise GraphQLError(
+                "Unable to resolve actor user for shift rate update."
+            )
+
+        rate_type = (
+            RateType.objects.filter(tenant=tenant, name__iexact="hourly")
+            .order_by("id")
+            .first()
+            or RateType.objects.create(
+                name="Hourly",
+                tenant=tenant,
+                created_by=actor,
+                updated_by=actor,
+            )
+        )
+        rate_obj = (
+            Rate.objects.filter(
+                tenant=tenant,
+                rate_type=rate_type,
+                amount=rate_decimal,
+            )
+            .order_by("id")
+            .first()
+        )
+        if rate_obj is None:
+            rate_obj = Rate.objects.create(
+                tenant=tenant,
+                rate_type=rate_type,
+                amount=rate_decimal,
+                created_by=actor,
+                updated_by=actor,
+            )
+
+        existing_ajs = list(
+            AmbassadorJob.objects.select_related("job", "rate")
+            .filter(job__event_id=event.id, ambassador_id=ambassador.id)
+            .order_by("created_at", "id")
+        )
+        if existing_ajs:
+            for aj in existing_ajs:
+                aj.rate = rate_obj
+                aj.updated_by = actor
+                aj.save(update_fields=["rate", "updated_by", "updated_at"])
+                if aj.job is not None and aj.job.rate_id is None:
+                    aj.job.rate = rate_obj
+                    aj.job.updated_by = actor
+                    aj.job.save(update_fields=["rate", "updated_by", "updated_at"])
+            action = "updated"
+        else:
+            job = (
+                Job.objects.filter(event=event, deleted_at__isnull=True)
+                .order_by("id")
+                .first()
+            )
+            if job is None:
+                job_title = (
+                    JobTitle.objects.filter(tenant=tenant)
+                    .order_by("id")
+                    .first()
+                    or JobTitle.objects.create(
+                        name="Brand Ambassador",
+                        tenant=tenant,
+                        created_by=actor,
+                        updated_by=actor,
+                    )
+                )
+                job = Job.objects.create(
+                    event=event,
+                    tenant=tenant,
+                    job_title=job_title,
+                    rate=rate_obj,
+                    name=event.name or "Activation Shift",
+                    description=(getattr(event, "notes", None) or ""),
+                    address=(getattr(event, "address", None) or "")[:255],
+                    start_date=(
+                        getattr(event, "start_time", None)
+                        or getattr(event, "date", None)
+                    ),
+                    end_date=getattr(event, "end_time", None),
+                    hourly_rate=rate_decimal,
+                    lifecycle_status=Job.STATUS_FILLED,
+                    public=False,
+                    favorites_only=True,
+                    created_by=actor,
+                    updated_by=actor,
+                )
+            elif job.rate_id is None:
+                job.rate = rate_obj
+                job.updated_by = actor
+                job.save(update_fields=["rate", "updated_by", "updated_at"])
+
+            status = (
+                Status.objects.filter(
+                    tenant=tenant, slug__in=("accepted", "approved")
+                )
+                .order_by("slug")
+                .first()
+                or Status.objects.filter(
+                    tenant=tenant, name__iexact="accepted"
+                )
+                .order_by("id")
+                .first()
+                or Status.objects.create(
+                    tenant=tenant,
+                    name="Accepted",
+                    slug="accepted",
+                    created_by=actor,
+                    updated_by=actor,
+                )
+            )
+            AmbassadorJob.objects.create(
+                tenant=tenant,
+                ambassador=ambassador,
+                job=job,
+                status=status,
+                rate=rate_obj,
+                appear_as_rfp=False,
+                created_by=actor,
+                updated_by=actor,
+            )
+            action = "created"
+
+    logger.info(
+        "set_shift_payroll_rate: actor=%s event_id=%s ambassador_id=%s rate=%s action=%s",
+        getattr(actor, "id", None),
+        event.id,
+        ambassador.id,
+        rate_decimal,
+        action,
+    )
+    return {
+        "ok": True,
+        "event_uuid": str(event.uuid),
+        "ambassador_uuid": str(ambassador.uuid),
+        "hourly_rate": float(rate_decimal),
+        "message": f"Shift hourly rate {action}: ${rate_decimal:.2f}/hr.",
+    }
+
+
 def _parse_wingspan_pay_date(raw: str | None) -> tuple[_date | None, datetime | None]:
     """Parse a Wingspan ``payDate`` / ``createdAt`` string into (date, aware UTC datetime)."""
     if not raw or not str(raw).strip():
@@ -1310,6 +1575,53 @@ class PayrollMutations:
             updated_count=res["updated_count"],
             unmatched_approvals=res["unmatched_approvals"],
             matches=[WingspanReconcileMatch(**m) for m in res["matches"]],
+            message=res["message"],
+        )
+
+    @strawberry.mutation(permission_classes=[IsSparkAdminAccess])
+    async def set_shift_payroll_rate(
+        self,
+        info: strawberry.Info,
+        event_uuid: str,
+        ambassador_uuid: str,
+        hourly_rate: float,
+    ) -> SetShiftPayrollRatePayload:
+        """Set or override the booked hourly payroll rate for one
+        ``(event, ambassador)`` shift. Ignite staff/admin only.
+
+        Updates any existing ``AmbassadorJob`` rows for the pair (or creates a
+        minimal linked ``Job`` + ``AmbassadorJob`` for walk-up shifts) so
+        subsequent ``payrollTimesheet`` / ``payrollTimesheetShifts`` reads pick
+        up the rate immediately and clear ``no_rate`` warnings.
+        """
+        from utils.db import run_offthread
+
+        request = getattr(getattr(info, "context", None), "request", None)
+        user = getattr(request, "user", None)
+        if not user or not getattr(user, "is_authenticated", False):
+            raise GraphQLError("Only Ignite admins have access to this.")
+        role_slug, is_staff, is_super, email = await resolve_request_user_access(
+            user, request=request
+        )
+        if not _is_admin_access(role_slug, is_staff, is_super, email):
+            raise GraphQLError("Only Ignite admins have access to this.")
+
+        rate_decimal = _validate_shift_hourly_rate(hourly_rate)
+        clean_event_uuid = _parse_shift_uuid(event_uuid, label="Event")
+        clean_amb_uuid = _parse_shift_uuid(ambassador_uuid, label="Ambassador")
+
+        res = await run_offthread(
+            _set_shift_payroll_rate_sync,
+            event_uuid=clean_event_uuid,
+            ambassador_uuid=clean_amb_uuid,
+            rate_decimal=rate_decimal,
+            actor_user=user,
+        )
+        return SetShiftPayrollRatePayload(
+            ok=res["ok"],
+            event_uuid=res["event_uuid"],
+            ambassador_uuid=res["ambassador_uuid"],
+            hourly_rate=res["hourly_rate"],
             message=res["message"],
         )
 
