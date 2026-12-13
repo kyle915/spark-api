@@ -220,8 +220,22 @@ async def brand_chat_stream(request: HttpRequest):
     raw_chains = body.get("chains")
     states = raw_states if isinstance(raw_states, list) else None
     chains = raw_chains if isinstance(raw_chains, list) else None
+    raw_period = body.get("reportingPeriod") or body.get("reporting_period")
+    raw_start = body.get("startDate") or body.get("start_date")
+    raw_end = body.get("endDate") or body.get("end_date")
+    reporting_period = str(raw_period).strip() if isinstance(raw_period, str) and raw_period.strip() else None
+    start_date = str(raw_start).strip() if isinstance(raw_start, str) and raw_start.strip() else None
+    end_date = str(raw_end).strip() if isinstance(raw_end, str) and raw_end.strip() else None
 
-    scope_kwargs: dict[str, object] = {}
+    window_kwargs: dict[str, object] = {}
+    if reporting_period:
+        window_kwargs["reporting_period"] = reporting_period
+    if start_date:
+        window_kwargs["start_date"] = start_date
+    if end_date:
+        window_kwargs["end_date"] = end_date
+
+    scope_kwargs: dict[str, object] = dict(window_kwargs)
     if states:
         scope_kwargs["states"] = states
     if chains:
@@ -284,6 +298,7 @@ async def brand_chat_stream(request: HttpRequest):
                     ops_mode=ops_mode,
                     states=states,
                     chains=chains,
+                    **window_kwargs,
                     **extra_kwargs,
                 ):
                     if cancel_event.is_set():

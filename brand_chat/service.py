@@ -44,7 +44,7 @@ import re
 import threading
 import time
 import uuid as uuid_lib
-from datetime import datetime, time as dtime, timedelta
+from datetime import date, datetime, time as dtime, timedelta
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
@@ -561,10 +561,38 @@ def _new_conversation_id(raw) -> uuid_lib.UUID:
         return uuid_lib.uuid4()
 
 
+_PERIOD_RE = re.compile(r"^[A-Za-z0-9_-]{1,24}$")
+
+
+def _clean_iso_date(raw: object) -> str | None:
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if len(text) != 10:
+        return None
+    try:
+        return date.fromisoformat(text).isoformat()
+    except ValueError:
+        return None
+
+
+def _clean_reporting_period(raw: object) -> str | None:
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if not text or not _PERIOD_RE.match(text):
+        return None
+    return text
+
+
 def _scope_context_note(
     states: list[str] | None,
     chains: list[str] | None,
     distributor_ids: list[int] | None,
+    *,
+    reporting_period: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
 ) -> str:
     parts: list[str] = []
     if states:
@@ -573,13 +601,27 @@ def _scope_context_note(
         parts.append(f"Chains={', '.join(chains)}")
     if distributor_ids:
         parts.append("Distributor-scoped account (restricted to assigned distributors)")
+
+    clean_period = _clean_reporting_period(reporting_period)
+    clean_start = _clean_iso_date(start_date)
+    clean_end = _clean_iso_date(end_date)
+    has_window = bool(clean_period or (clean_start and clean_end))
+    if clean_start and clean_end:
+        label = f"{clean_period} ({clean_start}..{clean_end})" if clean_period else f"{clean_start}..{clean_end}"
+        parts.append(f"ReportingWindow={label}")
+    elif clean_period:
+        parts.append(f"ReportingWindow={clean_period}")
+
     if not parts:
         return ""
-    return (
-        "\n[Active scope filter: "
-        + "; ".join(parts)
-        + ". All tool figures reflect this scope; note the active territory when answering.]"
-    )
+
+    clauses = ["All tool figures reflect this scope; note the active territory when answering."]
+    if has_window:
+        clauses.append(
+            "When the user does not name a different date range, default tool date arguments "
+            "(start_date/end_date/days) to this active reporting window and mention the window in your answer."
+        )
+    return "\n[Active scope filter: " + "; ".join(parts) + ". " + " ".join(clauses) + "]"
 
 
 def ask(
@@ -592,6 +634,9 @@ def ask(
     ops_mode: bool = False,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    reporting_period: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
 ):
     """Answer one question. Always returns a saved :class:`BrandChatTurn`."""
     from events.distributor_scope import user_distributor_ids
@@ -642,7 +687,14 @@ def ask(
         chains=norm_chains,
         distributor_ids=dist_ids,
     )
-    scope_note = _scope_context_note(norm_states, norm_chains, dist_ids)
+    scope_note = _scope_context_note(
+        norm_states,
+        norm_chains,
+        dist_ids,
+        reporting_period=reporting_period,
+        start_date=start_date,
+        end_date=end_date,
+    )
     runs: list[dict] = []
 
     history, earlier = _history_messages(user.pk, tenant.id, convo_id)
@@ -860,6 +912,9 @@ def ask_stream(
     ops_mode: bool = False,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    reporting_period: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
     cancel_event: threading.Event | None = None,
 ):
     """Streaming variant of :func:`ask` backed by OpenAI's Responses API.
@@ -955,7 +1010,14 @@ def ask_stream(
         chains=norm_chains,
         distributor_ids=dist_ids,
     )
-    scope_note = _scope_context_note(norm_states, norm_chains, dist_ids)
+    scope_note = _scope_context_note(
+        norm_states,
+        norm_chains,
+        dist_ids,
+        reporting_period=reporting_period,
+        start_date=start_date,
+        end_date=end_date,
+    )
     runs: list[dict] = []
 
     history, earlier = _history_messages(user.pk, tenant.id, convo_id)

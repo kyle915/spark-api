@@ -1,3 +1,5 @@
+import uuid as uuid_lib
+
 # Import strawberry_django first to ensure strawberry.django is available
 import strawberry_django
 import strawberry
@@ -903,8 +905,13 @@ class QuerySpark(
         )
         try:
             if id:
-                resolved_id = resolve_id_to_int(id)
-                tenant = await queryset.aget(pk=resolved_id)
+                try:
+                    resolved_id = resolve_id_to_int(id)
+                except (TypeError, ValueError, GraphQLError):
+                    uuid_lib.UUID(str(id))
+                    tenant = await queryset.aget(uuid=str(id))
+                else:
+                    tenant = await queryset.aget(pk=resolved_id)
             else:
                 tenant = await queryset.aget(uuid=uuid)
         except Tenant.DoesNotExist as exc:
@@ -1188,8 +1195,13 @@ class QueryClients(
 
         try:
             if id:
-                resolved_id = resolve_id_to_int(id)
-                queryset = queryset.filter(pk=resolved_id)
+                try:
+                    resolved_id = resolve_id_to_int(id)
+                except (TypeError, ValueError, GraphQLError):
+                    uuid_lib.UUID(str(id))
+                    queryset = queryset.filter(uuid=str(id))
+                else:
+                    queryset = queryset.filter(pk=resolved_id)
             else:
                 queryset = queryset.filter(uuid=uuid)
             tenant = await queryset.aget()

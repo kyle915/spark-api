@@ -8415,7 +8415,7 @@ type Mutation {
   createPostWaveFollowupDeck(tenantId: ID = null, requestId: ID = null, retailerFilter: String = null, marketFilter: String = null, buyerName: String = null, includeCosts: Boolean! = false, slideConfigJson: String = null): BuyerPitchDeckCreateResult!
   revokeBuyerPitchDeck(deckUuid: String!, tenantId: ID = null): BuyerPitchDeckRevokeResult!
   updateBuyerInquiryStatus(inquiryUuid: String!, status: String!, note: String = null, tenantId: ID = null): BuyerInquiryStatusUpdateResult!
-  askBrandChat(tenantId: ID!, question: String!, conversationId: ID = null, currentPath: String = null, states: [String!] = null, chains: [String!] = null): BrandChatReply!
+  askBrandChat(tenantId: ID!, question: String!, conversationId: ID = null, currentPath: String = null, states: [String!] = null, chains: [String!] = null, reportingPeriod: String = null, startDate: String = null, endDate: String = null): BrandChatReply!
   clearBrandChat(tenantId: ID!, conversationId: ID = null): BrandChatClearResult!
   askSparkHelp(question: String!, currentPath: String = null, tenantId: ID = null, previewAsClient: Boolean! = false): SparkHelpAnswerResult!
   reportBrandChatUnhelpful(turnId: ID!, currentPath: String = null): SparkHelpActionResult!

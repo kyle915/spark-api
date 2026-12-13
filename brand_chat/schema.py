@@ -454,6 +454,9 @@ class BrandChatMutations:
         current_path: str | None = None,
         states: list[str] | None = None,
         chains: list[str] | None = None,
+        reporting_period: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
     ) -> BrandChatReply:
         """Ask one question about the brand's own data or how to use Spark.
         Read-only: changes nothing except the person's own chat history."""
@@ -484,6 +487,12 @@ class BrandChatMutations:
                 scope_kwargs["states"] = states
             if chains:
                 scope_kwargs["chains"] = chains
+            if reporting_period:
+                scope_kwargs["reporting_period"] = reporting_period
+            if start_date:
+                scope_kwargs["start_date"] = start_date
+            if end_date:
+                scope_kwargs["end_date"] = end_date
             row = ask(
                 user,
                 tenant,

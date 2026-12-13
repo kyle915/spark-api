@@ -93,21 +93,43 @@ def compute_sidebar_request_counts(
     ).count()
 
     req_ids = qs.values("pk")
-    # Event.date window = program activity in the last 30 calendar days.
+    # Event.date window = program activity in the last 30 calendar days
+    # (inclusive of shifts completed earlier today).
     event_in_window = Q(
-        event__date__date__gte=lookback30, event__date__date__lt=today
+        event__date__date__gte=lookback30, event__date__date__lte=today
     ) | Q(
         # Some events only carry start_time; fall back so they still count.
         event__date__isnull=True,
         event__start_time__date__gte=lookback30,
-        event__start_time__date__lt=today,
+        event__start_time__date__lte=today,
     )
+    not_deleted_req = Q(event__request_id__isnull=True) | Q(
+        event__request__deleted_at__isnull=True
+    )
+    if tenant_id is not None:
+        legacy_scope_q = Q(event__tenant_id=tenant_id) | Q(
+            event__request_id__in=req_ids
+        )
+        custom_scope_q = (
+            Q(tenant_id=tenant_id)
+            | Q(event__tenant_id=tenant_id)
+            | Q(event__request_id__in=req_ids)
+        )
+    else:
+        legacy_scope_q = Q(event__request_id__in=req_ids) | Q(
+            event__request_id__isnull=True
+        )
+        custom_scope_q = Q(event__request_id__in=req_ids) | Q(
+            event__request_id__isnull=True
+        )
     done_30d = (
-        Recap.objects.filter(event__request_id__in=req_ids)
+        Recap.objects.filter(legacy_scope_q)
+        .filter(not_deleted_req, archived_at__isnull=True)
         .filter(legacy_filed_q())
         .filter(event_in_window)
         .count()
-        + CustomRecap.objects.filter(event__request_id__in=req_ids)
+        + CustomRecap.objects.filter(custom_scope_q)
+        .filter(not_deleted_req, archived_at__isnull=True)
         .filter(custom_filed_q())
         .filter(event_in_window)
         .count()
