@@ -55,6 +55,11 @@ class TestWave23Done30dAndTenantUuid(EventsGraphQLTestCase):
             tenant=self.tenant,
             created_by=self.sys,
         )
+        self.et = em.EventType.objects.create(
+            name="Retail Sampling",
+            tenant=self.tenant,
+            created_by=self.sys,
+        )
         self.approved = em.RequestStatus.objects.create(
             name="Approved",
             tenant=self.tenant,
@@ -62,6 +67,7 @@ class TestWave23Done30dAndTenantUuid(EventsGraphQLTestCase):
         )
         self.tpl = rm.CustomRecapTemplate.objects.create(
             name="Walkup Recap Template",
+            event_type=self.et,
             tenant=self.tenant,
             created_by=self.sys,
             updated_by=self.sys,

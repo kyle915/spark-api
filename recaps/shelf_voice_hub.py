@@ -198,6 +198,7 @@ def build_shelf_voice_hub(
             tenant_id, start, end, states=norm_states, chains=norm_chains
         ),
         deepcopy_result=False,
+        domain="shelf_readings",
     )
 
 

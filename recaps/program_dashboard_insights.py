@@ -272,6 +272,8 @@ def load_ntb_by_recap(
     custom_ids: list[int],
     legacy_ids: list[int],
     consumers_by_key: dict[str, int] | None = None,
+    *,
+    custom_field_ids: list[int] | None = None,
 ) -> dict[str, tuple[int, int]]:
     """Return ``{"C<id>"|"L<id>": (first_time_consumers, sampled_base)}``."""
     from recaps.models import ConsumerEngagements, CustomFieldValue
@@ -282,26 +284,40 @@ def load_ntb_by_recap(
     )
 
     raw_map: dict[str, tuple[int, int]] = {}
-    if custom_ids:
+    if custom_ids and (custom_field_ids is None or len(custom_field_ids) > 0):
         pairs_by_recap: dict[int, list[tuple[str, str]]] = {}
-        for rid, fname, val in (
-            CustomFieldValue.objects.filter(
-                custom_recap_id__in=custom_ids,
-                custom_field__name__icontains="first",
-            )
-            .values_list("custom_recap_id", "custom_field__name", "value")
-            .iterator()
-        ):
-            if fname and _asks_first_time(fname) and _leading_int(val) is not None:
-                pairs_by_recap.setdefault(int(rid), []).append((fname, val))
-        for rid, pairs in pairs_by_recap.items():
-            aud = {
-                "first_time_consumers": 0,
-                "brand_aware_consumers": 0,
-                "willing_to_purchase": 0,
-            }
-            _add_audience_from_pairs(pairs, aud)
-            raw_map[f"C{rid}"] = (max(0, int(aud["first_time_consumers"])), 0)
+        if custom_field_ids is not None:
+            for rid, val in (
+                CustomFieldValue.objects.filter(
+                    custom_recap_id__in=custom_ids,
+                    custom_field_id__in=custom_field_ids,
+                )
+                .values_list("custom_recap_id", "value")
+                .iterator()
+            ):
+                parsed = _leading_int(val)
+                if parsed is not None:
+                    prev_ft, _prev_d = raw_map.get(f"C{int(rid)}", (0, 0))
+                    raw_map[f"C{int(rid)}"] = (prev_ft + max(0, int(parsed)), 0)
+        else:
+            for rid, fname, val in (
+                CustomFieldValue.objects.filter(
+                    custom_recap_id__in=custom_ids,
+                    custom_field__name__icontains="first",
+                )
+                .values_list("custom_recap_id", "custom_field__name", "value")
+                .iterator()
+            ):
+                if fname and _asks_first_time(fname) and _leading_int(val) is not None:
+                    pairs_by_recap.setdefault(int(rid), []).append((fname, val))
+            for rid, pairs in pairs_by_recap.items():
+                aud = {
+                    "first_time_consumers": 0,
+                    "brand_aware_consumers": 0,
+                    "willing_to_purchase": 0,
+                }
+                _add_audience_from_pairs(pairs, aud)
+                raw_map[f"C{rid}"] = (max(0, int(aud["first_time_consumers"])), 0)
 
     if legacy_ids:
         for rid, total_c, ft_c in ConsumerEngagements.objects.filter(

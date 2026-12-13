@@ -58,6 +58,67 @@ from utils.graphql.relay import (
 RECAPS_LIST_MAX_LIMIT = 50
 
 
+_CFV_DEPENDENT_FIELDS = frozenset(
+    {
+        "customField",
+        "custom_field",
+        "customFieldValue",
+        "custom_field_value",
+        "customFieldValues",
+        "custom_field_values",
+        "soldUnits",
+        "sold_units",
+        "consumersSampled",
+        "consumers_sampled",
+        "isDryDemo",
+        "is_dry_demo",
+        "peopleEngaged",
+        "people_engaged",
+        "accountSpend",
+        "account_spend",
+        "baDisplayName",
+        "ba_display_name",
+    }
+)
+
+
+def _selection_requests_custom_field_values(info: strawberry.Info | None) -> bool:
+    """Return True if the GraphQL selection may read ``custom_field_value`` rows.
+
+    Recursively walks ``info.selected_fields`` (including inline fragments,
+    ``edges``, and ``node``). Fail-safe: returns ``True`` when ``info`` is
+    ``None``, ``selected_fields`` is missing/empty, an unexpanded fragment
+    spread is encountered, or recursion exceeds depth 8. Returns ``False``
+    only when the selection explicitly omits every ``custom_field_value``-backed
+    field (e.g. ``ReportsFieldPhotosQuery``).
+    """
+    if info is None:
+        return True
+    root = getattr(info, "selected_fields", None)
+    if not root:
+        return True
+
+    def _walk(selections, depth: int = 0) -> bool:
+        if depth > 8:
+            return True
+        for sel in selections:
+            cls_name = type(sel).__name__
+            if cls_name == "FragmentSpread":
+                return True
+            name = getattr(sel, "name", None)
+            if name in _CFV_DEPENDENT_FIELDS:
+                return True
+            sub = getattr(sel, "selections", None)
+            if sub:
+                if _walk(sub, depth + 1):
+                    return True
+            elif name is None:
+                return True
+        return False
+
+    return _walk(root)
+
+
 def _selection_requests_node_field(info: strawberry.Info, target_name: str) -> bool:
     """Return True when the GraphQL selection on a Relay connection asks for ``target_name`` on ``edges.node``."""
     def _walk(selections, depth: int = 0) -> bool:
@@ -929,8 +990,49 @@ class CustomRecapQueriesService(SparkGraphQLMixin):
         """Return the model for the service."""
         return models.CustomRecap
 
-    def get_queryset(self) -> QuerySet:
-        """Base queryset with related template and custom field values preloaded."""
+    def get_queryset(self, *, prefetch_custom_field_values: bool = True) -> QuerySet:
+        """Base queryset with related template and optional custom field values preloaded."""
+        prefetches: list[object] = [
+            Prefetch(
+                "custom_recap_template__custom_field",
+                queryset=models.CustomField.objects.select_related(
+                    "custom_field_type",
+                    "recap_section",
+                ).order_by("recap_section__order", "recap_section_id", "order", "id"),
+            ),
+            Prefetch(
+                "custom_recap_product_sample",
+                queryset=models.CustomRecapProductSample.objects.select_related(
+                    "product"
+                ),
+            ),
+            Prefetch(
+                "custom_recap_sale_performance",
+                queryset=models.CustomRecapSalePerformance.objects.select_related(
+                    "product",
+                    "type_of_good",
+                ),
+            ),
+            Prefetch(
+                "custom_recap_files",
+                queryset=models.CustomRecapFile.objects.select_related(
+                    "file_type",
+                    "file_recap_category",
+                ),
+            ),
+        ]
+        if prefetch_custom_field_values:
+            prefetches.insert(
+                1,
+                Prefetch(
+                    "custom_field_value",
+                    queryset=models.CustomFieldValue.objects.select_related(
+                        "custom_field",
+                        "custom_field__custom_field_type",
+                        "custom_field__recap_section",
+                    ),
+                ),
+            )
         return (
             self.get_model()
             .objects.select_related(
@@ -954,43 +1056,7 @@ class CustomRecapQueriesService(SparkGraphQLMixin):
                 "custom_recap_template",
                 "custom_recap_template__event_type",
             )
-            .prefetch_related(
-                Prefetch(
-                    "custom_recap_template__custom_field",
-                    queryset=models.CustomField.objects.select_related(
-                        "custom_field_type",
-                        "recap_section",
-                    ).order_by("recap_section__order", "recap_section_id", "order", "id"),
-                ),
-                Prefetch(
-                    "custom_field_value",
-                    queryset=models.CustomFieldValue.objects.select_related(
-                        "custom_field",
-                        "custom_field__custom_field_type",
-                        "custom_field__recap_section",
-                    ),
-                ),
-                Prefetch(
-                    "custom_recap_product_sample",
-                    queryset=models.CustomRecapProductSample.objects.select_related(
-                        "product"
-                    ),
-                ),
-                Prefetch(
-                    "custom_recap_sale_performance",
-                    queryset=models.CustomRecapSalePerformance.objects.select_related(
-                        "product",
-                        "type_of_good",
-                    ),
-                ),
-                Prefetch(
-                    "custom_recap_files",
-                    queryset=models.CustomRecapFile.objects.select_related(
-                        "file_type",
-                        "file_recap_category",
-                    ),
-                ),
-            )
+            .prefetch_related(*prefetches)
             .all()
         )
 
@@ -1871,7 +1937,10 @@ class RecapQueries:
             queryset, getattr(filters, "recap_type", None) if filters else None
         )
         client_only = await _is_client_only_user(info)
-        needs_full_fields = _selection_requests_node_field(info, "customField")
+        needs_cfv = _selection_requests_custom_field_values(info)
+        needs_full_fields = needs_cfv and _selection_requests_node_field(
+            info, "customField"
+        )
         needs_samples = _selection_requests_node_field(
             info, "customRecapProductSample"
         )
@@ -1885,24 +1954,7 @@ class RecapQueries:
             .annotate(_cnt=Count("id"))
             .values("_cnt")[:1]
         )
-        cfv_qs = (
-            models.CustomFieldValue.objects.select_related(
-                "custom_field",
-                "custom_field__custom_field_type",
-                "custom_field__recap_section",
-            )
-            if needs_full_fields
-            else models.CustomFieldValue.objects.select_related("custom_field").only(
-                "id",
-                "custom_recap_id",
-                "custom_field_id",
-                "value",
-                "custom_field__id",
-                "custom_field__name",
-            )
-        )
         list_prefetches: list[object] = [
-            Prefetch("custom_field_value", queryset=cfv_qs),
             Prefetch(
                 "custom_recap_files",
                 queryset=models.CustomRecapFile.objects.filter(
@@ -1912,6 +1964,26 @@ class RecapQueries:
                 .order_by("id"),
             ),
         ]
+        if needs_cfv:
+            cfv_qs = (
+                models.CustomFieldValue.objects.select_related(
+                    "custom_field",
+                    "custom_field__custom_field_type",
+                    "custom_field__recap_section",
+                )
+                if needs_full_fields
+                else models.CustomFieldValue.objects.select_related(
+                    "custom_field"
+                ).only(
+                    "id",
+                    "custom_recap_id",
+                    "custom_field_id",
+                    "value",
+                    "custom_field__id",
+                    "custom_field__name",
+                )
+            )
+            list_prefetches.insert(0, Prefetch("custom_field_value", queryset=cfv_qs))
         if needs_full_fields:
             list_prefetches.append(
                 Prefetch(

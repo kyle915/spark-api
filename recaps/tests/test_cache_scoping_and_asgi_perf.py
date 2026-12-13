@@ -117,8 +117,8 @@ def test_report_cache_tenant_isolation_and_ignores_unrelated_models():
             sender=type("CustomRecap", (), {}),
             instance=SimpleNamespace(tenant_id=101),
         )
-        assert 101 not in report_cache._STAMP_MEMO
-        assert 202 in report_cache._STAMP_MEMO
+        assert (101, "all") not in report_cache._STAMP_MEMO
+        assert (202, "all") in report_cache._STAMP_MEMO
 
         # Tenant B still hits BOTH _STAMP_MEMO and report cache!
         b2 = report_cache.cached_tenant_report("kpi", 202, {"y": 2026}, lambda: _compute(202))
@@ -137,8 +137,8 @@ def test_report_cache_tenant_isolation_and_ignores_unrelated_models():
         report_cache._on_any_model_mutation(
             sender=type("CustomFieldValue", (), {}), instance=nested_inst
         )
-        assert 101 not in report_cache._STAMP_MEMO
-        assert 202 in report_cache._STAMP_MEMO
+        assert (101, "all") not in report_cache._STAMP_MEMO
+        assert (202, "all") in report_cache._STAMP_MEMO
 
         # Cache key must NOT depend on process-local global _REPORT_MUTATION_EPOCH
         # when a real DB stamp is present (shared Redis cache compatibility).
@@ -146,7 +146,7 @@ def test_report_cache_tenant_isolation_and_ignores_unrelated_models():
         with report_cache._LOCK:
             report_cache._REPORT_MUTATION_EPOCH += 7
             # Keep Tenant 202's DB stamp identical by seeding memo with new global epoch.
-            report_cache._STAMP_MEMO[202] = (
+            report_cache._STAMP_MEMO[(202, "all")] = (
                 report_cache.time.monotonic() + 30.0,
                 (report_cache._REPORT_MUTATION_EPOCH, report_cache._TENANT_MUTATION_EPOCH.get(202, 0)),
                 "db-stamp-202-1",

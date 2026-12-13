@@ -44,6 +44,13 @@ class PhotoWallResult:
 
 
 @strawberry.type
+class PinnedPhotoRef:
+    photo_id: str
+    recap_uuid: str
+    url: str
+
+
+@strawberry.type
 class PhotoWallPinResult:
     ok: bool
     error: str | None = None
@@ -222,6 +229,38 @@ class PitchDeckQueries:
                 skus=list(wall["skus"]),
                 categories=list(wall["categories"]),
             )
+
+        from utils.db import run_offthread
+
+        return await run_offthread(_run)
+
+    @strawberry.field(permission_classes=[StrictIsAuthenticated])
+    async def pinned_photo_refs(
+        self,
+        info: strawberry.Info,
+        tenant_id: strawberry.ID | None = None,
+    ) -> list[PinnedPhotoRef]:
+        def _run():
+            from brand_insights.photo_wall import list_pinned_photo_refs
+
+            access = _access_for_info(info, tenant_id=tenant_id)
+            return [PinnedPhotoRef(**row) for row in list_pinned_photo_refs(access)]
+
+        from utils.db import run_offthread
+
+        return await run_offthread(_run)
+
+    @strawberry.field(permission_classes=[StrictIsAuthenticated])
+    async def pinned_photo_ids(
+        self,
+        info: strawberry.Info,
+        tenant_id: strawberry.ID | None = None,
+    ) -> list[str]:
+        def _run():
+            from brand_insights.photo_wall import list_pinned_photo_refs
+
+            access = _access_for_info(info, tenant_id=tenant_id)
+            return [row["photo_id"] for row in list_pinned_photo_refs(access)]
 
         from utils.db import run_offthread
 

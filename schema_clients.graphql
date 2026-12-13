@@ -3239,6 +3239,12 @@ type ClientSheetSyncResult {
   totalRows: Int!
 }
 
+type ClientSignalCounts {
+  oosCount: Int!
+  leadsCount: Int!
+  deckActivityCount: Int!
+}
+
 type ClientTodayCompletion {
   scheduled: Int!
   filed: Int!
@@ -9392,6 +9398,12 @@ type PilotMutationOutcome {
   status: String
 }
 
+type PinnedPhotoRef {
+  photoId: String!
+  recapUuid: String!
+  url: String!
+}
+
 input PlanFieldMarketingInput {
   clientMutationId: ID = null
   market: String!
@@ -10238,7 +10250,8 @@ type Query {
   shelfVoiceHub(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): ShelfVoiceHub!
   shelfVoiceAiBrief(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): ReportAiBrief!
   storePrepKit(eventId: ID!): StorePrepKitPayload!
-  accountMapStoreSignals(tenantId: ID = null): [StoreSignalItem!]!
+  accountMapStoreSignals(tenantId: ID = null, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null, limit: Int = null): [StoreSignalItem!]!
+  clientSignalCounts(tenantId: ID = null, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): ClientSignalCounts!
   tenantWhatChanged(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): WhatChanged
   tenantCallouts(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): [DashboardCallout!]!
   chartAnswer(tenantId: ID!, chart: String!, question: String!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): ChartAnswer!
@@ -10282,6 +10295,8 @@ type Query {
   demoBudgetPacingAndLeaderboard(month: String = null, groupBy: String! = "retailer", sortBy: String! = "units_per_dollar", tenantId: ID = null, states: [String!] = null, chains: [String!] = null): DemoBudgetPacingAndLeaderboard
   todayAttentionQueue(tenantId: ID = null): TodayAttentionQueue
   photoWall(tenantId: ID = null, startDate: String = null, endDate: String = null, retailer: String = null, market: String = null, sku: String = null, category: String = null, search: String = null, pinnedOnly: Boolean! = false, first: Int! = 60, offset: Int! = 0): PhotoWallResult!
+  pinnedPhotoRefs(tenantId: ID = null): [PinnedPhotoRef!]!
+  pinnedPhotoIds(tenantId: ID = null): [String!]!
   buyerPitchDecks(tenantId: ID = null): [BuyerPitchDeckSummary!]!
   buyerInquiries(tenantId: ID = null, limit: Int! = 25): [BuyerInquiryItem!]!
   brandChat(tenantId: ID!, conversationId: ID = null): BrandChatView!
@@ -16031,12 +16046,12 @@ type UserType {
   dateJoined: DateTime!
   status: UserStatusType!
   firstName: String
-  id: ID!
-  email: String!
 
   """Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only."""
   username: String!
+  email: String!
   lastName: String
+  id: ID!
   archived: Boolean!
   verified: Boolean!
 }

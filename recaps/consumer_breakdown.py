@@ -611,4 +611,5 @@ def tenant_consumer_breakdown(
             start,
             end,
         ),
+        domain="core_recaps",
     )

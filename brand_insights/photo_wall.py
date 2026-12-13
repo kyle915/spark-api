@@ -224,6 +224,19 @@ def get_photo_wall(
     )
     pin_map = {p.custom_recap_file_id: p for p in pins}
 
+    if pinned_only:
+        if not pin_map:
+            return {
+                "total": 0,
+                "pinned_count": 0,
+                "photos": [],
+                "retailers": [],
+                "markets": [],
+                "skus": [],
+                "categories": [],
+            }
+        base_qs = base_qs.filter(id__in=list(pin_map.keys()))
+
     # Hydrate within a bounded window (newest first) so facets (retailer,
     # market, SKU, category) reflect real photos in this brand's date window.
     rows = list(
@@ -308,6 +321,42 @@ def get_photo_wall(
         "skus": sorted(skus_set, key=str.lower),
         "categories": sorted(categories_set, key=str.lower),
     }
+
+
+def list_pinned_photo_refs(access: ResolvedWorkspaceAccess) -> list[dict[str, str]]:
+    """Return slim pinned photo refs for this brand in 1 indexed query."""
+    qs = (
+        PhotoWallPin.objects.filter(
+            tenant_id=access.tenant.id,
+            custom_recap_file__custom_recap__approved=True,
+            custom_recap_file__custom_recap__archived_at__isnull=True,
+        )
+        .select_related("custom_recap_file__custom_recap")
+        .order_by("display_order", "-created_at")
+    )
+    if not access.can_view_brand_consolidated:
+        allowed_event_ids = Event.objects.filter(
+            access.allowed_events_q()
+        ).values_list("id", flat=True)
+        qs = qs.filter(
+            custom_recap_file__custom_recap__event_id__in=allowed_event_ids
+        )
+    refs: list[dict[str, str]] = []
+    for pin in qs:
+        recap_file = getattr(pin, "custom_recap_file", None)
+        recap = (
+            getattr(recap_file, "custom_recap", None)
+            if recap_file is not None
+            else None
+        )
+        refs.append(
+            {
+                "photo_id": str(pin.custom_recap_file_id),
+                "recap_uuid": str(recap.uuid) if recap is not None else "",
+                "url": (_image_url(recap_file) if recap_file is not None else "") or "",
+            }
+        )
+    return refs
 
 
 def toggle_photo_wall_pin(

@@ -3424,7 +3424,28 @@ def tenant_conversion_kpis(
             "end_date": end.isoformat(),
         }
 
-    return cached_tenant_report("tenant_conversion_kpis", tenant_id, cache_params, _compute)
+    return cached_tenant_report(
+        "tenant_conversion_kpis",
+        tenant_id,
+        cache_params,
+        _compute,
+        domain="core_recaps",
+    )
+
+
+def _combine_conversion_window_totals(a: dict, b: dict) -> dict:
+    """Combine two disjoint ``conversion_window_totals`` dicts without a 3rd DB scan."""
+    return {
+        "sold": int(a.get("sold") or 0) + int(b.get("sold") or 0),
+        "base": int(a.get("base") or 0) + int(b.get("base") or 0),
+        "n": int(a.get("n") or 0) + int(b.get("n") or 0),
+        "dry_sold": int(a.get("dry_sold") or 0) + int(b.get("dry_sold") or 0),
+        "dry_base": int(a.get("dry_base") or 0) + int(b.get("dry_base") or 0),
+        "dry_n": int(a.get("dry_n") or 0) + int(b.get("dry_n") or 0),
+        "unpaired": sorted(
+            set(a.get("unpaired") or ()) | set(b.get("unpaired") or ())
+        ),
+    }
 
 
 def tenant_channel_split(
@@ -3441,7 +3462,8 @@ def tenant_channel_split(
     Zero DB migrations; reuses ``recaps.recap_types`` classification,
     ``consumer_rows``, and ``conversion_window_totals`` under ``cached_tenant_report``.
     """
-    from events.models import AmbassadorEvent, Event
+    from ambassadors.models import Attendance
+    from events.models import Event
     from recaps.consumer_breakdown import consumer_rows
     from recaps.recap_types import (
         CHANNEL_ONPREM,
@@ -3479,7 +3501,7 @@ def tenant_channel_split(
 
     def _compute() -> dict:
         dist_kw = {"distributor_ids": norm_dist} if norm_dist else {}
-        rows = consumer_rows(
+        rows_all = consumer_rows(
             tenant_id,
             start,
             end,
@@ -3488,6 +3510,17 @@ def tenant_channel_split(
             chains=norm_chains or None,
             **dist_kw,
         )
+        rows_store = [
+            r
+            for r in rows_all
+            if (r.get("recap_type") or RECAP_TYPE_RETAIL)
+            in (RECAP_TYPE_RETAIL, RECAP_TYPE_ONPREM)
+        ]
+        rows_field = [
+            r
+            for r in rows_all
+            if (r.get("recap_type") or RECAP_TYPE_RETAIL) in FIELD_RECAP_TYPES
+        ]
 
         # Also count approved recaps that may have 0 sampled or dry-demo/spend entries.
         window = _inclusive_dates_to_window(start, end)
@@ -3545,7 +3578,6 @@ def tenant_channel_split(
             ev_et,
             ev_tpl,
             req_rt,
-            acct_spend,
         ) in custom_qs.values_list(
             "id",
             "event_id",
@@ -3554,7 +3586,6 @@ def tenant_channel_split(
             "event__event_type__name",
             "event__custom_recap_template__name",
             "event__request__request_type__name",
-            "account_spend_amount",
         ).iterator():
             rtype = classify_recap_type_from_names(
                 tpl_name, tpl_et, ev_et, ev_tpl, req_rt
@@ -3564,10 +3595,7 @@ def tenant_channel_split(
                 "event_id": int(ev_id) if ev_id is not None else None,
             }
             if rtype == RECAP_TYPE_ONPREM:
-                if acct_spend is not None and float(acct_spend) > 0:
-                    onprem_account_spend += float(acct_spend)
-                else:
-                    onprem_custom_ids.append(int(rid))
+                onprem_custom_ids.append(int(rid))
             elif rtype in FIELD_RECAP_TYPES:
                 field_custom_ids.append(int(rid))
                 if ev_id is not None:
@@ -3651,15 +3679,30 @@ def tenant_channel_split(
         # Compute field hours (clocked duration first, else scheduled duration).
         field_hours = 0.0
         if field_event_ids:
+            ins: dict[tuple[int, int], object] = {}
+            outs: dict[tuple[int, int], object] = {}
+            for ev_id, amb_id, src, when in Attendance.objects.filter(
+                event_id__in=list(field_event_ids),
+                ambassador_id__isnull=False,
+                source__name__in=("clock_in", "clock_out"),
+            ).values_list("event_id", "ambassador_id", "source__name", "clock_time"):
+                if ev_id is None or amb_id is None or when is None:
+                    continue
+                key = (int(ev_id), int(amb_id))
+                if src == "clock_in":
+                    if key not in ins or when < ins[key]:
+                        ins[key] = when
+                elif src == "clock_out":
+                    if key not in outs or when > outs[key]:
+                        outs[key] = when
             clocked_by_ev: dict[int, float] = {}
-            for ev_id, cin, cout in AmbassadorEvent.objects.filter(
-                event_id__in=field_event_ids,
-                clock_in_at__isnull=False,
-                clock_out_at__isnull=False,
-            ).values_list("event_id", "clock_in_at", "clock_out_at"):
+            for (ev_id, amb_id), cin in ins.items():
+                cout = outs.get((ev_id, amb_id))
+                if cout is None:
+                    continue
                 secs = (cout - cin).total_seconds()
                 if 600 <= secs <= 18 * 3600:
-                    clocked_by_ev[int(ev_id)] = clocked_by_ev.get(int(ev_id), 0.0) + (
+                    clocked_by_ev[ev_id] = clocked_by_ev.get(ev_id, 0.0) + (
                         secs / 3600.0
                     )
             for ev_id, st, et in Event.objects.filter(
@@ -3703,7 +3746,7 @@ def tenant_channel_split(
         onprem_accounts: set[str] = set()
         field_venues: set[str] = set()
 
-        for r in rows:
+        for r in rows_store:
             rt = r.get("recap_type") or RECAP_TYPE_RETAIL
             c = int(r.get("consumers") or 0)
             place = (r.get("store") or "").strip().casefold()
@@ -3715,14 +3758,19 @@ def tenant_channel_split(
                 onprem_sampled += c
                 if place:
                     onprem_accounts.add(place)
-            elif rt in FIELD_RECAP_TYPES:
-                field_sampled += c
-                if place:
-                    field_venues.add(place)
-                if r.get("kind") == "custom" and field_intent_num > 0:
-                    field_intent_den += c
 
-        # Channel-scoped conversion totals (retail, onprem, combined store).
+        for r in rows_field:
+            c = int(r.get("consumers") or 0)
+            place = (r.get("store") or "").strip().casefold()
+            field_sampled += c
+            if place:
+                field_venues.add(place)
+            if r.get("kind") == "custom" and field_intent_num > 0:
+                field_intent_den += c
+
+        # Channel-scoped conversion totals: retail and onprem are disjoint and
+        # union to the exact store channel predicate, so derive conv_store in
+        # Python instead of running a 3rd redundant conversion_window_totals scan.
         conv_retail = conversion_window_totals(
             tenant_id,
             start,
@@ -3741,14 +3789,7 @@ def tenant_channel_split(
             channel=CHANNEL_ONPREM,
             **dist_kw,
         )
-        conv_store = conversion_window_totals(
-            tenant_id,
-            start,
-            end,
-            states=norm_states or None,
-            chains=norm_chains or None,
-            **dist_kw,
-        )
+        conv_store = _combine_conversion_window_totals(conv_retail, conv_onprem)
 
         store_events = len(retail_event_ids | onprem_event_ids)
         retail_events = len(retail_event_ids)
@@ -3816,7 +3857,13 @@ def tenant_channel_split(
             "field_venues_hit": len(field_venues),
         }
 
-    return cached_tenant_report("tenant_channel_split", tenant_id, cache_params, _compute)
+    return cached_tenant_report(
+        "tenant_channel_split",
+        tenant_id,
+        cache_params,
+        _compute,
+        domain="core_recaps",
+    )
 
 
 # Cap so Program pulse stays a short strip — never a full catalog dump.
@@ -4047,7 +4094,13 @@ def tenant_sku_pulse(
             "end_date": end.isoformat(),
         }
 
-    return cached_tenant_report("tenant_sku_pulse", tenant_id, cache_params, _compute)
+    return cached_tenant_report(
+        "tenant_sku_pulse",
+        tenant_id,
+        cache_params,
+        _compute,
+        domain="core_recaps",
+    )
 
 
 def tenant_field_cadence(
@@ -4114,6 +4167,7 @@ def tenant_field_cadence(
         cache_params,
         _compute,
         ttl=300,
+        domain="core_recaps",
     )
 
 

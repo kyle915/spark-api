@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 _PHONE_RE = re.compile(r"(?<!\d)(?:\+?1[\s.\-]?)?\(?\d{3}\)?[\s.\-]\d{3}[\s.\-]\d{4}(?!\d)")
 _EMAIL_RE = re.compile(r"[\w.+\-]+@[\w\-]+(?:\.[\w\-]+)+")
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 STORE_SIGNAL_SCHEMA = {
     "type": "object",
@@ -367,6 +368,7 @@ def list_account_map_store_signals(
             limit=limit,
         ),
         deepcopy_result=False,
+        domain="core_recaps",
     )
 
 
@@ -551,3 +553,374 @@ def _list_account_map_store_signals_uncached(
                 items[idx]["photo_url"] = url
 
     return items
+
+
+def filter_store_signals(
+    rows: list[dict],
+    *,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    limit: int | None = None,
+) -> list[dict]:
+    """Filter store signal rows in Python by date range, state codes, chains, and limit."""
+    start = (start_date or "").strip()[:10]
+    end = (end_date or "").strip()[:10]
+    states_set = {
+        s.strip().upper() for s in (states or []) if isinstance(s, str) and s.strip()
+    }
+    chains_low = [
+        c.strip().lower() for c in (chains or []) if isinstance(c, str) and c.strip()
+    ]
+
+    filtered: list[dict] = []
+    for row in rows:
+        if start or end:
+            ymd = (str(row.get("event_date") or "")).strip()[:10]
+            if _ISO_DATE_RE.match(ymd):
+                if start and ymd < start:
+                    continue
+                if end and ymd > end:
+                    continue
+        if states_set:
+            row_state = (str(row.get("state_code") or "")).strip().upper()
+            if row_state not in states_set:
+                continue
+        if chains_low:
+            hay = f"{row.get('chain') or ''} {row.get('store_name') or ''}".lower()
+            if not any(needle in hay for needle in chains_low):
+                continue
+        filtered.append(row)
+
+    if limit is not None and limit > 0:
+        return filtered[:limit]
+    return filtered
+
+
+def _parse_iso_date(raw: str | None) -> date | None:
+    text = (raw or "").strip()[:10]
+    if not _ISO_DATE_RE.match(text):
+        return None
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _count_shelf_oos_stores(
+    tenant_id: int,
+    *,
+    start: date | None,
+    end: date | None,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+) -> int:
+    """Lightweight shelf OOS/low-stock store count matching ShelfOosRadarCard semantics."""
+    from django.db.models import Q
+    from django.utils import timezone
+
+    from events.retailer_aliases import accepted_alias_map, resolve_store_name
+    from recaps.models import CustomRecap, CustomRecapFile
+    from recaps.shelf_check import (
+        NO,
+        SHELF_CATEGORY_IREGEX,
+        YES,
+        _image_q,
+        retail_recap_q,
+        visit_answer,
+    )
+    from recaps.store_places import tenant_places
+    from recaps.tenant_overview import (
+        _approved_only,
+        _filter_event_window,
+        _inclusive_dates_to_window,
+    )
+    from utils.graphql.territory import recap_chains_q, recap_states_q
+
+    eff_start = start or (timezone.now().date() - timedelta(days=30))
+    eff_end = end
+    window = _inclusive_dates_to_window(eff_start, eff_end)
+
+    base_qs = _approved_only(
+        _filter_event_window(
+            CustomRecap.objects.filter(tenant_id=tenant_id).filter(retail_recap_q()),
+            "event__",
+            window,
+        ),
+        "",
+    ).filter(archived_at__isnull=True)
+    st_q = recap_states_q(states)
+    ch_q = recap_chains_q(chains, is_custom=True)
+    if st_q is not None:
+        base_qs = base_qs.filter(st_q)
+    if ch_q is not None:
+        base_qs = base_qs.filter(ch_q)
+
+    recap_rows = list(
+        base_qs.values(
+            "id",
+            "event_id",
+            "store_signals",
+            "event__date",
+            "event__start_time",
+            "submitted_at",
+            "created_at",
+            "event__retailer__name",
+            "event__request__retailer__name",
+            "event__request__retailer_name",
+            "retailer__name",
+            "name",
+            "event__state__code",
+            "state__code",
+        ).order_by("-event__date", "-id")
+    )
+    if not recap_rows:
+        return 0
+
+    recap_ids = [int(r["id"]) for r in recap_rows]
+    file_rows = list(
+        CustomRecapFile.objects.filter(
+            custom_recap_id__in=recap_ids,
+            file_recap_category__name__iregex=SHELF_CATEGORY_IREGEX,
+        )
+        .filter(_image_q())
+        .filter(Q(shelf_reading__status="read") | Q(shelf_correction__isnull=False))
+        .values(
+            "custom_recap_id",
+            "shelf_reading__status",
+            "shelf_reading__product_on_shelf",
+            "shelf_reading__out_of_stock_gap",
+            "shelf_reading__facings",
+            "shelf_reading__price_tag_visible",
+            "shelf_correction__id",
+            "shelf_correction__product_on_shelf",
+            "shelf_correction__out_of_stock_gap",
+            "shelf_correction__facings",
+            "shelf_correction__price_tag_visible",
+        )
+        .order_by("-id")
+    )
+    if not file_rows:
+        return 0
+
+    answers_by_recap: dict[int, list[dict]] = {}
+    for fr in file_rows:
+        if fr["shelf_correction__id"] is not None:
+            ans = {
+                "product_on_shelf": fr["shelf_correction__product_on_shelf"],
+                "out_of_stock_gap": fr["shelf_correction__out_of_stock_gap"],
+                "facings": fr["shelf_correction__facings"],
+                "price_tag_visible": fr["shelf_correction__price_tag_visible"],
+            }
+        elif fr["shelf_reading__status"] == "read":
+            ans = {
+                "product_on_shelf": fr["shelf_reading__product_on_shelf"],
+                "out_of_stock_gap": fr["shelf_reading__out_of_stock_gap"],
+                "facings": fr["shelf_reading__facings"],
+                "price_tag_visible": fr["shelf_reading__price_tag_visible"],
+            }
+        else:
+            continue
+        answers_by_recap.setdefault(int(fr["custom_recap_id"]), []).append(ans)
+
+    if not answers_by_recap:
+        return 0
+
+    places = tenant_places(tenant_id)
+    aliases = accepted_alias_map(tenant_id)
+    event_ids = {int(r["event_id"]) for r in recap_rows if r.get("event_id")}
+    event_store_map = places.for_event_ids(event_ids) if event_ids else {}
+
+    stockout_by_store: dict[str, str] = {}
+    store_state: dict[str, dict] = {}
+    for rec in recap_rows:
+        rec_id = int(rec["id"])
+        ev_id = int(rec["event_id"]) if rec.get("event_id") else None
+        skey = event_store_map.get(ev_id) if ev_id else None
+        raw_name = (
+            rec.get("event__retailer__name")
+            or rec.get("event__request__retailer__name")
+            or rec.get("event__request__retailer_name")
+            or rec.get("retailer__name")
+            or rec.get("name")
+            or ""
+        ).strip()
+        store_name = resolve_store_name(raw_name, aliases) if raw_name else "Retail Store"
+        state_code = (
+            rec.get("event__state__code") or rec.get("state__code") or ""
+        ).strip().upper()
+        norm_key = skey or f"{store_name.casefold()}|{state_code}"
+
+        if isinstance(rec.get("store_signals"), dict):
+            sig = normalize_store_signals(rec["store_signals"])
+            if sig["stockout_risk"]["flagged"] and sig["stockout_risk"]["detail"]:
+                stockout_by_store.setdefault(norm_key, sig["stockout_risk"]["detail"])
+
+        known = answers_by_recap.get(rec_id)
+        if not known:
+            continue
+
+        visit = visit_answer(known)
+        is_on_shelf = visit["product_on_shelf"] == YES
+        is_not_found = visit["product_on_shelf"] == NO
+        has_oos_gap = any(a.get("out_of_stock_gap") == YES for a in known)
+        visit_facings = [
+            int(a["facings"]) for a in known if a.get("facings") is not None
+        ]
+
+        ev_dt = (
+            rec.get("event__date")
+            or rec.get("event__start_time")
+            or rec.get("submitted_at")
+            or rec.get("created_at")
+        )
+        ev_day = ev_dt.date() if hasattr(ev_dt, "date") else ev_dt
+        ev_iso = ev_day.isoformat() if isinstance(ev_day, date) else ""
+
+        sb = store_state.setdefault(
+            norm_key,
+            {
+                "latest_date": "",
+                "latest_status": "unclear",
+                "oos_gap_visits": 0,
+                "latest_facings": None,
+            },
+        )
+        if has_oos_gap:
+            sb["oos_gap_visits"] += 1
+        if ev_iso >= sb["latest_date"]:
+            sb["latest_date"] = ev_iso
+            sb["latest_status"] = (
+                "on_shelf"
+                if is_on_shelf
+                else ("not_found" if is_not_found else "unclear")
+            )
+            if visit_facings:
+                sb["latest_facings"] = visit_facings[-1]
+
+    flagged = 0
+    for norm_key, sb in store_state.items():
+        is_oos = sb["latest_status"] == "not_found"
+        latest_facings = sb["latest_facings"]
+        is_low = not is_oos and (
+            sb["oos_gap_visits"] > 0
+            or bool((stockout_by_store.get(norm_key) or "").strip())
+            or (latest_facings is not None and latest_facings <= 1)
+        )
+        if is_oos or is_low:
+            flagged += 1
+    return flagged
+
+
+def _count_deck_activity(tenant_id: int) -> int:
+    """Count active engaged pitch/program share links + buyer inquiries (matches DeckActivityCountProbe)."""
+    from django.db.models import Q
+    from django.utils import timezone
+
+    from brand_insights.models import BuyerPitchDeck
+    from pilot.models import WorkspaceAuditLog
+    from tenants.models import Tenant
+
+    now = timezone.now()
+    inquiry_rows = list(
+        WorkspaceAuditLog.objects.filter(
+            tenant_id=tenant_id,
+            category="buyer_inquiry",
+        )
+        .order_by("-created_at", "-id")
+        .values_list("target_type", "target_id", "metadata")[:500]
+    )
+    inquiry_count = len(inquiry_rows)
+    deck_uuids_with_inquiries: set[str] = set()
+    has_program_inquiry = False
+    for target_type, target_id, meta in inquiry_rows:
+        if target_type == "buyer_pitch_deck" and target_id:
+            deck_uuids_with_inquiries.add(str(target_id))
+        if isinstance(meta, dict) and str(meta.get("sourceKind") or "") == "program":
+            has_program_inquiry = True
+
+    active_links = 0
+    for deck_uuid, view_count in BuyerPitchDeck.objects.filter(
+        tenant_id=tenant_id,
+        revoked_at__isnull=True,
+    ).filter(
+        Q(expires_at__isnull=True) | Q(expires_at__gte=now)
+    ).values_list("uuid", "view_count"):
+        if int(view_count or 0) > 0 or str(deck_uuid) in deck_uuids_with_inquiries:
+            active_links += 1
+
+    prog_row = (
+        Tenant.objects.filter(id=tenant_id)
+        .values_list(
+            "program_share_enabled",
+            "program_share_expires_at",
+            "program_share_views",
+        )
+        .first()
+    )
+    if prog_row is not None:
+        enabled, expires_at, views = prog_row
+        expired = bool(enabled and expires_at is not None and expires_at <= now)
+        if enabled and not expired and (int(views or 0) > 0 or has_program_inquiry):
+            active_links += 1
+
+    return active_links + inquiry_count
+
+
+def compute_client_signal_counts(
+    tenant_id: int,
+    *,
+    include_unapproved: bool = False,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+) -> dict[str, int]:
+    """Return lightweight tab badge counts for Client Home's Field Signals ledger."""
+    rows = list_account_map_store_signals(
+        int(tenant_id),
+        include_unapproved=include_unapproved,
+    )
+    filtered_leads = filter_store_signals(
+        rows,
+        start_date=start_date,
+        end_date=end_date,
+        states=states,
+        chains=chains,
+    )
+    leads_count = len(filtered_leads)
+
+    try:
+        oos_count = _count_shelf_oos_stores(
+            int(tenant_id),
+            start=_parse_iso_date(start_date),
+            end=_parse_iso_date(end_date),
+            states=states,
+            chains=chains,
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "client_signal_counts shelf OOS lookup failed tenant=%s; using stockout fallback",
+            tenant_id,
+            exc_info=True,
+        )
+        oos_count = sum(
+            1 for row in filtered_leads if (str(row.get("stockout_risk") or "")).strip()
+        )
+
+    try:
+        deck_activity_count = _count_deck_activity(int(tenant_id))
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "client_signal_counts deck activity lookup failed tenant=%s",
+            tenant_id,
+            exc_info=True,
+        )
+        deck_activity_count = 0
+
+    return {
+        "oos_count": int(oos_count),
+        "leads_count": int(leads_count),
+        "deck_activity_count": int(deck_activity_count),
+    }

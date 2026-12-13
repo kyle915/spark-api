@@ -38,8 +38,8 @@ _LOCK = threading.Lock()
 _REPORT_MUTATION_EPOCH = 0
 _TENANT_MUTATION_EPOCH: dict[int, int] = {}
 _SIGNALS_CONNECTED = False
-# Maps tenant_id -> (expires_at_monotonic, (global_epoch, tenant_epoch), stamp_str)
-_STAMP_MEMO: dict[int, tuple[float, tuple[int, int], str]] = {}
+# Maps (tenant_id, domain) -> (expires_at_monotonic, (global_epoch, tenant_epoch), stamp_str)
+_STAMP_MEMO: dict[tuple[int, str], tuple[float, tuple[int, int], str]] = {}
 
 _IGNORED_SIGNAL_MODELS = frozenset(
     {
@@ -178,9 +178,7 @@ _REPORT_RELEVANT_MODELS = frozenset(
     }
 )
 
-_STAMP_SQL = """
-SELECT
-  (SELECT CONCAT_WS(':',
+_STAMP_EXPR_TENANT = """  (SELECT CONCAT_WS(':',
       insights_trend_series,
       activation_mix_includes_walkups,
       count_one_recap_per_booth_day,
@@ -189,22 +187,25 @@ SELECT
       COALESCE(brand_group_id, 0),
       name,
       COALESCE((EXTRACT(EPOCH FROM updated_at) * 1000000)::bigint, 0)
-   ) FROM tenants_tenant WHERE id = %s),
-  (SELECT CONCAT_WS(':',
+   ) FROM tenants_tenant WHERE id = %s)"""
+
+_STAMP_EXPR_PRODUCT = """  (SELECT CONCAT_WS(':',
       COUNT(*),
       COALESCE(MAX(id), 0),
       COALESCE(SUM(CASE WHEN is_archived THEN 1 ELSE 0 END), 0),
       COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0)
-   ) FROM events_product WHERE tenant_id = %s),
-  (SELECT CONCAT_WS(':',
+   ) FROM events_product WHERE tenant_id = %s)"""
+
+_STAMP_EXPR_METRIC_MAPPING = """  (SELECT CONCAT_WS(':',
       COUNT(*),
       COALESCE(SUM(COALESCE(m.pack_size, 0)), 0),
       COALESCE((EXTRACT(EPOCH FROM MAX(m.confirmed_at)) * 1000000)::bigint, 0)
    ) FROM recaps_recapfieldmetricmapping m
      INNER JOIN recaps_customfield cf ON cf.id = m.custom_field_id
      INNER JOIN recaps_customrecaptemplate crt ON crt.id = cf.custom_recap_template_id
-     WHERE crt.tenant_id = %s),
-  (SELECT CONCAT_WS(':',
+     WHERE crt.tenant_id = %s)"""
+
+_STAMP_EXPR_CUSTOM_RECAP = """  (SELECT CONCAT_WS(':',
       COUNT(*),
       COALESCE(SUM(CASE WHEN approved THEN 1 ELSE 0 END), 0),
       COALESCE(SUM(CASE WHEN archived_at IS NULL THEN 1 ELSE 0 END), 0),
@@ -216,8 +217,9 @@ SELECT
       COALESCE(SUM(LENGTH(store_number)), 0),
       COALESCE(MAX(id), 0),
       COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0)
-   ) FROM recaps_customrecap WHERE tenant_id = %s),
-  (SELECT CONCAT_WS(':',
+   ) FROM recaps_customrecap WHERE tenant_id = %s)"""
+
+_STAMP_EXPR_RECAP = """  (SELECT CONCAT_WS(':',
       COUNT(*),
       COALESCE(SUM(CASE WHEN r.approved THEN 1 ELSE 0 END), 0),
       COALESCE(SUM(CASE WHEN r.archived_at IS NULL THEN 1 ELSE 0 END), 0),
@@ -227,14 +229,16 @@ SELECT
       COALESCE((EXTRACT(EPOCH FROM MAX(r.updated_at)) * 1000000)::bigint, 0)
    ) FROM recaps_recap r
      INNER JOIN events_event e ON e.id = r.event_id
-     WHERE e.tenant_id = %s),
-  (SELECT CONCAT_WS(':',
+     WHERE e.tenant_id = %s)"""
+
+_STAMP_EXPR_EVENT = """  (SELECT CONCAT_WS(':',
       COUNT(*),
       COALESCE(SUM(CASE WHEN exclude_from_dashboard THEN 1 ELSE 0 END), 0),
       COALESCE((EXTRACT(EPOCH FROM MAX(date)) * 1000000)::bigint, 0),
       COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0)
-   ) FROM events_event WHERE tenant_id = %s),
-  (SELECT CONCAT_WS(':',
+   ) FROM events_event WHERE tenant_id = %s)"""
+
+_STAMP_EXPR_REQUEST = """  (SELECT CONCAT_WS(':',
       COUNT(*),
       COALESCE(SUM(CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE 0 END), 0),
       COALESCE(SUM(COALESCE(status_id, 0)), 0),
@@ -242,58 +246,67 @@ SELECT
       COALESCE(SUM(COALESCE(request_type_id, 0)), 0),
       COALESCE(MAX(id), 0),
       COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0)
-   ) FROM events_request WHERE tenant_id = %s),
-  (SELECT CONCAT_WS(':',
+   ) FROM events_request WHERE tenant_id = %s)"""
+
+_STAMP_EXPR_RETAILER = """  (SELECT CONCAT_WS(':',
       COUNT(*),
       COALESCE(MAX(id), 0),
       COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0)
-   ) FROM events_retailer WHERE tenant_id = %s),
-  (SELECT CONCAT_WS(':',
+   ) FROM events_retailer WHERE tenant_id = %s)"""
+
+_STAMP_EXPR_RETAILER_ALIAS = """  (SELECT CONCAT_WS(':',
       COUNT(*),
       COALESCE(MAX(id), 0),
       COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0)
-   ) FROM events_retaileralias WHERE tenant_id = %s AND status = 'accepted'),
-  (SELECT CONCAT_WS(':',
+   ) FROM events_retaileralias WHERE tenant_id = %s AND status = 'accepted')"""
+
+_STAMP_EXPR_REQUEST_MAP_POINT = """  (SELECT CONCAT_WS(':',
       COUNT(*),
       COALESCE(MAX(rmp.id), 0),
       COALESCE((EXTRACT(EPOCH FROM MAX(rmp.updated_at)) * 1000000)::bigint, 0)
    ) FROM events_requestmappoint rmp
      INNER JOIN events_request req ON req.id = rmp.request_id
-     WHERE req.tenant_id = %s),
-  (SELECT CONCAT_WS(':',
+     WHERE req.tenant_id = %s)"""
+
+_STAMP_EXPR_EVENT_MAP_POINT = """  (SELECT CONCAT_WS(':',
       COUNT(*),
       COALESCE(MAX(emp.id), 0),
       COALESCE((EXTRACT(EPOCH FROM MAX(emp.updated_at)) * 1000000)::bigint, 0)
    ) FROM events_eventmappoint emp
      INNER JOIN events_event ev ON ev.id = emp.event_id
-     WHERE ev.tenant_id = %s),
-  (SELECT CONCAT_WS(':',
+     WHERE ev.tenant_id = %s)"""
+
+_STAMP_EXPR_SHELF_READING = """  (SELECT CONCAT_WS(':',
       COUNT(*),
       COALESCE(MAX(sr.id), 0),
       COALESCE((EXTRACT(EPOCH FROM MAX(sr.read_at)) * 1000000)::bigint, 0)
    ) FROM recaps_shelfreading sr
      INNER JOIN recaps_customrecapfile cf ON cf.id = sr.custom_recap_file_id
      INNER JOIN recaps_customrecap cr ON cr.id = cf.custom_recap_id
-     WHERE cr.tenant_id = %s),
-  (SELECT CONCAT_WS(':',
+     WHERE cr.tenant_id = %s)"""
+
+_STAMP_EXPR_SHELF_CORRECTION = """  (SELECT CONCAT_WS(':',
       COUNT(*),
       COALESCE(MAX(sc.id), 0),
       COALESCE((EXTRACT(EPOCH FROM MAX(sc.corrected_at)) * 1000000)::bigint, 0)
    ) FROM recaps_shelfreadingcorrection sc
      INNER JOIN recaps_customrecapfile cf ON cf.id = sc.custom_recap_file_id
      INNER JOIN recaps_customrecap cr ON cr.id = cf.custom_recap_id
-     WHERE cr.tenant_id = %s),
-  (SELECT CONCAT_WS(':',
+     WHERE cr.tenant_id = %s)"""
+
+_STAMP_EXPR_COMMENT_INSIGHT = """  (SELECT CONCAT_WS(':',
       COUNT(*),
       COALESCE(MAX(id), 0),
       COALESCE((EXTRACT(EPOCH FROM MAX(generated_at)) * 1000000)::bigint, 0)
-   ) FROM tenants_tenantcommentinsight WHERE tenant_id = %s),
-  (SELECT CONCAT_WS(':',
+   ) FROM tenants_tenantcommentinsight WHERE tenant_id = %s)"""
+
+_STAMP_EXPR_LOGISTICS_NOTE = """  (SELECT CONCAT_WS(':',
       COUNT(*),
       COALESCE(MAX(id), 0),
       COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0)
-   ) FROM store_logistics_storelogisticsnote WHERE tenant_id = %s),
-  (SELECT CONCAT_WS(':',
+   ) FROM store_logistics_storelogisticsnote WHERE tenant_id = %s)"""
+
+_STAMP_EXPR_PILOT_AND_RECEIPTS = """  (SELECT CONCAT_WS(':',
       (SELECT CONCAT_WS(':', COUNT(*), COALESCE(MAX(id), 0), COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0))
          FROM pilot_canonicalvisit WHERE tenant_id = %s),
       (SELECT CONCAT_WS(':', COUNT(*), COALESCE(MAX(id), 0), COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0))
@@ -314,10 +327,59 @@ SELECT
          FROM brand_insights_demobudgettarget WHERE tenant_id = %s),
       (SELECT CONCAT_WS(':', COUNT(*), COALESCE((EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint, 0))
          FROM receipts_consumerreceipt WHERE tenant_id = %s)
-   ))
-"""
+   ))"""
 
-_STAMP_PARAM_COUNT = _STAMP_SQL.count("%s")
+_CORE_RECAP_STAMP_EXPRS = (
+    _STAMP_EXPR_TENANT,
+    _STAMP_EXPR_PRODUCT,
+    _STAMP_EXPR_METRIC_MAPPING,
+    _STAMP_EXPR_CUSTOM_RECAP,
+    _STAMP_EXPR_RECAP,
+    _STAMP_EXPR_EVENT,
+    _STAMP_EXPR_REQUEST,
+    _STAMP_EXPR_RETAILER,
+    _STAMP_EXPR_RETAILER_ALIAS,
+    _STAMP_EXPR_COMMENT_INSIGHT,
+)
+
+_SHELF_READINGS_STAMP_EXPRS = (
+    *_CORE_RECAP_STAMP_EXPRS,
+    _STAMP_EXPR_SHELF_READING,
+    _STAMP_EXPR_SHELF_CORRECTION,
+    _STAMP_EXPR_LOGISTICS_NOTE,
+)
+
+_ALL_STAMP_EXPRS = (
+    _STAMP_EXPR_TENANT,
+    _STAMP_EXPR_PRODUCT,
+    _STAMP_EXPR_METRIC_MAPPING,
+    _STAMP_EXPR_CUSTOM_RECAP,
+    _STAMP_EXPR_RECAP,
+    _STAMP_EXPR_EVENT,
+    _STAMP_EXPR_REQUEST,
+    _STAMP_EXPR_RETAILER,
+    _STAMP_EXPR_RETAILER_ALIAS,
+    _STAMP_EXPR_REQUEST_MAP_POINT,
+    _STAMP_EXPR_EVENT_MAP_POINT,
+    _STAMP_EXPR_SHELF_READING,
+    _STAMP_EXPR_SHELF_CORRECTION,
+    _STAMP_EXPR_COMMENT_INSIGHT,
+    _STAMP_EXPR_LOGISTICS_NOTE,
+    _STAMP_EXPR_PILOT_AND_RECEIPTS,
+)
+
+_STAMP_SQL_BY_DOMAIN: dict[str, str] = {
+    "core_recaps": "SELECT\n" + ",\n".join(_CORE_RECAP_STAMP_EXPRS) + "\n",
+    "shelf_readings": "SELECT\n" + ",\n".join(_SHELF_READINGS_STAMP_EXPRS) + "\n",
+    "all": "SELECT\n" + ",\n".join(_ALL_STAMP_EXPRS) + "\n",
+}
+
+_STAMP_PARAM_COUNT_BY_DOMAIN: dict[str, int] = {
+    dom: sql.count("%s") for dom, sql in _STAMP_SQL_BY_DOMAIN.items()
+}
+
+_STAMP_SQL = _STAMP_SQL_BY_DOMAIN["all"]
+_STAMP_PARAM_COUNT = _STAMP_PARAM_COUNT_BY_DOMAIN["all"]
 
 
 def _stamp_memo_ttl_seconds() -> float:
@@ -435,6 +497,17 @@ def _bump_tenant_cache_version(tid: int) -> None:
         logger.debug("report_cache version bump skipped for tenant=%s", tid)
 
 
+def _pop_tenant_stamp_memo_locked(tid: int) -> None:
+    """Drop all domain memo entries for ``tid`` while holding ``_LOCK``."""
+    to_remove = [
+        key
+        for key in _STAMP_MEMO
+        if (key[0] if isinstance(key, tuple) else key) == tid
+    ]
+    for key in to_remove:
+        _STAMP_MEMO.pop(key, None)
+
+
 def _on_any_model_mutation(*_args: Any, **kwargs: Any) -> None:
     sender = kwargs.get("sender")
     if sender is not None:
@@ -450,7 +523,7 @@ def _on_any_model_mutation(*_args: Any, **kwargs: Any) -> None:
     if tid is not None:
         with _LOCK:
             _TENANT_MUTATION_EPOCH[tid] = _TENANT_MUTATION_EPOCH.get(tid, 0) + 1
-            _STAMP_MEMO.pop(tid, None)
+            _pop_tenant_stamp_memo_locked(tid)
         _bump_tenant_cache_version(tid)
     else:
         with _LOCK:
@@ -491,7 +564,7 @@ def bump_tenant_report_cache(tenant_id: int | None) -> None:
             _TENANT_MUTATION_EPOCH[tid_int] = (
                 _TENANT_MUTATION_EPOCH.get(tid_int, 0) + 1
             )
-            _STAMP_MEMO.pop(tid_int, None)
+            _pop_tenant_stamp_memo_locked(tid_int)
         else:
             _REPORT_MUTATION_EPOCH += 1
             _STAMP_MEMO.clear()
@@ -503,19 +576,23 @@ def bump_tenant_report_cache(tenant_id: int | None) -> None:
 invalidate_tenant_reports = bump_tenant_report_cache
 
 
-def _tenant_db_stamp(tenant_id: int) -> str:
+def _tenant_db_stamp(tenant_id: int, domain: str = "all") -> str:
     tid = int(tenant_id)
+    dom = domain if domain in _STAMP_SQL_BY_DOMAIN else "all"
+    memo_key = (tid, dom)
     ttl = _stamp_memo_ttl_seconds()
     with _LOCK:
         epoch = (_REPORT_MUTATION_EPOCH, _TENANT_MUTATION_EPOCH.get(tid, 0))
         if ttl > 0:
             now = time.monotonic()
-            hit = _STAMP_MEMO.get(tid)
+            hit = _STAMP_MEMO.get(memo_key)
             if hit is not None and hit[1] == epoch and now < hit[0]:
                 return hit[2]
+    stamp_sql = _STAMP_SQL_BY_DOMAIN[dom]
+    param_count = _STAMP_PARAM_COUNT_BY_DOMAIN[dom]
     try:
         with connection.cursor() as cur:
-            cur.execute(_STAMP_SQL, [tid] * _STAMP_PARAM_COUNT)
+            cur.execute(stamp_sql, [tid] * param_count)
             row = cur.fetchone()
         stamp = "|".join(str(col or "") for col in row) if row else "0"
     except Exception:  # noqa: BLE001
@@ -530,7 +607,7 @@ def _tenant_db_stamp(tenant_id: int) -> str:
             if current_epoch == epoch:
                 if len(_STAMP_MEMO) >= _STAMP_MEMO_MAX_ENTRIES:
                     _STAMP_MEMO.clear()
-                _STAMP_MEMO[tid] = (now_after + ttl, epoch, stamp)
+                _STAMP_MEMO[memo_key] = (now_after + ttl, epoch, stamp)
     return stamp
 
 
@@ -538,18 +615,23 @@ def build_tenant_report_cache_key(
     query_name: str,
     tenant_id: int,
     params: dict,
+    *,
+    domain: str = "all",
 ) -> str:
     _ensure_signals_connected()
     tid = int(tenant_id)
+    dom = domain if domain in _STAMP_SQL_BY_DOMAIN else "all"
     dash_version = cache.get(f"dashboard:version:recap_dashboard:{tid}", 0)
     sig_version = cache.get(f"report_cache:version:{tid}", 0)
-    stamp = _tenant_db_stamp(tid)
+    stamp = _tenant_db_stamp(tid, domain=dom)
     payload_dict: dict[str, Any] = {
         "dv": dash_version,
         "sv": sig_version,
         "s": stamp,
         "p": params,
     }
+    if dom != "all":
+        payload_dict["d"] = dom
     if stamp == "nostamp":
         # Fallback only when DB stamp SQL is unavailable (e.g., SQLite tests):
         # scoped to this tenant's epoch + global fallback epoch, never shared
@@ -574,9 +656,10 @@ def cached_tenant_report(
     ttl: int | Callable[[T], int] = REPORT_CACHE_TTL_SECONDS,
     deepcopy_result: bool = True,
     should_cache: Callable[[T], bool] | None = None,
+    domain: str = "all",
 ) -> T:
     """Fetch a computed tenant report payload from cache or compute and store it."""
-    key = build_tenant_report_cache_key(query_name, tenant_id, params)
+    key = build_tenant_report_cache_key(query_name, tenant_id, params, domain=domain)
     try:
         hit = cache.get(key)
     except Exception:  # noqa: BLE001

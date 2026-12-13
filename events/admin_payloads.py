@@ -225,33 +225,69 @@ class AccountMapCoverageData:
     planned: int
 
 
-def _filed_event_retailer_rows(tenant_id: int | None):
-    """(retailer_id, event_id, request_id) for filed, non-archived recaps."""
-    legacy = Recap.objects.filter(legacy_filed_q(), archived_at__isnull=True)
-    custom = CustomRecap.objects.filter(custom_filed_q(), archived_at__isnull=True)
+def _filed_retailer_event_pairs_qs(model, filed_q, tenant_id: int | None):
+    """Distinct SQL (retailer_id, event_id) pairs for filed, non-archived recaps."""
+    qs = model.objects.filter(
+        filed_q,
+        archived_at__isnull=True,
+        event_id__isnull=False,
+    )
     if tenant_id is not None:
-        legacy = legacy.filter(event__tenant_id=tenant_id)
-        custom = custom.filter(event__tenant_id=tenant_id)
-    fields = ("retailer_id", "event__retailer_id", "event__request__retailer_id", "event_id", "event__request_id")
-    for qs in (legacy, custom):
-        yield from qs.values_list(*fields)
+        qs = qs.filter(event__tenant_id=tenant_id)
+    return (
+        qs.annotate(
+            _resolved_retailer_id=Coalesce(
+                "retailer_id",
+                "event__retailer_id",
+                "event__request__retailer_id",
+            )
+        )
+        .filter(_resolved_retailer_id__isnull=False)
+        .values("_resolved_retailer_id", "event_id")
+        .distinct()
+        .order_by()
+    )
+
+
+def _filed_request_event_pairs_qs(model, filed_q, tenant_id: int | None):
+    """Distinct SQL (request_id, event_id) pairs for filed, non-archived recaps."""
+    qs = model.objects.filter(
+        filed_q,
+        archived_at__isnull=True,
+        event_id__isnull=False,
+        event__request_id__isnull=False,
+    )
+    if tenant_id is not None:
+        qs = qs.filter(event__tenant_id=tenant_id)
+    return qs.values("event__request_id", "event_id").distinct().order_by()
 
 
 def retailer_visit_counts(tenant_id: int | None = None) -> dict[int, int]:
     """Distinct filed-recap events per roster Retailer id. Nothing estimated."""
     events_by_retailer: dict[int, set[int]] = {}
-    for retailer_id, event_retailer_id, request_retailer_id, event_id, _req in _filed_event_retailer_rows(tenant_id):
-        rid = retailer_id or event_retailer_id or request_retailer_id
-        if rid and event_id:
-            events_by_retailer.setdefault(int(rid), set()).add(int(event_id))
+    for model, filed_q in (
+        (Recap, legacy_filed_q()),
+        (CustomRecap, custom_filed_q()),
+    ):
+        for row in _filed_retailer_event_pairs_qs(model, filed_q, tenant_id):
+            rid = row["_resolved_retailer_id"]
+            ev_id = row["event_id"]
+            if rid and ev_id:
+                events_by_retailer.setdefault(int(rid), set()).add(int(ev_id))
     return {rid: len(ids) for rid, ids in events_by_retailer.items()}
 
 
 def request_visit_counts(tenant_id: int | None = None) -> dict[int, int]:
     counts: dict[int, set[int]] = {}
-    for _r, _er, _rr, event_id, request_id in _filed_event_retailer_rows(tenant_id):
-        if request_id and event_id:
-            counts.setdefault(int(request_id), set()).add(int(event_id))
+    for model, filed_q in (
+        (Recap, legacy_filed_q()),
+        (CustomRecap, custom_filed_q()),
+    ):
+        for row in _filed_request_event_pairs_qs(model, filed_q, tenant_id):
+            req_id = row["event__request_id"]
+            ev_id = row["event_id"]
+            if req_id and ev_id:
+                counts.setdefault(int(req_id), set()).add(int(ev_id))
     return {rid: len(ids) for rid, ids in counts.items()}
 
 
@@ -266,11 +302,14 @@ def planned_retailer_ids(tenant_id: int | None = None, *, now=None) -> set[int]:
     if tenant_id is not None:
         events = events.filter(tenant_id=tenant_id)
         requests = requests.filter(tenant_id=tenant_id)
-    for rid in events.values_list("retailer_id", "request__retailer_id"):
+    for rid in events.values_list("retailer_id", "request__retailer_id").distinct():
         out.update(int(v) for v in rid if v)
-    for rid in requests.values_list("retailer_id", flat=True):
-        if rid:
-            out.add(int(rid))
+    for rid in (
+        requests.filter(retailer_id__isnull=False)
+        .values_list("retailer_id", flat=True)
+        .distinct()
+    ):
+        out.add(int(rid))
     return out
 
 
@@ -281,6 +320,14 @@ def _compute_account_map_coverage_uncached(
     if tenant_id is not None:
         roster = roster.filter(tenant_id=tenant_id)
     roster_ids = list(roster.values_list("id", flat=True))
+    if not roster_ids:
+        return AccountMapCoverageData(
+            roster_total=0,
+            sampled=0,
+            repeat=0,
+            never_visited=0,
+            planned=0,
+        )
     visits = retailer_visit_counts(tenant_id)
     planned = planned_retailer_ids(tenant_id)
     sampled = repeat = never = 0
@@ -313,6 +360,7 @@ def compute_account_map_coverage(tenant_id: int | None = None) -> AccountMapCove
         {"day": timezone.localdate().isoformat()},
         lambda: _compute_account_map_coverage_uncached(int(tenant_id)),
         deepcopy_result=False,
+        domain="core_recaps",
     )
 
 

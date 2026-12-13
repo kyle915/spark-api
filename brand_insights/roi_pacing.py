@@ -123,6 +123,25 @@ def compute_ntb_economics(
     return clean_num, share_pct, cost_per_ntb
 
 
+def _tenant_ntb_custom_field_ids(tenant_id: int) -> list[int]:
+    """Return CustomField IDs for ``tenant_id`` that track first-time (NTB) consumers."""
+    from recaps import metric_mapping
+    from recaps.models import CustomField
+    from recaps.report_service import _confirmed_metrics_for
+    from recaps.tenant_overview import _asks_first_time
+
+    confirmed = _confirmed_metrics_for(tenant_id)
+    q = Q(custom_recap_template__tenant_id=tenant_id)
+    if confirmed:
+        q |= Q(id__in=list(confirmed))
+    out: list[int] = []
+    for fid, fname in CustomField.objects.filter(q).values_list("id", "name"):
+        tagged = metric_mapping.tag_name(fname, fid, confirmed)
+        if _asks_first_time(tagged):
+            out.append(int(fid))
+    return out
+
+
 def _load_ntb_maps_for_window(
     tenant_id: int,
     start: date,
@@ -131,8 +150,18 @@ def _load_ntb_maps_for_window(
     """Return ``(by_event_id, by_store_key)`` mapping to ``(ft_num, ft_den)``."""
     try:
         from recaps.explain_facts import recap_facts
+        from recaps.models import ConsumerEngagements
         from recaps.program_dashboard_insights import load_ntb_by_recap
         from recaps.store_places import tenant_places
+
+        ntb_field_ids = _tenant_ntb_custom_field_ids(tenant_id)
+        if not ntb_field_ids:
+            has_legacy_ntb = ConsumerEngagements.objects.filter(
+                recap__event__tenant_id=tenant_id,
+                first_time_consumers__gt=0,
+            ).exists()
+            if not has_legacy_ntb:
+                return {}, {}
 
         facts = recap_facts(tenant_id, start, end)
         if not facts:
@@ -145,7 +174,12 @@ def _load_ntb_maps_for_window(
             )
             for f in facts
         }
-        ntb_by_rkey = load_ntb_by_recap(custom_ids, legacy_ids, consumers_by_key)
+        ntb_by_rkey = load_ntb_by_recap(
+            custom_ids,
+            legacy_ids,
+            consumers_by_key,
+            custom_field_ids=ntb_field_ids,
+        )
         if not ntb_by_rkey:
             return {}, {}
 
