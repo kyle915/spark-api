@@ -16,9 +16,9 @@ from __future__ import annotations
 from datetime import date as _date, timedelta
 
 import strawberry
-from asgiref.sync import sync_to_async
 
 from events.models import Event
+from utils.db import run_offthread
 from utils.graphql.permissions import IsClientOrSparkAdmin
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.territory import (
@@ -757,7 +757,7 @@ class LiveBoardQueries:
             raise ValueError("Not allowed for this tenant.")
         from events.client_live_tokens import make_client_live_token
 
-        return await sync_to_async(make_client_live_token)(tid)
+        return await run_offthread(make_client_live_token, tid)
 
     @strawberry.field(permission_classes=[IsClientOrSparkAdmin])
     async def sheet_shifts(
@@ -837,7 +837,7 @@ class LiveBoardQueries:
                 )
             return rows
 
-        return await sync_to_async(_go)()
+        return await run_offthread(_go)
 
     @strawberry.field(permission_classes=[IsClientOrSparkAdmin])
     async def live_shift_board(
@@ -1084,7 +1084,7 @@ class LiveBoardQueries:
                 )
             return shifts
 
-        return await sync_to_async(_go)()
+        return await run_offthread(_go)
 
     @strawberry.field(permission_classes=[IsClientOrSparkAdmin])
     async def client_live_activations(
@@ -1394,7 +1394,7 @@ class LiveBoardQueries:
                 low_stock_alerts=low_stock_alerts,
             )
 
-        return await sync_to_async(_go, thread_sensitive=True)()
+        return await run_offthread(_go)
 
     @strawberry.field(permission_classes=[IsClientOrSparkAdmin])
     async def upcoming_low_stock_shifts(
@@ -1427,13 +1427,11 @@ class LiveBoardQueries:
         else:
             target_tids = [resolved_tid] if resolved_tid is not None else None
 
-        return await sync_to_async(
-            lambda: compute_upcoming_low_stock_shifts(
-                target_tids,
-                hours=hours,
-                states=states,
-                chains=chains,
-                include_unapproved=bool(is_admin),
-            ),
-            thread_sensitive=True,
-        )()
+        return await run_offthread(
+            compute_upcoming_low_stock_shifts,
+            target_tids,
+            hours=hours,
+            states=states,
+            chains=chains,
+            include_unapproved=bool(is_admin),
+        )

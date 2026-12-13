@@ -11,6 +11,8 @@ filter window via :func:`recaps.report_cache.cached_tenant_report`.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import re
 from datetime import date, timedelta
@@ -100,6 +102,25 @@ _RETAILER_PITCH_NOTE_SYSTEM_PROMPT = (
     "block. Never invent, extrapolate, estimate, or round into new numbers. "
     "Never mention internal staffing roles, brand ambassadors, demo spend/costs, "
     "OCR, or AI models.\n"
+)
+
+_ACTIVATION_PLAN_BRIEF_SYSTEM_PROMPT = (
+    "You are an executive CPG field-marketing strategist writing a crisp, "
+    "client-facing Activation Plan Readout for brand leadership.\n"
+    "RULES:\n"
+    "1. Return ONLY a JSON object matching the schema: "
+    '{"headline": string, "summary": string, "bullets": [string, string, string]}.\n'
+    "2. headline: 6-12 words capturing the plan's pacing, execution progress, "
+    "or sampling conversion story.\n"
+    "3. summary: 2-3 clear sentences summarizing plan status, event pacing "
+    "against target, sampling and sales outcomes, and standout channels or markets.\n"
+    "4. bullets: 3 concise, concrete takeaways covering wins, pacing watchouts, "
+    "and recommended next actions on markets, venues, or focus SKUs grounded "
+    "strictly in the FACTS.\n"
+    "5. STRICT GROUNDING: Cite ONLY numbers that appear verbatim in the FACTS "
+    "block. Never invent, extrapolate, estimate, or round into new numbers. "
+    "Never mention internal staffing roles, brand ambassadors, internal labor "
+    "costs, OCR, or AI models.\n"
 )
 
 _BULLET_PREFIX_RE = re.compile(r"^(?:[-*•]|\d+[.)])\s+")
@@ -1001,6 +1022,384 @@ def generate_retailer_pitch_note(
         cache_params,
         _compute,
         ttl=3600,
+        should_cache=lambda d: bool(d.get("ok")),
+        deepcopy_result=False,
+    )
+
+
+def generate_activation_plan_brief(
+    *,
+    tenant_id: int,
+    plan_id: int,
+    plan_title: str,
+    status: str,
+    target_events: int | None,
+    summary_payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Build (and cache) a grounded executive AI readout for one Activation Plan."""
+    clean_title = " ".join(str(plan_title or "").split()).strip() or f"Plan #{int(plan_id)}"
+    clean_status = " ".join(str(status or "").split()).strip().lower() or "active"
+    payload = summary_payload if isinstance(summary_payload, dict) else {}
+    payload_fingerprint = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:16]
+
+    cache_params: dict[str, Any] = {
+        "plan_id": int(plan_id),
+        "status": clean_status,
+        "target_events": int(target_events) if target_events is not None else None,
+        "plan_title": clean_title,
+        "fp": payload_fingerprint,
+    }
+
+    def _compute() -> dict[str, Any]:
+        kpis = payload.get("kpis") if isinstance(payload.get("kpis"), dict) else {}
+        pacing = payload.get("pacing") if isinstance(payload.get("pacing"), dict) else {}
+        targets = payload.get("targets") if isinstance(payload.get("targets"), dict) else {}
+
+        def _int_from(*candidates: Any) -> int:
+            for val in candidates:
+                if val is not None and not isinstance(val, bool):
+                    try:
+                        return int(val)
+                    except (TypeError, ValueError):
+                        continue
+            return 0
+
+        def _float_opt(*candidates: Any) -> float | None:
+            for val in candidates:
+                if val is not None and not isinstance(val, bool):
+                    try:
+                        return float(val)
+                    except (TypeError, ValueError):
+                        continue
+            return None
+
+        planned = _int_from(
+            pacing.get("planned"),
+            kpis.get("planned_count"),
+            payload.get("planned_count"),
+            payload.get("planned"),
+        )
+        approved = _int_from(
+            pacing.get("approved"),
+            kpis.get("approved_count"),
+            payload.get("approved_count"),
+        )
+        staffed = _int_from(
+            pacing.get("staffed"),
+            kpis.get("staffed_count"),
+            payload.get("staffed_count"),
+        )
+        executed = _int_from(
+            pacing.get("executed"),
+            kpis.get("executed_count"),
+            payload.get("executed_count"),
+        )
+        verified = _int_from(
+            pacing.get("verified"),
+            kpis.get("verified_count"),
+            pacing.get("completed"),
+            payload.get("verified_count"),
+            payload.get("completed"),
+        )
+        sampled = _int_from(
+            kpis.get("consumers_sampled"),
+            payload.get("consumers_sampled"),
+        )
+        samples_dist = _int_from(
+            kpis.get("samples_distributed"),
+            payload.get("samples_distributed"),
+        )
+        units_sold = _int_from(
+            kpis.get("units_sold"),
+            payload.get("units_sold"),
+        )
+        cases_committed = _int_from(
+            kpis.get("cases_committed"),
+            payload.get("cases_committed"),
+        )
+        first_time = _int_from(
+            kpis.get("first_time_consumers"),
+            payload.get("first_time_consumers"),
+        )
+        conv_pct = _float_opt(
+            kpis.get("conversion_pct"),
+            payload.get("conversion_pct"),
+        )
+
+        eff_target_events = (
+            int(target_events)
+            if target_events is not None
+            else (
+                int(pacing["target_events"])
+                if pacing.get("target_events") is not None
+                else None
+            )
+        )
+        pace_pct = _float_opt(pacing.get("pace_pct"), payload.get("pace_pct"))
+        if pace_pct is None and eff_target_events and eff_target_events > 0:
+            pace_pct = round((verified / float(eff_target_events)) * 100.0, 1)
+
+        raw_channels = payload.get("by_channel") or payload.get("channels") or []
+        channels = [c for c in raw_channels if isinstance(c, dict)] if isinstance(raw_channels, list) else []
+
+        raw_markets = payload.get("top_markets") or payload.get("by_market") or []
+        markets = [m for m in raw_markets if isinstance(m, dict)] if isinstance(raw_markets, list) else []
+
+        raw_venues = payload.get("top_venues") or []
+        venues = [v for v in raw_venues if isinstance(v, dict)] if isinstance(raw_venues, list) else []
+
+        raw_skus = payload.get("top_skus") or payload.get("skus") or []
+        skus = [s for s in raw_skus if isinstance(s, dict)] if isinstance(raw_skus, list) else []
+
+        if (
+            planned == 0
+            and approved == 0
+            and verified == 0
+            and sampled == 0
+            and samples_dist == 0
+            and units_sold == 0
+            and cases_committed == 0
+            and not markets
+            and not venues
+            and not skus
+        ):
+            return {
+                "ok": False,
+                "headline": "",
+                "summary": "",
+                "bullets": [],
+                "generated_at": timezone.now().isoformat(),
+                "reason": "No activation stops or approved outcomes recorded on this plan yet.",
+            }
+
+        lines: list[str] = [
+            f"Plan: {clean_title}",
+            f"Status: {clean_status}",
+        ]
+        start_s = str(payload.get("start_date") or "").strip()
+        end_s = str(payload.get("end_date") or "").strip()
+        if start_s and end_s:
+            lines.append(f"Plan window: {start_s} to {end_s}")
+        elif start_s:
+            lines.append(f"Plan start date: {start_s}")
+        elif end_s:
+            lines.append(f"Plan end date: {end_s}")
+
+        if eff_target_events is not None:
+            lines.append(f"Target events: {eff_target_events}")
+        lines.append(
+            f"Pipeline: {planned} planned, {approved} approved, {staffed} staffed, "
+            f"{executed} executed, {verified} verified"
+        )
+        if pace_pct is not None and eff_target_events:
+            lines.append(
+                f"Event pacing vs target: {pace_pct:.1f}% verified ({verified} of {eff_target_events} target events)"
+            )
+            if eff_target_events > planned:
+                gap = eff_target_events - planned
+                lines.append(f"Unscheduled gap to target: {gap} events still need to be planned")
+
+        if sampled > 0:
+            lines.append(f"Consumers sampled: {sampled:,}")
+        if samples_dist > 0 and samples_dist != sampled:
+            lines.append(f"Samples distributed: {samples_dist:,}")
+        if units_sold > 0:
+            lines.append(f"Units sold: {units_sold:,}")
+        if conv_pct is not None:
+            lines.append(f"Conversion rate: {conv_pct:.1f}%")
+        if cases_committed > 0:
+            lines.append(f"Cases committed: {cases_committed:,}")
+        if first_time > 0:
+            lines.append(f"First-time consumers: {first_time:,}")
+
+        for tkey, label in (
+            ("target_samples", "Target samples"),
+            ("target_units_sold", "Target units sold"),
+            ("target_cases", "Target cases"),
+        ):
+            tval = targets.get(tkey)
+            if tval is not None and int(tval) > 0:
+                lines.append(f"{label}: {int(tval):,}")
+
+        if channels:
+            ch_parts: list[str] = []
+            for ch in channels[:4]:
+                lbl = str(ch.get("label") or ch.get("channel") or "").strip()
+                if not lbl:
+                    continue
+                bits = [f"{_int_from(ch.get('planned'))} planned", f"{_int_from(ch.get('verified'))} verified"]
+                if _int_from(ch.get("samples")) > 0:
+                    bits.append(f"{_int_from(ch.get('samples')):,} samples")
+                if _int_from(ch.get("units_sold")) > 0:
+                    bits.append(f"{_int_from(ch.get('units_sold')):,} units sold")
+                if _int_from(ch.get("cases_committed")) > 0:
+                    bits.append(f"{_int_from(ch.get('cases_committed')):,} cases")
+                ch_parts.append(f"{lbl} ({', '.join(bits)})")
+            if ch_parts:
+                lines.append("Channel mix: " + "; ".join(ch_parts))
+
+        if markets:
+            mk_parts: list[str] = []
+            for mk in markets[:5]:
+                name = str(mk.get("market") or mk.get("name") or "").strip()
+                if not name:
+                    continue
+                bits = [f"{_int_from(mk.get('planned'))} planned", f"{_int_from(mk.get('verified'))} verified"]
+                if _int_from(mk.get("samples")) > 0:
+                    bits.append(f"{_int_from(mk.get('samples')):,} samples")
+                if _int_from(mk.get("units_sold")) > 0:
+                    bits.append(f"{_int_from(mk.get('units_sold')):,} units sold")
+                mk_parts.append(f"{name} ({', '.join(bits)})")
+            if mk_parts:
+                lines.append("Top markets: " + "; ".join(mk_parts))
+
+        if venues:
+            vn_parts: list[str] = []
+            for vn in venues[:5]:
+                vname = str(vn.get("venue") or vn.get("name") or "").strip()
+                if not vname:
+                    continue
+                loc_bits = [b for b in (vn.get("city"), vn.get("state")) if b]
+                loc_str = f" ({', '.join(str(b) for b in loc_bits)})" if loc_bits else ""
+                bits = [f"{_int_from(vn.get('visits'))} visits"]
+                if _int_from(vn.get("consumers_sampled")) > 0:
+                    bits.append(f"{_int_from(vn.get('consumers_sampled')):,} sampled")
+                if _int_from(vn.get("units_sold")) > 0:
+                    bits.append(f"{_int_from(vn.get('units_sold')):,} units sold")
+                v_conv = _float_opt(vn.get("conversion_pct"))
+                if v_conv is not None:
+                    bits.append(f"{v_conv:.1f}% conversion")
+                if _int_from(vn.get("cases_committed")) > 0:
+                    bits.append(f"{_int_from(vn.get('cases_committed')):,} cases")
+                vn_parts.append(f"{vname}{loc_str}: {', '.join(bits)}")
+            if vn_parts:
+                lines.append("Top venues: " + "; ".join(vn_parts))
+
+        if skus:
+            sku_parts: list[str] = []
+            for sku in skus[:5]:
+                sname = str(sku.get("name") or sku.get("product") or "").strip()
+                if not sname:
+                    continue
+                s_samples = _int_from(sku.get("samples"))
+                s_visits = _int_from(sku.get("visits"))
+                if s_samples > 0:
+                    sku_parts.append(f"{sname} ({s_samples:,} samples across {s_visits} visits)")
+                elif s_visits > 0:
+                    sku_parts.append(f"{sname} ({s_visits} visits)")
+                else:
+                    sku_parts.append(sname)
+            if sku_parts:
+                lines.append("Top SKUs: " + "; ".join(sku_parts))
+
+        focus_retailers = [str(r).strip() for r in (payload.get("focus_retailers") or []) if str(r).strip()]
+        if focus_retailers:
+            lines.append("Focus retailers: " + ", ".join(focus_retailers[:5]))
+        focus_skus = [str(s).strip() for s in (payload.get("focus_skus") or []) if str(s).strip()]
+        if focus_skus:
+            lines.append("Focus SKUs: " + ", ".join(focus_skus[:5]))
+
+        facts_block = "\n".join(lines)
+
+        def _fallback() -> dict[str, Any]:
+            if verified > 0 and eff_target_events:
+                headline = f"{clean_title}: {verified} of {eff_target_events} activations verified"
+            elif units_sold > 0:
+                headline = f"{clean_title}: {sampled:,} sampled and {units_sold:,} units sold"
+            else:
+                headline = f"{clean_title}: {planned} planned activations ({clean_status})"
+
+            pace_clause = (
+                f" ({pace_pct:.1f}% of the {eff_target_events}-event target)"
+                if pace_pct is not None and eff_target_events
+                else ""
+            )
+            outcome_bits: list[str] = []
+            if sampled > 0:
+                outcome_bits.append(f"{sampled:,} consumers sampled")
+            if units_sold > 0:
+                outcome_bits.append(f"{units_sold:,} units sold")
+            if conv_pct is not None:
+                outcome_bits.append(f"{conv_pct:.1f}% conversion")
+            if cases_committed > 0:
+                outcome_bits.append(f"{cases_committed:,} cases committed")
+            outcome_sentence = (
+                " Recorded outcomes total " + ", ".join(outcome_bits) + "."
+                if outcome_bits
+                else " Outcomes will populate as activations complete and recaps are approved."
+            )
+            summary = (
+                f"{clean_title} ({clean_status}) tracks {planned} planned, {approved} approved, "
+                f"and {verified} verified activations{pace_clause}.{outcome_sentence}"
+            )
+
+            fb_bullets: list[str] = []
+            if venues:
+                top_v = venues[0]
+                vname = str(top_v.get("venue") or top_v.get("name") or "").strip()
+                if vname:
+                    v_sold = _int_from(top_v.get("units_sold"))
+                    v_sampled = _int_from(top_v.get("consumers_sampled"))
+                    if v_sold > 0:
+                        fb_bullets.append(
+                            f"Top venue {vname} generated {v_sold:,} units sold across {_int_from(top_v.get('visits'))} visits."
+                        )
+                    elif v_sampled > 0:
+                        fb_bullets.append(
+                            f"Top venue {vname} reached {v_sampled:,} consumers across {_int_from(top_v.get('visits'))} visits."
+                        )
+            if markets:
+                top_m = markets[0]
+                mname = str(top_m.get("market") or top_m.get("name") or "").strip()
+                if mname:
+                    fb_bullets.append(
+                        f"{mname} leads market volume with {_int_from(top_m.get('planned'))} planned and {_int_from(top_m.get('verified'))} verified stops."
+                    )
+            if eff_target_events and eff_target_events > planned:
+                gap = eff_target_events - planned
+                fb_bullets.append(
+                    f"Schedule {gap} additional activations to close the gap to the {eff_target_events}-event target."
+                )
+            elif skus:
+                top_s = skus[0]
+                sname = str(top_s.get("name") or top_s.get("product") or "").strip()
+                if sname:
+                    s_samples = _int_from(top_s.get("samples"))
+                    if s_samples > 0:
+                        fb_bullets.append(
+                            f"Keep inventory aligned behind {sname}, leading sampling with {s_samples:,} samples."
+                        )
+                    else:
+                        fb_bullets.append(
+                            f"Keep inventory aligned behind {sname} across {_int_from(top_s.get('visits'))} planned visits."
+                        )
+            if not fb_bullets:
+                fb_bullets.append(
+                    f"Move {planned} planned stops through approval and verification to hit plan targets."
+                )
+            return {
+                "ok": True,
+                "headline": headline,
+                "summary": summary,
+                "bullets": fb_bullets[:3],
+                "reason": None,
+            }
+
+        return _generate_grounded_brief(
+            _ACTIVATION_PLAN_BRIEF_SYSTEM_PROMPT,
+            facts_block,
+            cache_key_hint=f"spark:plan_brief:t{int(tenant_id)}:p{int(plan_id)}",
+            fallback_fn=_fallback,
+        )
+
+    return cached_tenant_report(
+        "activation_plan_ai_brief",
+        int(tenant_id),
+        cache_params,
+        _compute,
+        ttl=600,
         should_cache=lambda d: bool(d.get("ok")),
         deepcopy_result=False,
     )

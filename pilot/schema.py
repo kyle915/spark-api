@@ -1161,7 +1161,7 @@ class PilotQueries:
             items = list_user_workspace_contexts(info.context.request.user)
             return [WorkspaceContextItem(**i) for i in items]
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        return await run_offthread(_run)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def workspace_overview(
@@ -1477,7 +1477,7 @@ class PilotQueries:
                 ],
             )
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        return await run_offthread(_run)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def canonical_visits(
@@ -1920,7 +1920,7 @@ class PilotQueries:
                 suggested_next_step=pack["suggested_next_step"],
             )
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        return await run_offthread(_run)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def retailer_pos_dashboard(
@@ -2221,7 +2221,7 @@ class PilotQueries:
                 qs = qs.filter(store_key=store_key)
             return [_serialize_action(a) for a in qs.order_by("-created_at")[:100]]
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        return await run_offthread(_run)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def pos_automation_workspace(
@@ -2299,7 +2299,7 @@ class PilotQueries:
                 presets=presets, feeds=feeds, recent_drops=drops
             )
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        return await run_offthread(_run)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def multi_brand_portfolio(
@@ -2514,7 +2514,7 @@ class PilotQueries:
                 content=export_weekly_buyer_report_csv(rep),
             )
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        return await run_offthread(_run)
 
     @strawberry.field(permission_classes=[])
     async def self_serve_starter_catalog(
@@ -2602,7 +2602,7 @@ class PilotQueries:
                 ],
             )
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        return await run_offthread(_run)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def plans_and_billing_overview(
@@ -2687,7 +2687,7 @@ class PilotQueries:
                 ],
             )
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        return await run_offthread(_run)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def preview_subscription_plan_change(
@@ -2700,7 +2700,7 @@ class PilotQueries:
             )
             return SubscriptionChangePreview(**p)
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        return await run_offthread(_run)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def billing_readiness(
@@ -2732,7 +2732,7 @@ class PilotQueries:
                 ],
             )
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        return await run_offthread(_run)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def saved_report_views(
@@ -2771,7 +2771,7 @@ class PilotQueries:
                 for v in rows
             ]
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        return await run_offthread(_run)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def workspace_webhooks(
@@ -2839,7 +2839,7 @@ class PilotQueries:
                 endpoints=out_eps,
             )
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        return await run_offthread(_run)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def executive_snapshot(
@@ -3051,7 +3051,7 @@ class PilotQueries:
                 subscriptions=items,
             )
 
-        return await sync_to_async(_run, thread_sensitive=True)()
+        return await run_offthread(_run)
 
 
 @strawberry.type

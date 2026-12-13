@@ -4,7 +4,6 @@ from collections import defaultdict
 from datetime import date as _date
 
 import strawberry
-from asgiref.sync import sync_to_async
 from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 from strawberry.relay import to_base64
@@ -15,6 +14,7 @@ from billing.mutations import (
     _EXCLUDED_EVENT_STATUS_SLUGS,
     _match_provider_agreement,
 )
+from utils.db import run_offthread
 from utils.graphql.permissions import IsSparkAdminAccess
 
 _COMPLETED_EVENT_STATUS_SLUGS = ("completed", "done", "finished")
@@ -260,7 +260,7 @@ class BillingQueryClient(
                 total_unbilled_events=0,
                 total_estimated_revenue=0.0,
             )
-        return await sync_to_async(compute_unbilled_revenue_rollup)(start, end)
+        return await run_offthread(compute_unbilled_revenue_rollup, start, end)
 
 
 @strawberry.type

@@ -10113,6 +10113,7 @@ type Query {
   activationPlans(tenantId: ID = null, first: Int = 50): [ActivationPlanType!]!
   activationPlan(id: ID = null, uuid: String = null): ActivationPlanType
   activationPlanResults(id: ID = null, uuid: String = null): ActivationPlanResultsType
+  activationPlanAiBrief(id: ID = null, uuid: String = null): ReportAiBrief!
   programPacing(tenantId: ID!, startDate: String = null, endDate: String = null, activationPlanId: ID = null, states: [String!] = null, chains: [String!] = null): ProgramPacingType!
   fieldMarketing(month: String = null, tenantId: ID = null, market: String = null, quarter: String = null, activity: String = null, includeDeleted: Boolean! = false): FieldMarketingBoard!
   recapPlanPicker(recapId: ID!, kind: String!, query: String = null): RecapPlanPicker!

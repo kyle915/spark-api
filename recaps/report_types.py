@@ -2969,7 +2969,7 @@ class CampaignReportQueries:
                 approved_only=scope_tenant_id is not None,
             )
 
-        data = await sync_to_async(_build, thread_sensitive=True)()
+        data = await run_offthread(_build)
         if data is None:
             return None
         return _to_graphql(data)
@@ -3476,7 +3476,7 @@ class CampaignReportQueries:
             return kpi_explain.explain_tenant_kpi(target_tenant_id, metric, year)
 
         try:
-            data = await sync_to_async(_build, thread_sensitive=True)()
+            data = await run_offthread(_build)
         except Exception:
             logger.warning(
                 "tenant_kpi_explanation failed tenant=%s metric=%s",
@@ -3515,7 +3515,7 @@ class CampaignReportQueries:
             return kpi_explain.tenant_kpi_status(target_tenant_id, year)
 
         try:
-            data = await sync_to_async(_build, thread_sensitive=True)()
+            data = await run_offthread(_build)
         except Exception:
             logger.warning(
                 "tenant_kpi_status failed tenant=%s", target_tenant_id, exc_info=True
@@ -4356,7 +4356,7 @@ class CampaignReportQueries:
             )
 
         try:
-            row = await sync_to_async(_load, thread_sensitive=True)()
+            row = await run_offthread(_load)
         except Exception:
             logger.exception(
                 "tenant_weekly_narration failed tenant=%s", target_tenant_id
@@ -4536,7 +4536,7 @@ class CampaignReportQueries:
             return _build_recap_quality_type(result)
 
         try:
-            return await sync_to_async(_build, thread_sensitive=True)()
+            return await run_offthread(_build)
         except Exception:
             logger.exception(
                 "recap_quality_flags failed recap_id=%s is_custom=%s", rid, is_custom
@@ -4588,7 +4588,7 @@ class CampaignReportQueries:
             )
 
         try:
-            return await sync_to_async(_build, thread_sensitive=True)()
+            return await run_offthread(_build)
         except Exception:
             logger.exception(
                 "recap_photo_reuse failed recap_id=%s is_custom=%s", rid, is_custom
@@ -5162,7 +5162,7 @@ class FieldSamplingReportMutations:
             return generate_ai_callout_summary(tenant.name, callouts, context)
 
         try:
-            summary = await sync_to_async(_build, thread_sensitive=True)()
+            summary = await run_offthread(_build)
         except Exception:
             logger.exception(
                 "field_sampling_callout_summary failed tenant=%s", target_tenant_id
@@ -5252,7 +5252,7 @@ async def _program_share_state(info, requested_tenant_id) -> ProgramShareLink | 
             .first()
         )
 
-    row = await sync_to_async(_read, thread_sensitive=True)()
+    row = await run_offthread(_read)
     if row is None:
         return None
     return _program_share_link(tenant_id, *row)
@@ -5745,7 +5745,7 @@ class ReportSubscriptionQueries:
             )
 
         try:
-            return await sync_to_async(_read, thread_sensitive=True)()
+            return await run_offthread(_read)
         except Exception:  # noqa: BLE001
             return False
 
@@ -5772,7 +5772,7 @@ class ReportSubscriptionQueries:
             ).exists()
 
         try:
-            return await sync_to_async(_read, thread_sensitive=True)()
+            return await run_offthread(_read)
         except Exception:  # noqa: BLE001
             return False
 
@@ -6274,8 +6274,8 @@ class ScheduledReportMutations:
             return fail("End date is before the start date.")
 
         try:
-            rows = await sync_to_async(collect_expense_rows)(
-                target_tenant_id, start, end
+            rows = await run_offthread(
+                collect_expense_rows, target_tenant_id, start, end
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception(

@@ -3626,35 +3626,58 @@ def tenant_field_cadence(
     Approved recaps use the Insights event-date / approved-only count for
     today-6→today — not the old 30D scheduled→filed funnel.
     """
+    from recaps.report_cache import cached_tenant_report
+    from utils.graphql.territory import normalize_chains, normalize_states
+
     today = timezone.localdate()
-    schedule_start = today
-    schedule_end = today + timedelta(days=6)
-    approved_start = today - timedelta(days=6)
-    approved_end = today
-
-    scope_kw: dict = {}
-    if states:
-        scope_kw["states"] = states
-    if chains:
-        scope_kw["chains"] = chains
-    if distributor_ids:
-        scope_kw["distributor_ids"] = distributor_ids
-
-    scheduled = tenant_program_health(
-        tenant_id, start=schedule_start, end=schedule_end, **scope_kw
-    )["scheduled"]
-    window = _inclusive_dates_to_window(approved_start, approved_end)
-    _, approved_recaps = _tenant_event_recap_counts_window(
-        tenant_id, window, **scope_kw
-    )
-    return {
-        "scheduled_next_7": int(scheduled),
-        "approved_recaps_last_7": int(approved_recaps),
-        "schedule_start": schedule_start.isoformat(),
-        "schedule_end": schedule_end.isoformat(),
-        "approved_start": approved_start.isoformat(),
-        "approved_end": approved_end.isoformat(),
+    norm_states = sorted(normalize_states(states))
+    norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+    norm_dist = sorted({int(d) for d in distributor_ids}) if distributor_ids else []
+    cache_params: dict = {
+        "today": today.isoformat(),
+        "states": norm_states,
+        "chains": norm_chains,
     }
+    if norm_dist:
+        cache_params["dist"] = norm_dist
+
+    def _compute() -> dict:
+        schedule_start = today
+        schedule_end = today + timedelta(days=6)
+        approved_start = today - timedelta(days=6)
+        approved_end = today
+
+        scope_kw: dict = {}
+        if norm_states:
+            scope_kw["states"] = norm_states
+        if norm_chains:
+            scope_kw["chains"] = norm_chains
+        if norm_dist:
+            scope_kw["distributor_ids"] = norm_dist
+
+        scheduled = tenant_program_health(
+            tenant_id, start=schedule_start, end=schedule_end, **scope_kw
+        )["scheduled"]
+        window = _inclusive_dates_to_window(approved_start, approved_end)
+        _, approved_recaps = _tenant_event_recap_counts_window(
+            tenant_id, window, **scope_kw
+        )
+        return {
+            "scheduled_next_7": int(scheduled),
+            "approved_recaps_last_7": int(approved_recaps),
+            "schedule_start": schedule_start.isoformat(),
+            "schedule_end": schedule_end.isoformat(),
+            "approved_start": approved_start.isoformat(),
+            "approved_end": approved_end.isoformat(),
+        }
+
+    return cached_tenant_report(
+        "tenant_field_cadence",
+        int(tenant_id),
+        cache_params,
+        _compute,
+        ttl=300,
+    )
 
 
 # An event is live unless the Request it hangs off was soft-deleted

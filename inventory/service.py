@@ -875,49 +875,64 @@ def compute_stock_runway(
 
 def build_inventory_workspace(tenant: Tenant) -> dict[str, Any]:
     """Assemble stock items, recent movements, kits, runway forecasts, and storage units."""
-    stock_items = list(
-        StorageStockItem.objects.select_related("product")
-        .filter(tenant=tenant)
-        .order_by("market", "sku_label", "id")
-    )
-    movements = list(
-        InventoryMovement.objects.select_related("stock_item", "event", "created_by")
-        .filter(tenant=tenant)
-        .order_by("-created_at", "-id")[:60]
-    )
-    kits = list(
-        DemoKitCustody.objects.select_related("ambassador", "ambassador__user", "last_event")
-        .filter(tenant=tenant)
-        .order_by("-updated_at", "-id")
-    )
-    storage_units = tenant_storage_units(tenant)
-    runway_by_item = compute_stock_runway(tenant, stock_items)
 
-    low_stock_count = sum(1 for s in stock_items if s.is_low_stock)
-    total_cases_on_hand = sum(
-        max(0, int(s.quantity_on_hand))
-        for s in stock_items
-        if s.unit_type == StorageStockItem.UNIT_CASES
-    )
-    active_ba_kits = sum(
-        1 for k in kits if k.status in DemoKitCustody.ACTIVE_BA_HOLD_STATUSES
-    )
-    return_pending_kits = sum(
-        1 for k in kits if k.status == DemoKitCustody.STATUS_RETURN_REQUESTED
-    )
+    def _compute() -> dict[str, Any]:
+        stock_items = list(
+            StorageStockItem.objects.select_related("product")
+            .filter(tenant=tenant)
+            .order_by("market", "sku_label", "id")
+        )
+        movements = list(
+            InventoryMovement.objects.select_related("stock_item", "event", "created_by")
+            .filter(tenant=tenant)
+            .order_by("-created_at", "-id")[:60]
+        )
+        kits = list(
+            DemoKitCustody.objects.select_related("ambassador", "ambassador__user", "last_event")
+            .filter(tenant=tenant)
+            .order_by("-updated_at", "-id")
+        )
+        storage_units = tenant_storage_units(tenant)
+        runway_by_item = compute_stock_runway(tenant, stock_items)
 
-    return {
-        "tenant": tenant,
-        "stock_items": stock_items,
-        "runway_by_item": runway_by_item,
-        "movements": movements,
-        "kits": kits,
-        "storage_units": storage_units,
-        "low_stock_count": low_stock_count,
-        "total_cases_on_hand": total_cases_on_hand,
-        "active_ba_kits": active_ba_kits,
-        "return_pending_kits": return_pending_kits,
-    }
+        low_stock_count = sum(1 for s in stock_items if s.is_low_stock)
+        total_cases_on_hand = sum(
+            max(0, int(s.quantity_on_hand))
+            for s in stock_items
+            if s.unit_type == StorageStockItem.UNIT_CASES
+        )
+        active_ba_kits = sum(
+            1 for k in kits if k.status in DemoKitCustody.ACTIVE_BA_HOLD_STATUSES
+        )
+        return_pending_kits = sum(
+            1 for k in kits if k.status == DemoKitCustody.STATUS_RETURN_REQUESTED
+        )
+
+        return {
+            "tenant": tenant,
+            "stock_items": stock_items,
+            "runway_by_item": runway_by_item,
+            "movements": movements,
+            "kits": kits,
+            "storage_units": storage_units,
+            "low_stock_count": low_stock_count,
+            "total_cases_on_hand": total_cases_on_hand,
+            "active_ba_kits": active_ba_kits,
+            "return_pending_kits": return_pending_kits,
+        }
+
+    tenant_id = getattr(tenant, "id", None)
+    if tenant_id is not None:
+        from recaps.report_cache import cached_tenant_report
+
+        return cached_tenant_report(
+            "inventory_workspace",
+            int(tenant_id),
+            {"tenant_id": int(tenant_id)},
+            _compute,
+            ttl=180,
+        )
+    return _compute()
 
 
 def decrement_stock_for_case_drop(req) -> int:

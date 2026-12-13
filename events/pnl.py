@@ -83,7 +83,7 @@ def estimate_event_billable_revenue(
     return round(rev, 2)
 
 
-def event_pnl_rows(tenant_id: int, start: date, end: date) -> list[dict]:
+def _compute_event_pnl_rows(tenant_id: int | None, start: date, end: date) -> list[dict]:
     from ambassadors.models import AmbassadorEvent, Attendance
     from billing.models import Invoice, InvoiceLineItem
     from billing.mutations import _match_provider_agreement
@@ -270,3 +270,17 @@ def event_pnl_rows(tenant_id: int, start: date, end: date) -> list[dict]:
     ]
     rows.sort(key=lambda r: (r["date"] or "", r["name"]))
     return rows
+
+
+def event_pnl_rows(tenant_id: int, start: date, end: date) -> list[dict]:
+    if tenant_id is not None:
+        from recaps.report_cache import cached_tenant_report
+
+        return cached_tenant_report(
+            "event_pnl",
+            int(tenant_id),
+            {"start": start.isoformat(), "end": end.isoformat()},
+            lambda: _compute_event_pnl_rows(tenant_id, start, end),
+            ttl=300,
+        )
+    return _compute_event_pnl_rows(tenant_id, start, end)

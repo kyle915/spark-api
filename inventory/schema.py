@@ -30,7 +30,9 @@ from inventory.service import (
 from pilot.models import WorkspaceAuditLog
 from recaps.data_portability import is_provider_agency_only_user
 from recaps.explain_schema import _scope
+from recaps.report_cache import bump_tenant_report_cache
 from tenants.models import Tenant
+from utils.db import run_offthread
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import StrictIsAuthenticated
 from utils.mailer import Envelope, Mailer, is_placeholder_recipient_email
@@ -505,7 +507,7 @@ class InventoryQueries:
                 kits=[_kit_dto(k, is_staff=bool(is_admin)) for k in ws["kits"]],
             )
 
-        return await sync_to_async(_load, thread_sensitive=True)()
+        return await run_offthread(_load)
 
 
 @strawberry.type
@@ -556,6 +558,7 @@ class InventoryMutations:
                 )
             except Exception as exc:  # noqa: BLE001
                 return InventoryActionPayload(ok=False, message=str(exc))
+            bump_tenant_report_cache(target)
             item = StorageStockItem.objects.select_related("product").get(pk=item.pk)
             return InventoryActionPayload(
                 ok=True, message="Stock item saved.", stock_item=_stock_dto(item)
@@ -598,6 +601,7 @@ class InventoryMutations:
                 )
             except Exception as exc:  # noqa: BLE001
                 return InventoryActionPayload(ok=False, message=str(exc))
+            bump_tenant_report_cache(target)
             item = StorageStockItem.objects.select_related("product").get(pk=item.pk)
             return InventoryActionPayload(
                 ok=True, message="Stock movement recorded.", stock_item=_stock_dto(item)
@@ -645,6 +649,7 @@ class InventoryMutations:
                 )
             except Exception as exc:  # noqa: BLE001
                 return InventoryActionPayload(ok=False, message=str(exc))
+            bump_tenant_report_cache(target)
             item = StorageStockItem.objects.select_related("product").get(pk=item.pk)
             return InventoryActionPayload(
                 ok=True,
@@ -673,6 +678,7 @@ class InventoryMutations:
             ).delete()
             if not deleted:
                 return InventoryActionPayload(ok=False, message="Stock item not found.")
+            bump_tenant_report_cache(target)
             return InventoryActionPayload(ok=True, message="Stock item deleted.")
 
         return await sync_to_async(_run, thread_sensitive=True)()
@@ -724,6 +730,7 @@ class InventoryMutations:
                 )
             except Exception as exc:  # noqa: BLE001
                 return InventoryActionPayload(ok=False, message=str(exc))
+            bump_tenant_report_cache(target)
             kit = DemoKitCustody.objects.select_related(
                 "ambassador", "ambassador__user"
             ).get(pk=kit.pk)
@@ -770,6 +777,7 @@ class InventoryMutations:
                 )
             except Exception as exc:  # noqa: BLE001
                 return InventoryActionPayload(ok=False, message=str(exc))
+            bump_tenant_report_cache(target)
             kit = DemoKitCustody.objects.select_related(
                 "ambassador", "ambassador__user"
             ).get(pk=kit.pk)
@@ -798,6 +806,7 @@ class InventoryMutations:
             ).delete()
             if not deleted:
                 return InventoryActionPayload(ok=False, message="Demo kit not found.")
+            bump_tenant_report_cache(target)
             return InventoryActionPayload(ok=True, message="Demo kit deleted.")
 
         return await sync_to_async(_run, thread_sensitive=True)()

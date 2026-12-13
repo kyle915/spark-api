@@ -626,56 +626,86 @@ def build_field_sampling_report(
     regardless of that selection; ``upcoming`` is ALWAYS the real next 7
     days from now, regardless of both.
     """
-    ytd_start, ytd_end = _ytd_window()
-    scope_kw = {
-        "states": states,
-        "chains": chains,
-        "distributor_ids": distributor_ids,
+    from recaps.report_cache import cached_tenant_report
+    from utils.graphql.territory import normalize_chains, normalize_states
+
+    norm_states = sorted(normalize_states(states))
+    norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+    norm_dist = sorted({int(d) for d in (distributor_ids or [])})
+    cache_params: dict = {
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "event_type_id": event_type_id,
+        "market": market,
+        "approved_only": bool(approved_only),
+        "today": timezone.localdate().isoformat(),
     }
-    return {
-        "samples_per_hour": samples_per_hour(
-            tenant_id,
-            start,
-            end,
-            event_type_id,
-            market,
-            approved_only=approved_only,
-            **scope_kw,
-        ),
-        "ytd_sku_breakdown": sku_breakdown(
-            tenant_id,
-            ytd_start,
-            ytd_end,
-            event_type_id,
-            market,
-            approved_only=approved_only,
-            **scope_kw,
-        ),
-        "week_sku_breakdown": sku_breakdown(
-            tenant_id,
-            start,
-            end,
-            event_type_id,
-            market,
-            approved_only=approved_only,
-            **scope_kw,
-        ),
-        "locations_hit": locations_hit(
-            tenant_id, start, end, event_type_id, market, **scope_kw
-        ),
-        "upcoming": upcoming_shifts(
-            tenant_id, event_type_id, market, **scope_kw
-        ),
-        "callouts": field_callouts(
-            tenant_id,
-            start,
-            end,
-            event_type_id,
-            market,
-            approved_only=approved_only,
-            **scope_kw,
-        ),
-    }
+    if norm_states:
+        cache_params["states"] = norm_states
+    if norm_chains:
+        cache_params["chains"] = norm_chains
+    if norm_dist:
+        cache_params["dist"] = norm_dist
+
+    def _compute() -> dict:
+        ytd_start, ytd_end = _ytd_window()
+        scope_kw = {
+            "states": norm_states or None,
+            "chains": norm_chains or None,
+            "distributor_ids": norm_dist or None,
+        }
+        return {
+            "samples_per_hour": samples_per_hour(
+                tenant_id,
+                start,
+                end,
+                event_type_id,
+                market,
+                approved_only=approved_only,
+                **scope_kw,
+            ),
+            "ytd_sku_breakdown": sku_breakdown(
+                tenant_id,
+                ytd_start,
+                ytd_end,
+                event_type_id,
+                market,
+                approved_only=approved_only,
+                **scope_kw,
+            ),
+            "week_sku_breakdown": sku_breakdown(
+                tenant_id,
+                start,
+                end,
+                event_type_id,
+                market,
+                approved_only=approved_only,
+                **scope_kw,
+            ),
+            "locations_hit": locations_hit(
+                tenant_id, start, end, event_type_id, market, **scope_kw
+            ),
+            "upcoming": upcoming_shifts(
+                tenant_id, event_type_id, market, **scope_kw
+            ),
+            "callouts": field_callouts(
+                tenant_id,
+                start,
+                end,
+                event_type_id,
+                market,
+                approved_only=approved_only,
+                **scope_kw,
+            ),
+        }
+
+    return cached_tenant_report(
+        "tenant_field_sampling_report",
+        int(tenant_id),
+        cache_params,
+        _compute,
+        ttl=300,
+    )
 
 
 def generate_ai_callout_summary(

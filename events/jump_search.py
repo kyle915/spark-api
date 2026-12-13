@@ -17,7 +17,6 @@ import uuid as uuid_mod
 
 import strawberry
 from strawberry.relay import to_base64
-from asgiref.sync import sync_to_async
 from django.db.models import Count, Max, Q, Value
 from django.db.models.functions import Coalesce, Concat
 
@@ -29,6 +28,7 @@ from events.queries import RequestQueriesService
 from events.retailer_aliases import accepted_alias_map, resolve_store_name
 from recaps.models import CustomRecap, Recap
 from tenants.models import Tenant
+from utils.db import run_offthread
 from utils.graphql.mixins import SELECTED_TENANT_HEADER, resolve_id_to_int
 from utils.graphql.permissions import (
     IsClientOrSparkAdmin,
@@ -203,24 +203,24 @@ async def _resolve_jump_scope(
         except Exception:
             resolved_int = None
         if resolved_int is not None:
-            exists = await sync_to_async(
+            exists = await run_offthread(
                 Tenant.objects.filter(id=resolved_int).exists
-            )()
+            )
             if exists:
                 return resolved_int, True
         try:
             parsed_uuid = uuid_mod.UUID(raw)
-            by_uuid = await sync_to_async(
+            by_uuid = await run_offthread(
                 lambda: Tenant.objects.filter(uuid=parsed_uuid)
                 .values_list("id", flat=True)
                 .first()
-            )()
+            )
             if by_uuid is not None:
                 return int(by_uuid), True
         except ValueError:
             pass
 
-    header_tid = await sync_to_async(_resolve_header_tenant_id)(info)
+    header_tid = await run_offthread(_resolve_header_tenant_id, info)
     return header_tid, True
 
 
@@ -741,12 +741,10 @@ class JumpSearchQueries:
         if not is_admin and target_tenant_id is None:
             return _empty_result()
 
-        return await sync_to_async(
-            lambda: execute_jump_search(
-                term=cleaned,
-                tenant_id=target_tenant_id,
-                is_admin=is_admin,
-                limit=limit,
-            ),
-            thread_sensitive=True,
-        )()
+        return await run_offthread(
+            execute_jump_search,
+            term=cleaned,
+            tenant_id=target_tenant_id,
+            is_admin=is_admin,
+            limit=limit,
+        )

@@ -10,6 +10,7 @@ or, when unambiguous, by the place they typed / GPS-picked.
 
 from __future__ import annotations
 
+import math
 from datetime import date, datetime, time, timedelta
 from datetime import timezone as dt_timezone
 
@@ -29,6 +30,83 @@ _FM = FieldMarketingEvent
 CITY_MATCH_ACTIVITIES = (
     ACTIVITY_FILTERS[_FM.ACTIVITY_EVENT_ACTIVATION] | ACTIVITY_FILTERS[_FM.ACTIVITY_GUERILLA]
 )
+_EARTH_RADIUS_MILES = 3958.7613
+_BOOKING_GPS_MAX_MILES = 0.75
+
+
+def _valid_coord_pair(lat, lng) -> tuple[float, float] | None:
+    if lat is None or lng is None or isinstance(lat, bool) or isinstance(lng, bool):
+        return None
+    try:
+        lat_f = float(lat)
+        lng_f = float(lng)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(lat_f) and math.isfinite(lng_f)):
+        return None
+    if not (-90.0 <= lat_f <= 90.0 and -180.0 <= lng_f <= 180.0):
+        return None
+    if lat_f == 0.0 and lng_f == 0.0:
+        return None
+    return (lat_f, lng_f)
+
+
+def _event_coords(event) -> tuple[float, float] | None:
+    """Return finite ``(lat, lng)`` floats for an event, or ``None``.
+
+    Inspects ``event.location`` (``latitude``/``longitude``), direct
+    ``latitude``/``longitude`` attributes on ``event``, ``event.coordinates``,
+    and an already-loaded ``event.request.coordinates`` without issuing extra
+    DB queries.
+    """
+    if event is None:
+        return None
+    loc = getattr(event, "location", None)
+    if loc is not None:
+        pair = _valid_coord_pair(
+            getattr(loc, "latitude", None),
+            getattr(loc, "longitude", None),
+        )
+        if pair is not None:
+            return pair
+    direct = _valid_coord_pair(
+        getattr(event, "latitude", None),
+        getattr(event, "longitude", None),
+    )
+    if direct is not None:
+        return direct
+    coords = getattr(event, "coordinates", None)
+    if isinstance(coords, (list, tuple)) and len(coords) == 2:
+        pair = _valid_coord_pair(coords[0], coords[1])
+        if pair is not None:
+            return pair
+    state = getattr(event, "_state", None)
+    if state is not None:
+        fields_cache = getattr(state, "fields_cache", None) or {}
+        req = fields_cache.get("request")
+    else:
+        req = getattr(event, "request", None)
+    if req is not None:
+        rcoords = getattr(req, "coordinates", None)
+        if isinstance(rcoords, (list, tuple)) and len(rcoords) == 2:
+            return _valid_coord_pair(rcoords[0], rcoords[1])
+    return None
+
+
+def _haversine_miles(a: tuple[float, float], b: tuple[float, float]) -> float:
+    """Great-circle distance in miles between two ``(lat, lng)`` pairs."""
+    lat1, lng1 = a
+    lat2, lng2 = b
+    d_phi = math.radians(lat2 - lat1)
+    d_lambda = math.radians(lng2 - lng1)
+    h = (
+        math.sin(d_phi / 2.0) ** 2
+        + math.cos(math.radians(lat1))
+        * math.cos(math.radians(lat2))
+        * math.sin(d_lambda / 2.0) ** 2
+    )
+    h = min(1.0, max(0.0, h))
+    return _EARTH_RADIUS_MILES * 2.0 * math.atan2(math.sqrt(h), math.sqrt(1.0 - h))
 
 
 def _fits(chosen_type, event: Event, plan: FieldMarketingEvent | None) -> bool:
@@ -41,15 +119,34 @@ def _norm(value: str) -> str:
     return " ".join((value or "").lower().replace(",", " ").split())
 
 
-def booked_event_for(*, ambassador, tenant, on_date: date, address: str = "", chosen_type=None):
+def booked_event_for(
+    *,
+    ambassador,
+    tenant,
+    on_date: date,
+    address: str = "",
+    chosen_type=None,
+    gps_coords: tuple[float, float] | None = None,
+):
     """The gig this BA booked on the board for ``on_date``, or None."""
     if ambassador is None or tenant is None or on_date is None:
         return None
+    gps = (
+        _valid_coord_pair(gps_coords[0], gps_coords[1])
+        if isinstance(gps_coords, (list, tuple)) and len(gps_coords) == 2
+        else None
+    )
     bookings = (
         JobBoardBooking.objects.filter(
             ambassador=ambassador, tenant=tenant, cancelled_at__isnull=True
         )
-        .select_related("event", "event__event_type", "event__timezone")
+        .select_related(
+            "event",
+            "event__event_type",
+            "event__timezone",
+            "event__location",
+            "event__request",
+        )
         .order_by("created_at")
     )
     matches: list[Event] = []
@@ -72,15 +169,74 @@ def booked_event_for(*, ambassador, tenant, on_date: date, address: str = "", ch
         matches.append(event)
     if not matches:
         return None
+
     typed = _norm(address)
-    picked = next(
-        (
-            e
-            for e in matches
-            if typed and _norm(e.address) and (typed in _norm(e.address) or _norm(e.address) in typed)
-        ),
-        matches[0],
-    )
+    picked: Event | None = None
+    if typed:
+        # 1. Explicit place/street match against a booked gig's address.
+        picked = next(
+            (
+                e
+                for e in matches
+                if _norm(e.address)
+                and (
+                    _same_place(address, e.address)
+                    or typed in _norm(e.address)
+                    or _norm(e.address) in typed
+                )
+            ),
+            None,
+        )
+        # 2. Placeholder gig with no street yet (only if GPS agrees or is absent).
+        if picked is None:
+            for e in matches:
+                if _norm(e.address):
+                    continue
+                ev_coords = _event_coords(e) if gps is not None else None
+                if (
+                    gps is None
+                    or ev_coords is None
+                    or _haversine_miles(gps, ev_coords) <= _BOOKING_GPS_MAX_MILES
+                ):
+                    picked = e
+                    break
+        # 3. GPS-confirmed proximity to one of the booked gigs.
+        if picked is None and gps is not None:
+            nearby: list[tuple[float, int, Event]] = []
+            for idx, e in enumerate(matches):
+                ev_coords = _event_coords(e)
+                if ev_coords is None:
+                    continue
+                dist = _haversine_miles(gps, ev_coords)
+                if dist <= _BOOKING_GPS_MAX_MILES:
+                    nearby.append((dist, idx, e))
+            if nearby:
+                nearby.sort(key=lambda item: (item[0], item[1]))
+                picked = nearby[0][2]
+        # 4. Otherwise return None instead of hijacking onto matches[0].
+    else:
+        if gps is None:
+            picked = matches[0]
+        else:
+            with_coords: list[tuple[float, int, Event]] = []
+            without_coords: list[Event] = []
+            for idx, e in enumerate(matches):
+                ev_coords = _event_coords(e)
+                if ev_coords is None:
+                    without_coords.append(e)
+                else:
+                    with_coords.append((_haversine_miles(gps, ev_coords), idx, e))
+            nearby = [item for item in with_coords if item[0] <= _BOOKING_GPS_MAX_MILES]
+            if nearby:
+                nearby.sort(key=lambda item: (item[0], item[1]))
+                picked = nearby[0][2]
+            elif len(with_coords) == len(matches):
+                picked = None
+            else:
+                picked = without_coords[0]
+
+    if picked is None:
+        return None
     if chosen_type is not None and picked.event_type_id != chosen_type.id:
         _adopt_type(picked, chosen_type)
     return picked
@@ -118,7 +274,7 @@ def plan_gigs_on(*, tenant, on_date: date, chosen_type=None) -> list[Gig]:
             | Q(start_time__isnull=True, date__gte=lo, date__lt=hi)
         )
         .exclude(status__slug__in=DEAD_STATUS_SLUGS)
-        .select_related("event_type", "timezone", "state", "location")
+        .select_related("event_type", "timezone", "state", "location", "request")
     )
     gigs: list[Gig] = []
     for event in events:
@@ -182,7 +338,7 @@ def public_gig(gig: Gig) -> dict:
     """What the walk-up pick-list shows — the job board's public fields,
     never notes or the street address."""
     ends = gig.ends_at
-    return {
+    payload: dict = {
         "id": str(gig.event.id),
         "name": gig.venue,
         "area": gig.area,
@@ -191,3 +347,8 @@ def public_gig(gig: Gig) -> dict:
         "endTime": ends.isoformat() if ends else None,
         "timeZone": str(gig.zone),
     }
+    coords = _event_coords(gig.event)
+    if coords is not None:
+        payload["lat"] = round(float(coords[0]), 3)
+        payload["lng"] = round(float(coords[1]), 3)
+    return payload

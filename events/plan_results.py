@@ -56,6 +56,7 @@ from events.torch_retail_routing import (
 from recaps import plan_metrics as pm
 from recaps.models import CustomRecap, PlanRecapLink, Recap
 from tenants.models import TenantedUser
+from utils.db import run_offthread
 from utils.graphql.inputs import SparkGraphQLInput
 from utils.graphql.mixins import SparkGraphQLMixin, resolve_id_to_int
 from utils.graphql.permissions import (
@@ -539,34 +540,48 @@ def recap_href(recap, kind: str) -> str:
 
 
 def build_plan_results(plan, *, is_admin: bool) -> dict:
-    links = links_for_plans([plan.id])
-    counted = [link for link in links if counts_toward_results(link_recap(link)[0])]
-    visible = links if is_admin else counted
-    recaps = []
-    for link in visible:
-        recap, kind = link_recap(link)
-        recaps.append(
-            {
-                "id": str(recap.id),
-                "kind": kind,
-                "uuid": str(recap.uuid),
-                "name": recap.name or "Recap",
-                "date": recap_day(recap).isoformat(),
-                "ba_name": _ba_name(recap),
-                "status": _status(recap),
-                "auto": link.auto,
-                "href": recap_href(recap, kind),
-                "metrics": selected_metrics(link),
-            }
+    def _compute() -> dict:
+        links = links_for_plans([plan.id])
+        counted = [link for link in links if counts_toward_results(link_recap(link)[0])]
+        visible = links if is_admin else counted
+        recaps = []
+        for link in visible:
+            recap, kind = link_recap(link)
+            recaps.append(
+                {
+                    "id": str(recap.id),
+                    "kind": kind,
+                    "uuid": str(recap.uuid),
+                    "name": recap.name or "Recap",
+                    "date": recap_day(recap).isoformat(),
+                    "ba_name": _ba_name(recap),
+                    "status": _status(recap),
+                    "auto": link.auto,
+                    "href": recap_href(recap, kind),
+                    "metrics": selected_metrics(link),
+                }
+            )
+        return {
+            "plan_id": str(plan.uuid),
+            "plan_name": plan.name,
+            "counted": len(counted),
+            "pending": (len(links) - len(counted)) if is_admin else 0,
+            "rows": comparison_rows(plan, counted),
+            "recaps": recaps,
+        }
+
+    tenant_id = getattr(plan, "tenant_id", None)
+    if tenant_id:
+        from recaps.report_cache import cached_tenant_report
+
+        return cached_tenant_report(
+            "field_marketing_plan_results",
+            int(tenant_id),
+            {"plan_id": int(plan.id), "is_admin": bool(is_admin)},
+            _compute,
+            ttl=300,
         )
-    return {
-        "plan_id": str(plan.uuid),
-        "plan_name": plan.name,
-        "counted": len(counted),
-        "pending": (len(links) - len(counted)) if is_admin else 0,
-        "rows": comparison_rows(plan, counted),
-        "recaps": recaps,
-    }
+    return _compute()
 
 
 # --- access ----------------------------------------------------------------
@@ -843,7 +858,7 @@ class PlanResultsQueries:
         user = await SparkGraphQLMixin().get_user(info)
         await _require_admin(user)
         try:
-            return await sync_to_async(build_picker)(kind, recap_id, query)
+            return await run_offthread(build_picker, kind, recap_id, query)
         except PlanResultsError as exc:
             raise GraphQLError(str(exc)) from exc
 
@@ -854,7 +869,7 @@ class PlanResultsQueries:
         user = await SparkGraphQLMixin().get_user(info)
         await _require_admin(user)
         try:
-            return await sync_to_async(build_recap_suggestions)(plan_id)
+            return await run_offthread(build_recap_suggestions, plan_id)
         except PlanResultsError as exc:
             raise GraphQLError(str(exc)) from exc
 
@@ -865,7 +880,7 @@ class PlanResultsQueries:
         user = await SparkGraphQLMixin().get_user(info)
         is_admin = await _is_admin(user)
         try:
-            return await sync_to_async(_results_for)(user, plan_id, is_admin)
+            return await run_offthread(_results_for, user, plan_id, is_admin)
         except PlanResultsError as exc:
             raise GraphQLError(str(exc)) from exc
 

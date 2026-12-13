@@ -49,6 +49,8 @@ from ambassadors import checkin_web
 from ambassadors.checkin_receipt_ocr import RECEIPT_UNREADABLE, read_checkin_receipt
 from ambassadors.payable_mileage import NeedsPayableMileage
 from jobboard.checkin import (
+    _event_coords,
+    _haversine_miles,
     booked_event_for,
     join_plan_gig,
     plan_gig_for_place,
@@ -614,6 +616,10 @@ def public_checkin_identify(request: HttpRequest, code: str) -> HttpResponse:
     # A standing tenant link carries no event, so the BA supplies the store and
     # the date and we find-or-create it. Several BAs at the same store on the
     # same day resolve to the SAME event (see find_or_create_walkin_event).
+    force_new_store = bool(data.get("forceNewStore"))
+    different_store_confirmed = bool(data.get("differentStoreConfirmed"))
+    typed_address = (data.get("address") or data.get("storeAddress") or "").strip()
+    gps_coords = _gps_from(data)
     ambassador = None
     event = target if kind == "event" else None
     on_date = None
@@ -628,17 +634,53 @@ def public_checkin_identify(request: HttpRequest, code: str) -> HttpResponse:
         # picked Wednesday and landed on Sunday's still-open market.
         resumed = (
             None
-            if recap_only
+            if (recap_only or (force_new_store and not resume_only))
             else checkin_web.open_shift_for_phone(
                 phone=phone, tenant=target, on_date=on_date
             )
         )
         if resumed is not None:
-            ambassador, event = resumed
-            logger.info(
-                "checkin identify resumed open shift ambassador=%s event=%s on_date=%s",
-                ambassador.id, event.id, on_date,
+            open_ambassador, open_event = resumed
+            open_addr = (getattr(open_event, "address", None) or "").strip()
+            conflicts_address = bool(
+                not resume_only
+                and typed_address
+                and open_addr
+                and checkin_web.normalize_place(typed_address)
+                != checkin_web.normalize_place(open_addr)
+                and not checkin_web.addresses_fuzzy_match(typed_address, open_addr)
             )
+            open_coords = (
+                _event_coords(open_event)
+                if conflicts_address and gps_coords is not None
+                else None
+            )
+            dist = (
+                _haversine_miles(gps_coords, open_coords)
+                if gps_coords is not None and open_coords is not None
+                else None
+            )
+            far_from_open = dist is not None and dist > 0.75
+            if conflicts_address and (
+                different_store_confirmed or force_new_store or far_from_open
+            ):
+                ambassador = open_ambassador
+                logger.info(
+                    "checkin identify bypassed open shift resume for different store "
+                    "ambassador=%s open_event=%s on_date=%s dist=%s confirmed=%s force=%s",
+                    ambassador.id,
+                    open_event.id,
+                    on_date,
+                    round(dist, 2) if dist is not None else None,
+                    different_store_confirmed,
+                    force_new_store,
+                )
+            else:
+                ambassador, event = open_ambassador, open_event
+                logger.info(
+                    "checkin identify resumed open shift ambassador=%s event=%s on_date=%s",
+                    ambassador.id, event.id, on_date,
+                )
         elif resume_only:
             return _err(
                 "You're not clocked in on this link today.",
@@ -689,10 +731,11 @@ def public_checkin_identify(request: HttpRequest, code: str) -> HttpResponse:
             ambassador=ambassador,
             tenant=target,
             on_date=on_date,
-            address=(data.get("address") or data.get("storeAddress") or "").strip(),
+            address=typed_address,
             chosen_type=checkin_web.resolve_checkin_event_type(
                 target, data.get("eventTypeId") or data.get("event_type_id")
             ),
+            gps_coords=gps_coords,
         )
 
     if kind == "tenant" and event is None and not agency:
@@ -839,7 +882,6 @@ def public_checkin_identify(request: HttpRequest, code: str) -> HttpResponse:
         if existing is not None:
             event = existing
         else:
-            gps_coords = _gps_from(data)
             gps_trusted = bool(data.get("gpsTrusted"))
             try:
                 event, _new = checkin_web.find_or_create_walkin_event(

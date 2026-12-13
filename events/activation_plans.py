@@ -14,6 +14,7 @@ Wave Builder auto-attach, and live plan-scoped outcome attribution.
 from __future__ import annotations
 
 import datetime
+import logging
 import re
 from decimal import Decimal, InvalidOperation
 from typing import Any, List
@@ -28,6 +29,8 @@ from strawberry import relay
 from events import models
 from events.inputs import BaseTenantInput
 from events.staffing_board import _accessible_tenants
+from recaps.ai_report_briefs import ReportAiBrief
+from recaps.report_cache import bump_tenant_report_cache, cached_tenant_report
 from utils.db import run_offthread
 from utils.graphql.inputs import SparkGraphQLInput
 from utils.graphql.mixins import (
@@ -42,6 +45,8 @@ from utils.graphql.territory import (
     request_states_q,
 )
 from utils.utils import build_mutation_response
+
+logger = logging.getLogger(__name__)
 
 PLAN_CHANNEL_ORDER: tuple[str, ...] = (
     "retail",
@@ -1086,7 +1091,33 @@ def _build_plan_results(
     approved_only: bool,
     include_internal_labor: bool = False,
 ) -> ActivationPlanResultsType:
-    """Aggregate complete plan-scoped campaign outcomes, channels, photos & quotes."""
+    """Aggregate complete plan-scoped campaign outcomes, channels, photos & quotes (cached)."""
+    cache_params = {
+        "plan_id": int(plan.id),
+        "updated_at": str(getattr(plan, "updated_at", "") or ""),
+        "approved_only": bool(approved_only),
+        "include_internal_labor": bool(include_internal_labor),
+    }
+    return cached_tenant_report(
+        "activation_plan_results",
+        int(plan.tenant_id),
+        cache_params,
+        lambda: _build_plan_results_uncached(
+            plan,
+            approved_only=approved_only,
+            include_internal_labor=include_internal_labor,
+        ),
+        ttl=300,
+    )
+
+
+def _build_plan_results_uncached(
+    plan: models.ActivationPlan,
+    *,
+    approved_only: bool,
+    include_internal_labor: bool = False,
+) -> ActivationPlanResultsType:
+    """Uncached aggregation of plan-scoped campaign outcomes, channels, photos & quotes."""
     from recaps.report_service import (
         CampaignReportKpis,
         MAX_PHOTOS,
@@ -1734,6 +1765,178 @@ class ActivationPlanQueries:
 
         return await run_offthread(_get)
 
+    @strawberry.field(permission_classes=[StrictIsAuthenticated, IsClientOrSparkAdmin])
+    async def activation_plan_ai_brief(
+        self,
+        info: strawberry.Info,
+        id: strawberry.ID | None = None,
+        uuid: str | None = None,
+    ) -> ReportAiBrief:
+        """Grounded AI executive readout for one Activation Plan (cached)."""
+        service = ActivationPlanService()
+        user = await service.get_user(info)
+        is_admin = await service.is_admin_request(info, user=user)
+
+        def _compute() -> ReportAiBrief:
+            from recaps.ai_report_briefs import generate_activation_plan_brief
+
+            qs = models.ActivationPlan.objects.select_related("tenant")
+            if id:
+                pk = resolve_id_to_int(id)
+                plan = qs.filter(id=pk).first()
+            elif uuid:
+                plan = qs.filter(uuid=uuid).first()
+            else:
+                return ReportAiBrief(
+                    ok=False,
+                    headline="",
+                    summary="",
+                    bullets=[],
+                    reason="Provide id or uuid.",
+                )
+            if plan is None:
+                return ReportAiBrief(
+                    ok=False,
+                    headline="",
+                    summary="",
+                    bullets=[],
+                    reason="Plan not found.",
+                )
+            if not is_admin:
+                from tenants.models import TenantedUser
+
+                ok = TenantedUser.objects.filter(
+                    user_id=user.id, tenant_id=plan.tenant_id, is_active=True
+                ).exists()
+                if not ok:
+                    return ReportAiBrief(
+                        ok=False,
+                        headline="",
+                        summary="",
+                        bullets=[],
+                        reason="Plan not found.",
+                    )
+
+            results = _build_plan_results(
+                plan,
+                approved_only=not is_admin,
+                include_internal_labor=is_admin,
+            )
+            kpis = results.kpis
+            target_events = plan.target_count
+            pace_pct = (
+                round((kpis.verified_count / float(target_events)) * 100.0, 1)
+                if target_events and target_events > 0
+                else None
+            )
+            summary_payload = {
+                "start_date": plan.start_date.isoformat() if plan.start_date else None,
+                "end_date": plan.end_date.isoformat() if plan.end_date else None,
+                "approved_only": not is_admin,
+                "pacing": {
+                    "planned": kpis.planned_count,
+                    "approved": kpis.approved_count,
+                    "staffed": kpis.staffed_count,
+                    "executed": kpis.executed_count,
+                    "verified": kpis.verified_count,
+                    "target_events": target_events,
+                    "pace_pct": pace_pct,
+                },
+                "kpis": {
+                    "planned_count": kpis.planned_count,
+                    "approved_count": kpis.approved_count,
+                    "staffed_count": kpis.staffed_count,
+                    "executed_count": kpis.executed_count,
+                    "verified_count": kpis.verified_count,
+                    "consumers_sampled": kpis.consumers_sampled,
+                    "samples_distributed": kpis.samples_distributed,
+                    "units_sold": kpis.units_sold,
+                    "cases_committed": kpis.cases_committed,
+                    "conversion_pct": kpis.conversion_pct,
+                    "first_time_consumers": kpis.first_time_consumers,
+                },
+                "targets": {
+                    "target_events": target_events,
+                    "target_samples": getattr(plan, "target_samples", None),
+                    "target_units_sold": getattr(plan, "target_units_sold", None),
+                    "target_cases": getattr(plan, "target_cases", None),
+                },
+                "by_channel": [
+                    {
+                        "channel": c.channel,
+                        "label": c.label,
+                        "planned": c.planned,
+                        "verified": c.verified,
+                        "samples": c.samples,
+                        "units_sold": c.units_sold,
+                        "cases_committed": c.cases_committed,
+                    }
+                    for c in results.by_channel
+                ],
+                "top_markets": [
+                    {
+                        "market": m.market,
+                        "planned": m.planned,
+                        "verified": m.verified,
+                        "samples": m.samples,
+                        "units_sold": m.units_sold,
+                    }
+                    for m in results.by_market[:6]
+                ],
+                "top_venues": [
+                    {
+                        "venue": v.venue,
+                        "city": v.city,
+                        "state": v.state,
+                        "channel": v.channel,
+                        "visits": v.visits,
+                        "consumers_sampled": v.consumers_sampled,
+                        "units_sold": v.units_sold,
+                        "conversion_pct": v.conversion_pct,
+                        "cases_committed": v.cases_committed,
+                    }
+                    for v in results.top_venues[:6]
+                ],
+                "top_skus": [
+                    {
+                        "name": s.name,
+                        "samples": s.samples,
+                        "visits": s.visits,
+                    }
+                    for s in results.skus[:6]
+                ],
+                "focus_retailers": list(getattr(plan, "focus_retailers", None) or [])[:6],
+                "focus_skus": list(getattr(plan, "focus_skus", None) or [])[:6],
+            }
+            data = generate_activation_plan_brief(
+                tenant_id=int(plan.tenant_id),
+                plan_id=int(plan.id),
+                plan_title=(plan.name or "").strip() or f"Plan #{plan.id}",
+                status=(getattr(plan, "stage", None) or "active").strip() or "active",
+                target_events=target_events,
+                summary_payload=summary_payload,
+            )
+            return ReportAiBrief(
+                ok=bool(data.get("ok")),
+                headline=str(data.get("headline") or ""),
+                summary=str(data.get("summary") or ""),
+                bullets=[str(b) for b in (data.get("bullets") or [])],
+                generated_at=data.get("generated_at"),
+                reason=data.get("reason"),
+            )
+
+        try:
+            return await run_offthread(_compute)
+        except Exception:  # noqa: BLE001
+            logger.exception("activation_plan_ai_brief failed id=%s uuid=%s", id, uuid)
+            return ReportAiBrief(
+                ok=False,
+                headline="",
+                summary="",
+                bullets=[],
+                reason="The activation plan readout could not be generated.",
+            )
+
     @strawberry.field(permission_classes=[IsClientOrSparkAdmin])
     async def program_pacing(
         self,
@@ -2167,7 +2370,7 @@ class ActivationPlanMutations:
                     if val is not None and val < 0:
                         raise GraphQLError(f"{fname} must be non-negative.")
                 default_stage = "active" if is_admin else "proposed"
-                return models.ActivationPlan.objects.create(
+                plan = models.ActivationPlan.objects.create(
                     name=name,
                     concept_brief=(input.concept_brief or "").strip(),
                     start_date=_parse_date(input.start_date),
@@ -2187,6 +2390,8 @@ class ActivationPlanMutations:
                     created_by=user,
                     updated_by=user,
                 )
+                bump_tenant_report_cache(plan.tenant_id)
+                return plan
 
             plan = await sync_to_async(_create)()
             serialized = await sync_to_async(_serialize_plan)(
@@ -2289,6 +2494,7 @@ class ActivationPlanMutations:
                     plan.owner_id = owner_id
                 plan.updated_by = user
                 plan.save()
+                bump_tenant_report_cache(plan.tenant_id)
                 return plan
 
             plan = await sync_to_async(_update)()
@@ -2332,10 +2538,12 @@ class ActivationPlanMutations:
 
             def _delete() -> None:
                 plan = _writable_plan(pk, user.id, is_admin)
+                tid = plan.tenant_id
                 models.Request.objects.filter(activation_plan_id=pk).update(
                     activation_plan_id=None
                 )
                 plan.delete()
+                bump_tenant_report_cache(tid)
 
             await sync_to_async(_delete)()
             return build_mutation_response(
@@ -2384,6 +2592,7 @@ class ActivationPlanMutations:
                 ).update(activation_plan_id=plan.id)
                 plan.updated_by = user
                 plan.save(update_fields=["updated_by", "updated_at"])
+                bump_tenant_report_cache(plan.tenant_id)
                 return plan, updated
 
             plan, updated = await sync_to_async(_attach)()
@@ -2433,7 +2642,11 @@ class ActivationPlanMutations:
                 )
                 if not is_admin:
                     qs = qs.filter(tenant_id__in=_member_tenant_ids(user.id))
-                return qs.update(activation_plan_id=None)
+                affected_tenants = set(qs.values_list("tenant_id", flat=True))
+                updated = qs.update(activation_plan_id=None)
+                for tid in affected_tenants:
+                    bump_tenant_report_cache(tid)
+                return updated
 
             updated = await sync_to_async(_detach)()
             return build_mutation_response(
@@ -2497,6 +2710,7 @@ class ActivationPlanMutations:
                     lat=input.lat,
                     lng=input.lng,
                 )
+                bump_tenant_report_cache(plan.tenant_id)
                 return plan, str(req_obj.uuid), channel
 
             plan, req_uuid, channel = await sync_to_async(
@@ -2582,6 +2796,8 @@ class ActivationPlanMutations:
                     except GraphQLError as row_exc:
                         label = (stop.venue_name or f"Row {idx}").strip()
                         errs.append(f"{label}: {row_exc}")
+                if uuids:
+                    bump_tenant_report_cache(plan.tenant_id)
                 return plan, uuids, errs
 
             plan, uuids, errs = await sync_to_async(
@@ -2939,6 +3155,7 @@ class ActivationPlanMutations:
 
                 plan = req.activation_plan
                 final_slug = getattr(getattr(req, "status", None), "slug", None)
+                bump_tenant_report_cache(req.tenant_id)
                 return plan, str(req.uuid), final_slug
 
             plan, req_uuid, final_slug = await sync_to_async(
@@ -3085,6 +3302,7 @@ class ActivationPlanMutations:
                     plan.stage = "active"
                 plan.updated_by = user
                 plan.save(update_fields=["stage", "updated_by", "updated_at"])
+                bump_tenant_report_cache(plan.tenant_id)
                 return plan, approved_count
 
             plan, count = await sync_to_async(_approve_all, thread_sensitive=True)()

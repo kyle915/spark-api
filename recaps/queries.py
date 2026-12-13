@@ -1,7 +1,6 @@
 from typing import List
 
 import strawberry
-from asgiref.sync import sync_to_async
 from graphql import GraphQLError
 
 from django.db.models import (
@@ -37,6 +36,7 @@ from recaps.inputs import (
     RecapFiltersInput,
     TypeOfGoodFiltersInput,
 )
+from utils.db import run_offthread
 from utils.graphql.permissions import (
     StrictIsAuthenticated,
     resolve_request_user_access,
@@ -392,14 +392,14 @@ class BaseRecapQueriesService(SparkGraphQLMixin):
     async def get_record(self, id: strawberry.ID) -> Model | None:
         """Get a single record."""
         try:
-            return await sync_to_async(self.get_queryset().get)(id=id)
+            return await run_offthread(self.get_queryset().get, id=id)
         except self.get_model().DoesNotExist:
             raise GraphQLError("Record not found.")
 
     async def get_record_by_uuid(self, uuid: str) -> Model | None:
         """Get a single record by UUID."""
         try:
-            return await sync_to_async(self.get_queryset().get)(uuid=uuid)
+            return await run_offthread(self.get_queryset().get, uuid=uuid)
         except self.get_model().DoesNotExist:
             raise GraphQLError("Record not found.")
 
@@ -458,7 +458,7 @@ class RecapQueriesService(BaseRecapQueriesService):
         """Return a single recap linked to the ambassador user by UUID."""
         try:
             queryset = self.get_ambassador_queryset(user=user)
-            return await sync_to_async(queryset.get)(uuid=uuid)
+            return await run_offthread(queryset.get, uuid=uuid)
         except self.get_model().DoesNotExist:
             raise GraphQLError("Record not found.")
 
@@ -542,7 +542,7 @@ class TypeOfGoodQueriesService(SparkGraphQLMixin):
             raise GraphQLError("Type of good not found.")
 
         try:
-            return await sync_to_async(self.get_queryset().get)(**filters)
+            return await run_offthread(self.get_queryset().get, **filters)
         except self.get_model().DoesNotExist:
             raise GraphQLError("Type of good not found.")
 
@@ -629,7 +629,7 @@ class FileRecapCategoryQueriesService(SparkGraphQLMixin):
             raise GraphQLError("File recap category not found.")
 
         try:
-            return await sync_to_async(self.get_queryset().get)(**filters)
+            return await run_offthread(self.get_queryset().get, **filters)
         except self.get_model().DoesNotExist:
             raise GraphQLError("File recap category not found.")
 
@@ -747,7 +747,7 @@ class CustomRecapTemplateQueriesService(SparkGraphQLMixin):
             raise GraphQLError("Custom recap template not found.")
 
         try:
-            return await sync_to_async(self.get_queryset().get)(**filters)
+            return await run_offthread(self.get_queryset().get, **filters)
         except self.get_model().DoesNotExist:
             raise GraphQLError("Custom recap template not found.")
 
@@ -826,7 +826,7 @@ class CustomRecapFieldTypeQueriesService(SparkGraphQLMixin):
             raise GraphQLError("Custom recap field type not found.")
 
         try:
-            return await sync_to_async(self.get_queryset().get)(**filters)
+            return await run_offthread(self.get_queryset().get, **filters)
         except self.get_model().DoesNotExist:
             raise GraphQLError("Custom recap field type not found.")
 
@@ -915,7 +915,7 @@ class RecapSectionQueriesService(SparkGraphQLMixin):
             raise GraphQLError("Recap section not found.")
 
         try:
-            return await sync_to_async(self.get_queryset().get)(**filters)
+            return await run_offthread(self.get_queryset().get, **filters)
         except self.get_model().DoesNotExist:
             raise GraphQLError("Recap section not found.")
 
@@ -1187,7 +1187,7 @@ class CustomRecapQueriesService(SparkGraphQLMixin):
             raise GraphQLError("Custom recap not found.")
 
         try:
-            return await sync_to_async(self.get_queryset().get)(**filters)
+            return await run_offthread(self.get_queryset().get, **filters)
         except self.get_model().DoesNotExist:
             raise GraphQLError("Custom recap not found.")
 
@@ -1242,7 +1242,7 @@ class CustomRecapQueriesService(SparkGraphQLMixin):
         """Return a single custom recap linked to ambassador user by UUID."""
         try:
             queryset = self.get_ambassador_queryset(user=user)
-            return await sync_to_async(queryset.get)(uuid=uuid)
+            return await run_offthread(queryset.get, uuid=uuid)
         except self.get_model().DoesNotExist:
             raise GraphQLError("Custom recap not found.")
 
@@ -1366,7 +1366,7 @@ async def _assert_caller_authorized_to_read_recap_tenant(
         raise GraphQLError("Recap not found.")
 
     try:
-        await sync_to_async(user.get_tenant)(tenant_id=tenant_id)
+        await run_offthread(user.get_tenant, tenant_id=tenant_id)
     except Exception:
         raise GraphQLError("Recap not found.")
 
@@ -1470,7 +1470,8 @@ async def _legacy_recaps_list_queryset(
             queryset = queryset.filter(ch_q)
     from events.distributor_scope import recap_distributor_q, user_distributor_ids
 
-    dist_scope = await sync_to_async(user_distributor_ids)(
+    dist_scope = await run_offthread(
+        user_distributor_ids,
         getattr(getattr(info.context, "request", None), "user", None),
         tenant_id,
     )
@@ -1536,7 +1537,8 @@ async def _custom_recaps_list_queryset(
             queryset = queryset.filter(ch_q)
     from events.distributor_scope import recap_distributor_q, user_distributor_ids
 
-    dist_scope = await sync_to_async(user_distributor_ids)(
+    dist_scope = await run_offthread(
+        user_distributor_ids,
         getattr(getattr(info.context, "request", None), "user", None),
         tenant_id,
     )
@@ -1794,7 +1796,7 @@ class RecapQueries:
                 )
             return _compute()
 
-        return await sync_to_async(_go)()
+        return await run_offthread(_go)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def recap(
@@ -2336,15 +2338,15 @@ class RecapQueries:
         """Poll an async Connecteam PDF import."""
         from recaps.mutation_parts.connecteam import read_connecteam_job
 
-        payload = await sync_to_async(read_connecteam_job)((job_id or "").strip())
+        payload = await run_offthread(read_connecteam_job, (job_id or "").strip())
         if not payload:
             return None
         recap = None
         recap_id = payload.get("custom_recap_id")
         if recap_id:
-            recap = await sync_to_async(
+            recap = await run_offthread(
                 lambda: models.CustomRecap.objects.filter(id=recap_id).first()
-            )()
+            )
         return types.ConnecteamImportJob(
             job_id=job_id,
             status=str(payload.get("status") or "pending"),
@@ -2477,7 +2479,7 @@ class RecapQueries:
                 consumer_reach_delta_chip=summary.delta_chip("reach"),
             )
 
-        return await sync_to_async(_build, thread_sensitive=True)()
+        return await run_offthread(_build)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def missing_recap_events(
@@ -2692,7 +2694,7 @@ class RecapQueries:
                 )
             return rows
 
-        return await sync_to_async(_fetch, thread_sensitive=True)()
+        return await run_offthread(_fetch)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def dismissed_missing_recaps(
@@ -2811,7 +2813,7 @@ class RecapQueries:
                 )
             return rows
 
-        return await sync_to_async(_fetch, thread_sensitive=True)()
+        return await run_offthread(_fetch)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def recap_event_options(

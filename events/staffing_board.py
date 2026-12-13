@@ -13,10 +13,10 @@ from __future__ import annotations
 from datetime import date as _date
 
 import strawberry
-from asgiref.sync import sync_to_async
 from strawberry.relay import to_base64
 
 from events.models import Event
+from utils.db import run_offthread
 from utils.graphql.permissions import (
     IsClientOrSparkAdmin,
     _is_admin_access,
@@ -72,13 +72,13 @@ async def _accessible_tenants(user):
         return True, None
     from tenants.models import TenantedUser
 
-    tids = await sync_to_async(
+    tids = await run_offthread(
         lambda: set(
             TenantedUser.objects.filter(user=user).values_list(
                 "tenant_id", flat=True
             )
         )
-    )()
+    )
     return False, tids
 
 
@@ -244,4 +244,4 @@ class StaffingBoardQueries:
                 )
             return shifts
 
-        return await sync_to_async(_go)()
+        return await run_offthread(_go)

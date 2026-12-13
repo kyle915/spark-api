@@ -7,7 +7,6 @@ import strawberry
 from utils.date_bounds import date_range_q, exact_date_q
 from utils.db import run_offthread
 from utils.graphql.permissions import StrictIsAuthenticated
-from asgiref.sync import sync_to_async
 from graphql import GraphQLError
 
 from django.db.models import (
@@ -127,7 +126,7 @@ async def _ambassador_event_scope(info: strawberry.Info):
         ).values("event_id")
         return Q(tenant_id__in=member) | Q(id__in=booked)
 
-    return await sync_to_async(_scope)()
+    return await run_offthread(_scope)
 
 
 class _StaffOnlyCrossTenantMixin:
@@ -200,7 +199,7 @@ class _StaffOrBookedAmbassadorTenantMixin(_StaffOnlyCrossTenantMixin):
                     .exists()
                 )
 
-            if await sync_to_async(_has_booked_shift)():
+            if await run_offthread(_has_booked_shift):
                 return target_tenant.id
             raise GraphQLError("Tenant access denied.") from exc
 
@@ -293,7 +292,7 @@ class BaseEventQueriesService(SparkGraphQLMixin):
             raise GraphQLError("Record not found.")
 
         try:
-            return await sync_to_async(self.get_queryset().get)(**filters)
+            return await run_offthread(self.get_queryset().get, **filters)
         except self.get_model().DoesNotExist:
             raise GraphQLError("Record not found.")
 
@@ -397,7 +396,7 @@ class BaseEventQueriesService(SparkGraphQLMixin):
                     user=user, tenant_id=record_tenant_id, is_active=True
                 ).exists()
 
-            if await sync_to_async(_is_member)():
+            if await run_offthread(_is_member):
                 return record
             raise scoped_error
 
@@ -553,7 +552,7 @@ class EventQueries:
 
         from events.pnl import event_pnl_rows
 
-        rows = await sync_to_async(event_pnl_rows)(tid, start, end)
+        rows = await run_offthread(event_pnl_rows, tid, start, end)
         return [
             EventPnlRow(
                 event_id=strawberry.ID(str(r["event_id"])),
@@ -601,7 +600,7 @@ class EventQueries:
 
         from events.dedupe import find_duplicate_clusters
 
-        clusters = await sync_to_async(find_duplicate_clusters)(tid)
+        clusters = await run_offthread(find_duplicate_clusters, tid)
         return [
             DuplicateEventCluster(
                 key=c["key"],
@@ -627,10 +626,11 @@ class EventQueries:
     ) -> QuerySet:
         """Filter events by rmm assignment or notification-group reach for the given user."""
         user_id = _resolve_filter_id(rmm_asigned, "rmm asigned")
-        user_group_ids = await sync_to_async(list)(
+        user_group_ids = await run_offthread(
+            list,
             models.NotificationGroupUser.objects.filter(user_id=user_id)
             .values_list("notification_group_id", flat=True)
-            .distinct()
+            .distinct(),
         )
 
         queryset = queryset.filter(
@@ -770,7 +770,8 @@ class EventQueries:
             queryset = queryset.filter(ba_scope)
         from events.distributor_scope import event_distributor_q, user_distributor_ids
 
-        dist_scope = await sync_to_async(user_distributor_ids)(
+        dist_scope = await run_offthread(
+            user_distributor_ids,
             getattr(getattr(info.context, "request", None), "user", None),
             resolved_tenant_id,
         )
@@ -1197,7 +1198,7 @@ class EventQueries:
                 )
             return out
 
-        return await sync_to_async(_fetch, thread_sensitive=True)()
+        return await run_offthread(_fetch)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def event_attendance(
@@ -1303,7 +1304,7 @@ class EventQueries:
             out.sort(key=lambda r: r.ambassador_name.lower())
             return out
 
-        return await sync_to_async(_fetch, thread_sensitive=True)()
+        return await run_offthread(_fetch)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def recent_location_pings(
@@ -1398,7 +1399,7 @@ class EventQueries:
                 )
             return out
 
-        return await sync_to_async(_fetch, thread_sensitive=True)()
+        return await run_offthread(_fetch)
 
 
 class EventTypeQueriesService(BaseEventQueriesService):
@@ -1881,10 +1882,11 @@ async def _apply_rmm_assigned_filter(
         return queryset
 
     user_id = _resolve_filter_id(filters.rmm_asigned, "rmm asigned")
-    user_group_ids = await sync_to_async(list)(
+    user_group_ids = await run_offthread(
+        list,
         models.NotificationGroupUser.objects.filter(user_id=user_id)
         .values_list("notification_group_id", flat=True)
-        .distinct()
+        .distinct(),
     )
     if not user_group_ids:
         return queryset.filter(
@@ -1947,7 +1949,8 @@ class RequestQueries:
         queryset = service.get_filtered_queryset(tenant_id=resolved_tenant_id, q=q)
         from events.distributor_scope import user_distributor_ids
 
-        dist_scope = await sync_to_async(user_distributor_ids)(
+        dist_scope = await run_offthread(
+            user_distributor_ids,
             getattr(getattr(info.context, "request", None), "user", None),
             resolved_tenant_id,
         )
@@ -2016,7 +2019,8 @@ class RequestQueries:
         queryset = service.get_filtered_queryset(tenant_id=resolved_tenant_id, q=q)
         from events.distributor_scope import user_distributor_ids
 
-        dist_scope = await sync_to_async(user_distributor_ids)(
+        dist_scope = await run_offthread(
+            user_distributor_ids,
             getattr(getattr(info.context, "request", None), "user", None),
             resolved_tenant_id,
         )
@@ -2071,7 +2075,7 @@ class RequestQueries:
                 _compute,
             )
 
-        return await sync_to_async(_go)()
+        return await run_offthread(_go)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def sidebar_request_counts(
@@ -2122,7 +2126,7 @@ class RequestQueries:
                 _compute,
             )
 
-        return await sync_to_async(_go)()
+        return await run_offthread(_go)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def recap_list_kinds(
@@ -2155,7 +2159,7 @@ class RequestQueries:
                 has_custom=custom_qs.exists(),
             )
 
-        return await sync_to_async(_go)()
+        return await run_offthread(_go)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def sidebar_alert_candidates(
@@ -2186,7 +2190,7 @@ class RequestQueries:
                 ],
             )
 
-        return await sync_to_async(_go)()
+        return await run_offthread(_go)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def account_map_pins(
@@ -2317,7 +2321,6 @@ class RequestQueries:
         'status_changed', 'recap_filed') for narrowing.
         """
         from events.models import RequestActivityLog
-        from asgiref.sync import sync_to_async
 
         service = RequestQueriesService()
         tenant_id = await service.resolve_tenant_id(info)
@@ -2356,7 +2359,7 @@ class RequestQueries:
                 for row in rows
             ]
 
-        return await sync_to_async(fetch)()
+        return await run_offthread(fetch)
 
 
 @strawberry.type
@@ -2438,8 +2441,9 @@ class ClientQueries:
         """Get public clients filtered by tenant request_url_name."""
         service = ClientQueriesService()
         try:
-            tenant = await sync_to_async(Tenant.objects.get)(
-                request_url_name=request_url_name
+            tenant = await run_offthread(
+                Tenant.objects.get,
+                request_url_name=request_url_name,
             )
         except Tenant.DoesNotExist:
             return await service.get_connection(
@@ -2538,7 +2542,7 @@ class ClientQueries:
                     | Q(user__username__icontains=query)
                 )
 
-        rows = await sync_to_async(list)(queryset)
+        rows = await run_offthread(list, queryset)
         users_by_id: dict[int, object] = {}
         for row in rows:
             if row.user_id not in users_by_id:
@@ -2602,7 +2606,7 @@ class LocationQueriesService(BaseEventQueriesService):
             raise GraphQLError("Record not found.")
 
         try:
-            return await sync_to_async(queryset.get)(**filters)
+            return await run_offthread(queryset.get, **filters)
         except self.get_model().DoesNotExist:
             raise GraphQLError("Record not found.")
 
@@ -2783,8 +2787,9 @@ class DistributorQueries:
         """Get public distributors filtered by tenant request_url_name."""
         service = DistributorQueriesService()
         try:
-            tenant = await sync_to_async(Tenant.objects.get)(
-                request_url_name=request_url_name
+            tenant = await run_offthread(
+                Tenant.objects.get,
+                request_url_name=request_url_name,
             )
         except Tenant.DoesNotExist:
             return await service.get_connection(
@@ -2925,8 +2930,9 @@ class RetailerQueries:
         """Get public retailers filtered by tenant request_url_name."""
         service = RetailerQueriesService()
         try:
-            tenant = await sync_to_async(Tenant.objects.get)(
-                request_url_name=request_url_name
+            tenant = await run_offthread(
+                Tenant.objects.get,
+                request_url_name=request_url_name,
             )
         except Tenant.DoesNotExist:
             return await service.get_connection(
@@ -3041,8 +3047,9 @@ class RequestTypeQueries:
         """Get public request types filtered by tenant request_url_name."""
         service = RequestTypeQueriesService()
         try:
-            tenant = await sync_to_async(Tenant.objects.get)(
-                request_url_name=request_url_name
+            tenant = await run_offthread(
+                Tenant.objects.get,
+                request_url_name=request_url_name,
             )
         except Tenant.DoesNotExist:
             return await service.get_connection(
@@ -3139,8 +3146,9 @@ class BillingEntityQueries:
         """Get public billing entities filtered by tenant request_url_name."""
         service = BillingEntityQueriesService()
         try:
-            tenant = await sync_to_async(Tenant.objects.get)(
-                request_url_name=request_url_name
+            tenant = await run_offthread(
+                Tenant.objects.get,
+                request_url_name=request_url_name,
             )
         except Tenant.DoesNotExist:
             return await service.get_connection(
@@ -3290,8 +3298,9 @@ class ProductTypeQueries:
         """Get public product types filtered by tenant request_url_name."""
         service = ProductTypeQueriesService()
         try:
-            tenant = await sync_to_async(Tenant.objects.get)(
-                request_url_name=request_url_name
+            tenant = await run_offthread(
+                Tenant.objects.get,
+                request_url_name=request_url_name,
             )
         except Tenant.DoesNotExist:
             return await service.get_connection(
@@ -3386,8 +3395,9 @@ class ProductQueries:
         """Get public products filtered by tenant request_url_name."""
         service = ProductQueriesService()
         try:
-            tenant = await sync_to_async(Tenant.objects.get)(
-                request_url_name=request_url_name
+            tenant = await run_offthread(
+                Tenant.objects.get,
+                request_url_name=request_url_name,
             )
         except Tenant.DoesNotExist:
             return await service.get_connection(

@@ -164,10 +164,17 @@ _REPORT_RELEVANT_MODELS = frozenset(
         "Invoice",
         "InvoiceLineItem",
         "AmbassadorEvent",
+        "AmbassadorJob",
+        "Rate",
         "AmbassadorRating",
         "Attendance",
         "SamplingStop",
         "ClockSession",
+        # Sample inventory & demo kit custody
+        "StorageStockItem",
+        "InventoryMovement",
+        "DemoKitCustody",
+        "AmbassadorSampleKit",
     }
 )
 
@@ -374,12 +381,28 @@ def _resolve_instance_tenant_id(sender: Any, instance: Any) -> int | None:
         "sales_import",
         "cost_line",
         "exception",
+        "stock_item",
+        "kit",
+        "plan",
     ):
         parent = _cached_rel(instance, rel_name)
         if parent is not None:
             parent_tid = getattr(parent, "tenant_id", None)
             if parent_tid:
-                return int(parent_tid)
+                try:
+                    return int(parent_tid)
+                except (TypeError, ValueError):
+                    pass
+            parent_tenant = _cached_rel(parent, "tenant")
+            if parent_tenant is not None:
+                pk = getattr(parent_tenant, "pk", None) or getattr(
+                    parent_tenant, "id", None
+                )
+                if pk:
+                    try:
+                        return int(pk)
+                    except (TypeError, ValueError):
+                        pass
 
     # 2-hop cached relations (zero DB queries — only inspects loaded fields_cache).
     recap = _cached_rel(instance, "recap")

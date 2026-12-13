@@ -17,13 +17,13 @@ from __future__ import annotations
 import uuid as _uuid
 
 import strawberry
-from asgiref.sync import sync_to_async
 from graphql import GraphQLError
 
 from django.db.models import Model, QuerySet
 
 from billing import models, types
 from billing.inputs import InvoiceFiltersInput
+from utils.db import run_offthread
 from utils.graphql.mixins import SparkGraphQLMixin, resolve_id_to_int
 from utils.graphql.permissions import (
     StrictIsAuthenticated,
@@ -174,7 +174,7 @@ class BillingQueries:
             status=status,
             exclude_drafts=not is_admin,
         )
-        return await sync_to_async(list, thread_sensitive=True)(queryset)
+        return await run_offthread(list, queryset)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def invoice(
@@ -219,4 +219,4 @@ class BillingQueries:
                     return None
             return qs.filter(uuid=raw).first()
 
-        return await sync_to_async(_load, thread_sensitive=True)()
+        return await run_offthread(_load)
