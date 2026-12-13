@@ -24,7 +24,7 @@ import inspect
 import logging
 import math
 from datetime import date, datetime, timedelta
-from typing import Literal, assert_never
+from typing import Any, Literal, assert_never
 
 import strawberry
 from asgiref.sync import sync_to_async
@@ -2419,7 +2419,8 @@ class RecapReviewTriageForRecap:
     Staff only. Never auto-approves. ``label`` is ``clean`` or
     ``needs_eyes``; ``reasons`` lists the signals that tipped Needs Eyes.
     ``why`` is a short sentence for Needs Eyes only (null when Clean). The
-    sentence does not change the label.
+    sentence does not change the label. ``merchandising_signals`` lists
+    advisory retail merchandising/shelf signals surfaced alongside triage.
     """
 
     recap_id: strawberry.ID
@@ -2427,19 +2428,14 @@ class RecapReviewTriageForRecap:
     reasons: list[RecapTriageReason]
     why: str | None
     why_source: str
-
-
-def _build_recap_triage(
-    result: dict,
-) -> tuple[str, list[RecapTriageReason], str | None, str]:
-    raw_label = (result or {}).get("label")
-    label = (
-        LABEL_NEEDS_EYES
-        if raw_label == LABEL_NEEDS_EYES
-        else LABEL_CLEAN
+    merchandising_signals: list[RecapTriageReason] = strawberry.field(
+        default_factory=list
     )
-    reasons: list[RecapTriageReason] = []
-    for item in (result or {}).get("reasons") or []:
+
+
+def _parse_triage_reasons(items: Any) -> list[RecapTriageReason]:
+    out: list[RecapTriageReason] = []
+    for item in items or []:
         if not isinstance(item, dict):
             continue
         code, lab, source = item.get("code"), item.get("label"), item.get("source")
@@ -2451,14 +2447,30 @@ def _build_recap_triage(
             and isinstance(source, str)
             and source
         ):
-            reasons.append(RecapTriageReason(code=code, label=lab, source=source))
+            out.append(RecapTriageReason(code=code, label=lab, source=source))
+    return out
+
+
+def _build_recap_triage(
+    result: dict,
+) -> tuple[str, list[RecapTriageReason], str | None, str, list[RecapTriageReason]]:
+    raw_label = (result or {}).get("label")
+    label = (
+        LABEL_NEEDS_EYES
+        if raw_label == LABEL_NEEDS_EYES
+        else LABEL_CLEAN
+    )
+    reasons = _parse_triage_reasons((result or {}).get("reasons"))
+    merchandising_signals = _parse_triage_reasons(
+        (result or {}).get("merchandising_signals")
+    )
     why = (result or {}).get("why")
     why_source = (result or {}).get("why_source") or ""
     if label != LABEL_NEEDS_EYES or not isinstance(why, str) or not why.strip():
-        return label, reasons, None, ""
+        return label, reasons, None, "", merchandising_signals
     if why_source not in ("rules", "model"):
         why_source = "rules"
-    return label, reasons, why.strip(), why_source
+    return label, reasons, why.strip(), why_source, merchandising_signals
 
 
 async def _viewer_is_ignite_staff(info) -> bool:
@@ -3024,7 +3036,10 @@ class CampaignReportQueries:
         user_prompt = _compose_ai_summary_prompt(data)
         try:
             summary = await sync_to_async(generate_summary, thread_sensitive=False)(
-                _AI_SUMMARY_SYSTEM_PROMPT, user_prompt, reasoning=True
+                _AI_SUMMARY_SYSTEM_PROMPT,
+                user_prompt,
+                reasoning=True,
+                prompt_cache_key=f"spark:camp_rep:r{identifier}",
             )
         except AiUnavailable as exc:
             return CampaignReportAiSummary(ok=False, summary="", reason=str(exc))
@@ -3116,7 +3131,13 @@ class CampaignReportQueries:
         try:
             answer, chart = await sync_to_async(
                 generate_structured_answer, thread_sensitive=False
-            )(_AI_ANSWER_SYSTEM_PROMPT, user_prompt, max_tokens=8000, reasoning=True)
+            )(
+                _AI_ANSWER_SYSTEM_PROMPT,
+                user_prompt,
+                max_tokens=8000,
+                reasoning=True,
+                prompt_cache_key=f"spark:camp_rep:r{identifier}",
+            )
         except AiUnavailable as exc:
             return CampaignReportAiAnswer(ok=False, answer="", reason=str(exc))
         except Exception:
@@ -3348,6 +3369,79 @@ class CampaignReportQueries:
                 summary="",
                 bullets=[],
                 reason="The executive readout could not be generated.",
+            )
+
+    @strawberry.field(permission_classes=[StrictIsAuthenticated])
+    async def retailer_pitch_ai_note(
+        self,
+        info: strawberry.Info,
+        tenant_id: strawberry.ID,
+        retailer_banner: str | None = None,
+        market: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        deck_type: str = "qbr",
+    ) -> ReportAiBrief:
+        """Grounded buyer-ready QBR or Post-Wave Follow-Up executive note (cached)."""
+        from events.distributor_scope import user_distributor_ids
+        from recaps.ai_report_briefs import generate_retailer_pitch_note
+
+        service = _CampaignReportService()
+        target_tenant_id = await service.resolve_target_tenant_id(info, tenant_id)
+        if target_tenant_id is None:
+            return ReportAiBrief(
+                ok=False,
+                headline="",
+                summary="",
+                bullets=[],
+                reason="A valid tenant id is required.",
+            )
+
+        def _parse_iso(raw: str | None) -> date | None:
+            text = (raw or "").strip()
+            if not text:
+                return None
+            try:
+                return date.fromisoformat(text[:10])
+            except ValueError:
+                return None
+
+        s_date = _parse_iso(start_date)
+        e_date = _parse_iso(end_date)
+        user = info.context.request.user
+
+        def _build() -> ReportAiBrief:
+            dids = user_distributor_ids(user, target_tenant_id)
+            data = generate_retailer_pitch_note(
+                target_tenant_id,
+                retailer_banner=retailer_banner,
+                market=market,
+                start_date=s_date,
+                end_date=e_date,
+                deck_type=deck_type,
+                distributor_ids=dids,
+            )
+            return ReportAiBrief(
+                ok=bool(data.get("ok")),
+                headline=str(data.get("headline") or ""),
+                summary=str(data.get("summary") or ""),
+                bullets=[str(b) for b in (data.get("bullets") or [])],
+                generated_at=data.get("generated_at"),
+                reason=data.get("reason"),
+            )
+
+        try:
+            return await run_offthread(_build)
+        except Exception:  # noqa: BLE001
+            logger.exception(
+                "retailer_pitch_ai_note failed tenant=%s", target_tenant_id
+            )
+            return ReportAiBrief(
+                ok=False,
+                headline="",
+                summary="",
+                bullets=[],
+                reason="The retailer pitch note could not be generated.",
             )
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
@@ -4709,8 +4803,21 @@ class CampaignReportQueries:
             attach_triage_why(by_id)
             bundles: list[RecapReviewTriageForRecap] = []
             for raw_id, rid in parsed:
-                label, reasons, why, why_source = _build_recap_triage(
-                    by_id.get(rid, {"label": LABEL_CLEAN, "reasons": []})
+                (
+                    label,
+                    reasons,
+                    why,
+                    why_source,
+                    merchandising_signals,
+                ) = _build_recap_triage(
+                    by_id.get(
+                        rid,
+                        {
+                            "label": LABEL_CLEAN,
+                            "reasons": [],
+                            "merchandising_signals": [],
+                        },
+                    )
                 )
                 bundles.append(
                     RecapReviewTriageForRecap(
@@ -4719,6 +4826,7 @@ class CampaignReportQueries:
                         reasons=reasons,
                         why=why,
                         why_source=why_source,
+                        merchandising_signals=merchandising_signals,
                     )
                 )
             return bundles

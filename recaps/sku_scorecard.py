@@ -97,7 +97,7 @@ from recaps.types import (
     _parse_recap_int,
     _sold_unit_lines,
 )
-from utils.ai_text import AiUnavailable, _small_model, generate_json
+from utils.ai_text import AiUnavailable, generate_json
 from utils.gcs import extract_blob_name_from_url, public_url
 from utils.graphql.mixins import SparkGraphQLMixin, resolve_id_to_int
 from utils.graphql.permissions import IsClientOrSparkAdmin
@@ -944,7 +944,10 @@ def _deserialize_ai_themes(payload: object) -> tuple[str, list[SkuFeedbackTheme]
 
 
 def _ai_themes_for_sku(
-    product_name: str, comments: list[dict]
+    product_name: str,
+    comments: list[dict],
+    *,
+    tenant_id: int | None = None,
 ) -> tuple[str, list[SkuFeedbackTheme]] | None:
     capped = comments[:MAX_AI_COMMENTS_PER_SKU]
     numbered = "\n".join(
@@ -957,8 +960,10 @@ def _ai_themes_for_sku(
             user_prompt,
             schema=_SKU_THEMES_SCHEMA,
             max_tokens=600,
+            small=True,
+            service_tier="flex",
+            prompt_cache_key=f"spark:sku_themes:t{tenant_id or 0}",
             timeout=AI_CALL_TIMEOUT_SECONDS,
-            models=(_small_model(),),
             reasoning_effort="low",
         )
     except AiUnavailable:
@@ -2076,7 +2081,7 @@ def _compute_scorecard_uncached(
         pool = ThreadPoolExecutor(max_workers=max(1, len(ai_pending)))
         try:
             fut_map = {
-                pool.submit(_ai_themes_for_sku, pname, comments): (
+                pool.submit(_ai_themes_for_sku, pname, comments, tenant_id=tenant_id): (
                     pid,
                     comments,
                     cache_key,

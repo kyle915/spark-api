@@ -1229,6 +1229,47 @@ def _dec(raw):
         return None
 
 
+def _scrub_payload(tenant_id: int, payload):
+    """Scrub BA names, emails, and phone numbers from a tool payload."""
+    from .privacy import REDACTED_EMAIL, REDACTED_PHONE, Scrubber, _EMAIL_RE, _PHONE_RE
+
+    try:
+        return Scrubber(tenant_id).deep(payload)
+    except RuntimeError as exc:
+        if "Database access not allowed" not in str(exc):
+            raise
+
+        def _basic(val):
+            if isinstance(val, str):
+                return _PHONE_RE.sub(REDACTED_PHONE, _EMAIL_RE.sub(REDACTED_EMAIL, val))
+            if isinstance(val, list):
+                return [_basic(v) for v in val]
+            if isinstance(val, dict):
+                return {k: (v if k == "url" else _basic(v)) for k, v in val.items()}
+            return val
+
+        return _basic(payload)
+
+
+def _can_view_consolidated_brand_data(ctx: ToolContext) -> tuple[bool, object | None, str]:
+    """Return ``(allowed, access_or_none, restriction_notice)`` for spend/POS tools."""
+    if _effective_distributor_ids(ctx):
+        return (
+            False,
+            None,
+            (
+                "Consolidated spend, budget pacing, and retailer POS figures are "
+                "restricted to full brand workspace members (hidden for distributor "
+                "accounts)."
+            ),
+        )
+    try:
+        access = _brand_workspace_access(ctx)
+        return True, access, ""
+    except ToolInputError as exc:
+        return False, None, str(exc)
+
+
 def _cost_bucket_totals(rows: list[dict]) -> dict:
     """Honest sums across rollup rows. ``total_cost`` stays null when any
     included bucket is incomplete — never treat incomplete as $0."""
@@ -1236,16 +1277,76 @@ def _cost_bucket_totals(rows: list[dict]) -> dict:
 
     from pilot.costs import quantize_money
 
+    zero = Decimal("0.00")
     visit_count = sum(int(r.get("visit_count") or 0) for r in rows)
     complete = sum(int(r.get("complete_visit_count") or 0) for r in rows)
     incomplete = sum(int(r.get("incomplete_visit_count") or 0) for r in rows)
-    known = sum((_dec(r.get("known_total_cost")) or Decimal("0.00")) for r in rows)
-    supported = sum((_dec(r.get("supported_cost")) or Decimal("0.00")) for r in rows)
-    invoiced = sum((_dec(r.get("invoiced_cost")) or Decimal("0.00")) for r in rows)
-    paid = sum((_dec(r.get("paid_cost")) or Decimal("0.00")) for r in rows)
-    estimated = sum((_dec(r.get("estimated_cost")) or Decimal("0.00")) for r in rows)
+    known = sum(((_dec(r.get("known_total_cost")) or zero) for r in rows), zero)
+    supported = sum(((_dec(r.get("supported_cost")) or zero) for r in rows), zero)
+    invoiced = sum(((_dec(r.get("invoiced_cost")) or zero) for r in rows), zero)
+    paid = sum(((_dec(r.get("paid_cost")) or zero) for r in rows), zero)
+    estimated = sum(((_dec(r.get("estimated_cost")) or zero) for r in rows), zero)
     has_incomplete = any(bool(r.get("has_incomplete_costs")) for r in rows) or incomplete > 0
-    total_cost = None if has_incomplete or not rows else str(quantize_money(known))
+    total_cost_dec = None if has_incomplete or not rows else quantize_money(known)
+    total_cost = str(total_cost_dec) if total_cost_dec is not None else None
+
+    def _explicit_count(row: dict, keys: tuple[str, ...]) -> Decimal | None:
+        for key in keys:
+            val = _dec(row.get(key))
+            if val is not None and val >= zero:
+                return val
+        return None
+
+    total_samples = Decimal("0")
+    total_units = Decimal("0")
+    if total_cost_dec is not None:
+        for r in rows:
+            row_cost = _dec(r.get("total_cost"))
+            if row_cost is None:
+                row_cost = _dec(r.get("known_total_cost")) or zero
+            exp_samples = _explicit_count(
+                r,
+                (
+                    "samples_on_complete_visits",
+                    "samples_distributed",
+                    "total_samples",
+                    "samples",
+                ),
+            )
+            if exp_samples is not None:
+                total_samples += exp_samples
+            else:
+                row_cps = _dec(r.get("cost_per_sample"))
+                if row_cost > zero and row_cps is not None and row_cps > zero:
+                    total_samples += row_cost / row_cps
+
+            exp_units = _explicit_count(
+                r,
+                (
+                    "units_on_complete_visits",
+                    "rep_observed_units",
+                    "observed_units",
+                    "total_units",
+                    "units",
+                ),
+            )
+            if exp_units is not None:
+                total_units += exp_units
+            else:
+                row_cpu = _dec(r.get("cost_per_observed_unit"))
+                if row_cost > zero and row_cpu is not None and row_cpu > zero:
+                    total_units += row_cost / row_cpu
+
+    cost_per_sample = (
+        str(quantize_money(total_cost_dec / total_samples))
+        if total_cost_dec is not None and total_samples > zero
+        else None
+    )
+    cost_per_observed_unit = (
+        str(quantize_money(total_cost_dec / total_units))
+        if total_cost_dec is not None and total_units > zero
+        else None
+    )
     return {
         "visit_count": visit_count,
         "complete_visit_count": complete,
@@ -1257,8 +1358,8 @@ def _cost_bucket_totals(rows: list[dict]) -> dict:
         "estimated_cost": str(quantize_money(estimated)),
         "has_incomplete_costs": has_incomplete,
         "total_cost": total_cost,
-        "cost_per_sample": None,
-        "cost_per_observed_unit": None,
+        "cost_per_sample": cost_per_sample,
+        "cost_per_observed_unit": cost_per_observed_unit,
     }
 
 
@@ -2032,8 +2133,79 @@ class Tool:
         }
 
 
+def _cached_sku_themes_by_pid(
+    tenant_id: int,
+    product_ids: list[str],
+    *,
+    start: date | None = None,
+    end: date | None = None,
+) -> dict[str, list[dict]]:
+    """Read already-cached AI SKU themes from ``TenantCommentInsight`` (never calls LLM)."""
+    clean_pids = {str(p).strip() for p in product_ids if str(p or "").strip()}
+    if not clean_pids:
+        return {}
+    try:
+        from recaps.sku_scorecard import KIND_SKU_THEMES, _deserialize_ai_themes
+        from tenants.models import TenantCommentInsight
+
+        prefixes = Q()
+        for pid in sorted(clean_pids):
+            prefixes |= Q(source_hash__startswith=f"v2:{pid}:")
+        exact_hits: dict[str, list[dict]] = {}
+        fallback_hits: dict[str, list[dict]] = {}
+        rows = (
+            TenantCommentInsight.objects.filter(
+                tenant_id=tenant_id,
+                kind=KIND_SKU_THEMES,
+            )
+            .filter(prefixes)
+            .order_by("-generated_at", "-id")
+            .values_list("source_hash", "start_date", "end_date", "payload")
+        )
+        for source_hash, row_start, row_end, payload in rows:
+            parts = str(source_hash or "").split(":", 2)
+            if len(parts) < 3 or parts[1] not in clean_pids:
+                continue
+            pid_key = parts[1]
+            if pid_key in exact_hits:
+                continue
+            is_exact = (
+                start is not None
+                and end is not None
+                and row_start == start
+                and row_end == end
+            )
+            if not is_exact and pid_key in fallback_hits:
+                continue
+            deserialized = _deserialize_ai_themes(payload)
+            if deserialized is None:
+                continue
+            _src, themes = deserialized
+            serialized = [
+                {
+                    "category": t.category,
+                    "label": t.label,
+                    "sentiment": t.sentiment,
+                    "mention_count": int(t.mention_count),
+                    "quote": t.quote,
+                }
+                for t in themes
+            ]
+            if is_exact:
+                exact_hits[pid_key] = serialized
+            else:
+                fallback_hits[pid_key] = serialized
+        return {**fallback_hits, **exact_hits}
+    except RuntimeError as exc:
+        if "Database access not allowed" in str(exc):
+            return {}
+        raise
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def get_sku_scorecard(ctx: ToolContext, args: dict) -> tuple[dict, int]:
-    """Per-SKU demos, samples, units sold, conversion % and top banners."""
+    """Per-SKU demos, samples, units sold, conversion %, period deltas, cached themes & top banners."""
     from recaps.sku_scorecard import _compute_scorecard_sync
 
     start, end = date_range(args, default_days=90)
@@ -2072,40 +2244,77 @@ def get_sku_scorecard(ctx: ToolContext, args: dict) -> tuple[dict, int]:
     if dist_ids:
         sc_kwargs["distributor_ids"] = dist_ids
     sc = _compute_scorecard_sync(**sc_kwargs)
-    rows = [
-        {
-            "sku": it.product_name,
-            "demos": it.demos_count,
-            "samples": it.samples_count,
-            "units_sold": it.units_sold,
-            "units_per_demo": it.units_per_demo,
-            "conversion_pct": it.conversion_pct,
-            "first_time_pct": it.first_time_pct,
-            "top_retailers": [
+    items = list(sc.items or [])
+    cached_themes = _cached_sku_themes_by_pid(
+        ctx.tenant_id,
+        [str(getattr(it, "product_id", "") or "") for it in items],
+        start=start,
+        end=end,
+    )
+    rows = []
+    for it in items:
+        pid_str = str(getattr(it, "product_id", "") or "").strip()
+        if pid_str and pid_str in cached_themes:
+            themes_out = cached_themes[pid_str]
+            themes_source = "cached_ai"
+        else:
+            raw_themes = list(getattr(it, "feedback_themes", None) or [])
+            themes_out = [
                 {
-                    "retailer": r.retailer_name,
-                    "demos": r.demos_count,
-                    "samples": r.samples_count,
-                    "units_sold": r.units_sold,
-                    "conversion_pct": r.conversion_pct,
+                    "category": getattr(t, "category", None),
+                    "label": getattr(t, "label", None),
+                    "sentiment": getattr(t, "sentiment", None),
+                    "mention_count": int(getattr(t, "mention_count", 0) or 0),
+                    "quote": getattr(t, "quote", None),
                 }
-                for r in (it.top_retailers or [])[:3]
-            ],
-        }
-        for it in (sc.items or [])
-    ]
+                for t in raw_themes
+            ]
+            themes_source = getattr(it, "themes_source", None) or (
+                "deterministic" if themes_out else "none"
+            )
+        rows.append(
+            {
+                "sku": it.product_name,
+                "demos": it.demos_count,
+                "samples": it.samples_count,
+                "units_sold": it.units_sold,
+                "units_per_demo": it.units_per_demo,
+                "conversion_pct": it.conversion_pct,
+                "conversion_sampled_base": int(
+                    getattr(it, "conversion_sampled_base", 0) or 0
+                ),
+                "conversion_delta_pp": getattr(it, "conversion_delta_pp", None),
+                "units_delta_pct": getattr(it, "units_delta_pct", None),
+                "first_time_pct": it.first_time_pct,
+                "themes_source": themes_source,
+                "feedback_themes": themes_out,
+                "top_retailers": [
+                    {
+                        "retailer": r.retailer_name,
+                        "demos": r.demos_count,
+                        "samples": r.samples_count,
+                        "units_sold": r.units_sold,
+                        "conversion_pct": r.conversion_pct,
+                    }
+                    for r in (it.top_retailers or [])[:3]
+                ],
+            }
+        )
     return (
-        {
-            "brand": ctx.tenant_name,
-            "start_date": start.isoformat(),
-            "end_date": end.isoformat(),
-            "state": state or None,
-            "total_skus": sc.total_skus,
-            "total_demos": sc.total_demos,
-            "total_samples": sc.total_samples,
-            "total_units_sold": sc.total_units_sold,
-            "skus": rows,
-        },
+        _scrub_payload(
+            ctx.tenant_id,
+            {
+                "brand": ctx.tenant_name,
+                "start_date": start.isoformat(),
+                "end_date": end.isoformat(),
+                "state": state or None,
+                "total_skus": sc.total_skus,
+                "total_demos": sc.total_demos,
+                "total_samples": sc.total_samples,
+                "total_units_sold": sc.total_units_sold,
+                "skus": rows,
+            },
+        ),
         len(rows),
     )
 
@@ -2138,6 +2347,8 @@ def get_cohort_and_repeat_curves(ctx: ToolContext, args: dict) -> tuple[dict, in
                     "recommended_cadence": "",
                     "by_visit_ordinal": [],
                     "by_cadence": [],
+                    "one_visit_winners": [],
+                    "fatigued_stores": [],
                 },
             },
             0,
@@ -2185,6 +2396,8 @@ def get_cohort_and_repeat_curves(ctx: ToolContext, args: dict) -> tuple[dict, in
                 "recommended_cadence": curve.get("recommended_cadence"),
                 "by_visit_ordinal": curve.get("by_visit_ordinal") or [],
                 "by_cadence": curve.get("by_cadence") or [],
+                "one_visit_winners": curve.get("one_visit_winners") or [],
+                "fatigued_stores": curve.get("fatigued_stores") or [],
             },
         },
         len(cohort_rows) + len(curve.get("by_visit_ordinal") or []),
@@ -3125,6 +3338,953 @@ def get_period_change_drivers(ctx: ToolContext, args: dict) -> tuple[dict, int]:
     )
 
 
+STORE_SIGNAL_TYPES = ("all", "stockout", "reorder", "competitor", "manager")
+ROI_LEADERBOARD_GROUPS = ("retailer", "market", "sku")
+ROI_LEADERBOARD_SORTS = ("units_per_dollar", "revenue_per_dollar")
+
+
+def get_store_signals(ctx: ToolContext, args: dict) -> tuple[dict, int]:
+    """Approved Account Map store signals (stockout, reorder, competitor promo, manager contact)."""
+    from recaps.store_signals import list_account_map_store_signals
+
+    raw_type = args.get("signal_type") or "all"
+    if not isinstance(raw_type, str) or raw_type.strip().lower() not in STORE_SIGNAL_TYPES:
+        raise ToolInputError(
+            "signal_type must be one of: " + ", ".join(STORE_SIGNAL_TYPES) + "."
+        )
+    signal_type = raw_type.strip().lower()
+    limit = _int_arg(args, "limit", 15, 1, 30)
+    lookback_days = _int_arg(args, "lookback_days", 90, 7, 365)
+    state_arg = _clean_state_arg(args.get("state"))
+    chain_arg = _clean_text_arg(args.get("chain"), "chain")
+    states = _effective_states(ctx, arg_state=state_arg, arg_states=args.get("states"))
+    chains = _effective_chains(ctx, arg_chain=chain_arg, arg_chains=args.get("chains"))
+    dist_ids = _effective_distributor_ids(ctx)
+
+    empty_payload = {
+        "brand": ctx.tenant_name,
+        "signal_type": signal_type,
+        "lookback_days": lookback_days,
+        "state": state_arg,
+        "chain": chain_arg,
+        "basis": (
+            "Field store signals extracted from approved recaps (out-of-stock risk, "
+            "reorder opportunities, competitor promos, and store manager notes). "
+            "Ambassador PII and email addresses are scrubbed."
+        ),
+        "untrusted_text_note": UNTRUSTED_NOTE,
+        "total_matching": 0,
+        "returned": 0,
+        "counts_by_type": {
+            "stockout": 0,
+            "reorder": 0,
+            "competitor": 0,
+            "manager": 0,
+        },
+        "signals": [],
+    }
+    if _is_impossible_scope(states, chains):
+        return empty_payload, 0
+
+    if lookback_days == 90:
+        raw_items = list_account_map_store_signals(
+            ctx.tenant_id, include_unapproved=False
+        )
+    else:
+        raw_items = list_account_map_store_signals(
+            ctx.tenant_id,
+            include_unapproved=False,
+            lookback_days=lookback_days,
+            limit=max(40, limit * 2),
+        )
+    items = list(raw_items or [])
+
+    if dist_ids and items:
+        try:
+            from events.distributor_scope import recap_distributor_q
+            from recaps.models import CustomRecap
+
+            recap_uuids = [
+                str(it.get("recap_uuid") or "").strip()
+                for it in items
+                if it.get("recap_uuid")
+            ]
+            if recap_uuids:
+                allowed_uuids = {
+                    str(u)
+                    for u in CustomRecap.objects.filter(
+                        tenant_id=ctx.tenant_id, uuid__in=recap_uuids
+                    )
+                    .filter(recap_distributor_q(dist_ids))
+                    .values_list("uuid", flat=True)
+                }
+                items = [
+                    it
+                    for it in items
+                    if str(it.get("recap_uuid") or "").strip() in allowed_uuids
+                ]
+        except RuntimeError as exc:
+            if "Database access not allowed" not in str(exc):
+                raise
+
+    states_set = {s.upper() for s in (states or [])}
+    chains_low = [c.casefold() for c in (chains or [])]
+
+    matched: list[dict] = []
+    counts = {"stockout": 0, "reorder": 0, "competitor": 0, "manager": 0}
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        st = (it.get("state_code") or "").strip().upper()
+        if states_set and st not in states_set:
+            continue
+        if chains_low:
+            hay = f"{it.get('chain') or ''} {it.get('store_name') or ''}".casefold()
+            if not any(ch in hay for ch in chains_low):
+                continue
+
+        has_stockout = bool((it.get("stockout_risk") or "").strip())
+        has_reorder = bool((it.get("reorder_opportunity") or "").strip())
+        has_competitor = bool(
+            (it.get("competitor_promo") or "").strip()
+            or (it.get("competitor_brand") or "").strip()
+        )
+        has_manager = bool(
+            (it.get("manager_contact") or "").strip()
+            or (it.get("manager_note") or "").strip()
+        )
+
+        if signal_type == "stockout" and not has_stockout:
+            continue
+        if signal_type == "reorder" and not has_reorder:
+            continue
+        if signal_type == "competitor" and not has_competitor:
+            continue
+        if signal_type == "manager" and not has_manager:
+            continue
+
+        if has_stockout:
+            counts["stockout"] += 1
+        if has_reorder:
+            counts["reorder"] += 1
+        if has_competitor:
+            counts["competitor"] += 1
+        if has_manager:
+            counts["manager"] += 1
+
+        matched.append(
+            {
+                "store_key": (it.get("store_key") or "").strip() or None,
+                "store_name": (it.get("store_name") or "").strip() or "Retail Store",
+                "chain": (it.get("chain") or "").strip() or None,
+                "city": (it.get("city") or "").strip() or None,
+                "state": st or None,
+                "event_date": (it.get("event_date") or "").strip() or None,
+                "recap_id": (it.get("recap_uuid") or "").strip() or None,
+                "stockout_risk": (it.get("stockout_risk") or "").strip() or None,
+                "reorder_opportunity": (it.get("reorder_opportunity") or "").strip() or None,
+                "manager_contact": (it.get("manager_contact") or "").strip() or None,
+                "manager_note": (it.get("manager_note") or "").strip() or None,
+                "competitor_brand": (it.get("competitor_brand") or "").strip() or None,
+                "competitor_promo": (it.get("competitor_promo") or "").strip() or None,
+                "distributor_name": (it.get("distributor_name") or "").strip() or None,
+            }
+        )
+
+    sliced = matched[:limit]
+    payload = _scrub_payload(
+        ctx.tenant_id,
+        {
+            **empty_payload,
+            "total_matching": len(matched),
+            "returned": len(sliced),
+            "counts_by_type": counts,
+            "signals": sliced,
+        },
+    )
+    return payload, len(sliced)
+
+
+def get_budget_pacing_and_roi_leaderboard(
+    ctx: ToolContext, args: dict
+) -> tuple[dict, int]:
+    """Monthly demo budget pacing & spend-efficiency ROI leaderboard (cost-isolated)."""
+    from decimal import Decimal
+
+    from brand_insights.roi_pacing import (
+        _month_starts_ending_at,
+        compute_budget_pacing,
+        compute_roi_leaderboard,
+        parse_month,
+    )
+    from pilot.costs import quantize_money
+    from pilot.entitlements import PlanEntitlementError
+
+    raw_group = args.get("group_by") or "retailer"
+    if not isinstance(raw_group, str) or raw_group.strip().lower() not in ROI_LEADERBOARD_GROUPS:
+        raise ToolInputError(
+            "group_by must be one of: " + ", ".join(ROI_LEADERBOARD_GROUPS) + "."
+        )
+    group_by = raw_group.strip().lower()
+
+    raw_sort = args.get("sort_by") or "units_per_dollar"
+    if not isinstance(raw_sort, str) or raw_sort.strip().lower() not in ROI_LEADERBOARD_SORTS:
+        raise ToolInputError(
+            "sort_by must be one of: " + ", ".join(ROI_LEADERBOARD_SORTS) + "."
+        )
+    sort_by = raw_sort.strip().lower()
+
+    days = _int_arg(args, "days", 30, 7, 365)
+    raw_month = _clean_text_arg(args.get("month"), "month")
+    state_arg = _clean_state_arg(args.get("state"))
+    chain_arg = _clean_text_arg(args.get("chain"), "chain")
+    states = _effective_states(ctx, arg_state=state_arg, arg_states=args.get("states"))
+    chains = _effective_chains(ctx, arg_chain=chain_arg, arg_chains=args.get("chains"))
+
+    allowed, access, notice = _can_view_consolidated_brand_data(ctx)
+    if not allowed or access is None:
+        return (
+            {
+                "brand": ctx.tenant_name,
+                "available": False,
+                "cost_restricted": True,
+                "group_by": group_by,
+                "days": days,
+                "message": notice
+                or (
+                    "Consolidated demo budget pacing and spend-based ROI figures are "
+                    "restricted to full brand workspace members."
+                ),
+                "budget_pacing": None,
+                "leaderboard": [],
+            },
+            0,
+        )
+
+    today = _ops_today()
+    try:
+        anchor_month = parse_month(raw_month, today=today) if raw_month else today.replace(day=1)
+    except (TypeError, ValueError) as exc:
+        raise ToolInputError("month must be YYYY-MM (for example 2026-12).") from exc
+
+    if _is_impossible_scope(states, chains):
+        return (
+            {
+                "brand": ctx.tenant_name,
+                "available": True,
+                "cost_restricted": False,
+                "group_by": group_by,
+                "sort_by": sort_by,
+                "days": days,
+                "month": anchor_month.strftime("%Y-%m"),
+                "budget_pacing": None,
+                "leaderboard": [],
+            },
+            0,
+        )
+
+    try:
+        pacing = compute_budget_pacing(
+            access,
+            month=anchor_month,
+            today=today,
+            states=states,
+            chains=chains,
+        )
+        months_back = (
+            1 if raw_month or days <= 35 else max(1, min(6, (days + 29) // 30))
+        )
+        if months_back == 1:
+            board_rows = compute_roi_leaderboard(
+                access,
+                month=anchor_month,
+                group_by=group_by,
+                sort_by=sort_by,
+                today=today,
+                states=states,
+                chains=chains,
+            )
+            leaderboard = [
+                {
+                    "group_key": r.group_key,
+                    "label": r.group_label,
+                    "visit_count": int(r.visit_count),
+                    "demo_dollars": str(r.demo_dollars),
+                    "units": r.units,
+                    "sales_dollars": str(r.sales_dollars) if r.sales_dollars is not None else None,
+                    "units_per_dollar": (
+                        str(r.units_per_dollar) if r.units_per_dollar is not None else None
+                    ),
+                    "revenue_per_dollar": (
+                        str(r.revenue_per_dollar) if r.revenue_per_dollar is not None else None
+                    ),
+                    "ntb_consumers": r.ntb_consumers,
+                    "ntb_share_pct": r.ntb_share_pct,
+                    "cost_per_ntb_trier": (
+                        str(r.cost_per_ntb_trier)
+                        if r.cost_per_ntb_trier is not None
+                        else None
+                    ),
+                    "note": r.note or None,
+                }
+                for r in board_rows[:20]
+            ]
+        else:
+            zero = Decimal("0.00")
+            merged: dict[str, dict] = {}
+            for ms in _month_starts_ending_at(anchor_month, months_back):
+                for r in compute_roi_leaderboard(
+                    access,
+                    month=ms,
+                    group_by=group_by,
+                    sort_by=sort_by,
+                    today=today,
+                    states=states,
+                    chains=chains,
+                ):
+                    b = merged.setdefault(
+                        r.group_key,
+                        {
+                            "group_key": r.group_key,
+                            "label": r.group_label,
+                            "visit_count": 0,
+                            "demo_dollars": zero,
+                            "units": 0,
+                            "has_units": False,
+                            "sales_dollars": zero,
+                            "has_sales": False,
+                            "ntb_consumers": 0,
+                            "has_ntb": False,
+                        },
+                    )
+                    b["visit_count"] += int(r.visit_count)
+                    b["demo_dollars"] += r.demo_dollars or zero
+                    if r.units is not None:
+                        b["units"] += int(r.units)
+                        b["has_units"] = True
+                    if r.sales_dollars is not None:
+                        b["sales_dollars"] += r.sales_dollars
+                        b["has_sales"] = True
+                    if r.ntb_consumers is not None:
+                        b["ntb_consumers"] += int(r.ntb_consumers)
+                        b["has_ntb"] = True
+            leaderboard = []
+            for b in merged.values():
+                demo = quantize_money(b["demo_dollars"])
+                units_opt = b["units"] if b["has_units"] else None
+                sales_opt = (
+                    quantize_money(b["sales_dollars"])
+                    if b["has_sales"] and b["sales_dollars"] > zero
+                    else None
+                )
+                upd = (
+                    quantize_money(Decimal(units_opt) / demo)
+                    if units_opt is not None and demo > zero
+                    else None
+                )
+                rpd = (
+                    quantize_money(sales_opt / demo)
+                    if sales_opt is not None and demo > zero
+                    else None
+                )
+                ntb_c = b["ntb_consumers"] if b["has_ntb"] else None
+                cost_ntb = (
+                    quantize_money(demo / Decimal(ntb_c))
+                    if ntb_c and ntb_c > 0 and demo > zero
+                    else None
+                )
+                leaderboard.append(
+                    {
+                        "group_key": b["group_key"],
+                        "label": b["label"],
+                        "visit_count": b["visit_count"],
+                        "demo_dollars": str(demo),
+                        "units": units_opt,
+                        "sales_dollars": str(sales_opt) if sales_opt is not None else None,
+                        "units_per_dollar": str(upd) if upd is not None else None,
+                        "revenue_per_dollar": str(rpd) if rpd is not None else None,
+                        "ntb_consumers": ntb_c,
+                        "ntb_share_pct": None,
+                        "cost_per_ntb_trier": str(cost_ntb) if cost_ntb is not None else None,
+                        "note": None,
+                    }
+                )
+            leaderboard.sort(
+                key=lambda row: (
+                    _dec(
+                        row["revenue_per_dollar"]
+                        if sort_by == "revenue_per_dollar"
+                        else row["units_per_dollar"]
+                    )
+                    or zero,
+                    _dec(row["demo_dollars"]) or zero,
+                ),
+                reverse=True,
+            )
+            leaderboard = leaderboard[:20]
+    except PlanEntitlementError as exc:
+        return (
+            {
+                "brand": ctx.tenant_name,
+                "available": False,
+                "cost_restricted": False,
+                "plan_gated": True,
+                "required_plan": getattr(exc, "required_plan", None),
+                "message": str(exc),
+                "budget_pacing": None,
+                "leaderboard": [],
+            },
+            0,
+        )
+
+    pacing_dict = {
+        "month": pacing.month.strftime("%Y-%m"),
+        "month_end": pacing.month_end.isoformat(),
+        "target_amount": str(pacing.target_amount) if pacing.target_amount is not None else None,
+        "spent_amount": str(pacing.spent_amount),
+        "committed_amount": str(pacing.committed_amount),
+        "projected_amount": str(pacing.projected_amount),
+        "elapsed_days": int(pacing.elapsed_days),
+        "days_in_month": int(pacing.days_in_month),
+        "elapsed_pct": str(pacing.elapsed_pct),
+        "expected_spend_to_date": (
+            str(pacing.expected_spend_to_date)
+            if pacing.expected_spend_to_date is not None
+            else None
+        ),
+        "pace_status": pacing.pace_status,
+        "pace_note": pacing.pace_note,
+        "visit_count": int(pacing.visit_count),
+        "incomplete_cost_visits": int(pacing.incomplete_cost_visits),
+        "ntb_consumers": int(pacing.ntb_consumers or 0),
+        "ntb_share_pct": pacing.ntb_share_pct,
+        "cost_per_ntb_trier": (
+            str(pacing.cost_per_ntb_trier)
+            if pacing.cost_per_ntb_trier is not None
+            else None
+        ),
+        "scope_targets": [
+            {
+                "scope_type": t.scope_type,
+                "scope_label": t.scope_label,
+                "target_amount": str(t.target_amount),
+            }
+            for t in (pacing.targets or [])[:15]
+        ],
+    }
+
+    payload = _scrub_payload(
+        ctx.tenant_id,
+        {
+            "brand": ctx.tenant_name,
+            "available": True,
+            "cost_restricted": False,
+            "group_by": group_by,
+            "sort_by": sort_by,
+            "days": days,
+            "months_covered": months_back,
+            "month": pacing.month.strftime("%Y-%m"),
+            "basis": (
+                "Brand-visible demo budget pacing (spent + committed = projected) and "
+                "ROI efficiency leaderboard (units and register sales per demo dollar) "
+                "from Spark ROI & Pacing. Outside agencies and distributor-scoped "
+                "accounts cannot access spend figures."
+            ),
+            "budget_pacing": pacing_dict,
+            "leaderboard_count": len(leaderboard),
+            "leaderboard": leaderboard,
+        },
+    )
+    return payload, max(1, len(leaderboard))
+
+
+def get_buyer_report_and_merchandising_lift(
+    ctx: ToolContext, args: dict
+) -> tuple[dict, int]:
+    """Weekly Buyer Store Report + open Rebook/Restock/Hold actions + shelf placement & price elasticity."""
+    from pilot.actions import build_weekly_buyer_store_report
+    from pilot.entitlements import PlanEntitlementError
+    from recaps.program_dashboard_insights import (
+        build_price_elasticity,
+        build_shelf_placement_lift,
+        compute_program_dashboard_insights,
+    )
+    from recaps.report_cache import REPORT_CACHE_TTL_SECONDS, cached_tenant_report
+
+    start, end = date_range(args, default_days=30)
+    limit = _int_arg(args, "limit", 15, 1, 25)
+    state_arg = _clean_state_arg(args.get("state"))
+    chain_arg = _clean_text_arg(args.get("chain"), "chain")
+    states = _effective_states(ctx, arg_state=state_arg, arg_states=args.get("states"))
+    chains = _effective_chains(ctx, arg_chain=chain_arg, arg_chains=args.get("chains"))
+    dist_ids = _effective_distributor_ids(ctx)
+
+    empty_placement = build_shelf_placement_lift([])
+    empty_elasticity = build_price_elasticity(visit_prices=[], target_msrp=None)
+
+    if _is_impossible_scope(states, chains):
+        return (
+            {
+                "brand": ctx.tenant_name,
+                "start_date": start.isoformat(),
+                "end_date": end.isoformat(),
+                "buyer_report_restricted": False,
+                "buyer_report": None,
+                "open_recommendation_counts": {
+                    "rebook": 0,
+                    "restock": 0,
+                    "hold": 0,
+                    "total": 0,
+                },
+                "open_recommendations": [],
+                "shelf_placement_lift": empty_placement,
+                "price_elasticity": empty_elasticity,
+            },
+            0,
+        )
+
+    allowed, access, restriction_notice = _can_view_consolidated_brand_data(ctx)
+    buyer_report_block: dict | None = None
+    buyer_report_restricted = not allowed
+    buyer_report_notice = restriction_notice if not allowed else None
+    open_counts = {"rebook": 0, "restock": 0, "hold": 0, "total": 0}
+    open_items: list[dict] = []
+
+    if allowed and access is not None:
+        try:
+            report = build_weekly_buyer_store_report(
+                access,
+                period_start=start,
+                period_end=end,
+                states=states,
+                chains=chains,
+            )
+            report_rows = list(report.get("rows") or [])
+            closed_statuses = {"completed", "cancelled", "declined"}
+            for r in report_rows:
+                atype = str(r.get("current_action_type") or "").strip().lower()
+                astatus = str(r.get("current_action_status") or "").strip().lower()
+                if atype in ("rebook", "restock", "hold") and astatus not in closed_statuses:
+                    open_counts[atype] += 1
+                    open_counts["total"] += 1
+                    if len(open_items) < 15:
+                        open_items.append(
+                            {
+                                "store_key": r.get("store_key"),
+                                "store_label": r.get("store_label"),
+                                "retailer_banner": r.get("retailer_banner"),
+                                "market": r.get("market"),
+                                "action_type": atype,
+                                "action_status": astatus,
+                                "recommendation_code": r.get("recommendation_code"),
+                                "recommendation_summary": r.get("recommendation_summary"),
+                            }
+                        )
+            top_stores = [
+                {
+                    "store_key": r.get("store_key"),
+                    "store_label": r.get("store_label"),
+                    "retailer_banner": r.get("retailer_banner"),
+                    "market": r.get("market"),
+                    "visit_count": int(r.get("visit_count") or 0),
+                    "supported_brand_cost": r.get("supported_brand_cost"),
+                    "total_brand_cost": r.get("total_brand_cost"),
+                    "has_incomplete_cost": bool(r.get("has_incomplete_cost")),
+                    "samples_distributed": int(r.get("samples_distributed") or 0),
+                    "rep_observed_units": int(r.get("rep_observed_units") or 0),
+                    "matched_register_units": r.get("matched_register_units"),
+                    "adjusted_register_units": r.get("adjusted_register_units"),
+                    "pos_coverage_label": r.get("pos_coverage_label"),
+                    "recommendation_code": r.get("recommendation_code"),
+                    "recommendation_summary": r.get("recommendation_summary"),
+                    "current_action_type": r.get("current_action_type"),
+                    "current_action_status": r.get("current_action_status"),
+                    "current_action_provider": r.get("current_action_provider"),
+                }
+                for r in report_rows[:limit]
+            ]
+            buyer_report_block = {
+                "period_start": report.get("period_start") or start.isoformat(),
+                "period_end": report.get("period_end") or end.isoformat(),
+                "pos_available": bool(report.get("pos_available")),
+                "total_visits": int(report.get("total_visits") or 0),
+                "total_supported_cost": report.get("total_supported_cost"),
+                "store_count": len(report_rows),
+                "top_stores": top_stores,
+            }
+        except PlanEntitlementError as exc:
+            buyer_report_notice = str(exc)
+
+    clean_states = sorted({s.strip().upper() for s in (states or []) if s and s.strip()})
+    clean_chains = sorted({c.strip().casefold() for c in (chains or []) if c and c.strip()})
+    hide_spend = bool(buyer_report_restricted or dist_ids)
+    cache_params: dict = {
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "states": clean_states,
+        "chains": clean_chains,
+    }
+    if dist_ids:
+        cache_params["dist"] = sorted({int(d) for d in dist_ids})
+    if hide_spend:
+        cache_params["hide_spend"] = True
+
+    insights_data: dict = {}
+    try:
+        insights_data = cached_tenant_report(
+            "tenant_program_dashboard_insights",
+            ctx.tenant_id,
+            cache_params,
+            lambda: compute_program_dashboard_insights(
+                ctx.tenant_id,
+                start,
+                end,
+                states=states,
+                chains=chains,
+                distributor_ids=dist_ids,
+                hide_spend=hide_spend,
+            ),
+            deepcopy_result=False,
+            ttl=REPORT_CACHE_TTL_SECONDS,
+        ) or {}
+    except RuntimeError as exc:
+        if "Database access not allowed" not in str(exc):
+            raise
+
+    raw_placement = insights_data.get("shelf_placement_lift") or empty_placement
+    placement_summary = {
+        "audited_visits": int(raw_placement.get("audited_visits") or 0),
+        "aisle_avg_units": raw_placement.get("aisle_avg_units"),
+        "secondary_display_multiplier": raw_placement.get("secondary_display_multiplier"),
+        "placements": list(raw_placement.get("placements") or [])[:6],
+        "promo_tag": raw_placement.get("promo_tag") or {},
+        "adjacent_competitors": list(raw_placement.get("adjacent_competitors") or [])[:5],
+    }
+    raw_elasticity = insights_data.get("price_elasticity") or empty_elasticity
+    elasticity_summary = {
+        "reference_price": raw_elasticity.get("reference_price"),
+        "reference_source": raw_elasticity.get("reference_source") or "none",
+        "total_priced_visits": int(raw_elasticity.get("total_priced_visits") or 0),
+        "optimal_tier_label": raw_elasticity.get("optimal_tier_label"),
+        "promo_vs_premium_multiplier": raw_elasticity.get("promo_vs_premium_multiplier"),
+        "tiers": list(raw_elasticity.get("tiers") or []),
+    }
+
+    row_count = (
+        len((buyer_report_block or {}).get("top_stores") or [])
+        + len(placement_summary["placements"])
+        + len(elasticity_summary["tiers"])
+    )
+    payload = _scrub_payload(
+        ctx.tenant_id,
+        {
+            "brand": ctx.tenant_name,
+            "start_date": start.isoformat(),
+            "end_date": end.isoformat(),
+            "basis": (
+                "Weekly Buyer Store Report (top stores, POS coverage, and open "
+                "rebook/restock/hold actions) paired with Shelf Placement Lift and "
+                "Price Elasticity tiers from Program Dashboard Insights. Spend and POS "
+                "rows are restricted to full brand workspace members."
+            ),
+            "untrusted_text_note": UNTRUSTED_NOTE,
+            "buyer_report_restricted": buyer_report_restricted,
+            **({"buyer_report_notice": buyer_report_notice} if buyer_report_notice else {}),
+            "buyer_report": buyer_report_block,
+            "open_recommendation_counts": open_counts,
+            "open_recommendations": open_items,
+            "shelf_placement_lift": placement_summary,
+            "price_elasticity": elasticity_summary,
+        },
+    )
+    return payload, row_count
+
+
+def _resolve_store_key_for_dossier(
+    tenant_id: int,
+    *,
+    store_key: str | None,
+    store_query: str | None,
+    states: list[str] | None,
+    chains: list[str] | None,
+    distributor_ids: list[int] | None,
+) -> tuple[str | None, list[dict]]:
+    """Resolve an optional ``store_key`` or ``store_query`` into a tenant store key."""
+    from recaps.store_places import store_headers_bulk, tenant_places, valid_key
+
+    clean_key = (store_key or "").strip() or None
+    clean_query = (store_query or "").strip() or None
+    if not clean_key and not clean_query:
+        return None, []
+
+    if clean_key and not distributor_ids:
+        # build_store_profile validates tenant ownership for s/e/r keys directly.
+        return clean_key, []
+
+    places = tenant_places(tenant_id)
+    all_keys = sorted(places.keys())
+
+    allowed_keys: set[str] | None = None
+    if distributor_ids:
+        from events.distributor_scope import event_distributor_q
+        from events.models import Event, Request
+
+        allowed_req_ids = set(
+            Request.objects.filter(
+                tenant_id=tenant_id,
+                deleted_at__isnull=True,
+                distributor_id__in=distributor_ids,
+            ).values_list("pk", flat=True)
+        )
+        allowed_ev_ids = set(
+            Event.objects.filter(tenant_id=tenant_id)
+            .filter(event_distributor_q(distributor_ids))
+            .values_list("pk", flat=True)
+        )
+        allowed_keys = {
+            sk for pk, sk in places.index.by_request.items() if pk in allowed_req_ids
+        } | {
+            sk for pk, sk in places.index.by_event.items() if pk in allowed_ev_ids
+        }
+        all_keys = [k for k in all_keys if k in allowed_keys]
+
+    if clean_key:
+        vk = valid_key(clean_key)
+        if vk and places.has(vk) and (allowed_keys is None or vk in allowed_keys):
+            return vk, []
+        if not clean_query:
+            return None, []
+
+    if not clean_query:
+        return None, []
+
+    headers = store_headers_bulk(tenant_id, places, all_keys) if all_keys else {}
+    q_low = clean_query.casefold()
+    q_tokens = [tok for tok in q_low.replace(",", " ").split() if len(tok) >= 2]
+    st_set = {s.upper() for s in (states or [])}
+    ch_low = [c.casefold() for c in (chains or [])]
+
+    scored: list[tuple[tuple, dict]] = []
+    for skey in all_keys:
+        hdr = headers.get(skey) or {}
+        name = (hdr.get("name") or "").strip()
+        address = (hdr.get("address") or "").strip()
+        city = (hdr.get("city") or "").strip()
+        st = (hdr.get("state") or "").strip().upper()
+        if st_set and st not in st_set:
+            continue
+        hay = f"{name} {address} {city} {st}".casefold()
+        if ch_low and not any(ch in hay for ch in ch_low):
+            continue
+        name_low = name.casefold()
+        score = 0
+        if name_low == q_low:
+            score = 4
+        elif name_low.startswith(q_low):
+            score = 3
+        elif q_low in hay:
+            score = 2
+        elif q_tokens and all(tok in hay for tok in q_tokens):
+            score = 2
+        elif q_tokens and sum(1 for tok in q_tokens if tok in hay) >= max(
+            1, len(q_tokens) - 1
+        ):
+            score = 1
+        if score <= 0:
+            continue
+        scored.append(
+            (
+                (score, len(name), name_low, skey),
+                {
+                    "store_key": skey,
+                    "name": name or "Retail Store",
+                    "address": address or None,
+                    "city": city or None,
+                    "state": st or None,
+                },
+            )
+        )
+
+    if not scored:
+        return None, []
+    scored.sort(key=lambda item: (-item[0][0], item[0][1], item[0][2], item[0][3]))
+    matches = [m for _, m in scored[:5]]
+    return matches[0]["store_key"], matches
+
+
+def get_store_dossier_and_coverage(
+    ctx: ToolContext, args: dict
+) -> tuple[dict, int]:
+    """Single-store dossier (when store_key/store_query given) + Account Map coverage summary."""
+    from events.admin_payloads import compute_account_map_coverage
+    from recaps.store_profile import build_store_profile
+
+    store_key_arg = _clean_text_arg(args.get("store_key"), "store_key")
+    store_query_arg = _clean_text_arg(args.get("store_query"), "store_query")
+    state_arg = _clean_state_arg(args.get("state"))
+    states = _effective_states(ctx, arg_state=state_arg, arg_states=args.get("states"))
+    chains = _effective_chains(ctx, arg_chains=args.get("chains"))
+    dist_ids = _effective_distributor_ids(ctx)
+
+    cov = compute_account_map_coverage(ctx.tenant_id)
+    roster_total = int(getattr(cov, "roster_total", 0) or 0)
+    sampled = int(getattr(cov, "sampled", 0) or 0)
+    repeat = int(getattr(cov, "repeat", 0) or 0)
+    never_visited = int(getattr(cov, "never_visited", 0) or 0)
+    planned = int(getattr(cov, "planned", 0) or 0)
+    visited_total = sampled + repeat
+    coverage_summary = {
+        "roster_total": roster_total,
+        "visited_total": visited_total,
+        "sampled_once": sampled,
+        "repeat_visited": repeat,
+        "never_visited": never_visited,
+        "planned_upcoming": planned,
+        "coverage_pct": _pct(visited_total, roster_total),
+        "repeat_share_pct": _pct(repeat, visited_total),
+    }
+
+    dossier: dict | None = None
+    matching_stores: list[dict] = []
+    if (store_key_arg or store_query_arg) and not _is_impossible_scope(states, chains):
+        resolved_key, matching_stores = _resolve_store_key_for_dossier(
+            ctx.tenant_id,
+            store_key=store_key_arg,
+            store_query=store_query_arg,
+            states=states,
+            chains=chains,
+            distributor_ids=dist_ids,
+        )
+        if resolved_key:
+            # Always staff=False so zero BA PII, staff flags, or in-review recaps leak.
+            profile = build_store_profile(ctx.tenant_id, resolved_key, staff=False)
+            if profile is not None:
+                can_view_consolidated, _acc, _msg = _can_view_consolidated_brand_data(ctx)
+                totals = profile.totals
+                bench = profile.benchmark
+                audit = profile.shelf_audit
+                fsig = profile.field_signals
+                dossier = {
+                    "store_key": profile.store_key,
+                    "name": profile.name,
+                    "address": profile.address or None,
+                    "city": profile.city or None,
+                    "state": profile.state or None,
+                    "summary": profile.summary or None,
+                    "totals": {
+                        "visits": int(totals.visits or 0),
+                        "upcoming": int(totals.upcoming or 0),
+                        "approved_recaps": int(totals.approved_recaps or 0),
+                        "consumers": int(totals.consumers or 0),
+                        "units_sold": int(totals.units_sold or 0),
+                        "conversion_pct": totals.conversion,
+                        "average_consumers": totals.average_consumers,
+                        "average_units_sold": totals.average_units_sold,
+                        "first_visit": totals.first_visit,
+                        "last_visit": totals.last_visit,
+                    },
+                    "benchmark": (
+                        {
+                            "brand_avg_conversion": bench.brand_avg_conversion,
+                            "chain_name": bench.chain_name or None,
+                            "chain_avg_conversion": bench.chain_avg_conversion,
+                            "conversion_vs_brand_pp": bench.conversion_vs_brand_pp,
+                            "conversion_vs_chain_pp": bench.conversion_vs_chain_pp,
+                        }
+                        if bench is not None
+                        else None
+                    ),
+                    "shelf_audit": (
+                        {
+                            "audited_visits": int(audit.audited_visits or 0),
+                            "osa_rate_pct": audit.osa_rate_pct,
+                            "price_tag_rate_pct": audit.price_tag_rate_pct,
+                            "oos_gap_visits": int(audit.oos_gap_visits or 0),
+                            "avg_facings": audit.avg_facings,
+                            "latest_price": audit.latest_price,
+                            "target_msrp": audit.target_msrp,
+                            "price_drift_pct": audit.price_drift_pct,
+                        }
+                        if audit is not None
+                        else None
+                    ),
+                    "field_signals": (
+                        {
+                            "manager_contact": fsig.manager_contact or None,
+                            "manager_note": fsig.manager_note or None,
+                            "reorder_detail": fsig.reorder_detail or None,
+                            "competitor_brand": fsig.competitor_brand or None,
+                            "competitor_detail": fsig.competitor_detail or None,
+                            "stockout_detail": fsig.stockout_detail or None,
+                        }
+                        if fsig is not None and fsig.has_signals
+                        else None
+                    ),
+                    "products": [
+                        {
+                            "label": p.label,
+                            "samples": int(p.samples or 0),
+                            "sold": p.sold,
+                        }
+                        for p in (profile.products or [])[:10]
+                    ],
+                    "recent_visits": [
+                        {
+                            "date": v.date,
+                            "title": v.title,
+                            "activation_type": v.activation_type,
+                            "status": v.status,
+                            "consumers": v.consumers,
+                            "units_sold": v.units_sold,
+                            "conversion_pct": v.conversion,
+                        }
+                        for v in (profile.visits or [])[:10]
+                    ],
+                    "recent_comments": [
+                        {
+                            "kind": c.kind,
+                            "comment_untrusted": c.text,
+                        }
+                        for c in (profile.comments or [])[:8]
+                    ],
+                    "logistics_notes": profile.logistics_notes or None,
+                }
+                if can_view_consolidated and profile.pos_halo and profile.pos_halo.available:
+                    dossier["pos_halo"] = {
+                        "baseline_avg_units": profile.pos_halo.baseline_avg_units,
+                        "demo_week_lift_pct": profile.pos_halo.demo_week_lift_pct,
+                        "post_demo_halo_pct": profile.pos_halo.post_demo_halo_pct,
+                        "note": profile.pos_halo.note or None,
+                    }
+                if can_view_consolidated and profile.rebates and profile.rebates.submitted > 0:
+                    dossier["rebates"] = {
+                        "submitted": int(profile.rebates.submitted),
+                        "validated": int(profile.rebates.validated),
+                        "paid": int(profile.rebates.paid),
+                        "redemption_rate_pct": profile.rebates.redemption_rate_pct,
+                    }
+
+    payload = _scrub_payload(
+        ctx.tenant_id,
+        {
+            "brand": ctx.tenant_name,
+            "basis": (
+                "Account Map roster coverage (never_visited vs sampled_once vs "
+                "repeat_visited vs planned_upcoming) plus an optional single-store "
+                "dossier from approved recaps, shelf audits, field signals, and benchmarks. "
+                "No ambassador personal data is included."
+            ),
+            "untrusted_text_note": UNTRUSTED_NOTE,
+            "coverage": coverage_summary,
+            "store_query": store_query_arg,
+            "store_key_requested": store_key_arg,
+            "matching_stores": matching_stores,
+            "store_dossier": dossier,
+        },
+    )
+    return payload, 1 + (1 if dossier is not None else 0)
+
+
 TOOLS: dict[str, Tool] = {
     t.name: t
     for t in [
@@ -3374,7 +4534,9 @@ TOOLS: dict[str, Tool] = {
             "SKU scorecard",
             "Per-SKU performance for the connected brand over a date range (default "
             "last 90 days): demos run, samples handed out, units sold, units per demo, "
-            "conversion %, first-time shopper %, and top performing retailers per SKU.",
+            "conversion %, conversion_sampled_base, period-over-period conversion_delta_pp "
+            "and units_delta_pct, first-time shopper %, cached shopper feedback themes, "
+            "and top performing retailers per SKU.",
             {
                 "type": "object",
                 "properties": {
@@ -3647,6 +4809,152 @@ TOOLS: dict[str, Tool] = {
                 "additionalProperties": False,
             },
             get_period_change_drivers,
+        ),
+        Tool(
+            "get_store_signals",
+            "Store signals",
+            "Field store signals from approved recaps for Account Map: out-of-stock "
+            "risks, reorder opportunities, competitor promos, and store manager notes. "
+            "Filterable by signal_type (all, stockout, reorder, competitor, manager), "
+            "state, chain, lookback_days (default 90), and limit (1-30, default 15). "
+            "Ambassador PII and email addresses are scrubbed.",
+            {
+                "type": "object",
+                "properties": {
+                    "signal_type": {
+                        "type": "string",
+                        "enum": list(STORE_SIGNAL_TYPES),
+                        "description": (
+                            "Filter by signal category: all (default), stockout, "
+                            "reorder, competitor, or manager."
+                        ),
+                    },
+                    "state": {
+                        "type": "string",
+                        "description": "Optional two-letter state code (e.g. CA, TX).",
+                    },
+                    "chain": {
+                        "type": "string",
+                        "description": "Optional retailer banner name filter.",
+                    },
+                    "lookback_days": {
+                        "type": "integer",
+                        "minimum": 7,
+                        "maximum": 365,
+                        "description": "Days back to scan for store signals (7-365, default 90).",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 30,
+                        "description": "Maximum stores to return (1-30, default 15).",
+                    },
+                },
+                "additionalProperties": False,
+            },
+            get_store_signals,
+        ),
+        Tool(
+            "get_budget_pacing_and_roi_leaderboard",
+            "Budget pacing & ROI leaderboard",
+            "Monthly demo budget pacing (target, spent, committed, projected, pace "
+            "status, cost per NTB trier) and spend-efficiency ROI leaderboard grouped "
+            "by retailer (default), market, or sku. Honors distributor and outside "
+            "field-agency cost isolation (returns a clear cost-restricted notice with "
+            "no spend figures when restricted).",
+            {
+                "type": "object",
+                "properties": {
+                    "group_by": {
+                        "type": "string",
+                        "enum": list(ROI_LEADERBOARD_GROUPS),
+                        "description": "Leaderboard dimension: retailer (default), market, or sku.",
+                    },
+                    "days": {
+                        "type": "integer",
+                        "minimum": 7,
+                        "maximum": 365,
+                        "description": "Lookback window in days (7-365, default 30).",
+                    },
+                    "month": {
+                        "type": "string",
+                        "description": "Optional YYYY-MM month to inspect (defaults to current month).",
+                    },
+                    "sort_by": {
+                        "type": "string",
+                        "enum": list(ROI_LEADERBOARD_SORTS),
+                        "description": "Ranking metric: units_per_dollar (default) or revenue_per_dollar.",
+                    },
+                    "state": {
+                        "type": "string",
+                        "description": "Optional two-letter state code (e.g. CA, TX).",
+                    },
+                    "chain": {
+                        "type": "string",
+                        "description": "Optional retailer banner name filter.",
+                    },
+                },
+                "additionalProperties": False,
+            },
+            get_budget_pacing_and_roi_leaderboard,
+        ),
+        Tool(
+            "get_buyer_report_and_merchandising_lift",
+            "Buyer report & merchandising lift",
+            "Weekly Buyer Store Report (top stores, POS coverage, and open "
+            "rebook/restock/hold recommendation counts and items) combined with "
+            "Shelf Placement Lift (cooler/endcap/eye-level vs aisle and promo-tag "
+            "lift) and Price Elasticity tiers (promo vs MSRP vs premium). Honors "
+            "distributor and outside field-agency cost isolation.",
+            {
+                "type": "object",
+                "properties": {
+                    **_DATE_PROPS,
+                    "state": {
+                        "type": "string",
+                        "description": "Optional two-letter state code (e.g. CA, TX).",
+                    },
+                    "chain": {
+                        "type": "string",
+                        "description": "Optional retailer banner name filter.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 25,
+                        "description": "Max top buyer-report stores to return (1-25, default 15).",
+                    },
+                },
+                "additionalProperties": False,
+            },
+            get_buyer_report_and_merchandising_lift,
+        ),
+        Tool(
+            "get_store_dossier_and_coverage",
+            "Store dossier & Account Map coverage",
+            "Account Map whitespace and coverage summary (roster_total, sampled_once, "
+            "repeat_visited, never_visited, planned_upcoming) plus an optional full "
+            "single-store dossier (totals, benchmarks, shelf audits, field signals, "
+            "products, recent visits, comments) when store_key or store_query is given.",
+            {
+                "type": "object",
+                "properties": {
+                    "store_key": {
+                        "type": "string",
+                        "description": "Optional Account Map store_key (e.g. s123 or e456).",
+                    },
+                    "store_query": {
+                        "type": "string",
+                        "description": "Optional store name, address, or city search text (e.g. 'Whole Foods Lamar').",
+                    },
+                    "state": {
+                        "type": "string",
+                        "description": "Optional two-letter state code to narrow store_query matches.",
+                    },
+                },
+                "additionalProperties": False,
+            },
+            get_store_dossier_and_coverage,
         ),
     ]
 }

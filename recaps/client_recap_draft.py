@@ -488,7 +488,13 @@ def compose_deck_text(facts: dict, names: list[str] | None = None, *, generate=N
         + ("\n".join(f"- {c}" for c in facts.get("comments") or []) or "- none recorded")
     )
     try:
-        raw = generate(_SYSTEM, user, schema=_TEXT_SCHEMA, max_tokens=1200)
+        raw = generate(
+            _SYSTEM,
+            user,
+            schema=_TEXT_SCHEMA,
+            max_tokens=1200,
+            service_tier="flex",
+        )
     except AiUnavailable:
         raw = None
     except Exception:  # noqa: BLE001

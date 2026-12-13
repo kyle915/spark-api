@@ -249,6 +249,7 @@ def suggest_pos_aliases_with_ai(
             max_tokens=1600,
             small=True,
             timeout=20.0,
+            prompt_cache_key=f"spark:pos_alias:t{access.tenant.id}",
         )
         if isinstance(parsed, dict) and isinstance(parsed.get("suggestions"), list):
             source = "ai"

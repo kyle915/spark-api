@@ -66,8 +66,10 @@ def _model_default_prices(model: str = "") -> tuple[float, float, float]:
     if m.startswith("gpt-6.3"):
         return (8.00, 0.40, 40.00)
     if m.startswith("gpt-6.2"):
-        return (2.00, 0.20, 12.00)
-    if m.startswith("gpt-6.1") or m.startswith("gpt-5"):
+        return (2.00, 0.20, 8.00)
+    if m.startswith("gpt-6.1"):
+        return (1.00, 0.10, 4.00)
+    if m.startswith("gpt-5"):
         return (1.25, 0.125, 10.00)
     if m.startswith("claude-sonnet-5"):
         return (2.00, 0.10, 10.00)

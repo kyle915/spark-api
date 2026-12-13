@@ -1004,9 +1004,10 @@ def generate_json(
                     continue
             return None
         return _with_model_fallback(_ask, small=small, reasoning=reasoning)
-    except Exception:
+    except Exception as exc:
         if (
-            models is None
+            not anthropic_text.is_spend_cap_error(exc)
+            and models is None
             and anthropic_text.cross_provider_failover_enabled()
             and anthropic_text.anthropic_configured()
         ):

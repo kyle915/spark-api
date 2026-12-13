@@ -132,6 +132,7 @@ class TestRecapReviewTriage(AmbassadorsGraphQLTestCase):
         result = recap_review_triage(recap.id, is_custom=True)
         assert result["label"] == LABEL_CLEAN
         assert result["reasons"] == []
+        assert result["merchandising_signals"] == []
 
     def test_absurd_engagements_needs_eyes(self):
         # 5000 over 2h → 2500/hr, past the 300/hr review-check line.
@@ -165,7 +166,7 @@ class TestRecapReviewTriage(AmbassadorsGraphQLTestCase):
         assert result["label"] == LABEL_NEEDS_EYES
         assert any(r["code"] == "photo_low_quality" for r in result["reasons"])
 
-    def test_shelf_oos_gap_needs_eyes(self):
+    def test_shelf_oos_gap_and_missing_price_tag_are_non_blocking_merchandising_signals(self):
         recap = self._recap(total_engagements=40)
         sampling = self._file(recap, "recap_files/shelf.jpg", self.sampling_cat)
         self._file(recap, "recap_files/spend.jpg", self.spend_cat)
@@ -174,13 +175,31 @@ class TestRecapReviewTriage(AmbassadorsGraphQLTestCase):
             status=recap_models.ShelfReading.STATUS_READ,
             product_on_shelf=recap_models.ShelfReading.YES,
             out_of_stock_gap=recap_models.ShelfReading.YES,
+            price_tag_visible=recap_models.ShelfReading.NO,
+        )
+        result = recap_review_triage(recap.id, is_custom=True)
+        assert result["label"] == LABEL_CLEAN
+        assert result["reasons"] == []
+        merch_codes = {s["code"] for s in result["merchandising_signals"]}
+        assert merch_codes == {"shelf_oos_gap", "shelf_missing_price_tag"}
+
+    def test_shelf_product_missing_remains_blocking_needs_eyes(self):
+        recap = self._recap(total_engagements=40)
+        sampling = self._file(recap, "recap_files/shelf.jpg", self.sampling_cat)
+        self._file(recap, "recap_files/spend.jpg", self.spend_cat)
+        recap_models.ShelfReading.objects.create(
+            custom_recap_file=sampling,
+            status=recap_models.ShelfReading.STATUS_READ,
+            product_on_shelf=recap_models.ShelfReading.NO,
+            out_of_stock_gap=recap_models.ShelfReading.YES,
             price_tag_visible=recap_models.ShelfReading.YES,
         )
         result = recap_review_triage(recap.id, is_custom=True)
         assert result["label"] == LABEL_NEEDS_EYES
-        assert any(r["code"] == "shelf_oos_gap" for r in result["reasons"])
+        assert {r["code"] for r in result["reasons"]} == {"shelf_product_missing"}
+        assert {s["code"] for s in result["merchandising_signals"]} == {"shelf_oos_gap"}
 
-    def test_shelf_staff_correction_clears_oos_needs_eyes(self):
+    def test_shelf_staff_correction_clears_merchandising_signals_and_missing_product(self):
         """Staff ShelfReadingCorrection wins over the raw model reading."""
         recap = self._recap(total_engagements=40)
         sampling = self._file(recap, "recap_files/shelf.jpg", self.sampling_cat)
@@ -188,11 +207,11 @@ class TestRecapReviewTriage(AmbassadorsGraphQLTestCase):
         recap_models.ShelfReading.objects.create(
             custom_recap_file=sampling,
             status=recap_models.ShelfReading.STATUS_READ,
-            product_on_shelf=recap_models.ShelfReading.YES,
+            product_on_shelf=recap_models.ShelfReading.NO,
             out_of_stock_gap=recap_models.ShelfReading.YES,
-            price_tag_visible=recap_models.ShelfReading.YES,
+            price_tag_visible=recap_models.ShelfReading.NO,
         )
-        # Model said OOS gap; staff corrected to no gap.
+        # Model said product missing + OOS gap + missing tag; staff corrected all three.
         recap_models.ShelfReadingCorrection.objects.create(
             custom_recap_file=sampling,
             product_on_shelf=recap_models.ShelfReading.YES,
@@ -201,8 +220,8 @@ class TestRecapReviewTriage(AmbassadorsGraphQLTestCase):
             corrected_by=self.admin,
         )
         result = recap_review_triage(recap.id, is_custom=True)
-        codes = {r["code"] for r in result["reasons"]}
-        assert "shelf_oos_gap" not in codes
+        assert result["reasons"] == []
+        assert result["merchandising_signals"] == []
         assert result["label"] == LABEL_CLEAN
 
     def test_batch_helper_and_invalid_id(self):
@@ -211,9 +230,11 @@ class TestRecapReviewTriage(AmbassadorsGraphQLTestCase):
         self._file(clean, "recap_files/b.jpg", self.spend_cat)
         batched = recap_review_triage_for_ids([clean.id], is_custom=True)
         assert batched[clean.id]["label"] == LABEL_CLEAN
+        assert batched[clean.id]["merchandising_signals"] == []
         assert recap_review_triage("not-an-int") == {
             "label": LABEL_CLEAN,
             "reasons": [],
+            "merchandising_signals": [],
         }
 
     @pytest.mark.asyncio

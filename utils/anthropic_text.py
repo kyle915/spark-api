@@ -43,6 +43,8 @@ DEFAULT_ANTHROPIC_SMALL_MODEL = "claude-haiku-5-5"
 _ANTHROPIC_LEGACY_SONNET = "claude-sonnet-4-6"
 _ANTHROPIC_LEGACY_HAIKU = "claude-haiku-4-5"
 _CACHE_MIN_SYSTEM_CHARS = 800
+_CACHE_MIN_USER_CHARS = 1200
+_USER_CACHE_SEPARATORS = ("\n\nQuestion:", "\n\nWrite ")
 _SYNTHETIC_ANSWER_TOOL = "submit_chat_answer"
 
 _T = TypeVar("_T")
@@ -258,6 +260,34 @@ def _system_param(system: str, *, allow_cache: bool = True) -> str | list[dict] 
     return clean
 
 
+def _user_content_blocks(
+    user: str, *, default: str = ""
+) -> str | list[dict[str, Any]]:
+    """Split a large static-facts user prompt into an ephemeral-cached prefix + tail."""
+    text = user or default
+    if len(text) < _CACHE_MIN_USER_CHARS:
+        return text
+    split_at = -1
+    for sep in _USER_CACHE_SEPARATORS:
+        idx = text.rfind(sep)
+        if idx > split_at:
+            split_at = idx
+    if split_at <= 0:
+        return text
+    prefix = text[:split_at]
+    suffix = text[split_at:]
+    if not prefix.strip() or not suffix.strip():
+        return text
+    return [
+        {
+            "type": "text",
+            "text": prefix,
+            "cache_control": {"type": "ephemeral"},
+        },
+        {"type": "text", "text": suffix},
+    ]
+
+
 def _sanitize_schema_for_anthropic(schema: Any) -> Any:
     """Clean an OpenAI strict JSON schema for Anthropic ``input_schema``."""
     if isinstance(schema, list):
@@ -411,6 +441,21 @@ def _strip_cache_control(payload: dict) -> dict:
             else t
             for t in tools_val
         ]
+    msgs_val = cleaned.get("messages")
+    if isinstance(msgs_val, list):
+        cleaned_msgs = []
+        for msg in msgs_val:
+            if isinstance(msg, dict) and isinstance(msg.get("content"), list):
+                cleaned_blocks = [
+                    {k: v for k, v in b.items() if k != "cache_control"}
+                    if isinstance(b, dict)
+                    else b
+                    for b in msg["content"]
+                ]
+                cleaned_msgs.append({**msg, "content": cleaned_blocks})
+            else:
+                cleaned_msgs.append(msg)
+        cleaned["messages"] = cleaned_msgs
     return cleaned
 
 
@@ -490,7 +535,9 @@ def anthropic_generate_summary(
         payload: dict[str, Any] = {
             "model": model_name,
             "max_tokens": cap,
-            "messages": [{"role": "user", "content": user or "Summarize."}],
+            "messages": [
+                {"role": "user", "content": _user_content_blocks(user, default="Summarize.")}
+            ],
         }
         sys_block = _system_param(system, allow_cache=True)
         if sys_block is not None:
@@ -539,7 +586,14 @@ def anthropic_generate_json(
         payload: dict[str, Any] = {
             "model": model_name,
             "max_tokens": cap,
-            "messages": [{"role": "user", "content": user or "Return the JSON object."}],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": _user_content_blocks(
+                        user, default="Return the JSON object."
+                    ),
+                }
+            ],
             "tools": [
                 {
                     "name": clean_name,

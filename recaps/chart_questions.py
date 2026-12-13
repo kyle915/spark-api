@@ -286,6 +286,7 @@ def answer_chart_question(
             max_tokens=600,
             small=True,
             timeout=explain_text.MODEL_TIMEOUT_SECONDS,
+            prompt_cache_key=f"spark:chart_q:t{tenant_id}:{chart}",
         )
     except AiUnavailable:
         parsed = None

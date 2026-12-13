@@ -415,7 +415,7 @@ def brief_is_grounded(text: str, facts: dict) -> bool:
 
 
 def _ask_model(system: str, user: str):
-    return generate_json(system, user, schema=BRIEF_SCHEMA)
+    return generate_json(system, user, schema=BRIEF_SCHEMA, service_tier="flex")
 
 
 def _from_model(raw, facts: dict) -> dict | None:

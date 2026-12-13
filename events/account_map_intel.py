@@ -1611,6 +1611,7 @@ def clean_account_list_upload_sync(rows: list) -> CleanAccountListResultType:
                     schema_name="cleaned_banners",
                     max_tokens=1200,
                     small=True,
+                    service_tier="flex",
                     timeout=14.0,
                 )
             ai_items = (parsed or {}).get("items") or [] if isinstance(parsed, dict) else []

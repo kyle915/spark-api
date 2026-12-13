@@ -131,7 +131,7 @@ def test_account_map_caching_and_offthread_resolvers():
 
 
 def test_grounded_ai_brief_retries_unsupported_numbers_and_falls_back(monkeypatch):
-    """_generate_grounded_brief retries once on unsupported numbers and falls back deterministically."""
+    """_generate_grounded_brief uses strict generate_json, retries once on unsupported numbers, and falls back."""
     facts = "Events run: 12\nConsumers sampled: 480\nUnits sold: 144\nConversion rate: 30.0%"
     calls: list[str] = []
 
@@ -139,11 +139,23 @@ def test_grounded_ai_brief_retries_unsupported_numbers_and_falls_back(monkeypatc
     def _fake_generate(system, user, **kwargs):
         calls.append(user)
         assert kwargs.get("reasoning") is True
+        assert kwargs.get("schema") == ai_report_briefs._REPORT_BRIEF_SCHEMA
+        assert kwargs.get("schema_name") == "report_ai_brief"
+        assert kwargs.get("max_tokens") == 900
+        assert kwargs.get("prompt_cache_key") == "test:key"
         if len(calls) == 1:
-            return '{"headline": "Strong period", "summary": "Reached 999 shoppers.", "bullets": ["Keep scaling"]}'
-        return '{"headline": "Strong 12-event run", "summary": "Sampled 480 consumers and drove 144 units sold at 30.0% conversion.", "bullets": ["Rebook top doors across the 12 events."]}'
+            return {
+                "headline": "Strong period",
+                "summary": "Reached 999 shoppers.",
+                "bullets": ["Keep scaling"],
+            }
+        return {
+            "headline": "Strong 12-event run",
+            "summary": "Sampled 480 consumers and drove 144 units sold at 30.0% conversion.",
+            "bullets": ["Rebook top doors across the 12 events."],
+        }
 
-    monkeypatch.setattr(ai_report_briefs, "generate_summary", _fake_generate)
+    monkeypatch.setattr(ai_report_briefs, "generate_json", _fake_generate)
 
     out = ai_report_briefs._generate_grounded_brief(
         "sys",
@@ -167,7 +179,7 @@ def test_grounded_ai_brief_retries_unsupported_numbers_and_falls_back(monkeypatc
     def _raise_unavailable(*args, **kwargs):
         raise ai_report_briefs.AiUnavailable("AI offline")
 
-    monkeypatch.setattr(ai_report_briefs, "generate_summary", _raise_unavailable)
+    monkeypatch.setattr(ai_report_briefs, "generate_json", _raise_unavailable)
     out2 = ai_report_briefs._generate_grounded_brief(
         "sys",
         facts,
@@ -182,3 +194,141 @@ def test_grounded_ai_brief_retries_unsupported_numbers_and_falls_back(monkeypatc
     )
     assert out2["ok"] is True
     assert out2["headline"] == "Grounded fallback"
+
+
+def test_generate_retailer_pitch_note_grounded_and_schema(monkeypatch):
+    """generate_retailer_pitch_note grounds QBR KPIs + shelf + POS halo and exposes GraphQL fields."""
+    from brand_chat import conf as brand_chat_conf
+    from config.schema_client import schema_clients
+    from recaps import cohort_analytics, report_types, shelf_voice_hub, voice_intelligence
+    from utils import anthropic_text
+
+    # 1. Brand chat rate card parity with utils/ai_telemetry.py
+    assert brand_chat_conf._model_default_prices("gpt-6.2-sol") == (2.00, 0.20, 8.00)
+    assert brand_chat_conf._model_default_prices("gpt-6.1-terra") == (1.00, 0.10, 4.00)
+    assert brand_chat_conf._model_default_prices("gpt-5") == (1.25, 0.125, 10.00)
+
+    # 2. Anthropic ephemeral facts-block caching & cache_control stripping
+    long_facts = "FACTS:\n" + ("Store A: 120 samples, 36 units sold.\n" * 40)
+    q_prompt = long_facts + "\n\nQuestion: Which store led?"
+    blocks = anthropic_text._user_content_blocks(q_prompt)
+    assert isinstance(blocks, list) and len(blocks) == 2
+    assert blocks[0]["cache_control"] == {"type": "ephemeral"}
+    assert blocks[0]["text"] == long_facts
+    assert blocks[1]["text"] == "\n\nQuestion: Which store led?"
+
+    w_prompt = long_facts + "\n\nWrite the JSON brief now."
+    w_blocks = anthropic_text._user_content_blocks(w_prompt)
+    assert isinstance(w_blocks, list) and w_blocks[0]["cache_control"] == {"type": "ephemeral"}
+    assert anthropic_text._user_content_blocks("short prompt") == "short prompt"
+
+    stripped = anthropic_text._strip_cache_control(
+        {"messages": [{"role": "user", "content": blocks}]}
+    )
+    assert "cache_control" not in stripped["messages"][0]["content"][0]
+
+    # 3. RecapReviewTriageForRecap wires Track B2 merchandising_signals cleanly
+    label, reasons, why, why_source, signals = report_types._build_recap_triage(
+        {
+            "label": "clean",
+            "reasons": [],
+            "merchandising_signals": [
+                {
+                    "code": "shelf_oos_gap",
+                    "label": "Shelf photo shows an out-of-stock gap",
+                    "source": "shelf_reading",
+                }
+            ],
+        }
+    )
+    assert label == "clean"
+    assert reasons == []
+    assert why is None and why_source == ""
+    assert len(signals) == 1
+    assert signals[0].code == "shelf_oos_gap"
+
+    # 4. GraphQL schema exports retailerPitchAiNote + merchandisingSignals
+    sdl = schema_clients.as_str()
+    assert "retailerPitchAiNote(" in sdl
+    assert "merchandisingSignals: [RecapTriageReason!]!" in sdl
+
+    # 5. End-to-end grounded pitch note (monkeypatched data + generate_json)
+    monkeypatch.setattr(
+        cohort_analytics,
+        "build_cohort_matrix",
+        lambda tid, s, e, **kw: {
+            "target_msrp": 4.99,
+            "total_visits": 10,
+            "total_consumers": 500,
+            "total_units_sold": 150,
+            "overall_conversion_pct": 30.0,
+            "rows": [
+                {
+                    "cohort_key": "total wine",
+                    "label": "Total Wine",
+                    "visits": 10,
+                    "unique_stores": 6,
+                    "consumers": 500,
+                    "units_sold": 150,
+                    "conversion_pct": 30.0,
+                    "avg_units_per_demo": 15.0,
+                    "avg_consumers_per_demo": 50.0,
+                    "pos_lift_pct": 24.5,
+                }
+            ],
+        },
+    )
+    monkeypatch.setattr(
+        shelf_voice_hub,
+        "build_shelf_voice_hub",
+        lambda tid, s, e, **kw: {
+            "audited_visits": 8,
+            "osa_rate_pct": 87.5,
+            "price_tag_rate_pct": 100.0,
+            "median_price": "4.99",
+        },
+    )
+    monkeypatch.setattr(
+        voice_intelligence,
+        "build_voice_intelligence",
+        lambda tid, **kw: {
+            "purchase_intent": {"likely_pct": 78},
+            "top_themes": [{"label": "Refreshing citrus taste", "mentions": 14}],
+        },
+    )
+    monkeypatch.setattr(
+        ai_report_briefs,
+        "cached_tenant_report",
+        lambda name, tid, params, compute, **kw: compute(),
+    )
+
+    seen_keys: list[str] = []
+
+    def _fake_pitch_json(system, user, **kwargs):
+        seen_keys.append(str(kwargs.get("prompt_cache_key") or ""))
+        assert kwargs.get("reasoning") is True
+        assert kwargs.get("schema") == ai_report_briefs._REPORT_BRIEF_SCHEMA
+        assert "Total Wine" in user
+        assert "87.5%" in user
+        return {
+            "headline": "Total Wine delivers 30.0% sampling conversion",
+            "summary": "Across 10 demos at 6 stores, 500 consumers sampled and bought 150 units with 87.5% OSA.",
+            "bullets": [
+                "Maintain 87.5% on-shelf availability across Total Wine doors.",
+                "Leverage 78% purchase intent and +24.5% POS lift for next-wave expansion.",
+                "Highlight Refreshing citrus taste (14 mentions) on QBR slides.",
+            ],
+        }
+
+    monkeypatch.setattr(ai_report_briefs, "generate_json", _fake_pitch_json)
+    pitch = ai_report_briefs.generate_retailer_pitch_note(
+        42,
+        retailer_banner="Total Wine",
+        start_date=date(2026, 9, 15),
+        end_date=date(2026, 12, 13),
+        deck_type="qbr",
+    )
+    assert pitch["ok"] is True
+    assert seen_keys == ["spark:pitch_note:t42"]
+    assert "30.0%" in pitch["headline"]
+    assert len(pitch["bullets"]) == 3

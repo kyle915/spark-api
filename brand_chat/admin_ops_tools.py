@@ -15,6 +15,8 @@ Covers:
    pending/expiring/expired compliance credential counts and top items.
 5. ``ops_ba_schedule_conflicts`` — upcoming cross-brand BA double-bookings,
    <30m tight turnarounds, and >=40h weekly overtime warnings across active brands.
+6. ``ops_clean_recap_triage_queue`` — cross-brand pending recap review queue split
+   into Clean (ready for bulk approval) vs Needs Eyes with oldest queue age in hours.
 """
 
 from __future__ import annotations
@@ -718,4 +720,101 @@ def ops_ba_schedule_conflicts(
             "overtime_warnings": overtime_warnings[:25],
         },
         total_issues,
+    )
+
+
+def ops_clean_recap_triage_queue(
+    ctx: mcp.ToolContext, args: dict
+) -> tuple[dict, int]:
+    """Cross-brand (or active-brand) pending recap triage queue: Clean vs Needs Eyes."""
+    from recaps.ops_clean_queue import (
+        build_ops_clean_recap_queue,
+        pending_custom_tenant_rollup_qs,
+        pending_legacy_tenant_rollup_qs,
+    )
+
+    now = timezone.now()
+    tenant_only = bool(args.get("current_brand_only"))
+    groups = list(build_ops_clean_recap_queue(now=now) or [])
+    if tenant_only:
+        groups = [g for g in groups if str(g.tenant_id) == str(ctx.tenant_id)]
+
+    matched_tids = {str(g.tenant_id) for g in groups}
+    oldest_dt_overall: datetime | None = None
+    brand_oldest_dt: dict[str, datetime] = {}
+    if matched_tids:
+        try:
+            for qs, id_key in (
+                (pending_custom_tenant_rollup_qs(), "tenant_id"),
+                (pending_legacy_tenant_rollup_qs(), "event__tenant_id"),
+            ):
+                for row in qs:
+                    tid_str = str(row.get(id_key) or "")
+                    if tid_str not in matched_tids:
+                        continue
+                    odt = row.get("oldest")
+                    if odt is None:
+                        continue
+                    prev_brand = brand_oldest_dt.get(tid_str)
+                    if prev_brand is None or odt < prev_brand:
+                        brand_oldest_dt[tid_str] = odt
+                    if oldest_dt_overall is None or odt < oldest_dt_overall:
+                        oldest_dt_overall = odt
+        except RuntimeError as exc:
+            if "Database access not allowed" not in str(exc):
+                raise
+        except Exception:  # noqa: BLE001
+            pass
+
+    clean_count = sum(int(g.clean_count or 0) for g in groups)
+    needs_eyes_count = sum(int(g.needs_eyes_count or 0) for g in groups)
+    total_pending = sum(int(g.total_pending_count or 0) for g in groups)
+
+    if oldest_dt_overall is not None:
+        oldest_age_hours = round(
+            max(0.0, (now - oldest_dt_overall).total_seconds() / 3600.0), 1
+        )
+    elif groups:
+        max_days = max(int(g.oldest_pending_days or 0) for g in groups)
+        oldest_age_hours = round(float(max_days) * 24.0, 1)
+    else:
+        oldest_age_hours = 0.0
+
+    by_brand: list[dict] = []
+    for g in groups[:25]:
+        tid_str = str(g.tenant_id)
+        b_odt = brand_oldest_dt.get(tid_str)
+        b_age_hours = (
+            round(max(0.0, (now - b_odt).total_seconds() / 3600.0), 1)
+            if b_odt is not None
+            else round(float(g.oldest_pending_days or 0) * 24.0, 1)
+        )
+        by_brand.append(
+            {
+                "tenant_id": tid_str,
+                "brand": g.tenant_name,
+                "clean_count": int(g.clean_count or 0),
+                "needs_eyes_count": int(g.needs_eyes_count or 0),
+                "total_pending": int(g.total_pending_count or 0),
+                "oldest_pending_days": int(g.oldest_pending_days or 0),
+                "oldest_age_hours": b_age_hours,
+                "sample_recap_uuids": list(g.sample_recap_uuids or [])[:5],
+            }
+        )
+
+    return (
+        {
+            "scope": "current_brand" if tenant_only else "all_brands",
+            "brand": ctx.tenant_name if tenant_only else "All active brands",
+            "clean_count": clean_count,
+            "needs_eyes_count": needs_eyes_count,
+            "total_pending": total_pending,
+            "oldest_age_hours": oldest_age_hours,
+            "brands_with_pending": len(groups),
+            "brands_ready_for_bulk_approve": sum(
+                1 for g in groups if int(g.clean_count or 0) > 0
+            ),
+            "by_brand": by_brand,
+        },
+        total_pending,
     )

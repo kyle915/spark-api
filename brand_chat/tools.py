@@ -590,6 +590,10 @@ _TOOL_DEEP_LINKS: dict[str, str] = {
     "get_consumer_mention_trends": "/client-dashboard#performance",
     "search_consumer_comments": "/client-dashboard#performance",
     "propose_demo_wave": "/account-map",
+    "get_store_signals": "/account-map",
+    "get_budget_pacing_and_roi_leaderboard": "/roi-pacing",
+    "get_buyer_report_and_merchandising_lift": "/buyer-report",
+    "get_store_dossier_and_coverage": "/account-map",
 }
 
 CHAT_TOOLS: dict[str, ChatTool] = {
@@ -744,6 +748,30 @@ CHAT_TOOLS: dict[str, ChatTool] = {
             _TOOL_DEEP_LINKS["propose_demo_wave"],
             "Open Wave Planner",
         ),
+        _from_mcp(
+            "get_store_signals",
+            "Store signals",
+            _TOOL_DEEP_LINKS["get_store_signals"],
+            "Account map",
+        ),
+        _from_mcp(
+            "get_budget_pacing_and_roi_leaderboard",
+            "Budget pacing & ROI",
+            _TOOL_DEEP_LINKS["get_budget_pacing_and_roi_leaderboard"],
+            "ROI & Pacing",
+        ),
+        _from_mcp(
+            "get_buyer_report_and_merchandising_lift",
+            "Buyer report & merchandising lift",
+            _TOOL_DEEP_LINKS["get_buyer_report_and_merchandising_lift"],
+            "Buyer Report",
+        ),
+        _from_mcp(
+            "get_store_dossier_and_coverage",
+            "Store dossier & coverage",
+            _TOOL_DEEP_LINKS["get_store_dossier_and_coverage"],
+            "Store Profile",
+        ),
     ]
 }
 
@@ -862,6 +890,25 @@ ADMIN_OPS_TOOLS: dict[str, ChatTool] = {
             ops_tools.ops_ba_schedule_conflicts,
             "/schedule",
             "Calendar Staffing",
+        ),
+        ChatTool(
+            "ops_clean_recap_triage_queue",
+            "Recaps triage queue",
+            "Ignite Admin Ops only: cross-brand pending recap review queue split "
+            "into Clean (ready for bulk approval) vs Needs Eyes (blocking filing, "
+            "photo, or math issues), with total pending counts and oldest queue age in hours.",
+            {
+                "type": "object",
+                "properties": {
+                    "current_brand_only": {
+                        "type": "boolean",
+                        "description": "Set true to limit to the active brand; false (default) scans all brands.",
+                    },
+                },
+            },
+            ops_tools.ops_clean_recap_triage_queue,
+            "/recaps/list",
+            "Recaps Triage",
         ),
     ]
 }

@@ -342,6 +342,7 @@ def read_shelf_image(
     brand: str,
     product_names: list[str],
     service_tier: str | None = "flex",
+    tenant_id: int | None = None,
 ) -> dict:
     """One shelf photo → interpreted answer. Raises only ``AiUnavailable``
     (no key), like the receipt reader."""
@@ -358,6 +359,7 @@ def read_shelf_image(
             detail="high",
             reasoning_effort="low",
             service_tier=service_tier,
+            prompt_cache_key=f"spark:shelf:t{tenant_id or 0}",
             timeout=_MODEL_REQUEST_TIMEOUT,
         )
     except AiUnavailable:
@@ -470,7 +472,7 @@ def _read_files(
     pending_list = list(files[:limit])
 
     def _fetch_and_read(
-        source_blob: str, brand: str, prod_names: list[str]
+        source_blob: str, brand: str, prod_names: list[str], tenant_id: int | None
     ) -> tuple[str, object]:
         try:
             data = download_blob_bytes(source_blob)
@@ -482,6 +484,7 @@ def _read_files(
                 brand=brand,
                 product_names=prod_names,
                 service_tier=service_tier,
+                tenant_id=tenant_id,
             )
             return ("ok", ans)
         except AiUnavailable:
@@ -517,8 +520,8 @@ def _read_files(
                 break
 
             futures = [
-                pool.submit(_fetch_and_read, src, brand, pnames)
-                for (_rf, _rec, src, brand, pnames) in batch
+                pool.submit(_fetch_and_read, src, brand, pnames, rec.tenant_id)
+                for (_rf, rec, src, brand, pnames) in batch
             ]
             results = [f.result() for f in futures]
 

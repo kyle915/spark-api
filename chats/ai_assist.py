@@ -192,6 +192,7 @@ def draft_chat_reply(
             schema=_DRAFT_SCHEMA,
             schema_name="spark_chat_draft_reply",
             max_tokens=800,
+            prompt_cache_key=f"spark:chat_assist:t{thread.tenant_id}",
         )
         if not isinstance(parsed, dict):
             raise AiUnavailable("Could not draft a reply right now. Try again in a moment.")
@@ -303,6 +304,8 @@ def distill_chat_to_knowledge(thread, message, *, user) -> dict[str, Any]:
             schema=_DISTILL_SCHEMA,
             schema_name="spark_chat_distill_knowledge",
             max_tokens=700,
+            service_tier="flex",
+            prompt_cache_key=f"spark:chat_assist:t{thread.tenant_id}",
         )
         if not isinstance(parsed, dict):
             raise AiUnavailable("Empty distill response.")

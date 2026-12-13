@@ -111,6 +111,23 @@ class OneVisitWinnerStore:
 
 
 @strawberry.type
+class FatiguedStoreItem:
+    store_key: str
+    store_name: str
+    address: str = ""
+    city: str = ""
+    state: str = ""
+    retailer: str = ""
+    visits: int = 0
+    last_visit_date: str = ""
+    early_conversion_pct: float | None = None
+    recent_conversion_pct: float | None = None
+    conversion_drop_pp: float | None = None
+    early_avg_units: float | None = None
+    recent_avg_units: float | None = None
+
+
+@strawberry.type
 class RepeatVisitCurveResult:
     start_date: str | None = None
     end_date: str | None = None
@@ -122,6 +139,7 @@ class RepeatVisitCurveResult:
     by_visit_ordinal: list[RepeatVisitBucket] = strawberry.field(default_factory=list)
     by_cadence: list[RepeatVisitBucket] = strawberry.field(default_factory=list)
     one_visit_winners: list[OneVisitWinnerStore] = strawberry.field(default_factory=list)
+    fatigued_stores: list[FatiguedStoreItem] = strawberry.field(default_factory=list)
 
 
 def _banner_for_fact(fact: dict[str, Any], aliases: dict[str, str]) -> str:
@@ -238,7 +256,43 @@ def compute_repeat_visit_curve_from_rows(rows: list[dict[str, Any]]) -> dict[str
     cad_buckets = {k: _empty_bucket() for k, _ in cadence_order}
     repeat_stores_in_window: set[str] = set()
     single_visit_candidates: list[dict[str, Any]] = []
+    fatigued_candidates: list[dict[str, Any]] = []
     total_visits = 0
+
+    def _slice_perf(
+        slice_rows: list[dict[str, Any]],
+    ) -> tuple[int, float | None, float | None]:
+        conv_units = 0
+        conv_base = 0
+        unit_vals: list[int] = []
+        for row_item in slice_rows:
+            b_raw = row_item.get("base")
+            u_raw = row_item.get("units")
+            if b_raw:
+                u_val = int(u_raw or 0)
+                b_val = int(b_raw)
+                conv_units += u_val
+                conv_base += b_val
+                unit_vals.append(u_val)
+            elif u_raw is not None:
+                unit_vals.append(int(u_raw))
+        conv_pct = (
+            _round1((conv_units / conv_base) * 100.0) if conv_base >= 10 else None
+        )
+        avg_units = (
+            _round1(sum(unit_vals) / len(unit_vals)) if unit_vals else None
+        )
+        return conv_base, conv_pct, avg_units
+
+    def _first_non_empty(
+        seq: list[dict[str, Any]], *fields: str, upper: bool = False
+    ) -> str:
+        for item in reversed(seq):
+            for fld in fields:
+                val = str(item.get(fld) or "").strip()
+                if val:
+                    return val.upper() if upper else val
+        return ""
 
     def _add(b: dict[str, Any], sk: str, r: dict[str, Any]) -> None:
         b["visits"] += 1
@@ -280,6 +334,51 @@ def compute_repeat_visit_curve_from_rows(rows: list[dict[str, Any]]) -> dict[str
                         "consumers": c0,
                         "units_sold": u0,
                         "conversion_pct": conv0,
+                    }
+                )
+        elif len(store_rows) >= 4 and any(r.get("in_window", True) for r in store_rows):
+            early_base, early_conv, early_avg_u = _slice_perf(store_rows[:2])
+            recent_base, recent_conv, recent_avg_u = _slice_perf(store_rows[-2:])
+            conv_drop_pp = (
+                _round1(early_conv - recent_conv)
+                if (
+                    early_base >= 10
+                    and recent_base >= 10
+                    and early_conv is not None
+                    and recent_conv is not None
+                )
+                else None
+            )
+            has_conv_fatigue = conv_drop_pp is not None and conv_drop_pp >= 5.0
+            has_unit_fatigue = (
+                early_avg_u is not None
+                and recent_avg_u is not None
+                and early_avg_u >= 5.0
+                and Decimal(str(recent_avg_u))
+                <= Decimal(str(early_avg_u)) * Decimal("0.80")
+            )
+            if has_conv_fatigue or has_unit_fatigue:
+                latest_row = store_rows[-1]
+                fatigued_candidates.append(
+                    {
+                        "store_key": sk,
+                        "store_name": _first_non_empty(store_rows, "store", "banner")
+                        or "Retail Store",
+                        "address": _first_non_empty(store_rows, "address"),
+                        "city": _first_non_empty(store_rows, "city"),
+                        "state": _first_non_empty(store_rows, "state", upper=True),
+                        "retailer": _first_non_empty(store_rows, "banner"),
+                        "visits": len(store_rows),
+                        "last_visit_date": (
+                            latest_row["day"].isoformat()
+                            if isinstance(latest_row["day"], date)
+                            else ""
+                        ),
+                        "early_conversion_pct": early_conv,
+                        "recent_conversion_pct": recent_conv,
+                        "conversion_drop_pp": conv_drop_pp,
+                        "early_avg_units": early_avg_u,
+                        "recent_avg_units": recent_avg_u,
                     }
                 )
         prev_day: date | None = None
@@ -411,6 +510,32 @@ def compute_repeat_visit_curve_from_rows(rows: list[dict[str, Any]]) -> dict[str
     )
     one_visit_winners = winner_pool[:15]
 
+    def _fatigue_rank_key(item: dict[str, Any]) -> tuple:
+        drop_pp = item.get("conversion_drop_pp")
+        eff_drop_pp = float(drop_pp) if (drop_pp is not None and drop_pp > 0) else -1.0
+        early_u = item.get("early_avg_units")
+        recent_u = item.get("recent_avg_units")
+        unit_decline_pct = (
+            ((float(early_u) - float(recent_u)) / float(early_u)) * 100.0
+            if (early_u is not None and recent_u is not None and float(early_u) > 0)
+            else -1.0
+        )
+        unit_decline_abs = (
+            float(early_u) - float(recent_u)
+            if (early_u is not None and recent_u is not None)
+            else -1.0
+        )
+        return (
+            -eff_drop_pp,
+            -unit_decline_pct,
+            -unit_decline_abs,
+            -int(item.get("visits") or 0),
+            str(item.get("store_name") or "").casefold(),
+        )
+
+    fatigued_candidates.sort(key=_fatigue_rank_key)
+    fatigued_stores = fatigued_candidates[:15]
+
     sweet_spot_callout = ""
     if best_cad and one_visit_winners:
         cad_metric = (
@@ -441,6 +566,7 @@ def compute_repeat_visit_curve_from_rows(rows: list[dict[str, Any]]) -> dict[str
         "by_visit_ordinal": by_ordinal,
         "by_cadence": by_cadence,
         "one_visit_winners": one_visit_winners,
+        "fatigued_stores": fatigued_stores,
     }
 
 
@@ -963,32 +1089,38 @@ def _build_repeat_visit_curve_uncached(
 
     res = compute_repeat_visit_curve_from_rows(staged)
     winners = list(res.get("one_visit_winners") or [])
-    if winners:
+    fatigued = list(res.get("fatigued_stores") or [])
+    if winners or fatigued:
         from recaps.store_places import store_headers_bulk, valid_key
 
-        canonical_keys = [
-            w["store_key"] for w in winners if valid_key(w.get("store_key"))
-        ]
+        canonical_keys = list(
+            dict.fromkeys(
+                item["store_key"]
+                for item in (*winners, *fatigued)
+                if valid_key(item.get("store_key"))
+            )
+        )
         if canonical_keys:
             headers = store_headers_bulk(
                 tenant_id, places, canonical_keys, aliases=aliases
             )
-            for w in winners:
-                hdr = headers.get(w["store_key"])
+            for item in (*winners, *fatigued):
+                hdr = headers.get(item["store_key"])
                 if hdr:
                     if hdr.get("name"):
-                        w["store_name"] = hdr["name"]
+                        item["store_name"] = hdr["name"]
                     if hdr.get("address"):
-                        w["address"] = hdr["address"]
+                        item["address"] = hdr["address"]
                     if hdr.get("city"):
-                        w["city"] = hdr["city"]
+                        item["city"] = hdr["city"]
                     if hdr.get("state"):
-                        w["state"] = hdr["state"]
+                        item["state"] = hdr["state"]
     return {
         "start_date": start.isoformat() if start else None,
         "end_date": end.isoformat() if end else None,
         **res,
         "one_visit_winners": winners,
+        "fatigued_stores": fatigued,
     }
 
 
@@ -1112,6 +1244,10 @@ class CohortAnalyticsQueries:
                 one_visit_winners=[
                     OneVisitWinnerStore(**w)
                     for w in (data.get("one_visit_winners") or [])
+                ],
+                fatigued_stores=[
+                    FatiguedStoreItem(**f)
+                    for f in (data.get("fatigued_stores") or [])
                 ],
             )
 

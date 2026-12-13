@@ -822,6 +822,7 @@ def _run_holistic_visual_qa_and_moderation(
                 max_tokens=320,
                 small=True,
                 detail="low",
+                service_tier="flex",
                 timeout=18.0,
             )
             if isinstance(v_res, dict):

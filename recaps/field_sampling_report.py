@@ -718,7 +718,9 @@ def generate_ai_callout_summary(
         "If the notes are mundane, say so briefly rather than padding."
     )
     try:
-        text = generate_summary(system, "\n".join(lines), max_tokens=1200)
+        text = generate_summary(
+            system, "\n".join(lines), max_tokens=1200, service_tier="flex"
+        )
     except Exception:
         # Unconfigured, timed out, or a bad response: the caller shows the
         # call-outs feed on its own.

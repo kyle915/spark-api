@@ -9,9 +9,10 @@ ops can approve clean packs in one pass and only open anomalous visits:
   at high/medium severity — missing photos, blank feedback, KPI typos
 * Filed photo scores (:class:`recaps.models.RecapPhotoScore`) — blur /
   dark / unreadable / screenshot (non-receipt)
-* Shelf readings — out-of-stock gap or missing price tag, via
-  :func:`recaps.shelf_check.effective_answers` so staff
-  :class:`~recaps.models.ShelfReadingCorrection` rows always win
+* Shelf readings — blocking filing defects (``shelf_product_missing``) vs.
+  non-blocking retail merchandising signals (``shelf_oos_gap``,
+  ``shelf_missing_price_tag``), via :func:`recaps.shelf_check.effective_answers`
+  so staff :class:`~recaps.models.ShelfReadingCorrection` rows always win
 
 Prefer rules over new model calls. Never auto-approves, rejects, or
 mutates a recap. Staff-only GraphQL surface; clients must not see this
@@ -187,8 +188,44 @@ def _photo_score_reasons_for_ids(
         return {}
 
 
-def _shelf_reasons_from_files(files, status_read: str, yes_val: str, no_val: str, effective_answers) -> list[dict]:
-    out: list[dict] = []
+_NON_BLOCKING_SHELF_CODES = frozenset(
+    {
+        "shelf_oos_gap",
+        "shelf_missing_price_tag",
+    }
+)
+
+
+def _unpack_shelf_entry(entry) -> tuple[list[dict], list[dict]]:
+    """Normalize a shelf entry into ``(blocking_reasons, merchandising_signals)``."""
+    if not entry:
+        return [], []
+    if isinstance(entry, tuple) and len(entry) == 2:
+        return list(entry[0] or []), list(entry[1] or [])
+    blocking: list[dict] = []
+    merch: list[dict] = []
+    for item in entry:
+        if not isinstance(item, dict):
+            continue
+        if item.get("code") in _NON_BLOCKING_SHELF_CODES:
+            merch.append(item)
+        else:
+            blocking.append(item)
+    return blocking, merch
+
+
+def _shelf_reasons_from_files(
+    files, status_read: str, yes_val: str, no_val: str, effective_answers
+) -> tuple[list[dict], list[dict]]:
+    """Split shelf findings into ``(blocking_reasons, merchandising_signals)``.
+
+    * Blocking filing defects: ``shelf_product_missing``.
+    * Non-blocking retail merchandising signals: ``shelf_oos_gap`` and
+      ``shelf_missing_price_tag`` (carried on ``merchandising_signals`` without
+      forcing ``needs_eyes`` so ``bulkApproveCleanRecaps`` stays unblocked).
+    """
+    blocking: list[dict] = []
+    merchandising: list[dict] = []
     seen: set[str] = set()
     for recap_file in files:
         reading = getattr(recap_file, "shelf_reading", None)
@@ -206,7 +243,7 @@ def _shelf_reasons_from_files(files, status_read: str, yes_val: str, no_val: str
         on_shelf = answers.get("product_on_shelf")
         if gap == yes_val and "shelf_oos_gap" not in seen:
             seen.add("shelf_oos_gap")
-            out.append(
+            merchandising.append(
                 _reason(
                     "shelf_oos_gap",
                     "Shelf photo shows an out-of-stock gap",
@@ -215,7 +252,7 @@ def _shelf_reasons_from_files(files, status_read: str, yes_val: str, no_val: str
             )
         if tag == no_val and "shelf_missing_price_tag" not in seen:
             seen.add("shelf_missing_price_tag")
-            out.append(
+            merchandising.append(
                 _reason(
                     "shelf_missing_price_tag",
                     "Shelf photo has no visible price tag",
@@ -224,18 +261,18 @@ def _shelf_reasons_from_files(files, status_read: str, yes_val: str, no_val: str
             )
         if on_shelf == no_val and "shelf_product_missing" not in seen:
             seen.add("shelf_product_missing")
-            out.append(
+            blocking.append(
                 _reason(
                     "shelf_product_missing",
                     "Shelf photo does not show the product on shelf",
                     "shelf_reading",
                 )
             )
-    return out
+    return blocking, merchandising
 
 
-def _shelf_reasons(recap_id: int, is_custom: bool) -> list[dict]:
-    """Needs-eyes signals from shelf answers (custom only).
+def _shelf_reasons(recap_id: int, is_custom: bool) -> tuple[list[dict], list[dict]]:
+    """Shelf blocking defects & merchandising signals (custom only).
 
     Uses :func:`recaps.shelf_check.effective_answers` so a staff
     :class:`~recaps.models.ShelfReadingCorrection` always wins over the
@@ -243,12 +280,12 @@ def _shelf_reasons(recap_id: int, is_custom: bool) -> list[dict]:
     summaries and the staff review page.
     """
     if not is_custom:
-        return []
+        return [], []
     try:
         from recaps.models import CustomRecapFile, ShelfReading
         from recaps.shelf_check import NO, YES, effective_answers
     except Exception:
-        return []
+        return [], []
 
     try:
         files = CustomRecapFile.objects.filter(custom_recap_id=recap_id).select_related(
@@ -256,7 +293,7 @@ def _shelf_reasons(recap_id: int, is_custom: bool) -> list[dict]:
             "shelf_correction",
         )
     except Exception:
-        return []
+        return [], []
 
     return _shelf_reasons_from_files(
         files, ShelfReading.STATUS_READ, YES, NO, effective_answers
@@ -265,7 +302,7 @@ def _shelf_reasons(recap_id: int, is_custom: bool) -> list[dict]:
 
 def _shelf_reasons_for_ids(
     recap_ids: list[int], is_custom: bool
-) -> dict[int, list[dict]]:
+) -> dict[int, tuple[list[dict], list[dict]]]:
     if not is_custom or not recap_ids:
         return {}
     try:
@@ -368,6 +405,14 @@ def _dedupe_reasons(reasons: list[dict]) -> list[dict]:
     return out
 
 
+def _empty_triage() -> dict:
+    return {
+        "label": LABEL_CLEAN,
+        "reasons": [],
+        "merchandising_signals": [],
+    }
+
+
 def recap_review_triage(recap_id, is_custom: bool = False) -> dict:
     """Advisory Clean / Needs Eyes label for one recap. Never raises.
 
@@ -376,12 +421,13 @@ def recap_review_triage(recap_id, is_custom: bool = False) -> dict:
         {
             "label": "clean" | "needs_eyes",
             "reasons": [{"code", "label", "source"}, ...],
+            "merchandising_signals": [{"code", "label", "source"}, ...],
         }
     """
     try:
         rid = int(recap_id)
     except (TypeError, ValueError):
-        return {"label": LABEL_CLEAN, "reasons": []}
+        return _empty_triage()
 
     if (
         flagged_review_checks is _DEFAULT_FLAGGED_SINGLE
@@ -390,24 +436,36 @@ def recap_review_triage(recap_id, is_custom: bool = False) -> dict:
         try:
             return recap_review_triage_for_ids(
                 [rid], is_custom=is_custom, max_batch=1
-            ).get(rid, {"label": LABEL_CLEAN, "reasons": []})
+            ).get(rid, _empty_triage())
         except Exception:
-            return {"label": LABEL_CLEAN, "reasons": []}
+            return _empty_triage()
 
     try:
+        shelf_blocking, shelf_merch = _unpack_shelf_entry(
+            _shelf_reasons(rid, is_custom)
+        )
         reasons = _dedupe_reasons(
             _staff_flag_reasons(rid, is_custom)
             + _review_reasons(rid, is_custom)
             + _quality_reasons(rid, is_custom)
             + _photo_score_reasons(rid, is_custom)
-            + _shelf_reasons(rid, is_custom)
+            + shelf_blocking
         )
+        merch_signals = _dedupe_reasons(shelf_merch)
     except Exception:
-        return {"label": LABEL_CLEAN, "reasons": []}
+        return _empty_triage()
 
     if reasons:
-        return {"label": LABEL_NEEDS_EYES, "reasons": reasons}
-    return {"label": LABEL_CLEAN, "reasons": []}
+        return {
+            "label": LABEL_NEEDS_EYES,
+            "reasons": reasons,
+            "merchandising_signals": merch_signals,
+        }
+    return {
+        "label": LABEL_CLEAN,
+        "reasons": [],
+        "merchandising_signals": merch_signals,
+    }
 
 
 def recap_review_triage_for_ids(
@@ -436,9 +494,7 @@ def recap_review_triage_for_ids(
             seen_ids.add(rid)
             unique_ids.append(rid)
 
-    out: dict[int, dict] = {
-        rid: {"label": LABEL_CLEAN, "reasons": []} for rid in unique_ids
-    }
+    out: dict[int, dict] = {rid: _empty_triage() for rid in unique_ids}
     if not unique_ids:
         return out
 
@@ -531,18 +587,28 @@ def recap_review_triage_for_ids(
 
     for rid in unique_ids:
         try:
+            shelf_blocking, shelf_merch = _unpack_shelf_entry(shelf_by_id.get(rid))
             reasons = _dedupe_reasons(
                 staff_by_id.get(rid, [])
                 + review_by_id.get(rid, [])
                 + quality_by_id.get(rid, [])
                 + photo_by_id.get(rid, [])
-                + shelf_by_id.get(rid, [])
+                + shelf_blocking
             )
+            merch_signals = _dedupe_reasons(shelf_merch)
             if reasons:
-                out[rid] = {"label": LABEL_NEEDS_EYES, "reasons": reasons}
+                out[rid] = {
+                    "label": LABEL_NEEDS_EYES,
+                    "reasons": reasons,
+                    "merchandising_signals": merch_signals,
+                }
             else:
-                out[rid] = {"label": LABEL_CLEAN, "reasons": []}
+                out[rid] = {
+                    "label": LABEL_CLEAN,
+                    "reasons": [],
+                    "merchandising_signals": merch_signals,
+                }
         except Exception:
-            out[rid] = {"label": LABEL_CLEAN, "reasons": []}
+            out[rid] = _empty_triage()
 
     return out
