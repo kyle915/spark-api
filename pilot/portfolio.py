@@ -352,6 +352,10 @@ def build_multi_brand_portfolio(
         user, requested_tenant_ids=requested_tenant_ids
     )
     window = _inclusive_dates_to_window(eff_start, eff_end)
+    span_days = (eff_end - eff_start).days + 1
+    prior_end = eff_start - timedelta(days=1)
+    prior_start = prior_end - timedelta(days=max(span_days - 1, 0))
+    prior_window = _inclusive_dates_to_window(prior_start, prior_end)
     month_start = date(eff_end.year, eff_end.month, 1)
     upcoming_end = today + timedelta(days=30)
 
@@ -372,6 +376,11 @@ def build_multi_brand_portfolio(
     tot_pending = 0
     conv_sampled = 0
     conv_sold = 0
+    prior_tot_recaps = 0
+    prior_tot_sampled = 0
+    prior_tot_sold = 0
+    prior_conv_sampled = 0
+    prior_conv_sold = 0
 
     for tenant in tenants:
         tid = int(tenant.id)
@@ -425,6 +434,18 @@ def build_multi_brand_portfolio(
         conv_sampled += c_sampled
         conv_sold += c_sold
 
+        try:
+            prior_rollup = _portfolio_tenant_rollup(
+                tid, prior_start, prior_end, prior_window
+            )
+            prior_tot_recaps += int(prior_rollup.get("recaps_approved", 0) or 0)
+            prior_tot_sampled += int(prior_rollup.get("consumers_sampled", 0) or 0)
+            prior_tot_sold += int(prior_rollup.get("units_sold", 0) or 0)
+            prior_conv_sampled += int(prior_rollup.get("conv_base", 0) or 0)
+            prior_conv_sold += int(prior_rollup.get("conv_sold", 0) or 0)
+        except Exception:  # noqa: BLE001
+            logger.debug("portfolio prior rollup skipped tenant=%s", tid, exc_info=True)
+
         brand_rows.append(
             {
                 "tenant_id": str(tid),
@@ -456,6 +477,27 @@ def build_multi_brand_portfolio(
         if conv_sampled > 0
         else None
     )
+    prior_overall_conv = (
+        round((prior_conv_sold / float(prior_conv_sampled)) * 100.0, 1)
+        if prior_conv_sampled > 0
+        else None
+    )
+
+    def _pct_delta(cur: int, prev: int) -> float | None:
+        if prev <= 0:
+            return None
+        return round(((cur - prev) / float(prev)) * 100.0, 1)
+
+    conv_delta_pp = (
+        round(overall_conv - prior_overall_conv, 1)
+        if (
+            overall_conv is not None
+            and prior_overall_conv is not None
+            and conv_sampled >= 10
+            and prior_conv_sampled >= 10
+        )
+        else None
+    )
     overall_pacing = (
         round(float(tot_spend / tot_budget) * 100.0, 1)
         if tot_budget > 0
@@ -476,6 +518,14 @@ def build_multi_brand_portfolio(
         "overall_pacing_pct": overall_pacing,
         "total_upcoming_shifts": tot_upcoming,
         "total_pending_recaps": tot_pending,
+        "prior_total_recaps_approved": prior_tot_recaps,
+        "prior_total_consumers_sampled": prior_tot_sampled,
+        "prior_total_units_sold": prior_tot_sold,
+        "prior_overall_conversion_pct": prior_overall_conv,
+        "recaps_delta_pct": _pct_delta(tot_recaps, prior_tot_recaps),
+        "consumers_sampled_delta_pct": _pct_delta(tot_sampled, prior_tot_sampled),
+        "units_sold_delta_pct": _pct_delta(tot_sold, prior_tot_sold),
+        "conversion_delta_pp": conv_delta_pp,
         "brands": brand_rows,
         "caveat": (
             "Co-activated multi-brand events share shopper foot traffic; compare "

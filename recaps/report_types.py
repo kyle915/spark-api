@@ -32,6 +32,7 @@ from django.db import connection, transaction
 from django.utils import timezone
 
 from recaps import report_service
+from recaps.ai_report_briefs import ReportAiBrief
 from recaps.photo_reuse import photo_reuse_checks
 from recaps.recap_quality import recap_quality_flags
 from recaps.recap_review_checks import (
@@ -3277,6 +3278,77 @@ class CampaignReportQueries:
         return TenantAiAnswer(
             ok=True, answer=answer, reason=None, chart=_build_ai_chart(chart)
         )
+
+    @strawberry.field(permission_classes=[StrictIsAuthenticated])
+    async def tenant_program_ai_brief(
+        self,
+        info: strawberry.Info,
+        tenant_id: strawberry.ID,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
+    ) -> ReportAiBrief:
+        """Grounded executive brief for a brand's reporting window (cached)."""
+        from events.distributor_scope import user_distributor_ids
+        from recaps.ai_report_briefs import generate_program_executive_brief
+
+        service = _CampaignReportService()
+        target_tenant_id = await service.resolve_target_tenant_id(info, tenant_id)
+        if target_tenant_id is None:
+            return ReportAiBrief(
+                ok=False,
+                headline="",
+                summary="",
+                bullets=[],
+                reason="A valid tenant id is required.",
+            )
+
+        def _parse_iso(raw: str | None) -> date | None:
+            text = (raw or "").strip()
+            if not text:
+                return None
+            try:
+                return date.fromisoformat(text[:10])
+            except ValueError:
+                return None
+
+        s_date = _parse_iso(start_date)
+        e_date = _parse_iso(end_date)
+        user = info.context.request.user
+
+        def _build() -> ReportAiBrief:
+            dids = user_distributor_ids(user, target_tenant_id)
+            data = generate_program_executive_brief(
+                target_tenant_id,
+                s_date,
+                e_date,
+                states=states,
+                chains=chains,
+                distributor_ids=dids,
+            )
+            return ReportAiBrief(
+                ok=bool(data.get("ok")),
+                headline=str(data.get("headline") or ""),
+                summary=str(data.get("summary") or ""),
+                bullets=[str(b) for b in (data.get("bullets") or [])],
+                generated_at=data.get("generated_at"),
+                reason=data.get("reason"),
+            )
+
+        try:
+            return await run_offthread(_build)
+        except Exception:  # noqa: BLE001
+            logger.exception(
+                "tenant_program_ai_brief failed tenant=%s", target_tenant_id
+            )
+            return ReportAiBrief(
+                ok=False,
+                headline="",
+                summary="",
+                bullets=[],
+                reason="The executive readout could not be generated.",
+            )
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def tenant_kpi_explanation(

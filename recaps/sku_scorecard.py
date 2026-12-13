@@ -726,6 +726,8 @@ class SkuScorecardItem:
     units_per_demo: float | None = None
     conversion_pct: float | None = None
     first_time_pct: float | None = None
+    conversion_sampled_base: int = 0
+    first_time_base: int = 0
     themes_source: str = "none"
     top_retailers: list[SkuRetailerPerformance] = strawberry.field(default_factory=list)
     feedback_themes: list[SkuFeedbackTheme] = strawberry.field(default_factory=list)
@@ -2395,6 +2397,7 @@ def _compute_scorecard_uncached(
                             "samples": a["samples"],
                             "sold": a["sold"],
                             "conv": p_conv,
+                            "conv_base": int(round(a["conv_base"])),
                         }
         except Exception:  # noqa: BLE001
             prior_by_pid = {}
@@ -2485,9 +2488,23 @@ def _compute_scorecard_uncached(
             if raw_units_delta_pct is not None and abs(raw_units_delta_pct) <= 500.0
             else None
         )
+        prior_conv_base = (
+            int(p_info.get("conv_base") if p_info.get("conv_base") is not None else p_info["samples"])
+            if p_info
+            else 0
+        )
+        cur_conv_base = int(round(st["conv_base"] or 0))
+        has_confident_conv_pair = (
+            conversion_pct is not None
+            and prior_conv is not None
+            and demos_count >= 2
+            and (prior_demos or 0) >= 2
+            and cur_conv_base >= 10
+            and prior_conv_base >= 10
+        )
         conv_delta_pp = (
             round(conversion_pct - float(prior_conv), 1)
-            if conversion_pct is not None and prior_conv is not None
+            if has_confident_conv_pair
             else None
         )
 
@@ -2505,6 +2522,8 @@ def _compute_scorecard_uncached(
                 units_per_demo=units_per_demo,
                 conversion_pct=conversion_pct,
                 first_time_pct=first_time_pct,
+                conversion_sampled_base=cur_conv_base,
+                first_time_base=int(round(st["ft_den"] or 0)),
                 themes_source=themes_source,
                 top_retailers=top_retailers,
                 feedback_themes=feedback_themes,

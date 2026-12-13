@@ -654,7 +654,12 @@ def _build_shelf_voice_hub_uncached(
     stores_out: list[dict[str, Any]] = []
     for nkey, sb in store_buckets.items():
         vcount = sb["visit_count"]
-        osa_pct = _round1((sb["on_shelf_visits"] / vcount) * 100.0) if vcount else None
+        known_store_visits = sb["on_shelf_visits"] + sb["not_found_visits"]
+        osa_pct = (
+            _round1((sb["on_shelf_visits"] / known_store_visits) * 100.0)
+            if known_store_visits > 0
+            else None
+        )
         latest_price = sb["latest_price"]
         if latest_price is None and sb["prices_list"]:
             latest_price = sb["prices_list"][0]

@@ -5,6 +5,7 @@ from typing import Annotated, List, TYPE_CHECKING
 
 import strawberry
 from utils.date_bounds import date_range_q, exact_date_q
+from utils.db import run_offthread
 from utils.graphql.permissions import StrictIsAuthenticated
 from asgiref.sync import sync_to_async
 from graphql import GraphQLError
@@ -2240,7 +2241,7 @@ class RequestQueries:
                 )
             ]
 
-        return await sync_to_async(_go)()
+        return await run_offthread(_go)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def account_map_pin_total(
@@ -2253,8 +2254,10 @@ class RequestQueries:
         resolved_tenant_id = await RequestQueriesService().resolve_tenant_id(
             info, tenant_id=tenant_id
         )
-        return await sync_to_async(admin_payloads.count_account_map_pins)(
-            qs, tenant_id=resolved_tenant_id
+        return await run_offthread(
+            admin_payloads.count_account_map_pins,
+            qs,
+            tenant_id=resolved_tenant_id,
         )
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
@@ -2277,7 +2280,7 @@ class RequestQueries:
                 planned=data.planned,
             )
 
-        return await sync_to_async(_go)()
+        return await run_offthread(_go)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def request(

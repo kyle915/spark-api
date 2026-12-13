@@ -8208,6 +8208,14 @@ type MultiBrandPortfolioView {
   totalPendingRecaps: Int!
   caveat: String!
   brands: [PortfolioBrandRow!]!
+  priorTotalRecapsApproved: Int!
+  priorTotalConsumersSampled: Int!
+  priorTotalUnitsSold: Int!
+  priorOverallConversionPct: Float
+  recapsDeltaPct: Float
+  consumersSampledDeltaPct: Float
+  unitsSoldDeltaPct: Float
+  conversionDeltaPp: Float
 }
 
 type Mutation {
@@ -10172,6 +10180,7 @@ type Query {
   campaignReportAiSummary(requestId: ID!): CampaignReportAiSummary!
   campaignReportAiAnswer(requestId: ID!, question: String!): CampaignReportAiAnswer!
   tenantAiAnswer(tenantId: ID!, question: String!, recapId: ID = null, eventId: ID = null): TenantAiAnswer!
+  tenantProgramAiBrief(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): ReportAiBrief!
   tenantKpiExplanation(tenantId: ID!, metric: String!, year: Int = null): TenantKpiExplanation
   tenantKpiStatus(tenantId: ID!, year: Int = null): TenantKpiStatus!
   tenantKpis(tenantId: ID!, year: Int = null, states: [String!] = null, chains: [String!] = null): TenantKpis!
@@ -10207,6 +10216,7 @@ type Query {
   recapShelfReadings(recapId: ID!): RecapShelfReadings!
   shelfSummary(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): ShelfSummary!
   shelfVoiceHub(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): ShelfVoiceHub!
+  shelfVoiceAiBrief(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): ReportAiBrief!
   storePrepKit(eventId: ID!): StorePrepKitPayload!
   accountMapStoreSignals(tenantId: ID = null): [StoreSignalItem!]!
   tenantWhatChanged(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): WhatChanged
@@ -11682,6 +11692,15 @@ type RepeatVisitCurveResult {
   byVisitOrdinal: [RepeatVisitBucket!]!
   byCadence: [RepeatVisitBucket!]!
   oneVisitWinners: [OneVisitWinnerStore!]!
+}
+
+type ReportAiBrief {
+  ok: Boolean!
+  headline: String!
+  summary: String!
+  bullets: [String!]!
+  generatedAt: String
+  reason: String
 }
 
 """
@@ -13210,6 +13229,8 @@ type SkuScorecardItem {
   unitsPerDemo: Float
   conversionPct: Float
   firstTimePct: Float
+  conversionSampledBase: Int!
+  firstTimeBase: Int!
   themesSource: String!
   topRetailers: [SkuRetailerPerformance!]!
   feedbackThemes: [SkuFeedbackTheme!]!

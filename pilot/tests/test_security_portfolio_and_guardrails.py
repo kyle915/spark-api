@@ -570,8 +570,8 @@ def test_build_multi_brand_portfolio_uses_bulk_queries_and_caches_rollups():
     assert m_up.call_count == 2
     assert m_pend.call_count == 2
     assert m_pos.call_count == 2
-    # KPI rollup computed once per tenant on cold pass, 0 on warm pass
-    assert kpi_calls == [501, 502]
+    # KPI rollup computed once per tenant for current + prior window on cold pass, 0 on warm pass
+    assert kpi_calls == [501, 501, 502, 502]
 
 
 # ---------------------------------------------------------------------------

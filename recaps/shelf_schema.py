@@ -24,6 +24,7 @@ from graphql import GraphQLError
 
 from events.staffing_board import _accessible_tenants
 from recaps import shelf_check
+from recaps.ai_report_briefs import ReportAiBrief
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import StrictIsAuthenticated
 
@@ -662,6 +663,74 @@ class ShelfCheckQueries:
         except Exception:  # noqa: BLE001
             logger.exception("shelfVoiceHub failed tenant=%s", target)
             return _empty_hub("unavailable")
+
+    @strawberry.field(permission_classes=[StrictIsAuthenticated])
+    async def shelf_voice_ai_brief(
+        self,
+        info: strawberry.Info,
+        tenant_id: strawberry.ID,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
+    ) -> ReportAiBrief:
+        """Grounded AI Merchandising Brief connecting shelf compliance & shopper voice."""
+        from utils.db import run_offthread
+
+        try:
+            target = resolve_id_to_int(str(tenant_id).strip())
+        except Exception:  # noqa: BLE001
+            return ReportAiBrief(
+                ok=False,
+                headline="",
+                summary="",
+                bullets=[],
+                reason="A valid tenant id is required.",
+            )
+        user = info.context.request.user
+        is_admin, allowed = await _accessible_tenants(user)
+        if not is_admin and target not in (allowed or set()):
+            return ReportAiBrief(
+                ok=False,
+                headline="",
+                summary="",
+                bullets=[],
+                reason="Workspace not accessible.",
+            )
+
+        def _build() -> ReportAiBrief:
+            from events.distributor_scope import user_distributor_ids
+            from recaps.ai_report_briefs import generate_shelf_merchandising_brief
+
+            dids = user_distributor_ids(user, target)
+            data = generate_shelf_merchandising_brief(
+                target,
+                _parse_date(start_date),
+                _parse_date(end_date),
+                states=states,
+                chains=chains,
+                distributor_ids=dids,
+            )
+            return ReportAiBrief(
+                ok=bool(data.get("ok")),
+                headline=str(data.get("headline") or ""),
+                summary=str(data.get("summary") or ""),
+                bullets=[str(b) for b in (data.get("bullets") or [])],
+                generated_at=data.get("generated_at"),
+                reason=data.get("reason"),
+            )
+
+        try:
+            return await run_offthread(_build)
+        except Exception:  # noqa: BLE001
+            logger.exception("shelf_voice_ai_brief failed tenant=%s", target)
+            return ReportAiBrief(
+                ok=False,
+                headline="",
+                summary="",
+                bullets=[],
+                reason="The merchandising brief could not be generated.",
+            )
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def store_prep_kit(

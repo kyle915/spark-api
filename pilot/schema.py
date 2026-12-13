@@ -382,6 +382,14 @@ class MultiBrandPortfolioView:
     total_pending_recaps: int
     caveat: str
     brands: list[PortfolioBrandRow]
+    prior_total_recaps_approved: int = 0
+    prior_total_consumers_sampled: int = 0
+    prior_total_units_sold: int = 0
+    prior_overall_conversion_pct: float | None = None
+    recaps_delta_pct: float | None = None
+    consumers_sampled_delta_pct: float | None = None
+    units_sold_delta_pct: float | None = None
+    conversion_delta_pp: float | None = None
 
 
 @strawberry.type
@@ -2336,6 +2344,20 @@ class PilotQueries:
                 total_upcoming_shifts=int(data["total_upcoming_shifts"]),
                 total_pending_recaps=int(data["total_pending_recaps"]),
                 caveat=data["caveat"],
+                prior_total_recaps_approved=int(
+                    data.get("prior_total_recaps_approved", 0) or 0
+                ),
+                prior_total_consumers_sampled=int(
+                    data.get("prior_total_consumers_sampled", 0) or 0
+                ),
+                prior_total_units_sold=int(
+                    data.get("prior_total_units_sold", 0) or 0
+                ),
+                prior_overall_conversion_pct=data.get("prior_overall_conversion_pct"),
+                recaps_delta_pct=data.get("recaps_delta_pct"),
+                consumers_sampled_delta_pct=data.get("consumers_sampled_delta_pct"),
+                units_sold_delta_pct=data.get("units_sold_delta_pct"),
+                conversion_delta_pp=data.get("conversion_delta_pp"),
                 brands=[
                     PortfolioBrandRow(
                         tenant_id=strawberry.ID(str(b["tenant_id"])),

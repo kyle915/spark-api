@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import logging
 import strawberry
-from asgiref.sync import sync_to_async
 from graphql import GraphQLError
 
 from events.staffing_board import _accessible_tenants
 from recaps.store_signals import list_account_map_store_signals
+from utils.db import run_offthread
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import IsClientOrSparkAdmin
 
@@ -66,7 +66,8 @@ class StoreSignalQueries:
                 resolved_tenant_id = sorted(allowed_set)[0]
 
         try:
-            rows = await sync_to_async(list_account_map_store_signals)(
+            rows = await run_offthread(
+                list_account_map_store_signals,
                 resolved_tenant_id,
                 include_unapproved=bool(is_admin),
             )

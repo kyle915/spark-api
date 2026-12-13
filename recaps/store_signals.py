@@ -349,7 +349,35 @@ def list_account_map_store_signals(
     lookback_days: int = 90,
     limit: int = 40,
 ) -> list[dict]:
-    """Aggregate recent Store Signals mapped to Account Map ``storeKey``s."""
+    """Aggregate recent Store Signals mapped to Account Map ``storeKey``s (cached)."""
+    from recaps.report_cache import cached_tenant_report
+
+    return cached_tenant_report(
+        "account_map_store_signals",
+        int(tenant_id),
+        {
+            "unapproved": bool(include_unapproved),
+            "days": int(lookback_days),
+            "limit": int(limit),
+        },
+        lambda: _list_account_map_store_signals_uncached(
+            int(tenant_id),
+            include_unapproved=include_unapproved,
+            lookback_days=lookback_days,
+            limit=limit,
+        ),
+        deepcopy_result=False,
+    )
+
+
+def _list_account_map_store_signals_uncached(
+    tenant_id: int,
+    *,
+    include_unapproved: bool = False,
+    lookback_days: int = 90,
+    limit: int = 40,
+) -> list[dict]:
+    """Uncached aggregation of recent Store Signals mapped to Account Map ``storeKey``s."""
     from django.utils import timezone
 
     from events.market import parse_address_geo
