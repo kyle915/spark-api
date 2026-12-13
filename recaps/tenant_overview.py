@@ -2691,6 +2691,25 @@ def _retail_onprem_type_q(name_field: str) -> Q:
     return (retail_q | onprem_q) & ~seeding_q
 
 
+def _conversion_type_q(name_field: str, channel: str | None = None) -> Q:
+    """Channel-scoped conversion Q for ``retail``, ``onprem``, or combined ``store``."""
+    from recaps.recap_types import CHANNEL_ONPREM, CHANNEL_RETAIL, normalize_channel_filter
+
+    norm_channel, _ = normalize_channel_filter(channel)
+    retail_q = Q(**{f"{name_field}__icontains": "retail"})
+    onprem_q = (
+        Q(**{f"{name_field}__iregex": r"on[-\s]?prem"})
+        | Q(**{f"{name_field}__icontains": "bar"})
+        | Q(**{f"{name_field}__icontains": "venue"})
+    )
+    seeding_q = Q(**{f"{name_field}__iregex": r"product\s*seeding|\bseeding\b"})
+    if norm_channel == CHANNEL_RETAIL:
+        return retail_q & ~onprem_q & ~seeding_q
+    if norm_channel == CHANNEL_ONPREM:
+        return onprem_q & ~seeding_q
+    return (retail_q | onprem_q) & ~seeding_q
+
+
 def _conversion_pct(sold: int, sampled: int) -> float | None:
     """Honest CONV — both sides must be > 0 (same gate as Recaps list strip)."""
     if sold <= 0 or sampled <= 0:
@@ -2727,6 +2746,7 @@ def conversion_window_totals(
     states: list[str] | None = None,
     chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
+    channel: str | None = None,
 ) -> dict:
     """Retail + On-Premise CONV totals for one inclusive window.
 
@@ -2742,6 +2762,25 @@ def conversion_window_totals(
     tz-aware ``(start, end)``) further narrows to recaps approved in that
     span — the daily roll-up's "approved yesterday" set.
     """
+    from recaps.recap_types import CHANNEL_FIELD, normalize_channel_filter
+
+    norm_channel, _ = normalize_channel_filter(channel)
+    if norm_channel == CHANNEL_FIELD:
+        empty_out = {
+            "sold": 0,
+            "base": 0,
+            "n": 0,
+            "dry_sold": 0,
+            "dry_base": 0,
+            "dry_n": 0,
+            "unpaired": [],
+        }
+        if detail:
+            empty_out["recaps"] = []
+        if by_month:
+            empty_out["months"] = {}
+        return empty_out
+
     window = _inclusive_dates_to_window(w_start, w_end)
     approved_q = Q()
     if approved_between is not None:
@@ -2798,7 +2837,7 @@ def conversion_window_totals(
             ),
             _evtdate=_event_date_expr("event__"),
         )
-        .filter(_retail_onprem_type_q("_conv_type"))
+        .filter(_conversion_type_q("_conv_type", norm_channel))
     )
     # Per recap: consumers sampled (ConsumerEngagements), then structured
     # ProductSamples qty, then typed total_engagements as last resort.
@@ -2882,7 +2921,7 @@ def conversion_window_totals(
             ),
             _evtdate=_event_date_expr("event__"),
         )
-        .filter(_retail_onprem_type_q("_conv_type"))
+        .filter(_conversion_type_q("_conv_type", norm_channel))
     )
     custom_meta = {
         row["id"]: row
@@ -3283,6 +3322,7 @@ def tenant_conversion_kpis(
     states: list[str] | None = None,
     chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
+    channel: str | None = None,
 ) -> dict:
     """Retail + On-Premise conversion for an inclusive date window + prior twin.
 
@@ -3322,8 +3362,10 @@ def tenant_conversion_kpis(
             "end_date": None,
         }
 
+    from recaps.recap_types import CHANNEL_ALL, normalize_channel_filter
     from recaps.report_cache import cached_tenant_report
 
+    norm_channel, _ = normalize_channel_filter(channel)
     norm_dist = sorted({int(d) for d in distributor_ids}) if distributor_ids else []
     cache_params: dict = {
         "start": start.isoformat(),
@@ -3333,6 +3375,8 @@ def tenant_conversion_kpis(
     }
     if norm_dist:
         cache_params["dist"] = norm_dist
+    if norm_channel != CHANNEL_ALL:
+        cache_params["channel"] = norm_channel
 
     def _compute() -> dict:
         days = (end - start).days + 1
@@ -3340,11 +3384,12 @@ def tenant_conversion_kpis(
         prev_start = prev_end - timedelta(days=days - 1)
 
         dist_kw = {"distributor_ids": norm_dist} if norm_dist else {}
+        ch_kw = {"channel": norm_channel} if norm_channel != CHANNEL_ALL else {}
         cur = conversion_window_totals(
-            tenant_id, start, end, states=states, chains=chains, **dist_kw
+            tenant_id, start, end, states=states, chains=chains, **dist_kw, **ch_kw
         )
         prev = conversion_window_totals(
-            tenant_id, prev_start, prev_end, states=states, chains=chains, **dist_kw
+            tenant_id, prev_start, prev_end, states=states, chains=chains, **dist_kw, **ch_kw
         )
         cur_sold, cur_sampled = cur["sold"], cur["base"]
         prev_sold, prev_sampled = prev["sold"], prev["base"]
@@ -3380,6 +3425,398 @@ def tenant_conversion_kpis(
         }
 
     return cached_tenant_report("tenant_conversion_kpis", tenant_id, cache_params, _compute)
+
+
+def tenant_channel_split(
+    tenant_id: int,
+    start: date | None,
+    end: date | None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+) -> dict:
+    """Split approved program performance into In-Store Retail, On-Premise, and Field Events.
+
+    Zero DB migrations; reuses ``recaps.recap_types`` classification,
+    ``consumer_rows``, and ``conversion_window_totals`` under ``cached_tenant_report``.
+    """
+    from events.models import AmbassadorEvent, Event
+    from recaps.consumer_breakdown import consumer_rows
+    from recaps.recap_types import (
+        CHANNEL_ONPREM,
+        CHANNEL_RETAIL,
+        FIELD_RECAP_TYPES,
+        RECAP_TYPE_ONPREM,
+        RECAP_TYPE_RETAIL,
+        classify_recap_type_from_names,
+    )
+    from recaps.report_cache import cached_tenant_report
+    from recaps.types import (
+        _account_spend_from_fields,
+        _people_engaged_from_fields,
+    )
+    from utils.graphql.territory import (
+        normalize_chains,
+        normalize_states,
+        recap_chains_q,
+        recap_states_q,
+    )
+
+    norm_states = sorted(normalize_states(states))
+    norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+    norm_dist = sorted({int(d) for d in (distributor_ids or [])})
+    cache_params: dict = {
+        "start": start.isoformat() if start else None,
+        "end": end.isoformat() if end else None,
+    }
+    if norm_states:
+        cache_params["states"] = norm_states
+    if norm_chains:
+        cache_params["chains"] = norm_chains
+    if norm_dist:
+        cache_params["dist"] = norm_dist
+
+    def _compute() -> dict:
+        dist_kw = {"distributor_ids": norm_dist} if norm_dist else {}
+        rows = consumer_rows(
+            tenant_id,
+            start,
+            end,
+            include_archived=False,
+            states=norm_states or None,
+            chains=norm_chains or None,
+            **dist_kw,
+        )
+
+        # Also count approved recaps that may have 0 sampled or dry-demo/spend entries.
+        window = _inclusive_dates_to_window(start, end)
+        custom_st_q = recap_states_q(norm_states or None)
+        custom_ch_q = recap_chains_q(norm_chains or None, is_custom=True)
+        legacy_st_q = recap_states_q(norm_states or None)
+        legacy_ch_q = recap_chains_q(norm_chains or None, is_custom=False)
+
+        custom_qs = _approved_only(
+            _filter_event_window(
+                CustomRecap.objects.filter(
+                    tenant_id=tenant_id, archived_at__isnull=True
+                ),
+                "event__",
+                window,
+            ),
+            "",
+        )
+        legacy_qs = _approved_only(
+            _filter_event_window(
+                Recap.objects.filter(
+                    event__tenant_id=tenant_id, archived_at__isnull=True
+                ),
+                "event__",
+                window,
+            ),
+            "",
+        )
+        if custom_st_q is not None:
+            custom_qs = custom_qs.filter(custom_st_q)
+        if custom_ch_q is not None:
+            custom_qs = custom_qs.filter(custom_ch_q)
+        if legacy_st_q is not None:
+            legacy_qs = legacy_qs.filter(legacy_st_q)
+        if legacy_ch_q is not None:
+            legacy_qs = legacy_qs.filter(legacy_ch_q)
+        if norm_dist:
+            from events.distributor_scope import recap_distributor_q
+
+            custom_qs = custom_qs.filter(recap_distributor_q(norm_dist))
+            legacy_qs = legacy_qs.filter(recap_distributor_q(norm_dist))
+
+        recap_meta: dict[tuple[str, int], dict] = {}
+        onprem_custom_ids: list[int] = []
+        field_custom_ids: list[int] = []
+        field_legacy_ids: list[int] = []
+        field_event_ids: set[int] = set()
+        onprem_account_spend = 0.0
+
+        for (
+            rid,
+            ev_id,
+            tpl_name,
+            tpl_et,
+            ev_et,
+            ev_tpl,
+            req_rt,
+            acct_spend,
+        ) in custom_qs.values_list(
+            "id",
+            "event_id",
+            "custom_recap_template__name",
+            "custom_recap_template__event_type__name",
+            "event__event_type__name",
+            "event__custom_recap_template__name",
+            "event__request__request_type__name",
+            "account_spend_amount",
+        ).iterator():
+            rtype = classify_recap_type_from_names(
+                tpl_name, tpl_et, ev_et, ev_tpl, req_rt
+            )
+            recap_meta[("custom", int(rid))] = {
+                "recap_type": rtype,
+                "event_id": int(ev_id) if ev_id is not None else None,
+            }
+            if rtype == RECAP_TYPE_ONPREM:
+                if acct_spend is not None and float(acct_spend) > 0:
+                    onprem_account_spend += float(acct_spend)
+                else:
+                    onprem_custom_ids.append(int(rid))
+            elif rtype in FIELD_RECAP_TYPES:
+                field_custom_ids.append(int(rid))
+                if ev_id is not None:
+                    field_event_ids.add(int(ev_id))
+
+        for (
+            rid,
+            ev_id,
+            ev_et,
+            ev_tpl,
+            req_rt,
+            acct_spend,
+            tot_eng,
+        ) in legacy_qs.values_list(
+            "id",
+            "event_id",
+            "event__event_type__name",
+            "event__custom_recap_template__name",
+            "event__request__request_type__name",
+            "account_spend_amount",
+            "total_engagements",
+        ).iterator():
+            rtype = classify_recap_type_from_names(ev_et, ev_tpl, req_rt)
+            recap_meta[("legacy", int(rid))] = {
+                "recap_type": rtype,
+                "event_id": int(ev_id) if ev_id is not None else None,
+                "total_engagements": int(tot_eng or 0),
+            }
+            if rtype == RECAP_TYPE_ONPREM and acct_spend is not None and float(acct_spend) > 0:
+                onprem_account_spend += float(acct_spend)
+            elif rtype in FIELD_RECAP_TYPES:
+                field_legacy_ids.append(int(rid))
+                if ev_id is not None:
+                    field_event_ids.add(int(ev_id))
+
+        # Populate fallback account spend & people engaged from custom fields.
+        if onprem_custom_ids:
+            op_pairs: dict[int, list[tuple[str | None, str | None]]] = {}
+            for cid, fname, val in CustomFieldValue.objects.filter(
+                custom_recap_id__in=onprem_custom_ids
+            ).values_list("custom_recap_id", "custom_field__name", "value").iterator():
+                op_pairs.setdefault(int(cid), []).append((fname, val))
+            for cid in onprem_custom_ids:
+                amt = _account_spend_from_fields(op_pairs.get(cid, []))
+                if amt is not None and amt > 0:
+                    onprem_account_spend += float(amt)
+
+        field_people_engaged_extra = 0
+        field_intent_num = 0
+        field_intent_den = 0
+        if field_custom_ids:
+            f_pairs: dict[int, list[tuple[str | None, str | None]]] = {}
+            for cid, fname, val in CustomFieldValue.objects.filter(
+                custom_recap_id__in=field_custom_ids
+            ).values_list("custom_recap_id", "custom_field__name", "value").iterator():
+                f_pairs.setdefault(int(cid), []).append((fname, val))
+            for cid in field_custom_ids:
+                plist = f_pairs.get(cid, [])
+                pe = _people_engaged_from_fields(plist)
+                if pe is not None and pe > 0:
+                    field_people_engaged_extra += int(pe)
+                aud_tmp = {
+                    "first_time_consumers": 0,
+                    "brand_aware_consumers": 0,
+                    "willing_to_purchase": 0,
+                }
+                _add_audience_from_pairs(plist, aud_tmp)
+                if aud_tmp["willing_to_purchase"] > 0:
+                    field_intent_num += int(aud_tmp["willing_to_purchase"])
+
+        if field_legacy_ids:
+            leg_aud = ConsumerEngagements.objects.filter(
+                recap_id__in=field_legacy_ids
+            ).aggregate(
+                c=Coalesce(Sum("total_consumer"), 0),
+                wp=Coalesce(Sum("willing_to_purchase_consumers"), 0),
+            )
+            field_intent_num += int(leg_aud["wp"] or 0)
+            field_intent_den += int(leg_aud["c"] or 0)
+
+        # Compute field hours (clocked duration first, else scheduled duration).
+        field_hours = 0.0
+        if field_event_ids:
+            clocked_by_ev: dict[int, float] = {}
+            for ev_id, cin, cout in AmbassadorEvent.objects.filter(
+                event_id__in=field_event_ids,
+                clock_in_at__isnull=False,
+                clock_out_at__isnull=False,
+            ).values_list("event_id", "clock_in_at", "clock_out_at"):
+                secs = (cout - cin).total_seconds()
+                if 600 <= secs <= 18 * 3600:
+                    clocked_by_ev[int(ev_id)] = clocked_by_ev.get(int(ev_id), 0.0) + (
+                        secs / 3600.0
+                    )
+            for ev_id, st, et in Event.objects.filter(
+                id__in=field_event_ids
+            ).values_list("id", "start_time", "end_time"):
+                eid = int(ev_id)
+                if eid in clocked_by_ev:
+                    field_hours += clocked_by_ev[eid]
+                elif st and et:
+                    secs = (et - st).total_seconds()
+                    if 600 <= secs <= 18 * 3600:
+                        field_hours += secs / 3600.0
+
+        retail_recaps = 0
+        onprem_recaps = 0
+        field_recaps = 0
+        retail_event_ids: set[int] = set()
+        onprem_event_ids: set[int] = set()
+        field_ev_seen: set[int] = set()
+
+        for (_k, _rid), meta in recap_meta.items():
+            rt = meta["recap_type"]
+            eid = meta["event_id"]
+            if rt == RECAP_TYPE_RETAIL:
+                retail_recaps += 1
+                if eid is not None:
+                    retail_event_ids.add(eid)
+            elif rt == RECAP_TYPE_ONPREM:
+                onprem_recaps += 1
+                if eid is not None:
+                    onprem_event_ids.add(eid)
+            elif rt in FIELD_RECAP_TYPES:
+                field_recaps += 1
+                if eid is not None:
+                    field_ev_seen.add(eid)
+
+        retail_sampled = 0
+        onprem_sampled = 0
+        field_sampled = 0
+        retail_doors: set[str] = set()
+        onprem_accounts: set[str] = set()
+        field_venues: set[str] = set()
+
+        for r in rows:
+            rt = r.get("recap_type") or RECAP_TYPE_RETAIL
+            c = int(r.get("consumers") or 0)
+            place = (r.get("store") or "").strip().casefold()
+            if rt == RECAP_TYPE_RETAIL:
+                retail_sampled += c
+                if place:
+                    retail_doors.add(place)
+            elif rt == RECAP_TYPE_ONPREM:
+                onprem_sampled += c
+                if place:
+                    onprem_accounts.add(place)
+            elif rt in FIELD_RECAP_TYPES:
+                field_sampled += c
+                if place:
+                    field_venues.add(place)
+                if r.get("kind") == "custom" and field_intent_num > 0:
+                    field_intent_den += c
+
+        # Channel-scoped conversion totals (retail, onprem, combined store).
+        conv_retail = conversion_window_totals(
+            tenant_id,
+            start,
+            end,
+            states=norm_states or None,
+            chains=norm_chains or None,
+            channel=CHANNEL_RETAIL,
+            **dist_kw,
+        )
+        conv_onprem = conversion_window_totals(
+            tenant_id,
+            start,
+            end,
+            states=norm_states or None,
+            chains=norm_chains or None,
+            channel=CHANNEL_ONPREM,
+            **dist_kw,
+        )
+        conv_store = conversion_window_totals(
+            tenant_id,
+            start,
+            end,
+            states=norm_states or None,
+            chains=norm_chains or None,
+            **dist_kw,
+        )
+
+        store_events = len(retail_event_ids | onprem_event_ids)
+        retail_events = len(retail_event_ids)
+        onprem_events = len(onprem_event_ids)
+        field_events = len(field_ev_seen) or field_recaps
+        store_sampled = retail_sampled + onprem_sampled
+        field_people_engaged = max(field_sampled, field_people_engaged_extra)
+        field_samples_per_hour = (
+            round(field_sampled / field_hours, 1)
+            if field_hours > 0 and field_sampled > 0
+            else None
+        )
+        field_avg_per_event = (
+            round(field_sampled / field_events, 1)
+            if field_events > 0 and field_sampled > 0
+            else None
+        )
+        field_purchase_intent_pct = (
+            round(min(100.0, (field_intent_num / field_intent_den) * 100.0), 1)
+            if field_intent_num > 0 and field_intent_den > 0
+            else None
+        )
+
+        store_recaps = retail_recaps + onprem_recaps
+        has_multiple = bool(
+            (store_recaps > 0 and field_recaps > 0)
+            or (retail_recaps > 0 and onprem_recaps > 0)
+        )
+        return {
+            "has_multiple_channels": has_multiple,
+            "retail_recaps": retail_recaps,
+            "onprem_recaps": onprem_recaps,
+            "field_recaps": field_recaps,
+            "total_recaps": len(recap_meta),
+            "store_events": store_events,
+            "store_sampled": store_sampled,
+            "store_units_sold": int(conv_store["sold"]),
+            "store_conversion_base": int(conv_store["base"]),
+            "store_conversion_pct": _conversion_pct(
+                int(conv_store["sold"]), int(conv_store["base"])
+            ),
+            "store_doors_hit": len(retail_doors | onprem_accounts),
+            "retail_events": retail_events,
+            "retail_sampled": retail_sampled,
+            "retail_units_sold": int(conv_retail["sold"]),
+            "retail_conversion_pct": _conversion_pct(
+                int(conv_retail["sold"]), int(conv_retail["base"])
+            ),
+            "retail_doors_hit": len(retail_doors),
+            "onprem_events": onprem_events,
+            "onprem_sampled": onprem_sampled,
+            "onprem_units_sold": int(conv_onprem["sold"]),
+            "onprem_conversion_pct": _conversion_pct(
+                int(conv_onprem["sold"]), int(conv_onprem["base"])
+            ),
+            "onprem_account_spend": round(onprem_account_spend, 2),
+            "onprem_accounts_hit": len(onprem_accounts),
+            "field_events": field_events,
+            "field_sampled": field_sampled,
+            "field_people_engaged": field_people_engaged,
+            "field_hours": round(field_hours, 1),
+            "field_samples_per_hour": field_samples_per_hour,
+            "field_avg_per_event": field_avg_per_event,
+            "field_purchase_intent_pct": field_purchase_intent_pct,
+            "field_venues_hit": len(field_venues),
+        }
+
+    return cached_tenant_report("tenant_channel_split", tenant_id, cache_params, _compute)
 
 
 # Cap so Program pulse stays a short strip — never a full catalog dump.

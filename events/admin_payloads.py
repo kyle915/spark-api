@@ -339,6 +339,7 @@ class AccountMapPinData:
     location_source: str = "request"
     # Date of the store's newest filed visit (an event with a filed recap).
     last_visit_date: str | None = None
+    channel: str = "retail"
 
 
 LOCATION_REQUEST = "request"
@@ -448,6 +449,8 @@ def _extra_event_pin_candidates(
             "retailer__location__state",
             "location",
             "state",
+            "event_type",
+            "custom_recap_template",
         )
         .only(
             "id",
@@ -463,6 +466,8 @@ def _extra_event_pin_candidates(
             "retailer__location__state__code",
             "location__name",
             "state__code",
+            "event_type__name",
+            "custom_recap_template__name",
         )
         .order_by("-date", "-start_time", "-id")
     )
@@ -691,6 +696,7 @@ def list_account_map_pins(
         point_matches_expected_state,
         trusted_account_map_point,
     )
+    from recaps.recap_types import map_pin_channel_for_type_name
 
     start = max(0, offset)
     eff_tenant = _infer_tenant_id(qs, tenant_id)
@@ -709,6 +715,7 @@ def list_account_map_pins(
             _account_map_pin_queryset(qs)
             .select_related(
                 "status",
+                "request_type",
                 "retailer",
                 "retailer__location",
                 "retailer__location__state",
@@ -759,6 +766,7 @@ def list_account_map_pins(
                 .filter(pk__in=req_ids_needed)
                 .select_related(
                     "status",
+                    "request_type",
                     "retailer",
                     "retailer__location",
                     "retailer__location__state",
@@ -873,6 +881,10 @@ def list_account_map_pins(
             )
             store_key = stores.store_for_request(row.pk)
             visit_count = stores.visit_count(store_key)
+            pin_channel = map_pin_channel_for_type_name(
+                getattr(getattr(row, "request_type", None), "name", None),
+                row.name,
+            )
             pins.append(
                 AccountMapPinData(
                     id=to_base64("Request", row.pk),
@@ -893,6 +905,7 @@ def list_account_map_pins(
                     last_visit_date=_serialize_dt(
                         stores.last_visit(store_key), offset_minutes=0
                     ),
+                    channel=pin_channel,
                 )
             )
         else:
@@ -940,6 +953,11 @@ def list_account_map_pins(
                 or ""
             )
             visit_count = stores.visit_count(skey)
+            ev_channel = map_pin_channel_for_type_name(
+                getattr(getattr(ev, "event_type", None), "name", None),
+                getattr(getattr(ev, "custom_recap_template", None), "name", None),
+                ev.name,
+            )
             pins.append(
                 AccountMapPinData(
                     id=to_base64("Event", ev.pk),
@@ -960,6 +978,7 @@ def list_account_map_pins(
                     last_visit_date=_serialize_dt(
                         stores.last_visit(skey), offset_minutes=0
                     ),
+                    channel=ev_channel,
                 )
             )
     return pins

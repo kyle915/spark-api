@@ -42,6 +42,58 @@ RECAP_TYPE_LABELS: dict[str, str] = dict(RECAP_TYPES)
 
 # CONV (sold ÷ sampled) only means something for these.
 CONVERSION_RECAP_TYPES = frozenset({RECAP_TYPE_RETAIL, RECAP_TYPE_ONPREM})
+FIELD_RECAP_TYPES = frozenset({RECAP_TYPE_EVENT, RECAP_TYPE_GUERILLA})
+
+CHANNEL_ALL = "all"
+CHANNEL_STORE = "store"
+CHANNEL_RETAIL = "retail"
+CHANNEL_ONPREM = "onprem"
+CHANNEL_FIELD = "field"
+
+_CHANNEL_ALIASES: dict[str, tuple[str, frozenset[str] | None]] = {
+    "": (CHANNEL_ALL, None),
+    "all": (CHANNEL_ALL, None),
+    "store": (CHANNEL_STORE, CONVERSION_RECAP_TYPES),
+    "retail_onprem": (CHANNEL_STORE, CONVERSION_RECAP_TYPES),
+    "in_store_and_on_premise": (CHANNEL_STORE, CONVERSION_RECAP_TYPES),
+    "retail": (CHANNEL_RETAIL, frozenset({RECAP_TYPE_RETAIL})),
+    "in_store": (CHANNEL_RETAIL, frozenset({RECAP_TYPE_RETAIL})),
+    "in-store": (CHANNEL_RETAIL, frozenset({RECAP_TYPE_RETAIL})),
+    "onprem": (CHANNEL_ONPREM, frozenset({RECAP_TYPE_ONPREM})),
+    "on_premise": (CHANNEL_ONPREM, frozenset({RECAP_TYPE_ONPREM})),
+    "on-premise": (CHANNEL_ONPREM, frozenset({RECAP_TYPE_ONPREM})),
+    "field": (CHANNEL_FIELD, FIELD_RECAP_TYPES),
+    "events": (CHANNEL_FIELD, FIELD_RECAP_TYPES),
+    "event": (CHANNEL_FIELD, FIELD_RECAP_TYPES),
+    "field_events": (CHANNEL_FIELD, FIELD_RECAP_TYPES),
+}
+
+
+def normalize_channel_filter(
+    channel: str | None,
+) -> tuple[str, frozenset[str] | None]:
+    """Map a UI/GraphQL channel filter string to ``(canonical_key, allowed_types)``."""
+    raw = (channel or "").strip().lower()
+    return _CHANNEL_ALIASES.get(raw, (CHANNEL_ALL, None))
+
+
+def classify_recap_type_from_names(*names: str | None) -> str:
+    """First recognised recap type across ordered name sources, else ``retail``."""
+    for name in names:
+        key = recap_type_for_name(name)
+        if key is not None:
+            return key
+    return RECAP_TYPE_RETAIL
+
+
+def map_pin_channel_for_type_name(*names: str | None) -> str:
+    """Coarse pin channel (``retail`` / ``onprem`` / ``event``) for Account Map."""
+    rtype = classify_recap_type_from_names(*names)
+    if rtype == RECAP_TYPE_ONPREM:
+        return RECAP_TYPE_ONPREM
+    if rtype in FIELD_RECAP_TYPES:
+        return RECAP_TYPE_EVENT
+    return RECAP_TYPE_RETAIL
 
 # First match wins: "Product Seeding" and "Guerilla Activation" must not read
 # as events.

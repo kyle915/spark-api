@@ -385,6 +385,23 @@ def get_program_kpis(ctx: ToolContext, args: dict) -> tuple[dict, int]:
         chains=chains,
         distributor_ids=dist_ids,
     )
+    channel_split = None
+    if states != [_IMPOSSIBLE_STATE] and chains != [_IMPOSSIBLE_CHAIN]:
+        try:
+            from recaps.tenant_overview import tenant_channel_split
+
+            split = tenant_channel_split(
+                ctx.tenant_id,
+                start,
+                end,
+                states=states,
+                chains=chains,
+                distributor_ids=dist_ids,
+            )
+            if split.get("total_recaps"):
+                channel_split = split
+        except Exception:  # noqa: BLE001
+            channel_split = None
     return (
         {
             "brand": ctx.tenant_name,
@@ -396,6 +413,7 @@ def get_program_kpis(ctx: ToolContext, args: dict) -> tuple[dict, int]:
             ),
             "current_period": current,
             "previous_period": previous,
+            **({"channel_split": channel_split} if channel_split else {}),
         },
         1,
     )
@@ -734,6 +752,22 @@ def get_consumer_breakdown(ctx: ToolContext, args: dict) -> tuple[dict, int]:
     )
     key = {"store": "by_store", "state": "by_state", "week": "by_week"}[by]
     rows = data[key]
+    channel_split = None
+    try:
+        from recaps.tenant_overview import tenant_channel_split
+
+        split = tenant_channel_split(
+            ctx.tenant_id,
+            start,
+            end,
+            states=states,
+            chains=chains,
+            distributor_ids=dist_ids,
+        )
+        if split.get("has_multiple_channels"):
+            channel_split = split
+    except Exception:  # noqa: BLE001
+        channel_split = None
     base.update(
         {
             "basis": (
@@ -748,6 +782,7 @@ def get_consumer_breakdown(ctx: ToolContext, args: dict) -> tuple[dict, int]:
             "store_count": data["store_count"],
             "state_count": data["state_count"],
             "rows": rows,
+            **({"channel_split": channel_split} if channel_split else {}),
         }
     )
     return base, len(rows)

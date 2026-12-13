@@ -1022,10 +1022,12 @@ def _build_conversion_kpis(
     states: list[str] | None = None,
     chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
+    channel: str | None = None,
 ) -> TenantConversionKpis:
     dist_kw = {"distributor_ids": distributor_ids} if distributor_ids else {}
+    ch_kw = {"channel": channel} if channel else {}
     data = tenant_conversion_kpis(
-        tenant_id, start=start, end=end, states=states, chains=chains, **dist_kw
+        tenant_id, start=start, end=end, states=states, chains=chains, **dist_kw, **ch_kw
     )
     return TenantConversionKpis(
         sold=int(data["sold"]),
@@ -3694,6 +3696,7 @@ class CampaignReportQueries:
         end_date: str,
         states: list[str] | None = None,
         chains: list[str] | None = None,
+        channel: str | None = None,
     ) -> TenantConversionKpis:
         """Retail + On-Premise conversion (sold ÷ engagements) for a date window.
 
@@ -3719,6 +3722,7 @@ class CampaignReportQueries:
                 return None
             dids = _caller_distributor_ids(info, target_tenant_id)
             dist_kw = {"distributor_ids": dids} if dids else {}
+            ch_kw = {"channel": channel} if channel else {}
             return _build_conversion_kpis(
                 target_tenant_id,
                 start_d,
@@ -3726,6 +3730,7 @@ class CampaignReportQueries:
                 states=states,
                 chains=chains,
                 **dist_kw,
+                **ch_kw,
             )
 
         try:
@@ -5412,6 +5417,42 @@ class ConsumerBreakdown:
     state_count: int
 
 
+@strawberry.type
+class TenantChannelSplit:
+    """Side-by-side scorecard separating In-Store Retail, On-Premise, and Field Events."""
+
+    has_multiple_channels: bool
+    retail_recaps: int
+    onprem_recaps: int
+    field_recaps: int
+    total_recaps: int
+    store_events: int
+    store_sampled: int
+    store_units_sold: int
+    store_conversion_base: int
+    store_conversion_pct: float | None
+    store_doors_hit: int
+    retail_events: int
+    retail_sampled: int
+    retail_units_sold: int
+    retail_conversion_pct: float | None
+    retail_doors_hit: int
+    onprem_events: int
+    onprem_sampled: int
+    onprem_units_sold: int
+    onprem_conversion_pct: float | None
+    onprem_account_spend: float
+    onprem_accounts_hit: int
+    field_events: int
+    field_sampled: int
+    field_people_engaged: int
+    field_hours: float
+    field_samples_per_hour: float | None
+    field_avg_per_event: float | None
+    field_purchase_intent_pct: float | None
+    field_venues_hit: int
+
+
 def _iso_date(raw):
     if not raw:
         return None
@@ -5612,6 +5653,7 @@ class ReportSubscriptionQueries:
         end_date: str | None = None,
         states: list[str] | None = None,
         chains: list[str] | None = None,
+        channel: str | None = None,
     ) -> ConsumerBreakdown | None:
         """Consumers sampled by week, by store and by state, from one pass so
         each split adds up to the same total. Approved recaps, windowed by
@@ -5631,8 +5673,9 @@ class ReportSubscriptionQueries:
 
             dids = _caller_distributor_ids(info, target)
             dist_kw = {"distributor_ids": dids} if dids else {}
+            ch_kw = {"channel": channel} if channel else {}
             return tenant_consumer_breakdown(
-                target, start_d, end_d, states=states, chains=chains, **dist_kw
+                target, start_d, end_d, states=states, chains=chains, **dist_kw, **ch_kw
             )
 
         try:
@@ -5651,6 +5694,44 @@ class ReportSubscriptionQueries:
             store_count=data["store_count"],
             state_count=data["state_count"],
         )
+
+    @strawberry.field(permission_classes=[StrictIsAuthenticated])
+    async def tenant_channel_split(
+        self,
+        info: strawberry.Info,
+        tenant_id: strawberry.ID,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
+    ) -> TenantChannelSplit | None:
+        """Channel-separated scorecard (In-Store Retail, On-Premise, and Field Events)."""
+        service = _CampaignReportService()
+        try:
+            target = await service.resolve_target_tenant_id(info, tenant_id)
+        except Exception:  # noqa: BLE001
+            return None
+        if target is None:
+            return None
+        start_d, end_d = _iso_date(start_date), _iso_date(end_date)
+
+        def _build():
+            from recaps.tenant_overview import tenant_channel_split
+
+            dids = _caller_distributor_ids(info, target)
+            dist_kw = {"distributor_ids": dids} if dids else {}
+            return tenant_channel_split(
+                target, start_d, end_d, states=states, chains=chains, **dist_kw
+            )
+
+        try:
+            data = await _run_report_offthread(_build)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("tenantChannelSplit failed tenant=%s: %s", target, exc)
+            return None
+        if not data:
+            return None
+        return TenantChannelSplit(**data)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def tenant_photo_gallery(

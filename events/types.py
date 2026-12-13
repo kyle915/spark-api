@@ -1783,6 +1783,8 @@ class AccountMapPin:
     location_source: str = "request"
     # The store's newest filed visit (ISO datetime), None when never visited.
     last_visit_date: str | None = None
+    # Coarse activation channel ("retail" | "onprem" | "event") for Account Map filters.
+    channel: str | None = None
 
 
 @strawberry.type

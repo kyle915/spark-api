@@ -170,6 +170,7 @@ type AccountMapPin {
   storeKey: String!
   locationSource: String!
   lastVisitDate: String
+  channel: String
 }
 
 type AccountMapPlaceIntelType {
@@ -10204,7 +10205,7 @@ type Query {
   tenantKpis(tenantId: ID!, year: Int = null, states: [String!] = null, chains: [String!] = null): TenantKpis!
   tenantActivationBreakdown(tenantId: ID!, startDate: String = null, endDate: String = null): TenantActivationBreakdown!
   tenantProgramHealth(tenantId: ID!, startDate: String = null, endDate: String = null): TenantProgramHealth!
-  tenantConversionKpis(tenantId: ID!, startDate: String!, endDate: String!, states: [String!] = null, chains: [String!] = null): TenantConversionKpis!
+  tenantConversionKpis(tenantId: ID!, startDate: String!, endDate: String!, states: [String!] = null, chains: [String!] = null, channel: String = null): TenantConversionKpis!
   tenantSkuPulse(tenantId: ID!, startDate: String!, endDate: String!, states: [String!] = null, chains: [String!] = null): TenantSkuPulse!
   tenantFieldCadence(tenantId: ID!, states: [String!] = null, chains: [String!] = null): TenantFieldCadence!
   clientTodayCompletion(tenantId: ID!, lookbackDays: Int = null, states: [String!] = null, chains: [String!] = null): ClientTodayCompletion!
@@ -10225,7 +10226,8 @@ type Query {
   programShareLink(tenantId: ID = null): ProgramShareLink!
   tenantRecapFieldTotals(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): [RecapFieldTotalSection!]!
   tenantFieldEfficiency(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): FieldEfficiency
-  tenantConsumerBreakdown(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): ConsumerBreakdown
+  tenantConsumerBreakdown(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null, channel: String = null): ConsumerBreakdown
+  tenantChannelSplit(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): TenantChannelSplit
   tenantPhotoGallery(tenantId: ID!, startDate: String = null, endDate: String = null, state: String = null, store: String = null, category: String = null, includePaperwork: Boolean! = false, first: Int! = 60, offset: Int! = 0, picksOnly: Boolean! = false, states: [String!] = null, chains: [String!] = null): PhotoGalleryPage!
   tenantBoothDayCounting(tenantId: ID!): Boolean!
   myReportSubscription(tenantId: ID = null): Boolean!
@@ -14193,6 +14195,39 @@ type TenantAiAnswer {
   answer: String!
   reason: String
   chart: AiChart
+}
+
+type TenantChannelSplit {
+  hasMultipleChannels: Boolean!
+  retailRecaps: Int!
+  onpremRecaps: Int!
+  fieldRecaps: Int!
+  totalRecaps: Int!
+  storeEvents: Int!
+  storeSampled: Int!
+  storeUnitsSold: Int!
+  storeConversionBase: Int!
+  storeConversionPct: Float
+  storeDoorsHit: Int!
+  retailEvents: Int!
+  retailSampled: Int!
+  retailUnitsSold: Int!
+  retailConversionPct: Float
+  retailDoorsHit: Int!
+  onpremEvents: Int!
+  onpremSampled: Int!
+  onpremUnitsSold: Int!
+  onpremConversionPct: Float
+  onpremAccountSpend: Float!
+  onpremAccountsHit: Int!
+  fieldEvents: Int!
+  fieldSampled: Int!
+  fieldPeopleEngaged: Int!
+  fieldHours: Float!
+  fieldSamplesPerHour: Float
+  fieldAvgPerEvent: Float
+  fieldPurchaseIntentPct: Float
+  fieldVenuesHit: Int!
 }
 
 type TenantCompetitorMentions {

@@ -241,6 +241,39 @@ def week_facts(
             "note": "Conversion counts retail and on-premise events only.",
         }
 
+    try:
+        from recaps.tenant_overview import tenant_channel_split
+
+        ch_split = tenant_channel_split(tenant_id, start, end)
+        if (ch_split["retail_recaps"] + ch_split["onprem_recaps"]) > 0 and ch_split[
+            "field_recaps"
+        ] > 0:
+            facts["channel_split"] = {
+                "in_store_and_on_premise": {
+                    "events": ch_split["store_events"],
+                    "consumers_sampled": ch_split["store_sampled"],
+                    "units_sold": ch_split["store_units_sold"],
+                    "conversion_percent": ch_split["store_conversion_pct"],
+                    **(
+                        {"account_spend": ch_split["onprem_account_spend"]}
+                        if ch_split["onprem_account_spend"] > 0
+                        else {}
+                    ),
+                },
+                "field_events": {
+                    "events": ch_split["field_events"],
+                    "consumers_sampled": ch_split["field_sampled"],
+                    "people_engaged": ch_split["field_people_engaged"],
+                    **(
+                        {"samples_per_hour": ch_split["field_samples_per_hour"]}
+                        if ch_split["field_samples_per_hour"] is not None
+                        else {}
+                    ),
+                },
+            }
+    except Exception:  # noqa: BLE001
+        pass
+
     stores = [r for r in breakdown["by_store"] if r["kind"] in LABELED_KINDS][:MAX_STORES]
     if stores:
         facts["stores"] = [
@@ -363,6 +396,23 @@ def fallback_weekly_summary(facts: dict, period: str = PERIOD_WEEK) -> str:
             f"{conv['sampled_at_those_events']} consumers sampled at retail and "
             "on-premise events."
         )
+    ch_split = facts.get("channel_split")
+    if isinstance(ch_split, dict):
+        store_lane = ch_split.get("in_store_and_on_premise") or {}
+        field_lane = ch_split.get("field_events") or {}
+        if store_lane.get("events") and field_lane.get("events"):
+            s_ev = int(store_lane["events"])
+            f_ev = int(field_lane["events"])
+            s_sm = int(store_lane.get("consumers_sampled") or 0)
+            f_sm = int(field_lane.get("consumers_sampled") or 0)
+            field_rate = field_lane.get("samples_per_hour")
+            rate_txt = f" ({field_rate} samples/hr)" if field_rate else ""
+            p2 += (
+                f" By channel, in-store and on-premise samplings accounted for "
+                f"{s_sm} sampled across {s_ev} {'demo' if s_ev == 1 else 'demos'}, "
+                f"while field events reached {f_sm} sampled across {f_ev} "
+                f"{'event' if f_ev == 1 else 'events'}{rate_txt}."
+            )
 
     paragraphs = [p1, p2]
     if period == PERIOD_MONTH:

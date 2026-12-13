@@ -288,19 +288,29 @@ def consumer_rows(
     states: list[str] | None = None,
     chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
+    channel: str | None = None,
 ) -> list[dict]:
     """One row per approved recap that recorded consumers sampled.
 
     Each row: ``kind`` ("custom" / "legacy"), ``id``, ``day``, ``store``,
-    ``state``, ``consumers``, and ``store_kind="venue"`` when ``store`` is an
-    event venue taken from a walk-in title. ``include_archived=False`` also leaves out
-    archived recaps (the dashboard totals count them today; the sentences
-    written from these rows must not).
+    ``state``, ``consumers``, ``recap_type`` ("retail" / "onprem" / "event" /
+    "guerilla" / "seeding"), and ``store_kind="venue"`` when ``store`` is an
+    event venue. ``include_archived=False`` also leaves out archived recaps
+    (the dashboard totals count them today; the sentences written from these
+    rows must not). ``channel`` optionally narrows to one channel lens
+    (``all`` / ``store`` / ``retail`` / ``onprem`` / ``field``).
     """
     from events.distributor_scope import recap_distributor_q
     from events.retailer_aliases import accepted_alias_map
     from events.routing import extract_state_code
+    from recaps.recap_types import (
+        FIELD_RECAP_TYPES,
+        classify_recap_type_from_names,
+        normalize_channel_filter,
+    )
     from utils.graphql.territory import recap_chains_q, recap_states_q
+
+    _norm_channel, allowed_types = normalize_channel_filter(channel)
 
     live = {} if include_archived else {"archived_at__isnull": True}
     custom_st_q = recap_states_q(states)
@@ -351,6 +361,10 @@ def consumer_rows(
             "event__address",
             "event__name",
             "event__event_type__name",
+            "custom_recap_template__name",
+            "custom_recap_template__event_type__name",
+            "event__custom_recap_template__name",
+            "event__request__request_type__name",
         )
     )
     for (
@@ -368,27 +382,44 @@ def consumer_rows(
         address,
         event_name,
         event_type,
+        tpl_name,
+        tpl_event_type,
+        ev_tpl_name,
+        req_type_name,
     ) in custom.iterator():
+        rtype = classify_recap_type_from_names(
+            tpl_name, tpl_event_type, event_type, ev_tpl_name, req_type_name
+        )
+        if allowed_types is not None and rtype not in allowed_types:
+            continue
         if template_id:
             template_ids.add(int(template_id))
+        where_info = _where(
+            aliases,
+            event_name,
+            address,
+            event_type,
+            _numbered(recap_retailer, store_number),
+            retailer,
+            req_retailer,
+            req_name,
+        )
+        if (
+            rtype in FIELD_RECAP_TYPES
+            and not (recap_retailer or retailer or req_retailer)
+            and where_info.get("store")
+        ):
+            where_info = {**where_info, "store_kind": KIND_VENUE}
         placed[recap_id] = {
             "event": event_id,
             "kind": "custom",
             "id": recap_id,
             "day": day.date(),
+            "recap_type": rtype,
             # The recap's own retailer first (the eventRetailer resolver's
             # order), with its store number when one is known; then the
             # place a walk-in title names.
-            **_where(
-                aliases,
-                event_name,
-                address,
-                event_type,
-                _numbered(recap_retailer, store_number),
-                retailer,
-                req_retailer,
-                req_name,
-            ),
+            **where_info,
             # The event's state, then the recap's own, then the address.
             "state": state or recap_state or extract_state_code(address) or "",
         }
@@ -459,6 +490,8 @@ def consumer_rows(
             "recap__event__address",
             "recap__event__name",
             "recap__event__event_type__name",
+            "recap__event__custom_recap_template__name",
+            "recap__event__request__request_type__name",
         )
     )
     for (
@@ -475,7 +508,30 @@ def consumer_rows(
         address,
         event_name,
         event_type,
+        ev_tpl_name,
+        req_type_name,
     ) in engagements.iterator():
+        rtype = classify_recap_type_from_names(
+            event_type, ev_tpl_name, req_type_name
+        )
+        if allowed_types is not None and rtype not in allowed_types:
+            continue
+        where_info = _where(
+            aliases,
+            event_name,
+            address,
+            event_type,
+            recap_retailer,
+            retailer,
+            req_retailer,
+            req_name,
+        )
+        if (
+            rtype in FIELD_RECAP_TYPES
+            and not (recap_retailer or retailer or req_retailer)
+            and where_info.get("store")
+        ):
+            where_info = {**where_info, "store_kind": KIND_VENUE}
         row = legacy.setdefault(
             recap_id,
             {
@@ -483,18 +539,10 @@ def consumer_rows(
                 "kind": "legacy",
                 "id": recap_id,
                 "day": day.date(),
+                "recap_type": rtype,
                 # Same order as the custom path: the recap's own retailer
                 # wins, its own state fills in for the event's.
-                **_where(
-                    aliases,
-                    event_name,
-                    address,
-                    event_type,
-                    recap_retailer,
-                    retailer,
-                    req_retailer,
-                    req_name,
-                ),
+                **where_info,
                 "state": state or recap_state or extract_state_code(address) or "",
                 "consumers": 0,
             },
@@ -524,13 +572,16 @@ def tenant_consumer_breakdown(
     states: list[str] | None = None,
     chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
+    channel: str | None = None,
 ) -> dict:
+    from recaps.recap_types import CHANNEL_ALL, normalize_channel_filter
     from recaps.report_cache import cached_tenant_report
     from utils.graphql.territory import normalize_chains, normalize_states
 
     norm_states = sorted(normalize_states(states))
     norm_chains = sorted(normalize_chains(chains), key=str.casefold)
     norm_dist = sorted({int(d) for d in (distributor_ids or [])})
+    norm_channel, _allowed = normalize_channel_filter(channel)
     params: dict = {
         "start": start.isoformat() if start else None,
         "end": end.isoformat() if end else None,
@@ -541,6 +592,8 @@ def tenant_consumer_breakdown(
         params["chains"] = norm_chains
     if norm_dist:
         params["dist"] = norm_dist
+    if norm_channel != CHANNEL_ALL:
+        params["channel"] = norm_channel
     return cached_tenant_report(
         "tenant_consumer_breakdown",
         tenant_id,
@@ -553,6 +606,7 @@ def tenant_consumer_breakdown(
                 states=norm_states,
                 chains=norm_chains,
                 distributor_ids=norm_dist or None,
+                channel=norm_channel,
             ),
             start,
             end,

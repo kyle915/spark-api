@@ -1101,6 +1101,7 @@ def build_native_recap_buyer_rollup(
         ProductSamples,
         Recap,
     )
+    from recaps.recap_types import CONVERSION_RECAP_TYPES, recap_type_key
     from recaps.tenant_overview import (
         _conversion_pct,
         _conversion_sample_base_from_fields,
@@ -1126,14 +1127,18 @@ def build_native_recap_buyer_rollup(
             "state",
             "location",
             "location__state",
+            "custom_recap_template",
+            "custom_recap_template__event_type",
             "event",
             "event__retailer",
             "event__state",
             "event__location",
             "event__location__state",
             "event__event_type",
+            "event__custom_recap_template",
             "event__request",
             "event__request__retailer",
+            "event__request__request_type",
         )
     )
     legacy_recaps = list(
@@ -1153,10 +1158,20 @@ def build_native_recap_buyer_rollup(
             "event__location",
             "event__location__state",
             "event__event_type",
+            "event__custom_recap_template",
             "event__request",
             "event__request__retailer",
+            "event__request__request_type",
         )
     )
+    # Scope retail Buyer Proof Packs strictly to In-Store & On-Premise doors
+    # whenever store activations exist so one-off field events/festivals do
+    # not skew per-door retail velocity benchmarks.
+    store_custom = [r for r in custom_recaps if recap_type_key(r) in CONVERSION_RECAP_TYPES]
+    store_legacy = [r for r in legacy_recaps if recap_type_key(r) in CONVERSION_RECAP_TYPES]
+    if store_custom or store_legacy:
+        custom_recaps = store_custom
+        legacy_recaps = store_legacy
 
     pairs: dict[int, list[tuple[str | None, str | None]]] = {}
     custom_sample_sums: dict[int, int] = {}
