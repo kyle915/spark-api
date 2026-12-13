@@ -709,7 +709,8 @@ def test_roi_pacing_ntb_short_circuit_and_cfv_index_scan():
     reason="ArrayField migrations run on PostgreSQL CI shard suite",
 )
 @pytest.mark.django_db(transaction=True)
-def test_pg_wave25_coverage_pins_and_signal_counts_end_to_end():
+def test_pg_wave25_coverage_pins_and_signal_counts_end_to_end(settings):
+    settings.GS_BUCKET_NAME = "spark-test-bucket"
     from brand_insights.models import BuyerPitchDeck, PhotoWallPin
     from events import models as em
     from pilot.models import WorkspaceAuditLog, WorkspaceMembership
@@ -814,6 +815,7 @@ def test_pg_wave25_coverage_pins_and_signal_counts_end_to_end():
     assert len(refs) == 1
     assert refs[0]["photo_id"] == str(rf.id)
     assert refs[0]["recap_uuid"] == str(recap.uuid)
+    assert refs[0]["url"].endswith("recap_files/wave25/shelf.jpg")
 
     wall = photo_wall.get_photo_wall(staff_access, pinned_only=True)
     assert wall["total"] == 1
