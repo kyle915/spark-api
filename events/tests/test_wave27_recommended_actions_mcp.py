@@ -264,6 +264,10 @@ def test_focus_filtering_validation_and_limit_capping():
     counts = {"oos_count": 3, "leads_count": 2, "deck_activity_count": 4}
 
     with (
+        patch(
+            "spark_mcp.tools._brand_workspace_access",
+            return_value=SimpleNamespace(can_view_consolidated=True),
+        ),
         patch("brand_insights.service.brand_view", return_value=view) as spy_view,
         patch(
             "recaps.store_signals.list_account_map_store_signals",
@@ -411,6 +415,10 @@ def test_ba_pii_scrubbing_across_all_sources_and_links():
 
     with (
         patch(
+            "spark_mcp.tools._brand_workspace_access",
+            return_value=SimpleNamespace(can_view_consolidated=True),
+        ),
+        patch(
             "spark_mcp.privacy.ambassador_names",
             return_value=[ba_name, ba_standin],
         ),
@@ -476,6 +484,10 @@ def test_territory_impossible_scope_and_agency_distributor_isolation():
     counts = {"oos_count": 2, "leads_count": 2, "deck_activity_count": 5}
 
     with (
+        patch(
+            "spark_mcp.tools._brand_workspace_access",
+            return_value=SimpleNamespace(can_view_consolidated=True),
+        ),
         patch("brand_insights.service.brand_view", return_value=view) as spy_view,
         patch(
             "recaps.store_signals.list_account_map_store_signals",
@@ -601,6 +613,10 @@ def test_actionable_deep_links_for_recommendations_signals_and_decks():
         },  # no store_key, no chain, no address
     ]
     with (
+        patch(
+            "spark_mcp.tools._brand_workspace_access",
+            return_value=SimpleNamespace(can_view_consolidated=True),
+        ),
         patch("brand_insights.service.brand_view", return_value=view),
         patch(
             "recaps.store_signals.list_account_map_store_signals",
