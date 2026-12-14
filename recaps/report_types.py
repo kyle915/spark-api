@@ -23,8 +23,11 @@ from __future__ import annotations
 import inspect
 import logging
 import math
+import re
+import uuid
 from datetime import date, datetime, timedelta
 from typing import Any, Literal, assert_never
+from urllib.parse import quote, urlencode, urlsplit
 
 import strawberry
 from asgiref.sync import sync_to_async
@@ -456,6 +459,15 @@ class CampaignReportAiAnswer:
 
 
 @strawberry.type
+class TenantAiSource:
+    """One grounded internal Spark link backing a :class:`TenantAiAnswer`."""
+
+    tool: str
+    label: str
+    link: str
+
+
+@strawberry.type
 class TenantAiAnswer:
     """Result of an on-demand freeform Q&A over ONE client's whole dataset.
 
@@ -473,12 +485,460 @@ class TenantAiAnswer:
     the question is naturally answered by one; it is null whenever no chart
     is warranted (or ``ok`` is false). A present-but-garbled chart from the
     model also yields null — the text ``answer`` is never affected.
+
+    ``sources`` carries grounded internal Spark navigation links for the
+    active scope (recap, event, or tenant overview) so Ask Spark can render
+    clickable source chips and 1-click follow-up actions.
     """
 
     ok: bool
     answer: str
     reason: str | None = None
     chart: AiChart | None = None
+    sources: list[TenantAiSource] = strawberry.field(default_factory=list)
+
+
+_TENANT_AI_SAFE_STORE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_TENANT_AI_EMAIL_RE = re.compile(
+    r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+)
+_TENANT_AI_PHONE_RE = re.compile(
+    r"(?<!\w)(?:\+?1[-.\s]?)?(?:\(\d{3}\)|\d{3})[-.\s]?\d{3}[-.\s]?\d{4}(?!\w)"
+)
+_TENANT_AI_BA_PLACEHOLDER_RE = re.compile(
+    r"\bthe\s+brand\s+ambassador\b", re.IGNORECASE
+)
+_TENANT_AI_BA_LABEL_RE = re.compile(
+    r"\b(?:ba|brand\s+ambassador|ambassador)\s*[:=-]\s*[^,|()]+",
+    re.IGNORECASE,
+)
+
+
+def _is_safe_internal_spark_link(link: str) -> bool:
+    """Only allow relative internal Spark paths (never external, protocol-relative, or traversal)."""
+    clean = (link or "").strip()
+    if not clean or any(ch in clean for ch in ("\r", "\n", "\x00")):
+        return False
+    if not clean.startswith("/") or clean.startswith("//") or clean.startswith("/\\"):
+        return False
+    parsed = urlsplit(clean)
+    if parsed.scheme or parsed.netloc:
+        return False
+    if ".." in parsed.path.split("/"):
+        return False
+    return True
+
+
+def _safe_uuid_token(raw: Any) -> str | None:
+    """Extract a canonical UUID string from a raw UUID or Relay global ID, else None."""
+    from recaps.scoped_ai import _split_id
+
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    _type_name, token = _split_id(text)
+    if not token:
+        return None
+    try:
+        return str(uuid.UUID(token))
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def _safe_store_key_token(raw: Any) -> str | None:
+    """Validate a store key path segment (alphanumeric, hyphen, underscore only)."""
+    text = str(raw or "").strip()
+    if not text or not _TENANT_AI_SAFE_STORE_KEY_RE.fullmatch(text):
+        return None
+    return text
+
+
+def _scrub_tenant_ai_source_text(
+    raw: Any,
+    *,
+    ba_names: list[str],
+    client_safe: bool,
+) -> str:
+    """Clean a source label / venue query string and scrub BA PII when ``client_safe``."""
+    text = " ".join(str(raw or "").split())
+    if not text:
+        return ""
+    text = _TENANT_AI_EMAIL_RE.sub("", text)
+    text = _TENANT_AI_PHONE_RE.sub("", text)
+    if client_safe:
+        text = _TENANT_AI_BA_LABEL_RE.sub("", text)
+        for name in sorted({n.strip() for n in ba_names if n and n.strip()}, key=len, reverse=True):
+            parts = name.split()
+            if len(parts) >= 2:
+                pattern = r"(?<!\w)" + r"\s+".join(map(re.escape, parts)) + r"(?!\w)"
+                text = re.sub(pattern, "", text, flags=re.IGNORECASE)
+            elif len(name) >= 3:
+                # Single-word BA handle: scrub when exact match or parenthesized/prefixed.
+                if text.casefold() == name.casefold():
+                    text = ""
+                else:
+                    text = re.sub(
+                        r"\(\s*" + re.escape(name) + r"\s*\)",
+                        "",
+                        text,
+                        flags=re.IGNORECASE,
+                    )
+                    text = re.sub(
+                        r"(?:[-|·:]|\bw\/|\bwith)\s*" + re.escape(name) + r"(?!\w)",
+                        "",
+                        text,
+                        flags=re.IGNORECASE,
+                    )
+        text = _TENANT_AI_BA_PLACEHOLDER_RE.sub("", text)
+
+    # Remove empty parens/brackets and stray separators left after scrubbing.
+    text = re.sub(r"\(\s*[,;:\-|·/]*\s*\)", "", text)
+    text = re.sub(r"\[\s*[,;:\-|·/]*\s*\]", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"(?:\s*(?:[-|·:,/]|\bw/|\bwith))+\s*$", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"^(?:[-|·:,/]\s*)+", "", text)
+    text = " ".join(text.split())
+    if len(text) > 90:
+        text = text[:89].rstrip() + "…"
+    return text
+
+
+def _parse_scope_block_metadata(block: Any) -> dict[str, Any]:
+    """Extract header metadata and optional attributes from a ScopeBlock, dict, or string."""
+    meta: dict[str, Any] = {
+        "scope_header": "",
+        "recap_name": "",
+        "store_name": "",
+        "venue": "",
+        "event_name": "",
+        "uuid": None,
+        "recap_uuid": None,
+        "event_uuid": None,
+        "is_custom": None,
+        "recap_kind": None,
+        "store_key": None,
+        "ba_names": [],
+    }
+    if block is None:
+        return meta
+
+    def _get(key: str) -> Any:
+        if isinstance(block, dict):
+            return block.get(key)
+        return getattr(block, key, None)
+
+    text = block if isinstance(block, str) else (_get("text") or "")
+    for field in (
+        "uuid",
+        "recap_uuid",
+        "event_uuid",
+        "is_custom",
+        "recap_kind",
+        "store_key",
+    ):
+        val = _get(field)
+        if val is not None:
+            meta[field] = val
+
+    for field in ("recap_name", "store_name", "venue", "event_name"):
+        val = _get(field)
+        if isinstance(val, str) and val.strip():
+            meta[field] = val.strip()
+
+    raw_ba = _get("ba_names")
+    if isinstance(raw_ba, (list, tuple, set)):
+        meta["ba_names"].extend(str(n).strip() for n in raw_ba if str(n or "").strip())
+
+    if isinstance(text, str) and text:
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or ":" not in line:
+                continue
+            prefix, value = line.split(":", 1)
+            key = prefix.strip().upper()
+            val = value.strip()
+            if not val:
+                continue
+            if key == "SCOPE" and not meta["scope_header"]:
+                meta["scope_header"] = val
+            elif key == "RECAP" and not meta["recap_name"]:
+                meta["recap_name"] = val
+            elif key == "STORE" and not meta["store_name"]:
+                meta["store_name"] = val
+            elif key == "VENUE" and not meta["venue"]:
+                meta["venue"] = val
+            elif key == "EVENT" and not meta["event_name"]:
+                meta["event_name"] = val
+            elif key == "BA":
+                meta["ba_names"].append(val)
+
+    return meta
+
+
+def _build_tenant_ai_sources(
+    scope_kind: Literal["tenant", "recap", "event"],
+    block: Any,
+    recap_token: str = "",
+    event_token: str = "",
+    *,
+    client_safe: bool = True,
+    record_uuid: str | None = None,
+    is_custom: bool | None = None,
+    store_key: str | None = None,
+    store_name: str | None = None,
+    ba_names: list[str] | None = None,
+) -> list[TenantAiSource]:
+    """Build grounded, URL-safe internal Spark source links for a ``tenantAiAnswer`` response."""
+    from recaps.scoped_ai import _split_id
+
+    raw_sources: list[TenantAiSource] = []
+
+    if scope_kind == "tenant":
+        raw_sources.extend(
+            [
+                TenantAiSource(
+                    tool="tenant_performance",
+                    label="Program performance",
+                    link="/client-dashboard#performance",
+                ),
+                TenantAiSource(
+                    tool="tenant_recommended_actions",
+                    label="Recommended actions",
+                    link="/client-dashboard#recommended-actions",
+                ),
+            ]
+        )
+    else:
+        meta = _parse_scope_block_metadata(block)
+        all_ba_names = list(meta["ba_names"])
+        if ba_names:
+            all_ba_names.extend(str(n).strip() for n in ba_names if str(n or "").strip())
+
+        resolved_store_key = _safe_store_key_token(store_key or meta["store_key"])
+
+        if scope_kind == "recap":
+            recap_uuid = (
+                _safe_uuid_token(record_uuid)
+                or _safe_uuid_token(meta["recap_uuid"])
+                or _safe_uuid_token(meta["uuid"])
+                or _safe_uuid_token(recap_token)
+            )
+            if is_custom is not None:
+                custom_flag = bool(is_custom)
+            elif meta["is_custom"] is not None:
+                custom_flag = bool(meta["is_custom"])
+            elif meta["recap_kind"]:
+                custom_flag = str(meta["recap_kind"]).strip().lower() == "custom"
+            elif "(custom)" in meta["scope_header"].lower():
+                custom_flag = True
+            elif "(legacy)" in meta["scope_header"].lower():
+                custom_flag = False
+            else:
+                type_name, _tok = _split_id(recap_token)
+                custom_flag = type_name in {"CustomRecap", "customrecap"}
+
+            if recap_uuid:
+                recap_label = (
+                    _scrub_tenant_ai_source_text(
+                        meta["recap_name"],
+                        ba_names=all_ba_names,
+                        client_safe=client_safe,
+                    )
+                    or "Filed recap"
+                )
+                recap_link = (
+                    f"/recap/view-custom/{quote(recap_uuid, safe='')}"
+                    if custom_flag
+                    else f"/recap/view/{quote(recap_uuid, safe='')}"
+                )
+                raw_sources.append(
+                    TenantAiSource(
+                        tool="recap_scope",
+                        label=recap_label,
+                        link=recap_link,
+                    )
+                )
+
+            resolved_store = _scrub_tenant_ai_source_text(
+                store_name or meta["store_name"] or meta["venue"],
+                ba_names=all_ba_names,
+                client_safe=client_safe,
+            )
+            if resolved_store_key:
+                raw_sources.append(
+                    TenantAiSource(
+                        tool="store_profile",
+                        label=resolved_store or "Store profile",
+                        link=f"/store/{quote(resolved_store_key, safe='')}",
+                    )
+                )
+            elif resolved_store:
+                raw_sources.append(
+                    TenantAiSource(
+                        tool="account_map",
+                        label=resolved_store,
+                        link=f"/account-map?{urlencode({'q': resolved_store})}",
+                    )
+                )
+
+            if resolved_store:
+                raw_sources.append(
+                    TenantAiSource(
+                        tool="repeat_wave",
+                        label="Schedule repeat wave",
+                        link=f"/requests/create?{urlencode({'venue': resolved_store})}",
+                    )
+                )
+
+        elif scope_kind == "event":
+            event_uuid = (
+                _safe_uuid_token(record_uuid)
+                or _safe_uuid_token(meta["event_uuid"])
+                or _safe_uuid_token(meta["uuid"])
+                or _safe_uuid_token(event_token)
+            )
+            if event_uuid:
+                event_label = (
+                    _scrub_tenant_ai_source_text(
+                        meta["event_name"],
+                        ba_names=all_ba_names,
+                        client_safe=client_safe,
+                    )
+                    or "Event details"
+                )
+                raw_sources.append(
+                    TenantAiSource(
+                        tool="event_scope",
+                        label=event_label,
+                        link=f"/event/view/{quote(event_uuid, safe='')}",
+                    )
+                )
+
+            resolved_venue = _scrub_tenant_ai_source_text(
+                store_name
+                or meta["store_name"]
+                or meta["venue"]
+                or meta["event_name"],
+                ba_names=all_ba_names,
+                client_safe=client_safe,
+            )
+            if resolved_store_key:
+                raw_sources.append(
+                    TenantAiSource(
+                        tool="store_profile",
+                        label=resolved_venue or "Store profile",
+                        link=f"/store/{quote(resolved_store_key, safe='')}",
+                    )
+                )
+            elif resolved_venue:
+                raw_sources.append(
+                    TenantAiSource(
+                        tool="account_map",
+                        label=resolved_venue,
+                        link=f"/account-map?{urlencode({'q': resolved_venue})}",
+                    )
+                )
+
+            if resolved_venue:
+                raw_sources.append(
+                    TenantAiSource(
+                        tool="repeat_wave",
+                        label="Schedule repeat wave",
+                        link=f"/requests/create?{urlencode({'venue': resolved_venue})}",
+                    )
+                )
+
+    deduped: list[TenantAiSource] = []
+    seen_links: set[str] = set()
+    for src in raw_sources:
+        if not src.label or not _is_safe_internal_spark_link(src.link):
+            continue
+        if src.link in seen_links:
+            continue
+        seen_links.add(src.link)
+        deduped.append(src)
+    return deduped
+
+
+def _resolve_recap_source_meta(
+    tenant_id: int, raw_id: str, *, client_safe: bool
+) -> dict[str, Any]:
+    """Best-effort DB metadata lookup for recap-scoped AI source links."""
+    try:
+        from recaps.models import CustomRecap
+        from recaps.scoped_ai import _ba_names, _load_recap, _store_name
+        from recaps.store_places import tenant_places
+
+        recap = _load_recap(tenant_id, raw_id, client_safe=client_safe)
+        if recap is None:
+            return {}
+        event_id = getattr(recap, "event_id", None)
+        skey: str | None = None
+        if event_id:
+            try:
+                skey = tenant_places(tenant_id).for_event_ids([event_id]).get(event_id)
+            except Exception:  # noqa: BLE001
+                skey = None
+        ba_names = (
+            _ba_names([recap], getattr(recap, "event", None)) if client_safe else []
+        )
+        return {
+            "record_uuid": str(recap.uuid) if getattr(recap, "uuid", None) else None,
+            "is_custom": isinstance(recap, CustomRecap),
+            "store_key": skey,
+            "store_name": _store_name(recap) or None,
+            "ba_names": ba_names,
+        }
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _resolve_event_source_meta(
+    tenant_id: int, raw_id: str, *, client_safe: bool
+) -> dict[str, Any]:
+    """Best-effort DB metadata lookup for event-scoped AI source links."""
+    try:
+        from recaps.models import CustomRecap, Recap
+        from recaps.scoped_ai import _ba_names, _load_event
+        from recaps.store_places import tenant_places
+
+        event = _load_event(tenant_id, raw_id, client_safe=client_safe)
+        if event is None:
+            return {}
+        skey: str | None = None
+        try:
+            skey = tenant_places(tenant_id).for_event_ids([event.id]).get(event.id)
+        except Exception:  # noqa: BLE001
+            skey = None
+
+        req = getattr(event, "request", None)
+        venue = (
+            getattr(getattr(event, "retailer", None), "name", None)
+            or getattr(getattr(req, "retailer", None), "name", None)
+            or getattr(req, "retailer_name", None)
+            or None
+        )
+        ba_names: list[str] = []
+        if client_safe:
+            everyone = list(
+                Recap.objects.filter(event_id=event.id).select_related(
+                    "ambassador__user"
+                )
+            ) + list(
+                CustomRecap.objects.filter(event_id=event.id).select_related(
+                    "ambassador__user"
+                )
+            )
+            ba_names = _ba_names(everyone, event)
+
+        return {
+            "record_uuid": str(event.uuid) if getattr(event, "uuid", None) else None,
+            "store_key": skey,
+            "store_name": str(venue).strip() if venue else None,
+            "ba_names": ba_names,
+        }
+    except Exception:  # noqa: BLE001
+        return {}
 
 
 @strawberry.type
@@ -3211,21 +3671,51 @@ class CampaignReportQueries:
                     target_tenant_id, recap_token, client_safe=client_safe
                 )
                 if block is None:
-                    return "missing-recap", None
-                return "recap", block
+                    return "missing-recap", None, []
+                meta = _resolve_recap_source_meta(
+                    target_tenant_id, recap_token, client_safe=client_safe
+                )
+                sources = _build_tenant_ai_sources(
+                    "recap",
+                    block,
+                    recap_token,
+                    event_token,
+                    client_safe=client_safe,
+                    **meta,
+                )
+                return "recap", block, sources
             if event_token:
                 block = build_event_scope(
                     target_tenant_id, event_token, client_safe=client_safe
                 )
                 if block is None:
-                    return "missing-event", None
-                return "event", block
-            return "tenant", build_tenant_overview(
+                    return "missing-event", None, []
+                meta = _resolve_event_source_meta(
+                    target_tenant_id, event_token, client_safe=client_safe
+                )
+                sources = _build_tenant_ai_sources(
+                    "event",
+                    block,
+                    recap_token,
+                    event_token,
+                    client_safe=client_safe,
+                    **meta,
+                )
+                return "event", block, sources
+            overview = build_tenant_overview(
                 target_tenant_id, client_safe=client_safe
             )
+            sources = _build_tenant_ai_sources(
+                "tenant",
+                overview,
+                recap_token,
+                event_token,
+                client_safe=client_safe,
+            )
+            return "tenant", overview, sources
 
         try:
-            kind, payload = await run_offthread(_build)
+            kind, payload, sources = await run_offthread(_build)
         except Exception:
             logger.exception(
                 "tenant_ai_answer load failed tenant=%s", target_tenant_id
@@ -3299,7 +3789,11 @@ class CampaignReportQueries:
             )
 
         return TenantAiAnswer(
-            ok=True, answer=answer, reason=None, chart=_build_ai_chart(chart)
+            ok=True,
+            answer=answer,
+            reason=None,
+            chart=_build_ai_chart(chart),
+            sources=sources,
         )
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])

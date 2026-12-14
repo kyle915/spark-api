@@ -14210,6 +14210,13 @@ type TenantAiAnswer {
   answer: String!
   reason: String
   chart: AiChart
+  sources: [TenantAiSource!]!
+}
+
+type TenantAiSource {
+  tool: String!
+  label: String!
+  link: String!
 }
 
 type TenantChannelSplit {
