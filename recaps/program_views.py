@@ -57,7 +57,11 @@ def public_program_view(request: HttpRequest, token: str) -> JsonResponse:
 
     from tenants.models import Tenant
 
-    tenant = Tenant.objects.filter(id=tenant_id, program_share_enabled=True).first()
+    tenant = (
+        Tenant.objects.prefetch_related("themes")
+        .filter(id=tenant_id, program_share_enabled=True)
+        .first()
+    )
     if tenant is None:
         return JsonResponse(_NOT_AVAILABLE, status=404)
     expires = tenant.program_share_expires_at
@@ -70,7 +74,7 @@ def public_program_view(request: HttpRequest, token: str) -> JsonResponse:
         payload = cached_tenant_report(
             "public_program_share",
             tenant.id,
-            {"v": 1},
+            {"v": 2},
             lambda: build_program_share(tenant),
             ttl=300,
             deepcopy_result=False,

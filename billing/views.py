@@ -157,21 +157,27 @@ def _verify_or_4xx(token: str) -> int | HttpResponse:
     try:
         return verify_invoice_token(token)
     except SignatureExpired:
-        return JsonResponse(
+        resp = JsonResponse(
             {
                 "error": "expired",
                 "message": "This invoice link has expired. Please ask for a fresh link.",
             },
             status=410,
         )
+        resp["Cache-Control"] = "private, no-store"
+        resp["X-Robots-Tag"] = "noindex, nofollow"
+        return resp
     except (BadSignature, ValueError):
-        return JsonResponse(
+        resp = JsonResponse(
             {
                 "error": "invalid",
                 "message": "This invoice link is invalid or has been tampered with.",
             },
             status=400,
         )
+        resp["Cache-Control"] = "private, no-store"
+        resp["X-Robots-Tag"] = "noindex, nofollow"
+        return resp
 
 
 def _load_invoice_or_404(invoice_id: int):
@@ -185,9 +191,12 @@ def _load_invoice_or_404(invoice_id: int):
         .first()
     )
     if invoice is None:
-        return JsonResponse(
+        resp = JsonResponse(
             {"error": "not_found", "message": "Invoice not found."}, status=404
         )
+        resp["Cache-Control"] = "private, no-store"
+        resp["X-Robots-Tag"] = "noindex, nofollow"
+        return resp
     return invoice
 
 
@@ -264,7 +273,10 @@ def _public_invoice_sync(token: str) -> HttpResponse:
         return loaded
     invoice: models.Invoice = loaded
 
-    return JsonResponse({"invoice": _invoice_payload(invoice)})
+    response = JsonResponse({"invoice": _invoice_payload(invoice)})
+    response["Cache-Control"] = "private, no-store"
+    response["X-Robots-Tag"] = "noindex, nofollow"
+    return response
 
 
 @csrf_exempt
@@ -339,6 +351,7 @@ def _public_invoice_pdf_sync(request: HttpRequest, token: str) -> HttpResponse:
         f'inline; filename="{invoice.number or f"invoice-{invoice_id}"}.pdf"'
     )
     response["X-PDF-Cache"] = "HIT" if cache_hit else "MISS"
+    response["X-Robots-Tag"] = "noindex, nofollow"
     return response
 
 

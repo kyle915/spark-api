@@ -611,6 +611,26 @@ def _tenant_db_stamp(tenant_id: int, domain: str = "all") -> str:
     return stamp
 
 
+def tenant_data_stamp(tenant_id: int, *, domain: str = "all") -> str:
+    """Return a version + DB mutation stamp for ``tenant_id`` scoped to ``domain``.
+
+    Combines the tenant's signal/dashboard cache versions with
+    :func:`_tenant_db_stamp` (falling back to in-process mutation epochs when
+    DB stamp SQL is unavailable, e.g. SQLite unit tests).
+    """
+    _ensure_signals_connected()
+    tid = int(tenant_id)
+    dom = domain if domain in _STAMP_SQL_BY_DOMAIN else "all"
+    dash_version = cache.get(f"dashboard:version:recap_dashboard:{tid}", 0)
+    sig_version = cache.get(f"report_cache:version:{tid}", 0)
+    db_stamp = _tenant_db_stamp(tid, domain=dom)
+    if db_stamp == "nostamp":
+        te = _TENANT_MUTATION_EPOCH.get(tid, 0)
+        ge = _REPORT_MUTATION_EPOCH
+        return f"{dom}:{dash_version}:{sig_version}:nostamp:{te}:{ge}"
+    return f"{dom}:{dash_version}:{sig_version}:{db_stamp}"
+
+
 def build_tenant_report_cache_key(
     query_name: str,
     tenant_id: int,

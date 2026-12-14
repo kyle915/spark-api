@@ -24,7 +24,7 @@ from __future__ import annotations
 import html as _html
 from decimal import Decimal
 
-from recaps.pdf import _PDF_BASE_CSS
+from recaps.pdf import _PDF_BASE_CSS, _spark_mark_src
 
 # The brand the invoice is issued BY (the agency). Ignite is veteran-owned
 # field marketing; the header reads "<Ignite>  ·  Invoice for <client>".
@@ -93,6 +93,7 @@ def _build_invoice_html(invoice, line_items) -> str:
         else ""
     )
 
+    mark_src = _spark_mark_src(invert=False)
     return f"""
 <!doctype html>
 <html>
@@ -103,6 +104,7 @@ def _build_invoice_html(invoice, line_items) -> str:
   <body>
     <header class="inv-header">
       <div class="brand">
+        <img class="spark-mark" src="{mark_src}" alt="Spark by Ignite" />
         <p class="agency">{_esc(_AGENCY_NAME)}</p>
         <p class="eyebrow">Invoice</p>
       </div>
@@ -170,7 +172,7 @@ _INVOICE_CSS = """
             display: inline-block;
             padding: 3px 10px;
             border-radius: 999px;
-            font-size: 9px;
+            font-size: 10px;
             font-weight: 700;
             text-transform: uppercase;
             letter-spacing: 0.08em;
@@ -187,7 +189,7 @@ _INVOICE_CSS = """
         }
         .label {
             margin: 0 0 4px 0;
-            font-size: 9px;
+            font-size: 10px;
             color: #6b7280;
             text-transform: uppercase;
             letter-spacing: 0.08em;
@@ -215,7 +217,7 @@ _INVOICE_CSS = """
             text-align: left;
             text-transform: uppercase;
             letter-spacing: 0.06em;
-            font-size: 8px;
+            font-size: 10px;
             color: #6b7280;
             border-bottom: 1px solid #e5e7eb;
             padding: 7px 8px;

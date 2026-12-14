@@ -168,6 +168,7 @@ class CampaignReportData:
     ambassadors: list[CampaignReportBa] = field(default_factory=list)
     highlights: list[CampaignReportQuote] = field(default_factory=list)
     rebates: CampaignReportRebates | None = None
+    brand: dict | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -575,6 +576,7 @@ def report_request_queryset():
         Request.objects.filter(deleted_at__isnull=True)
         .select_related("tenant")
         .prefetch_related(
+            "tenant__themes",
             "event_set",
             "event_set__location",
             "event_set__state",
@@ -677,6 +679,11 @@ def build_campaign_report(
 
     tenant = getattr(request_obj, "tenant", None)
     brand_name = getattr(tenant, "name", None) or ""
+    brand_payload: dict | None = None
+    if tenant is not None:
+        from recaps.share_render import tenant_brand_payload
+
+        brand_payload = tenant_brand_payload(tenant)
 
     rebates_summary: CampaignReportRebates | None = None
     event_ids = [ev.id for ev in events if getattr(ev, "id", None)]
@@ -745,6 +752,7 @@ def build_campaign_report(
         ambassadors=_collect_ambassadors(legacy_recaps, custom_recaps),
         highlights=_collect_highlights(legacy_recaps, custom_recaps),
         rebates=rebates_summary,
+        brand=brand_payload,
     )
 
 
@@ -758,6 +766,7 @@ def report_to_dict(data: CampaignReportData) -> dict:
     return {
         "requestId": str(data.request_id),
         "brandName": data.brand_name,
+        "brand": data.brand,
         "title": data.title,
         "dateRange": data.date_range,
         "generatedAt": data.generated_at,

@@ -61,7 +61,17 @@ class TestProgramShare(BaseGraphQLTestCase):
         assert res.status_code == 200
         body = json.loads(res.content)
         assert body["brand"] == "Share Brand"
-        assert set(body) == {"brand", "generatedAt", "totals", "markets", "photos"}
+        assert set(body) == {
+            "brand",
+            "brandMeta",
+            "brandLogoUrl",
+            "periodStart",
+            "periodEnd",
+            "generatedAt",
+            "totals",
+            "markets",
+            "photos",
+        }
         assert set(body["totals"]) == {
             "activations",
             "events",

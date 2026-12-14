@@ -131,21 +131,27 @@ def _verify_or_4xx(token: str):
     try:
         return verify_recap_token(token)
     except SignatureExpired:
-        return JsonResponse(
+        resp = JsonResponse(
             {
                 "error": "expired",
                 "message": "This recap link has expired. Please ask for a fresh link.",
             },
             status=410,
         )
+        resp["Cache-Control"] = "no-store"
+        resp["X-Robots-Tag"] = "noindex, nofollow"
+        return resp
     except (BadSignature, ValueError):
-        return JsonResponse(
+        resp = JsonResponse(
             {
                 "error": "invalid",
                 "message": "This recap link is invalid or has been tampered with.",
             },
             status=400,
         )
+        resp["Cache-Control"] = "no-store"
+        resp["X-Robots-Tag"] = "noindex, nofollow"
+        return resp
 
 
 @csrf_exempt
@@ -158,10 +164,16 @@ def public_recap_view(request: HttpRequest, token: str) -> HttpResponse:
 
     recap = load_shared_recap(kind, recap_id)
     if recap is None or not _is_client_visible(recap):
-        return JsonResponse(
+        resp = JsonResponse(
             {"error": "not_found", "message": "Recap not found."}, status=404
         )
-    return JsonResponse({"recap": recap_to_public_dict(kind, recap)})
+        resp["Cache-Control"] = "no-store"
+        resp["X-Robots-Tag"] = "noindex, nofollow"
+        return resp
+    resp = JsonResponse({"recap": recap_to_public_dict(kind, recap)})
+    resp["Cache-Control"] = "private, no-store"
+    resp["X-Robots-Tag"] = "noindex, nofollow"
+    return resp
 
 
 _PUBLIC_RECAP_PDF_CACHE_TTL_SECONDS = 600
@@ -249,6 +261,7 @@ def _public_recap_pdf_sync(request: HttpRequest, token: str) -> HttpResponse:
     response["Content-Disposition"] = f'inline; filename="recap-{slug}.pdf"'
     response["X-PDF-Cache"] = "HIT" if cache_hit else "MISS"
     response["Cache-Control"] = "private, max-age=300"
+    response["X-Robots-Tag"] = "noindex, nofollow"
     return response
 
 
@@ -336,3 +349,211 @@ def public_recap_signoff_view(request: HttpRequest, token: str) -> HttpResponse:
         return JsonResponse({"error": "invalid", "message": str(e)}, status=400)
     notify_ops_signoff(recap, kind=kind)
     return JsonResponse({"recap": recap_to_public_dict(kind, recap)})
+
+
+_RECAP_VIEW_BEACON_THROTTLE_SECONDS = 600
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def public_recap_view_beacon(request: HttpRequest, token: str) -> HttpResponse:
+    """Cache-throttled view beacon for ``/r/:token`` (zero DB migrations)."""
+    from brand_insights.pitch_views import _is_automated_preview
+
+    verified = _verify_or_4xx(token)
+    if isinstance(verified, HttpResponse):
+        return verified
+    kind, recap_id = verified
+
+    recap = load_shared_recap(kind, recap_id)
+    if recap is None or not _is_client_visible(recap):
+        resp = JsonResponse(
+            {"error": "not_found", "message": "Recap not found."}, status=404
+        )
+        resp["Cache-Control"] = "no-store"
+        resp["X-Robots-Tag"] = "noindex, nofollow"
+        return resp
+
+    if _is_automated_preview(request):
+        resp = JsonResponse({"ok": True, "recorded": False})
+        resp["Cache-Control"] = "no-store"
+        resp["X-Robots-Tag"] = "noindex, nofollow"
+        return resp
+
+    ip = client_ip(request) or "unknown"
+    ip_hash = hashlib.sha256(ip.encode("utf-8")).hexdigest()[:16]
+    tok_hash = hashlib.sha256((token or "").encode("utf-8")).hexdigest()[:16]
+    throttle_key = f"pub_recap_view:v1:{kind}:{recap_id}:{ip_hash}:{tok_hash}"
+    throttled = False
+    try:
+        throttled = not cache.add(
+            throttle_key, 1, timeout=_RECAP_VIEW_BEACON_THROTTLE_SECONDS
+        )
+    except Exception:  # noqa: BLE001 — fail open if cache unavailable
+        throttled = False
+    if throttled:
+        resp = JsonResponse({"ok": True, "recorded": False})
+        resp["Cache-Control"] = "no-store"
+        resp["X-Robots-Tag"] = "noindex, nofollow"
+        return resp
+
+    event = getattr(recap, "event", None)
+    tenant = getattr(event, "tenant", None) or getattr(recap, "tenant", None)
+    recorded = False
+    if tenant is not None and getattr(tenant, "pk", None) is not None:
+        try:
+            from pilot.models import WorkspaceAuditLog
+
+            recap_uuid = str(getattr(recap, "uuid", "") or "")
+            target_id = (recap_uuid or f"{kind}:{recap_id}")[:100]
+            recap_name = (
+                getattr(recap, "name", None)
+                or getattr(event, "name", None)
+                or "Shared recap"
+            ).strip()
+            WorkspaceAuditLog.objects.create(
+                tenant=tenant,
+                actor=None,
+                category="recap_share",
+                action="view",
+                target_type="recap_share",
+                target_id=target_id,
+                summary=f"Shared recap viewed: {recap_name}"[:500],
+                metadata={
+                    "kind": kind,
+                    "recapId": int(recap_id),
+                    "recapUuid": recap_uuid,
+                    "ipHash": ip_hash,
+                },
+            )
+            recorded = True
+        except Exception:  # noqa: BLE001 — never 500 a view beacon
+            logger.warning(
+                "public recap view beacon audit write failed kind=%s id=%s",
+                kind,
+                recap_id,
+                exc_info=True,
+            )
+
+    resp = JsonResponse({"ok": True, "recorded": recorded})
+    resp["Cache-Control"] = "no-store"
+    resp["X-Robots-Tag"] = "noindex, nofollow"
+    return resp
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def public_recap_inquiry_view(request: HttpRequest, token: str) -> HttpResponse:
+    """Buyer CTA submission ("Request sample cases / expansion doors") from ``/r/:token``."""
+    from brand_insights.pitch_views import (
+        _parse_inquiry_payload,
+        send_public_buyer_inquiry,
+    )
+    from tenants.models import parse_recipient_emails
+    from utils.abuse.limiter import hit
+
+    verified = _verify_or_4xx(token)
+    if isinstance(verified, HttpResponse):
+        return verified
+    kind, recap_id = verified
+
+    recap = load_shared_recap(kind, recap_id)
+    if recap is None or not _is_client_visible(recap):
+        resp = JsonResponse(
+            {"error": "not_found", "message": "Recap not found."}, status=404
+        )
+        resp["Cache-Control"] = "no-store"
+        resp["X-Robots-Tag"] = "noindex, nofollow"
+        return resp
+
+    ip = client_ip(request)
+    ip_lim = hit(f"recap_inquiry_ip:{ip}", limit=10, window_seconds=3600)
+    tok_lim = hit(f"recap_inquiry_tok:{kind}:{recap_id}", limit=20, window_seconds=3600)
+    if not ip_lim.allowed or not tok_lim.allowed:
+        resp = JsonResponse(
+            {
+                "error": "rate_limited",
+                "message": "Too many requests right now — please wait a bit and try again.",
+            },
+            status=429,
+        )
+        retry = max(
+            int(getattr(ip_lim, "retry_after", 0)),
+            int(getattr(tok_lim, "retry_after", 0)),
+            1,
+        )
+        resp["Retry-After"] = str(retry)
+        resp["Cache-Control"] = "no-store"
+        resp["X-Robots-Tag"] = "noindex, nofollow"
+        return resp
+
+    parsed, err = _parse_inquiry_payload(request)
+    if err is not None or parsed is None:
+        return err  # type: ignore[return-value]
+
+    event = getattr(recap, "event", None)
+    tenant = getattr(event, "tenant", None) or getattr(recap, "tenant", None)
+    brand_name = getattr(tenant, "name", None) or "Spark Brand"
+    recap_title = (
+        getattr(recap, "name", None)
+        or getattr(event, "name", None)
+        or brand_name
+    ).strip()
+    source_label = f"Shared Recap: {recap_title}"
+    recap_uuid = str(getattr(recap, "uuid", "") or "")
+    target_id = recap_uuid or f"recap:{kind}:{recap_id}"
+
+    recipients: list[str] = []
+    raw_recips = getattr(tenant, "recap_recipient_emails", None) or ""
+    if isinstance(raw_recips, str):
+        recipients.extend(parse_recipient_emails(raw_recips))
+    elif isinstance(raw_recips, (list, tuple)):
+        recipients.extend(str(e) for e in raw_recips if e)
+
+    persisted = False
+    if tenant is not None:
+        try:
+            from brand_insights.pitch_decks import record_public_buyer_inquiry
+
+            persisted = bool(
+                record_public_buyer_inquiry(
+                    tenant=tenant,
+                    source_kind="recap",
+                    token=token,
+                    deck=None,
+                    source_title=source_label,
+                    target_id_override=target_id,
+                    **parsed,
+                )
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception(
+                "recap buyer inquiry audit persist failed kind=%s id=%s",
+                kind,
+                recap_id,
+            )
+
+    sent = send_public_buyer_inquiry(
+        brand_name=brand_name,
+        source_label=source_label,
+        recipients=recipients,
+        **parsed,
+    )
+    if not sent and not persisted:
+        resp = JsonResponse(
+            {
+                "error": "send_failed",
+                "message": "We couldn't send your inquiry right now. Please try again in a moment.",
+            },
+            status=503,
+        )
+        resp["Cache-Control"] = "no-store"
+        resp["X-Robots-Tag"] = "noindex, nofollow"
+        return resp
+
+    resp = JsonResponse(
+        {"ok": True, "message": "Request sent — the brand team will follow up shortly."}
+    )
+    resp["Cache-Control"] = "no-store"
+    resp["X-Robots-Tag"] = "noindex, nofollow"
+    return resp

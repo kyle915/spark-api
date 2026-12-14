@@ -1214,8 +1214,11 @@ def locked_pitch_deck_preview(deck: BuyerPitchDeck) -> dict[str, Any]:
     }
 
 
-def unlocked_pitch_deck_payload(deck: BuyerPitchDeck) -> dict[str, Any]:
-    record_pitch_deck_view(deck)
+def unlocked_pitch_deck_payload(
+    deck: BuyerPitchDeck, *, record_view: bool = True
+) -> dict[str, Any]:
+    if record_view:
+        record_pitch_deck_view(deck)
     return _sanitize_public_deck_payload(deck)
 
 
@@ -1364,15 +1367,27 @@ def refresh_pitch_merchandising_lift(
     snapshot_lift: Any = None,
 ) -> dict[str, Any]:
     """Return fresh merchandising lift + non-expired Before/After photo URLs for
-    `/pitch/:token` reads (cached 10m per deck scope)."""
+    `/pitch/:token` reads (cached 10m per deck scope + shelf_readings stamp)."""
+    from recaps.report_cache import tenant_data_stamp
+
     scope_digest = hashlib.sha256(
         f"{(deck.retailer_filter or '').strip().lower()}|{(deck.market_filter or '').strip().lower()}".encode(
             "utf-8"
         )
     ).hexdigest()[:16]
+    try:
+        shelf_stamp = tenant_data_stamp(deck.tenant_id, domain="shelf_readings")
+    except Exception:  # noqa: BLE001
+        shelf_stamp = ""
+    stamp_digest = (
+        hashlib.sha256(str(shelf_stamp).encode("utf-8")).hexdigest()[:16]
+        if shelf_stamp
+        else "0"
+    )
     cache_key = (
-        f"pitch_merch_lift:v1:{deck.tenant_id}:"
-        f"{deck.period_start.isoformat()}:{deck.period_end.isoformat()}:{scope_digest}"
+        f"pitch_merch_lift:v2:{deck.tenant_id}:"
+        f"{deck.period_start.isoformat()}:{deck.period_end.isoformat()}:"
+        f"{scope_digest}:{stamp_digest}"
     )
     try:
         from django.core.cache import cache
@@ -1509,6 +1524,8 @@ def record_public_buyer_inquiry(
     deck: BuyerPitchDeck | None = None,
     store_key: str = "",
     store_name: str = "",
+    source_title: str = "",
+    target_id_override: str = "",
 ) -> Any:
     """Persist a public buyer inquiry in WorkspaceAuditLog(category='buyer_inquiry')
     and fan out an instant PushNotification to brand + Ignite ops inboxes."""
@@ -1527,13 +1544,15 @@ def record_public_buyer_inquiry(
     intent_label = BUYER_INQUIRY_INTENT_LABELS[intent_key]
 
     raw_source = (source_kind or "program").strip().lower()
-    if raw_source in {"pitch", "program", "store_dossier"}:
+    if raw_source in {"pitch", "program", "store_dossier", "recap", "report"}:
         norm_source_kind = raw_source
     else:
         norm_source_kind = "program"
 
     clean_store_key = (store_key or "").strip()[:120]
     clean_store_name = (store_name or "").strip()[:160]
+    clean_source_title = (source_title or "").strip()[:180]
+    clean_target_id = (target_id_override or "").strip()[:100]
 
     deck_uuid = str(getattr(deck, "uuid", "") or "") if deck is not None else ""
     if deck is not None:
@@ -1542,16 +1561,36 @@ def record_public_buyer_inquiry(
         target_id = (deck_uuid or f"pitch:{tenant.id}")[:100]
     elif norm_source_kind == "store_dossier":
         deck_title = (
-            f"Store Dossier: {clean_store_name}"
-            if clean_store_name
-            else f"Store Dossier: {(tenant.name or 'Brand').strip()}"
+            clean_source_title
+            or (
+                f"Store Dossier: {clean_store_name}"
+                if clean_store_name
+                else f"Store Dossier: {(tenant.name or 'Brand').strip()}"
+            )
         )[:180]
         target_type = "store_dossier"
-        target_id = (clean_store_key or f"store_dossier:{tenant.id}")[:100]
+        target_id = (clean_target_id or clean_store_key or f"store_dossier:{tenant.id}")[:100]
+    elif norm_source_kind == "recap":
+        deck_title = (
+            clean_source_title
+            or f"Shared Recap: {(tenant.name or 'Brand').strip()}"
+        )[:180]
+        target_type = "recap_share"
+        target_id = (clean_target_id or f"recap:{tenant.id}")[:100]
+    elif norm_source_kind == "report":
+        deck_title = (
+            clean_source_title
+            or f"Campaign Report: {(tenant.name or 'Brand').strip()}"
+        )[:180]
+        target_type = "campaign_report"
+        target_id = (clean_target_id or f"report:{tenant.id}")[:100]
     else:
-        deck_title = f"Live Program Summary: {(tenant.name or 'Brand').strip()}"[:180]
+        deck_title = (
+            clean_source_title
+            or f"Live Program Summary: {(tenant.name or 'Brand').strip()}"
+        )[:180]
         target_type = "program_share"
-        target_id = f"program:{tenant.id}"[:100]
+        target_id = (clean_target_id or f"program:{tenant.id}")[:100]
 
     retailer_scope = (
         (company or "").strip()

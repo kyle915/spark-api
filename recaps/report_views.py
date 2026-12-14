@@ -195,21 +195,27 @@ def _verify_or_4xx(token: str) -> int | HttpResponse:
     try:
         return verify_report_token(token)
     except SignatureExpired:
-        return JsonResponse(
+        resp = JsonResponse(
             {
                 "error": "expired",
                 "message": "This report link has expired. Please ask for a fresh link.",
             },
             status=410,
         )
+        resp["Cache-Control"] = "no-store"
+        resp["X-Robots-Tag"] = "noindex, nofollow"
+        return resp
     except (BadSignature, ValueError):
-        return JsonResponse(
+        resp = JsonResponse(
             {
                 "error": "invalid",
                 "message": "This report link is invalid or has been tampered with.",
             },
             status=400,
         )
+        resp["Cache-Control"] = "no-store"
+        resp["X-Robots-Tag"] = "noindex, nofollow"
+        return resp
 
 
 def _build_report_or_404(request_id: int):
@@ -243,9 +249,12 @@ def _public_report_sync(token: str) -> HttpResponse:
 
     meta = _load_report_request_meta(request_id)
     if meta is None:
-        return JsonResponse(
+        resp = JsonResponse(
             {"error": "not_found", "message": "Report not found."}, status=404
         )
+        resp["Cache-Control"] = "no-store"
+        resp["X-Robots-Tag"] = "noindex, nofollow"
+        return resp
 
     def _compute_dict() -> dict | None:
         from django.utils import timezone
@@ -269,7 +278,7 @@ def _public_report_sync(token: str) -> HttpResponse:
         report_dict = cached_tenant_report(
             "public_campaign_report",
             int(tenant_id),
-            {"rid": int(request_id), "u": updated_str},
+            {"rid": int(request_id), "u": updated_str, "v": 2},
             _compute_dict,
             ttl=180,
             deepcopy_result=False,
@@ -279,12 +288,16 @@ def _public_report_sync(token: str) -> HttpResponse:
         report_dict = _compute_dict()
 
     if report_dict is None:
-        return JsonResponse(
+        resp = JsonResponse(
             {"error": "not_found", "message": "Report not found."}, status=404
         )
+        resp["Cache-Control"] = "no-store"
+        resp["X-Robots-Tag"] = "noindex, nofollow"
+        return resp
 
     response = JsonResponse({"report": report_dict})
     response["Cache-Control"] = "private, max-age=180"
+    response["X-Robots-Tag"] = "noindex, nofollow"
     return response
 
 
@@ -327,9 +340,12 @@ def _public_report_pdf_sync(request: HttpRequest, token: str) -> HttpResponse:
     # report_service.get_report_request(request_id) call.
     meta = _load_report_request_meta(request_id)
     if meta is None:
-        return JsonResponse(
+        resp = JsonResponse(
             {"error": "not_found", "message": "Report not found."}, status=404
         )
+        resp["Cache-Control"] = "no-store"
+        resp["X-Robots-Tag"] = "noindex, nofollow"
+        return resp
 
     cache_key = _report_pdf_cache_key(request_id, meta)
     pdf_bytes: bytes | None = None
@@ -367,6 +383,7 @@ def _public_report_pdf_sync(request: HttpRequest, token: str) -> HttpResponse:
         f'inline; filename="campaign-report-{request_id}.pdf"'
     )
     response["X-PDF-Cache"] = "HIT" if cache_hit else "MISS"
+    response["X-Robots-Tag"] = "noindex, nofollow"
     return response
 
 
@@ -377,3 +394,128 @@ async def public_report_pdf_view(request: HttpRequest, token: str) -> HttpRespon
     from utils.db import run_offthread
 
     return await run_offthread(_public_report_pdf_sync, request, token)
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def public_report_inquiry_view(request: HttpRequest, token: str) -> HttpResponse:
+    """Buyer CTA submission ("Request sample cases / expansion doors") from ``/report/:token``."""
+    from brand_insights.pitch_views import (
+        _parse_inquiry_payload,
+        send_public_buyer_inquiry,
+    )
+    from tenants.models import parse_recipient_emails
+    from utils.abuse.limiter import hit
+
+    verified = _verify_or_4xx(token)
+    if isinstance(verified, HttpResponse):
+        return verified
+    request_id = verified
+
+    patched = (
+        getattr(report_service.get_report_request, "__module__", "")
+        != "recaps.report_service"
+    )
+    if patched:
+        req_obj = report_service.get_report_request(request_id)
+    else:
+        from events.models import Request
+
+        req_obj = (
+            Request.objects.select_related("tenant")
+            .filter(id=request_id, deleted_at__isnull=True)
+            .first()
+        )
+    if req_obj is None:
+        resp = JsonResponse(
+            {"error": "not_found", "message": "Report not found."}, status=404
+        )
+        resp["Cache-Control"] = "no-store"
+        resp["X-Robots-Tag"] = "noindex, nofollow"
+        return resp
+
+    ip = client_ip(request)
+    ip_lim = hit(f"report_inquiry_ip:{ip}", limit=10, window_seconds=3600)
+    tok_lim = hit(f"report_inquiry_tok:{request_id}", limit=20, window_seconds=3600)
+    if not ip_lim.allowed or not tok_lim.allowed:
+        resp = JsonResponse(
+            {
+                "error": "rate_limited",
+                "message": "Too many requests right now — please wait a bit and try again.",
+            },
+            status=429,
+        )
+        retry = max(
+            int(getattr(ip_lim, "retry_after", 0)),
+            int(getattr(tok_lim, "retry_after", 0)),
+            1,
+        )
+        resp["Retry-After"] = str(retry)
+        resp["Cache-Control"] = "no-store"
+        resp["X-Robots-Tag"] = "noindex, nofollow"
+        return resp
+
+    parsed, err = _parse_inquiry_payload(request)
+    if err is not None or parsed is None:
+        return err  # type: ignore[return-value]
+
+    tenant = getattr(req_obj, "tenant", None)
+    brand_name = getattr(tenant, "name", None) or "Spark Brand"
+    report_title = (getattr(req_obj, "name", None) or brand_name).strip()
+    source_label = f"Campaign Report: {report_title}"
+    req_uuid = str(getattr(req_obj, "uuid", "") or "")
+    target_id = req_uuid or f"report:{request_id}"
+
+    recipients: list[str] = []
+    raw_recips = getattr(tenant, "recap_recipient_emails", None) or ""
+    if isinstance(raw_recips, str):
+        recipients.extend(parse_recipient_emails(raw_recips))
+    elif isinstance(raw_recips, (list, tuple)):
+        recipients.extend(str(e) for e in raw_recips if e)
+
+    persisted = False
+    if tenant is not None:
+        try:
+            from brand_insights.pitch_decks import record_public_buyer_inquiry
+
+            persisted = bool(
+                record_public_buyer_inquiry(
+                    tenant=tenant,
+                    source_kind="report",
+                    token=token,
+                    deck=None,
+                    source_title=source_label,
+                    target_id_override=target_id,
+                    **parsed,
+                )
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception(
+                "report buyer inquiry audit persist failed request_id=%s",
+                request_id,
+            )
+
+    sent = send_public_buyer_inquiry(
+        brand_name=brand_name,
+        source_label=source_label,
+        recipients=recipients,
+        **parsed,
+    )
+    if not sent and not persisted:
+        resp = JsonResponse(
+            {
+                "error": "send_failed",
+                "message": "We couldn't send your inquiry right now. Please try again in a moment.",
+            },
+            status=503,
+        )
+        resp["Cache-Control"] = "no-store"
+        resp["X-Robots-Tag"] = "noindex, nofollow"
+        return resp
+
+    resp = JsonResponse(
+        {"ok": True, "message": "Request sent — the brand team will follow up shortly."}
+    )
+    resp["Cache-Control"] = "no-store"
+    resp["X-Robots-Tag"] = "noindex, nofollow"
+    return resp

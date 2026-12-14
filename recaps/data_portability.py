@@ -1255,7 +1255,7 @@ class DataPortabilityMutations:
             if tenant is None:
                 return PhotoAlbumShareResult(ok=False, message="Brand not found.")
             validated_ids, _photos = resolve_deck_photos(
-                target, requested_photo_ids=clean_ids
+                target, requested_photo_ids=clean_ids, max_photos=48
             )
             if not validated_ids:
                 return PhotoAlbumShareResult(

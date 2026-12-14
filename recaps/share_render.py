@@ -29,6 +29,7 @@ def load_shared_recap(kind: str, recap_id: int):
     if kind == "custom":
         return (
             models.CustomRecap.objects.select_related(
+                "tenant",
                 "event",
                 "event__tenant",
                 "event__retailer",
@@ -141,27 +142,61 @@ def _file_public_url(blob) -> str | None:
 
 
 
-def _tenant_brand(recap) -> dict | None:
-    event = getattr(recap, "event", None)
-    tenant = getattr(event, "tenant", None) or getattr(recap, "tenant", None)
+def _tenant_logo_url(tenant) -> str | None:
+    """Resolve ``tenant.image`` (with ``tenant.logo`` fallback) to a public URL."""
+    if tenant is None:
+        return None
+    field_file = getattr(tenant, "image", None) or getattr(tenant, "logo", None)
+    if not field_file:
+        return None
+    try:
+        blob = field_file.name
+    except Exception:
+        blob = str(field_file)
+    blob_str = str(blob or "").strip()
+    if not blob_str:
+        return None
+    if (
+        blob_str.startswith(("http://", "https://"))
+        and "storage.googleapis.com" not in blob_str
+        and "/api/public/media/" not in blob_str
+    ):
+        return blob_str
+    blob_name = extract_blob_name_from_url(blob_str)
+    if not blob_name:
+        return None
+    return public_url(blob_name)
+
+
+def tenant_brand_payload(tenant) -> dict | None:
+    """Light-first brand payload for public paper leave-behinds."""
     if tenant is None:
         return None
     manager = getattr(tenant, "themes", None)
     themes = list(manager.all()) if manager is not None else []
-    theme = next((t for t in themes if getattr(t, "color_scheme", None) == "dark"), None)
-    if theme is None and themes:
-        theme = themes[0]
+    theme = (
+        next((t for t in themes if getattr(t, "color_scheme", None) == "light"), None)
+        or next((t for t in themes if getattr(t, "color_scheme", None) == "dark"), None)
+        or (themes[0] if themes else None)
+    )
     css = (getattr(theme, "css_variables", None) or {}) if theme else {}
     if not isinstance(css, dict):
         css = {}
     return {
         "name": getattr(tenant, "name", None),
+        "logoUrl": _tenant_logo_url(tenant),
         "requestUrlName": (getattr(tenant, "request_url_name", None) or "").strip() or None,
         "tenantSlug": (getattr(tenant, "slug", None) or "").strip() or None,
-        "colorScheme": getattr(theme, "color_scheme", None) or "dark",
+        "colorScheme": getattr(theme, "color_scheme", None) or "light",
         "primary": css.get("--color-primary"),
         "cssVariables": css,
     }
+
+
+def _tenant_brand(recap) -> dict | None:
+    event = getattr(recap, "event", None)
+    tenant = getattr(event, "tenant", None) or getattr(recap, "tenant", None)
+    return tenant_brand_payload(tenant)
 
 
 def _comments_payload(kind: str, recap) -> list[dict]:

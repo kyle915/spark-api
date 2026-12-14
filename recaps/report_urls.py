@@ -46,8 +46,14 @@ urlpatterns = [
         program_views.public_program_view,
         name="recaps.public_program",
     ),
-    # NOTE: the `/pdf` path is registered FIRST so it wins the match — a
-    # bare `<str:token>` would otherwise greedily swallow "token/pdf".
+    # NOTE: subpath routes (`/pdf`, `/inquiry`, `/view`, `/signoff`, `/comments`)
+    # are registered FIRST so they win the match — a bare `<str:token>` would
+    # otherwise greedily swallow them.
+    path(
+        "report/<str:token>/inquiry",
+        report_views.public_report_inquiry_view,
+        name="recaps.public_report_inquiry",
+    ),
     path(
         "report/<str:token>/pdf",
         report_views.public_report_pdf_view,
@@ -57,6 +63,16 @@ urlpatterns = [
         "report/<str:token>",
         report_views.public_report_view,
         name="recaps.public_report",
+    ),
+    path(
+        "recap/<str:token>/inquiry",
+        share_views.public_recap_inquiry_view,
+        name="recaps.public_recap_inquiry",
+    ),
+    path(
+        "recap/<str:token>/view",
+        share_views.public_recap_view_beacon,
+        name="recaps.public_recap_view",
     ),
     path(
         "recap/<str:token>/pdf",

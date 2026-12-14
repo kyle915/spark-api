@@ -486,6 +486,7 @@ def resolve_deck_photos(
     market_filter: str = "",
     period_start: date | None = None,
     period_end: date | None = None,
+    max_photos: int = MAX_PINNED_PHOTOS_PER_DECK,
 ) -> tuple[list[int], list[dict[str, Any]]]:
     """Validate and resolve the buyer-safe photo list for a BuyerPitchDeck.
 
@@ -508,10 +509,11 @@ def resolve_deck_photos(
     mf_clean = (market_filter or "").strip()
     scoped = bool(rf_clean or mf_clean)
 
+    cap = max(1, int(max_photos or MAX_PINNED_PHOTOS_PER_DECK))
     if requested_photo_ids is not None:
         parsed_ids: list[int] = []
         seen: set[int] = set()
-        for raw in requested_photo_ids[:MAX_PINNED_PHOTOS_PER_DECK]:
+        for raw in requested_photo_ids[:cap]:
             pid = _parse_file_id(raw)
             if pid is None:
                 raise ValueError(f"Invalid photo ID: {raw}")
@@ -533,7 +535,7 @@ def resolve_deck_photos(
         ordered_rows = [by_id[pid] for pid in parsed_ids]
     else:
         aliases = accepted_alias_map(tenant_id) if scoped else {}
-        pin_ids = [p.custom_recap_file_id for p in pins[:MAX_PINNED_PHOTOS_PER_DECK]]
+        pin_ids = [p.custom_recap_file_id for p in pins[:cap]]
         ordered_rows = []
         if pin_ids:
             eligible_rows = list(

@@ -37,37 +37,36 @@ def _no_store_json(payload: dict[str, Any], *, status: int = 200) -> JsonRespons
 
 
 def _brand_header(tenant) -> dict[str, Any]:
-    from utils.gcs import extract_blob_name_from_url, public_url
+    from recaps.share_render import _tenant_logo_url
 
-    logo_blob = getattr(getattr(tenant, "logo", None), "name", None) or getattr(
-        tenant, "logo", None
-    )
-    logo_url = (
-        public_url(extract_blob_name_from_url(str(logo_blob)))
-        if logo_blob
-        else None
-    )
+    logo_url = _tenant_logo_url(tenant)
     primary = None
+    css: dict[str, Any] = {}
     try:
-        themes = list(tenant.themes.all())
-        theme = next((t for t in themes if getattr(t, "color_scheme", None) == "light"), None) or (
-            themes[0] if themes else None
+        manager = getattr(tenant, "themes", None)
+        themes = list(manager.all()) if manager is not None else []
+        theme = (
+            next((t for t in themes if getattr(t, "color_scheme", None) == "light"), None)
+            or next((t for t in themes if getattr(t, "color_scheme", None) == "dark"), None)
+            or (themes[0] if themes else None)
         )
-        css = getattr(theme, "css_variables", None) or {}
-        if isinstance(css, dict):
+        raw_css = getattr(theme, "css_variables", None) or {}
+        if isinstance(raw_css, dict):
+            css = raw_css
             primary = css.get("--color-primary")
     except Exception:  # noqa: BLE001
         primary = None
+        css = {}
     return {
-        "name": tenant.name or "Brand",
-        "slug": tenant.slug or "",
+        "name": getattr(tenant, "name", None) or "Brand",
+        "slug": getattr(tenant, "slug", None) or "",
         "logoUrl": logo_url,
         "primary": primary,
+        "cssVariables": css,
     }
 
 
-@require_GET
-def public_store_dossier_view(request: HttpRequest, token: str) -> JsonResponse:
+def _public_store_dossier_sync(request: HttpRequest, token: str) -> JsonResponse:
     """Client/buyer-safe read-only Store Dossier resolved from signed token."""
     from recaps.store_profile import build_store_profile
     from tenants.models import Tenant
@@ -95,7 +94,7 @@ def public_store_dossier_view(request: HttpRequest, token: str) -> JsonResponse:
 
     tenant_id = int(data["t"])
     store_key = str(data["k"]).strip()
-    tenant = Tenant.objects.filter(id=tenant_id).first()
+    tenant = Tenant.objects.prefetch_related("themes").filter(id=tenant_id).first()
     if tenant is None:
         return _no_store_json(
             {"ok": False, "error": "not_found", "message": "Store dossier not found."},
@@ -275,6 +274,14 @@ def public_store_dossier_view(request: HttpRequest, token: str) -> JsonResponse:
             },
         }
     )
+
+
+@require_GET
+async def public_store_dossier_view(request: HttpRequest, token: str) -> JsonResponse:
+    """Async off-thread public Store Dossier view."""
+    from utils.db import run_offthread
+
+    return await run_offthread(_public_store_dossier_sync, request, token)
 
 
 @csrf_exempt
@@ -471,7 +478,7 @@ def public_photo_album_view(request: HttpRequest, token: str) -> JsonResponse:
 
     tenant_id = int(data["t"])
     photo_ids = [str(pid) for pid in data["ids"][:48] if pid]
-    tenant = Tenant.objects.filter(id=tenant_id).first()
+    tenant = Tenant.objects.prefetch_related("themes").filter(id=tenant_id).first()
     if tenant is None:
         return _no_store_json(
             {"ok": False, "error": "not_found", "message": "Photo album not found."},
@@ -479,7 +486,7 @@ def public_photo_album_view(request: HttpRequest, token: str) -> JsonResponse:
         )
 
     _validated, photos = resolve_deck_photos(
-        tenant_id, requested_photo_ids=photo_ids
+        tenant_id, requested_photo_ids=photo_ids, max_photos=48
     )
     return _no_store_json(
         {

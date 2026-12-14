@@ -41,6 +41,51 @@ _PASSCODE_IP_LIMIT = 30  # / 15 min
 _PASSCODE_TOKEN_LIMIT = 20  # / 15 min
 _PASSCODE_WINDOW = 15 * 60
 
+_AUTOMATED_PREVIEW_UA_RE = re.compile(
+    r"(?:"
+    r"Slackbot|Slack-ImgProxy|Discordbot|Twitterbot|facebookexternalhit|Facebot|"
+    r"Meta-ExternalAgent|LinkedInBot|WhatsApp|TelegramBot|SkypeUriPreview|"
+    r"MicrosoftPreview|iMessageLinkPreview|SafeLinks|Proofpoint|Mimecast|"
+    r"Barracuda|MailScanner|UrlScan|LinkPreview|PreviewBot|"
+    r"Applebot|Google-InspectionTool|Googlebot|bingbot|YandexBot|DuckDuckBot|"
+    r"GPTBot|ClaudeBot|PerplexityBot|HeadlessChrome|PhantomJS"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_automated_preview(request: HttpRequest | None) -> bool:
+    """Return True when the request looks like an automated link scanner,
+    chat/social unfurler, or browser prefetch/prerender rather than a human."""
+    if request is None:
+        return False
+    headers = getattr(request, "headers", None)
+    meta = getattr(request, "META", None) or {}
+
+    def _hdr(name: str, meta_key: str) -> str:
+        val = headers.get(name) if headers is not None else None
+        if not val:
+            val = meta.get(meta_key)
+        return str(val or "").strip()
+
+    for hdr_name, meta_key in (
+        ("Purpose", "HTTP_PURPOSE"),
+        ("Sec-Purpose", "HTTP_SEC_PURPOSE"),
+        ("X-Purpose", "HTTP_X_PURPOSE"),
+        ("X-Moz", "HTTP_X_MOZ"),
+    ):
+        val = _hdr(hdr_name, meta_key).lower()
+        if val and any(tok in val for tok in ("prefetch", "preview", "prerender")):
+            return True
+
+    ua = _hdr("User-Agent", "HTTP_USER_AGENT")
+    if ua and _AUTOMATED_PREVIEW_UA_RE.search(ua):
+        return True
+    return False
+
+
+_is_automated_preview = is_automated_preview
+
 
 def _json_error(code: str, message: str, status: int) -> JsonResponse:
     resp = JsonResponse({"error": code, "message": message}, status=status)
@@ -100,9 +145,7 @@ def _passcode_throttled(request: HttpRequest, token: str) -> JsonResponse | None
     return resp
 
 
-@csrf_exempt
-@require_http_methods(["GET", "POST"])
-def public_pitch_deck_view(request: HttpRequest, token: str) -> JsonResponse:
+def _public_pitch_deck_sync(request: HttpRequest, token: str) -> JsonResponse:
     deck, reason, status = resolve_public_pitch_deck(token)
     if deck is None:
         if reason == "revoked":
@@ -137,7 +180,10 @@ def public_pitch_deck_view(request: HttpRequest, token: str) -> JsonResponse:
                     "Incorrect passcode.",
                     403,
                 )
-        payload = unlocked_pitch_deck_payload(deck)
+        payload = unlocked_pitch_deck_payload(
+            deck,
+            record_view=not _is_automated_preview(request),
+        )
         return _json_ok(payload, locked=False)
     except Exception:  # noqa: BLE001
         logger.exception("public pitch deck failed token=%s", token[:12])
@@ -146,6 +192,15 @@ def public_pitch_deck_view(request: HttpRequest, token: str) -> JsonResponse:
             "Could not load this Buyer Pitch Deck right now.",
             500,
         )
+
+
+@csrf_exempt
+@require_http_methods(["GET", "POST"])
+async def public_pitch_deck_view(request: HttpRequest, token: str) -> JsonResponse:
+    """Async off-thread public Buyer Pitch Deck view."""
+    from utils.db import run_offthread
+
+    return await run_offthread(_public_pitch_deck_sync, request, token)
 
 
 _INQUIRY_INTENTS = {
