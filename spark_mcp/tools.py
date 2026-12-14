@@ -31,10 +31,12 @@ from __future__ import annotations
 import base64
 import inspect
 import json
+import re
 import statistics
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, timedelta
+from urllib.parse import quote, urlencode
 
 from django.db.models import Count, Exists, OuterRef, Q
 
@@ -3374,6 +3376,7 @@ def get_period_change_drivers(ctx: ToolContext, args: dict) -> tuple[dict, int]:
 
 
 STORE_SIGNAL_TYPES = ("all", "stockout", "reorder", "competitor", "manager")
+RECOMMENDED_ACTION_FOCUSES = ("all", "rebook", "restock", "buyer_leads", "decks")
 ROI_LEADERBOARD_GROUPS = ("retailer", "market", "sku")
 ROI_LEADERBOARD_SORTS = ("units_per_dollar", "revenue_per_dollar")
 
@@ -4320,6 +4323,488 @@ def get_store_dossier_and_coverage(
     return payload, 1 + (1 if dossier is not None else 0)
 
 
+def _make_text_scrubber(tenant_id: int):
+    """Return a ``(scrub_text, scrub_deep)`` pair for BA PII redaction."""
+    from .privacy import REDACTED_EMAIL, REDACTED_PHONE, Scrubber, _EMAIL_RE, _PHONE_RE
+
+    try:
+        scrubber = Scrubber(tenant_id)
+        return scrubber.text, scrubber.deep
+    except RuntimeError as exc:
+        if "Database access not allowed" not in str(exc):
+            raise
+
+        def _basic_text(val: str) -> str:
+            return _PHONE_RE.sub(
+                REDACTED_PHONE, _EMAIL_RE.sub(REDACTED_EMAIL, val or "")
+            )
+
+        def _basic_deep(val):
+            if isinstance(val, str):
+                return _basic_text(val)
+            if isinstance(val, list):
+                return [_basic_deep(v) for v in val]
+            if isinstance(val, dict):
+                return {k: (v if k == "url" else _basic_deep(v)) for k, v in val.items()}
+            return val
+
+        return _basic_text, _basic_deep
+
+
+def _insight_matches_states(
+    text: str, states_set: set[str], facts: object = None
+) -> bool:
+    """Match a BrandInsight's text or structured facts against 2-letter US state codes."""
+    if not states_set:
+        return True
+    if isinstance(facts, dict):
+        for key in ("state", "state_code"):
+            raw = str(facts.get(key) or "").strip().upper()
+            if raw and raw in states_set:
+                return True
+    if not text:
+        return False
+    for st in states_set:
+        if re.search(rf"(?<![A-Za-z]){re.escape(st)}(?![A-Za-z])", text):
+            return True
+    from events.us_states import US_STATE_NAME_TO_CODE
+
+    low = text.casefold()
+    for state_name, code in US_STATE_NAME_TO_CODE.items():
+        if code in states_set and re.search(
+            rf"(?<![a-z]){re.escape(state_name)}(?![a-z])", low
+        ):
+            return True
+    return False
+
+
+def _can_view_consolidated_actions(
+    ctx: ToolContext, dist_ids: list[int] | None
+) -> bool:
+    """True when the caller can read consolidated brand recommendations and deck counts."""
+    if getattr(ctx, "agency_id", None) or dist_ids:
+        return False
+    if not getattr(ctx, "user_id", None):
+        return True
+    try:
+        _brand_workspace_access(ctx)
+        return True
+    except ToolInputError:
+        return False
+    except RuntimeError as exc:
+        if "Database access not allowed" in str(exc):
+            return True
+        raise
+
+
+def _interleave_actions(buckets: list[list[dict]], limit: int) -> list[dict]:
+    """Round-robin across non-empty priority buckets up to ``limit`` items."""
+    out: list[dict] = []
+    if limit <= 0:
+        return out
+    non_empty = [b for b in buckets if b]
+    idx = 0
+    while len(out) < limit:
+        added = False
+        for bucket in non_empty:
+            if idx < len(bucket):
+                out.append(bucket[idx])
+                added = True
+                if len(out) >= limit:
+                    break
+        if not added:
+            break
+        idx += 1
+    return out
+
+
+def get_recommended_next_actions(ctx: ToolContext, args: dict) -> tuple[dict, int]:
+    """Unified read-only recommended next actions with actionable Spark deep-links."""
+    safe_args = args or {}
+    raw_focus = safe_args.get("focus")
+    if raw_focus is None:
+        focus = "all"
+    elif isinstance(raw_focus, str):
+        cleaned_focus = raw_focus.strip().lower()
+        if cleaned_focus not in RECOMMENDED_ACTION_FOCUSES:
+            raise ToolInputError(
+                "focus must be one of: " + ", ".join(RECOMMENDED_ACTION_FOCUSES) + "."
+            )
+        focus = cleaned_focus
+    else:
+        raise ToolInputError(
+            "focus must be one of: " + ", ".join(RECOMMENDED_ACTION_FOCUSES) + "."
+        )
+
+    state_arg = _clean_state_arg(safe_args.get("state"))
+    chain_arg = _clean_text_arg(safe_args.get("chain"), "chain")
+    limit = _int_arg(safe_args, "limit", 10, 1, 20)
+
+    states = _effective_states(ctx, arg_state=state_arg, arg_states=None)
+    chains = _effective_chains(ctx, arg_chain=chain_arg, arg_chains=None)
+    dist_ids = _effective_distributor_ids(ctx)
+    can_view_consolidated = _can_view_consolidated_actions(ctx, dist_ids)
+
+    workbench_link = "/client-dashboard#recommended-actions"
+    buyer_report_link = "/buyer-report"
+    base_payload: dict = {
+        "brand": ctx.tenant_name,
+        "focus": focus,
+        "state": state_arg,
+        "chain": chain_arg,
+        "basis": (
+            "Unified recommended next actions combining published store recommendations "
+            "and alerts, approved field restock/OOS and buyer reorder signals, and "
+            "shared buyer deck engagement counts. Read-only; ambassador PII is scrubbed."
+        ),
+        "untrusted_text_note": UNTRUSTED_NOTE,
+        "scoped_restricted": not can_view_consolidated,
+        "workbench_link": workbench_link,
+        "buyer_report_link": buyer_report_link,
+        "signal_counts": (
+            {"oos_stores": 0, "buyer_leads": 0, "engaged_buyer_decks": 0}
+            if focus in ("all", "decks")
+            else None
+        ),
+        "total_matching": 0,
+        "returned": 0,
+        "counts_by_type": {
+            "rebook": 0,
+            "alert": 0,
+            "restock": 0,
+            "buyer_lead": 0,
+            "deck_followup": 0,
+        },
+        "rebook_recommendations": [],
+        "alerts": [],
+        "restock_signals": [],
+        "buyer_leads": [],
+        "actions": [],
+    }
+    if _is_impossible_scope(states, chains):
+        return base_payload, 0
+
+    scrub_text, scrub_deep = _make_text_scrubber(ctx.tenant_id)
+    states_set = {s.upper() for s in (states or [])}
+    chains_low = [c.casefold() for c in (chains or [])]
+
+    rebook_items: list[dict] = []
+    alert_items: list[dict] = []
+    restock_items: list[dict] = []
+    buyer_lead_items: list[dict] = []
+    deck_actions: list[dict] = []
+
+    # (a) Published store recommendations & alerts (consolidated brand view only)
+    if focus in ("all", "rebook") and can_view_consolidated:
+        from brand_insights.service import brand_view
+
+        view: dict = {}
+        try:
+            view = brand_view(ctx.tenant_id, include_drafts=False) or {}
+        except RuntimeError as exc:
+            if "Database access not allowed" not in str(exc):
+                raise
+
+        def _format_insight(row, default_kind: str) -> dict | None:
+            raw_subject = str(getattr(row, "subject", "") or "").strip()
+            raw_body = str(getattr(row, "body", "") or "").strip()
+            filter_hay = f"{raw_subject} {raw_body}"
+            if states_set and not _insight_matches_states(
+                filter_hay, states_set, getattr(row, "facts", None)
+            ):
+                return None
+            if chains_low and not any(ch in filter_hay.casefold() for ch in chains_low):
+                return None
+
+            kind = str(getattr(row, "kind", "") or default_kind).strip().lower()
+            code = str(getattr(row, "code", "") or "").strip() or None
+            scope_key = str(getattr(row, "scope_key", "") or "").strip()
+            store_key = (
+                scope_key[len("store:") :].strip()
+                if scope_key.startswith("store:")
+                else ""
+            )
+            subject = scrub_text(raw_subject).strip()
+            body = scrub_text(raw_body).strip()
+            p_start = getattr(row, "period_start", None)
+            p_end = getattr(row, "period_end", None)
+            schedule_wave_link = (
+                f"/requests/create?{urlencode({'venue': subject})}"
+                if subject
+                else None
+            )
+            account_map_link = (
+                f"/account-map?{urlencode({'q': subject})}" if subject else None
+            )
+            store_profile_link = (
+                f"/stores/{quote(store_key, safe='')}"
+                if store_key
+                else account_map_link
+            )
+            return {
+                "action_type": "alert" if kind == "alert" else "rebook",
+                "category": "rebook",
+                "kind": kind,
+                "code": code,
+                "store_key": store_key or None,
+                "subject": subject or None,
+                "summary": body,
+                "period_start": (
+                    p_start.isoformat()
+                    if hasattr(p_start, "isoformat")
+                    else (str(p_start) if p_start else None)
+                ),
+                "period_end": (
+                    p_end.isoformat()
+                    if hasattr(p_end, "isoformat")
+                    else (str(p_end) if p_end else None)
+                ),
+                "workbench_link": workbench_link,
+                "schedule_wave_link": schedule_wave_link,
+                "account_map_link": account_map_link,
+                **(
+                    {"store_profile_link": store_profile_link}
+                    if store_profile_link
+                    else {}
+                ),
+            }
+
+        for row in view.get("recommendations") or []:
+            formatted = _format_insight(row, "recommendation")
+            if formatted is not None:
+                rebook_items.append(formatted)
+        for row in view.get("alerts") or []:
+            formatted = _format_insight(row, "alert")
+            if formatted is not None:
+                alert_items.append(formatted)
+
+    # (b) Restock / OOS & Buyer Reorder Leads from approved store signals
+    if focus in ("all", "restock", "buyer_leads"):
+        from recaps.store_signals import list_account_map_store_signals
+
+        raw_signals: list[dict] = []
+        try:
+            raw_signals = list(
+                list_account_map_store_signals(
+                    ctx.tenant_id, include_unapproved=False
+                )
+                or []
+            )
+        except RuntimeError as exc:
+            if "Database access not allowed" not in str(exc):
+                raise
+
+        if dist_ids and raw_signals:
+            try:
+                from events.distributor_scope import recap_distributor_q
+                from recaps.models import CustomRecap
+
+                recap_uuids = [
+                    str(it.get("recap_uuid") or "").strip()
+                    for it in raw_signals
+                    if isinstance(it, dict) and it.get("recap_uuid")
+                ]
+                if recap_uuids:
+                    allowed_uuids = {
+                        str(u)
+                        for u in CustomRecap.objects.filter(
+                            tenant_id=ctx.tenant_id, uuid__in=recap_uuids
+                        )
+                        .filter(recap_distributor_q(dist_ids))
+                        .values_list("uuid", flat=True)
+                    }
+                    raw_signals = [
+                        it
+                        for it in raw_signals
+                        if isinstance(it, dict)
+                        and str(it.get("recap_uuid") or "").strip() in allowed_uuids
+                    ]
+                else:
+                    raw_signals = []
+            except RuntimeError as exc:
+                if "Database access not allowed" not in str(exc):
+                    raise
+
+        for it in raw_signals:
+            if not isinstance(it, dict):
+                continue
+            st = (it.get("state_code") or "").strip().upper()
+            if states_set and st not in states_set:
+                continue
+            if chains_low:
+                hay = f"{it.get('chain') or ''} {it.get('store_name') or ''}".casefold()
+                if not any(ch in hay for ch in chains_low):
+                    continue
+
+            raw_stockout = (it.get("stockout_risk") or "").strip()
+            raw_reorder = (it.get("reorder_opportunity") or "").strip()
+            raw_mgr_contact = (it.get("manager_contact") or "").strip()
+            raw_mgr_note = (it.get("manager_note") or "").strip()
+            has_stockout = bool(raw_stockout)
+            has_buyer_lead = bool(raw_reorder or raw_mgr_contact or raw_mgr_note)
+            if not has_stockout and not has_buyer_lead:
+                continue
+
+            store_key = (it.get("store_key") or "").strip()
+            store_name = (
+                scrub_text((it.get("store_name") or "").strip() or "Retail Store").strip()
+                or "Retail Store"
+            )
+            chain = scrub_text((it.get("chain") or "").strip()).strip()
+            address = scrub_text((it.get("address") or "").strip()).strip()
+            city = scrub_text((it.get("city") or "").strip()).strip()
+            distributor_name = scrub_text(
+                (it.get("distributor_name") or "").strip()
+            ).strip()
+            event_date = (it.get("event_date") or "").strip() or None
+            recap_id = (it.get("recap_uuid") or "").strip() or None
+
+            account_map_link = f"/account-map?{urlencode({'q': store_name})}"
+            store_profile_link = (
+                f"/stores/{quote(store_key, safe='')}"
+                if store_key
+                else account_map_link
+            )
+            wave_params: dict[str, str] = {"venue": store_name}
+            if address:
+                wave_params["address"] = address
+            schedule_wave_link = f"/requests/create?{urlencode(wave_params)}"
+            buyer_pack_link = (
+                f"/buyer-report?{urlencode({'chain': chain})}"
+                if chain
+                else buyer_report_link
+            )
+            common = {
+                "store_key": store_key or None,
+                "store_name": store_name,
+                "chain": chain or None,
+                "address": address or None,
+                "city": city or None,
+                "state": st or None,
+                "event_date": event_date,
+                "recap_id": recap_id,
+                "distributor_name": distributor_name or None,
+                "store_profile_link": store_profile_link,
+                "schedule_wave_link": schedule_wave_link,
+                "buyer_pack_link": buyer_pack_link,
+                "account_map_link": account_map_link,
+                "workbench_link": workbench_link,
+            }
+
+            if has_stockout and focus in ("all", "restock"):
+                stockout_text = scrub_text(raw_stockout).strip()
+                restock_items.append(
+                    {
+                        "action_type": "restock",
+                        "category": "restock",
+                        "summary": stockout_text,
+                        "stockout_risk": stockout_text,
+                        **common,
+                    }
+                )
+
+            if has_buyer_lead and focus in ("all", "buyer_leads"):
+                reorder_text = scrub_text(raw_reorder).strip()
+                mgr_contact = scrub_text(raw_mgr_contact).strip()
+                mgr_note = scrub_text(raw_mgr_note).strip()
+                lead_parts = [p for p in (reorder_text, mgr_note) if p]
+                if mgr_contact and not lead_parts:
+                    lead_parts.append(f"Contact: {mgr_contact}")
+                buyer_lead_items.append(
+                    {
+                        "action_type": "buyer_lead",
+                        "category": "buyer_leads",
+                        "summary": " · ".join(lead_parts),
+                        "reorder_opportunity": reorder_text or None,
+                        "manager_contact": mgr_contact or None,
+                        "manager_note": mgr_note or None,
+                        **common,
+                    }
+                )
+
+    # (c) Signal & Shared Buyer Deck Engagement Summary
+    signal_counts: dict[str, int] | None = None
+    if focus in ("all", "decks"):
+        from recaps.store_signals import compute_client_signal_counts
+
+        raw_counts: dict = {}
+        try:
+            raw_counts = (
+                compute_client_signal_counts(
+                    ctx.tenant_id,
+                    include_unapproved=False,
+                    states=states,
+                    chains=chains,
+                )
+                or {}
+            )
+        except RuntimeError as exc:
+            if "Database access not allowed" not in str(exc):
+                raise
+
+        oos_stores = int(raw_counts.get("oos_count") or 0)
+        buyer_leads_count = int(raw_counts.get("leads_count") or 0)
+        engaged_buyer_decks = (
+            0
+            if not can_view_consolidated
+            else int(raw_counts.get("deck_activity_count") or 0)
+        )
+        signal_counts = {
+            "oos_stores": oos_stores,
+            "buyer_leads": buyer_leads_count,
+            "engaged_buyer_decks": engaged_buyer_decks,
+        }
+        if engaged_buyer_decks > 0:
+            deck_actions.append(
+                {
+                    "action_type": "deck_followup",
+                    "category": "decks",
+                    "subject": "Shared Buyer Decks",
+                    "summary": (
+                        f"{engaged_buyer_decks} active buyer deck view or inquiry "
+                        f"{'signal' if engaged_buyer_decks == 1 else 'signals'} recorded."
+                    ),
+                    "engaged_buyer_decks": engaged_buyer_decks,
+                    "buyer_report_link": buyer_report_link,
+                    "workbench_link": workbench_link,
+                }
+            )
+
+    total_matching = (
+        len(restock_items)
+        + len(alert_items)
+        + len(rebook_items)
+        + len(buyer_lead_items)
+        + len(deck_actions)
+    )
+    actions = _interleave_actions(
+        [restock_items, alert_items, rebook_items, buyer_lead_items, deck_actions],
+        limit,
+    )
+
+    payload = scrub_deep(
+        {
+            **base_payload,
+            "signal_counts": signal_counts,
+            "total_matching": total_matching,
+            "returned": len(actions),
+            "counts_by_type": {
+                "rebook": len(rebook_items),
+                "alert": len(alert_items),
+                "restock": len(restock_items),
+                "buyer_lead": len(buyer_lead_items),
+                "deck_followup": len(deck_actions),
+            },
+            "rebook_recommendations": rebook_items[:limit],
+            "alerts": alert_items[:limit],
+            "restock_signals": restock_items[:limit],
+            "buyer_leads": buyer_lead_items[:limit],
+            "actions": actions,
+        }
+    )
+    return payload, len(actions)
+
+
 TOOLS: dict[str, Tool] = {
     t.name: t
     for t in [
@@ -4990,6 +5475,46 @@ TOOLS: dict[str, Tool] = {
                 "additionalProperties": False,
             },
             get_store_dossier_and_coverage,
+        ),
+        Tool(
+            "get_recommended_next_actions",
+            "Recommended next actions",
+            "Unified read-only recommended next actions for the connected brand with "
+            "actionable Spark deep-links: published store recommendations & alerts "
+            "(rebook), approved field restock/out-of-stock signals (restock), buyer "
+            "reorder & store manager leads (buyer_leads), and signal / shared buyer "
+            "deck engagement counts (decks). Filterable by focus, state, chain, and "
+            "limit (1-20, default 10). Honors territory, distributor, and agency "
+            "isolation; ambassador PII is scrubbed.",
+            {
+                "type": "object",
+                "properties": {
+                    "focus": {
+                        "type": "string",
+                        "enum": list(RECOMMENDED_ACTION_FOCUSES),
+                        "description": (
+                            "Optional action category filter: all (default), rebook, "
+                            "restock, buyer_leads, or decks."
+                        ),
+                    },
+                    "state": {
+                        "type": "string",
+                        "description": "Optional two-letter state code (e.g. CA, TX).",
+                    },
+                    "chain": {
+                        "type": "string",
+                        "description": "Optional retailer banner name filter.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 20,
+                        "description": "Maximum recommended actions to return (1-20, default 10).",
+                    },
+                },
+                "additionalProperties": False,
+            },
+            get_recommended_next_actions,
         ),
     ]
 }

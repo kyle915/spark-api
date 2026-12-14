@@ -56,6 +56,7 @@ get_store_performance = mcp.get_store_performance
 get_consumer_mention_trends = mcp.get_consumer_mention_trends
 search_consumer_comments = mcp.search_consumer_comments
 get_period_change_drivers = mcp.get_period_change_drivers
+get_recommended_next_actions = mcp.get_recommended_next_actions
 
 
 def get_store_recommendations(ctx: mcp.ToolContext, args: dict) -> tuple[dict, int]:
@@ -594,6 +595,7 @@ _TOOL_DEEP_LINKS: dict[str, str] = {
     "get_budget_pacing_and_roi_leaderboard": "/roi-pacing",
     "get_buyer_report_and_merchandising_lift": "/buyer-report",
     "get_store_dossier_and_coverage": "/account-map",
+    "get_recommended_next_actions": "/client-dashboard#recommended-actions",
 }
 
 CHAT_TOOLS: dict[str, ChatTool] = {
@@ -771,6 +773,12 @@ CHAT_TOOLS: dict[str, ChatTool] = {
             "Store dossier & coverage",
             _TOOL_DEEP_LINKS["get_store_dossier_and_coverage"],
             "Store Profile",
+        ),
+        _from_mcp(
+            "get_recommended_next_actions",
+            "Recommended next actions",
+            _TOOL_DEEP_LINKS["get_recommended_next_actions"],
+            "Recommended actions",
         ),
     ]
 }
