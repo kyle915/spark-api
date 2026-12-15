@@ -44,6 +44,7 @@ import re
 import threading
 import time
 import uuid as uuid_lib
+from collections import deque
 from datetime import date, datetime, time as dtime, timedelta
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
@@ -624,6 +625,40 @@ def _scope_context_note(
     return "\n[Active scope filter: " + "; ".join(parts) + ". " + " ".join(clauses) + "]"
 
 
+def _align_runs_to_result(runs: list[dict], ordered_runs: list | None) -> list[dict]:
+    """Reorder concurrently-collected ``runs`` into deterministic LLM call order.
+
+    Matches each :class:`utils.ai_text.ToolRun` in ``ordered_runs`` by
+    ``(name, text)`` consuming entries FIFO from a per-key queue so repeated
+    identical calls stay 1:1, then appends any remaining unmatched entries so
+    nothing is ever dropped.
+    """
+    if not runs or not ordered_runs:
+        return list(runs)
+    buckets: dict[tuple[str, str], deque[int]] = {}
+    for idx, entry in enumerate(runs):
+        key = (str(entry.get("name") or ""), str(entry.get("text") or ""))
+        buckets.setdefault(key, deque()).append(idx)
+
+    aligned: list[dict] = []
+    consumed: set[int] = set()
+    for tool_run in ordered_runs:
+        key = (
+            str(getattr(tool_run, "name", "") or ""),
+            str(getattr(tool_run, "output", "") or ""),
+        )
+        queue = buckets.get(key)
+        if queue:
+            idx = queue.popleft()
+            consumed.add(idx)
+            aligned.append(runs[idx])
+
+    for idx, entry in enumerate(runs):
+        if idx not in consumed:
+            aligned.append(entry)
+    return aligned
+
+
 def ask(
     user,
     tenant,
@@ -696,6 +731,7 @@ def ask(
         end_date=end_date,
     )
     runs: list[dict] = []
+    runs_lock = threading.Lock()
 
     history, earlier = _history_messages(user.pk, tenant.id, convo_id)
     today = chat_tools.today_date()
@@ -714,9 +750,10 @@ def ask(
         if not (admin_ops and chat_tools.is_admin_ops_tool(name)):
             payload = scrubber.deep(payload)
         text = json.dumps(payload, default=str, ensure_ascii=False)
-        runs.append(
-            {"name": name, "args": logged, "payload": payload, "text": text, "ok": ok, "rows": rows}
-        )
+        with runs_lock:
+            runs.append(
+                {"name": name, "args": logged, "payload": payload, "text": text, "ok": ok, "rows": rows}
+            )
         return text, ok
 
     workspace_ctx = workspace_calendar_context(
@@ -762,6 +799,8 @@ def ask(
             tool_reasoning_effort="low",
             prompt_cache_key=chat_cache_key,
         )
+        with runs_lock:
+            runs = _align_runs_to_result(runs, getattr(result, "runs", None))
         prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens, model = (
             result.prompt_tokens,
             result.completion_tokens,
@@ -1019,6 +1058,7 @@ def ask_stream(
         end_date=end_date,
     )
     runs: list[dict] = []
+    runs_lock = threading.Lock()
 
     history, earlier = _history_messages(user.pk, tenant.id, convo_id)
     today = chat_tools.today_date()
@@ -1037,9 +1077,10 @@ def ask_stream(
         if not (admin_ops and chat_tools.is_admin_ops_tool(name)):
             payload = scrubber.deep(payload)
         text = json.dumps(payload, default=str, ensure_ascii=False)
-        runs.append(
-            {"name": name, "args": logged, "payload": payload, "text": text, "ok": ok, "rows": rows}
-        )
+        with runs_lock:
+            runs.append(
+                {"name": name, "args": logged, "payload": payload, "text": text, "ok": ok, "rows": rows}
+            )
         return text, ok
 
     def _is_cancelled() -> bool:
@@ -1186,11 +1227,17 @@ def ask_stream(
                 prompt_cache_key=chat_cache_key,
             )
             stream_result = fallback_res
+            with runs_lock:
+                runs = _align_runs_to_result(runs, getattr(fallback_res, "runs", None))
             answer, used = _parse_answer(fallback_res.text)
         else:
             if _is_cancelled() or getattr(stream_result, "stopped", None) == "cancelled":
                 return
             if stream_result is not None:
+                with runs_lock:
+                    runs = _align_runs_to_result(
+                        runs, getattr(stream_result, "runs", None)
+                    )
                 answer = (stream_result.text or "").strip()
                 used = list(dict.fromkeys(r["name"] for r in runs if r["ok"]))
                 if getattr(stream_result, "code_interpreter_outputs", None):

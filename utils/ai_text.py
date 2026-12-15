@@ -30,6 +30,7 @@ than letting it bubble out of GraphQL.
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import hashlib
 import inspect
 import json
@@ -1497,6 +1498,92 @@ def strict_function_tool(name: str, description: str, parameters: dict) -> dict:
     }
 
 
+def _should_parallelize_tool_batch(
+    batch_len: int, parallel_tools: bool | None
+) -> bool:
+    """Return True when a multi-tool batch can safely execute concurrently.
+
+    Auto mode (``parallel_tools=None``) enables thread-pool fan-out only when
+    ``OPENAI_PARALLEL_TOOL_EXECUTION`` is truthy and Django's default DB is
+    PostgreSQL outside an atomic block (SQLite / transactional tests share one
+    connection and stay serial).
+    """
+    if batch_len <= 1:
+        return False
+    if parallel_tools is False:
+        return False
+    if parallel_tools is True:
+        return True
+    if not bool(getattr(settings, "OPENAI_PARALLEL_TOOL_EXECUTION", True)):
+        return False
+    try:
+        from django.db import connection  # noqa: PLC0415
+
+        return bool(
+            connection.vendor == "postgresql" and not connection.in_atomic_block
+        )
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _run_tool_batch(
+    calls_to_run: list[tuple[str, str, dict]],
+    run_tool: Callable[[str, dict], tuple[str, bool]],
+    *,
+    parallel_tools: bool | None = None,
+) -> list[tuple[str, str, dict, str, bool]]:
+    """Run a batch of ``(call_id, name, args)`` tool calls in exact input order.
+
+    Executes inline on the caller thread when
+    :func:`_should_parallelize_tool_batch` is False; otherwise fans out across
+    a bounded thread pool (max 4 workers) and cleans up worker DB connections
+    in ``finally``.
+    """
+    if not calls_to_run:
+        return []
+    if not _should_parallelize_tool_batch(len(calls_to_run), parallel_tools):
+        results: list[tuple[str, str, dict, str, bool]] = []
+        for call_id, name, args in calls_to_run:
+            output, ok = run_tool(name, args)
+            results.append((call_id, name, args, output, ok))
+        return results
+
+    def _run_one(
+        call_id: str, name: str, args: dict
+    ) -> tuple[str, str, dict, str, bool]:
+        try:
+            output, ok = run_tool(name, args)
+            return call_id, name, args, output, ok
+        except Exception:  # noqa: BLE001
+            logger.exception("AI tool execution failed name=%s", name)
+            return (
+                call_id,
+                name,
+                args,
+                json.dumps({"error": "Tool execution failed."}),
+                False,
+            )
+        finally:
+            try:
+                from django.db import close_old_connections, connection  # noqa: PLC0415
+
+                if connection.connection is not None:
+                    close_old_connections()
+            except Exception:  # noqa: BLE001
+                pass
+
+    max_workers = min(4, len(calls_to_run))
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=max_workers,
+        thread_name_prefix="spark-ai-tool",
+    ) as executor:
+        futures = [
+            executor.submit(_run_one, call_id, name, args)
+            for call_id, name, args in calls_to_run
+        ]
+        return [f.result() for f in futures]
+
+
 def chat_with_tools(
     messages: list[dict],
     tools: list[dict],
@@ -1515,6 +1602,7 @@ def chat_with_tools(
     service_tier: str | None = None,
     prompt_cache_key: str | None = None,
     bypass_cap: bool = False,
+    parallel_tools: bool | None = None,
 ) -> ChatResult:
     """Run a Chat Completions conversation with function tools.
 
@@ -1541,19 +1629,26 @@ def chat_with_tools(
     from utils import anthropic_text
 
     def _run_claude_chat() -> ChatResult:
+        claude_kwargs: dict = {
+            "max_tool_calls": max_tool_calls,
+            "max_rounds": max_rounds,
+            "max_tokens": max_tokens,
+            "timeout": timeout,
+            "deadline_seconds": deadline_seconds,
+            "response_schema": response_schema,
+            "allow_tools": allow_tools,
+            "reasoning": reasoning,
+            "bypass_cap": bypass_cap,
+        }
+        if parallel_tools is not None and _accepts_kwarg(
+            anthropic_text.anthropic_chat_with_tools, "parallel_tools"
+        ):
+            claude_kwargs["parallel_tools"] = parallel_tools
         return anthropic_text.anthropic_chat_with_tools(
             messages,
             tools,
             run_tool,
-            max_tool_calls=max_tool_calls,
-            max_rounds=max_rounds,
-            max_tokens=max_tokens,
-            timeout=timeout,
-            deadline_seconds=deadline_seconds,
-            response_schema=response_schema,
-            allow_tools=allow_tools,
-            reasoning=reasoning,
-            bypass_cap=bypass_cap,
+            **claude_kwargs,
         )
 
     use_claude_chat = anthropic_text.should_use_anthropic_for_chat() or (
@@ -1693,21 +1788,15 @@ def chat_with_tools(
             }
         )
         capped = False
+        calls_to_run: list[tuple[str, str, dict]] = []
+        capped_call_ids: list[str] = []
         for call in calls:
             fn = (call or {}).get("function") or {}
             name = str(fn.get("name") or "")
             call_id = (call or {}).get("id") or ""
             if used >= max_tool_calls:
                 capped = True
-                convo.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "content": json.dumps(
-                            {"error": "Tool call limit for this question reached. Answer from the results you have."}
-                        ),
-                    }
-                )
+                capped_call_ids.append(call_id)
                 continue
             used += 1
             try:
@@ -1716,9 +1805,28 @@ def chat_with_tools(
                     args = {}
             except ValueError:
                 args = {}
-            output, ok = run_tool(name, args)
+            calls_to_run.append((call_id, name, args))
+
+        batch_results = _run_tool_batch(
+            calls_to_run, run_tool, parallel_tools=parallel_tools
+        )
+        for call_id, name, args, output, ok in batch_results:
             result.runs.append(ToolRun(name, args, output, ok))
             convo.append({"role": "tool", "tool_call_id": call_id, "content": output})
+        if capped_call_ids:
+            limit_msg = json.dumps(
+                {
+                    "error": "Tool call limit for this question reached. Answer from the results you have."
+                }
+            )
+            for call_id in capped_call_ids:
+                convo.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": limit_msg,
+                    }
+                )
 
         out_of_time = (_time.monotonic() - started) >= deadline_seconds
         last_round = capped or used >= max_tool_calls or rounds >= max_rounds or out_of_time
@@ -2076,6 +2184,7 @@ def iter_responses_chat_with_tools(
     cancel_event: threading.Event | None = None,
     store: bool | None = None,
     bypass_cap: bool = False,
+    parallel_tools: bool | None = None,
 ) -> Iterator[tuple[str, object]]:
     """Same-thread streaming generator over OpenAI's Responses API with tools.
 
@@ -2089,19 +2198,26 @@ def iter_responses_chat_with_tools(
     from utils import anthropic_text
 
     def _iter_claude_stream() -> Iterator[tuple[str, object]]:
+        claude_kwargs: dict = {
+            "max_tool_calls": max_tool_calls,
+            "max_rounds": max_rounds,
+            "max_tokens": max_tokens,
+            "timeout": timeout,
+            "deadline_seconds": deadline_seconds,
+            "reasoning": reasoning,
+            "cancel_event": cancel_event,
+            "bypass_cap": bypass_cap,
+        }
+        if parallel_tools is not None and _accepts_kwarg(
+            anthropic_text.iter_anthropic_chat_with_tools, "parallel_tools"
+        ):
+            claude_kwargs["parallel_tools"] = parallel_tools
         yield from anthropic_text.iter_anthropic_chat_with_tools(
             instructions,
             input_items,
             tools,
             run_tool,
-            max_tool_calls=max_tool_calls,
-            max_rounds=max_rounds,
-            max_tokens=max_tokens,
-            timeout=timeout,
-            deadline_seconds=deadline_seconds,
-            reasoning=reasoning,
-            cancel_event=cancel_event,
-            bypass_cap=bypass_cap,
+            **claude_kwargs,
         )
 
     use_claude_stream = anthropic_text.should_use_anthropic_for_chat() or (
@@ -2436,6 +2552,8 @@ def iter_responses_chat_with_tools(
         capped = False
         tool_outputs: list[dict] = []
         round_fn_items: list[dict] = []
+        calls_to_run: list[tuple[str, str, dict]] = []
+        capped_call_ids: list[str] = []
         for call in fn_calls:
             if _is_cancelled():
                 result.stopped = "cancelled"
@@ -2454,17 +2572,7 @@ def iter_responses_chat_with_tools(
             )
             if used >= max_tool_calls:
                 capped = True
-                tool_outputs.append(
-                    {
-                        "type": "function_call_output",
-                        "call_id": call_id,
-                        "output": json.dumps(
-                            {
-                                "error": "Tool call limit for this question reached. Answer from the results you have."
-                            }
-                        ),
-                    }
-                )
+                capped_call_ids.append(call_id)
                 continue
             used += 1
             try:
@@ -2473,12 +2581,30 @@ def iter_responses_chat_with_tools(
                     args = {}
             except ValueError:
                 args = {}
-            yield ("tool_start", {"name": name, "args": args})
+            calls_to_run.append((call_id, name, args))
+
+        for _call_id, name, args in calls_to_run:
             if _is_cancelled():
                 result.stopped = "cancelled"
                 yield ("result", result)
                 return
-            output, ok = run_tool(name, args)
+            yield ("tool_start", {"name": name, "args": args})
+
+        if _is_cancelled():
+            result.stopped = "cancelled"
+            yield ("result", result)
+            return
+
+        batch_results = _run_tool_batch(
+            calls_to_run, run_tool, parallel_tools=parallel_tools
+        )
+
+        if _is_cancelled():
+            result.stopped = "cancelled"
+            yield ("result", result)
+            return
+
+        for call_id, name, args, output, ok in batch_results:
             result.runs.append(ToolRun(name, args, output, ok))
             tool_outputs.append(
                 {
@@ -2487,6 +2613,20 @@ def iter_responses_chat_with_tools(
                     "output": output,
                 }
             )
+        if capped_call_ids:
+            limit_msg = json.dumps(
+                {
+                    "error": "Tool call limit for this question reached. Answer from the results you have."
+                }
+            )
+            for call_id in capped_call_ids:
+                tool_outputs.append(
+                    {
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": limit_msg,
+                    }
+                )
 
         if _is_cancelled():
             result.stopped = "cancelled"
@@ -2553,6 +2693,7 @@ def stream_responses_chat_with_tools(
     cancel_event: threading.Event | None = None,
     store: bool | None = None,
     bypass_cap: bool = False,
+    parallel_tools: bool | None = None,
 ) -> ChatResult:
     """Callback convenience wrapper around :func:`iter_responses_chat_with_tools`."""
     final_result = ChatResult()
@@ -2573,6 +2714,7 @@ def stream_responses_chat_with_tools(
         cancel_event=cancel_event,
         store=store,
         bypass_cap=bypass_cap,
+        parallel_tools=parallel_tools,
     ):
         if kind == "tool_start" and on_tool_start is not None and isinstance(value, dict):
             on_tool_start(str(value.get("name") or ""), dict(value.get("args") or {}))

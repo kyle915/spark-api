@@ -697,6 +697,7 @@ def anthropic_chat_with_tools(
     allow_tools: bool = True,
     reasoning: bool = False,
     bypass_cap: bool = False,
+    parallel_tools: bool | None = None,
 ) -> Any:
     """Run a multi-round tool-calling conversation via Anthropic Messages API."""
     from utils import ai_text
@@ -832,31 +833,24 @@ def anthropic_chat_with_tools(
 
         capped = False
         tool_result_blocks: list[dict] = []
+        calls_to_run: list[tuple[str, str, dict]] = []
+        capped_call_ids: list[str] = []
         for tu in domain_uses:
             name = str(tu.get("name") or "")
             call_id = str(tu.get("id") or "")
             if used >= max_tool_calls:
                 capped = True
-                limit_msg = json.dumps(
-                    {
-                        "error": "Tool call limit for this question reached. Answer from the results you have."
-                    }
-                )
-                tool_result_blocks.append(
-                    {
-                        "type": "tool_result",
-                        "tool_use_id": call_id,
-                        "content": limit_msg,
-                    }
-                )
-                convo_openai.append(
-                    {"role": "tool", "tool_call_id": call_id, "content": limit_msg}
-                )
+                capped_call_ids.append(call_id)
                 continue
             used += 1
             raw_input = tu.get("input")
             args = dict(raw_input) if isinstance(raw_input, dict) else {}
-            output, ok = run_tool(name, args)
+            calls_to_run.append((call_id, name, args))
+
+        batch_results = ai_text._run_tool_batch(
+            calls_to_run, run_tool, parallel_tools=parallel_tools
+        )
+        for call_id, name, args, output, ok in batch_results:
             result.runs.append(ai_text.ToolRun(name, args, output, ok))
             tool_result_blocks.append(
                 {
@@ -868,6 +862,23 @@ def anthropic_chat_with_tools(
             convo_openai.append(
                 {"role": "tool", "tool_call_id": call_id, "content": output}
             )
+        if capped_call_ids:
+            limit_msg = json.dumps(
+                {
+                    "error": "Tool call limit for this question reached. Answer from the results you have."
+                }
+            )
+            for call_id in capped_call_ids:
+                tool_result_blocks.append(
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": call_id,
+                        "content": limit_msg,
+                    }
+                )
+                convo_openai.append(
+                    {"role": "tool", "tool_call_id": call_id, "content": limit_msg}
+                )
 
         anthropic_msgs.append({"role": "user", "content": tool_result_blocks})
 
@@ -914,6 +925,7 @@ def iter_anthropic_chat_with_tools(
     reasoning: bool = True,
     cancel_event: threading.Event | None = None,
     bypass_cap: bool = False,
+    parallel_tools: bool | None = None,
 ) -> Iterator[tuple[str, object]]:
     """Same-thread SSE streaming generator over Anthropic Messages API with tools.
 
@@ -1200,6 +1212,8 @@ def iter_anthropic_chat_with_tools(
         anthropic_msgs.append({"role": "assistant", "content": ordered_blocks})
         capped = False
         tool_result_blocks: list[dict] = []
+        calls_to_run: list[tuple[str, str, dict]] = []
+        capped_call_ids: list[str] = []
         for tu in tool_uses:
             if _is_cancelled():
                 result.stopped = "cancelled"
@@ -1207,28 +1221,36 @@ def iter_anthropic_chat_with_tools(
                 return
             name = str(tu.get("name") or "")
             call_id = str(tu.get("id") or "")
-            args = dict(tu.get("input")) if isinstance(tu.get("input"), dict) else {}
             if used >= max_tool_calls:
                 capped = True
-                tool_result_blocks.append(
-                    {
-                        "type": "tool_result",
-                        "tool_use_id": call_id,
-                        "content": json.dumps(
-                            {
-                                "error": "Tool call limit for this question reached. Answer from the results you have."
-                            }
-                        ),
-                    }
-                )
+                capped_call_ids.append(call_id)
                 continue
             used += 1
-            yield ("tool_start", {"name": name, "args": args})
+            args = dict(tu.get("input")) if isinstance(tu.get("input"), dict) else {}
+            calls_to_run.append((call_id, name, args))
+
+        for _call_id, name, args in calls_to_run:
             if _is_cancelled():
                 result.stopped = "cancelled"
                 yield ("result", result)
                 return
-            output, ok = run_tool(name, args)
+            yield ("tool_start", {"name": name, "args": args})
+
+        if _is_cancelled():
+            result.stopped = "cancelled"
+            yield ("result", result)
+            return
+
+        batch_results = ai_text._run_tool_batch(
+            calls_to_run, run_tool, parallel_tools=parallel_tools
+        )
+
+        if _is_cancelled():
+            result.stopped = "cancelled"
+            yield ("result", result)
+            return
+
+        for call_id, name, args, output, ok in batch_results:
             result.runs.append(ai_text.ToolRun(name, args, output, ok))
             tool_result_blocks.append(
                 {
@@ -1237,6 +1259,20 @@ def iter_anthropic_chat_with_tools(
                     "content": output or "{}",
                 }
             )
+        if capped_call_ids:
+            limit_msg = json.dumps(
+                {
+                    "error": "Tool call limit for this question reached. Answer from the results you have."
+                }
+            )
+            for call_id in capped_call_ids:
+                tool_result_blocks.append(
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": call_id,
+                        "content": limit_msg,
+                    }
+                )
 
         if _is_cancelled():
             result.stopped = "cancelled"
