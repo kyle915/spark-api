@@ -34,6 +34,14 @@ if [ "${1:-}" = "migrate-only" ]; then
   echo ">>> entrypoint: ensuring Strength of Nature tenant & Event recap (idempotent)"
   python manage.py setup_strength_of_nature_checkin --apply || true
   echo ">>> entrypoint: Strength of Nature setup done"
+  echo ">>> entrypoint: taking down retired Anvara/Kalshi public walk-up link(s) (idempotent)"
+  python manage.py takedown_tenant_checkin \
+    --revoke-code KA-FE8ZXR \
+    --target kalshi \
+    --target anvara \
+    --before 2026-12-15T18:00:00Z \
+    --apply || true
+  echo ">>> entrypoint: Anvara/Kalshi walk-up takedown done"
   exit 0
 fi
 

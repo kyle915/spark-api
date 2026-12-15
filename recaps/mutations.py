@@ -5400,7 +5400,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                     send_quo_sms,
                     sms_configured,
                 )
-                from tenants.launch import checkin_url, ensure_checkin_code
+                from tenants.launch import checkin_url
                 from utils.mailer import Envelope, Mailer, is_placeholder_recipient_email
                 from utils.outbound import block_if_suppressed
 
@@ -5436,7 +5436,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 if getattr(rec, "event", None) is not None:
                     link = standing_checkin_url(rec.event) or ""
                 if not link and getattr(rec, "tenant", None) is not None:
-                    code = ensure_checkin_code(rec.tenant)
+                    code = (getattr(rec.tenant, "checkin_code", None) or "").strip()
                     if code:
                         link = checkin_url(code)
                 if link and request_retake:

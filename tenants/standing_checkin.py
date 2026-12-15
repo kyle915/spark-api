@@ -355,3 +355,120 @@ def update_standing_checkin_config(
             "changed": list(dict.fromkeys(changed + et_changed)),
             "checkin_code": (locked.checkin_code or "").strip() or None,
         }
+
+
+def takedown_standing_checkin_links(
+    tenant: Tenant,
+    *,
+    clear_clock_code: bool = True,
+    clear_recap_code: bool = True,
+    clear_team_code: bool = True,
+    clear_event_walkup_codes: bool = True,
+    revoke_provider_assignments: bool = False,
+    deactivate_clock_links: bool = False,
+) -> dict[str, Any]:
+    """Take down a tenant's public walk-up check-in link(s) without deleting data.
+
+    Nullable unique columns (``checkin_code``, ``checkin_recap_code``,
+    ``checkin_team_code``, ``Event.walkup_code``) are always cleared to ``None``
+    (never ``""``) so multiple taken-down brands never collide on PostgreSQL
+    unique constraints. Historical events, attendance punches, photos, and
+    recaps are left completely untouched.
+    """
+    from django.utils import timezone
+    from events.models import Event
+
+    with transaction.atomic():
+        locked = Tenant.objects.select_for_update().get(pk=tenant.pk)
+        revoked_codes: list[str] = []
+        update_fields: list[str] = []
+
+        if clear_clock_code and locked.checkin_code is not None:
+            existing = (locked.checkin_code or "").strip()
+            if existing:
+                revoked_codes.append(existing)
+            locked.checkin_code = None
+            update_fields.append("checkin_code")
+
+        if clear_recap_code and locked.checkin_recap_code is not None:
+            existing = (locked.checkin_recap_code or "").strip()
+            if existing:
+                revoked_codes.append(existing)
+            locked.checkin_recap_code = None
+            update_fields.append("checkin_recap_code")
+
+        if clear_team_code and locked.checkin_team_code is not None:
+            existing = (locked.checkin_team_code or "").strip()
+            if existing:
+                revoked_codes.append(existing)
+            locked.checkin_team_code = None
+            update_fields.append("checkin_team_code")
+
+        if update_fields:
+            if hasattr(locked, "updated_at") and "updated_at" not in update_fields:
+                update_fields.append("updated_at")
+            locked.save(update_fields=update_fields)
+
+        cleared_event_codes = 0
+        if clear_event_walkup_codes:
+            ev_qs = Event.objects.filter(tenant_id=locked.id).exclude(
+                walkup_code__isnull=True
+            )
+            ev_codes = [
+                c.strip()
+                for c in ev_qs.values_list("walkup_code", flat=True)
+                if (c or "").strip()
+            ]
+            cleared_event_codes = ev_qs.update(
+                walkup_code=None,
+                walkup_code_expires_at=None,
+            )
+            for code in ev_codes:
+                if code not in revoked_codes:
+                    revoked_codes.append(code)
+
+        revoked_assignment_codes: list[str] = []
+        if revoke_provider_assignments:
+            from pilot.models import ProviderAssignment
+
+            pa_qs = ProviderAssignment.objects.filter(tenant_id=locked.id).exclude(
+                status__in=[
+                    ProviderAssignment.STATUS_REVOKED,
+                    ProviderAssignment.STATUS_DECLINED,
+                ]
+            )
+            revoked_assignment_codes = [
+                c.strip()
+                for c in pa_qs.values_list("submission_code", flat=True)
+                if (c or "").strip()
+            ]
+            if pa_qs.exists():
+                pa_qs.update(
+                    status=ProviderAssignment.STATUS_REVOKED,
+                    updated_at=timezone.now(),
+                )
+
+        deactivated_clock_tokens: list[str] = []
+        if deactivate_clock_links:
+            from timeclock.models import ClockLink
+
+            cl_qs = ClockLink.objects.filter(tenant_id=locked.id, is_active=True)
+            deactivated_clock_tokens = [
+                t.strip()
+                for t in cl_qs.values_list("token", flat=True)
+                if (t or "").strip()
+            ]
+            if cl_qs.exists():
+                cl_qs.update(is_active=False, updated_at=timezone.now())
+
+        locked.refresh_from_db()
+        return {
+            "tenant": locked,
+            "revoked_codes": revoked_codes,
+            "cleared_event_codes": cleared_event_codes,
+            "revoked_assignment_codes": revoked_assignment_codes,
+            "deactivated_clock_tokens": deactivated_clock_tokens,
+            "checkin_code": (locked.checkin_code or "").strip() or None,
+            "checkin_recap_code": (locked.checkin_recap_code or "").strip() or None,
+            "checkin_team_code": (locked.checkin_team_code or "").strip() or None,
+        }

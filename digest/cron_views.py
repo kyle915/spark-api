@@ -9569,6 +9569,86 @@ class SetupTenantCheckinView(View):
 
 
 @method_decorator(csrf_exempt, name="dispatch")
+class TakedownTenantCheckinView(View):
+    """GET/POST `/internal/cron/takedown-tenant-checkin`.
+
+    Takes down public walk-up check-in link(s) for one or more tenants /
+    targets / exact codes without deleting historical events, attendance, or
+    recaps. Dry-run unless `apply` is truthy.
+
+    Params: tenant_id (comma/pipe/newline-separated ints), target
+    (comma/pipe/newline-separated needles), revoke_code
+    (comma/pipe/newline-separated codes), before (optional ISO-8601 UTC cutoff),
+    apply (default DRY RUN).
+    """
+
+    def _run(self, request: HttpRequest) -> HttpResponse:
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+
+        def _param(key: str) -> str:
+            return (request.GET.get(key) or request.POST.get(key) or "").strip()
+
+        def _split_list(raw: str) -> list[str]:
+            if not raw:
+                return []
+            parts = raw.replace("|", "\n").replace(",", "\n").splitlines()
+            return [p.strip() for p in parts if p.strip()]
+
+        kwargs: dict = {}
+        raw_ids = _split_list(_param("tenant_id"))
+        if raw_ids:
+            try:
+                kwargs["tenant_ids"] = [int(x) for x in raw_ids]
+            except ValueError:
+                return JsonResponse(
+                    {"ok": False, "error": "tenant_id-must-be-an-integer"},
+                    status=400,
+                )
+        targets = _split_list(_param("target"))
+        if targets:
+            kwargs["targets"] = targets
+        revoke_codes = _split_list(_param("revoke_code"))
+        if revoke_codes:
+            kwargs["revoke_codes"] = revoke_codes
+        before = _param("before")
+        if before:
+            kwargs["before"] = before
+        if not kwargs.get("tenant_ids") and not kwargs.get("targets") and not kwargs.get("revoke_codes"):
+            return JsonResponse(
+                {"ok": False, "error": "tenant_id-target-or-revoke_code-required"},
+                status=400,
+            )
+        if _param("apply").lower() in ("1", "true", "yes", "on"):
+            kwargs["apply"] = True
+
+        out = io.StringIO()
+        try:
+            call_command("takedown_tenant_checkin", stdout=out, **kwargs)
+        except CommandError as exc:
+            return JsonResponse(
+                {"ok": False, "error": "bad-input", "detail": str(exc), "log": out.getvalue()},
+                status=400,
+            )
+        except Exception as exc:  # noqa: BLE001 — surface to caller
+            logger.exception("takedown-tenant-checkin cron failed")
+            return JsonResponse(
+                {"ok": False, "error": "command-failed", "detail": str(exc), "log": out.getvalue()},
+                status=500,
+            )
+        return JsonResponse(
+            {"ok": True, "apply": bool(kwargs.get("apply")), "log": out.getvalue()}
+        )
+
+    def post(self, request: HttpRequest) -> HttpResponse:
+        return self._run(request)
+
+    def get(self, request: HttpRequest) -> HttpResponse:
+        return self._run(request)
+
+
+@method_decorator(csrf_exempt, name="dispatch")
 class SetupTeamRecapLinkView(View):
     """GET/POST `/internal/cron/setup-team-recap-link`.
 
@@ -13104,6 +13184,7 @@ def _registered_views() -> dict[str, Any]:
         "setup-ld-training": SetupLdTrainingView,
         "setup-ld-retail-checkin": SetupLdRetailCheckinView,
         "setup-tenant-checkin": SetupTenantCheckinView,
+        "takedown-tenant-checkin": TakedownTenantCheckinView,
         "add-tenant-user": AddTenantUserView,
         "export-recap-pdf": ExportRecapPdfView,
         "list-checkin-links": ListCheckinLinksView,

@@ -74,6 +74,26 @@ class UpdateStandingCheckinConfigResponse:
     client_mutation_id: strawberry.ID | None = None
 
 
+@strawberry.input
+class TakedownStandingCheckinLinkInput(SparkGraphQLInput):
+    tenant_id: strawberry.ID
+    # "all" (default) clears clock, agency recap, team recap, and per-event codes.
+    # "clock" clears checkin_code + per-event walkup_codes.
+    # "team" clears checkin_team_code only; "recap" clears checkin_recap_code only.
+    scope: str | None = "all"
+
+
+@strawberry.type
+class TakedownStandingCheckinLinkResponse:
+    success: bool
+    message: str
+    revoked_codes: list[str] | None = None
+    cleared_event_codes: int = 0
+    checkin_code: str | None = None
+    checkin_team_code: str | None = None
+    client_mutation_id: strawberry.ID | None = None
+
+
 def _resource_types(raw) -> list[StandingCheckinResourceType]:
     from tenants.models import normalize_checkin_resources
 
@@ -241,5 +261,87 @@ class StandingCheckinMutations:
             resources=snap["resources"],
             programs=snap["programs"],
             changed_fields=list(changed),
+            client_mutation_id=input.client_mutation_id,
+        )
+
+    @strawberry.mutation(permission_classes=[StrictIsAuthenticated])
+    async def takedown_standing_checkin_link(
+        self,
+        info: strawberry.Info,
+        input: TakedownStandingCheckinLinkInput,
+    ) -> TakedownStandingCheckinLinkResponse:
+        """Take down a brand's public standing walk-up check-in link(s).
+        Ignite staff only. Clears nullable code columns to NULL while leaving
+        all historical events, punches, photos, and recaps intact."""
+
+        def _fail(message: str) -> TakedownStandingCheckinLinkResponse:
+            return TakedownStandingCheckinLinkResponse(
+                success=False,
+                message=message,
+                client_mutation_id=input.client_mutation_id,
+            )
+
+        try:
+            user = info.context.request.user
+            role_slug, is_staff, is_super, email = await resolve_request_user_access(
+                user
+            )
+        except Exception:  # noqa: BLE001
+            return _fail("Sign in to take down a check-in link.")
+        if not _is_admin_access(role_slug, is_staff, is_super, email):
+            return _fail("Only Ignite staff can take down a check-in link.")
+
+        try:
+            tenant_pk = resolve_id_to_int(input.tenant_id)
+        except Exception:  # noqa: BLE001
+            return _fail("Brand not found.")
+
+        scope = (input.scope or "all").strip().lower()
+        if scope not in {"all", "clock", "team", "recap"}:
+            return _fail(
+                "Invalid scope. Expected one of: all, clock, team, recap."
+            )
+
+        def _takedown():
+            from tenants.models import Tenant
+            from tenants.standing_checkin import takedown_standing_checkin_links
+
+            tenant = Tenant.objects.filter(id=tenant_pk).first()
+            if tenant is None:
+                return None
+            return takedown_standing_checkin_links(
+                tenant,
+                clear_clock_code=scope in {"all", "clock"},
+                clear_recap_code=scope in {"all", "recap"},
+                clear_team_code=scope in {"all", "team"},
+                clear_event_walkup_codes=scope in {"all", "clock"},
+            )
+
+        try:
+            res = await sync_to_async(_takedown, thread_sensitive=True)()
+        except Exception as exc:  # noqa: BLE001
+            logger.exception(
+                "takedownStandingCheckinLink failed tenant=%s: %s",
+                tenant_pk,
+                exc,
+            )
+            return _fail("Could not take down the check-in link. Try again.")
+
+        if res is None:
+            return _fail("Brand not found.")
+
+        revoked = res.get("revoked_codes") or []
+        cleared_events = int(res.get("cleared_event_codes") or 0)
+        if revoked or cleared_events:
+            message = "Check-in link taken down. Anyone opening it now sees an inactive link."
+        else:
+            message = "No active check-in link was set for this brand."
+        return TakedownStandingCheckinLinkResponse(
+            success=True,
+            message=message,
+            revoked_codes=list(revoked),
+            cleared_event_codes=cleared_events,
+            checkin_code=res.get("checkin_code"),
+            checkin_team_code=res.get("checkin_team_code"),
             client_mutation_id=input.client_mutation_id,
         )

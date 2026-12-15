@@ -8445,6 +8445,7 @@ type Mutation {
   exportExpenseReceipts(input: ExportExpenseReceiptsInput!): ExportExpenseReceiptsResponse!
   sendTestClientReport(input: SendTestClientReportInput!): SendTestClientReportResponse!
   updateStandingCheckinConfig(input: UpdateStandingCheckinConfigInput!): UpdateStandingCheckinConfigResponse!
+  takedownStandingCheckinLink(input: TakedownStandingCheckinLinkInput!): TakedownStandingCheckinLinkResponse!
   setMyNotificationPreference(input: SetMyNotificationPreferenceInput!): SetMyNotificationPreferenceResponse!
   setMyDigestTerritoryScope(input: SetMyDigestTerritoryScopeInput!): DigestTerritoryScopeResponse!
   upsertClientChannelWebhook(input: UpsertClientChannelWebhookInput!): ClientChannelWebhookResponse!
@@ -14184,6 +14185,22 @@ type SystemHealthType {
   checkinIssueSummary: [CheckinFieldIssueSummaryRow!]!
   recentCheckinIssues: [CheckinFieldIssueRow!]!
   aiTelemetry: AiTelemetryType
+}
+
+input TakedownStandingCheckinLinkInput {
+  clientMutationId: ID = null
+  tenantId: ID!
+  scope: String = "all"
+}
+
+type TakedownStandingCheckinLinkResponse {
+  success: Boolean!
+  message: String!
+  revokedCodes: [String!]
+  clearedEventCodes: Int!
+  checkinCode: String
+  checkinTeamCode: String
+  clientMutationId: ID
 }
 
 type TenantActivationBreakdown {
