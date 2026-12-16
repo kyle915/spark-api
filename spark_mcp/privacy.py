@@ -100,6 +100,8 @@ class Scrubber:
             value = self._names.sub(BA_LABEL, value)
         return value
 
+    scrub = text
+
     def deep(self, payload):
         """Scrub every string in a JSON-shaped payload (keys left alone)."""
         if isinstance(payload, str):

@@ -536,12 +536,9 @@ def _build_voice_intelligence_uncached(
         Recap,
         RecapAiReview,
     )
-    from recaps.tenant_overview import (
-        _client_visible,
-        _inclusive_dates_to_window,
-        recap_chains_q,
-        recap_states_q,
-    )
+    from recaps.feedback_themes import _client_visible
+    from recaps.tenant_overview import _inclusive_dates_to_window
+    from utils.graphql.territory import recap_chains_q, recap_states_q
     from spark_mcp.privacy import Scrubber
 
     window = _inclusive_dates_to_window(start, end)
@@ -636,17 +633,17 @@ def _build_voice_intelligence_uncached(
 
     def _scrub_extract(ext: dict[str, Any]) -> dict[str, Any]:
         return {
-            "themes": [scrubber.scrub(str(x)) for x in (ext.get("themes") or []) if x],
+            "themes": [scrubber.text(str(x)) for x in (ext.get("themes") or []) if x],
             "objections": [
-                scrubber.scrub(str(x)) for x in (ext.get("objections") or []) if x
+                scrubber.text(str(x)) for x in (ext.get("objections") or []) if x
             ],
             "competitor_products": [
-                scrubber.scrub(str(x))
+                scrubber.text(str(x))
                 for x in (ext.get("competitor_products") or [])
                 if x
             ],
             "purchase_intent": ext.get("purchase_intent"),
-            "quotes": [scrubber.scrub(str(x)) for x in (ext.get("quotes") or []) if x],
+            "quotes": [scrubber.text(str(x)) for x in (ext.get("quotes") or []) if x],
         }
 
     rows: list[dict[str, Any]] = []
