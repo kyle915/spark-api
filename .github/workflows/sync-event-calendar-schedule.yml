@@ -1,0 +1,84 @@
+name: Sync EVENT CALENDAR schedule tab (dry run by default)
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Preview changes without writing. Set false to apply."
+        required: true
+        default: true
+        type: boolean
+      tenant_slug:
+        description: "Tenant slug (e.g. american-ice)"
+        required: true
+        default: "american-ice"
+        type: string
+      tab_gid:
+        description: "Worksheet numeric gid (e.g. 907412432 for American Ice)"
+        required: true
+        default: "907412432"
+        type: string
+      sheet_id:
+        description: "Google Spreadsheet ID (default: EVENT CALENDAR)"
+        required: false
+        default: "1eNIuGiOqkLIwgF7al5LkGvwYtmNHrKoct4qu1UnYHMc"
+        type: string
+      default_state:
+        description: "2-letter US state for state-less addresses"
+        required: false
+        default: "AZ"
+        type: string
+      timezone_code:
+        description: "Spark TimeZone code (e.g. MST, EST, CST, PST)"
+        required: false
+        default: "MST"
+        type: string
+      from_date:
+        description: "Optional YYYY-MM-DD lower bound"
+        required: false
+        default: ""
+        type: string
+      exclude_rows:
+        description: "Optional comma-separated 1-based sheet row numbers to skip"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  sync-event-calendar-schedule:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fire sync-event-calendar-schedule endpoint
+        env:
+          CRON_URL: https://spark-api-new-490085168610.us-central1.run.app/internal/cron/sync-event-calendar-schedule
+          CRON_SECRET: ${{ secrets.INTERNAL_CRON_SECRET }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+          TENANT_SLUG: ${{ github.event.inputs.tenant_slug }}
+          TAB_GID: ${{ github.event.inputs.tab_gid }}
+          SHEET_ID: ${{ github.event.inputs.sheet_id }}
+          DEFAULT_STATE: ${{ github.event.inputs.default_state }}
+          TIMEZONE_CODE: ${{ github.event.inputs.timezone_code }}
+          FROM_DATE: ${{ github.event.inputs.from_date }}
+          EXCLUDE_ROWS: ${{ github.event.inputs.exclude_rows }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CRON_SECRET" ]; then
+            echo "::error::INTERNAL_CRON_SECRET is not set in repo secrets."
+            exit 1
+          fi
+          if [ "$DRY_RUN" = "false" ]; then APPLY="true"; else APPLY="false"; fi
+          STATUS=$(curl -sS -o /tmp/cron-response.json -w '%{http_code}' \
+            --max-time 300 \
+            -X POST "$CRON_URL" \
+            -H "X-Cron-Secret: $CRON_SECRET" \
+            --data-urlencode "apply=$APPLY" \
+            --data-urlencode "tenant_slug=$TENANT_SLUG" \
+            --data-urlencode "tab_gid=$TAB_GID" \
+            --data-urlencode "sheet_id=$SHEET_ID" \
+            --data-urlencode "default_state=$DEFAULT_STATE" \
+            --data-urlencode "timezone_code=$TIMEZONE_CODE" \
+            --data-urlencode "from_date=$FROM_DATE" \
+            --data-urlencode "exclude_rows=$EXCLUDE_ROWS")
+          echo "HTTP $STATUS"
+          python3 -c "import json; d=json.load(open('/tmp/cron-response.json')); print(d.get('log') or d)"
+          [ "$STATUS" != "200" ] && exit 1 || exit 0

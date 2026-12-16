@@ -13216,6 +13216,7 @@ def _registered_views() -> dict[str, Any]:
         "send-overdue-invoice-reminders": SendOverdueInvoiceRemindersView,
         "generate-faq-proposals": GenerateFaqProposalsView,
         "check-pilot-lifecycle": CheckPilotLifecycleView,
+        "sync-event-calendar-schedule": SyncEventCalendarScheduleView,
     }
 
 
@@ -13586,3 +13587,72 @@ class CheckPilotLifecycleView(View):
         if deny is not None:
             return deny
         return JsonResponse({"ok": True, "endpoint": "check-pilot-lifecycle"})
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class SyncEventCalendarScheduleView(View):
+    """POST `/internal/cron/sync-event-calendar-schedule` — dry-run by default.
+
+    Reconciles a tenant's scheduled Requests/Events from its tab on Ignite's
+    EVENT CALENDAR workbook (`sync_event_calendar_schedule`).
+    """
+
+    def _run(self, request: HttpRequest) -> HttpResponse:
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+
+        def _get(name: str) -> str:
+            return (request.GET.get(name) or request.POST.get(name) or "").strip()
+
+        tenant_slug = _get("tenant_slug")
+        tab_gid = _get("tab_gid")
+        if not tenant_slug or not tab_gid:
+            return JsonResponse(
+                {"ok": False, "error": "tenant_slug and tab_gid are required"},
+                status=400,
+            )
+
+        cmd_args = ["--tenant-slug", tenant_slug, "--tab-gid", tab_gid]
+        for param, flag in (
+            ("sheet_id", "--sheet-id"),
+            ("default_state", "--default-state"),
+            ("timezone_code", "--timezone-code"),
+            ("from_date", "--from-date"),
+            ("exclude_rows", "--exclude-rows"),
+        ):
+            val = _get(param)
+            if val:
+                cmd_args += [flag, val]
+
+        if _get("no_red_bg_skip").lower() in ("1", "true", "yes", "on"):
+            cmd_args.append("--no-red-bg-skip")
+
+        raw_apply = (_get("apply") or _get("execute")).lower()
+        apply_it = raw_apply in ("1", "true", "yes", "on")
+        if apply_it:
+            cmd_args.append("--apply")
+
+        out = io.StringIO()
+        try:
+            call_command("sync_event_calendar_schedule", *cmd_args, stdout=out)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("sync-event-calendar-schedule cron failed")
+            return JsonResponse(
+                {
+                    "ok": False,
+                    "error": "command-failed",
+                    "detail": _concise_exc(exc),
+                    "log": out.getvalue(),
+                },
+                status=500,
+            )
+        return JsonResponse(
+            {"ok": True, "applied": apply_it, "log": out.getvalue()}
+        )
+
+    def post(self, request: HttpRequest) -> HttpResponse:
+        return self._run(request)
+
+    def get(self, request: HttpRequest) -> HttpResponse:
+        return self._run(request)

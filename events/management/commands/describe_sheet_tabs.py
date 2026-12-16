@@ -10,6 +10,8 @@ name. Writes nothing.
 """
 from __future__ import annotations
 
+from typing import Any
+
 from django.core.management.base import BaseCommand, CommandError
 
 from tenants.models import Tenant
@@ -135,8 +137,30 @@ class Command(BaseCommand):
         header = values[0]
         for i, h in enumerate(header):
             self.stdout.write(f"  col[{i}] {h!r}")
+
+        grid_by_row: dict[int, Any] = {}
+        try:
+            from events.sheet_grid import format_grid_flags, read_sheet_grid
+
+            grid_rows = read_sheet_grid(
+                svc,
+                sheet_id=sheet_id,
+                tab_title=tab,
+                cell_range=f"A{start}:Z{start + n}",
+            )
+            grid_by_row = {gr.row_number: gr for gr in grid_rows}
+        except Exception as exc:  # pragma: no cover - diagnostic fallback
+            format_grid_flags = None
+            self.stdout.write(f"  (grid metadata unavailable: {exc})")
+
         for r_i, row in enumerate(values[1:], start=start + 1):
-            self.stdout.write(f"  row{r_i}: {row}")
+            flags = ""
+            gr = grid_by_row.get(r_i)
+            if gr is not None and format_grid_flags is not None:
+                rendered = format_grid_flags(gr)
+                if rendered:
+                    flags = f"  [FLAGS: {rendered}]"
+            self.stdout.write(f"  row{r_i}: {row}{flags}")
 
         # Year histogram for each date-like column (read the full column once).
         date_cols = [i for i, h in enumerate(header) if "date" in str(h).lower()]

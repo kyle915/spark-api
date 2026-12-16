@@ -339,6 +339,7 @@ class Command(BaseCommand):
         # select_related("request") so the copy-first path doesn't N+1.
         candidates_qs = (
             Event.objects.filter(tenant_id=tenant.id)
+            .exclude(request__deleted_at__isnull=False)
             .filter(
                 models.Q(coordinates__isnull=True)
                 | models.Q(coordinates=[])

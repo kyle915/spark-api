@@ -57,8 +57,13 @@ class Command(BaseCommand):
     # ------------------------------------------------------------------
 
     def handle(self, *args, **opts):
-        from events.models import Request
+        from django.db.models import Exists, OuterRef
+
+        from ambassadors.models import AmbassadorEvent, Attendance
+        from events.models import Event, Request
+        from recaps.models import CustomRecap, Recap
         from tenants.models import Tenant
+        from utils.geocoding import has_valid_coordinates
 
         tenant = Tenant.objects.filter(id=opts["tenant_id"]).first()
         if tenant is None:
@@ -98,6 +103,25 @@ class Command(BaseCommand):
             qs = qs.filter(created_at__lte=end)
 
         rows = list(qs)
+        all_events = list(
+            Event.objects.filter(tenant_id=tenant.id)
+            .annotate(
+                has_punches=Exists(Attendance.objects.filter(event_id=OuterRef("pk"))),
+                has_custom_recap=Exists(CustomRecap.objects.filter(event_id=OuterRef("pk"))),
+                has_legacy_recap=Exists(Recap.objects.filter(event_id=OuterRef("pk"))),
+                has_bookings=Exists(AmbassadorEvent.objects.filter(event_id=OuterRef("pk"))),
+            )
+            .only("id", "request_id", "name", "date", "address", "coordinates")
+            .order_by("date", "id")
+        )
+        events_by_request: dict[int, list] = {}
+        orphan_events: list = []
+        for ev in all_events:
+            if ev.request_id is None:
+                orphan_events.append(ev)
+            else:
+                events_by_request.setdefault(ev.request_id, []).append(ev)
+
         self.stdout.write("=" * 78)
         self.stdout.write(
             f"TENANT : [{tenant.id}] {tenant.name}\n"
@@ -125,6 +149,28 @@ class Command(BaseCommand):
                 f"     event date    : {r.date or '-'}\n"
                 f"     address       : {(r.address or '')[:58]}"
             )
+            for ev in events_by_request.get(r.id, []):
+                has_recap = bool(ev.has_custom_recap or ev.has_legacy_recap)
+                has_coords = has_valid_coordinates(ev.coordinates)
+                self.stdout.write(
+                    f"     event id={ev.id} date={ev.date or '-'} "
+                    f"coords={has_coords} bookings={bool(ev.has_bookings)} "
+                    f"punches={bool(ev.has_punches)} recap={has_recap} "
+                    f"addr={(ev.address or '')[:58]}"
+                )
+
+        if orphan_events:
+            self.stdout.write("")
+            self.stdout.write(f"ORPHAN / WALK-IN EVENTS (request_id IS NULL): {len(orphan_events)}")
+            for ev in orphan_events:
+                has_recap = bool(ev.has_custom_recap or ev.has_legacy_recap)
+                has_coords = has_valid_coordinates(ev.coordinates)
+                self.stdout.write(
+                    f"  orphan event id={ev.id} date={ev.date or '-'} "
+                    f"coords={has_coords} bookings={bool(ev.has_bookings)} "
+                    f"punches={bool(ev.has_punches)} recap={has_recap} "
+                    f"name={(ev.name or '')[:45]} addr={(ev.address or '')[:58]}"
+                )
 
         self.stdout.write("")
         self.stdout.write("=" * 78)

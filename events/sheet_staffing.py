@@ -112,6 +112,7 @@ def parse_rows(
     today: date,
     fixed_tenant_id: int | None,
     brand_tenant_ids,
+    grid_rows_by_number: dict[int, Any] | None = None,
 ) -> list[ParsedRow]:
     """Turn a tab's raw values into shifts inside the reading window.
 
@@ -121,10 +122,16 @@ def parse_rows(
     row says nothing about who is working.
     """
     from events.sheet_event_confirmations import _cell, payload_from_mapping
+    from events.sheet_grid import (
+        build_header_index_map,
+        is_ba_struck_through,
+        row_cancellation_reason,
+    )
 
     if not values:
         return []
     header = [str(h or "").strip() for h in values[0]]
+    header_index = build_header_index_map(header)
     earliest = today - timedelta(days=DAYS_BACK)
     latest = today + timedelta(days=DAYS_AHEAD)
     out: list[ParsedRow] = []
@@ -133,10 +140,18 @@ def parse_rows(
     # the event above them.
     carried: dict[str, str] | None = None
     for offset, raw in enumerate(values[1:], start=2):
+        grid_row = (grid_rows_by_number or {}).get(offset)
+        if grid_row is not None and row_cancellation_reason(grid_row, header_index):
+            carried = None
+            continue
         cells = list(raw) + [""] * (len(header) - len(raw))
         mapping = {h: cells[i] for i, h in enumerate(header) if h}
         payload = payload_from_mapping(mapping, row_number=offset, sheet_id=sheet_id)
-        own_store = (payload.store_name or _cell(mapping, "EVENT", "Account")).strip()
+        if grid_row is not None and is_ba_struck_through(grid_row, header_index):
+            payload.ba_name = ""
+        own_store = (
+            payload.store_name or _cell(mapping, "EVENT", "Account", "Account Name")
+        ).strip()
         own_address = (payload.address or _cell(mapping, "Account Address")).strip()
         own_start = (payload.start_time or _cell(mapping, "Time Scheduled")).strip()
         if payload.date.strip() or own_store or own_address:
@@ -364,6 +379,29 @@ def _read_values(svc, source: Source) -> list[list[Any]]:
     return list(response.get("values") or [])
 
 
+def _read_values_and_grid(svc, source: Source) -> tuple[list[list[Any]], dict[int, Any] | None]:
+    """Read tab rows with visual formatting when the Sheets client supports grid data.
+
+    Falls back seamlessly to ``values().get`` for unit-test stubs or large sheets
+    where grid metadata is unavailable.
+    """
+    from events.sheet_grid import read_sheet_grid
+
+    try:
+        grid_rows = read_sheet_grid(
+            svc,
+            sheet_id=source.sheet_id,
+            tab_title=source.tab_title,
+            cell_range=READ_RANGE,
+        )
+        if grid_rows:
+            values = [gr.values for gr in grid_rows]
+            return values, {gr.row_number: gr for gr in grid_rows}
+    except Exception:  # noqa: BLE001 — fall back to plain values read
+        logger.debug("sheet staffing: grid read unavailable for %s", source.key, exc_info=True)
+    return _read_values(svc, source), None
+
+
 def sync_sheet_staffing(*, dry_run: bool = False, svc=None, today: date | None = None) -> dict:
     """Refresh the mirror from every source. Returns counts and one line per
     source; ``dry_run`` reads and matches but stores nothing."""
@@ -380,13 +418,14 @@ def sync_sheet_staffing(*, dry_run: bool = False, svc=None, today: date | None =
 
     for source in _sources(svc):
         try:
-            values = _read_values(svc, source)
+            values, grid_by_row = _read_values_and_grid(svc, source)
             rows = parse_rows(
                 values,
                 sheet_id=source.sheet_id,
                 today=today,
                 fixed_tenant_id=source.tenant_id,
                 brand_tenant_ids=_brand_tenant_ids,
+                grid_rows_by_number=grid_by_row,
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("sheet staffing: %s failed", source.key, exc_info=True)
@@ -398,11 +437,15 @@ def sync_sheet_staffing(*, dry_run: bool = False, svc=None, today: date | None =
         tenant_ids = {tid for row in rows for tid in row.tenant_ids}
         events_by_day: dict[tuple[int, date], list] = {}
         if rows:
-            for event in Event.objects.filter(
-                tenant_id__in=tenant_ids,
-                date__date__gte=earliest,
-                date__date__lte=latest,
-            ).only("id", "name", "address", "date", "tenant_id"):
+            for event in (
+                Event.objects.filter(
+                    tenant_id__in=tenant_ids,
+                    date__date__gte=earliest,
+                    date__date__lte=latest,
+                )
+                .exclude(request__deleted_at__isnull=False)
+                .only("id", "name", "address", "date", "tenant_id")
+            ):
                 events_by_day.setdefault(
                     (event.tenant_id, event.date.date()), []
                 ).append(event)
