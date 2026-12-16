@@ -128,6 +128,32 @@ def main() -> int:
         cmd += ["--set-secrets", ",".join(secret_pairs)]
     print("+", " ".join(cmd), flush=True)
     subprocess.run(cmd, check=True)
+
+    # Best-effort stdout tail from Cloud Logging so deploy-time repair/sync
+    # reports appear directly in GitHub Actions logs without failing deploys
+    # if the deploy SA lacks logging.viewer.
+    try:
+        log_cmd = [
+            "gcloud",
+            "logging",
+            "read",
+            f'resource.type="cloud_run_job" AND resource.labels.job_name="{JOB}"',
+            "--project",
+            PROJECT,
+            "--freshness=15m",
+            "--limit=200",
+            "--order=asc",
+            "--format=value(textPayload)",
+        ]
+        log_proc = subprocess.run(
+            log_cmd, check=False, capture_output=True, text=True
+        )
+        if log_proc.returncode == 0 and log_proc.stdout.strip():
+            print("--- spark-api-migrate logs ---", flush=True)
+            print(log_proc.stdout.strip(), flush=True)
+            print("--- end spark-api-migrate logs ---", flush=True)
+    except Exception as exc:  # noqa: BLE001 — diagnostic only
+        print(f"(migrate job log tail skipped: {exc})", flush=True)
     return 0
 
 

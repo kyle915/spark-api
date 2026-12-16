@@ -115,6 +115,11 @@ def normalize_schedule_address(raw: str | None, *, default_state: str = "") -> s
     text = re.sub(r"\s+", " ", (raw or "").strip())
     if not text:
         return ""
+    text = re.sub(
+        r"([a-z])(Rd|St|Ave|Blvd|Dr|Hwy|Pkwy|Ln|Way|Ct|Cir)\b",
+        r"\1 \2",
+        text,
+    )
     text = _TRAILING_COUNTRY_RE.sub("", text).strip(" ,")
     text = re.sub(r"\s+,", ",", text)
     text = re.sub(r",\s*,+", ",", text)
@@ -497,9 +502,8 @@ def reconcile_schedule_activations(
                 for idx, (req, evs) in enumerate(day_slots):
                     if idx in claimed_slot_idxs:
                         continue
-                    ev_addr = evs[0].address if evs else req.address
-                    if _places_match(act.address, req.address) or _places_match(
-                        act.address, ev_addr
+                    if _places_match(act.address, req.address) or any(
+                        _places_match(act.address, ev.address) for ev in evs
                     ):
                         matched_idx = idx
                         break
@@ -514,11 +518,48 @@ def reconcile_schedule_activations(
                 utc_date, utc_start, utc_end = _to_utc_slot(
                     act.day, act.start_clock, act.end_clock, tz
                 )
+                req_addr_stale = not _places_match(act.address, req.address)
                 time_changed = (
                     not slot_worked
                     and (req.start_time != utc_start or req.end_time != utc_end)
                 )
-                if time_changed:
+                matching_orphan = next(
+                    (
+                        o
+                        for o in day_orphans
+                        if o.id not in claimed_orphan_ids
+                        and _places_match(act.address, o.address)
+                    ),
+                    None,
+                )
+                if matching_orphan is not None:
+                    claimed_orphan_ids.add(matching_orphan.id)
+                    log(
+                        f"  KEEP+LINK   {day.isoformat()} req={req.id} "
+                        f"adopting orphan event={matching_orphan.id} ({act.address})"
+                    )
+                    if apply:
+                        Event.objects.filter(
+                            id=matching_orphan.id, request__isnull=True
+                        ).update(request=req)
+
+                if req_addr_stale:
+                    log(
+                        f"  KEEP+FIXREQ {day.isoformat()} req={req.id} "
+                        f"({req.address!r} -> {act.address!r}, worked event kept intact)"
+                    )
+                    if apply:
+                        ret_id = _retailer_id(act.account_name)
+                        req.name = act.name
+                        req.address = act.address
+                        req.retailer_name = act.account_name or req.retailer_name
+                        if ret_id:
+                            req.retailer_id = ret_id
+                        req.coordinates = []
+                        req.updated_by = owner
+                        req.save()
+                        RequestMapPoint.objects.filter(request_id=req.id).delete()
+                elif time_changed:
                     log(
                         f"  KEEP+RETIME {day.isoformat()} req={req.id} "
                         f"({req.address}) -> {act.start_clock:%H:%M}-{act.end_clock:%H:%M}"
@@ -536,7 +577,7 @@ def reconcile_schedule_activations(
                             ev.updated_by = owner
                             ev.save(update_fields=["date", "start_time", "end_time", "updated_by", "updated_at"])
                             _sync_jobs(ev.id, ev.name, ev.address, utc_start, utc_end)
-                else:
+                elif matching_orphan is None:
                     log(f"  KEEP        {day.isoformat()} req={req.id} ({req.address})")
                 counts["kept"] += 1
 

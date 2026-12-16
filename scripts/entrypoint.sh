@@ -42,6 +42,14 @@ if [ "${1:-}" = "migrate-only" ]; then
     --before 2026-12-15T18:00:00Z \
     --apply || true
   echo ">>> entrypoint: Anvara/Kalshi walk-up takedown done"
+  echo ">>> entrypoint: syncing American Ice schedule from EVENT CALENDAR (idempotent)"
+  python manage.py sync_event_calendar_schedule \
+    --tenant-slug american-ice \
+    --sheet-id 1eNIuGiOqkLIwgF7al5LkGvwYtmNHrKoct4qu1UnYHMc \
+    --tab-gid 907412432 \
+    --before 2026-12-17T00:00:00Z \
+    --apply || true
+  echo ">>> entrypoint: American Ice schedule sync done"
   exit 0
 fi
 

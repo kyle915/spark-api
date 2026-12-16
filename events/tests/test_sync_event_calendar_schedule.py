@@ -187,6 +187,16 @@ def test_time_range_address_normalization_and_naming():
         normalize_schedule_address("1501 W. Warner , Tempe, AZ 85284", default_state="AZ")
         == "1501 W. Warner, Tempe, AZ 85284"
     )
+    assert (
+        normalize_schedule_address("5202 E. BaselineRd., Gilbert, AZ 85234", default_state="AZ")
+        == "5202 E. Baseline Rd., Gilbert, AZ 85234"
+    )
+    from events.management.commands.sync_event_calendar_schedule import _places_match
+
+    assert _places_match(
+        normalize_schedule_address("5202 E. BaselineRd., Gilbert, AZ 85234", default_state="AZ"),
+        "5202 E. Baseline Rd., Gilbert, AZ 85234",
+    )
 
     assert (
         build_activation_name(
@@ -497,3 +507,94 @@ class TestReconcileEventCalendarSchedule:
         req_worked.refresh_from_db()
         assert req_remove.deleted_at is not None
         assert req_worked.deleted_at is None
+
+    def test_pass1_multi_event_request_repair_and_orphan_walkin_link(self):
+        from ambassadors.models import Attendance, Source
+        from events.models import Event, RequestMapPoint
+
+        # Multi-event request (12/04 pattern): req has stale Scottsdale address,
+        # evs[0] is unworked Scottsdale, evs[1] is worked Fountain Hills.
+        req_fh, _ev_stale = self._mk_slot(
+            date(2026, 12, 4), "8001 E. McDowell, Scottsdale, AZ 85257", name="Old Scottsdale"
+        )
+        ev_worked_fh = Event.objects.create(
+            tenant=self.tenant,
+            request=req_fh,
+            event_type=self.et,
+            status=self.es,
+            timezone=self.tz,
+            name="12/4 Fountain Hills",
+            date=datetime(2026, 12, 4, 12, 0, tzinfo=dt_timezone.utc),
+            address="17125 East Shea Boulevard, Fountain Hills, AZ 85268",
+            created_by=self.owner,
+        )
+        src, _ = Source.objects.get_or_create(
+            name="clock_in", defaults={"created_by": self.owner}
+        )
+        ba_user = self.h.create_user(username="ba-fh@test.com", email="ba-fh@test.com")
+        ba = self.h.create_ambassador(ba_user)
+        Attendance.objects.create(
+            ambassador=ba,
+            event=ev_worked_fh,
+            source=src,
+            clock_time=datetime(2026, 12, 4, 22, 0, tzinfo=dt_timezone.utc),
+            created_by=self.owner,
+        )
+
+        # Matching request with an unlinked orphan walk-in event (12/10 pattern).
+        req_dobson, _ev_dobson = self._mk_slot(
+            date(2026, 12, 10), "3033 N. Dobson Rd., Chandler, AZ 85224", name="Dobson"
+        )
+        orphan_dobson = Event.objects.create(
+            tenant=self.tenant,
+            request=None,
+            event_type=self.et,
+            status=self.es,
+            timezone=self.tz,
+            name="12/10/2026 - 3033 N. Dobson Rd., Chandler, AZ 85224",
+            date=datetime(2026, 12, 10, 12, 0, tzinfo=dt_timezone.utc),
+            address="3033 N. Dobson Rd., Chandler, AZ 85224",
+            created_by=self.owner,
+        )
+
+        grid_rows = [
+            GridRow(row_number=1, values=HEADER),
+            GridRow(
+                row_number=2,
+                values=["American Ice", "12/4/26", "Circle K", "3–6 PM", "17125 E. Shea Blvd., Fountain Hills"],
+            ),
+            GridRow(
+                row_number=3,
+                values=["American Ice", "12/10/26", "Circle K", "3–6 PM", "3033 N. Dobson Rd., Chandler, AZ 85224"],
+            ),
+        ]
+        acts, _ = parse_calendar_grid_rows(
+            grid_rows,
+            tenant_name="American Ice",
+            default_state="AZ",
+            today=date(2026, 12, 15),
+        )
+        counts = reconcile_schedule_activations(
+            tenant=self.tenant,
+            activations=acts,
+            owner=self.owner,
+            tz=self.tz,
+            event_type=self.et,
+            request_type=self.rt,
+            approved_event_status=self.es,
+            approved_request_status=self.rs,
+            apply=True,
+            log=lambda _msg: None,
+        )
+        assert counts["kept"] == 2
+        assert counts["created"] == 0
+
+        req_fh.refresh_from_db()
+        ev_worked_fh.refresh_from_db()
+        assert req_fh.address == "17125 E. Shea Blvd., Fountain Hills, AZ"
+        assert req_fh.name == "American Ice - Circle K Fountain Hills (17125 E. Shea Blvd.)"
+        assert not RequestMapPoint.objects.filter(request_id=req_fh.id).exists()
+        assert ev_worked_fh.address == "17125 East Shea Boulevard, Fountain Hills, AZ 85268"
+
+        orphan_dobson.refresh_from_db()
+        assert orphan_dobson.request_id == req_dobson.id
