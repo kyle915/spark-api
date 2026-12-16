@@ -246,6 +246,10 @@ def test_parse_calendar_grid_rows_skips_cancelled_and_groups_multi_ba():
 
 
 def test_sheet_staffing_parse_rows_skips_cancelled_and_struck_through_ba():
+    from types import SimpleNamespace
+
+    from events.sheet_staffing import MATCH_MATCHED, match_event
+
     values = [
         HEADER,
         ["American Ice", "12/17/26", "Circle K", "3–6 PM", "315 N. Litchfield Rd., Goodyear", "", "Devon Lopez"],
@@ -268,9 +272,26 @@ def test_sheet_staffing_parse_rows_skips_cancelled_and_struck_through_ba():
         grid_rows_by_number=grid_by_row,
     )
     assert [(r.row_number, r.store_name, r.ba_name) for r in parsed] == [
-        (2, "Circle K", "Devon Lopez"),
-        (4, "Circle K", "Brittini Albertsman"),
+        (2, "", "Devon Lopez"),
+        (4, "", "Brittini Albertsman"),
     ]
+
+    # Even if store_name carries a shared chain banner ("Circle K"), a street
+    # match must stay unique rather than colliding with another same-day store.
+    row_goodyear = parsed[0]
+    row_goodyear.store_name = "Circle K"
+    ev_mesa = SimpleNamespace(
+        name="American Ice - Circle K Mesa (9230 E University Dr)",
+        address="9230 E University Dr, Mesa, AZ 85207",
+    )
+    ev_goodyear = SimpleNamespace(
+        name="American Ice - Circle K Goodyear (315 N. Litchfield Rd.)",
+        address="315 N. Litchfield Rd., Goodyear, AZ",
+    )
+    assert match_event(row_goodyear, [ev_mesa, ev_goodyear]) == (
+        ev_goodyear,
+        MATCH_MATCHED,
+    )
 
 
 def test_orm_queries_compile_to_sql_cleanly():
@@ -311,6 +332,7 @@ class TestReconcileEventCalendarSchedule:
 
         self.h = AmbassadorsGraphQLTestCase()
         self.h.system_user = self.h.get_system_user()
+        self.roles = self.h.setup_default_roles()
         self.owner = self.h.system_user
         self.tenant = self.h.create_tenant(name="American Ice")
         self.tz, _ = TimeZone.objects.get_or_create(
@@ -422,7 +444,11 @@ class TestReconcileEventCalendarSchedule:
         src, _ = Source.objects.get_or_create(
             name="clock_in", defaults={"created_by": self.owner}
         )
-        ba_user = self.h.create_user(username="ba-ai@test.com", email="ba-ai@test.com")
+        ba_user = self.h.create_user(
+            username="ba-ai@test.com",
+            email="ba-ai@test.com",
+            role=self.roles["ambassador"],
+        )
         ba = self.h.create_ambassador(ba_user)
         Attendance.objects.create(
             ambassador=ba,
@@ -531,7 +557,11 @@ class TestReconcileEventCalendarSchedule:
         src, _ = Source.objects.get_or_create(
             name="clock_in", defaults={"created_by": self.owner}
         )
-        ba_user = self.h.create_user(username="ba-fh@test.com", email="ba-fh@test.com")
+        ba_user = self.h.create_user(
+            username="ba-fh@test.com",
+            email="ba-fh@test.com",
+            role=self.roles["ambassador"],
+        )
         ba = self.h.create_ambassador(ba_user)
         Attendance.objects.create(
             ambassador=ba,
@@ -598,3 +628,66 @@ class TestReconcileEventCalendarSchedule:
 
         orphan_dobson.refresh_from_db()
         assert orphan_dobson.request_id == req_dobson.id
+
+    def test_pass2_adopt_soft_deletes_evented_stale_request_without_restricted_error(self):
+        from events.models import Event, EventMapPoint, Request, RequestMapPoint
+
+        # 12/10 pattern: unworked evented Request at Phoenix + worked orphan walk-in
+        # Event at Tempe. Adopting must soft-delete the stale Request and attach the
+        # orphan onto a clean approved Request — never calling ev.delete() (which
+        # would hit RestrictedError from auto-created Job.event).
+        req_stale, ev_stale = self._mk_slot(
+            date(2026, 12, 10), "18442 N. Tatum, Phoenix, AZ 85032", name="Old Phoenix"
+        )
+        orphan_tempe = Event.objects.create(
+            tenant=self.tenant,
+            request=None,
+            event_type=self.et,
+            status=self.es,
+            timezone=self.tz,
+            name="12/10/2026 - 1350 W. University Dr., Tempe, AZ 85281",
+            date=datetime(2026, 12, 10, 12, 0, tzinfo=dt_timezone.utc),
+            address="1350 W. University Dr., Tempe, AZ 85281",
+            created_by=self.owner,
+        )
+
+        grid_rows = [
+            GridRow(row_number=1, values=HEADER),
+            GridRow(
+                row_number=2,
+                values=["American Ice", "12/10/26", "Circle K", "3–6 PM", "1350 W. University Dr., Tempe"],
+            ),
+        ]
+        acts, _ = parse_calendar_grid_rows(
+            grid_rows,
+            tenant_name="American Ice",
+            default_state="AZ",
+            today=date(2026, 12, 15),
+        )
+        counts = reconcile_schedule_activations(
+            tenant=self.tenant,
+            activations=acts,
+            owner=self.owner,
+            tz=self.tz,
+            event_type=self.et,
+            request_type=self.rt,
+            approved_event_status=self.es,
+            approved_request_status=self.rs,
+            apply=True,
+            log=lambda _msg: None,
+        )
+        assert counts["adopted"] == 1
+        assert counts["created"] == 0
+
+        req_stale.refresh_from_db()
+        assert req_stale.deleted_at is not None
+        assert not RequestMapPoint.objects.filter(request_id=req_stale.id).exists()
+        assert not EventMapPoint.objects.filter(event_id=ev_stale.id).exists()
+
+        orphan_tempe.refresh_from_db()
+        assert orphan_tempe.request_id is not None
+        assert orphan_tempe.request_id != req_stale.id
+        adopted_req = Request.objects.get(id=orphan_tempe.request_id)
+        assert adopted_req.deleted_at is None
+        assert adopted_req.address == "1350 W. University Dr., Tempe, AZ"
+        assert adopted_req.name == "American Ice - Circle K Tempe (1350 W. University Dr.)"

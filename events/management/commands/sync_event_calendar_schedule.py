@@ -618,18 +618,16 @@ def reconcile_schedule_activations(
                     claimed_slot_idxs.add(target_idx)
                     claimed_orphan_ids.add(matching_orphan.id)
                     req, evs = day_slots[target_idx]
-                    has_jobs = (
-                        Job.objects.filter(event_id__in=[ev.id for ev in evs]).exists()
-                        if evs
-                        else False
-                    )
                     log(
                         f"  ADOPT       {day.isoformat()} orphan event={matching_orphan.id} "
                         f"replacing req={req.id} ({req.address!r} -> {act.address!r})"
                     )
                     if apply:
-                        if has_jobs:
-                            # Event has RESTRICT Job children: soft-delete stale request and create fresh request adopting orphan.
+                        if evs:
+                            # Never hard-delete an Event (Job.event and sibling FKs use
+                            # on_delete=RESTRICT, and Request.save() can auto-create a Job).
+                            # Soft-delete the stale Request and create a clean approved Request
+                            # that adopts the worked walk-in Event.
                             soft_delete_request(
                                 req,
                                 owner,
@@ -678,9 +676,6 @@ def reconcile_schedule_activations(
                             req.updated_by = owner
                             req.save()
                             RequestMapPoint.objects.filter(request_id=req.id).delete()
-                            for ev in evs:
-                                EventMapPoint.objects.filter(event_id=ev.id).delete()
-                                ev.delete()
                             Event.objects.filter(
                                 id=matching_orphan.id, request__isnull=True
                             ).update(request=req)
@@ -695,6 +690,21 @@ def reconcile_schedule_activations(
                         f"({req.address!r} -> {act.address!r})"
                     )
                     if apply:
+                        if evs:
+                            # Update Event(s) BEFORE Request.save() so Request post_save
+                            # (auto_create_pending_job_on_request_approval) sees the new store.
+                            for ev in evs:
+                                ev.name = act.name
+                                ev.address = act.address
+                                if ret_id:
+                                    ev.retailer_id = ret_id
+                                ev.date = utc_date
+                                ev.start_time = utc_start
+                                ev.end_time = utc_end
+                                ev.coordinates = None
+                                ev.updated_by = owner
+                                ev.save()
+                                EventMapPoint.objects.filter(event_id=ev.id).delete()
                         req.name = act.name
                         req.address = act.address
                         req.retailer_name = act.account_name or req.retailer_name
@@ -709,17 +719,6 @@ def reconcile_schedule_activations(
                         RequestMapPoint.objects.filter(request_id=req.id).delete()
                         if evs:
                             for ev in evs:
-                                ev.name = act.name
-                                ev.address = act.address
-                                if ret_id:
-                                    ev.retailer_id = ret_id
-                                ev.date = utc_date
-                                ev.start_time = utc_start
-                                ev.end_time = utc_end
-                                ev.coordinates = None
-                                ev.updated_by = owner
-                                ev.save()
-                                EventMapPoint.objects.filter(event_id=ev.id).delete()
                                 _sync_jobs(ev.id, act.name, act.address, utc_start, utc_end)
                         else:
                             Event.objects.create(

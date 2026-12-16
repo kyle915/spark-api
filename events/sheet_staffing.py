@@ -149,9 +149,7 @@ def parse_rows(
         payload = payload_from_mapping(mapping, row_number=offset, sheet_id=sheet_id)
         if grid_row is not None and is_ba_struck_through(grid_row, header_index):
             payload.ba_name = ""
-        own_store = (
-            payload.store_name or _cell(mapping, "EVENT", "Account", "Account Name")
-        ).strip()
+        own_store = (payload.store_name or _cell(mapping, "EVENT", "Account")).strip()
         own_address = (payload.address or _cell(mapping, "Account Address")).strip()
         own_start = (payload.start_time or _cell(mapping, "Time Scheduled")).strip()
         if payload.date.strip() or own_store or own_address:
@@ -274,15 +272,19 @@ def match_event(row: ParsedRow, events: list) -> tuple[Any | None, str]:
     # the place name people put in front of the street address.
     lead = re.split(r"[,/]", row.address or "", maxsplit=1)[0].strip()
     venue = _key(lead) if lead and not lead[0].isdigit() else ""
-    hits = []
+    street_hits = []
+    name_hits = []
     for event in events:
         haystack = _key(f"{getattr(event, 'name', '')} {getattr(event, 'address', '')}")
         if _same_street_address(row.address, getattr(event, "address", "")):
-            hits.append(event)
+            street_hits.append(event)
         elif store and len(store) >= 4 and store in haystack:
-            hits.append(event)
+            name_hits.append(event)
         elif venue and len(venue) >= 5 and venue in haystack:
-            hits.append(event)
+            name_hits.append(event)
+    # A street-address match is specific to one physical store; never let a
+    # generic chain banner substring ("Circle K") on a sibling store make it ambiguous.
+    hits = street_hits if street_hits else name_hits
     if len(hits) == 1:
         return hits[0], MATCH_MATCHED
     if len(hits) > 1:
