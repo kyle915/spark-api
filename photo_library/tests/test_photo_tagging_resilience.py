@@ -269,7 +269,8 @@ class TestPhotoTaggingResilienceDb(AmbassadorsGraphQLTestCase):
         def _vision(_sys, _user, **kwargs):
             # PIL image must already be closed before OpenAI network I/O begins.
             assert opened_images, "expected healthy image to have been opened"
-            assert getattr(opened_images[-1], "im", None) is None
+            with pytest.raises(ValueError, match="closed image"):
+                _ = opened_images[-1].im
             assert kwargs.get("timeout") == 25.0
             assert kwargs.get("deadline") is not None
             return _vision_reply()
