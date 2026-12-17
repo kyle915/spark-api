@@ -63,6 +63,10 @@ MIN_SIDE_PX = 600
 # Longest side sent to the model.
 VISION_MAX_DIM = 1024
 VISION_QUALITY = 72
+# Safe per-file download & decode ceilings so a misnamed video, multi-frame dump,
+# or decompression bomb can never OOM-kill a Cloud Run worker with HTTP 503.
+MAX_PHOTO_BLOB_BYTES = 25 * 1024 * 1024
+MAX_OPEN_IMAGE_PIXELS = 50_000_000
 # Bits (of 64) two difference hashes may differ by and still be one shot.
 NEAR_DUPLICATE_BITS = 5
 
@@ -542,9 +546,60 @@ def recompute_picks(recap_id: int) -> list[int]:
     return chosen
 
 
+def _encode_vision_jpeg(
+    image, *, max_dim: int = VISION_MAX_DIM, quality: int = VISION_QUALITY
+) -> bytes:
+    """Encode an already-decoded PIL image into a bounded progressive RGB JPEG.
+
+    Avoids re-opening and re-decoding raw upload bytes (especially HEIC/PNG) a
+    second time while the decoded PIL image is still resident in memory.
+    """
+    from PIL import Image
+
+    work = image
+    resized = None
+    rgb = None
+    try:
+        longest = max(work.size)
+        if longest > max_dim:
+            scale = max_dim / float(longest)
+            resized = work.resize(
+                (
+                    max(1, int(work.size[0] * scale)),
+                    max(1, int(work.size[1] * scale)),
+                ),
+                Image.LANCZOS,
+            )
+            work = resized
+        if work.mode != "RGB":
+            rgb = work.convert("RGB")
+            work = rgb
+        out = BytesIO()
+        work.save(
+            out,
+            format="JPEG",
+            quality=quality,
+            optimize=True,
+            progressive=True,
+        )
+        return out.getvalue()
+    finally:
+        if rgb is not None and rgb is not image:
+            try:
+                rgb.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if resized is not None and resized is not image:
+            try:
+                resized.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def _open(recap_file):
     """``(bytes, image)`` for a stored photo. Bytes are None when the file is
-    gone; the image is None when the bytes are not a picture."""
+    gone; the image is None when the bytes are not a picture or exceed safe
+    download / pixel ceilings."""
     from PIL import Image, ImageOps
 
     from recaps.heic_conversion import display_blob_name, is_heic_blob
@@ -554,20 +609,68 @@ def _open(recap_file):
     if not blob:
         return None, None
     source = display_blob_name(blob) if is_heic_blob(blob) else blob
+    if getattr(download_blob_bytes, "__module__", "") == "utils.gcs":
+        try:
+            from django.conf import settings
+            from utils.gcs import get_gcs_client
+
+            bucket_name = (getattr(settings, "GS_BUCKET_NAME", "") or "").strip()
+            if bucket_name:
+                meta_blob = get_gcs_client().bucket(bucket_name).get_blob(source)
+                if meta_blob is None:
+                    return None, None
+                blob_size = getattr(meta_blob, "size", None) or 0
+                if blob_size > MAX_PHOTO_BLOB_BYTES:
+                    logger.warning(
+                        "photo open: skipping oversized blob %s (%s bytes > %s)",
+                        source,
+                        blob_size,
+                        MAX_PHOTO_BLOB_BYTES,
+                    )
+                    return b"__oversized__", None
+        except Exception:  # noqa: BLE001 — fall back to direct download check
+            pass
     data = download_blob_bytes(source)
     if not data:
         return None, None
+    if len(data) > MAX_PHOTO_BLOB_BYTES:
+        logger.warning(
+            "photo open: skipping oversized download %s (%s bytes > %s)",
+            source,
+            len(data),
+            MAX_PHOTO_BLOB_BYTES,
+        )
+        return b"__oversized__", None
     try:
         from pillow_heif import register_heif_opener
 
         register_heif_opener()
     except Exception:  # noqa: BLE001 — JPEG / PNG still open without it
         pass
+    raw_im = None
     try:
-        image = Image.open(BytesIO(data))
-        image.load()
-        image = ImageOps.exif_transpose(image)
+        raw_im = Image.open(BytesIO(data))
+        w0, h0 = raw_im.size
+        if w0 <= 0 or h0 <= 0 or (w0 * h0) > MAX_OPEN_IMAGE_PIXELS:
+            logger.warning(
+                "photo open: skipping oversized dimensions %s (%sx%s > %s px)",
+                source,
+                w0,
+                h0,
+                MAX_OPEN_IMAGE_PIXELS,
+            )
+            raw_im.close()
+            return data, None
+        raw_im.load()
+        image = ImageOps.exif_transpose(raw_im)
+        if image is not raw_im:
+            raw_im.close()
     except Exception:  # noqa: BLE001
+        if raw_im is not None:
+            try:
+                raw_im.close()
+            except Exception:  # noqa: BLE001
+                pass
         return data, None
     return data, image
 
@@ -577,7 +680,6 @@ def score_recap(recap, budget: RunBudget, counts: dict, state: dict) -> bool:
     row; False when the budget ran out part-way (the rest wait for the next
     run). Raises :class:`_StopRun` when the model cannot be used at all."""
     from recaps.models import CustomRecapFile
-    from recaps.pdf import downscale_image_bytes
     from recaps.photo_reuse import normalize_content_sha256, photo_reuse_checks
 
     files = list(
@@ -648,6 +750,7 @@ def score_recap(recap, budget: RunBudget, counts: dict, state: dict) -> bool:
         if reused is None and budget.spent():
             complete = False
             break
+        small: bytes | None = None
         if reused is not None:
             width, height, dhash = tag.width, tag.height, tag.dhash
         else:
@@ -664,8 +767,21 @@ def score_recap(recap, budget: RunBudget, counts: dict, state: dict) -> bool:
             if image is None:
                 _skip(f, SKIP_NOT_AN_IMAGE, counts)
                 continue
-            width, height = image.size
-            dhash = difference_hash(image)
+            try:
+                width, height = image.size
+                dhash = difference_hash(image)
+                if min(width, height) >= MIN_SIDE_PX and not any(
+                    hash_distance(dhash, other) <= NEAR_DUPLICATE_BITS for other in kept_dhashes
+                ):
+                    small = _encode_vision_jpeg(
+                        image, max_dim=VISION_MAX_DIM, quality=VISION_QUALITY
+                    )
+            finally:
+                try:
+                    image.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            data = b""
 
         # 3. Opened, still no model call.
         size = {"width": width, "height": height}
@@ -682,16 +798,18 @@ def score_recap(recap, budget: RunBudget, counts: dict, state: dict) -> bool:
         else:
             # 4. One vision call, on a small copy. The same call tags the
             # photo for the photo library.
+            if not small:
+                _skip(f, SKIP_NOT_AN_IMAGE, counts, **size)
+                continue
             if catalog is None:
                 catalog = shared_vision.catalog_labels(recap.tenant_id)
-            small = downscale_image_bytes(data, max_dim=VISION_MAX_DIM, quality=VISION_QUALITY)
             budget.used += 1
             counts["model_calls"] += 1
             try:
                 parsed = generate_vision_json(
                     PHOTO_SYSTEM,
                     PHOTO_USER,
-                    image_bytes=small or data,
+                    image_bytes=small,
                     content_type="image/jpeg",
                     schema=shared_vision.schema_for(catalog),
                     max_tokens=500,

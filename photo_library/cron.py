@@ -18,6 +18,11 @@ from digest.cron_views import _check_secret, cron_advisory_lock
 
 logger = logging.getLogger(__name__)
 
+# Hard HTTP-tick ceilings so Cloud Run never holds a synchronous ASGI worker
+# open for 4+ minutes even when an older scheduled workflow passes max_seconds=240.
+CRON_MAX_SECONDS = 120
+CRON_MAX_FILES = 200
+
 
 class TagRecapPhotosView(View):
     def post(self, request: HttpRequest) -> HttpResponse:
@@ -33,12 +38,26 @@ class TagRecapPhotosView(View):
         for name, flag in (
             ("tenant", "--tenant"),
             ("max_calls", "--max-calls"),
-            ("max_seconds", "--max-seconds"),
-            ("max_files", "--max-files"),
         ):
             value = _param(name)
             if value.isdigit():
                 args += [flag, value]
+
+        raw_seconds = _param("max_seconds")
+        eff_seconds = (
+            min(int(raw_seconds), CRON_MAX_SECONDS)
+            if raw_seconds.isdigit()
+            else CRON_MAX_SECONDS
+        )
+        args += ["--max-seconds", str(eff_seconds)]
+
+        raw_files = _param("max_files")
+        eff_files = (
+            min(int(raw_files), CRON_MAX_FILES)
+            if raw_files.isdigit()
+            else CRON_MAX_FILES
+        )
+        args += ["--max-files", str(eff_files)]
         out = io.StringIO()
         with cron_advisory_lock("tag-recap-photos") as acquired:
             if not acquired:

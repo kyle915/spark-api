@@ -25,6 +25,7 @@ at search time (:mod:`photo_library.search`), not here.
 
 from __future__ import annotations
 
+import gc
 import logging
 import time
 from dataclasses import dataclass, field
@@ -329,8 +330,7 @@ def tag_photo(recap_file, *, budget: Budget, report: dict, state: dict, dry_run:
     """Tag one photo, cheapest way first. Raises :class:`_Stop` when the
     model cannot be used at all."""
     from photo_library.models import RecapPhotoTag
-    from recaps.pdf import downscale_image_bytes
-    from recaps.photo_picks import _open, difference_hash, is_receipt
+    from recaps.photo_picks import _encode_vision_jpeg, _open, difference_hash, is_receipt
     from recaps.scoped_ai import _ba_names
 
     report["looked_at"] += 1
@@ -360,6 +360,19 @@ def tag_photo(recap_file, *, budget: Budget, report: dict, state: dict, dry_run:
         report["would_call"] += 1
         return
 
+    # Crash-quarantine checkpoint: if downloading or decoding a corrupt/oversized
+    # file triggers an uncatchable container OOM (SIGKILL) or libheif C segfault,
+    # this row remains committed in Postgres so the next cron run skips the poison
+    # photo instead of crashing with HTTP 503 in an infinite loop. Once decode +
+    # downscale succeed safely, the temporary checkpoint is cleared before any
+    # OpenAI call so transient AI outages still leave nothing stored and retry.
+    checkpoint = save_tags(
+        recap_file,
+        {"excluded": True, "excluded_reason": "decode_crash"},
+        origin=ORIGIN_RULES,
+        status=RecapPhotoTag.STATUS_UNREADABLE,
+    )
+
     data, image = _open(recap_file)
     if data is None or image is None:
         report["unreadable"] += 1
@@ -370,14 +383,51 @@ def tag_photo(recap_file, *, budget: Budget, report: dict, state: dict, dry_run:
             status=RecapPhotoTag.STATUS_UNREADABLE,
         )
         return
-    width, height = image.size
-    dhash = difference_hash(image)
-    near = _near_twin(recap_file, dhash)
+
+    small: bytes = b""
+    near = None
+    try:
+        width, height = image.size
+        dhash = difference_hash(image)
+        near = _near_twin(recap_file, dhash)
+        if near is None:
+            small = _encode_vision_jpeg(
+                image, max_dim=VISION_MAX_DIM, quality=VISION_QUALITY
+            )
+    finally:
+        try:
+            image.close()
+        except Exception:  # noqa: BLE001
+            pass
+    data = b""
+    image = None
+
     if near is not None:
         report["copied"] += 1
         values = _copy_values(near)
         save_tags(recap_file, values, origin=ORIGIN_COPIED, width=width, height=height, dhash=dhash)
         return
+
+    if not small:
+        report["unreadable"] += 1
+        save_tags(
+            recap_file,
+            {"excluded": True, "excluded_reason": "not_an_image"},
+            origin=ORIGIN_RULES,
+            status=RecapPhotoTag.STATUS_UNREADABLE,
+            width=width,
+            height=height,
+            dhash=dhash,
+        )
+        return
+
+    # Decode and single-pass JPEG downscale succeeded — remove the crash-quarantine
+    # sentinel before calling OpenAI so AiUnavailable leaves no row stored.
+    RecapPhotoTag.objects.filter(
+        pk=checkpoint.pk,
+        status=RecapPhotoTag.STATUS_UNREADABLE,
+        excluded_reason="decode_crash",
+    ).delete()
 
     tenant_id = recap_file.custom_recap.tenant_id
     catalog = state["catalogs"].get(tenant_id)
@@ -387,12 +437,11 @@ def tag_photo(recap_file, *, budget: Budget, report: dict, state: dict, dry_run:
     if names is None:
         names = state["names"][recap_file.custom_recap_id] = _ba_names([recap_file.custom_recap])
 
-    small = downscale_image_bytes(data, max_dim=VISION_MAX_DIM, quality=VISION_QUALITY)
     # Zero-cost multimodal safety gate (omni-moderation-latest, fail-open).
     try:
         from utils.ai_text import moderate_content
 
-        mod = moderate_content(image_bytes=small or data, content_type="image/jpeg")
+        mod = moderate_content(image_bytes=small, content_type="image/jpeg")
         if mod.get("flagged"):
             save_tags(
                 recap_file,
@@ -417,15 +466,18 @@ def tag_photo(recap_file, *, budget: Budget, report: dict, state: dict, dry_run:
 
     budget.used += 1
     report["model_calls"] += 1
+    call_deadline = (budget.started + budget.seconds + 20.0) if budget.seconds else None
     try:
         parsed = generate_vision_json(
             SYSTEM,
             USER,
-            image_bytes=small or data,
+            image_bytes=small,
             content_type="image/jpeg",
             schema=schema_for(catalog),
             max_tokens=500,
             small=True,
+            timeout=25.0,
+            deadline=call_deadline,
             detail="low",
             service_tier="flex",
         )
@@ -508,7 +560,7 @@ def tag_pending_photos(
                 "custom_recap__ambassador__user",
             )[: max(1, int(max_files))]
         )
-        for recap_file in files:
+        for idx, recap_file in enumerate(files, start=1):
             if not dry_run and budget.spent():
                 report["stopped"] = "budget"
                 break
@@ -523,6 +575,10 @@ def tag_pending_photos(
             except Exception as exc:  # noqa: BLE001 — one bad photo must not end the run
                 logger.exception("photo library: file %s failed: %s", recap_file.id, exc)
                 report["errors"] += 1
+            if not dry_run and idx % 8 == 0:
+                gc.collect()
+        if not dry_run:
+            gc.collect()
         if state["worked"]:
             from photo_library.models import RecapPhotoTag
 

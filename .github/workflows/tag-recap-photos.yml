@@ -70,12 +70,12 @@ jobs:
               --data-urlencode "dry_run=$DRY_RUN" \
               --data-urlencode "tenant=$TENANT" \
               --data-urlencode "max_calls=$MAX_CALLS" \
-              --data-urlencode "max_seconds=240") || STATUS="000"
+              --data-urlencode "max_seconds=120") || STATUS="000"
             echo "Attempt $ATTEMPT -> HTTP $STATUS"
-            if [ "$STATUS" = "200" ] || [ "$STATUS" = "400" ] || [ "$STATUS" = "401" ] || [ "$STATUS" = "403" ] || [ "$STATUS" = "504" ]; then
+            if [ "$STATUS" = "200" ] || [ "$STATUS" = "400" ] || [ "$STATUS" = "401" ] || [ "$STATUS" = "403" ]; then
               break
             fi
-            [ "$ATTEMPT" -lt 3 ] && sleep 15
+            [ "$ATTEMPT" -lt 3 ] && sleep $((ATTEMPT * 15))
           done
           python3 - <<'PY'
           import json, os
