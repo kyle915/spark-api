@@ -104,20 +104,34 @@ class TestCloudSchedulerSyncParity(SimpleTestCase):
 
     def test_scheduled_jobs_match_all_34_active_github_workflows(self):
         workflows = _discover_scheduled_workflows()
-        self.assertEqual(len(workflows), 48)
+        # Four GHA schedules intentionally paused on main & develop (manual
+        # dispatch / Cloud Scheduler specs remain intact).
+        paused_gha_workflows = {
+            "check-cron-health.yml": "check-cron-health",
+            "daily-admin-digest.yml": "send-admin-digest",
+            "daily-new-gig-digest.yml": "send-new-gig-digest",
+            "daily-recap-reminders.yml": "send-recap-reminders",
+        }
+        self.assertEqual(len(workflows), 44)
+        self.assertTrue(set(workflows.keys()).isdisjoint(paused_gha_workflows.keys()))
 
-        # 53 Cloud Scheduler jobs = 48 workflow-backed + 2 additional sales-assist
-        # renewal jobs (sharing sales-assist.yml) + 3 Cloud Scheduler-native crons
+        # 53 Cloud Scheduler jobs = 48 workflow-backed (44 active GHA + 4 paused GHA)
+        # + 2 additional sales-assist renewal jobs (sharing sales-assist.yml)
+        # + 3 Cloud Scheduler-native crons
         # (check-pilot-lifecycle, generate-faq-proposals, send-overdue-invoice-reminders).
         self.assertEqual(len(sync_cloud_scheduler.SCHEDULED_JOBS), 53)
         by_workflow: dict[str, list[sync_cloud_scheduler.CronJobSpec]] = {}
         for job in sync_cloud_scheduler.SCHEDULED_JOBS:
             if job.workflow_file:
                 by_workflow.setdefault(job.workflow_file, []).append(job)
-        self.assertEqual(set(by_workflow.keys()), set(workflows.keys()))
+        self.assertEqual(
+            set(by_workflow.keys()),
+            set(workflows.keys()) | set(paused_gha_workflows.keys()),
+        )
 
         # 50 unique /internal/cron/* endpoints (47 from workflows + 3 scheduler-native).
         workflow_slugs = {s for info in workflows.values() for s in info["slugs"]}
+        workflow_slugs.update(paused_gha_workflows.values())
         workflow_slugs.add("refresh-product-knowledge")
         scheduler_native_slugs = {
             "check-pilot-lifecycle",

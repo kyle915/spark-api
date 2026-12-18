@@ -1175,14 +1175,6 @@ def read_pending_receipts(
             hint, tokens = hints[tenant]
             prior = prior_by_file_id.get(recap_file.id)
             attempts = (prior.attempts if prior else 0) + 1
-            # Pre-decode crash-quarantine checkpoint: persists an incremented
-            # failed attempt before downloading/decoding untrusted image bytes.
-            _save_failure(
-                recap_file,
-                attempts,
-                "Decode interrupted",
-                called=False,
-            )
             try:
                 source = display_blob_name(blob) if is_heic_blob(blob) else blob
                 try:
@@ -1208,18 +1200,8 @@ def read_pending_receipts(
                 dhash = image_dhash(data)
                 reading = read_receipt_image(data, "image/jpeg", brand_hint=hint, tokens=tokens)
             except AiUnavailable:
-                # No API key or spend cap hit: roll back the pre-decode
-                # checkpoint so this file stays unread until AI recovers.
-                if prior is None:
-                    ReceiptReading.objects.filter(
-                        custom_recap_file=recap_file,
-                        status=ReceiptReading.STATUS_FAILED,
-                        attempts=1,
-                    ).delete()
-                else:
-                    ReceiptReading.objects.filter(
-                        custom_recap_file=recap_file
-                    ).update(attempts=prior.attempts)
+                # No API key or spend cap hit: leave this file unread so a later
+                # run picks it up once AI recovers.
                 counts["skipped"] += 1
                 return {**counts, **report_extra, "ai_unavailable": True,
                         "recap_ids": sorted(touched)}

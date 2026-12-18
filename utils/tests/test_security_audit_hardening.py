@@ -316,11 +316,9 @@ async def test_password_reset_token_is_single_use_and_revokes_sessions():
 
     info = SimpleNamespace(context=SimpleNamespace(request=SimpleNamespace()))
     mut = SparkUserMutations()
-    resolver = mut.confirm_password_reset.base_resolver
 
     # Weak password must be rejected by Django validators
-    weak = await resolver(
-        mut,
+    weak = await mut.confirm_password_reset(
         info,
         input=ConfirmPasswordResetInput(
             token=token, password1="password123", password2="password123"
@@ -329,8 +327,7 @@ async def test_password_reset_token_is_single_use_and_revokes_sessions():
     assert weak.success is False
 
     # First valid reset succeeds and revokes refresh tokens
-    first = await resolver(
-        mut,
+    first = await mut.confirm_password_reset(
         info,
         input=ConfirmPasswordResetInput(
             token=token,
@@ -343,8 +340,7 @@ async def test_password_reset_token_is_single_use_and_revokes_sessions():
     assert rt.revoked is not None
 
     # Replay of the exact same signed token must fail (single-use)
-    replay = await resolver(
-        mut,
+    replay = await mut.confirm_password_reset(
         info,
         input=ConfirmPasswordResetInput(
             token=token,
@@ -402,11 +398,17 @@ def test_validate_upload_request_blocks_active_payloads(file_path, content_type)
 
 
 def test_weasyprint_fetcher_decodes_data_uri():
+    assert getattr(safe_weasyprint_url_fetcher, "_fail_on_errors", None) is False
     raw = b"\x89PNG\r\n\x1a\n"
     uri = "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
     res = safe_weasyprint_url_fetcher(uri)
-    assert res["string"] == raw
-    assert res["mime_type"] == "image/png"
+    if hasattr(res, "read"):
+        assert res.read() == raw
+        assert res.content_type == "image/png"
+        res.close()
+    else:
+        assert res["string"] == raw
+        assert res["mime_type"] == "image/png"
 
 
 @pytest.mark.parametrize(

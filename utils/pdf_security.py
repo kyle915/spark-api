@@ -49,7 +49,30 @@ def is_global_public_ip(ip_str: str) -> bool:
     return bool(addr.is_global and not addr.is_multicast)
 
 
-def _decode_data_uri(url: str) -> dict:
+def _make_weasyprint_response(
+    *, url: str, data: bytes, mime_type: str, encoding: str | None
+):
+    """Return a WeasyPrint 70+ ``URLFetcherResponse`` (or dict fallback when
+    WeasyPrint native libraries are absent on a local dev machine)."""
+    content_type = f"{mime_type}; charset={encoding}" if encoding else mime_type
+    try:
+        from weasyprint.urls import URLFetcherResponse
+    except Exception:  # noqa: BLE001
+        return {
+            "string": data,
+            "mime_type": mime_type,
+            "encoding": encoding,
+            "redirected_url": url,
+        }
+    return URLFetcherResponse(
+        url,
+        data,
+        headers={"Content-Type": content_type},
+        status=200,
+    )
+
+
+def _decode_data_uri(url: str):
     """Decode a ``data:[<mediatype>][;base64],<data>`` URI in pure Python."""
     body = url[5:]
     if "," not in body:
@@ -76,12 +99,12 @@ def _decode_data_uri(url: str) -> dict:
     else:
         data = unquote_to_bytes(raw_data)
 
-    return {
-        "string": data,
-        "mime_type": mime_type,
-        "encoding": encoding,
-        "redirected_url": url,
-    }
+    return _make_weasyprint_response(
+        url=url,
+        data=data,
+        mime_type=mime_type,
+        encoding=encoding,
+    )
 
 
 def _host_resolves_global(host: str) -> bool:
@@ -109,7 +132,7 @@ def safe_weasyprint_url_fetcher(
     url: str,
     timeout: float = PDF_FETCH_TIMEOUT_SECONDS,
     ssl_context=None,  # noqa: ARG001 — WeasyPrint fetcher signature compatibility
-) -> dict:
+):
     """WeasyPrint-compatible URL fetcher blocking ``file://``, ``http://``, and SSRF."""
     raw = (url or "").strip()
     if not raw:
@@ -153,12 +176,18 @@ def safe_weasyprint_url_fetcher(
         guessed, _ = mimetypes.guess_type(urlsplit(result.url).path)
         mime_type = guessed or "application/octet-stream"
 
-    return {
-        "string": result.data,
-        "mime_type": mime_type,
-        "encoding": encoding,
-        "redirected_url": result.url,
-    }
+    return _make_weasyprint_response(
+        url=result.url,
+        data=result.data,
+        mime_type=mime_type,
+        encoding=encoding,
+    )
+
+
+# WeasyPrint 70+'s `weasyprint.urls.fetch()` reads `url_fetcher._fail_on_errors`
+# when a fetcher raises (e.g. blocked URLs). Keep False so blocked resources emit
+# a warning and skip cleanly without crashing PDF rendering.
+safe_weasyprint_url_fetcher._fail_on_errors = False  # type: ignore[attr-defined]
 
 
 def build_weasyprint_html(html_cls, document_html: str):
