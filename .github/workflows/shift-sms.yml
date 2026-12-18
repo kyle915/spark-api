@@ -12,6 +12,8 @@ on:
         options:
           - "true"
           - "false"
+permissions: {}
+
 jobs:
   fire-shift-sms:
     runs-on: ubuntu-latest

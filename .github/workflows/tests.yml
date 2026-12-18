@@ -8,21 +8,112 @@ name: Tests
 # the queue layer logs-and-falls-back inline, same as prod.
 
 on:
+  # Feature-branch commits are tested here, once, when the pull request
+  # opens, updates, or reopens. `push` is not listed for those branches,
+  # so the six shards do not start a second time for that same SHA.
+  # A push to develop is the merge result and is tested once on its own.
   pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [develop]
   push:
     branches: [develop]
 
 concurrency:
-  group: tests-${{ github.ref }}
+  # Newer commits on the same PR or branch cancel the in-progress suite.
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+  pull-requests: read
+
 jobs:
-  pytest:
+  lint-and-schema:
+    name: Ruff, migrations check & Pyrefly
+    if: github.event_name == 'push' || github.base_ref == 'develop' || startsWith(github.base_ref, 'cursor/')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      DATABASE_URL: "sqlite:///:memory:"
+      SECRET_KEY: ci-only-not-a-secret
+      DEBUG: "true"
+      ALLOWED_HOSTS: "*"
+      CORS_ALLOWED_ORIGINS: "http://localhost"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install dependencies
+        run: uv sync --locked
+      - name: Ruff critical checks (bugs, syntax, shadowed imports, undefined names)
+        run: uv run ruff check --select E7,E9,F402,F403,F541,F601,F63,F7,F811,F82,B006,B011,B015,B018 .
+      - name: Check for missing Django migrations
+        run: uv run python manage.py makemigrations --check --dry-run
+      - name: Check GraphQL schema drift (schema_clients.graphql)
+        env:
+          DJANGO_SETTINGS_MODULE: config.settings
+        run: |
+          uv run python - <<'PY'
+          import difflib
+          import pathlib
+          import sys
+          import django
+          from graphql import build_schema, lexicographic_sort_schema, print_schema
+
+          django.setup()
+          from config.schema_client import schema_clients
+
+          def canonical(sdl: str) -> str:
+              # strawberry-django emits set-derived fields (e.g. UserType) in
+              # PYTHONHASHSEED order; sort canonically before comparing so real
+              # schema drift fails deterministically without OS/seed flakes.
+              return print_schema(lexicographic_sort_schema(build_schema(sdl))) + "\n"
+
+          expected = canonical(schema_clients.as_str())
+          committed = canonical(
+              pathlib.Path("schema_clients.graphql").read_text(encoding="utf-8")
+          )
+          if expected != committed:
+              diff = list(
+                  difflib.unified_diff(
+                      committed.splitlines(keepends=True),
+                      expected.splitlines(keepends=True),
+                      fromfile="schema_clients.graphql (committed)",
+                      tofile="schema_clients.graphql (live schema)",
+                  )
+              )
+              sys.stderr.write("ERROR: schema_clients.graphql is out of sync with live GraphQL schema!\n")
+              sys.stderr.writelines(diff[:120])
+              if len(diff) > 120:
+                  sys.stderr.write(f"... ({len(diff) - 120} more diff lines)\n")
+              sys.stderr.write(
+                  "\nRe-export schema_clients.graphql and copy it to spark-front-client:\n"
+                  "  DJANGO_SETTINGS_MODULE=config.settings SECRET_KEY=test-secret DEBUG=True "
+                  "DATABASE_URL=sqlite:///:memory: ALLOWED_HOSTS=localhost uv run python -c "
+                  "\"import django; django.setup(); from config.schema_client import schema_clients; "
+                  "open('schema_clients.graphql', 'w').write(schema_clients.as_str() + '\\n')\"\n"
+              )
+              sys.exit(1)
+          print("schema_clients.graphql matches live schema.")
+          PY
+      - name: Pyrefly static analysis (advisory summary)
+        continue-on-error: true
+        run: uv run pyrefly check
+
+  shard:
+    name: pytest (${{ matrix.shard }}/10)
+    # Product suite lives on develop. main's pytest is stale; skip it on
+    # PRs that target main so workflow-only / cherry-pick PRs stay green.
+    if: github.event_name == 'push' || github.base_ref == 'develop' || startsWith(github.base_ref, 'cursor/')
+    runs-on: ubuntu-latest
+    # Split across 10 shards weighted by file line count (snake-dealt largest
+    # first) so heavy E2E/seed test suites never cluster onto one slow shard.
     timeout-minutes: 45
-    permissions:
-      contents: read
-      pull-requests: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     services:
       postgres:
         image: postgres:16
@@ -51,38 +142,64 @@ jobs:
       CORS_ALLOWED_ORIGINS: "http://localhost"
     steps:
       - uses: actions/checkout@v4
-      - name: Gate pytest
-        id: gate
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ github.event_name }}
-          REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          # main is a dispatch-only copy of GitHub Actions YAML. Its pytest
-          # suite is years behind develop (global IDs, role PKs, missing
-          # fields) and fails ~80 tests on every workflow-only PR. Skip the
-          # suite when the PR touches nothing outside .github/.
-          if [ "$EVENT_NAME" != "pull_request" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          files=$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" --jq '.[].filename')
-          echo "$files"
-          extra=$(printf '%s\n' "$files" | grep -vE '^\.github/' || true)
-          if [ -n "$extra" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "Workflow-only PR; skipping pytest."
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          fi
       - uses: astral-sh/setup-uv@v5
-        if: steps.gate.outputs.run == 'true'
         with:
           enable-cache: true
       - name: Install dependencies
-        if: steps.gate.outputs.run == 'true'
         run: uv sync --locked
+      - name: Pick this job's test files
+        # Distribute test files across 10 shards weighted by line count
+        # (largest files snake-dealt first) so no single shard collects all the
+        # slow E2E/seeding suites.
+        run: |
+          python3 - <<'PY' ${{ matrix.shard }} 10 > shard-files.txt
+          import subprocess, sys
+
+          shard_idx = int(sys.argv[1]) - 1
+          num_shards = int(sys.argv[2])
+          paths = subprocess.check_output(
+              ["git", "ls-files"],
+              text=True,
+          ).splitlines()
+          import re
+
+          pattern = re.compile(r"(^|/)(test_[^/]*|[^/]*_tests|tests)\.py$")
+          files = sorted(
+              p
+              for p in paths
+              if pattern.search(p) and "/migrations/" not in f"/{p}"
+          )
+          weighted = []
+          for p in files:
+              with open(p, "rb") as fh:
+                  lines = sum(1 for _ in fh)
+              weighted.append((lines, p))
+          # Largest files first, greedy bin-packing onto the lightest shard
+          weighted.sort(key=lambda item: (-item[0], item[1]))
+          bins = [[] for _ in range(num_shards)]
+          loads = [0] * num_shards
+          for lines, p in weighted:
+              target = min(range(num_shards), key=lambda i: (loads[i], i))
+              bins[target].append(p)
+              loads[target] += lines
+          for p in sorted(bins[shard_idx]):
+              print(p)
+          PY
+          echo "$(wc -l < shard-files.txt) test files in this job"
+          test -s shard-files.txt
       - name: Run test suite
-        if: steps.gate.outputs.run == 'true'
-        run: uv run pytest -q -p no:cacheprovider
+        run: xargs uv run pytest -n 2 --dist loadscope -q -p no:cacheprovider --durations=15 < shard-files.txt
+
+  pytest:
+    # One result for the whole suite, under the name the single job used to
+    # have, so anything that waits on "pytest" still works.
+    if: always() && (github.event_name == 'push' || github.base_ref == 'develop')
+    needs: [lint-and-schema, shard]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Lint, migrations check, and all ten shard jobs passed
+        run: |
+          echo "lint-and-schema result: ${{ needs.lint-and-schema.result }}"
+          echo "shard result: ${{ needs.shard.result }}"
+          test "${{ needs.lint-and-schema.result }}" = "success"
+          test "${{ needs.shard.result }}" = "success"

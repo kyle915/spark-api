@@ -27,6 +27,8 @@ on:
         type: choice
         options: ["false", "true"]
 
+permissions: {}
+
 jobs:
   export-recap-pdf:
     runs-on: ubuntu-latest

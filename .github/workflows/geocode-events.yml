@@ -20,6 +20,8 @@ on:
         description: "Most events to look at in one run"
         required: false
         default: "100"
+permissions: {}
+
 jobs:
   fire-geocode-events:
     runs-on: ubuntu-latest

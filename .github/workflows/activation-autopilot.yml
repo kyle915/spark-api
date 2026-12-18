@@ -1,12 +1,7 @@
 name: activation-autopilot
 
-# Email never-signed-in BAs with a shift in the next 72h (once each).
-# Every 6 hours + manual.
-#
-# The straggler DIGEST to the Ignite team is off by default (2026-08-12) — it
-# fired four times a day and repeated the same names. Set digest=true on a
-# manual run to get it. The BA-facing welcome emails are unaffected and still
-# run on schedule; they are what actually activates a BA.
+# Email never-signed-in BAs with a shift in the next 72h (once each) + a
+# digest of the stragglers to the Ignite team. Every 6 hours + manual.
 
 on:
   schedule:
@@ -21,10 +16,8 @@ on:
         description: "Dry run (true) — print only, send nothing"
         required: false
         default: "false"
-      digest:
-        description: "Also email the Ignite team the straggler digest"
-        required: false
-        default: "false"
+
+permissions: {}
 
 jobs:
   fire:
@@ -32,17 +25,21 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Fire activation-autopilot cron endpoint
+        env:
+          CRON_URL: https://spark-api-new-490085168610.us-central1.run.app/internal/cron/activation-autopilot
+          CRON_SECRET: ${{ secrets.INTERNAL_CRON_SECRET }}
+          WINDOW_HOURS: ${{ inputs.window_hours || '72' }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
         run: |
-          if [ -z "${{ secrets.INTERNAL_CRON_SECRET }}" ]; then
+          if [ -z "$CRON_SECRET" ]; then
             echo "::error::INTERNAL_CRON_SECRET is not set in repo secrets."
             exit 1
           fi
           BODY=$(curl -sS -w "\nHTTP %{http_code}" \
-            -X POST "https://spark-api-new-490085168610.us-central1.run.app/internal/cron/activation-autopilot" \
-            -H "X-Cron-Secret: ${{ secrets.INTERNAL_CRON_SECRET }}" \
-            --data-urlencode "window_hours=${{ inputs.window_hours || '72' }}" \
-            --data-urlencode "dry_run=${{ inputs.dry_run || 'false' }}" \
-            --data-urlencode "digest=${{ inputs.digest || 'false' }}" \
+            -X POST "$CRON_URL" \
+            -H "X-Cron-Secret: $CRON_SECRET" \
+            --data-urlencode "window_hours=$WINDOW_HOURS" \
+            --data-urlencode "dry_run=$DRY_RUN" \
             --max-time 540)
           echo "$BODY"
           STATUS=$(echo "$BODY" | tail -1 | awk '{print $2}')

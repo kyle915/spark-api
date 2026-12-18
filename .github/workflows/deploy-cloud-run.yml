@@ -17,6 +17,14 @@ on:
   # a secret or env var without changing code).
   workflow_dispatch:
 
+# One deploy at a time for this ref. A newer push cancels a deploy that
+# is still queued, then runs when the current one finishes. An upload
+# that has already started is not cancelled: killing `gcloud run deploy`
+# mid-flight has left revisions created but never Ready.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 # Project + service identifiers — both safe to live in git. The
 # project ID is already visible in .firebaserc on the front-client
 # side; Cloud Run service name is whatever the deploy targets.
@@ -24,17 +32,20 @@ env:
   GCP_PROJECT_ID: spark-479222
   GCP_REGION: us-central1
   CLOUD_RUN_SERVICE: spark-api-new
+  # Runtime service account the Cloud Run service runs as. Needs
+  # roles/iam.serviceAccountTokenCreator on itself so utils/gcs.py
+  # can call the IAM Credentials API's signBlob endpoint when it
+  # generates v4 signed URLs (Cloud Run's workload-identity
+  # credentials don't carry a private key — see the Ensure runtime
+  # SA can self-sign step at the end of this workflow).
+  CLOUD_RUN_RUNTIME_SA: spark-api-new-sa@spark-479222.iam.gserviceaccount.com
+
+permissions:
+  contents: read
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    # Concurrency: only one deploy at a time per branch. If a second
-    # PR merges while the first is mid-deploy, cancel the in-flight
-    # run and start fresh on the newer SHA. Cheaper than waiting and
-    # avoids the "two builds racing for the same revision slot" race.
-    concurrency:
-      group: deploy-cloud-run-${{ github.ref }}
-      cancel-in-progress: true
 
     steps:
       - name: Checkout repository
@@ -53,37 +64,415 @@ jobs:
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@v2
 
-      # `gcloud run deploy --source .` does the full happy path:
-      # zips the source, ships to Cloud Build, builds the Dockerfile,
-      # pushes the resulting image to Artifact Registry, updates the
-      # Cloud Run service while preserving all existing env vars,
-      # secrets, Cloud SQL connections, and traffic settings.
-      #
-      # --quiet skips the "deploy to <env>?" interactive prompt.
-      - name: Deploy to Cloud Run
+      # Drop non-serving unhealthy revisions AND prune excess retired revisions
+      # beyond the 10 newest Ready revisions (preserving any revision referenced
+      # in status.traffic, including 0%-percent tagged revisions like gb-catchup).
+      # Fetches service traffic JSON once instead of inside a per-revision loop.
+      - name: Prune stuck and excess non-serving revisions
+        timeout-minutes: 3
+        continue-on-error: true
         run: |
-          gcloud run deploy "$CLOUD_RUN_SERVICE" \
-            --source . \
+          python3 - <<'PY'
+          import concurrent.futures
+          import json
+          import os
+          import subprocess
+
+          service = os.environ["CLOUD_RUN_SERVICE"]
+          region = os.environ["GCP_REGION"]
+          project = os.environ["GCP_PROJECT_ID"]
+
+          svc = json.loads(
+              subprocess.check_output(
+                  [
+                      "gcloud", "run", "services", "describe", service,
+                      f"--region={region}", f"--project={project}", "--format=json",
+                  ],
+                  text=True,
+              )
+          )
+          protected = set()
+          for entry in (svc.get("status") or {}).get("traffic") or []:
+              rev_name = entry.get("revisionName")
+              if rev_name and (int(entry.get("percent") or 0) > 0 or entry.get("tag")):
+                  protected.add(rev_name)
+          for key in ("latestReadyRevisionName", "latestCreatedRevisionName"):
+              val = (svc.get("status") or {}).get(key)
+              if val and val in protected:
+                  protected.add(val)
+
+          revs = json.loads(
+              subprocess.check_output(
+                  [
+                      "gcloud", "run", "revisions", "list",
+                      f"--service={service}", f"--region={region}", f"--project={project}",
+                      "--sort-by=~metadata.creationTimestamp", "--format=json",
+                  ],
+                  text=True,
+              )
+          )
+
+          ready_kept = 0
+          unhealthy_to_delete = []
+          retired_to_delete = []
+          for r in revs:
+              name = (r.get("metadata") or {}).get("name")
+              if not name or name in protected:
+                  if name in protected:
+                      print(f"keep protected revision {name}")
+                  continue
+              conds = (r.get("status") or {}).get("conditions") or []
+              ready = next((c.get("status") for c in conds if c.get("type") == "Ready"), None)
+              if ready != "True":
+                  unhealthy_to_delete.append(name)
+              elif ready_kept < 10:
+                  ready_kept += 1
+              else:
+                  retired_to_delete.append(name)
+
+          # Delete unhealthy revisions first, then prune up to 120 retired revisions per deploy.
+          targets = unhealthy_to_delete + retired_to_delete[:120]
+          print(
+              f"Protected={len(protected)}, keeping {ready_kept} recent Ready revisions; "
+              f"deleting {len(unhealthy_to_delete)} stuck + {min(len(retired_to_delete), 120)} "
+              f"of {len(retired_to_delete)} retired revisions."
+          )
+
+          def delete_rev(rev_name: str) -> None:
+              subprocess.run(
+                  [
+                      "gcloud", "run", "revisions", "delete", rev_name,
+                      f"--region={region}", f"--project={project}", "--quiet",
+                  ],
+                  check=False,
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+              )
+
+          if targets:
+              with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                  list(pool.map(delete_rev, targets))
+          PY
+
+      # Provision/self-heal the Cloud Tasks queue (`spark-background-tasks`,
+      # max-concurrent-dispatches=1 so WeasyPrint PDF + email work paces itself
+      # smoothly on our 1-vCPU warm instance without triggering autoscale spikes,
+      # $0/mo under GCP's 1M free operations/mo) and resolve a stable
+      # CLOUD_TASKS_SECRET preserved across rolling deploys.
+      - name: Provision Cloud Tasks queue & resolve task env vars
+        id: cloud_tasks
+        continue-on-error: true
+        env:
+          REPO_GOOGLE_MAPS_API_KEY: ${{ secrets.GOOGLE_MAPS_API_KEY }}
+        run: |
+          QUEUE_NAME="spark-background-tasks"
+
+          if ! gcloud tasks queues describe "$QUEUE_NAME" \
+            --location="$GCP_REGION" --project="$GCP_PROJECT_ID" --quiet >/dev/null 2>&1; then
+            gcloud tasks queues create "$QUEUE_NAME" \
+              --location="$GCP_REGION" \
+              --project="$GCP_PROJECT_ID" \
+              --max-concurrent-dispatches=1 \
+              --max-dispatches-per-second=2 \
+              --max-attempts=3 \
+              --min-backoff=10s \
+              --max-backoff=120s \
+              --quiet || true
+          else
+            gcloud tasks queues update "$QUEUE_NAME" \
+              --location="$GCP_REGION" \
+              --project="$GCP_PROJECT_ID" \
+              --max-concurrent-dispatches=1 \
+              --max-dispatches-per-second=2 \
+              --quiet || true
+          fi
+
+          gcloud tasks queues add-iam-policy-binding "$QUEUE_NAME" \
+            --location="$GCP_REGION" \
+            --project="$GCP_PROJECT_ID" \
+            --member="serviceAccount:$CLOUD_RUN_RUNTIME_SA" \
+            --role="roles/cloudtasks.enqueuer" \
+            --quiet || true
+
+          # Build --update-env-vars while strictly preserving any env var
+          # already mounted from Secret Manager (`valueFrom`), such as
+          # CLOUD_TASKS_SECRET.
+          UPDATE_ENV_VARS=$(python3 - <<'PY'
+          import json, os, secrets, subprocess
+          svc = json.loads(subprocess.check_output([
+              "gcloud", "run", "services", "describe", os.environ["CLOUD_RUN_SERVICE"],
+              f"--region={os.environ['GCP_REGION']}",
+              f"--project={os.environ['GCP_PROJECT_ID']}",
+              "--format=json",
+          ], text=True))
+          containers = (((svc.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers") or []
+          env_list = containers[0].get("env") or [] if containers else []
+          by_name = {item.get("name"): item for item in env_list if item.get("name")}
+          desired = {
+              "CLOUD_TASKS_QUEUE": "spark-background-tasks",
+              "CLOUD_TASKS_LOCATION": os.environ["GCP_REGION"],
+              "CLOUD_TASKS_HANDLER_BASE_URL": "https://spark-api-new-490085168610.us-central1.run.app",
+              "PUBLIC_API_BASE_URL": "https://api.igniteproductions.co",
+              "PRIVATE_MEDIA_ENABLED": "true",
+              "DB_CONN_MAX_AGE": "0",
+              "DB_POOL_ENABLED": "false",
+              "OPENAI_MODEL": "gpt-6.1-terra",
+              "OPENAI_MODEL_SMALL": "gpt-6.1-terra",
+              "OPENAI_MODEL_REASONING": "gpt-6.2-sol",
+          }
+          if "CLOUD_TASKS_SECRET" not in by_name:
+              sec = secrets.token_hex(32)
+              print(f"::add-mask::{sec}", flush=True)
+              desired["CLOUD_TASKS_SECRET"] = sec
+          gmaps_key = (os.environ.get("REPO_GOOGLE_MAPS_API_KEY") or "").strip()
+          if "GOOGLE_MAPS_API_KEY" not in by_name and gmaps_key:
+              desired["GOOGLE_MAPS_API_KEY"] = gmaps_key
+          pairs = []
+          for k, v in desired.items():
+              existing = by_name.get(k)
+              if existing and existing.get("valueFrom"):
+                  continue
+              pairs.append(f"{k}={v}")
+          print(",".join(pairs), end="")
+          PY
+          )
+          echo "update_env_vars=$UPDATE_ENV_VARS" >> "$GITHUB_OUTPUT"
+
+      # Ensure GCS media bucket CORS allows browser fetch() after 302 redirects
+      # from /api/public/media/o/<token>/<name> (browsers send Origin: null on
+      # cross-origin redirect hops, e.g. ZIP photo downloads). Preserves all
+      # existing PUT/POST upload CORS rules verbatim.
+      - name: Ensure GCS media bucket CORS permits redirected GET/HEAD fetches
+        continue-on-error: true
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          project = os.environ["GCP_PROJECT_ID"]
+          svc = json.loads(subprocess.check_output([
+              "gcloud", "run", "services", "describe", os.environ["CLOUD_RUN_SERVICE"],
+              f"--region={os.environ['GCP_REGION']}",
+              f"--project={project}",
+              "--format=json",
+          ], text=True))
+          containers = (((svc.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers") or []
+          env_list = containers[0].get("env") or [] if containers else []
+          bucket = next((e.get("value") for e in env_list if e.get("name") == "GS_BUCKET_NAME" and e.get("value")), "")
+          if not bucket:
+              print("GS_BUCKET_NAME not set on Cloud Run service; skipping CORS check.")
+              raise SystemExit(0)
+
+          desc = json.loads(subprocess.check_output([
+              "gcloud", "storage", "buckets", "describe", f"gs://{bucket}",
+              f"--project={project}", "--format=json",
+          ], text=True))
+          cors = list(desc.get("cors_config") or desc.get("cors") or [])
+          has_wildcard_get = any(
+              "*" in (rule.get("origin") or [])
+              and "GET" in [str(m).upper() for m in (rule.get("method") or [])]
+              and "HEAD" in [str(m).upper() for m in (rule.get("method") or [])]
+              for rule in cors
+          )
+          if has_wildcard_get:
+              print(f"gs://{bucket} already allows GET/HEAD CORS for redirected fetches.")
+              raise SystemExit(0)
+
+          cors.append({
+              "origin": ["*"],
+              "method": ["GET", "HEAD"],
+              "responseHeader": ["Content-Type", "Content-Length", "Content-Range"],
+              "maxAgeSeconds": 3600,
+          })
+          cors_path = "/tmp/merged-media-cors.json"
+          with open(cors_path, "w", encoding="utf-8") as fh:
+              json.dump(cors, fh, indent=2)
+          subprocess.check_call([
+              "gcloud", "storage", "buckets", "update", f"gs://{bucket}",
+              f"--cors-file={cors_path}",
+              f"--project={project}",
+              "--quiet",
+          ])
+          print(f"Updated gs://{bucket} CORS to permit redirected GET/HEAD fetches (rules={len(cors)}).")
+          PY
+
+      # `gcloud run deploy --source .` zips the source, ships to Cloud
+      # Build, builds the Dockerfile, and updates the service while
+      # preserving env vars and secrets.
+      # Traffic is handled in the next step: a named-revision pin
+      # from the previous deploy would otherwise leave the new
+      # revision at 0%.
+      #
+      # Right-sized to 1 vCPU / 2 GiB with --min-instances 0
+      # and --cpu-boost: 1 vCPU captures ~90% of the compute savings while
+      # 2 GiB (~$6/mo incremental) gives the 2 Hypercorn workers + Pillow /
+      # WeasyPrint / photo-tagging crons headroom so concurrent jobs never
+      # OOM-kill the container with HTTP 503. Attaches only `spark-db-new`.
+      - name: Deploy to Cloud Run
+        env:
+          RUN_ID: ${{ github.run_id }}
+          UPDATE_ENV_VARS: ${{ steps.cloud_tasks.outputs.update_env_vars }}
+        run: |
+          EXTRA_ARGS=()
+          if [ -n "$UPDATE_ENV_VARS" ]; then
+            EXTRA_ARGS+=(--update-env-vars="$UPDATE_ENV_VARS")
+          fi
+          deploy_once() {
+            local suffix="$1"
+            gcloud run deploy "$CLOUD_RUN_SERVICE" \
+              --source . \
+              --region "$GCP_REGION" \
+              --project "$GCP_PROJECT_ID" \
+              --cpu 1 \
+              --memory 2Gi \
+              --min-instances 0 \
+              --max-instances 10 \
+              --timeout=900 \
+              --cpu-boost \
+              --set-cloudsql-instances="spark-479222:us-central1:spark-db-new" \
+              --revision-suffix="$suffix" \
+              "${EXTRA_ARGS[@]}" \
+              --quiet
+          }
+          if ! deploy_once "gha${RUN_ID}"; then
+            echo "::warning::First Cloud Run build/deploy attempt failed; retrying once in 15s with fresh revision suffix..."
+            sleep 15
+            deploy_once "gha${RUN_ID}r2"
+          fi
+
+      # Schema migrate + Girl Beer template repair once per deploy.
+      # Request-serving containers skip both on boot (entrypoint.sh).
+      - name: Run migrate on the new revision
+        run: python3 scripts/deploy_migrate_job.py
+
+      # Once a previous deploy pinned 100% to a named revision, Cloud
+      # Run creates the next revision at 0% and leaves the pin. Move
+      # 100% onto the revision this deploy just created. Tagged
+      # revisions (e.g. gb-catchup) stay tagged with 0%.
+      - name: Route 100% traffic to the new revision
+        run: |
+          NEW_REVISION=$(gcloud run services describe "$CLOUD_RUN_SERVICE" \
+            --region "$GCP_REGION" --project "$GCP_PROJECT_ID" \
+            --format='value(status.latestCreatedRevisionName)')
+          echo "Routing 100% traffic to $NEW_REVISION"
+          gcloud run services update-traffic "$CLOUD_RUN_SERVICE" \
+            --to-revisions="${NEW_REVISION}=100" \
             --region "$GCP_REGION" \
             --project "$GCP_PROJECT_ID" \
             --quiet
 
-      # Smoke check after the deploy — assert the new revision is
-      # ready and `serverInfo.databaseOk` is true. Catches the case
-      # where the container starts but can't reach Postgres (e.g. a
-      # bad secret or missing Cloud SQL connection annotation).
+      # Self-heal the IAM binding that GCS signed-URL generation
+      # depends on. The runtime SA needs roles/iam.serviceAccount-
+      # TokenCreator ON ITSELF — that's how a SA without a local
+      # private key signs blobs via Google's IAM Credentials API.
+      #
+      # This binding was set up by hand once and then evaporated
+      # during a subsequent SA reshuffle, breaking ALL recap photo
+      # uploads in production until someone re-granted it through
+      # the IAM UI. add-iam-policy-binding is naturally idempotent
+      # (no-op if the binding already exists), so running it on
+      # every deploy costs nothing and prevents the bug from
+      # silently re-appearing.
+      #
+      # Requires the deploy SA (GCP_DEPLOY_SERVICE_ACCOUNT secret)
+      # to hold roles/iam.serviceAccountAdmin on CLOUD_RUN_RUNTIME_SA
+      # — or roles/resourcemanager.projectIamAdmin at the project
+      # level. If this step fails with "Permission 'iam.service-
+      # Accounts.setIamPolicy' denied" the deploy SA is missing
+      # that meta-permission and needs it granted once via the
+      # Console (Service Accounts → spark-api-new-sa → Permissions
+      # → Grant Access → role: Service Account Admin → principal:
+      # the deploy SA email).
+      - name: Ensure runtime SA can self-sign (GCS signed URLs)
+        continue-on-error: true
+        run: |
+          gcloud iam service-accounts add-iam-policy-binding \
+            "$CLOUD_RUN_RUNTIME_SA" \
+            --member="serviceAccount:$CLOUD_RUN_RUNTIME_SA" \
+            --role="roles/iam.serviceAccountTokenCreator" \
+            --project="$GCP_PROJECT_ID" \
+            --quiet
+
+      # Self-heal Artifact Registry 10-image retention policies and 14-day
+      # lifecycle cleanup on Cloud Build / Cloud Run source staging buckets
+      # (never touching application media buckets like sparkio-production).
+      - name: Enforce Artifact Registry & build-staging bucket retention
+        continue-on-error: true
+        run: |
+          cat > /tmp/ar-cleanup-policy.json <<'JSON'
+          [
+            {
+              "name": "keep-recent-10",
+              "action": { "type": "Keep" },
+              "mostRecentVersions": { "keepCount": 10 }
+            },
+            {
+              "name": "delete-older-than-7d",
+              "action": { "type": "Delete" },
+              "condition": {
+                "tagState": "ANY",
+                "olderThan": "7d"
+              }
+            }
+          ]
+          JSON
+          for repo in cloud-run-source-deploy spark-api-new ignite-bdr-pilot; do
+            gcloud artifacts repositories set-cleanup-policies "$repo" \
+              --location="$GCP_REGION" \
+              --project="$GCP_PROJECT_ID" \
+              --policy=/tmp/ar-cleanup-policy.json \
+              --no-dry-run \
+              --quiet || true
+          done
+
+          cat > /tmp/build-staging-lifecycle.json <<'JSON'
+          {
+            "rule": [
+              {
+                "action": { "type": "Delete" },
+                "condition": { "age": 14 }
+              }
+            ]
+          }
+          JSON
+          for bucket in \
+            gs://run-sources-spark-479222-us-central1 \
+            gs://spark-479222_cloudbuild \
+            gs://ignite-bdr-build-490085168610; do
+            gcloud storage buckets update "$bucket" \
+              --lifecycle-file=/tmp/build-staging-lifecycle.json \
+              --clear-soft-delete \
+              --project="$GCP_PROJECT_ID" \
+              --quiet || true
+          done
+
+      # Smoke check after the deploy — assert the newly created
+      # revision is the one serving traffic and `serverInfo.databaseOk`
+      # is true. Using latestReadyRevisionName alone is a false pass
+      # when traffic is still pinned to the previous revision.
       - name: Verify deployment
         run: |
-          REVISION=$(gcloud run services describe "$CLOUD_RUN_SERVICE" \
+          CREATED=$(gcloud run services describe "$CLOUD_RUN_SERVICE" \
+            --region "$GCP_REGION" --project "$GCP_PROJECT_ID" \
+            --format='value(status.latestCreatedRevisionName)')
+          LIVE=$(gcloud run services describe "$CLOUD_RUN_SERVICE" \
             --region "$GCP_REGION" --project "$GCP_PROJECT_ID" \
             --format='value(status.latestReadyRevisionName)')
-          echo "Live revision: $REVISION"
+          echo "Created revision: $CREATED"
+          echo "Live revision: $LIVE"
+          if [ "$CREATED" != "$LIVE" ]; then
+            echo "::error::New revision $CREATED is not serving traffic (live is $LIVE)."
+            exit 1
+          fi
           RESPONSE=$(curl -s -X POST \
             "https://spark-api-new-490085168610.us-central1.run.app/api/v483927/graphql/spark" \
             -H "Content-Type: application/json" \
             -d '{"query":"{ serverInfo { revision databaseOk } }"}')
           echo "$RESPONSE"
-          if ! echo "$RESPONSE" | grep -q '"databaseOk": true'; then
+          if ! echo "$RESPONSE" | grep -Eq '"databaseOk":[[:space:]]*true'; then
             echo "::error::serverInfo.databaseOk is false — DB unreachable on the new revision."
+            exit 1
+          fi
+          if ! echo "$RESPONSE" | grep -Eq "\"revision\":[[:space:]]*\"$LIVE\""; then
+            echo "::error::serverInfo.revision does not match live revision $LIVE."
             exit 1
           fi

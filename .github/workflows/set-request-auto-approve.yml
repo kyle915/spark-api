@@ -31,6 +31,8 @@ on:
         type: choice
         options: ["false", "true"]
 
+permissions: {}
+
 jobs:
   set-request-auto-approve:
     runs-on: ubuntu-latest

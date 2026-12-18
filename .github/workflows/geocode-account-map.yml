@@ -35,6 +35,8 @@ on:
         default: "75"
         type: string
 
+permissions: {}
+
 jobs:
   fire-geocode-account-map:
     runs-on: ubuntu-latest

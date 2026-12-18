@@ -36,6 +36,8 @@ on:
         type: choice
         options: ["false", "true"]
 
+permissions: {}
+
 jobs:
   rebuild-ld-summary:
     runs-on: ubuntu-latest

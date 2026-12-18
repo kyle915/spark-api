@@ -28,6 +28,8 @@ concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
 
+permissions: {}
+
 jobs:
   build-recap-decks:
     runs-on: ubuntu-latest

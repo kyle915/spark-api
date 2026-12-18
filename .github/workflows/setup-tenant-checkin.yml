@@ -81,6 +81,8 @@ on:
         type: choice
         options: ["false", "true"]
 
+permissions: {}
+
 jobs:
   setup-tenant-checkin:
     if: github.event_name == 'workflow_dispatch'

@@ -43,6 +43,8 @@ on:
         required: false
         default: ""
 
+permissions: {}
+
 jobs:
   fire-weekly-buyer-digest:
     runs-on: ubuntu-latest

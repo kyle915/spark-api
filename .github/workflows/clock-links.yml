@@ -9,8 +9,9 @@ name: Clock links
 # Manual: list / create / sync / read-sheet / purge-session. Writes are a DRY
 # RUN unless `apply` is true. `create` is idempotent on the exact label.
 
-# Scheduled execution consolidated into `shift-ops-tick.yml` (every 10m sequential tick).
-# Manual `workflow_dispatch` preserved.
+# Scheduled 10m `sync` moved to `shift-ops-tick.yml`; manual `workflow_dispatch`
+# preserved for list / create / sync / read-sheet / purge-session.
+
 on:
   workflow_dispatch:
     inputs:
@@ -57,6 +58,8 @@ on:
         options:
           - "false"
           - "true"
+
+permissions: {}
 
 jobs:
   clock-links:

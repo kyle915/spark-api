@@ -38,6 +38,8 @@ on:
         default: "Jeeter"
         type: string
 
+permissions: {}
+
 jobs:
   fire-set-tenant-event-types:
     runs-on: ubuntu-latest

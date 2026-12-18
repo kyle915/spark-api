@@ -30,6 +30,8 @@ on:
           - "false"
           - "true"
 
+permissions: {}
+
 jobs:
   fire-payment-notifications:
     runs-on: ubuntu-latest

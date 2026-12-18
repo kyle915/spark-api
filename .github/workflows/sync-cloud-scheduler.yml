@@ -18,6 +18,9 @@ on:
         default: "https://spark-api-new-490085168610.us-central1.run.app"
         type: string
 
+permissions:
+  contents: read
+
 jobs:
   sync-cloud-scheduler:
     runs-on: ubuntu-latest

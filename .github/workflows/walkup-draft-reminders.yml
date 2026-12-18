@@ -20,6 +20,8 @@ on:
         options:
           - "false"
           - "true"
+permissions: {}
+
 jobs:
   fire-walkup-draft-reminders:
     runs-on: ubuntu-latest

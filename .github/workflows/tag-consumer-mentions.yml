@@ -21,6 +21,8 @@ on:
         description: "Most model calls this run (cost cap)"
         required: false
         default: "40"
+permissions: {}
+
 jobs:
   fire-tag-consumer-mentions:
     runs-on: ubuntu-latest

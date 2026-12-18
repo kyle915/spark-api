@@ -34,6 +34,8 @@ on:
         default: ""
         type: string
 
+permissions: {}
+
 jobs:
   fire-staff-tenant-events:
     runs-on: ubuntu-latest

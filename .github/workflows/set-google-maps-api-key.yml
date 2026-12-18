@@ -12,6 +12,8 @@ env:
   GCP_REGION: us-central1
   CLOUD_RUN_SERVICE: spark-api-new
 
+permissions: {}
+
 jobs:
   set-env:
     runs-on: ubuntu-latest

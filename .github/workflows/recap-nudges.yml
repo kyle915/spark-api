@@ -43,6 +43,8 @@ on:
           - "false"
           - "true"
 
+permissions: {}
+
 jobs:
   fire-recap-nudges:
     runs-on: ubuntu-latest

@@ -42,6 +42,8 @@ on:
         default: false
         type: boolean
 
+permissions: {}
+
 jobs:
   fire-import-event-schedule:
     runs-on: ubuntu-latest

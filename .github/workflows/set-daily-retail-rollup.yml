@@ -41,6 +41,8 @@ on:
         type: choice
         options: ["false", "true"]
 
+permissions: {}
+
 jobs:
   set-daily-retail-rollup:
     runs-on: ubuntu-latest

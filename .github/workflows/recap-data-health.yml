@@ -22,23 +22,31 @@ on:
         required: false
         default: "true"
 
+permissions: {}
+
 jobs:
   fire:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Fire recap-data-health cron endpoint
+        env:
+          CRON_URL: https://spark-api-new-490085168610.us-central1.run.app/internal/cron/recap-data-health
+          CRON_SECRET: ${{ secrets.INTERNAL_CRON_SECRET }}
+          TENANT_SLUG: ${{ inputs.tenant_slug || '' }}
+          ALL_TIME: ${{ inputs.all_time || 'false' }}
+          EMAIL: ${{ inputs.email || 'true' }}
         run: |
-          if [ -z "${{ secrets.INTERNAL_CRON_SECRET }}" ]; then
+          if [ -z "$CRON_SECRET" ]; then
             echo "::error::INTERNAL_CRON_SECRET is not set in repo secrets."
             exit 1
           fi
           BODY=$(curl -sS -w "\nHTTP %{http_code}" \
-            -X POST "https://spark-api-new-490085168610.us-central1.run.app/internal/cron/recap-data-health" \
-            -H "X-Cron-Secret: ${{ secrets.INTERNAL_CRON_SECRET }}" \
-            --data-urlencode "tenant_slug=${{ inputs.tenant_slug }}" \
-            --data-urlencode "all_time=${{ inputs.all_time || 'false' }}" \
-            --data-urlencode "email=${{ inputs.email || 'true' }}" \
+            -X POST "$CRON_URL" \
+            -H "X-Cron-Secret: $CRON_SECRET" \
+            --data-urlencode "tenant_slug=$TENANT_SLUG" \
+            --data-urlencode "all_time=$ALL_TIME" \
+            --data-urlencode "email=$EMAIL" \
             --max-time 540)
           echo "$BODY"
           STATUS=$(echo "$BODY" | tail -1 | awk '{print $2}')

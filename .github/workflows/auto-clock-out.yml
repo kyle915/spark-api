@@ -36,6 +36,8 @@ on:
           - "false"
           - "true"
 
+permissions: {}
+
 jobs:
   fire-auto-clock-out:
     runs-on: ubuntu-latest

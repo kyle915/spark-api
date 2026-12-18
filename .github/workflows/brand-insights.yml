@@ -35,6 +35,8 @@ on:
         default: ""
         type: string
 
+permissions: {}
+
 jobs:
   generate:
     runs-on: ubuntu-latest

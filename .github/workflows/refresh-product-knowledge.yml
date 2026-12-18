@@ -61,6 +61,8 @@ on:
           - "false"
           - "true"
 
+permissions: {}
+
 jobs:
   refresh-product-knowledge:
     runs-on: ubuntu-latest
