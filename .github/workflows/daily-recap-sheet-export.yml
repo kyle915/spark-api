@@ -35,6 +35,8 @@ on:
         type: choice
         options: ["false", "true"]
 
+permissions: {}
+
 jobs:
   export-recaps-to-sheet:
     runs-on: ubuntu-latest

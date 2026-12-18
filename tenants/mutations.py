@@ -4,6 +4,10 @@ from enum import Enum
 from datetime import timedelta
 from graphql import GraphQLError
 from django.contrib.auth import get_user_model
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
+import hashlib
+import hmac
 from gqlauth.core.utils import get_token
 from gqlauth.jwt.types_ import TokenType
 from gqlauth.models import RefreshToken, UserStatus
@@ -752,10 +756,57 @@ def _unsign_with_salts(
     return None, ("expired" if saw_expired else "invalid")
 
 
+def _sanitize_magic_redirect(redirect: str | None) -> str:
+    """Allow only single-slash relative in-app paths for magic-link ``?next=``."""
+    raw = (redirect or "").strip()
+    if not raw or len(raw) > 500:
+        return ""
+    if not raw.startswith("/") or raw.startswith("//"):
+        return ""
+    if "\\" in raw or "\r" in raw or "\n" in raw:
+        return ""
+    if "://" in raw.split("?", 1)[0]:
+        return ""
+    return raw
+
+
 def _build_magic_link(token: str, redirect: str | None) -> str:
     base = getattr(settings, "ADMIN_FRONTEND_URL", "https://admin.igniteproductions.co").rstrip("/")
-    suffix = f"?next={quote(redirect)}" if redirect else ""
+    clean = _sanitize_magic_redirect(redirect)
+    suffix = f"?next={quote(clean, safe='/?=&%-._~')}" if clean else ""
     return f"{base}/magic/{token}{suffix}"
+
+
+def _password_fingerprint(user) -> str:
+    """Short HMAC binding a reset token to the user's current password hash."""
+    secret = str(getattr(settings, "SECRET_KEY", "")).encode("utf-8")
+    msg = f"pwd-fp:{user.pk}:{user.password or ''}".encode("utf-8")
+    return hmac.new(secret, msg, hashlib.sha256).hexdigest()[:16]
+
+
+def _revoke_user_sessions(user_id: int, *, reason: str = "session_revoked") -> None:
+    """Revoke all active gqlauth refresh tokens (and MCP connections) for a user."""
+    now = timezone.now()
+    RefreshToken.objects.filter(user_id=user_id, revoked__isnull=True).update(
+        revoked=now
+    )
+    try:
+        from spark_mcp.models import McpConnection, McpToken
+
+        conn_ids = list(
+            McpConnection.objects.filter(
+                user_id=user_id, revoked_at__isnull=True
+            ).values_list("id", flat=True)
+        )
+        if conn_ids:
+            McpConnection.objects.filter(id__in=conn_ids).update(
+                revoked_at=now, revoke_reason=reason[:200]
+            )
+            McpToken.objects.filter(
+                connection_id__in=conn_ids, revoked_at__isnull=True
+            ).update(revoked_at=now)
+    except Exception:  # noqa: BLE001 — optional app / SQLite unit-test safety
+        pass
 
 
 def _ensure_verified(user) -> None:
@@ -835,7 +886,7 @@ class SparkUserMutations:
         except Exception:
             import logging
             logging.getLogger(__name__).exception(
-                "Magic-link email failed for %s; link=%s", email, link,
+                "Magic-link email failed for %s", email,
             )
             return generic
         return generic
@@ -930,11 +981,16 @@ class SparkUserMutations:
         user = await sync_to_async(
             lambda: User.objects.filter(email__iexact=email).first()
         )()
-        if not user:
+        if not user or not user.is_active:
             return generic
 
         token = signing.dumps(
-            {"u": user.id, "e": user.email, "k": "pwd"},
+            {
+                "u": user.id,
+                "e": user.email,
+                "k": "pwd",
+                "p": _password_fingerprint(user),
+            },
             salt="spark.password-reset.v1",
         )
         base = (
@@ -1016,11 +1072,29 @@ class SparkUserMutations:
                 message="Account is inactive.",
                 client_mutation_id=input.client_mutation_id,
             )
+        if payload.get("k") == "pwd" and "p" in payload:
+            expected_fp = _password_fingerprint(user)
+            if not hmac.compare_digest(str(payload.get("p") or ""), expected_fp):
+                return UpdateUserResponse(
+                    success=False,
+                    message="Reset link has already been used. Request a new one.",
+                    client_mutation_id=input.client_mutation_id,
+                )
+
+        try:
+            await sync_to_async(validate_password)(input.password1, user=user)
+        except DjangoValidationError as exc:
+            return UpdateUserResponse(
+                success=False,
+                message=" ".join(exc.messages) or "Password does not meet security requirements.",
+                client_mutation_id=input.client_mutation_id,
+            )
 
         @sync_to_async
         def _save():
             user.set_password(input.password1)
             user.save(update_fields=["password"])
+            _revoke_user_sessions(user.id, reason="password_reset")
 
         await _save()
         return UpdateUserResponse(
@@ -1488,6 +1562,7 @@ class SparkUserMutations:
             Ambassador.objects.filter(user_id=uid, is_active=True).update(
                 is_active=False
             )
+            _revoke_user_sessions(uid, reason="user_deactivated")
             return target
 
         target = await _deactivate()
@@ -2044,11 +2119,21 @@ class SparkUserMutations:
                 )
 
         try:
+            await sync_to_async(validate_password)(input.password1, user=target_user)
+        except DjangoValidationError as exc:
+            return UpdateUserResponse(
+                success=False,
+                message=" ".join(exc.messages) or "Password does not meet security requirements.",
+                client_mutation_id=input.client_mutation_id,
+            )
+
+        try:
 
             @sync_to_async
             def persist_password():
                 target_user.set_password(input.password1)
                 target_user.save()
+                _revoke_user_sessions(target_user.id, reason="password_changed")
 
             await persist_password()
 
@@ -2097,6 +2182,15 @@ class AmbassadorUserMutations:
             )
 
         try:
+            await sync_to_async(validate_password)(input.password1, user=requester)
+        except DjangoValidationError as exc:
+            return UpdateUserResponse(
+                success=False,
+                message=" ".join(exc.messages) or "Password does not meet security requirements.",
+                client_mutation_id=input.client_mutation_id,
+            )
+
+        try:
 
             @sync_to_async
             def persist_password():
@@ -2108,6 +2202,7 @@ class AmbassadorUserMutations:
                 requester.save(
                     update_fields=["password", "requires_password_change"],
                 )
+                _revoke_user_sessions(requester.id, reason="password_changed")
 
             await persist_password()
 

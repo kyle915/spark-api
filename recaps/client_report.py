@@ -467,8 +467,10 @@ def build_client_monthly_report_pdf(
         ) from exc
 
     try:
+        from utils.pdf_security import build_weasyprint_html
+
         css = CSS(string=_PDF_BASE_CSS + _REPORT_CSS)
-        return HTML(string=document_html).write_pdf(stylesheets=[css])
+        return build_weasyprint_html(HTML, document_html).write_pdf(stylesheets=[css])
     except Exception as exc:
         raise ClientMonthlyReportError(
             "Failed to render client monthly report PDF."

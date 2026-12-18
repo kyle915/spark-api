@@ -44,6 +44,8 @@ on:
         default: ""
         type: string
 
+permissions: {}
+
 jobs:
   sync-event-calendar-schedule:
     runs-on: ubuntu-latest

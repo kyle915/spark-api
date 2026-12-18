@@ -12,6 +12,8 @@ on:
         options:
           - "true"
           - "false"
+permissions: {}
+
 jobs:
   fire-sheet-staffing-sync:
     runs-on: ubuntu-latest

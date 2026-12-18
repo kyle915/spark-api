@@ -28,6 +28,8 @@ from decimal import Decimal
 
 from django.conf import settings
 
+from utils.csv_safety import safe_csv_row
+
 _ZERO = Decimal("0.00")
 _CENT = Decimal("0.01")
 
@@ -332,25 +334,27 @@ def spend_csv(rows: list[dict]) -> str:
     writer.writerow(CSV_COLUMNS)
     for r in rows:
         writer.writerow(
-            [
-                r.get("eventDate", ""),
-                r.get("receiptDate", ""),
-                r.get("purchaseTime", ""),
-                r.get("merchant", ""),
-                r.get("storeNumber", ""),
-                r.get("city", ""),
-                r.get("ticketNumber", ""),
-                _money(r.get("product")),
-                _money(r.get("other")),
-                _money(r.get("unitemized")),
-                _money(r.get("fees")),
-                _money(r.get("tax")),
-                _money(r.get("total")),
-                _recap_url(r.get("recapUuid", "")),
-                r.get("eventName", ""),
-                " ".join(_recap_url(u) for u in r.get("alsoOnUuids", [])),
-                ", ".join(r.get("openFlags", [])),
-                r.get("note", ""),
-            ]
+            safe_csv_row(
+                [
+                    r.get("eventDate", ""),
+                    r.get("receiptDate", ""),
+                    r.get("purchaseTime", ""),
+                    r.get("merchant", ""),
+                    r.get("storeNumber", ""),
+                    r.get("city", ""),
+                    r.get("ticketNumber", ""),
+                    _money(r.get("product")),
+                    _money(r.get("other")),
+                    _money(r.get("unitemized")),
+                    _money(r.get("fees")),
+                    _money(r.get("tax")),
+                    _money(r.get("total")),
+                    _recap_url(r.get("recapUuid", "")),
+                    r.get("eventName", ""),
+                    " ".join(_recap_url(u) for u in r.get("alsoOnUuids", [])),
+                    ", ".join(r.get("openFlags", [])),
+                    r.get("note", ""),
+                ]
+            )
         )
     return buf.getvalue()

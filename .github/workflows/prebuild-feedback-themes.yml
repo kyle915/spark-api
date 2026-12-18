@@ -16,6 +16,8 @@ on:
         description: "Tenant id (blank = every brand with recent approved recaps)"
         required: false
         default: ""
+permissions: {}
+
 jobs:
   fire-prebuild-feedback-themes:
     runs-on: ubuntu-latest

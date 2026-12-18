@@ -32,6 +32,8 @@ on:
         default: ""
         type: string
 
+permissions: {}
+
 jobs:
   fire-offboard-client-users:
     runs-on: ubuntu-latest

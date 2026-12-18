@@ -6,7 +6,12 @@ import strawberry
 from graphql import GraphQLError
 from django.contrib.auth import get_user_model
 from asgiref.sync import sync_to_async
+from gqlauth.core.constants import Messages as GqlAuthMessages
+from gqlauth.core.mixins import RelayMixin
+from gqlauth.jwt.types_ import ObtainJSONWebTokenType, TokenType
+from gqlauth.models import RefreshToken as GqlRefreshToken
 from gqlauth.user import relay as mutations
+from gqlauth.user.resolvers import RefreshTokenMixin
 from django.core.exceptions import PermissionDenied
 from django.db.models import Q
 from utils.gcs import extract_blob_name_from_url, public_url
@@ -1046,6 +1051,49 @@ class QuerySpark(
 # Import dashboard queries (moved to top after imports)
 
 
+class ActiveUserRefreshToken(RefreshTokenMixin, RelayMixin):
+    """Wrap gqlauth's refreshToken mutation to refuse deactivated accounts.
+
+    Preserves the exact ``RefreshTokenInput`` -> ``ObtainJSONWebTokenType``
+    GraphQL contract while blocking token refresh/rotation after offboarding.
+    """
+
+    __doc__ = RefreshTokenMixin.__doc__
+
+    @classmethod
+    def resolve_mutation(
+        cls, info, input_: RefreshTokenMixin.RefreshTokenInput
+    ) -> ObtainJSONWebTokenType:
+        try:
+            res = GqlRefreshToken.objects.select_related("user").get(
+                token=input_.refresh_token
+            )
+        except GqlRefreshToken.DoesNotExist:
+            return ObtainJSONWebTokenType(
+                success=False, errors=GqlAuthMessages.INVALID_TOKEN
+            )
+        user = res.user
+        if not getattr(user, "is_active", False):
+            if not res.revoked:
+                res.revoke()
+            return ObtainJSONWebTokenType(
+                success=False, errors=GqlAuthMessages.INVALID_TOKEN
+            )
+        if res.is_expired_():
+            return ObtainJSONWebTokenType(
+                success=False, errors=GqlAuthMessages.EXPIRED_TOKEN
+            )
+        ret = ObtainJSONWebTokenType(
+            success=True,
+            token=TokenType.from_user(user),  # type: ignore[arg-type]
+            refresh_token=res,  # type: ignore[arg-type]
+        )
+        if input_.revoke_refresh_token:
+            res.revoke()
+            ret.refresh_token = GqlRefreshToken.from_user(user)  # type: ignore[assignment]
+        return ret
+
+
 @strawberry.type
 class MutationSpark(
     SparkCustomRegister,
@@ -1058,7 +1106,7 @@ class MutationSpark(
 ):
     verify_token = mutations.VerifyToken.field
     token_auth = mutations.ObtainJSONWebToken.field
-    refresh_token = mutations.RefreshToken.field
+    refresh_token = ActiveUserRefreshToken.field
     verify_account = mutations.VerifyAccount.field
 
 
@@ -1087,7 +1135,7 @@ class MutationAmbassadors(
 ):
     verify_token = mutations.VerifyToken.field
     token_auth = mutations.ObtainJSONWebToken.field
-    refresh_token = mutations.RefreshToken.field
+    refresh_token = ActiveUserRefreshToken.field
     verify_account = mutations.VerifyAccount.field
 
 
@@ -1366,7 +1414,7 @@ class MutationClients(
 ):
     verify_token = mutations.VerifyToken.field
     token_auth = mutations.ObtainJSONWebToken.field
-    refresh_token = mutations.RefreshToken.field
+    refresh_token = ActiveUserRefreshToken.field
     verify_account = mutations.VerifyAccount.field
 
 
@@ -1436,5 +1484,5 @@ class MutationMobile(
 ):
     verify_token = mutations.VerifyToken.field
     token_auth = mutations.ObtainJSONWebToken.field
-    refresh_token = mutations.RefreshToken.field
+    refresh_token = ActiveUserRefreshToken.field
     verify_account = mutations.VerifyAccount.field

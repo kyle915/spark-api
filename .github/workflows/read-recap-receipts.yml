@@ -74,6 +74,8 @@ concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
 
+permissions: {}
+
 jobs:
   read-recap-receipts:
     runs-on: ubuntu-latest

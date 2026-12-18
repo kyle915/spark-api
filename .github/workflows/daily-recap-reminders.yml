@@ -13,8 +13,9 @@ name: Daily recap reminders
 # the same night. 30-past avoids GHA on-the-hour cron jitter.
 
 on:
-  schedule:
-    - cron: "30 2 * * *"
+  # Schedule paused on main (0594cef7) — triggered via manual dispatch / Cloud Scheduler.
+  # schedule:
+  #   - cron: "30 2 * * *"
   workflow_dispatch:
     inputs:
       max_age_days:
@@ -33,6 +34,8 @@ on:
         options:
           - "false"
           - "true"
+
+permissions: {}
 
 jobs:
   fire-recap-reminders:

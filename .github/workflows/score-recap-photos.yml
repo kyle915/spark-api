@@ -41,6 +41,8 @@ concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
 
+permissions: {}
+
 jobs:
   score-recap-photos:
     runs-on: ubuntu-latest

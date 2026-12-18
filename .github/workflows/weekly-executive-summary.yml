@@ -32,6 +32,8 @@ on:
           - "false"
           - "true"
 
+permissions: {}
+
 jobs:
   fire-summary:
     runs-on: ubuntu-latest

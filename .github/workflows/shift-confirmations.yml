@@ -40,6 +40,8 @@ on:
           - "false"
           - "true"
 
+permissions: {}
+
 jobs:
   fire-shift-confirmations:
     runs-on: ubuntu-latest

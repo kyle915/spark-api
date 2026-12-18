@@ -35,6 +35,8 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+from utils.csv_safety import safe_csv_row
+
 DATA_SHEET = "Recap Data"
 FILES_SHEET = "Photos & Receipts"
 NOTES_SHEET = "Read Me"
@@ -361,10 +363,12 @@ def build_grid_csv(payload: dict) -> str:
     kinds = [c.get("kind", "text") for c in columns]
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
-    writer.writerow([c.get("header", "") for c in columns])
+    writer.writerow(safe_csv_row([c.get("header", "") for c in columns]))
     for row in payload.get("rows") or []:
         writer.writerow(
-            [_cell_text(row[i] if i < len(row) else "", kinds[i]) for i in range(len(columns))]
+            safe_csv_row(
+                [_cell_text(row[i] if i < len(row) else "", kinds[i]) for i in range(len(columns))]
+            )
         )
     return buf.getvalue()
 
@@ -378,15 +382,17 @@ def build_files_csv(payload: dict) -> str:
     )
     for f in payload.get("files") or []:
         writer.writerow(
-            [
-                f.get("category", ""),
-                f.get("event_name", ""),
-                f.get("event_date", ""),
-                f.get("ba", ""),
-                f.get("name", ""),
-                f.get("url", ""),
-                f.get("recap_uuid", ""),
-            ]
+            safe_csv_row(
+                [
+                    f.get("category", ""),
+                    f.get("event_name", ""),
+                    f.get("event_date", ""),
+                    f.get("ba", ""),
+                    f.get("name", ""),
+                    f.get("url", ""),
+                    f.get("recap_uuid", ""),
+                ]
+            )
         )
     return buf.getvalue()
 

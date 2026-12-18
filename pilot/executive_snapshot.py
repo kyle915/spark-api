@@ -901,8 +901,11 @@ def render_executive_snapshot_pdf(data: dict[str, Any]) -> bytes:
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError("PDF renderer is unavailable on this server.") from exc
     from recaps.pdf import _write_pdf_bytes
+    from utils.pdf_security import build_weasyprint_html
 
-    return _write_pdf_bytes(HTML(string=html_doc), [CSS(string=_SNAPSHOT_PDF_CSS)])
+    return _write_pdf_bytes(
+        build_weasyprint_html(HTML, html_doc), [CSS(string=_SNAPSHOT_PDF_CSS)]
+    )
 
 
 def export_executive_snapshot_pdf_b64(

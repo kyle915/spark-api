@@ -141,13 +141,21 @@ def _authenticated_user(request: HttpRequest):
         jwt_user = (
             getattr(user_or_error, "user", None) if user_or_error is not None else None
         )
-        if jwt_user is not None and getattr(jwt_user, "is_authenticated", False):
+        if (
+            jwt_user is not None
+            and getattr(jwt_user, "is_authenticated", False)
+            and getattr(jwt_user, "is_active", True)
+        ):
             return jwt_user
     except Exception:  # noqa: BLE001
         logger.debug("brand_kit_studio JWT resolution fallback", exc_info=True)
 
     req_user = getattr(request, "user", None)
-    if req_user is not None and getattr(req_user, "is_authenticated", False):
+    if (
+        req_user is not None
+        and getattr(req_user, "is_authenticated", False)
+        and getattr(req_user, "is_active", True)
+    ):
         return req_user
     return None
 

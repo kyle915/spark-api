@@ -48,6 +48,8 @@ on:
         type: choice
         options: ["false", "true"]
 
+permissions: {}
+
 jobs:
   set-checkin-resources:
     runs-on: ubuntu-latest

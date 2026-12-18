@@ -20,6 +20,8 @@ on:
         default: false
         type: boolean
 
+permissions: {}
+
 jobs:
   fire-list-tenants:
     runs-on: ubuntu-latest

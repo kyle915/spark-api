@@ -289,23 +289,53 @@ def upload_bytes(
     blob.upload_from_string(data, content_type=content_type)
 
 
-def download_blob_bytes(blob_name: str) -> Optional[bytes]:
+class BlobTooLargeError(ValueError):
+    """Raised when a GCS object exceeds the caller's maximum safe byte limit."""
+
+
+def download_blob_bytes(
+    blob_name: str, *, max_bytes: int | None = None
+) -> Optional[bytes]:
     """
     Download a blob from GCS as bytes.
 
     Args:
         blob_name: The path/name of the file in the bucket
+        max_bytes: Optional upper bound in bytes checked via GCS metadata before
+            streaming bytes into worker memory.
 
     Returns:
         The blob content as bytes, or None if not found.
+
+    Raises:
+        BlobTooLargeError: If ``max_bytes`` is set and the blob exceeds it.
     """
     client = get_gcs_client()
     bucket = client.bucket(settings.GS_BUCKET_NAME)
     blob = bucket.blob(blob_name)
     try:
-        return blob.download_as_bytes()
+        if max_bytes is not None and max_bytes > 0:
+            try:
+                blob.reload(timeout=15)
+            except NotFound:
+                return None
+            except TypeError:
+                blob.reload()
+            except Exception:  # noqa: BLE001 — test doubles without reload()
+                pass
+            size = getattr(blob, "size", None)
+            if isinstance(size, int) and size > max_bytes:
+                raise BlobTooLargeError(
+                    f"Blob {blob_name} ({size} bytes) exceeds limit {max_bytes} bytes"
+                )
+        data = blob.download_as_bytes()
     except NotFound:
         return None
+    if max_bytes is not None and max_bytes > 0 and data and len(data) > max_bytes:
+        raise BlobTooLargeError(
+            f"Blob {blob_name} ({len(data)} bytes) exceeds limit {max_bytes} bytes"
+        )
+    return data
 
 
 def blob_exists(blob_name: str | None) -> bool:

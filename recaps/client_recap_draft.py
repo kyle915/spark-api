@@ -1009,9 +1009,10 @@ def render_draft_pdf(draft: ClientRecapDraft) -> bytes:
         raise ClientRecapDraftError("PDF renderer is unavailable on this server.") from exc
     try:
         from recaps.pdf import _write_pdf_bytes
+        from utils.pdf_security import build_weasyprint_html
 
         css = CSS(string=_deck_css())
-        return _write_pdf_bytes(HTML(string=document), [css])
+        return _write_pdf_bytes(build_weasyprint_html(HTML, document), [css])
     except Exception as exc:  # noqa: BLE001
         raise ClientRecapDraftError("The PDF could not be made.") from exc
 

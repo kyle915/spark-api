@@ -41,6 +41,8 @@ on:
           - "false"
           - "true"
 
+permissions: {}
+
 jobs:
   fire-scheduled-client-reports:
     runs-on: ubuntu-latest

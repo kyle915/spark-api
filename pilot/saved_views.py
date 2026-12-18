@@ -23,6 +23,7 @@ from pilot.models import SavedReportView
 from pilot.permissions import ResolvedWorkspaceAccess, log_workspace_audit
 from pilot.pos import system_workspace_access
 from tenants.models import Tenant, parse_recipient_emails
+from utils.csv_safety import safe_csv_row
 
 SURFACE_RETAILER_POS = SavedReportView.SURFACE_RETAILER_POS
 SURFACE_SKU_SCORECARD = "sku_scorecard"
@@ -412,21 +413,23 @@ def _build_shelf_voice_csv(hub: dict[str, Any]) -> str:
     )
     for row in hub.get("stores") or []:
         writer.writerow(
-            [
-                row.get("store_name") or "",
-                row.get("market") or "",
-                row.get("state_code") or "",
-                row.get("visit_count") or 0,
-                f"{row['osa_rate_pct']}%" if row.get("osa_rate_pct") is not None else "",
-                row.get("latest_status") or "",
-                row.get("missing_tag_visits") or 0,
-                row.get("oos_gap_visits") or 0,
-                row.get("latest_facings") if row.get("latest_facings") is not None else "",
-                f"${row['latest_price']}" if row.get("latest_price") else "",
-                f"{row['price_drift_pct']}%" if row.get("price_drift_pct") is not None else "",
-                row.get("stockout_signal") or "",
-                row.get("competitor_promo") or "",
-            ]
+            safe_csv_row(
+                [
+                    row.get("store_name") or "",
+                    row.get("market") or "",
+                    row.get("state_code") or "",
+                    row.get("visit_count") or 0,
+                    f"{row['osa_rate_pct']}%" if row.get("osa_rate_pct") is not None else "",
+                    row.get("latest_status") or "",
+                    row.get("missing_tag_visits") or 0,
+                    row.get("oos_gap_visits") or 0,
+                    row.get("latest_facings") if row.get("latest_facings") is not None else "",
+                    f"${row['latest_price']}" if row.get("latest_price") else "",
+                    f"{row['price_drift_pct']}%" if row.get("price_drift_pct") is not None else "",
+                    row.get("stockout_signal") or "",
+                    row.get("competitor_promo") or "",
+                ]
+            )
         )
     return buf.getvalue()
 
@@ -454,30 +457,32 @@ def _build_retailer_pos_csv(pos: dict[str, Any]) -> str:
     )
     for row in pos.get("store_weeks") or []:
         writer.writerow(
-            [
-                row.get("store_label") or "",
-                row.get("week_start") or "",
-                row.get("week_end") or "",
-                row.get("demo_count") or 0,
-                row.get("rep_observed_units") or 0,
-                row.get("register_units") if row.get("register_units") is not None else "",
-                row.get("crew_purchased_units") or 0,
-                (
-                    row.get("adjusted_register_units")
-                    if row.get("adjusted_register_units") is not None
-                    else ""
-                ),
-                row.get("observed_vs_baseline_diff") or "",
-                row.get("incremental_lift_units") or "",
-                f"${row['eligible_brand_cost']}" if row.get("eligible_brand_cost") else "",
-                (
-                    f"${row['incremental_contribution']}"
-                    if row.get("incremental_contribution")
-                    else ""
-                ),
-                row.get("roi") or "",
-                row.get("roi_withheld_reason") or "",
-            ]
+            safe_csv_row(
+                [
+                    row.get("store_label") or "",
+                    row.get("week_start") or "",
+                    row.get("week_end") or "",
+                    row.get("demo_count") or 0,
+                    row.get("rep_observed_units") or 0,
+                    row.get("register_units") if row.get("register_units") is not None else "",
+                    row.get("crew_purchased_units") or 0,
+                    (
+                        row.get("adjusted_register_units")
+                        if row.get("adjusted_register_units") is not None
+                        else ""
+                    ),
+                    row.get("observed_vs_baseline_diff") or "",
+                    row.get("incremental_lift_units") or "",
+                    f"${row['eligible_brand_cost']}" if row.get("eligible_brand_cost") else "",
+                    (
+                        f"${row['incremental_contribution']}"
+                        if row.get("incremental_contribution")
+                        else ""
+                    ),
+                    row.get("roi") or "",
+                    row.get("roi_withheld_reason") or "",
+                ]
+            )
         )
     return buf.getvalue()
 
@@ -577,16 +582,20 @@ def send_saved_report_view_digest(
             w = csv.writer(buf)
             w.writerow(["SKU", "Category", "Demos", "Samples", "Units Sold", "Units/Demo", "Conversion %", "First-Time %"])
             for item in sc.items:
-                w.writerow([
-                    item.product_name,
-                    item.category,
-                    item.demos_count,
-                    item.samples_count,
-                    item.units_sold,
-                    item.units_per_demo if item.units_per_demo is not None else "",
-                    f"{item.conversion_pct}%" if item.conversion_pct is not None else "",
-                    f"{item.first_time_pct}%" if item.first_time_pct is not None else "",
-                ])
+                w.writerow(
+                    safe_csv_row(
+                        [
+                            item.product_name,
+                            item.category,
+                            item.demos_count,
+                            item.samples_count,
+                            item.units_sold,
+                            item.units_per_demo if item.units_per_demo is not None else "",
+                            f"{item.conversion_pct}%" if item.conversion_pct is not None else "",
+                            f"{item.first_time_pct}%" if item.first_time_pct is not None else "",
+                        ]
+                    )
+                )
             csv_text = buf.getvalue()
         has_content = bool(sc.items)
     elif view.surface == SURFACE_RETAILER_POS:
@@ -671,16 +680,20 @@ def send_saved_report_view_digest(
             w = csv.writer(buf)
             w.writerow(["Group", "Visits", "Demo Dollars", "Units", "Sales Dollars", "Units/Dollar", "Revenue/Dollar", "Note"])
             for r in board:
-                w.writerow([
-                    r.group_label,
-                    r.visit_count,
-                    str(r.demo_dollars),
-                    r.units if r.units is not None else "",
-                    str(r.sales_dollars) if r.sales_dollars is not None else "",
-                    str(r.units_per_dollar) if r.units_per_dollar is not None else "",
-                    str(r.revenue_per_dollar) if r.revenue_per_dollar is not None else "",
-                    r.note,
-                ])
+                w.writerow(
+                    safe_csv_row(
+                        [
+                            r.group_label,
+                            r.visit_count,
+                            str(r.demo_dollars),
+                            r.units if r.units is not None else "",
+                            str(r.sales_dollars) if r.sales_dollars is not None else "",
+                            str(r.units_per_dollar) if r.units_per_dollar is not None else "",
+                            str(r.revenue_per_dollar) if r.revenue_per_dollar is not None else "",
+                            r.note,
+                        ]
+                    )
+                )
             csv_text = buf.getvalue()
         has_content = bool(pacing.visit_count > 0 or board)
     else:

@@ -112,7 +112,7 @@ def user_grants_ignite_admin(user) -> bool:
     db_user = (
         get_user_model().objects.select_related("role").filter(pk=user.pk).first()
     )
-    if db_user is None:
+    if db_user is None or not db_user.is_active:
         return False
     role_slug = (getattr(db_user.role, "slug", "") or "").lower() or None
     email = (db_user.email or "").lower()
@@ -223,12 +223,14 @@ async def resolve_request_user_access(user, *, request=None):
             db_user = None
 
         if db_user is not None:
+            email = (db_user.email or "").lower()
+            if not db_user.is_active:
+                return (None, False, False, UntrustedIgniteEmail(email))
             role_slug = (
                 (getattr(db_user.role, "slug", "") or "").lower()
                 if db_user.role
                 else None
             )
-            email = (db_user.email or "").lower()
             if is_ignite_domain_email(email):
                 from gqlauth.models import UserStatus
 
@@ -260,6 +262,8 @@ async def resolve_request_user_access(user, *, request=None):
             getattr(user, "is_authenticated", None),
         )
         fallback_email = req_email.lower()
+        if not getattr(user, "is_active", True):
+            return (None, False, False, UntrustedIgniteEmail(fallback_email))
         if is_ignite_domain_email(fallback_email):
             fallback_email = UntrustedIgniteEmail(fallback_email)
         return _demote_if_excluded(
@@ -289,7 +293,11 @@ class StrictIsAuthenticated(BasePermission):
 
     def has_permission(self, source, info, **kwargs):
         user = info.context.request.user
-        return user and user.is_authenticated
+        return bool(
+            user
+            and user.is_authenticated
+            and getattr(user, "is_active", True)
+        )
 
 
 class IsClientOrSparkAdmin(BasePermission):

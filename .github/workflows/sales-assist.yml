@@ -73,6 +73,8 @@ on:
         required: false
         default: ""
 
+permissions: {}
+
 jobs:
   sales-assist:
     runs-on: ubuntu-latest

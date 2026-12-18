@@ -59,6 +59,8 @@ on:
           - "false"
           - "true"
 
+permissions: {}
+
 jobs:
   clock-links:
     runs-on: ubuntu-latest

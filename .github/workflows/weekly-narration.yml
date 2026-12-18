@@ -26,6 +26,8 @@ on:
         default: ""
         type: string
 
+permissions: {}
+
 jobs:
   narrate:
     runs-on: ubuntu-latest

@@ -25,6 +25,8 @@ on:
         required: true
         default: "false"
 
+permissions: {}
+
 jobs:
   run:
     runs-on: ubuntu-latest
@@ -36,6 +38,7 @@ jobs:
           TENANT_SLUG: ${{ github.event.inputs.tenant_slug || 'famus-energy' }}
           DAYS_BACK: ${{ github.event.inputs.days_back || '45' }}
           APPLY: ${{ github.event_name == 'schedule' && 'true' || github.event.inputs.apply }}
+          DIAGNOSE: ${{ github.event.inputs.diagnose || 'false' }}
         run: |
           if [ -z "$CRON_SECRET" ]; then
             echo "::error::INTERNAL_CRON_SECRET is not set in repo secrets."
@@ -50,9 +53,12 @@ jobs:
             1|true|yes|on) DIAGNOSE_Q="true" ;;
           esac
           STATUS=$(curl -sS -o /tmp/cron-response.json -w '%{http_code}' \
-            -X POST \
-            "$CRON_URL?tenant_slug=$TENANT_SLUG&days_back=$DAYS_BACK&apply=$APPLY_Q&diagnose=$DIAGNOSE_Q" \
-            -H "X-Cron-Secret: $CRON_SECRET")
+            -X POST "$CRON_URL" \
+            -H "X-Cron-Secret: $CRON_SECRET" \
+            --data-urlencode "tenant_slug=$TENANT_SLUG" \
+            --data-urlencode "days_back=$DAYS_BACK" \
+            --data-urlencode "apply=$APPLY_Q" \
+            --data-urlencode "diagnose=$DIAGNOSE_Q")
           echo "HTTP $STATUS"
           cat /tmp/cron-response.json
           echo

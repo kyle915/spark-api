@@ -286,7 +286,9 @@ def generate_invoice_pdf(invoice_id: int) -> bytes:
         ) from exc
 
     try:
+        from utils.pdf_security import build_weasyprint_html
+
         css = CSS(string=_PDF_BASE_CSS + _INVOICE_CSS)
-        return HTML(string=document_html).write_pdf(stylesheets=[css])
+        return build_weasyprint_html(HTML, document_html).write_pdf(stylesheets=[css])
     except Exception as exc:
         raise InvoicePdfError("Failed to render invoice PDF.") from exc

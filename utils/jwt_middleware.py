@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 
+from django.core.exceptions import ObjectDoesNotExist
 from django.db import connection, connections
 from django.db.utils import InterfaceError, OperationalError
 from django.http import HttpRequest
@@ -144,17 +145,43 @@ def _release_ephemeral_connections() -> None:
             pass
 
 
+def _enforce_active_user(user_or_error: UserOrError) -> UserOrError:
+    """Reject deactivated accounts even if their 24h JWT has not expired yet."""
+    user = getattr(user_or_error, "user", None)
+    if (
+        user is not None
+        and getattr(user, "is_authenticated", False)
+        and not getattr(user, "is_active", True)
+    ):
+        return UserOrError(
+            user=anon_user,
+            error=GQLAuthError(code=GQLAuthErrors.INVALID_TOKEN),
+        )
+    return user_or_error
+
+
 def _get_user_or_error_resilient(request: HttpRequest) -> UserOrError:
     _ensure_usable_connection()
     try:
-        return get_user_or_error(request)
+        return _enforce_active_user(get_user_or_error(request))
+    except ObjectDoesNotExist:
+        return UserOrError(
+            user=anon_user,
+            error=GQLAuthError(code=GQLAuthErrors.INVALID_TOKEN),
+        )
     except (OperationalError, InterfaceError) as exc:
         if _is_pool_timeout(exc):
             raise
         # Connection died between the health check and the query (race with proxy).
         # Close and retry once.
         connection.close()
-        return get_user_or_error(request)
+        try:
+            return _enforce_active_user(get_user_or_error(request))
+        except ObjectDoesNotExist:
+            return UserOrError(
+                user=anon_user,
+                error=GQLAuthError(code=GQLAuthErrors.INVALID_TOKEN),
+            )
 
 
 @sync_and_async_middleware

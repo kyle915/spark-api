@@ -19,6 +19,8 @@ on:
         required: true
         type: string
 
+permissions: {}
+
 jobs:
   fire-resend-ba-welcome:
     runs-on: ubuntu-latest

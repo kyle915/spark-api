@@ -24,6 +24,7 @@ and the answer is stored as a :class:`recaps.models.ShelfReading`.
 
 from __future__ import annotations
 
+import gc
 import logging
 import re
 import time as _stdlib_time
@@ -56,9 +57,11 @@ MAX_ATTEMPTS = 2
 # when the model is clearly down.
 DEFAULT_RUN_LIMIT = 40
 MAX_RUN_LIMIT = 200
-DEFAULT_RUN_SECONDS = 240
-MAX_RUN_SECONDS = 480
+DEFAULT_RUN_SECONDS = 120
+MAX_RUN_SECONDS = 240
 MAX_CONSECUTIVE_FAILURES = 3
+SHELF_MAX_IMAGE_BYTES = 25 * 1024 * 1024
+SHELF_MAX_WORKERS = 2
 # One staff click on one recap.
 RECAP_RUN_LIMIT = 6
 RECAP_RUN_SECONDS = 25
@@ -458,10 +461,17 @@ def _read_files(
     GCS download, downscaling, and vision API calls run concurrently across up to
     3 worker threads while every Django ORM read/write stays on the caller thread.
     """
+    from PIL import Image as PilImage
+    from PIL import UnidentifiedImageError
+
     from recaps.heic_conversion import display_blob_name, is_heic_blob
     from recaps.models import ShelfReading
-    from recaps.pdf import downscale_image_bytes
-    from utils.gcs import download_blob_bytes, extract_blob_name_from_url
+    from recaps.pdf import ImageOversizedError, downscale_image_bytes
+    from utils.gcs import (
+        BlobTooLargeError,
+        download_blob_bytes,
+        extract_blob_name_from_url,
+    )
 
     counts = {"read": 0, "unreadable": 0, "failed": 0, "skipped": 0, "errors": 0}
     started = time.monotonic()
@@ -471,14 +481,34 @@ def _read_files(
 
     pending_list = list(files[:limit])
 
+    def _download_bounded(source_blob: str) -> bytes | None:
+        try:
+            data = download_blob_bytes(source_blob, max_bytes=SHELF_MAX_IMAGE_BYTES)
+        except TypeError:
+            # Test doubles that mock `download_blob_bytes` with a 1-arg callable.
+            data = download_blob_bytes(source_blob)
+        if data and len(data) > SHELF_MAX_IMAGE_BYTES:
+            raise BlobTooLargeError(
+                f"Shelf blob {source_blob} exceeds {SHELF_MAX_IMAGE_BYTES} byte cap"
+            )
+        return data
+
+    def _downscale_bounded(raw_bytes: bytes) -> bytes:
+        try:
+            return downscale_image_bytes(
+                raw_bytes, max_dim=SHELF_MAX_DIM, strict_limits=True
+            )
+        except TypeError:
+            return downscale_image_bytes(raw_bytes, max_dim=SHELF_MAX_DIM) or raw_bytes
+
     def _fetch_and_read(
         source_blob: str, brand: str, prod_names: list[str], tenant_id: int | None
     ) -> tuple[str, object]:
         try:
-            data = download_blob_bytes(source_blob)
+            data = _download_bounded(source_blob)
             if not data:
                 return ("error", None)
-            data = downscale_image_bytes(data, max_dim=SHELF_MAX_DIM) or data
+            data = _downscale_bounded(data)
             ans = read_shelf_image(
                 data,
                 brand=brand,
@@ -489,18 +519,27 @@ def _read_files(
             return ("ok", ans)
         except AiUnavailable:
             return ("unavailable", None)
+        except (
+            BlobTooLargeError,
+            ImageOversizedError,
+            UnidentifiedImageError,
+            PilImage.DecompressionBombError,
+        ) as exc:
+            return ("unreadable", exc)
         except Exception as exc:  # noqa: BLE001
             return ("exc", exc)
 
     idx = 0
     n_files = len(pending_list)
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=SHELF_MAX_WORKERS) as pool:
         while idx < n_files:
             if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
                 stopped = "failures"
                 break
-            batch_cap = min(3, MAX_CONSECUTIVE_FAILURES - consecutive_failures)
-            batch: list[tuple[object, object, str, str, list[str]]] = []
+            batch_cap = min(
+                SHELF_MAX_WORKERS, MAX_CONSECUTIVE_FAILURES - consecutive_failures
+            )
+            batch: list[tuple[object, object, str, str, list[str], int]] = []
             while idx < n_files and len(batch) < batch_cap:
                 if time.monotonic() - started > max_seconds:
                     stopped = "time"
@@ -515,22 +554,63 @@ def _read_files(
                 source = display_blob_name(blob) if is_heic_blob(blob) else blob
                 brand = getattr(recap.tenant, "name", "") or ""
                 prod_names = list(_product_names(recap.tenant_id, products))
-                batch.append((recap_file, recap, source, brand, prod_names))
+                existing = ShelfReading.objects.filter(
+                    custom_recap_file=recap_file
+                ).first()
+                attempts = (existing.attempts if existing else 0) + 1
+                # Pre-decode crash-quarantine checkpoint: if Pillow/libheif
+                # crashes or OOMs the container, this file already records the
+                # failed attempt and stops looping after MAX_ATTEMPTS.
+                ShelfReading.objects.update_or_create(
+                    custom_recap_file=recap_file,
+                    defaults={
+                        "status": ShelfReading.STATUS_FAILED,
+                        "attempts": attempts,
+                    },
+                )
+                batch.append((recap_file, recap, source, brand, prod_names, attempts))
             if not batch:
                 break
 
             futures = [
                 pool.submit(_fetch_and_read, src, brand, pnames, rec.tenant_id)
-                for (_rf, rec, src, brand, pnames) in batch
+                for (_rf, rec, src, brand, pnames, _att) in batch
             ]
             results = [f.result() for f in futures]
 
-            for (recap_file, recap, _src, _brand, _pnames), (kind, payload) in zip(
+            for (recap_file, recap, _src, _brand, _pnames, attempts), (kind, payload) in zip(
                 batch, results
             ):
                 if kind == "unavailable":
-                    # No API key: nothing can be read this run; leave everything unread.
+                    # No API key: roll back the pre-decode checkpoint when this
+                    # file had no prior row so it remains unread when AI returns.
+                    if attempts <= 1:
+                        ShelfReading.objects.filter(
+                            custom_recap_file=recap_file,
+                            status=ShelfReading.STATUS_FAILED,
+                            attempts=1,
+                        ).delete()
+                    else:
+                        ShelfReading.objects.filter(
+                            custom_recap_file=recap_file
+                        ).update(attempts=attempts - 1)
                     return {**counts, "ai_unavailable": True, "stopped": "unavailable"}
+                if kind == "unreadable":
+                    logger.warning(
+                        "shelf photo unreadable/oversized for file %s: %s",
+                        recap_file.id,
+                        payload,
+                    )
+                    ShelfReading.objects.update_or_create(
+                        custom_recap_file=recap_file,
+                        defaults={
+                            "status": ShelfReading.STATUS_UNREADABLE,
+                            "attempts": attempts,
+                        },
+                    )
+                    counts["unreadable"] += 1
+                    consecutive_failures = 0
+                    continue
                 if kind == "error":
                     counts["errors"] += 1
                     continue
@@ -544,10 +624,6 @@ def _read_files(
                 answer = dict(payload)  # type: ignore[arg-type]
                 status = answer.pop("status")
                 telemetry = answer.pop("telemetry", None)
-                existing = ShelfReading.objects.filter(
-                    custom_recap_file=recap_file
-                ).first()
-                attempts = (existing.attempts if existing else 0) + 1
                 ShelfReading.objects.update_or_create(
                     custom_recap_file=recap_file,
                     defaults={"status": status, "attempts": attempts, **answer},
@@ -617,6 +693,7 @@ def _read_files(
                     stopped = "failures"
             if stopped:
                 break
+            gc.collect()
     return {**counts, "ai_unavailable": False, "stopped": stopped}
 
 

@@ -26,6 +26,8 @@ on:
         default: true
         type: boolean
 
+permissions: {}
+
 jobs:
   fire-demote-admin:
     runs-on: ubuntu-latest

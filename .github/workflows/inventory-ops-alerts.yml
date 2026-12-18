@@ -26,6 +26,8 @@ on:
           - "false"
           - "true"
 
+permissions: {}
+
 jobs:
   fire-inventory-ops-alerts:
     runs-on: ubuntu-latest

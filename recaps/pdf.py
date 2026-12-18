@@ -616,8 +616,21 @@ def _dhash_distance(a: int | None, b: int | None) -> int:
     return (a ^ b).bit_count()
 
 
+MAX_DECODE_IMAGE_BYTES = 25 * 1024 * 1024
+MAX_DECODE_IMAGE_PIXELS = 50_000_000
+
+
+class ImageOversizedError(ValueError):
+    """Raised when an image exceeds safe byte or pixel ceilings for worker decode."""
+
+
 def downscale_image_bytes(
-    data: bytes, *, max_dim: int = 960, quality: int = 75, force_jpeg: bool = False
+    data: bytes,
+    *,
+    max_dim: int = 960,
+    quality: int = 75,
+    force_jpeg: bool = False,
+    strict_limits: bool = False,
 ) -> bytes:
     """Shrink a photo for PDF embedding: cap the longest side to ``max_dim``
     and re-encode progressive JPEG.
@@ -627,38 +640,67 @@ def downscale_image_bytes(
     the WeasyPrint document past email attachment limits and container memory.
     960px @ q75 progressive JPEG is print-sharp at 200% zoom while ~15-25× smaller.
 
-    Best-effort: returns the ORIGINAL bytes on ANY failure (or if re-encoding
-    wouldn't shrink it, unless ``force_jpeg=True`` e.g. for HEIC conversion),
-    so a quirky image never drops out of the report.
+    Enforces 25 MB byte and 50 MP pixel ceilings before decoding pixels into RAM.
+    When ``strict_limits=True`` (used by background vision crons), raises
+    :class:`ImageOversizedError` instead of returning oversized original bytes.
     """
+    if data and len(data) > MAX_DECODE_IMAGE_BYTES:
+        if strict_limits:
+            raise ImageOversizedError(
+                f"Image payload {len(data)} bytes exceeds {MAX_DECODE_IMAGE_BYTES} byte cap"
+            )
+        return data
     try:
         register_heif_opener()
-        with Image.open(BytesIO(data)) as im:
-            im.draft("RGB", (max_dim * 2, max_dim * 2))
-            im = ImageOps.exif_transpose(im)  # honor rotation before resize
-            longest = max(im.size)
-            if longest > max_dim:
-                scale = max_dim / float(longest)
-                im = im.resize(
-                    (
-                        max(1, int(im.size[0] * scale)),
-                        max(1, int(im.size[1] * scale)),
-                    ),
-                    Image.LANCZOS,
-                )
-            out = BytesIO()
-            im.convert("RGB").save(
-                out,
-                format="JPEG",
-                quality=quality,
-                optimize=True,
-                progressive=True,
-            )
-            result = out.getvalue()
+        with Image.open(BytesIO(data)) as raw_im:
+            w, h = raw_im.size
+            if w * h > MAX_DECODE_IMAGE_PIXELS:
+                if strict_limits:
+                    raise ImageOversizedError(
+                        f"Image dimensions {w}x{h} ({w * h} px) exceed {MAX_DECODE_IMAGE_PIXELS} px cap"
+                    )
+                return data
+            raw_im.draft("RGB", (max_dim * 2, max_dim * 2))
+            im = ImageOps.exif_transpose(raw_im)  # honor rotation before resize
+            try:
+                longest = max(im.size)
+                if longest > max_dim:
+                    scale = max_dim / float(longest)
+                    resized = im.resize(
+                        (
+                            max(1, int(im.size[0] * scale)),
+                            max(1, int(im.size[1] * scale)),
+                        ),
+                        Image.LANCZOS,
+                    )
+                    if im is not raw_im:
+                        im.close()
+                    im = resized
+                out = BytesIO()
+                rgb = im.convert("RGB")
+                try:
+                    rgb.save(
+                        out,
+                        format="JPEG",
+                        quality=quality,
+                        optimize=True,
+                        progressive=True,
+                    )
+                finally:
+                    if rgb is not im:
+                        rgb.close()
+                result = out.getvalue()
+            finally:
+                if im is not raw_im:
+                    im.close()
             if force_jpeg or detect_image_type(data) == "heic":
                 return result or data
             return result if result and len(result) < len(data) else data
+    except ImageOversizedError:
+        raise
     except Exception:
+        if strict_limits:
+            raise
         return data
 
 
@@ -2137,6 +2179,7 @@ def build_recap_pdf(
     public_share: bool = False,
 ) -> bytes:
     from weasyprint import HTML, CSS
+    from utils.pdf_security import build_weasyprint_html
 
     html = build_recap_pdf_html(
         recap,
@@ -2156,7 +2199,7 @@ def build_recap_pdf(
         + _RECAP_REFRESH_CSS
     )
 
-    return _write_pdf_bytes(HTML(string=html), [css])
+    return _write_pdf_bytes(build_weasyprint_html(HTML, html), [css])
 
 
 # ─── Campaign report ────────────────────────────────────────────────
@@ -3002,4 +3045,6 @@ def build_campaign_report_pdf(
         + _CO_ACTIVATION_CSS
         + _RECAP_REFRESH_CSS
     )
-    return _write_pdf_bytes(HTML(string=html_doc), [css])
+    from utils.pdf_security import build_weasyprint_html
+
+    return _write_pdf_bytes(build_weasyprint_html(HTML, html_doc), [css])

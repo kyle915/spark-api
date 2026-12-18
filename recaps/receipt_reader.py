@@ -34,6 +34,7 @@ ticket on two recaps, even when the store header was edited. A daily cap
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import logging
 import re
@@ -1082,11 +1083,22 @@ def read_pending_receipts(
     checker."""
     from contextlib import nullcontext
 
+    from PIL import Image as PilImage
+    from PIL import UnidentifiedImageError
+
     from digest.cron_views import cron_advisory_lock
     from recaps.heic_conversion import display_blob_name, is_heic_blob
     from recaps.models import ReceiptReading
-    from recaps.pdf import downscale_image_bytes
-    from utils.gcs import download_blob_bytes, extract_blob_name_from_url
+    from recaps.pdf import (
+        MAX_DECODE_IMAGE_BYTES,
+        ImageOversizedError,
+        downscale_image_bytes,
+    )
+    from utils.gcs import (
+        BlobTooLargeError,
+        download_blob_bytes,
+        extract_blob_name_from_url,
+    )
 
     counts = {
         "read": 0, "unreadable": 0, "not_a_receipt": 0, "failed": 0,
@@ -1163,26 +1175,82 @@ def read_pending_receipts(
             hint, tokens = hints[tenant]
             prior = prior_by_file_id.get(recap_file.id)
             attempts = (prior.attempts if prior else 0) + 1
+            # Pre-decode crash-quarantine checkpoint: persists an incremented
+            # failed attempt before downloading/decoding untrusted image bytes.
+            _save_failure(
+                recap_file,
+                attempts,
+                "Decode interrupted",
+                called=False,
+            )
             try:
                 source = display_blob_name(blob) if is_heic_blob(blob) else blob
-                data = download_blob_bytes(source)
+                try:
+                    data = download_blob_bytes(
+                        source, max_bytes=MAX_DECODE_IMAGE_BYTES
+                    )
+                except TypeError:
+                    data = download_blob_bytes(source)
+                if data and len(data) > MAX_DECODE_IMAGE_BYTES:
+                    raise BlobTooLargeError(
+                        f"Receipt blob {source} exceeds {MAX_DECODE_IMAGE_BYTES} byte cap"
+                    )
                 if not data:
                     counts["errors"] += 1
                     _save_failure(recap_file, attempts, "Photo could not be downloaded", called=False)
                     continue
-                data = downscale_image_bytes(data, max_dim=READ_MAX_DIM) or data
+                try:
+                    data = downscale_image_bytes(
+                        data, max_dim=READ_MAX_DIM, strict_limits=True
+                    )
+                except TypeError:
+                    data = downscale_image_bytes(data, max_dim=READ_MAX_DIM) or data
                 dhash = image_dhash(data)
                 reading = read_receipt_image(data, "image/jpeg", brand_hint=hint, tokens=tokens)
             except AiUnavailable:
-                # No API key or spend cap hit: nothing can be read this run; leave everything unread.
+                # No API key or spend cap hit: roll back the pre-decode
+                # checkpoint so this file stays unread until AI recovers.
+                if prior is None:
+                    ReceiptReading.objects.filter(
+                        custom_recap_file=recap_file,
+                        status=ReceiptReading.STATUS_FAILED,
+                        attempts=1,
+                    ).delete()
+                else:
+                    ReceiptReading.objects.filter(
+                        custom_recap_file=recap_file
+                    ).update(attempts=prior.attempts)
                 counts["skipped"] += 1
                 return {**counts, **report_extra, "ai_unavailable": True,
                         "recap_ids": sorted(touched)}
+            except (
+                BlobTooLargeError,
+                ImageOversizedError,
+                UnidentifiedImageError,
+                PilImage.DecompressionBombError,
+            ) as exc:
+                logger.warning(
+                    "receipt photo unreadable/oversized for file %s: %s",
+                    recap_file.id,
+                    exc,
+                )
+                ReceiptReading.objects.update_or_create(
+                    custom_recap_file=recap_file,
+                    defaults={
+                        "status": ReceiptReading.STATUS_UNREADABLE,
+                        "attempts": attempts,
+                        "error": str(exc)[:200],
+                    },
+                )
+                counts["unreadable"] += 1
+                continue
             except Exception as exc:  # noqa: BLE001
                 logger.warning("receipt read failed for file %s: %s", recap_file.id, exc)
                 counts["errors"] += 1
                 _save_failure(recap_file, attempts, "Reading failed", called=True)
                 continue
+            finally:
+                gc.collect()
             status = reading.get("status") or "unreadable"
             defaults = {
                 "status": status,

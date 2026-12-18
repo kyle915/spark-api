@@ -1,4 +1,5 @@
 import strawberry
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from gqlauth.core.utils import get_token
 from asgiref.sync import sync_to_async
@@ -126,7 +127,29 @@ class BaseSocialAuthMutations:
             elif access:
                 import httpx
 
-                async with httpx.AsyncClient() as client:
+                allowed_audiences = set(getattr(settings, "GOOGLE_OAUTH_AUDIENCES", []) or [])
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    tokeninfo_resp = await client.get(
+                        "https://oauth2.googleapis.com/tokeninfo",
+                        params={"access_token": access},
+                    )
+                    if tokeninfo_resp.status_code != 200:
+                        return SocialAuthResponse(
+                            success=False,
+                            message="Invalid Google access token",
+                            client_mutation_id=client_mutation_id,
+                        )
+                    token_info = tokeninfo_resp.json()
+                    token_aud = (
+                        (token_info.get("aud") or token_info.get("azp") or "").strip()
+                    )
+                    if not allowed_audiences or token_aud not in allowed_audiences:
+                        return SocialAuthResponse(
+                            success=False,
+                            message="Invalid Google access token",
+                            client_mutation_id=client_mutation_id,
+                        )
+
                     response = await client.get(
                         "https://www.googleapis.com/oauth2/v2/userinfo",
                         headers={"Authorization": f"Bearer {access}"},
@@ -166,13 +189,13 @@ class BaseSocialAuthMutations:
                     client_mutation_id=client_mutation_id,
                 )
 
-            user_exists = await sync_to_async(
-                User.objects.filter(email__iexact=email).exists
+            existing_user = await sync_to_async(
+                User.objects.filter(email__iexact=email).order_by("pk").first
             )()
-            if not user_exists:
+            if existing_user is None or not existing_user.is_active:
                 return SocialAuthResponse(
                     success=False,
-                    message="Email not registered in the platform",
+                    message="Unable to sign in with this account. Ask your Ignite contact for an invite.",
                     client_mutation_id=client_mutation_id,
                 )
 
@@ -252,12 +275,13 @@ class BaseSocialAuthMutations:
                     message="Unable to get a verified email from Apple token",
                     client_mutation_id=client_mutation_id,
                 )
-            if not await sync_to_async(
-                User.objects.filter(email__iexact=email).exists
-            )():
+            existing_user = await sync_to_async(
+                User.objects.filter(email__iexact=email).order_by("pk").first
+            )()
+            if existing_user is None or not existing_user.is_active:
                 return SocialAuthResponse(
                     success=False,
-                    message="Email not registered in the platform",
+                    message="Unable to sign in with this account. Ask your Ignite contact for an invite.",
                     client_mutation_id=client_mutation_id,
                 )
             first_name = identity.first_name or ""

@@ -44,6 +44,8 @@ concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
 
+permissions: {}
+
 jobs:
   tag-recap-photos:
     runs-on: ubuntu-latest

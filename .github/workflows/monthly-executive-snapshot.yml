@@ -37,6 +37,8 @@ on:
           - "false"
           - "true"
 
+permissions: {}
+
 jobs:
   fire-monthly-executive-snapshots:
     runs-on: ubuntu-latest

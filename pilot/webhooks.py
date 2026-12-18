@@ -141,14 +141,10 @@ def _is_disallowed_ip(ip_str: str) -> bool:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return True
-    return bool(
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-    )
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        return not (mapped.is_global and not mapped.is_multicast)
+    return not (ip.is_global and not ip.is_multicast)
 
 
 def validate_webhook_url(raw_url: str, *, resolve_dns: bool = False) -> str:

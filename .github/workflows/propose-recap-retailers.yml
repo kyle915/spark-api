@@ -24,6 +24,8 @@ on:
         description: "Most events to look at in one run"
         required: false
         default: "25"
+permissions: {}
+
 jobs:
   fire-propose-recap-retailers:
     runs-on: ubuntu-latest

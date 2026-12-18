@@ -26,6 +26,8 @@ on:
           - "false"
           - "true"
 
+permissions: {}
+
 jobs:
   fire-document-expiry-reminders:
     runs-on: ubuntu-latest

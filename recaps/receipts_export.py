@@ -29,6 +29,8 @@ from datetime import date
 
 from django.db.models import Q
 
+from utils.csv_safety import safe_csv_row
+
 # Category + field-label matchers. Receipt categories in the wild:
 # "Receipts", "Receipt", "Upload Receipt" (see backfill_girlbeer_receipts),
 # and "Product Spend" — Torch THC's bucket, which holds itemized store
@@ -308,25 +310,27 @@ def build_expense_rows_csv(rows: list[dict]) -> str:
     )
     for r in rows:
         w.writerow(
-            [
-                r["event_date"],
-                r["ba_name"],
-                r["ba_email"],
-                r["event_name"],
-                r["address"],
-                f"{r['amount']:.2f}" if r["amount"] is not None else "",
-                (
-                    f"{r['amount_recorded']:.2f}"
-                    if r.get("amount_adjusted")
-                    and r.get("amount_recorded") is not None
-                    else ""
-                ),
-                "yes" if r.get("amount_adjusted") else "",
-                "yes" if r["corpo_card"] else "",
-                len(r["files"]),
-                " ".join(f["url"] for f in r["files"]),
-                r["recap_uuid"],
-            ]
+            safe_csv_row(
+                [
+                    r["event_date"],
+                    r["ba_name"],
+                    r["ba_email"],
+                    r["event_name"],
+                    r["address"],
+                    f"{r['amount']:.2f}" if r["amount"] is not None else "",
+                    (
+                        f"{r['amount_recorded']:.2f}"
+                        if r.get("amount_adjusted")
+                        and r.get("amount_recorded") is not None
+                        else ""
+                    ),
+                    "yes" if r.get("amount_adjusted") else "",
+                    "yes" if r["corpo_card"] else "",
+                    len(r["files"]),
+                    " ".join(f["url"] for f in r["files"]),
+                    r["recap_uuid"],
+                ]
+            )
         )
     total = sum(r["amount"] for r in rows if r["amount"] is not None)
     w.writerow([])
@@ -588,4 +592,6 @@ def build_receipts_bundle_pdf(
       .was { color: #8a6d1a; font-size: 10px; font-weight: 500; letter-spacing: 0.02em; }
     """
     )
-    return _write_pdf_bytes(HTML(string=html_doc), [css])
+    from utils.pdf_security import build_weasyprint_html
+
+    return _write_pdf_bytes(build_weasyprint_html(HTML, html_doc), [css])

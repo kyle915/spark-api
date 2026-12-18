@@ -47,6 +47,8 @@ on:
         default: "4"
         type: string
 
+permissions: {}
+
 jobs:
   draft:
     runs-on: ubuntu-latest

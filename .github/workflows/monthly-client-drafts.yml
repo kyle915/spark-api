@@ -39,6 +39,8 @@ on:
         default: ""
         type: string
 
+permissions: {}
+
 jobs:
   draft:
     runs-on: ubuntu-latest

@@ -26,6 +26,8 @@ on:
         default: true
         type: boolean
 
+permissions: {}
+
 jobs:
   fire-verify-user:
     runs-on: ubuntu-latest

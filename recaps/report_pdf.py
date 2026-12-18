@@ -385,7 +385,9 @@ def generate_campaign_report_pdf(request_id: int) -> bytes:
         ) from exc
 
     try:
+        from utils.pdf_security import build_weasyprint_html
+
         css = CSS(string=_PDF_BASE_CSS + _REPORT_CSS)
-        return _write_pdf_bytes(HTML(string=document_html), [css])
+        return _write_pdf_bytes(build_weasyprint_html(HTML, document_html), [css])
     except Exception as exc:
         raise CampaignReportPdfError("Failed to render campaign report PDF.") from exc

@@ -24,9 +24,10 @@ name: Daily admin digest
 # is most loaded and on-hour crons routinely run 15-20 minutes late.
 
 on:
-  schedule:
-    # Daily at 15:30 UTC (08:30 PT / 07:30 PST)
-    - cron: "30 15 * * *"
+  # Schedule paused on main (0594cef7) — triggered via manual dispatch / Cloud Scheduler.
+  # schedule:
+  #   # Daily at 15:30 UTC (08:30 PT / 07:30 PST)
+  #   - cron: "30 15 * * *"
   # Manual trigger for ad-hoc fires (debug, re-send a missed day, etc.)
   workflow_dispatch:
     inputs:
@@ -46,6 +47,8 @@ on:
         options:
           - "false"
           - "true"
+
+permissions: {}
 
 jobs:
   fire-digest:

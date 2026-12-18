@@ -37,6 +37,8 @@ on:
           - "false"
           - "true"
 
+permissions: {}
+
 jobs:
   fire-saved-view-digests:
     runs-on: ubuntu-latest
@@ -56,20 +58,21 @@ jobs:
             exit 1
           fi
 
-          QS="dry_run=$DRY_RUN"
+          CURL_ARGS=(--data-urlencode "dry_run=$DRY_RUN")
           if [ "$FORCE" = "true" ]; then
-            QS="$QS&force=true"
+            CURL_ARGS+=(--data-urlencode "force=true")
           fi
           if [ -n "$TENANT" ]; then
-            QS="$QS&tenant=$TENANT"
+            CURL_ARGS+=(--data-urlencode "tenant=$TENANT")
           fi
           if [ -n "$VIEW_UUID" ]; then
-            QS="$QS&view_uuid=$VIEW_UUID"
+            CURL_ARGS+=(--data-urlencode "view_uuid=$VIEW_UUID")
           fi
 
           STATUS=$(curl -sS -o /tmp/cron-response.json -w '%{http_code}' \
-            -X POST "$CRON_URL?$QS" \
-            -H "X-Cron-Secret: $CRON_SECRET")
+            -X POST "$CRON_URL" \
+            -H "X-Cron-Secret: $CRON_SECRET" \
+            "${CURL_ARGS[@]}")
           echo "HTTP $STATUS"
           cat /tmp/cron-response.json
           if [ "$STATUS" != "200" ]; then

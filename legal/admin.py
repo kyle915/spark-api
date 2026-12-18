@@ -3,6 +3,8 @@ import csv
 from django.contrib import admin
 from django.http import HttpResponse
 
+from utils.csv_safety import safe_csv_row
+
 from .models import LegalAcceptance
 
 
@@ -16,8 +18,18 @@ def export_csv(modeladmin, request, queryset):
     )
     for row in queryset.order_by("email", "document", "-accepted_at"):
         writer.writerow(
-            [row.email, row.role, row.document, row.version, row.accepted_at.isoformat(),
-             row.ip_address, row.user_agent, row.method]
+            safe_csv_row(
+                [
+                    row.email,
+                    row.role,
+                    row.document,
+                    row.version,
+                    row.accepted_at.isoformat(),
+                    row.ip_address,
+                    row.user_agent,
+                    row.method,
+                ]
+            )
         )
     return response
 

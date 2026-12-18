@@ -28,6 +28,7 @@ from events.models import (
     SchedulingStatus,
 )
 from events.retailer_aliases import chain_key as make_chain_key
+from utils.csv_safety import safe_csv_row
 from pilot.costs import compute_visit_cost_summary, quantize_money
 from pilot.entitlements import (
     require_new_visit_capacity,
@@ -1364,7 +1365,7 @@ def export_weekly_buyer_report_csv(report: dict[str, Any]) -> str:
     writer = csv.writer(buf)
     writer.writerow([col[0] for col in _REPORT_COLUMNS])
     for row in _format_export_rows(report):
-        writer.writerow([row.get(col[1]) or "" for col in _REPORT_COLUMNS])
+        writer.writerow(safe_csv_row([row.get(col[1]) or "" for col in _REPORT_COLUMNS]))
     return buf.getvalue()
 
 

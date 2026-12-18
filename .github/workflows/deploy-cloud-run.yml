@@ -40,6 +40,9 @@ env:
   # SA can self-sign step at the end of this workflow).
   CLOUD_RUN_RUNTIME_SA: spark-api-new-sa@spark-479222.iam.gserviceaccount.com
 
+permissions:
+  contents: read
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
@@ -210,6 +213,7 @@ jobs:
               "CLOUD_TASKS_LOCATION": os.environ["GCP_REGION"],
               "CLOUD_TASKS_HANDLER_BASE_URL": "https://spark-api-new-490085168610.us-central1.run.app",
               "PUBLIC_API_BASE_URL": "https://api.igniteproductions.co",
+              "PRIVATE_MEDIA_ENABLED": "true",
               "DB_CONN_MAX_AGE": "0",
               "DB_POOL_ENABLED": "false",
               "OPENAI_MODEL": "gpt-6.1-terra",
@@ -233,6 +237,63 @@ jobs:
           PY
           )
           echo "update_env_vars=$UPDATE_ENV_VARS" >> "$GITHUB_OUTPUT"
+
+      # Ensure GCS media bucket CORS allows browser fetch() after 302 redirects
+      # from /api/public/media/o/<token>/<name> (browsers send Origin: null on
+      # cross-origin redirect hops, e.g. ZIP photo downloads). Preserves all
+      # existing PUT/POST upload CORS rules verbatim.
+      - name: Ensure GCS media bucket CORS permits redirected GET/HEAD fetches
+        continue-on-error: true
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          project = os.environ["GCP_PROJECT_ID"]
+          svc = json.loads(subprocess.check_output([
+              "gcloud", "run", "services", "describe", os.environ["CLOUD_RUN_SERVICE"],
+              f"--region={os.environ['GCP_REGION']}",
+              f"--project={project}",
+              "--format=json",
+          ], text=True))
+          containers = (((svc.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers") or []
+          env_list = containers[0].get("env") or [] if containers else []
+          bucket = next((e.get("value") for e in env_list if e.get("name") == "GS_BUCKET_NAME" and e.get("value")), "")
+          if not bucket:
+              print("GS_BUCKET_NAME not set on Cloud Run service; skipping CORS check.")
+              raise SystemExit(0)
+
+          desc = json.loads(subprocess.check_output([
+              "gcloud", "storage", "buckets", "describe", f"gs://{bucket}",
+              f"--project={project}", "--format=json",
+          ], text=True))
+          cors = list(desc.get("cors_config") or desc.get("cors") or [])
+          has_wildcard_get = any(
+              "*" in (rule.get("origin") or [])
+              and "GET" in [str(m).upper() for m in (rule.get("method") or [])]
+              and "HEAD" in [str(m).upper() for m in (rule.get("method") or [])]
+              for rule in cors
+          )
+          if has_wildcard_get:
+              print(f"gs://{bucket} already allows GET/HEAD CORS for redirected fetches.")
+              raise SystemExit(0)
+
+          cors.append({
+              "origin": ["*"],
+              "method": ["GET", "HEAD"],
+              "responseHeader": ["Content-Type", "Content-Length", "Content-Range"],
+              "maxAgeSeconds": 3600,
+          })
+          cors_path = "/tmp/merged-media-cors.json"
+          with open(cors_path, "w", encoding="utf-8") as fh:
+              json.dump(cors, fh, indent=2)
+          subprocess.check_call([
+              "gcloud", "storage", "buckets", "update", f"gs://{bucket}",
+              f"--cors-file={cors_path}",
+              f"--project={project}",
+              "--quiet",
+          ])
+          print(f"Updated gs://{bucket} CORS to permit redirected GET/HEAD fetches (rules={len(cors)}).")
+          PY
 
       # `gcloud run deploy --source .` zips the source, ships to Cloud
       # Build, builds the Dockerfile, and updates the service while
