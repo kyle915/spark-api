@@ -23,7 +23,6 @@ from events.models import (
     FieldMarketingEvent,
     Product,
     Request,
-    RequestStatus,
     RequestType,
 )
 from events.torch_portal import is_torch_tenant as is_torch_portal_tenant
@@ -39,6 +38,7 @@ from recaps.models import (
     RecapSection,
     ShelfReading,
 )
+from tenants.launch import create_tenant_with_defaults
 from tenants.models import (
     Role,
     Tenant,
@@ -154,26 +154,27 @@ def test_setup_rab_workspace_dry_run_apply_idempotent_and_purge():
         is_staff=True,
         is_superuser=True,
     )
-    tenant = Tenant.objects.create(
+    tenant = create_tenant_with_defaults(
         name="Real American Beer",
         slug="real-american-beer",
-        request_url_name="real-american-beer",
-        checkin_code="RAB-MTC9BD",
-        insights_trend_series=Tenant.TREND_SERIES_ACTIVITY,
-        activation_mix_includes_walkups=False,
-        created_by=admin,
-        updated_by=admin,
+        creator=admin,
     )
-    RequestStatus.objects.get_or_create(
-        slug="approved", tenant=tenant, defaults={"name": "Approved", "created_by": admin}
+    retail_et = EventType.objects.get(tenant=tenant, name="Retail Sampling")
+    tenant.checkin_code = "RAB-MTC9BD"
+    tenant.insights_trend_series = Tenant.TREND_SERIES_ACTIVITY
+    tenant.activation_mix_includes_walkups = False
+    tenant.checkin_event_type = retail_et
+    tenant.save(
+        update_fields=[
+            "checkin_code",
+            "insights_trend_series",
+            "activation_mix_includes_walkups",
+            "checkin_event_type",
+        ]
     )
     FileType.objects.get_or_create(name="image/jpeg", defaults={"created_by": admin})
     for ft_name in ("forminputnumber", "formtextarea", "select", "multiselect", "text"):
         CustomRecapFieldType.objects.get_or_create(name=ft_name, defaults={"created_by": admin})
-
-    retail_et = EventType.objects.create(name="Retail Sampling", tenant=tenant, created_by=admin)
-    tenant.checkin_event_type = retail_et
-    tenant.save(update_fields=["checkin_event_type"])
 
     # Create pre-existing retail template + 16 baseline fields + TEST RECAP like production
     tpl = CustomRecapTemplate.objects.create(
