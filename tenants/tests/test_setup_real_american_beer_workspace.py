@@ -161,6 +161,8 @@ def test_setup_rab_workspace_dry_run_apply_idempotent_and_purge():
         checkin_code="RAB-MTC9BD",
         insights_trend_series=Tenant.TREND_SERIES_ACTIVITY,
         activation_mix_includes_walkups=False,
+        created_by=admin,
+        updated_by=admin,
     )
     RequestStatus.objects.get_or_create(
         slug="approved", tenant=tenant, defaults={"name": "Approved", "created_by": admin}
