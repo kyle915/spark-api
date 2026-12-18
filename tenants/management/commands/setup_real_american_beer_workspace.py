@@ -1550,6 +1550,7 @@ class Command(BaseCommand):
         tenant: Tenant,
         retail_tpl: CustomRecapTemplate,
         products: dict[str, Product],
+        creator,
         seeder,
     ) -> CustomRecap | None:
         """Turn the existing TEST RECAP into a clean, approved, photo-backed Columbus activation."""
@@ -1583,7 +1584,7 @@ class Command(BaseCommand):
         candidate.custom_recap_template = retail_tpl
         candidate.total_engagements = candidate.total_engagements or 118
         if not candidate.approved:
-            _stamp_recap_approval(candidate, approved=True, actor=seeder)
+            _stamp_recap_approval(candidate, approved=True, actor=creator)
         if not candidate.submitted_at:
             candidate.submitted_at = timezone.now() - timedelta(days=1)
         if not candidate.approved_at:
@@ -1636,12 +1637,12 @@ class Command(BaseCommand):
                     custom_recap=candidate,
                     custom_field=field,
                     value=fallback_val,
-                    created_by=seeder,
-                    updated_by=seeder,
+                    created_by=creator,
+                    updated_by=creator,
                 )
             elif not (cfv.value or "").strip():
                 cfv.value = fallback_val
-                cfv.updated_by = seeder
+                cfv.updated_by = creator
                 cfv.save(update_fields=["value", "updated_by", "updated_at"])
 
         if not CustomRecapProductSample.objects.filter(custom_recap=candidate).exists():
@@ -1652,11 +1653,11 @@ class Command(BaseCommand):
                         custom_recap=candidate,
                         product=product,
                         quantity=qty,
-                        created_by=seeder,
+                        created_by=creator,
                     )
 
         if not CustomRecapFile.objects.filter(custom_recap=candidate).exists() and event is not None:
-            ftype = self._ensure_image_file_type(seeder)
+            ftype = self._ensure_image_file_type(creator)
             cats = {
                 _norm(c.name): c for c in FileRecapCategory.objects.filter(tenant=tenant)
             }
@@ -1708,11 +1709,12 @@ class Command(BaseCommand):
         approved_status: RequestStatus,
         products: dict[str, Product],
         activation_plan: ActivationPlan,
+        creator,
         seeder,
         today: date,
     ) -> list[CustomRecap]:
         options = catalog_product_options(tenant)
-        self._ensure_image_file_type(seeder)
+        self._ensure_image_file_type(creator)
         recaps: list[CustomRecap] = []
 
         for spec in RETAIL_SCENARIOS:
@@ -2672,7 +2674,7 @@ class Command(BaseCommand):
 
     # ── Phase 3: Purge Demo (strictly preview rows only) ──────────────────
 
-    def _purge_demo(self, tenant: Tenant, apply: bool) -> dict:
+    def _purge_demo(self, tenant: Tenant, creator, apply: bool) -> dict:
         demo_users = User.objects.filter(email__iendswith=f"@{DEMO_DOMAIN}")
         ambassadors = Ambassador.objects.filter(user__in=demo_users)
         recaps = CustomRecap.objects.filter(tenant=tenant, ambassador__in=ambassadors)
@@ -2746,6 +2748,21 @@ class Command(BaseCommand):
             narrations.delete()
             insights.delete()
             ambassadors.delete()
+            for model in (
+                CustomFieldValue,
+                CustomRecapProductSample,
+                CustomRecapSalePerformance,
+                CustomRecap,
+                FileType,
+                RequestStatus,
+                CustomRecapFieldType,
+            ):
+                concrete = {f.name for f in model._meta.concrete_fields}
+                for attr in ("created_by", "updated_by", "approved_by"):
+                    if attr in concrete:
+                        model.objects.filter(**{f"{attr}__in": demo_users}).update(
+                            **{attr: creator}
+                        )
             demo_users.exclude(email__iexact=SEEDER_EMAIL).delete()
             demo_users.delete()
 
@@ -2781,7 +2798,7 @@ class Command(BaseCommand):
         self.stdout.write("=" * 68)
 
         if purge_demo:
-            self._purge_demo(tenant, apply=apply)
+            self._purge_demo(tenant, creator=creator, apply=apply)
             return
 
         with suppress_outbound() as blocked:
@@ -2872,10 +2889,11 @@ class Command(BaseCommand):
             return
 
         seeder = self._ensure_seeder()
-        approved_status = self._ensure_approved_status(tenant, seeder)
+        approved_status = self._ensure_approved_status(tenant, creator)
+        self._ensure_image_file_type(creator)
         today = timezone.localdate()
 
-        self._hydrate_existing_dummy_recap(tenant, retail_tpl, products, seeder)
+        self._hydrate_existing_dummy_recap(tenant, retail_tpl, products, creator, seeder)
         act_plan = self._seed_upcoming_and_planning(
             tenant, event_types, request_types, approved_status, products, seeder, today
         )
@@ -2887,6 +2905,7 @@ class Command(BaseCommand):
             approved_status,
             products,
             act_plan,
+            creator,
             seeder,
             today,
         )
