@@ -42,6 +42,8 @@ from utils.utils import ROLE_ID, build_mutation_response
 logger = logging.getLogger(__name__)
 
 TORCH_SLUGS = frozenset({"torch", "torch-thc", "keee-torch-thc"})
+REAL_AMERICAN_BEER_SLUGS = frozenset({"real-american-beer"})
+FIELD_MARKETING_SLUGS = TORCH_SLUGS | REAL_AMERICAN_BEER_SLUGS
 # Staffed plan rows book as Event Activation — not the old catch-all
 # "Field Marketing" type, and never auto-approve / retail-sheet.
 EVENT_ACTIVATION_TYPE_NAME = "Event Activation"
@@ -65,6 +67,48 @@ MARKET_TIMEZONES: dict[str, str] = {
     "orlando": "America/New_York",
     "houston": "America/Chicago",
     "austin-dallas": "America/Chicago",
+}
+
+RAB_MARKETS: tuple[tuple[str, str, str, str, str], ...] = (
+    ("midwest", "Midwest", "Midwest Field Team", "", ""),
+    ("southeast", "Southeast", "Southeast Field Team", "", ""),
+    ("texas", "Texas", "Texas Field Team", "", ""),
+    ("southwest", "Southwest", "Southwest Field Team", "", ""),
+)
+
+RAB_MARKET_TIMEZONES: dict[str, str] = {
+    "midwest": "America/New_York",
+    "southeast": "America/New_York",
+    "texas": "America/Chicago",
+    "southwest": "America/Phoenix",
+}
+
+RAB_STATE_TO_MARKET: dict[str, str] = {
+    "OH": "midwest",
+    "MI": "midwest",
+    "IL": "midwest",
+    "IN": "midwest",
+    "WI": "midwest",
+    "MN": "midwest",
+    "MO": "midwest",
+    "PA": "midwest",
+    "KY": "midwest",
+    "IA": "midwest",
+    "FL": "southeast",
+    "GA": "southeast",
+    "TN": "southeast",
+    "NC": "southeast",
+    "SC": "southeast",
+    "AL": "southeast",
+    "VA": "southeast",
+    "TX": "texas",
+    "OK": "texas",
+    "LA": "texas",
+    "AZ": "southwest",
+    "NV": "southwest",
+    "CO": "southwest",
+    "NM": "southwest",
+    "CA": "southwest",
 }
 
 # The restore an Undo toast fires. Older deletes need an Ignite admin.
@@ -179,25 +223,68 @@ class _Market:
     phone: str
 
 
-def _markets() -> dict[str, _Market]:
-    return {
-        key: _Market(key, label, manager, email, phone)
-        for key, label, manager, email, phone in MARKETS
-    }
-
-
-def is_torch_tenant(tenant) -> bool:
+def _tenant_slugs(tenant) -> tuple[str, str]:
     slug = (getattr(tenant, "slug", None) or "").strip().lower()
     url = (getattr(tenant, "request_url_name", None) or "").strip().lower()
+    return slug, url
+
+
+def is_strict_torch_tenant(tenant) -> bool:
+    slug, url = _tenant_slugs(tenant)
     return slug in TORCH_SLUGS or url in TORCH_SLUGS
 
 
-def _market_zone(market: str) -> ZoneInfo:
-    return ZoneInfo(MARKET_TIMEZONES.get(market, "America/New_York"))
+def is_real_american_beer_tenant(tenant) -> bool:
+    slug, url = _tenant_slugs(tenant)
+    return slug in REAL_AMERICAN_BEER_SLUGS or url in REAL_AMERICAN_BEER_SLUGS
 
 
-def _market_today(market: str, now: datetime | None = None) -> date:
-    return (now or timezone.now()).astimezone(_market_zone(market)).date()
+def is_torch_tenant(tenant) -> bool:
+    """Whether this brand has the Field Marketing Plans & Scorecard program."""
+    slug, url = _tenant_slugs(tenant)
+    return slug in FIELD_MARKETING_SLUGS or url in FIELD_MARKETING_SLUGS
+
+
+is_field_marketing_tenant = is_torch_tenant
+
+
+def _market_tuples(tenant=None) -> tuple[tuple[str, str, str, str, str], ...]:
+    if tenant is not None and is_real_american_beer_tenant(tenant):
+        return RAB_MARKETS
+    return MARKETS
+
+
+def _markets(tenant=None) -> dict[str, _Market]:
+    return {
+        key: _Market(key, label, manager, email, phone)
+        for key, label, manager, email, phone in _market_tuples(tenant)
+    }
+
+
+def market_for_tenant_event(tenant, event) -> str | None:
+    """Resolve a recap/event's field-marketing market key for ``tenant``."""
+    if tenant is not None and is_real_american_beer_tenant(tenant):
+        from events.torch_retail_routing import state_code_from_event
+
+        state = state_code_from_event(event)
+        return RAB_STATE_TO_MARKET.get(state or "")
+    from events.torch_markets import torch_market_for_event
+
+    return torch_market_for_event(event)
+
+
+def _market_zone(market: str, tenant=None) -> ZoneInfo:
+    if tenant is not None and is_real_american_beer_tenant(tenant):
+        return ZoneInfo(RAB_MARKET_TIMEZONES.get(market, "America/New_York"))
+    return ZoneInfo(
+        MARKET_TIMEZONES.get(
+            market, RAB_MARKET_TIMEZONES.get(market, "America/New_York")
+        )
+    )
+
+
+def _market_today(market: str, now: datetime | None = None, tenant=None) -> date:
+    return (now or timezone.now()).astimezone(_market_zone(market, tenant)).date()
 
 
 def _parse_clock(raw, label: str) -> time | None:
@@ -261,12 +348,13 @@ def _quarter_window(quarter: str) -> tuple[date, date, str]:
 
 def sku_catalog(tenant) -> list[str]:
     """Field-marketing SKUs that exist on this brand's Product catalog."""
-    present = set(
-        models.Product.objects.filter(
-            tenant=tenant, is_archived=False, name__in=FIELD_MARKETING_SKU_NAMES
-        ).values_list("name", flat=True)
-    )
-    return [name for name in FIELD_MARKETING_SKU_NAMES if name in present]
+    qs = models.Product.objects.filter(tenant=tenant, is_archived=False)
+    if is_strict_torch_tenant(tenant):
+        present = set(
+            qs.filter(name__in=FIELD_MARKETING_SKU_NAMES).values_list("name", flat=True)
+        )
+        return [name for name in FIELD_MARKETING_SKU_NAMES if name in present]
+    return list(qs.order_by("name", "id").values_list("name", flat=True))
 
 
 def _takes_cans(activity: str) -> bool:
@@ -363,7 +451,9 @@ def _require_torch_user(user, tenant_id=None):
         raise FieldMarketingError("Field marketing is for the brand team.")
     tenant = _active_tenant_for_user(user, tenant_id=tenant_id)
     if tenant is None or not is_torch_tenant(tenant):
-        raise FieldMarketingError("Switch to Torch THC. Field marketing is that program.")
+        raise FieldMarketingError(
+            "Switch to Torch THC or an enabled field marketing program."
+        )
     return tenant
 
 
@@ -398,20 +488,31 @@ def _locked_request_ids(request_ids, now: datetime) -> set[int]:
     return locked
 
 
-def _request_started(request: models.Request, event: models.FieldMarketingEvent, now: datetime) -> bool:
+def _request_started(
+    request: models.Request,
+    event: models.FieldMarketingEvent,
+    now: datetime,
+    tenant=None,
+) -> bool:
     if request.start_time:
         return request.start_time <= now
-    today = _market_today(event.market, now)
+    resolved_tenant = tenant if tenant is not None else getattr(event, "tenant", None)
+    today = _market_today(event.market, now, tenant=resolved_tenant)
     if request.date:
-        return request.date.astimezone(_market_zone(event.market)).date() < today
+        return request.date.astimezone(_market_zone(event.market, resolved_tenant)).date() < today
     return event.starts_on < today
 
 
-def _delete_effect(event: models.FieldMarketingEvent, locked: set[int], now: datetime) -> str:
+def _delete_effect(
+    event: models.FieldMarketingEvent,
+    locked: set[int],
+    now: datetime,
+    tenant=None,
+) -> str:
     request = _live_request(event)
     if request is None:
         return DELETE_REMOVE
-    if request.id in locked or _request_started(request, event, now):
+    if request.id in locked or _request_started(request, event, now, tenant=tenant):
         return DELETE_KEEP_REQUEST
     return DELETE_CANCEL_REQUEST
 
@@ -427,8 +528,10 @@ def _serialize(
     locked: set[int] | None = None,
     now: datetime | None = None,
     results: tuple[int, int] = (0, 0),
+    tenant=None,
 ):
-    market = _markets().get(event.market)
+    resolved_tenant = tenant if tenant is not None else getattr(event, "tenant", None)
+    market = _markets(resolved_tenant).get(event.market)
     now = now or timezone.now()
     if locked is None:
         locked = _locked_request_ids([event.request_id], now)
@@ -474,7 +577,7 @@ def _serialize(
         "request_uuid": str(live_request.uuid) if live_request else None,
         "request_cancelled": bool(event.request_id and live_request is None),
         "can_book": _can_book(event),
-        "delete_effect": _delete_effect(event, locked, now),
+        "delete_effect": _delete_effect(event, locked, now, tenant=resolved_tenant),
         "deleted_at": event.deleted_at.isoformat() if event.deleted_at else None,
         "deleted_by_name": _person_name(event.deleted_by) if event.deleted_at else "",
         "delete_cancelled_request": bool(event.delete_cancelled_request),
@@ -625,7 +728,7 @@ def build_board(
     quarter_raw = (quarter or "").strip()
     all_dates = not quarter_raw and (not month_raw or month_raw.lower() == "all")
     qs = models.FieldMarketingEvent.objects.filter(tenant=tenant).select_related(
-        "request", "deleted_by"
+        "request", "deleted_by", "tenant"
     )
     if quarter_raw:
         start, end, key = _quarter_window(quarter_raw)
@@ -647,7 +750,7 @@ def build_board(
         order = ("starts_on", "id")
     market_key = (market or "").strip().lower()
     if market_key:
-        if market_key not in _markets():
+        if market_key not in _markets(tenant):
             raise FieldMarketingError("Pick a market.")
         qs = qs.filter(market=market_key)
     activity_key = (activity or "").strip()
@@ -803,12 +906,12 @@ def build_board(
         "managers": [
             {
                 "market": key_,
-                "market_label": label,
+                "market_label": market_label,
                 "name": manager,
                 "email": email,
                 "phone": phone,
             }
-            for key_, label, manager, email, phone in MARKETS
+            for key_, market_label, manager, email, phone in _market_tuples(tenant)
         ],
         "kpis": kpis,
         "events": [
@@ -820,10 +923,13 @@ def build_board(
                     counts.get(event.id, (0, 0))[0],
                     counts.get(event.id, (0, 0))[1] if include_pending else 0,
                 ),
+                tenant=tenant,
             )
             for event in events
         ],
-        "deleted_events": [_serialize(event, set(), now) for event in deleted],
+        "deleted_events": [
+            _serialize(event, set(), now, tenant=tenant) for event in deleted
+        ],
         "skus": sku_catalog(tenant),
     }
 
@@ -833,28 +939,35 @@ def _clean_skus(tenant, raw, activity: str) -> list[str]:
         raw = []
     if not isinstance(raw, (list, tuple)):
         raise FieldMarketingError("Pick SKUs from the catalog.")
+    strict_torch = is_strict_torch_tenant(tenant)
+    present = set(sku_catalog(tenant))
     names: list[str] = []
     for item in raw:
         name = str(item or "").strip()
         if not name:
             continue
-        if name not in FIELD_MARKETING_SKU_NAMES:
+        if strict_torch and name not in FIELD_MARKETING_SKU_NAMES:
             raise FieldMarketingError("Pick a Torch field marketing SKU.")
+        if not strict_torch and name not in present:
+            raise FieldMarketingError("Pick a SKU from the brand catalog.")
         if name not in names:
             names.append(name)
     if activity in _SKU_ACTIVITIES and not names:
         raise FieldMarketingError("Pick at least one SKU.")
     if activity not in _SKU_ACTIVITIES:
         return []
-    present = set(sku_catalog(tenant))
     missing = [name for name in names if name not in present]
     if missing:
-        raise FieldMarketingError("Those SKUs aren't in the Torch catalog yet.")
+        raise FieldMarketingError(
+            "Those SKUs aren't in the Torch catalog yet."
+            if strict_torch
+            else "Those SKUs aren't in the brand catalog yet."
+        )
     return names
 
 
 def _clean_plan(data: dict, tenant) -> dict:
-    markets = _markets()
+    markets = _markets(tenant)
     market = (data.get("market") or "").strip().lower()
     if market not in markets:
         raise FieldMarketingError("Pick a market.")
@@ -956,12 +1069,13 @@ def _clean_plan(data: dict, tenant) -> dict:
 
 
 def _request_notes(event: models.FieldMarketingEvent) -> str:
-    market = _markets().get(event.market)
+    market = _markets(event.tenant).get(event.market)
+    contact_parts = [p for p in (market.email, market.phone) if p] if market else []
+    contact_tail = f" · {' · '.join(contact_parts)}" if contact_parts else ""
     lines = [
         "Field marketing — separate from retail sampling.",
         f"Market: {market.label if market else event.market}",
-        f"Manager: {market.manager if market else '—'}"
-        + (f" · {market.email} · {market.phone}" if market else ""),
+        f"Manager: {market.manager if market else '—'}{contact_tail}",
         f"Activity: {ACTIVITIES.get(event.activity, event.activity)}",
         f"Days: {event.days}",
     ]
@@ -998,14 +1112,15 @@ def _request_notes(event: models.FieldMarketingEvent) -> str:
 
 
 def _resolve_event_activation_type(tenant) -> models.RequestType:
-    """Lookup-only — Torch onboard seeds Event Activation; don't invent a type."""
+    """Lookup-only — brand setup seeds Event Activation; don't invent a type."""
     existing = models.RequestType.objects.filter(
         tenant=tenant, name=EVENT_ACTIVATION_TYPE_NAME
     ).first()
     if existing:
         return existing
+    brand_name = (getattr(tenant, "name", None) or "This brand").strip()
     raise FieldMarketingError(
-        "Torch is missing an Event Activation request type. "
+        f"{brand_name} is missing an Event Activation request type. "
         "Ask Ignite to add it before booking from Plans."
     )
 
@@ -1028,7 +1143,7 @@ def _should_create_request(event: models.FieldMarketingEvent) -> bool:
 
 
 def _market_manager_name(event: models.FieldMarketingEvent) -> str:
-    market = _markets().get(event.market)
+    market = _markets(event.tenant).get(event.market)
     return market.manager if market else ""
 
 
@@ -1079,7 +1194,7 @@ def _date_range_label(event: models.FieldMarketingEvent) -> str:
 
 def _summary_rows(event: models.FieldMarketingEvent) -> list[tuple[str, str]]:
     """Label/value rows the plan-submitted emails show."""
-    market = _markets().get(event.market)
+    market = _markets(event.tenant).get(event.market)
     tactic = ACTIVITIES.get(event.activity, event.activity)
     if event.sampling_format:
         tactic += f" · {SAMPLING_LABELS.get(event.sampling_format, event.sampling_format)}"
@@ -1132,7 +1247,7 @@ def _request_times(
     event: models.FieldMarketingEvent,
 ) -> tuple[datetime, datetime | None, datetime | None]:
     """Request date / start / end in the market's own timezone."""
-    zone = _market_zone(event.market)
+    zone = _market_zone(event.market, event.tenant)
     when = datetime.combine(event.starts_on, event.start_time or time(12, 0), tzinfo=zone)
     if not event.start_time:
         return when, None, None
@@ -1246,9 +1361,10 @@ def _plan_for(tenant, event_id: str, *, deleted: bool = False) -> models.FieldMa
     except (ValueError, ValidationError):
         event = None
     if event is None:
+        brand_name = (getattr(tenant, "name", None) or "this brand").strip()
         if deleted:
-            raise FieldMarketingError("That deleted plan isn't on Torch.")
-        raise FieldMarketingError("That field marketing event isn't on Torch.")
+            raise FieldMarketingError(f"That deleted plan isn't on {brand_name}.")
+        raise FieldMarketingError(f"That field marketing event isn't on {brand_name}.")
     return event
 
 

@@ -1,0 +1,79 @@
+name: Setup Real American Beer workspace
+
+# Configures Real American Beer (`real-american-beer`) with Torch-style
+# metrics, Brand Kit defaults, 4 walk-up execution types (Retail, Event,
+# Guerilla, Seeding — preserving RAB-MTC9BD), and optional reversible
+# client-review preview data.
+#
+# Modes:
+#   setup_and_demo — workspace setup + hydrate dummy recap + seed preview data
+#   setup_only     — workspace/Brand Kit/templates/walk-up setup only
+#   purge_demo     — delete seeded preview data while keeping setup & real data
+#
+# Dry-run by default; set apply=true to write.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "setup_and_demo | setup_only | purge_demo"
+        required: true
+        default: "setup_and_demo"
+        type: choice
+        options: ["setup_and_demo", "setup_only", "purge_demo"]
+      tenant:
+        description: "Target tenant slug (default real-american-beer)"
+        required: false
+        default: "real-american-beer"
+      apply:
+        description: "Actually write changes (false = dry run)"
+        required: true
+        default: "false"
+        type: choice
+        options: ["false", "true"]
+
+permissions: {}
+
+jobs:
+  setup-real-american-beer-workspace:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fire workspace setup endpoint
+        env:
+          CRON_URL: https://spark-api-new-490085168610.us-central1.run.app/internal/cron/setup-real-american-beer-workspace
+          CRON_SECRET: ${{ secrets.INTERNAL_CRON_SECRET }}
+          MODE: ${{ github.event.inputs.mode }}
+          TENANT: ${{ github.event.inputs.tenant }}
+          APPLY: ${{ github.event.inputs.apply }}
+        run: |
+          if [ -z "$CRON_SECRET" ]; then
+            echo "::error::INTERNAL_CRON_SECRET is not set in repo secrets."
+            exit 1
+          fi
+          STATUS=$(curl -sS -o /tmp/cron-response.json -w '%{http_code}' \
+            --max-time 300 \
+            -X POST "$CRON_URL" \
+            -H "X-Cron-Secret: $CRON_SECRET" \
+            --data-urlencode "mode=$MODE" \
+            --data-urlencode "tenant=$TENANT" \
+            --data-urlencode "apply=$APPLY")
+          echo "HTTP $STATUS"
+          STATUS="$STATUS" python3 -c "
+          import json, os, sys
+          status = os.environ.get('STATUS', '')
+          try:
+              d = json.load(open('/tmp/cron-response.json'))
+          except Exception:
+              sys.stdout.write(open('/tmp/cron-response.json').read() if os.path.exists('/tmp/cron-response.json') else '(no body)\n')
+              print(f'::error::setup-real-american-beer-workspace returned HTTP {status} with a non-JSON body.')
+              sys.exit(1)
+          print(d.get('log') or '(no log)')
+          if d.get('ok') and status == '200':
+              sys.exit(0)
+          err = d.get('error') or ''
+          detail = d.get('detail') or ''
+          msg = ' '.join(p for p in (err, detail) if p).strip() or f'HTTP {status}'
+          print(f'::error::{msg}')
+          sys.exit(1)
+          "

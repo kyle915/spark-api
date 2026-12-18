@@ -7537,6 +7537,76 @@ class SeedBrandGroupDemoView(View):
 
 
 @method_decorator(csrf_exempt, name="dispatch")
+class SetupRealAmericanBeerWorkspaceView(View):
+    """GET/POST `/internal/cron/setup-real-american-beer-workspace`.
+
+    Runs `setup_real_american_beer_workspace`: Torch-style workspace metrics,
+    Brand Kit defaults, 4 walk-up execution types (never reminting RAB-MTC9BD),
+    and optional reversible client-review preview seed / purge.
+
+    Params: mode (setup_and_demo|setup_only|purge_demo, default setup_and_demo),
+    tenant (default real-american-beer), apply (default DRY RUN).
+    """
+
+    def _run(self, request: HttpRequest) -> HttpResponse:
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+
+        def _param(key: str) -> str:
+            return (request.GET.get(key) or request.POST.get(key) or "").strip()
+
+        mode = (_param("mode") or "setup_and_demo").lower()
+        if mode not in ("setup_and_demo", "setup_only", "purge_demo"):
+            return JsonResponse(
+                {
+                    "ok": False,
+                    "error": "mode must be setup_and_demo, setup_only, or purge_demo",
+                },
+                status=400,
+            )
+        tenant_slug = _param("tenant") or "real-american-beer"
+        apply_it = _param("apply").lower() in ("1", "true", "yes", "on")
+
+        out = io.StringIO()
+        try:
+            call_command(
+                "setup_real_american_beer_workspace",
+                tenant=tenant_slug,
+                apply=apply_it,
+                skip_demo=mode == "setup_only",
+                purge_demo=mode == "purge_demo",
+                stdout=out,
+            )
+        except Exception as exc:  # noqa: BLE001 — surface to caller
+            logger.exception("setup-real-american-beer-workspace cron failed")
+            return JsonResponse(
+                {
+                    "ok": False,
+                    "error": "command-failed",
+                    "detail": str(exc),
+                    "log": out.getvalue(),
+                },
+                status=500,
+            )
+        return JsonResponse(
+            {
+                "ok": True,
+                "mode": mode,
+                "tenant": tenant_slug,
+                "apply": apply_it,
+                "log": out.getvalue(),
+            }
+        )
+
+    def get(self, request: HttpRequest) -> HttpResponse:
+        return self._run(request)
+
+    def post(self, request: HttpRequest) -> HttpResponse:
+        return self._run(request)
+
+
+@method_decorator(csrf_exempt, name="dispatch")
 class SetupDudeWipesCheckinView(View):
     """GET/POST `/internal/cron/setup-dude-wipes-checkin`.
 
@@ -13159,6 +13229,7 @@ def _registered_views() -> dict[str, Any]:
         "setup-bastion-buntin-checkin": SetupBastionBuntinCheckinView,
         "setup-brand-group": SetupBrandGroupView,
         "seed-brand-group-demo": SeedBrandGroupDemoView,
+        "setup-real-american-beer-workspace": SetupRealAmericanBeerWorkspaceView,
         "setup-fresh-vintage-checkin": SetupFreshVintageCheckinView,
         "backfill-torch-public-form-sheet": BackfillTorchPublicFormSheetView,
         "inspect-tenants": InspectTenantsView,

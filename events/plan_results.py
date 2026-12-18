@@ -42,9 +42,10 @@ from events.field_marketing import (
     _accepts_pours,
     _markets,
     _serialize,
+    is_strict_torch_tenant,
     is_torch_tenant,
+    market_for_tenant_event,
 )
-from events.torch_markets import torch_market_for_event
 from events.torch_retail_routing import (
     EXECUTION_EVENT,
     EXECUTION_GUERILLA,
@@ -163,15 +164,17 @@ def tenant_has_plans(tenant) -> bool:
 def _recap_market(recap) -> tuple[str | None, str | None]:
     """(market key, state code) the recap ran in: its own address, then the RMM."""
     event = getattr(recap, "event", None)
+    tenant = getattr(recap, "tenant", None) or getattr(event, "tenant", None)
     state = state_code_from_event(event)
-    key = torch_market_for_event(event)
+    key = market_for_tenant_event(tenant, event)
     if key:
         return key, state or MARKET_STATES.get(key)
-    rmm = getattr(event, "rmm_asigned", None)
-    rmm_email = (getattr(rmm, "email", None) or "").strip().lower()
-    for key, _label, _manager, email, _phone in MARKETS:
-        if rmm_email and rmm_email == email.lower():
-            return key, MARKET_STATES.get(key)
+    if tenant is None or is_strict_torch_tenant(tenant):
+        rmm = getattr(event, "rmm_asigned", None)
+        rmm_email = (getattr(rmm, "email", None) or "").strip().lower()
+        for key, _label, _manager, email, _phone in MARKETS:
+            if rmm_email and rmm_email == email.lower():
+                return key, MARKET_STATES.get(key)
     return None, state
 
 
@@ -194,14 +197,15 @@ class Suggestion:
 
 def suggest_plans(recap, kind: str, query: str | None = None) -> list[Suggestion]:
     tenant_id = _recap_tenant_id(recap)
+    tenant = getattr(recap, "tenant", None) or getattr(getattr(recap, "event", None), "tenant", None)
     execution = torch_recap_execution_type(recap)
     tactics = TACTICS_FOR_EXECUTION.get(execution, frozenset())
     day = recap_day(recap)
     request_id = getattr(getattr(recap, "event", None), "request_id", None)
     market_key, state = _recap_market(recap)
-    markets = _markets()
+    markets = _markets(tenant)
 
-    qs = _FM.objects.filter(tenant_id=tenant_id, deleted_at__isnull=True)
+    qs = _FM.objects.filter(tenant_id=tenant_id, deleted_at__isnull=True).select_related("tenant")
     text = (query or "").strip()
     if text:
         qs = qs.filter(
@@ -282,7 +286,7 @@ def suggest_recaps(plan) -> list[RecapSuggestion]:
     end = plan.starts_on + timedelta(days=max(1, plan.days or 1) - 1)
     lo = plan.starts_on - timedelta(days=SUGGEST_WINDOW_DAYS)
     hi = end + timedelta(days=SUGGEST_WINDOW_DAYS)
-    markets = _markets()
+    markets = _markets(getattr(plan, "tenant", None))
     out: list[RecapSuggestion] = []
     for kind in (pm.KIND_CUSTOM, pm.KIND_LEGACY):
         for recap in _recaps_near(plan, kind, lo, hi):
@@ -712,7 +716,7 @@ def _metric_type(metric: pm.RecapMetric, default_on: bool = False) -> RecapPlanM
 
 
 def _plan_summary(plan) -> PlanSummaryType:
-    row = _serialize(plan)
+    row = _serialize(plan, tenant=getattr(plan, "tenant", None))
     return PlanSummaryType(
         id=row["id"],
         name=row["name"],

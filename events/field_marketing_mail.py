@@ -65,10 +65,16 @@ TORCH_PLAN_SUBMIT_MAIL = PlanSubmitMail(
     internal_emails=TORCH_PLAN_SUBMIT_INTERNAL_EMAILS,
 )
 
+RAB_PLAN_SUBMIT_MAIL = PlanSubmitMail(
+    brand_label="Real American Beer",
+    internal_emails=TORCH_PLAN_SUBMIT_INTERNAL_EMAILS,
+)
+
 PLAN_SUBMIT_MAIL_BY_SLUG: dict[str, PlanSubmitMail] = {
     "torch": TORCH_PLAN_SUBMIT_MAIL,
     "torch-thc": TORCH_PLAN_SUBMIT_MAIL,
     "keee-torch-thc": TORCH_PLAN_SUBMIT_MAIL,
+    "real-american-beer": RAB_PLAN_SUBMIT_MAIL,
 }
 
 

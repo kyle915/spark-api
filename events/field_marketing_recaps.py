@@ -27,11 +27,12 @@ from events.field_marketing import (
     _markets,
     _month_window,
     _require_torch_user,
+    is_strict_torch_tenant,
+    market_for_tenant_event,
 )
 from events.market import market_for
 from events.plan_actuals import RECAP_RELATED, recap_day
 from events.plan_results import _ba_name, _is_admin, recap_href
-from events.torch_markets import torch_market_for_event
 from events.torch_retail_routing import (
     EXECUTION_EVENT,
     EXECUTION_GUERILLA,
@@ -142,12 +143,17 @@ def _recaps(tenant, lo: date, hi: date, types: set[str]):
             yield kind, recap
 
 
-def _row(kind: str, recap, markets) -> EventRecapRow:
+def _row(kind: str, recap, markets, tenant=None) -> EventRecapRow:
     event = getattr(recap, "event", None)
     link = getattr(recap, "plan_link", None)
     plan = link.plan if link is not None and link.plan.deleted_at is None else None
-    market_key = torch_market_for_event(event) or (plan.market if plan else None)
-    if market_key is None:
+    resolved_tenant = tenant or getattr(recap, "tenant", None) or getattr(event, "tenant", None)
+    market_key = market_for_tenant_event(resolved_tenant, event) or (
+        plan.market if plan else None
+    )
+    if market_key is None and (
+        resolved_tenant is None or is_strict_torch_tenant(resolved_tenant)
+    ):
         rmm_email = (getattr(getattr(event, "rmm_asigned", None), "email", "") or "").lower()
         market_key = next(
             (key for key, _l, _m, email, _p in MARKETS if rmm_email and email.lower() == rmm_email),
@@ -195,7 +201,7 @@ def list_event_recaps(
     attached: str | None = None,
 ) -> dict:
     lo, hi = _window(month, start, end)
-    market_map = _markets()
+    market_map = _markets(tenant)
     picked_markets = _clean_list(markets, [*market_map, UNASSIGNED], "market")
     picked_types = _clean_list(types, EVENT_RECAP_TYPES, "recap type") or set(EVENT_RECAP_TYPES)
     attached_key = (attached or "").strip().lower()
@@ -206,7 +212,7 @@ def list_event_recaps(
     for kind, recap in _recaps(tenant, lo, hi, picked_types):
         if not lo <= recap_day(recap) <= hi:
             continue
-        row = _row(kind, recap, market_map)
+        row = _row(kind, recap, market_map, tenant=tenant)
         if picked_markets and row.market not in picked_markets:
             continue
         if attached_key == ATTACHED and row.plan_id is None:

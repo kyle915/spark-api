@@ -55,7 +55,7 @@ from django.utils import timezone
 
 from ambassadors.models import AmbassadorEvent
 from events.demo_cancel import request_display_code
-from events.field_marketing import _recap_logged, is_torch_tenant
+from events.field_marketing import _recap_logged, is_strict_torch_tenant
 from events.models import Event, FieldMarketingEvent
 from events.plan_event_types import event_type_fits_plan, event_type_for_plan
 from events.plan_actuals import (
@@ -201,7 +201,7 @@ class Command(BaseCommand):
         parser.add_argument("--apply", action="store_true", help="Write (default dry-run).")
 
     def handle(self, *args, **opts):
-        tenants = [t for t in Tenant.objects.all().order_by("id") if is_torch_tenant(t)]
+        tenants = [t for t in Tenant.objects.all().order_by("id") if is_strict_torch_tenant(t)]
         if not tenants:
             raise CommandError("No Torch tenant found.")
         self.apply = bool(opts["apply"])
