@@ -908,8 +908,33 @@ def test_walkup_shift_type_and_batch_build_walkup_row():
     assert row.recap_kind == "custom"
     assert row.distance_from_venue_mi is not None
     assert 0.5 < row.distance_from_venue_mi < 0.9
+    assert row.has_clock_in_gps is True
+    assert row.has_venue_pin is True
     assert row.program_changed_from == "Retail Sampling"
     assert row.program_changed_to == "Event Activation"
     assert row.store_changed_from == "Old Mart · 1 Old Rd"
     assert row.store_changed_to == "New Mart · 2 New Rd"
     assert row.store_change_retailer_uuid == str(ret_uuid)
+
+    # Punch GPS captured, event has no venue pin → distinguishes "No venue pin" from "No GPS"
+    no_pin = walkup._build_walkup_row(
+        ae,
+        preloaded={**preloaded, "map_points": {}},
+    )
+    assert no_pin.distance_from_venue_mi is None
+    assert no_pin.has_clock_in_gps is True
+    assert no_pin.has_venue_pin is False
+
+    # Clock-in without coordinates → has_clock_in_gps is False
+    no_gps_punch = SimpleNamespace(
+        source=SimpleNamespace(name="clock_in"),
+        clock_time=clock_in.clock_time,
+        coordinates=None,
+    )
+    no_gps = walkup._build_walkup_row(
+        ae,
+        preloaded={**preloaded, "atts": {(10, 20): [no_gps_punch, clock_out]}},
+    )
+    assert no_gps.distance_from_venue_mi is None
+    assert no_gps.has_clock_in_gps is False
+    assert no_gps.has_venue_pin is True

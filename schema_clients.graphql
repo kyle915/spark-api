@@ -16093,13 +16093,13 @@ type UserType {
   isActive: Boolean!
   dateJoined: DateTime!
   status: UserStatusType!
+  id: ID!
+  lastName: String
+  email: String!
 
   """Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only."""
   username: String!
-  email: String!
   firstName: String
-  id: ID!
-  lastName: String
   archived: Boolean!
   verified: Boolean!
 }
@@ -16259,6 +16259,8 @@ type WalkupShiftType {
   clockInAt: String
   clockOutAt: String
   distanceFromVenueMi: Float
+  hasClockInGps: Boolean!
+  hasVenuePin: Boolean!
   hasRecap: Boolean!
   recapUuid: String
   recapKind: String

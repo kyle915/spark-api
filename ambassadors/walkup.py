@@ -350,6 +350,8 @@ class WalkupShiftType:
     clock_in_at: str | None = None
     clock_out_at: str | None = None
     distance_from_venue_mi: float | None = None
+    has_clock_in_gps: bool = False
+    has_venue_pin: bool = False
     has_recap: bool = False
     recap_uuid: str | None = None
     recap_kind: str | None = None
@@ -592,6 +594,10 @@ def _build_walkup_row(amb_event, *, preloaded: dict | None = None) -> WalkupShif
                 mp = None
         if mp is not None:
             venue_coords = (mp[0], mp[1])
+    has_clock_in_gps = bool(
+        clock_in and extract_coords(getattr(clock_in, "coordinates", None)) is not None
+    )
+    has_venue_pin = venue_coords is not None
     dist = None
     if clock_in and clock_in.coordinates and venue_coords is not None:
         try:
@@ -674,6 +680,8 @@ def _build_walkup_row(amb_event, *, preloaded: dict | None = None) -> WalkupShif
         clock_in_at=clock_in.clock_time.isoformat() if clock_in else None,
         clock_out_at=clock_out.clock_time.isoformat() if clock_out else None,
         distance_from_venue_mi=dist,
+        has_clock_in_gps=has_clock_in_gps,
+        has_venue_pin=has_venue_pin,
         has_recap=has_recap,
         recap_uuid=recap_uuid,
         recap_kind=recap_kind,
