@@ -11,7 +11,6 @@ import io
 import json
 import logging
 
-from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.utils.decorators import method_decorator
@@ -21,6 +20,13 @@ from django.views.decorators.csrf import csrf_exempt
 from digest.cron_core import _check_secret, _concise_exc
 
 logger = logging.getLogger(__name__)
+
+
+def _call_command(*args, **kwargs):
+    """Dispatch through ``digest.cron_views.call_command`` so existing test patches keep intercepting."""
+    from digest import cron_views
+
+    return cron_views.call_command(*args, **kwargs)
 
 
 @method_decorator(csrf_exempt, name="dispatch")
@@ -61,7 +67,7 @@ class SeedWorkspacePreviewView(View):
             args.append("--apply")
         out = io.StringIO()
         try:
-            call_command("seed_workspace_preview", *args, stdout=out)
+            _call_command("seed_workspace_preview", *args, stdout=out)
         except CommandError as exc:
             return JsonResponse({"ok": False, "error": str(exc)}, status=400)
         except Exception as exc:  # noqa: BLE001
@@ -117,7 +123,7 @@ class SeedBrewDrRecapTemplateView(View):
 
         out = io.StringIO()
         try:
-            call_command("seed_brew_dr_recap_template", stdout=out, **kwargs)
+            _call_command("seed_brew_dr_recap_template", stdout=out, **kwargs)
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("seed_brew_dr_recap_template cron failed")
             return JsonResponse(
@@ -173,7 +179,7 @@ class SetupBrewDrCheckinView(View):
 
         out = io.StringIO()
         try:
-            call_command("setup_brew_dr_checkin", stdout=out, **kwargs)
+            _call_command("setup_brew_dr_checkin", stdout=out, **kwargs)
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("setup-brew-dr-checkin cron failed")
             return JsonResponse(
@@ -221,7 +227,7 @@ class SeedDrekkerRecapTemplateView(View):
 
         out = io.StringIO()
         try:
-            call_command("seed_drekker_recap_template", stdout=out, **kwargs)
+            _call_command("seed_drekker_recap_template", stdout=out, **kwargs)
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("seed_drekker_recap_template cron failed")
             return JsonResponse(
@@ -273,7 +279,7 @@ class SetupDrekkerCheckinView(View):
 
         out = io.StringIO()
         try:
-            call_command("setup_drekker_checkin", stdout=out, **kwargs)
+            _call_command("setup_drekker_checkin", stdout=out, **kwargs)
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("setup-drekker-checkin cron failed")
             return JsonResponse(
@@ -332,7 +338,7 @@ class OnboardDrekkerProductsView(View):
 
         out = io.StringIO()
         try:
-            call_command("onboard_drekker_products", stdout=out, **kwargs)
+            _call_command("onboard_drekker_products", stdout=out, **kwargs)
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("onboard-drekker-products cron failed")
             return JsonResponse(
@@ -397,7 +403,7 @@ class OnboardBrewDrProductsView(View):
 
         out = io.StringIO()
         try:
-            call_command("onboard_brew_dr_products", stdout=out, **kwargs)
+            _call_command("onboard_brew_dr_products", stdout=out, **kwargs)
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("onboard-brew-dr-products cron failed")
             return JsonResponse(
@@ -452,7 +458,7 @@ class SeedDaouRecapTemplateView(View):
 
         out = io.StringIO()
         try:
-            call_command("seed_daou_recap_template", stdout=out, **kwargs)
+            _call_command("seed_daou_recap_template", stdout=out, **kwargs)
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("seed_daou_recap_template cron failed")
             return JsonResponse(
@@ -504,7 +510,7 @@ class SetupDaouCheckinView(View):
 
         out = io.StringIO()
         try:
-            call_command("setup_daou_checkin", stdout=out, **kwargs)
+            _call_command("setup_daou_checkin", stdout=out, **kwargs)
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("setup-daou-checkin cron failed")
             return JsonResponse(
@@ -566,7 +572,7 @@ class OnboardDaouProductsView(View):
 
         out = io.StringIO()
         try:
-            call_command("onboard_daou_products", stdout=out, **kwargs)
+            _call_command("onboard_daou_products", stdout=out, **kwargs)
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("onboard-daou-products cron failed")
             return JsonResponse(
@@ -622,7 +628,7 @@ class SeedNeutonicRecapTemplateView(View):
 
         out = io.StringIO()
         try:
-            call_command("seed_neutonic_recap_template", stdout=out, **kwargs)
+            _call_command("seed_neutonic_recap_template", stdout=out, **kwargs)
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("seed_neutonic_recap_template cron failed")
             return JsonResponse(
@@ -677,7 +683,7 @@ class SetupNeutonicCheckinView(View):
 
         out = io.StringIO()
         try:
-            call_command("setup_neutonic_checkin", stdout=out, **kwargs)
+            _call_command("setup_neutonic_checkin", stdout=out, **kwargs)
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("setup-neutonic-checkin cron failed")
             return JsonResponse(
@@ -726,7 +732,7 @@ class SeedMabRecapTemplateView(View):
 
         out = io.StringIO()
         try:
-            call_command("seed_mab_recap_template", stdout=out, **kwargs)
+            _call_command("seed_mab_recap_template", stdout=out, **kwargs)
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("seed_mab_recap_template cron failed")
             return JsonResponse(
@@ -778,7 +784,7 @@ class SetupMabLongDrinkCheckinView(View):
 
         out = io.StringIO()
         try:
-            call_command("setup_mab_long_drink_checkin", stdout=out, **kwargs)
+            _call_command("setup_mab_long_drink_checkin", stdout=out, **kwargs)
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("setup-mab-long-drink-checkin cron failed")
             return JsonResponse(
@@ -838,7 +844,7 @@ class OnboardLongDrinkProductsView(View):
 
         out = io.StringIO()
         try:
-            call_command("onboard_long_drink_products", stdout=out, **kwargs)
+            _call_command("onboard_long_drink_products", stdout=out, **kwargs)
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("onboard-long-drink-products cron failed")
             return JsonResponse(
@@ -889,7 +895,7 @@ class SetupMabCheckinView(View):
 
         out = io.StringIO()
         try:
-            call_command("setup_mab_checkin", stdout=out, **kwargs)
+            _call_command("setup_mab_checkin", stdout=out, **kwargs)
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("setup-mab-checkin cron failed")
             return JsonResponse(
@@ -944,7 +950,7 @@ class OnboardMabProductsView(View):
 
         out = io.StringIO()
         try:
-            call_command("onboard_mab_products", stdout=out, **kwargs)
+            _call_command("onboard_mab_products", stdout=out, **kwargs)
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("onboard-mab-products cron failed")
             return JsonResponse(
@@ -1005,7 +1011,7 @@ class OnboardTorchProductsView(View):
 
         out = io.StringIO()
         try:
-            call_command("onboard_torch_products", stdout=out, **kwargs)
+            _call_command("onboard_torch_products", stdout=out, **kwargs)
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("onboard-torch-products cron failed")
             return JsonResponse(
@@ -1052,7 +1058,7 @@ class MigrateTorchProductSpendView(View):
 
         out = io.StringIO()
         try:
-            call_command("migrate_torch_product_spend", stdout=out, **kwargs)
+            _call_command("migrate_torch_product_spend", stdout=out, **kwargs)
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("migrate-torch-product-spend cron failed")
             return JsonResponse(
@@ -1104,7 +1110,7 @@ class RenameTorchOnshelfBucketView(View):
 
         out = io.StringIO()
         try:
-            call_command("rename_torch_onshelf_bucket", stdout=out, **kwargs)
+            _call_command("rename_torch_onshelf_bucket", stdout=out, **kwargs)
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("rename-torch-onshelf-bucket cron failed")
             return JsonResponse(
@@ -1153,7 +1159,7 @@ class SetupTorchExecutionTypesView(View):
 
         out = io.StringIO()
         try:
-            call_command("setup_torch_execution_types", stdout=out, **kwargs)
+            _call_command("setup_torch_execution_types", stdout=out, **kwargs)
         except CommandError as exc:
             return JsonResponse(
                 {"ok": False, "error": "bad-input", "detail": str(exc), "log": out.getvalue()},
@@ -1205,7 +1211,7 @@ class SetupTorchEventActivationView(View):
 
         out = io.StringIO()
         try:
-            call_command("setup_torch_event_activation", stdout=out, **kwargs)
+            _call_command("setup_torch_event_activation", stdout=out, **kwargs)
         except CommandError as exc:
             return JsonResponse(
                 {"ok": False, "error": "bad-input", "detail": str(exc), "log": out.getvalue()},
@@ -1257,7 +1263,7 @@ class SetupTorchG7GuerillaSamplingView(View):
 
         out = io.StringIO()
         try:
-            call_command("setup_torch_g7_guerilla_sampling", stdout=out, **kwargs)
+            _call_command("setup_torch_g7_guerilla_sampling", stdout=out, **kwargs)
         except CommandError as exc:
             return JsonResponse(
                 {"ok": False, "error": "bad-input", "detail": str(exc), "log": out.getvalue()},
@@ -1309,7 +1315,7 @@ class SetupFeelFreeEventActivationView(View):
 
         out = io.StringIO()
         try:
-            call_command("setup_feel_free_event_activation", stdout=out, **kwargs)
+            _call_command("setup_feel_free_event_activation", stdout=out, **kwargs)
         except CommandError as exc:
             return JsonResponse(
                 {"ok": False, "error": "bad-input", "detail": str(exc), "log": out.getvalue()},
@@ -1363,7 +1369,7 @@ class AddTorchCompetitorFeedbackView(View):
 
         out = io.StringIO()
         try:
-            call_command("add_torch_competitor_feedback", stdout=out, **kwargs)
+            _call_command("add_torch_competitor_feedback", stdout=out, **kwargs)
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("add-torch-competitor-feedback cron failed")
             return JsonResponse(
@@ -1402,7 +1408,7 @@ def _run_dry_run_command(
 
     out = io.StringIO()
     try:
-        call_command(command, stdout=out, **kwargs)
+        _call_command(command, stdout=out, **kwargs)
     except CommandError as exc:
         return JsonResponse(
             {"ok": False, "error": "bad-request", "detail": str(exc), "log": out.getvalue()},
@@ -1552,7 +1558,7 @@ class DeleteTenantView(View):
 
         out = io.StringIO()
         try:
-            call_command("delete_tenant", stdout=out, **kwargs)
+            _call_command("delete_tenant", stdout=out, **kwargs)
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("delete-tenant cron failed")
             return JsonResponse(
@@ -1602,7 +1608,7 @@ class SeedLdProductSeedingRecapTemplateView(View):
 
         out = io.StringIO()
         try:
-            call_command(
+            _call_command(
                 "seed_ld_product_seeding_recap_template", stdout=out, **kwargs
             )
         except Exception as exc:  # noqa: BLE001 — surface to caller
@@ -1661,7 +1667,7 @@ class SetupLdRetailCheckinView(View):
 
         out = io.StringIO()
         try:
-            call_command("setup_ld_retail_checkin", stdout=out, **kwargs)
+            _call_command("setup_ld_retail_checkin", stdout=out, **kwargs)
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("setup-ld-retail-checkin cron failed")
             return JsonResponse(

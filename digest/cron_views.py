@@ -24,14 +24,11 @@ on any cron runner with a curl-shaped trigger.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 import io
 import json
 import logging
-import traceback
-from typing import Any, Iterator
+from typing import Any
 
-from django.conf import settings
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import close_old_connections
@@ -44,7 +41,7 @@ from django.views.decorators.csrf import csrf_exempt
 logger = logging.getLogger(__name__)
 
 
-from digest.cron_core import (  # noqa: F401
+from digest.cron_core import (  # noqa: E402, F401
     _check_secret,
     _concise_exc,
     cron_advisory_lock,
@@ -4151,7 +4148,7 @@ class SetCustomRecapFieldView(View):
         return self._run(request)
 
 
-from digest.cron_brand_setup_views import (  # noqa: F401
+from digest.cron_brand_setup_views import (  # noqa: E402, F401
     AddTorchCompetitorFeedbackView,
     AddTorchDryDemoFieldsView,
     DeleteTenantView,
