@@ -512,6 +512,12 @@ if _CACHE_REDIS_URL:
             "BACKEND": "django.core.cache.backends.redis.RedisCache",
             "LOCATION": _CACHE_REDIS_URL,
             "KEY_PREFIX": "spark",
+            "OPTIONS": {
+                "socket_connect_timeout": env.float("CACHE_REDIS_CONNECT_TIMEOUT", default=1.5),
+                "socket_timeout": env.float("CACHE_REDIS_SOCKET_TIMEOUT", default=1.5),
+                "retry_on_timeout": True,
+                "health_check_interval": 30,
+            },
         }
     }
 else:

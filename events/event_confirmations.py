@@ -48,6 +48,13 @@ from django.db.models import Q
 from django.utils import timezone
 
 from events.models import EventConfirmation, EventConfirmationSend
+from tenants.capabilities import (
+    matches_liquid_death,
+    matches_mark_anthony,
+    tenant_confirmation_product_fallback,
+    tenant_extra_confirmation_training_resources,
+    tenant_prefers_legacy_confirmation_products,
+)
 from tenants.models import Tenant
 from utils.mailer import Envelope, Mailer
 
@@ -81,29 +88,14 @@ _FIELD_HOST = "client.igniteproductions.co"
 PRODUCT_CATEGORY_SEPARATOR = " — "
 
 
-def _norm_tenant_key(value: str | None) -> str:
-    return (value or "").strip().lower()
-
-
 def is_liquid_death_tenant(tenant) -> bool:
-    """True for the Liquid Death brand (spark-form ighn-liquid-death)."""
-    slug = _norm_tenant_key(getattr(tenant, "slug", None))
-    url = _norm_tenant_key(getattr(tenant, "request_url_name", None))
-    name = _norm_tenant_key(getattr(tenant, "name", None))
-    if slug in {"liquid-death", "ighn-liquid-death"}:
-        return True
-    if url in {"ighn-liquid-death", "liquid-death"}:
-        return True
-    return name == "liquid death"
+    """True for the Liquid Death brand (delegates to ``tenants.capabilities``)."""
+    return matches_liquid_death(tenant)
 
 
 def is_mab_tenant(tenant) -> bool:
-    """True for Mark Anthony Brands (White Claw / Mike's / etc.)."""
-    slug = _norm_tenant_key(getattr(tenant, "slug", None))
-    name = _norm_tenant_key(getattr(tenant, "name", None))
-    if slug in {"mark-anthony-brands", "mab", "mark-anthony"}:
-        return True
-    return "mark anthony" in name
+    """True for Mark Anthony Brands (delegates to ``tenants.capabilities``)."""
+    return matches_mark_anthony(tenant)
 
 
 def catalog_product_options(tenant) -> list[str]:
@@ -137,12 +129,12 @@ def catalog_product_options(tenant) -> list[str]:
 def confirmation_product_options(tenant) -> list[str]:
     """SKU picker values for the Event Confirmation tab.
 
-    Liquid Death keeps the hardcoded spark-form list so the picker and
-    ``/spark-form/ighn-liquid-death`` cannot drift. Every other tenant
-    reads live Product rows. Torch falls back to the onboard catalog so
-    an unseeded test tenant still offers Torch SKUs instead of LD water.
+    Brands that opt into ``tenant_prefers_legacy_confirmation_products`` keep
+    their spark-form SKU list authoritative so the picker and public request
+    form cannot drift. Every other tenant reads live Product rows first and
+    falls back through ``tenant_confirmation_product_fallback`` when unseeded.
     """
-    if is_liquid_death_tenant(tenant):
+    if tenant_prefers_legacy_confirmation_products(tenant):
         from recaps.management.commands.setup_ld_retail_checkin import (
             product_options as ld_product_options,
         )
@@ -153,16 +145,15 @@ def confirmation_product_options(tenant) -> list[str]:
     if live:
         return live
 
-    from events.torch_portal import is_torch_tenant
-
-    if is_torch_tenant(tenant):
+    fallback = tenant_confirmation_product_fallback(tenant)
+    if fallback == "torch":
         from tenants.management.commands.onboard_torch_products import (
             torch_product_options,
         )
 
         return torch_product_options()
 
-    if is_mab_tenant(tenant):
+    if fallback == "mab":
         from recaps.management.commands.mab_products import mab_product_options
 
         return mab_product_options()
@@ -440,27 +431,12 @@ def email_training_resources(
 
 
 def _with_sheet_training_extras(tenant, resources: list[dict]) -> list[dict]:
-    """Append brand-specific confirmation PDFs when the walk-up lacks them.
+    """Append policy-configured confirmation PDFs when the walk-up lacks them.
 
-    Pivot keeps BA Guide order and always adds Retail Sampling FAQ + Product
-    Comparison. Mark Anthony Brands always gets the Long Drink BA Sampling
-    Guide (same asset as the walk-up preset) so Long Drink sheet emails and
-    admin-tab MAB confirmations share one training CTA.
+    Brand-specific extra training buttons are centralized in
+    ``tenants.capabilities.tenant_extra_confirmation_training_resources``.
     """
-    from events.brand_group_sheet import PIVOT_EMAIL_BUTTONS, PIVOT_TENANT_SLUG
-
-    slug = (getattr(tenant, "slug", "") or "").strip()
-    extras: tuple[tuple[str, str, str], ...] = ()
-    if slug == PIVOT_TENANT_SLUG:
-        extras = PIVOT_EMAIL_BUTTONS
-    elif is_mab_tenant(tenant):
-        extras = (
-            (
-                "Long Drink BA Sampling Guide",
-                "/training/mark-anthony-brands/ba-training-guide.pdf",
-                "Shopper sampling guide — story, SKUs, dos and don'ts",
-            ),
-        )
+    extras = tenant_extra_confirmation_training_resources(tenant)
     if not extras:
         return resources
     have = {(row.get("url") or "") for row in resources}

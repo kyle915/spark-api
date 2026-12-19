@@ -21,6 +21,8 @@ label or filter.
 
 from __future__ import annotations
 
+import logging
+
 from recaps.recap_quality import (
     _finalize,
     _run_deterministic,
@@ -34,6 +36,8 @@ from recaps.recap_review_checks import (
     flagged_review_checks,
     flagged_review_checks_for_ids,
 )
+
+logger = logging.getLogger(__name__)
 
 _DEFAULT_FLAGGED_SINGLE = flagged_review_checks
 _DEFAULT_FLAGGED_BATCH = flagged_review_checks_for_ids
@@ -531,14 +535,24 @@ def recap_review_triage_for_ids(
                         _reason(item["code"], item["label"], "review_check")
                     )
             except Exception:
-                pass
+                logger.warning(
+                    "review_triage: review checks failed for recap_id=%s is_custom=%s",
+                    rid,
+                    is_custom,
+                    exc_info=True,
+                )
             try:
                 qfacts = facts.quality_facts
                 if qfacts is not None and qfacts.exists:
                     qflags = _finalize(_run_deterministic(qfacts))["flags"]
                     quality_by_id[rid] = _quality_reasons_from_flags(qflags)
             except Exception:
-                pass
+                logger.warning(
+                    "review_triage: quality flags failed for recap_id=%s is_custom=%s",
+                    rid,
+                    is_custom,
+                    exc_info=True,
+                )
     else:
         try:
             flagged_map = flagged_review_checks_for_ids(
@@ -560,14 +574,24 @@ def recap_review_triage_for_ids(
                             _reason(code, label, "review_check")
                         )
         except Exception:
-            pass
+            logger.warning(
+                "review_triage: batch review checks failed (count=%s, is_custom=%s)",
+                len(unique_ids),
+                is_custom,
+                exc_info=True,
+            )
 
         if deterministic_quality_flags is not _DEFAULT_QUALITY_FLAGS:
             for rid in unique_ids:
                 try:
                     quality_by_id[rid] = _quality_reasons(rid, is_custom)
                 except Exception:
-                    pass
+                    logger.warning(
+                        "review_triage: quality reasons failed for recap_id=%s is_custom=%s",
+                        rid,
+                        is_custom,
+                        exc_info=True,
+                    )
         else:
             try:
                 facts_by_id, _ = _gather_many(
@@ -580,7 +604,12 @@ def recap_review_triage_for_ids(
                         qflags = _finalize(_run_deterministic(qfacts))["flags"]
                         quality_by_id[rid] = _quality_reasons_from_flags(qflags)
             except Exception:
-                pass
+                logger.warning(
+                    "review_triage: batch quality flags failed (count=%s, is_custom=%s)",
+                    len(unique_ids),
+                    is_custom,
+                    exc_info=True,
+                )
 
     photo_by_id = _photo_score_reasons_for_ids(unique_ids, is_custom)
     shelf_by_id = _shelf_reasons_for_ids(unique_ids, is_custom)

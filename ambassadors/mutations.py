@@ -119,6 +119,8 @@ from .services import (
 from .envelopes import AmbassadorEventApplicationMailer, NotifyApplicationToClientMailer
 from utils.mailer import MailChain
 
+logger = logging.getLogger(__name__)
+
 
 class TenantOptionalMutationService(BaseMutationService):
     """Mutation service that skips tenant assignment when the model lacks the field."""
@@ -502,7 +504,11 @@ class AmbassadorMutations:
                             summary=f"Assigned {ba_name}",
                         )
             except Exception:
-                pass
+                logger.warning(
+                    "invite_ambassador_to_shift: failed to log assignment activity for event=%s",
+                    getattr(event, "id", None),
+                    exc_info=True,
+                )
 
             return InviteAmbassadorToShiftResponse(
                 success=True,
@@ -578,7 +584,11 @@ class AmbassadorMutations:
                     },
                 )
         except Exception:
-            pass
+            logger.warning(
+                "invite_ambassador_to_shift: failed to log invite activity for event=%s",
+                getattr(event, "id", None),
+                exc_info=True,
+            )
 
         # Push the "New shift offered" notification to the BA's device(s).
         # Best-effort — never block the invite on push delivery. (The
@@ -715,7 +725,11 @@ class AmbassadorMutations:
                     data={"type": "shift_confirmation"},
                 )
             except Exception:  # noqa: BLE001 — never fail the assign on a push error
-                pass
+                logger.warning(
+                    "bulk_assign_ambassador: push failed for user=%s",
+                    ambassador.user_id,
+                    exc_info=True,
+                )
 
         if not assigned:
             return BulkAssignAmbassadorResponse(
@@ -994,7 +1008,12 @@ class AmbassadorMutations:
                 )
             except Exception:
                 # Best-effort — never block the cancel on a push miss.
-                pass
+                logger.warning(
+                    "cancel_shift_invite: push failed for user=%s event=%s",
+                    ba_user_id,
+                    event_uuid,
+                    exc_info=True,
+                )
 
         return CancelShiftInviteResponse(
             success=True,
@@ -2447,7 +2466,11 @@ class ShiftAttendanceMutations:
 
                 OpenShift.objects.create(event=ev, released_by=user)
             except Exception:
-                pass
+                logger.warning(
+                    "drop_shift: failed to create OpenShift for event=%s",
+                    getattr(ev, "id", None),
+                    exc_info=True,
+                )
             return (True, "You're off this shift — we've let the team know.",
                     ba_name, (ev_name, ev_date), watchers)
 
@@ -2476,7 +2499,11 @@ class ShiftAttendanceMutations:
                     data={"kind": "shift_dropped", "screen": "today"},
                 )
         except Exception:
-            pass
+            logger.warning(
+                "drop_shift: watcher push failed for event=%s",
+                ev_info[0] if ev_info else None,
+                exc_info=True,
+            )
 
         return CancelShiftInviteResponse(
             success=True, message=msg, client_mutation_id=cmid
@@ -2629,7 +2656,11 @@ class ShiftAttendanceMutations:
                     data={"kind": "shift_claimed", "screen": "today"},
                 )
         except Exception:
-            pass
+            logger.warning(
+                "claim_open_shift: watcher push failed for event=%s",
+                info_tuple[1] if info_tuple else None,
+                exc_info=True,
+            )
 
         return CancelShiftInviteResponse(
             success=True, message=msg, client_mutation_id=cmid

@@ -282,7 +282,11 @@ def _state_fallback_minutes(request, when) -> int:
         if code:
             return offset_minutes_for_state(code, at=when) or 0
     except Exception:
-        pass
+        logger.warning(
+            "sheets_mirror: state tz fallback failed for request=%s",
+            getattr(request, "id", None),
+            exc_info=True,
+        )
     return 0
 
 
@@ -363,7 +367,11 @@ def _row_for_request(request) -> list | None:
     try:
         status_name = (request.status.name or "").strip() if request.status_id else ""
     except Exception:
-        pass
+        logger.warning(
+            "sheets_mirror: failed to read status for request=%s",
+            getattr(request, "id", None),
+            exc_info=True,
+        )
 
     rmm_label = ""
     try:
@@ -383,13 +391,21 @@ def _row_for_request(request) -> list | None:
                 or ""
             )
     except Exception:
-        pass
+        logger.warning(
+            "sheets_mirror: failed to read rmm for request=%s",
+            getattr(request, "id", None),
+            exc_info=True,
+        )
 
     retailer_name = ""
     try:
         retailer_name = getattr(getattr(request, "retailer", None), "name", "") or ""
     except Exception:
-        pass
+        logger.warning(
+            "sheets_mirror: failed to read retailer for request=%s",
+            getattr(request, "id", None),
+            exc_info=True,
+        )
 
     distributor_name = ""
     try:
@@ -397,13 +413,21 @@ def _row_for_request(request) -> list | None:
             getattr(getattr(request, "distributor", None), "name", "") or ""
         )
     except Exception:
-        pass
+        logger.warning(
+            "sheets_mirror: failed to read distributor for request=%s",
+            getattr(request, "id", None),
+            exc_info=True,
+        )
 
     state_code = ""
     try:
         state_code = getattr(getattr(request, "state", None), "code", "") or ""
     except Exception:
-        pass
+        logger.warning(
+            "sheets_mirror: failed to read state for request=%s",
+            getattr(request, "id", None),
+            exc_info=True,
+        )
 
     request_type_name = ""
     try:
@@ -411,7 +435,11 @@ def _row_for_request(request) -> list | None:
             getattr(getattr(request, "request_type", None), "name", "") or ""
         )
     except Exception:
-        pass
+        logger.warning(
+            "sheets_mirror: failed to read request_type for request=%s",
+            getattr(request, "id", None),
+            exc_info=True,
+        )
 
     admin_base = (
         getattr(settings, "ADMIN_FRONTEND_URL", "")

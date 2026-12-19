@@ -239,12 +239,20 @@ def _state_code_from_request(request) -> str | None:
         if request.state and request.state.code:
             return request.state.code.upper()
     except Exception:
-        pass
+        logger.warning(
+            "routing: failed reading request.state for request=%s",
+            getattr(request, "id", None),
+            exc_info=True,
+        )
     try:
         if request.location and request.location.state and request.location.state.code:
             return request.location.state.code.upper()
     except Exception:
-        pass
+        logger.warning(
+            "routing: failed reading request.location.state for request=%s",
+            getattr(request, "id", None),
+            exc_info=True,
+        )
     try:
         if (
             request.retailer
@@ -254,7 +262,11 @@ def _state_code_from_request(request) -> str | None:
         ):
             return request.retailer.location.state.code.upper()
     except Exception:
-        pass
+        logger.warning(
+            "routing: failed reading request.retailer.location.state for request=%s",
+            getattr(request, "id", None),
+            exc_info=True,
+        )
     return None
 
 

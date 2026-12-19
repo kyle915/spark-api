@@ -38,6 +38,10 @@ from django.utils import timezone as dj_tz
 from django.utils.dateparse import parse_datetime
 
 from events.torch_portal import is_torch_tenant
+from tenants.capabilities import (
+    matches_feel_free,
+    tenant_auto_labels_multi_shift_recap,
+)
 from tenants.models import normalize_checkin_resources
 from recaps import co_activation
 from recaps.field_conditions import apply_conditions
@@ -1638,14 +1642,10 @@ def _email_admins_shift_moved_brand(event, ambassador, link_tenant) -> None:
 # --------------------------------------------------------------------------
 # Recap submission
 # --------------------------------------------------------------------------
-_FEEL_FREE_SLUGS = frozenset(
-    {"feel-free", "feelfree", "bl00-feel-free", "bl00feelfree"}
-)
-
-# Feel Free (and any BA who opts in via the walk-up "second shift" control)
-# files more than one recap on the same market/day event. This label is the
-# durable title fragment admins see in the recap list — keep it short and
-# stable; do not localize or paraphrase per request.
+# Multi-shift standing filings (e.g., Feel Free, or any BA who opts in via the
+# walk-up "second shift" control) file more than one recap on the same
+# market/day event. This label is the durable title fragment admins see in the
+# recap list — keep it short and stable; do not localize or paraphrase.
 SECOND_SHIFT_LABEL = "Second shift"
 
 _SHIFT_ORDINAL_LABELS = {
@@ -1655,23 +1655,8 @@ _SHIFT_ORDINAL_LABELS = {
 
 
 def is_feel_free_tenant(tenant) -> bool:
-    """True for the Feel Free brand only (standing link FF-YMMK3Q).
-
-    Torch / Liquid Death / KKC / Girl Beer must not match — those stay
-    human-reviewed (or, for Torch requests, the separate spark-form
-    auto-approve). Name/slug/url-name all accepted because live rows
-    have used each.
-    """
-    if tenant is None:
-        return False
-    slug = (getattr(tenant, "slug", None) or "").strip().lower()
-    name = (getattr(tenant, "name", None) or "").strip().lower()
-    url = (getattr(tenant, "request_url_name", None) or "").strip().lower()
-    if slug in _FEEL_FREE_SLUGS or slug.endswith("-feel-free"):
-        return True
-    if url in _FEEL_FREE_SLUGS or url.endswith("-feel-free"):
-        return True
-    return name == "feel free"
+    """True for the Feel Free brand only (delegates to ``tenants.capabilities``)."""
+    return matches_feel_free(tenant)
 
 
 def standing_multi_shift_label(*, filed_count: int) -> str:
@@ -1931,7 +1916,7 @@ def resolve_force_new_shift_label(
         return explicit[:80]
     if not force_new:
         return ""
-    if not is_feel_free_tenant(tenant):
+    if not tenant_auto_labels_multi_shift_recap(tenant):
         return ""
     from recaps import models as rmodels
     from recaps.filed import custom_filed_q

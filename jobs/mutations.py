@@ -1465,7 +1465,11 @@ class AmbassadorJobMutationService(BaseMutationService):
                     },
                 )
         except Exception:
-            pass
+            logger.warning(
+                "jobs: booking push failed for ambassador_job_id=%s",
+                getattr(ambassador_job, "id", None),
+                exc_info=True,
+            )
 
         return response
 
@@ -2494,7 +2498,12 @@ class JobLifecycleMutations:
                         if row:
                             return row
                     except Exception:
-                        pass
+                        logger.warning(
+                            "jobs: tenant default lookup failed model=%s tenant_id=%s",
+                            model.__name__,
+                            tid,
+                            exc_info=True,
+                        )
                     try:
                         return model.objects.order_by("id").first()
                     except Exception:
@@ -2827,7 +2836,12 @@ class JobLifecycleMutations:
                     )
             except Exception:
                 # Push is best-effort — don't fail the assignment.
-                pass
+                logger.warning(
+                    "jobs: accept booking push failed for job_id=%s ba_pk=%s",
+                    getattr(job, "id", None),
+                    ba_pk,
+                    exc_info=True,
+                )
 
             # Booking-confirmation email — the BA gets the full event card
             # (venue, date, time, address, pay). Guarded so a mail failure
@@ -2837,7 +2851,12 @@ class JobLifecycleMutations:
                 await _notify_booked_ambassador_by_email(job, ba_pk)
             except Exception:
                 # Email is best-effort — the booking + push already landed.
-                pass
+                logger.warning(
+                    "jobs: accept booking email failed for job_id=%s ba_pk=%s",
+                    getattr(job, "id", None),
+                    ba_pk,
+                    exc_info=True,
+                )
             # Fan-out "your application wasn't selected this time" pushes
             # to the BAs whose applications got auto-declined when this
             # accept fired. Without this they sit in the pending queue
@@ -2864,7 +2883,12 @@ class JobLifecycleMutations:
                 except Exception:
                     # Best-effort per-recipient — keep going on a dead
                     # PushDevice for one user.
-                    pass
+                    logger.warning(
+                        "jobs: declined application push failed for job_id=%s user_id=%s",
+                        getattr(job, "id", None),
+                        declined_user_id,
+                        exc_info=True,
+                    )
         return _build_lifecycle_response(job is not None, msg, job=job, input_obj=input)
 
 
@@ -3637,7 +3661,11 @@ class JobBriefingMutations:
                     job, next_title, next_body
                 )
             except Exception:
-                pass
+                logger.warning(
+                    "jobs: strip_dynamic_logistics_from_briefing failed for job_id=%s",
+                    getattr(job, "id", None),
+                    exc_info=True,
+                )
             if input.title is not None:
                 job.briefing_title = next_title or ""
             if input.body is not None:

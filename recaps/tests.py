@@ -606,16 +606,15 @@ class TestApproveRecapNotifications(JobsGraphQLTestCase):
         assert envelope.template == "recaps.templates.emails.recap_approved_notification"
         assert envelope.to_emails == [self.rmm_user.email]
         assert "Activation Summary" in rendered_html
-        from recaps.recap_tokens import make_recap_token
+        from recaps.recap_tokens import verify_recap_token
 
-        expected_token = make_recap_token("legacy", int(recap.id))
-        assert envelope.context["recap_link"].endswith(f"/r/{expected_token}")
-        assert envelope.context["recap_link"].startswith(
-            "https://client.igniteproductions.co/r/"
-        )
-        assert "admin.igniteproductions.co" not in envelope.context["recap_link"]
-        assert "/recap/view-custom/" not in envelope.context["recap_link"]
-        assert envelope.context["recap_link"] != "https://spark.igniteproductions.co/"
+        recap_link = envelope.context["recap_link"]
+        assert recap_link.startswith("https://client.igniteproductions.co/r/")
+        token = recap_link.rsplit("/r/", 1)[1]
+        assert verify_recap_token(token) == ("legacy", int(recap.id))
+        assert "admin.igniteproductions.co" not in recap_link
+        assert "/recap/view-custom/" not in recap_link
+        assert recap_link != "https://spark.igniteproductions.co/"
         assert envelope.context["extensions_text"] != "None"
 
     @pytest.mark.asyncio
@@ -670,14 +669,13 @@ class TestApproveRecapNotifications(JobsGraphQLTestCase):
             envelope.template
             == "recaps.templates.emails.custom_recap_approved_notification"
         )
-        from recaps.recap_tokens import make_recap_token
+        from recaps.recap_tokens import verify_recap_token
 
-        expected_token = make_recap_token("custom", int(custom_recap.id))
-        assert (
-            envelope.context["recap_link"]
-            == f"https://client.igniteproductions.co/r/{expected_token}"
-        )
-        assert "admin.igniteproductions.co" not in envelope.context["recap_link"]
+        recap_link = envelope.context["recap_link"]
+        assert recap_link.startswith("https://client.igniteproductions.co/r/")
+        token = recap_link.rsplit("/r/", 1)[1]
+        assert verify_recap_token(token) == ("custom", int(custom_recap.id))
+        assert "admin.igniteproductions.co" not in recap_link
         assert "Activation Summary" in rendered_html
 
     @pytest.mark.asyncio
