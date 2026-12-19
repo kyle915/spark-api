@@ -1038,7 +1038,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 getattr(recap, "event_id", None)
             )
         except Exception:  # noqa: BLE001
-            pass
+            logger.warning("recaps/mutations.py: non-fatal side-effect failed near line 1040", exc_info=True)
         return recap
 
     async def update_recap(self) -> models.Recap:
@@ -1515,7 +1515,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 getattr(recap, "event_id", None)
             )
         except Exception:  # noqa: BLE001
-            pass
+            logger.warning("recaps/mutations.py: non-fatal side-effect failed near line 1517", exc_info=True)
 
         return recap
 
@@ -1928,7 +1928,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 custom_recap.id
             )
         except Exception:  # noqa: BLE001
-            pass
+            logger.warning("recaps/mutations.py: non-fatal side-effect failed near line 1930", exc_info=True)
         try:
             from events.recap_store_geocoder import schedule_event_store_resolution
 
@@ -1936,7 +1936,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 getattr(custom_recap, "event_id", None)
             )
         except Exception:  # noqa: BLE001
-            pass
+            logger.warning("recaps/mutations.py: non-fatal side-effect failed near line 1938", exc_info=True)
         return custom_recap
 
     async def update_custom_recap(self) -> models.CustomRecap:
@@ -2700,7 +2700,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 getattr(custom_recap, "event_id", None)
             )
         except Exception:  # noqa: BLE001
-            pass
+            logger.warning("recaps/mutations.py: non-fatal side-effect failed near line 2702", exc_info=True)
         return custom_recap
 
     async def create_custom_field(self) -> models.CustomField:
@@ -4230,7 +4230,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                     getattr(recap, "event_id", None)
                 )
             except Exception:  # noqa: BLE001
-                pass
+                logger.warning("recaps/mutations.py: non-fatal side-effect failed near line 4232", exc_info=True)
             try:
                 from recaps.weekly_summary import schedule_weekly_summary_catchup
 
@@ -4239,7 +4239,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                     tenant_id=getattr(getattr(recap, "event", None), "tenant_id", None),
                 )
             except Exception:  # noqa: BLE001
-                pass
+                logger.warning("recaps/mutations.py: non-fatal side-effect failed near line 4241", exc_info=True)
             try:
                 from inventory.service import decrement_stock_for_approved_recap
 
@@ -4247,7 +4247,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                     decrement_stock_for_approved_recap, thread_sensitive=True
                 )(recap, is_custom=False)
             except Exception:  # noqa: BLE001
-                pass
+                logger.warning("recaps/mutations.py: non-fatal side-effect failed near line 4249", exc_info=True)
 
         return recap
 
@@ -4415,7 +4415,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                     decrement_stock_for_approved_recap, thread_sensitive=True
                 )(custom_recap, is_custom=True)
             except Exception:  # noqa: BLE001
-                pass
+                logger.warning("recaps/mutations.py: non-fatal side-effect failed near line 4417", exc_info=True)
             # Each brand slice mails its OWN brand's recipients (its event
             # and tenant), never the host brand's.
             for slice_id in slice_ids:
@@ -4446,7 +4446,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                         schedule_event_store_resolution, thread_sensitive=True
                     )(getattr(slice_recap, "event_id", None))
                 except Exception:  # noqa: BLE001
-                    pass
+                    logger.warning("recaps/mutations.py: non-fatal side-effect failed near line 4448", exc_info=True)
                 try:
                     from recaps.weekly_summary import schedule_weekly_summary_catchup
 
@@ -4457,7 +4457,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                         tenant_id=getattr(slice_recap, "tenant_id", None),
                     )
                 except Exception:  # noqa: BLE001
-                    pass
+                    logger.warning("recaps/mutations.py: non-fatal side-effect failed near line 4459", exc_info=True)
             try:
                 from events.recap_store_geocoder import schedule_event_store_resolution
 
@@ -4465,7 +4465,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                     schedule_event_store_resolution, thread_sensitive=True
                 )(getattr(custom_recap, "event_id", None))
             except Exception:  # noqa: BLE001
-                pass
+                logger.warning("recaps/mutations.py: non-fatal side-effect failed near line 4467", exc_info=True)
             try:
                 from recaps.weekly_summary import schedule_weekly_summary_catchup
 
@@ -4476,7 +4476,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                     tenant_id=getattr(custom_recap, "tenant_id", None),
                 )
             except Exception:  # noqa: BLE001
-                pass
+                logger.warning("recaps/mutations.py: non-fatal side-effect failed near line 4478", exc_info=True)
 
         return custom_recap
 
@@ -8762,8 +8762,8 @@ class RecapMutations:
                                 "no_device": intentional_no_device,
                             },
                         )
-                except Exception:
-                    pass
+                except Exception:  # noqa: BLE001
+                    logger.warning("recaps/mutations.py: non-fatal side-effect failed near line 8765", exc_info=True)
 
             return build_mutation_response(
                 types.NudgeRecapResponse,

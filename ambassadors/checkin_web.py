@@ -864,7 +864,7 @@ def ensure_walkup_booking(event, ambassador, actor):
 
             invalidate_sidebar_counts()
         except Exception:  # noqa: BLE001
-            pass
+            logger.warning("ambassadors/checkin_web.py: non-fatal side-effect failed near line 866", exc_info=True)
 
     if ambassador and not getattr(ambassador, "is_active", False):
         ambassador.is_active = True
@@ -883,7 +883,7 @@ def ensure_walkup_booking(event, ambassador, actor):
                 user=ambassador.user, tenant=event.tenant
             )
     except Exception:  # noqa: BLE001
-        pass
+        logger.warning("ambassadors/checkin_web.py: non-fatal side-effect failed near line 885", exc_info=True)
 
     return amb_event, created
 

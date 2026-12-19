@@ -13,6 +13,17 @@ on:
   push:
     branches:
       - develop
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - "pyrefly-baseline.json"
+      - "docker-compose.test.yml"
+      - "scripts/check_pyrefly_imports.py"
+      - "scripts/check_workflow_sync.py"
+      - "scripts/test_postgres.sh"
+      - ".github/workflows/tests.yml"
+      - ".github/workflows/ops-dispatch.yml"
+      - ".github/workflows/seed-workspace-preview.yml"
   # Manual trigger so you can re-deploy whenever (e.g. after rotating
   # a secret or env var without changing code).
   workflow_dispatch:
