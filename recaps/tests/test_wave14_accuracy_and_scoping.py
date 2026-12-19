@@ -576,7 +576,7 @@ def test_shelf_voice_hub_distributor_scope_offthread_and_shelf_summary_caching_o
     # shelf_summary uses cached_tenant_report with normalized scope params
     seen_cache_params: list[dict] = []
 
-    def _fake_report_cache(name, tid, params, fn):
+    def _fake_report_cache(name, tid, params, fn, **kwargs):
         seen_cache_params.append({"name": name, "tid": tid, "params": params})
         return {"visits": 0, "on_shelf": 0, "not_found": 0, "unclear": 0, "price_tag": 0, "unread_visits": 0, "not_found_stores": [], "not_found_more": 0}
 

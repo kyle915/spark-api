@@ -51,6 +51,8 @@ def test_stamp_sql_by_domain_structure_and_cached_tenant_report_domain():
     assert set(report_cache._STAMP_SQL_BY_DOMAIN.keys()) == {
         "core_recaps",
         "shelf_readings",
+        "events_requests",
+        "pilot_pos",
         "all",
     }
 

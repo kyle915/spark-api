@@ -85,7 +85,10 @@ def test_persist_provider_uploads_stores_gcs_urls_and_fails_open():
     img = SimpleUploadedFile("receipt.jpg", b"\xff\xd8\xff\xe0fakejpeg", content_type="image/jpeg")
     with (
         patch("utils.gcs.upload_bytes") as mock_upload,
-        patch("utils.gcs.public_url", side_effect=lambda b: f"https://storage.googleapis.com/spark/{b}"),
+        patch(
+            "utils.gcs.public_url",
+            side_effect=lambda b, **_kw: f"https://storage.googleapis.com/spark/{b}",
+        ),
     ):
         urls = _persist_provider_uploads([img], tenant_id=7, code="PA-7K3M", bucket_folder="receipts")
 

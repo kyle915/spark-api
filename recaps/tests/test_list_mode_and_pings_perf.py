@@ -349,7 +349,7 @@ class TestListModeAndPingsPerf(AmbassadorsGraphQLTestCase):
         assert bounded.data["events"]["totalCount"] == 106
         assert len(bounded.data["events"]["edges"]) == 106
 
-        # Unbounded date window keeps the conservative max_limit=100 cap
+        # Unbounded date window uses the Wave 38 max_limit=250 cap (returns all 106 rows here)
         unbounded = await self._execute_query_authenticated(
             BOUNDED_EVENTS_Q,
             {"first": 300, "filters": {"tenantId": str(self.tenant.id)}},
@@ -357,4 +357,5 @@ class TestListModeAndPingsPerf(AmbassadorsGraphQLTestCase):
             self.endpoint,
         )
         assert unbounded.errors is None, unbounded.errors
-        assert len(unbounded.data["events"]["edges"]) == 100
+        assert unbounded.data["events"]["totalCount"] == 106
+        assert len(unbounded.data["events"]["edges"]) == 106
