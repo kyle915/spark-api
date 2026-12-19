@@ -869,7 +869,7 @@ class EventQueries:
         else:
             queryset = queryset.order_by("-date")
 
-        page_max_limit = 500 if _is_bounded_event_date_window(filters) else 100
+        page_max_limit = 500 if _is_bounded_event_date_window(filters) else 250
         return await service.get_connection(
             tenant_id=resolved_tenant_id,
             q=q,
@@ -989,7 +989,7 @@ class EventQueries:
             "start_time"
         )
 
-        page_max_limit = 500 if _is_bounded_event_date_window(filters) else 100
+        page_max_limit = 500 if _is_bounded_event_date_window(filters) else 250
         return await service.get_connection(
             tenant_id=resolved_tenant_id,
             q=q,

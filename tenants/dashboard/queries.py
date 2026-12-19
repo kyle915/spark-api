@@ -18,7 +18,9 @@ import strawberry
 from django.db.models import (
     Case,
     Count,
+    Exists,
     IntegerField,
+    OuterRef,
     Prefetch,
     Q,
     Sum,
@@ -602,11 +604,15 @@ class DashboardQueries:
         user = info.context.request.user
 
         def _execute_sync() -> types.EventDashboardFilterOptions:
+            from recaps import models as recap_models
+
             # Get events that have recaps. Admins -> all tenants; a non-admin
             # is constrained to their own tenant(s).
             events_with_recaps = event_models.Event.objects.filter(
-                recaps__isnull=False
-            ).distinct()
+                Exists(
+                    recap_models.Recap.objects.filter(event_id=OuterRef("pk"))
+                )
+            )
             if allowed_tenant_ids is not None:
                 events_with_recaps = events_with_recaps.filter(
                     tenant_id__in=allowed_tenant_ids
@@ -792,11 +798,21 @@ class DashboardQueries:
                 return client_counted_q(prefix) if client_only else Q()
 
             # An event "has a recap" when it has one this caller is shown.
-            has_recap = (
-                (Q(recaps__isnull=False) & _visible("recaps__"))
-                | (Q(custom_recap__isnull=False) & _visible("custom_recap__"))
+            # Use Exists(...) subqueries per AGENTS.md to avoid reverse-join
+            # fan-out and PostgreSQL SELECT DISTINCT over wide columns.
+            has_legacy_recap_exists = Exists(
+                recap_models.Recap.objects.filter(
+                    _visible(""),
+                    event_id=OuterRef("pk"),
+                )
             )
-            has_legacy_recap = Q(recaps__isnull=False) & _visible("recaps__")
+            has_custom_recap_exists = Exists(
+                recap_models.CustomRecap.objects.filter(
+                    _visible(""),
+                    event_id=OuterRef("pk"),
+                )
+            )
+            has_recap = has_legacy_recap_exists | has_custom_recap_exists
 
             # Section short-circuit: None → full dashboard; otherwise only
             # compute requested sections and stub the rest.
@@ -843,14 +859,14 @@ class DashboardQueries:
             events_with_recaps = None
             if need_consumer_agg or need_monthly:
                 events_with_recaps = base_queryset.filter(
-                    has_legacy_recap
-                ).distinct()
+                    has_legacy_recap_exists
+                )
 
             # Key Metrics
             # "Events Run" = events that have a recap (legacy OR custom),
             # matching the Program-KPIs event count.
             if need_total_events:
-                total_events = base_queryset.filter(has_recap).distinct().count()
+                total_events = base_queryset.filter(has_recap).count()
 
             # Load custom-recap metrics once when any consumer/trend section needs them.
             if need_consumer_agg or need_monthly:
@@ -970,7 +986,7 @@ class DashboardQueries:
                     )
                     prev_events_qs = exclude_non_aggregate_recaps(prev_events_qs, "")
                     prev_events_count_cached = (
-                        prev_events_qs.filter(has_recap).distinct().count()
+                        prev_events_qs.filter(has_recap).count()
                     )
                 except ValueError:
                     prev_events_qs = None
@@ -983,8 +999,8 @@ class DashboardQueries:
                 if prev_events_qs is not None and prev_quarter_label is not None:
                     comparison_period = prev_quarter_label
                     prev_events_with_recaps = prev_events_qs.filter(
-                        has_legacy_recap
-                    ).distinct()
+                        has_legacy_recap_exists
+                    )
 
                     prev_consumer_data = recap_models.ConsumerEngagements.objects.filter(
                         _visible("recap__"),
@@ -1304,8 +1320,8 @@ class DashboardQueries:
             if want_global_kpis:
                 if events_with_recaps is None:
                     events_with_recaps = base_queryset.filter(
-                        has_legacy_recap
-                    ).distinct()
+                        has_legacy_recap_exists
+                    )
                 recap_queryset = recap_models.Recap.objects.filter(
                     _visible(""),
                     event__in=events_with_recaps,
@@ -1383,29 +1399,47 @@ class DashboardQueries:
                 goals_progress=None,
             )
 
-        # Generate cache key with Event Dashboard filter extraction
-        # Use tenant_id from filters if provided, otherwise use 0 for global cache
+        # Cache shared tenant dashboard payload (goals_progress=None) using
+        # versioned, stamp-safe report_cache for single-tenant views, with
+        # SHA-256 fallback for multi-tenant global admin views.
         tenant_id_for_cache = service._resolve_filter_tenant_id(filters) or 0
         filter_dict = service._extract_event_dashboard_filter_values(filters)
-        filter_str = json.dumps(sorted(filter_dict.items()), sort_keys=True)
-        filter_hash = hashlib.md5(filter_str.encode()).hexdigest()
         version = service._get_cache_version(
             'event_dashboard', tenant_id_for_cache)
         scope_token = await scope.cache_scope_token(info)
-        cache_key = (
-            f"dashboard:event_dashboard:{tenant_id_for_cache}:"
-            f"{scope_token}:v{version}:{filter_hash}"
-        )
         ttl = service._get_cache_ttl('event_dashboard')
 
-        # Try to get shared tenant dashboard payload from cache
-        from django.core.cache import cache
-        base_result = cache.get(cache_key)
-        if base_result is None:
-            # Cache miss - execute in a single pooled offthread hop
-            base_result = await run_offthread(_execute_sync)
-            # Cache only the shared tenant-level payload (goals_progress=None)
-            cache.set(cache_key, base_result, ttl)
+        if tenant_id_for_cache:
+            from recaps.report_cache import cached_tenant_report
+
+            base_result = await run_offthread(
+                lambda: cached_tenant_report(
+                    "event_dashboard",
+                    int(tenant_id_for_cache),
+                    {
+                        "scope": scope_token,
+                        "v": version,
+                        "f": filter_dict,
+                    },
+                    _execute_sync,
+                    ttl=ttl,
+                    deepcopy_result=False,
+                    domain="core_recaps",
+                )
+            )
+        else:
+            from django.core.cache import cache
+
+            filter_str = json.dumps(sorted(filter_dict.items()), sort_keys=True)
+            filter_hash = hashlib.sha256(filter_str.encode()).hexdigest()[:32]
+            cache_key = (
+                f"dashboard:event_dashboard:0:"
+                f"{scope_token}:v{version}:{filter_hash}"
+            )
+            base_result = cache.get(cache_key)
+            if base_result is None:
+                base_result = await run_offthread(_execute_sync)
+                cache.set(cache_key, base_result, ttl)
 
         wanted_sections = _normalize_event_dashboard_sections(
             getattr(filters, "sections", None) if filters else None

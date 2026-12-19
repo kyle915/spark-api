@@ -78,6 +78,7 @@ def public_program_view(request: HttpRequest, token: str) -> JsonResponse:
             lambda: build_program_share(tenant),
             ttl=300,
             deepcopy_result=False,
+            domain="core_recaps",
         )
     except Exception as exc:  # noqa: BLE001
         logger.exception("public program page failed for tenant=%s: %s", tenant_id, exc)

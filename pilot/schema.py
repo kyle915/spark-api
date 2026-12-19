@@ -1151,6 +1151,72 @@ def _serialize_action(act: StoreRecommendationAction) -> StoreActionItem:
     )
 
 
+def _selected_subfields(info: strawberry.Info) -> frozenset[str] | None:
+    """Return normalized child field names requested on the current GraphQL field.
+
+    Returns ``None`` (compute everything) when ``selected_fields`` is unavailable
+    or contains an unexpanded fragment spread so Relay callers never lose fields.
+    """
+    fields = getattr(info, "selected_fields", None)
+    if not fields:
+        return None
+    names: set[str] = set()
+
+    def _collect(selections) -> bool:
+        for sel in selections or ():
+            kind = type(sel).__name__
+            if kind == "FragmentSpread":
+                return False
+            if kind == "InlineFragment":
+                if not _collect(getattr(sel, "selections", None)):
+                    return False
+                continue
+            sel_name = getattr(sel, "name", None)
+            if sel_name:
+                names.add(str(sel_name).replace("_", "").lower())
+        return True
+
+    for root in fields:
+        if not _collect(getattr(root, "selections", None)):
+            return None
+    return frozenset(names) if names else None
+
+
+def _resolve_evidence_proof_url(ev) -> str:
+    """Resolve a CostEvidenceLink proof URL or recap_file blob key via media_url()."""
+    from utils.gcs import extract_blob_name_from_url
+    from utils.private_media import media_url
+
+    raw = (getattr(ev, "proof_url", None) or "").strip()
+    bucket = (getattr(settings, "GS_BUCKET_NAME", "") or "").strip()
+    if raw:
+        if raw.startswith(("http://", "https://")):
+            is_app_media = "/api/public/media/" in raw
+            is_own_gcs = bool(bucket and f"storage.googleapis.com/{bucket}/" in raw)
+            if is_app_media or is_own_gcs:
+                blob = extract_blob_name_from_url(raw)
+                if blob:
+                    return media_url(blob) or raw
+            return raw
+        blob = extract_blob_name_from_url(raw)
+        if blob:
+            return media_url(blob) or raw
+        return raw
+
+    if getattr(ev, "recap_file_id", None) and getattr(ev, "recap_file", None):
+        file_field = getattr(ev.recap_file, "url", None)
+        raw_blob = (getattr(file_field, "name", None) or "").strip()
+        if not raw_blob and isinstance(file_field, str):
+            raw_blob = file_field.strip()
+        if not raw_blob:
+            return ""
+        blob = extract_blob_name_from_url(raw_blob)
+        if blob:
+            return media_url(blob) or raw_blob
+        return raw_blob
+    return ""
+
+
 @strawberry.type
 class PilotQueries:
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
@@ -1168,175 +1234,203 @@ class PilotQueries:
         self, info: strawberry.Info, tenant_id: strawberry.ID | None = None
     ) -> WorkspaceOverview:
         def _run():
+            selected = _selected_subfields(info)
+            want_providers = selected is None or "providers" in selected
+            want_members = selected is None or "members" in selected
+            want_invitations = selected is None or "invitations" in selected
+            want_audits = selected is None or "auditlogs" in selected
+            want_assignments = selected is None or "assignments" in selected
+            want_programs = selected is None or "programs" in selected
+            want_stores = selected is None or "stores" in selected
+            want_products = selected is None or "products" in selected
+
             access = _access_for_info(info, tenant_id)
             profile = ensure_workspace_profile(access.tenant)
 
-            rules_by_prov = {
-                r.provider_id: r
-                for r in ProviderSourceInclusionRule.objects.filter(
-                    tenant=access.tenant
-                )
-            }
-            prov_ids = set(rules_by_prov.keys()) | set(
-                WorkspaceMembership.objects.filter(
-                    tenant=access.tenant
-                )
-                .exclude(provider_id=None)
-                .values_list("provider_id", flat=True)
-            ) | set(
-                ProviderAssignment.objects.filter(tenant=access.tenant).values_list(
-                    "provider_id", flat=True
-                )
-            )
-            if access.is_provider_scoped and access.provider:
-                prov_ids = {access.provider.id}
-
             providers_out: list[ProviderOrgItem] = []
-            for p in ProviderOrganization.objects.filter(
-                id__in=prov_ids, is_active=True
-            ).order_by("name"):
-                rule = rules_by_prov.get(p.id)
-                providers_out.append(
-                    ProviderOrgItem(
-                        uuid=str(p.uuid),
-                        name=p.name,
-                        slug=p.slug,
-                        contact_email=p.contact_email,
-                        is_ignite_managed=p.is_ignite_managed,
-                        include_in_combined_reporting=(
-                            rule.include_in_combined_reporting if rule else True
-                        ),
-                        inclusion_notes=rule.notes if rule else "",
+            if want_providers:
+                rules_by_prov = {
+                    int(getattr(r, "provider_id")): r
+                    for r in ProviderSourceInclusionRule.objects.filter(
+                        tenant=access.tenant
+                    )
+                }
+                prov_ids = set(rules_by_prov.keys()) | set(
+                    WorkspaceMembership.objects.filter(
+                        tenant=access.tenant
+                    )
+                    .exclude(provider_id=None)
+                    .values_list("provider_id", flat=True)
+                ) | set(
+                    ProviderAssignment.objects.filter(tenant=access.tenant).values_list(
+                        "provider_id", flat=True
                     )
                 )
+                if access.is_provider_scoped and access.provider:
+                    prov_ids = {access.provider.id}
+
+                for p in ProviderOrganization.objects.filter(
+                    id__in=prov_ids, is_active=True
+                ).order_by("name"):
+                    rule = rules_by_prov.get(p.id)
+                    providers_out.append(
+                        ProviderOrgItem(
+                            uuid=str(p.uuid),
+                            name=p.name,
+                            slug=p.slug,
+                            contact_email=p.contact_email,
+                            is_ignite_managed=p.is_ignite_managed,
+                            include_in_combined_reporting=(
+                                rule.include_in_combined_reporting if rule else True
+                            ),
+                            inclusion_notes=rule.notes if rule else "",
+                        )
+                    )
 
             members_out: list[WorkspaceMemberItem] = []
             invitations_out: list[WorkspaceInvitationItem] = []
             audits_out: list[WorkspaceAuditItem] = []
 
             if access.can_view_brand_consolidated:
-                for m in (
-                    WorkspaceMembership.objects.select_related("user", "provider")
-                    .filter(tenant=access.tenant)
-                    .order_by("status", "user__email")
-                ):
-                    full_name = (
-                        f"{m.user.first_name or ''} {m.user.last_name or ''}".strip()
-                        or m.user.email
-                    )
-                    members_out.append(
-                        WorkspaceMemberItem(
-                            uuid=str(m.uuid),
-                            user_id=m.user_id,
-                            email=m.user.email,
-                            full_name=full_name,
-                            workspace_role=m.workspace_role,
-                            provider_uuid=(
-                                str(m.provider.uuid) if m.provider else None
-                            ),
-                            provider_name=(
-                                m.provider.name if m.provider else None
-                            ),
-                            can_approve_recaps=m.can_approve_recaps,
-                            can_approve_finance=m.can_approve_finance,
-                            can_approve_spend=m.can_approve_spend,
-                            status=m.status,
-                            created_at=m.created_at.isoformat(),
+                if want_members:
+                    for m in (
+                        WorkspaceMembership.objects.select_related("user", "provider")
+                        .filter(tenant=access.tenant)
+                        .order_by("status", "user__email")
+                    ):
+                        full_name = (
+                            f"{m.user.first_name or ''} {m.user.last_name or ''}".strip()
+                            or m.user.email
                         )
-                    )
-                for inv in (
-                    WorkspaceInvitation.objects.select_related("provider")
-                    .filter(tenant=access.tenant)
-                    .order_by("-created_at")[:50]
-                ):
-                    invitations_out.append(
-                        WorkspaceInvitationItem(
-                            uuid=str(inv.uuid),
-                            email=inv.email,
-                            workspace_role=inv.workspace_role,
-                            provider_name=(
-                                inv.provider.name if inv.provider else None
-                            ),
-                            status=inv.status,
-                            token=inv.token if access.is_brand_admin else "",
-                            expires_at=inv.expires_at.isoformat(),
+                        members_out.append(
+                            WorkspaceMemberItem(
+                                uuid=str(m.uuid),
+                                user_id=m.user_id,
+                                email=m.user.email,
+                                full_name=full_name,
+                                workspace_role=m.workspace_role,
+                                provider_uuid=(
+                                    str(m.provider.uuid) if m.provider else None
+                                ),
+                                provider_name=(
+                                    m.provider.name if m.provider else None
+                                ),
+                                can_approve_recaps=m.can_approve_recaps,
+                                can_approve_finance=m.can_approve_finance,
+                                can_approve_spend=m.can_approve_spend,
+                                status=m.status,
+                                created_at=m.created_at.isoformat(),
+                            )
                         )
-                    )
-                for log in (
-                    WorkspaceAuditLog.objects.select_related("actor")
-                    .filter(tenant=access.tenant)
-                    .order_by("-created_at")[:60]
-                ):
-                    audits_out.append(
-                        WorkspaceAuditItem(
-                            uuid=str(log.uuid),
-                            actor_email=log.actor.email if log.actor else None,
-                            category=log.category,
-                            action=log.action,
-                            summary=log.summary,
-                            created_at=log.created_at.isoformat(),
+                if want_invitations:
+                    for inv in (
+                        WorkspaceInvitation.objects.select_related("provider")
+                        .filter(tenant=access.tenant)
+                        .order_by("-created_at")[:50]
+                    ):
+                        invitations_out.append(
+                            WorkspaceInvitationItem(
+                                uuid=str(inv.uuid),
+                                email=inv.email,
+                                workspace_role=inv.workspace_role,
+                                provider_name=(
+                                    inv.provider.name if inv.provider else None
+                                ),
+                                status=inv.status,
+                                token=inv.token if access.is_brand_admin else "",
+                                expires_at=inv.expires_at.isoformat(),
+                            )
                         )
+                if want_audits:
+                    for log in (
+                        WorkspaceAuditLog.objects.select_related("actor")
+                        .filter(tenant=access.tenant)
+                        .order_by("-created_at")[:60]
+                    ):
+                        audits_out.append(
+                            WorkspaceAuditItem(
+                                uuid=str(log.uuid),
+                                actor_email=log.actor.email if log.actor else None,
+                                category=log.category,
+                                action=log.action,
+                                summary=log.summary,
+                                created_at=log.created_at.isoformat(),
+                            )
+                        )
+
+            assignments_out: list[ProviderAssignmentItem] = []
+            if want_assignments:
+                assign_qs = ProviderAssignment.objects.select_related(
+                    "provider", "event_type", "canonical_visit"
+                ).filter(tenant=access.tenant)
+                if access.is_provider_scoped:
+                    if access.provider:
+                        assign_qs = assign_qs.filter(
+                            provider=access.provider
+                        ).exclude(status=ProviderAssignment.STATUS_REVOKED)
+                    else:
+                        assign_qs = assign_qs.none()
+
+                assignments_out = [
+                    ProviderAssignmentItem(
+                        uuid=str(a.uuid),
+                        provider_uuid=str(a.provider.uuid),
+                        provider_name=a.provider.name,
+                        scope_type=a.scope_type,
+                        program_name=a.event_type.name if a.event_type else None,
+                        visit_uuid=(
+                            str(a.canonical_visit.uuid)
+                            if a.canonical_visit
+                            else None
+                        ),
+                        store_label=(
+                            a.canonical_visit.store_label
+                            if a.canonical_visit
+                            else None
+                        ),
+                        status=a.status,
+                        submission_code=(
+                            "" if a.status == ProviderAssignment.STATUS_REVOKED else a.submission_code
+                        ),
+                        due_date=a.due_date.isoformat() if a.due_date else None,
+                        notes=a.notes,
+                        response_note=a.response_note,
                     )
+                    for a in assign_qs.order_by("-created_at")[:100]
+                ]
 
-            assign_qs = ProviderAssignment.objects.select_related(
-                "provider", "event_type", "canonical_visit"
-            ).filter(tenant=access.tenant)
-            if access.is_provider_scoped:
-                if access.provider:
-                    assign_qs = assign_qs.filter(
-                        provider=access.provider
-                    ).exclude(status=ProviderAssignment.STATUS_REVOKED)
-                else:
-                    assign_qs = assign_qs.none()
-
-            assignments_out = [
-                ProviderAssignmentItem(
-                    uuid=str(a.uuid),
-                    provider_uuid=str(a.provider.uuid),
-                    provider_name=a.provider.name,
-                    scope_type=a.scope_type,
-                    program_name=a.event_type.name if a.event_type else None,
-                    visit_uuid=(
-                        str(a.canonical_visit.uuid)
-                        if a.canonical_visit
-                        else None
-                    ),
-                    store_label=(
-                        a.canonical_visit.store_label
-                        if a.canonical_visit
-                        else None
-                    ),
-                    status=a.status,
-                    submission_code=(
-                        "" if a.status == ProviderAssignment.STATUS_REVOKED else a.submission_code
-                    ),
-                    due_date=a.due_date.isoformat() if a.due_date else None,
-                    notes=a.notes,
-                    response_note=a.response_note,
-                )
-                for a in assign_qs.order_by("-created_at")[:100]
-            ]
-
-            programs = [
-                SimpleCatalogItem(id=et.id, name=et.name, subtitle=et.slug or "")
-                for et in EventType.objects.filter(tenant=access.tenant).order_by("name")
-            ]
-            stores = [
-                SimpleCatalogItem(
-                    id=r.id,
-                    name=r.name,
-                    subtitle=r.address or "",
-                )
-                for r in Retailer.objects.filter(tenant=access.tenant).order_by("name")[:200]
-            ]
-            products = [
-                SimpleCatalogItem(
-                    id=p.id,
-                    name=p.name,
-                    subtitle=p.description or "",
-                )
-                for p in Product.objects.filter(tenant=access.tenant).order_by("name")[:200]
-            ]
+            programs = (
+                [
+                    SimpleCatalogItem(id=et.id, name=et.name, subtitle=et.slug or "")
+                    for et in EventType.objects.filter(tenant=access.tenant).order_by("name")
+                ]
+                if want_programs
+                else []
+            )
+            stores = (
+                [
+                    SimpleCatalogItem(
+                        id=r.id,
+                        name=r.name,
+                        subtitle=r.address or "",
+                    )
+                    for r in Retailer.objects.filter(tenant=access.tenant).order_by("name")[:200]
+                ]
+                if want_stores
+                else []
+            )
+            products = (
+                [
+                    SimpleCatalogItem(
+                        id=p.id,
+                        name=p.name,
+                        subtitle=p.description or "",
+                    )
+                    for p in Product.objects.filter(tenant=access.tenant).order_by("name")[:200]
+                ]
+                if want_products
+                else []
+            )
 
             return WorkspaceOverview(
                 tenant_uuid=str(access.tenant.uuid),
@@ -1489,21 +1583,43 @@ class PilotQueries:
         provider_uuid: str | None = None,
     ) -> list[CanonicalVisitItem]:
         def _run():
-            access = _access_for_info(info)
-            if access.can_view_brand_consolidated:
-                sync_existing_events_to_canonical_visits(access.tenant)
-            qs = (
-                CanonicalVisit.objects.select_related("primary_provider")
-                .prefetch_related(
-                    "submissions",
-                    "submissions__provider",
-                    "cost_lines",
-                    "cost_lines__provider",
-                    "cost_lines__evidence_links",
-                    "cost_lines__evidence_links__recap_file",
-                )
-                .filter(access.allowed_canonical_visits_q())
+            selected = _selected_subfields(info)
+            want_submissions = selected is None or "submissions" in selected
+            want_cost_lines = selected is None or "costlines" in selected
+            want_cost_summary = selected is None or bool(
+                selected
+                & {
+                    "totalcost",
+                    "supportedcost",
+                    "iscostincomplete",
+                    "settlementstatus",
+                    "evidencestatus",
+                    "costpersample",
+                    "costperobservedunit",
+                    "efficiencywithheldreason",
+                }
             )
+            need_cost_lines = want_cost_lines or want_cost_summary
+
+            access = _access_for_info(info)
+            prefetches: list[str] = []
+            if want_submissions:
+                prefetches.extend(["submissions", "submissions__provider"])
+            if need_cost_lines and access.can_view_brand_consolidated:
+                prefetches.extend(
+                    [
+                        "cost_lines",
+                        "cost_lines__provider",
+                        "cost_lines__evidence_links",
+                        "cost_lines__evidence_links__recap_file",
+                    ]
+                )
+
+            qs = CanonicalVisit.objects.select_related("primary_provider").filter(
+                access.allowed_canonical_visits_q()
+            )
+            if prefetches:
+                qs = qs.prefetch_related(*prefetches)
             p_start = _opt_date(period_start)
             p_end = _opt_date(period_end)
             if p_start:
@@ -1519,83 +1635,84 @@ class PilotQueries:
             for v in qs.order_by("-visit_date", "-id")[:150]:
                 v_lines = (
                     list(v.cost_lines.all())
-                    if access.can_view_brand_consolidated
+                    if need_cost_lines and access.can_view_brand_consolidated
                     else []
                 )
-                csum = compute_visit_cost_summary(v, v_lines)
-                subs = [
-                    VisitSubmissionItem(
-                        uuid=str(s.uuid),
-                        provider_name=s.provider.name if s.provider else None,
-                        source_kind=s.source_kind,
-                        provider_event_id=s.provider_event_id,
-                        recap_status=s.recap_status,
-                        exclude_from_aggregates=s.exclude_from_aggregates,
-                        version=s.version,
-                        samples_distributed=s.samples_distributed,
-                        consumers_sampled=s.consumers_sampled,
-                        rep_observed_units=s.rep_observed_units,
-                        notes=s.notes,
-                    )
-                    for s in v.submissions.all()
-                    if access.can_view_brand_consolidated
-                    or (access.provider and s.provider_id == access.provider.id)
-                ]
-                lines_out = [
-                    CostLineItem(
-                        uuid=str(cl.uuid),
-                        category=cl.category,
-                        source_type=cl.source_type,
-                        description=cl.description,
-                        amount=str(cl.amount) if cl.amount is not None else None,
-                        is_confirmed_zero=cl.is_confirmed_zero,
-                        settlement_status=cl.settlement_status,
-                        evidence_status=cl.evidence_status,
-                        allocation_percentage=(
-                            str(cl.allocation_percentage)
-                            if cl.allocation_percentage is not None
-                            else None
-                        ),
-                        provider_name=(
-                            cl.provider.name if cl.provider else None
-                        ),
-                        evidence_count=len(list(cl.evidence_links.all())),
-                        has_unitemized_proof=any(
-                            not ev.is_itemized
-                            for ev in cl.evidence_links.all()
-                        ),
-                        evidences=[
-                            CostEvidenceItem(
-                                uuid=str(ev.uuid),
-                                label=(
-                                    (ev.label or "").strip()
-                                    or (
-                                        getattr(ev.recap_file, "name", "")
-                                        if ev.recap_file_id and ev.recap_file
-                                        else ""
-                                    )
-                                    or "Receipt proof"
-                                ),
-                                proof_url=(
-                                    (ev.proof_url or "").strip()
-                                    or (
-                                        str(getattr(ev.recap_file, "url", "") or "").strip()
-                                        if ev.recap_file_id and ev.recap_file
-                                        else ""
-                                    )
-                                ),
-                                verified_amount=(
-                                    str(ev.verified_amount)
-                                    if ev.verified_amount is not None
-                                    else None
-                                ),
-                                is_itemized=bool(ev.is_itemized),
-                            )
-                            for ev in cl.evidence_links.all()
-                        ],
-                    )
-                    for cl in v_lines
-                ]
+                csum = compute_visit_cost_summary(v, v_lines) if want_cost_summary else None
+                subs = (
+                    [
+                        VisitSubmissionItem(
+                            uuid=str(s.uuid),
+                            provider_name=s.provider.name if s.provider else None,
+                            source_kind=s.source_kind,
+                            provider_event_id=s.provider_event_id,
+                            recap_status=s.recap_status,
+                            exclude_from_aggregates=s.exclude_from_aggregates,
+                            version=s.version,
+                            samples_distributed=s.samples_distributed,
+                            consumers_sampled=s.consumers_sampled,
+                            rep_observed_units=s.rep_observed_units,
+                            notes=s.notes,
+                        )
+                        for s in getattr(v, "submissions").all()
+                        if access.can_view_brand_consolidated
+                        or (access.provider and s.provider_id == access.provider.id)
+                    ]
+                    if want_submissions
+                    else []
+                )
+                lines_out = (
+                    [
+                        CostLineItem(
+                            uuid=str(cl.uuid),
+                            category=cl.category,
+                            source_type=cl.source_type,
+                            description=cl.description,
+                            amount=str(cl.amount) if cl.amount is not None else None,
+                            is_confirmed_zero=cl.is_confirmed_zero,
+                            settlement_status=cl.settlement_status,
+                            evidence_status=cl.evidence_status,
+                            allocation_percentage=(
+                                str(cl.allocation_percentage)
+                                if cl.allocation_percentage is not None
+                                else None
+                            ),
+                            provider_name=(
+                                cl.provider.name if cl.provider else None
+                            ),
+                            evidence_count=len(list(getattr(cl, "evidence_links").all())),
+                            has_unitemized_proof=any(
+                                not ev.is_itemized
+                                for ev in getattr(cl, "evidence_links").all()
+                            ),
+                            evidences=[
+                                CostEvidenceItem(
+                                    uuid=str(ev.uuid),
+                                    label=(
+                                        (ev.label or "").strip()
+                                        or (
+                                            getattr(ev.recap_file, "name", "")
+                                            if ev.recap_file_id and ev.recap_file
+                                            else ""
+                                        )
+                                        or "Receipt proof"
+                                    ),
+                                    proof_url=_resolve_evidence_proof_url(ev),
+                                    verified_amount=(
+                                        str(ev.verified_amount)
+                                        if ev.verified_amount is not None
+                                        else None
+                                    ),
+                                    is_itemized=bool(ev.is_itemized),
+                                )
+                                for ev in getattr(cl, "evidence_links").all()
+                            ],
+                        )
+                        for cl in v_lines
+                    ]
+                    if want_cost_lines
+                    else []
+                )
                 out.append(
                     CanonicalVisitItem(
                         uuid=str(v.uuid),
@@ -1617,33 +1734,36 @@ class PilotQueries:
                         rep_observed_units=v.rep_observed_units,
                         total_cost=(
                             str(csum.total_cost)
-                            if access.can_view_brand_consolidated
+                            if csum is not None
+                            and access.can_view_brand_consolidated
                             and csum.total_cost is not None
                             else None
                         ),
                         supported_cost=(
                             str(csum.supported_cost)
-                            if access.can_view_brand_consolidated
+                            if csum is not None and access.can_view_brand_consolidated
                             else "0.00"
                         ),
-                        is_cost_incomplete=csum.is_incomplete,
-                        settlement_status=csum.settlement_status,
-                        evidence_status=csum.evidence_status,
+                        is_cost_incomplete=csum.is_incomplete if csum is not None else False,
+                        settlement_status=csum.settlement_status if csum is not None else "",
+                        evidence_status=csum.evidence_status if csum is not None else "",
                         cost_per_sample=(
                             str(csum.cost_per_sample)
-                            if access.can_view_brand_consolidated
+                            if csum is not None
+                            and access.can_view_brand_consolidated
                             and csum.cost_per_sample is not None
                             else None
                         ),
                         cost_per_observed_unit=(
                             str(csum.cost_per_observed_unit)
-                            if access.can_view_brand_consolidated
+                            if csum is not None
+                            and access.can_view_brand_consolidated
                             and csum.cost_per_observed_unit is not None
                             else None
                         ),
                         efficiency_withheld_reason=(
                             csum.efficiency_withheld_reason
-                            if access.can_view_brand_consolidated
+                            if csum is not None and access.can_view_brand_consolidated
                             else None
                         ),
                         submissions=subs,
@@ -1750,6 +1870,7 @@ class PilotQueries:
                 },
                 _compute,
                 deepcopy_result=False,
+                domain="pilot_pos",
             )
 
         return await run_offthread(_run)
@@ -1764,6 +1885,8 @@ class PilotQueries:
         store_key: str | None = None,
         period_start: str | None = None,
         period_end: str | None = None,
+        limit: int | None = None,
+        offset: int | None = None,
     ) -> FinanceQueueView:
         def _run():
             access = _access_for_info(info)
@@ -1772,7 +1895,6 @@ class PilotQueries:
                     "Outside providers cannot view the finance review queue."
                 )
             try:
-                evaluate_finance_exceptions(access.tenant)
                 excs = list_finance_exceptions(
                     access,
                     exception_type=exception_type,
@@ -1781,6 +1903,8 @@ class PilotQueries:
                     store_key=store_key,
                     period_start=_opt_date(period_start),
                     period_end=_opt_date(period_end),
+                    limit=limit,
+                    offset=offset,
                 )
             except PlanEntitlementError as exc:
                 return FinanceQueueView(
@@ -2195,6 +2319,7 @@ class PilotQueries:
                 },
                 _compute,
                 deepcopy_result=False,
+                domain="pilot_pos",
             )
 
         return await run_offthread(_run)
@@ -2460,6 +2585,7 @@ class PilotQueries:
                 },
                 _compute,
                 deepcopy_result=False,
+                domain="pilot_pos",
             )
 
         return await run_offthread(_run)
@@ -2978,6 +3104,7 @@ class PilotQueries:
                 },
                 _compute,
                 deepcopy_result=False,
+                domain="pilot_pos",
             )
 
         return await run_offthread(_run)
@@ -3863,6 +3990,40 @@ class PilotMutations:
                     description=description,
                 )
                 return PilotMutationOutcome(ok=True, target_uuid=str(src.uuid))
+            except Exception as exc:  # noqa: BLE001
+                return PilotMutationOutcome(ok=False, error=str(exc))
+
+        return await sync_to_async(_run, thread_sensitive=True)()
+
+    @strawberry.mutation(permission_classes=[StrictIsAuthenticated])
+    async def refresh_finance_queue(
+        self,
+        info: strawberry.Info,
+        tenant_id: strawberry.ID | None = None,
+        sync_visits: bool = True,
+    ) -> PilotMutationOutcome:
+        """Explicitly sync canonical visits and re-evaluate finance exceptions."""
+
+        def _run():
+            try:
+                access = _access_for_info(info, tenant_id=tenant_id)
+                if not access.can_view_brand_consolidated:
+                    raise PermissionError(
+                        "Outside providers cannot refresh the finance review queue."
+                    )
+                require_plan_feature(
+                    access.tenant,
+                    "allows_finance_review_queue",
+                    feature_label="Finance review queue",
+                    required_plan="pro",
+                )
+                if sync_visits:
+                    sync_existing_events_to_canonical_visits(access.tenant)
+                active = evaluate_finance_exceptions(access.tenant)
+                return PilotMutationOutcome(
+                    ok=True,
+                    status=f"evaluated:{len(active)}",
+                )
             except Exception as exc:  # noqa: BLE001
                 return PilotMutationOutcome(ok=False, error=str(exc))
 

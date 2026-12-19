@@ -131,7 +131,7 @@ def _persist_provider_uploads(
                 urls.append(safe_name)
                 continue
             upload_bytes(blob_name, data, content_type=ct)
-            urls.append(public_url(blob_name) or blob_name)
+            urls.append(public_url(blob_name, durable=True) or blob_name)
         except Exception:  # noqa: BLE001 — fail open in local/test without GCS creds
             logger.warning(
                 "provider upload GCS persist skipped for %s (falling back to filename)",

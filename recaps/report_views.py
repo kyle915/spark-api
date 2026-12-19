@@ -283,6 +283,7 @@ def _public_report_sync(token: str) -> HttpResponse:
             ttl=180,
             deepcopy_result=False,
             should_cache=lambda r: r is not None,
+            domain="core_recaps",
         )
     else:
         report_dict = _compute_dict()

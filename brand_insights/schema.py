@@ -772,6 +772,7 @@ class BrandInsightPacingQueries:
                     chains=norm_chains or None,
                 ),
                 deepcopy_result=False,
+                domain="pilot_pos",
             )
             return _serialize_pacing_bundle(
                 pacing,
@@ -855,6 +856,7 @@ class BrandInsightPacingQueries:
                 _compute,
                 ttl=60,
                 deepcopy_result=False,
+                domain="all",
             )
 
         try:

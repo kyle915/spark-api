@@ -261,6 +261,7 @@ def recap_facts(
             distributor_ids=distributor_ids,
         ),
         deepcopy_result=False,
+        domain="core_recaps",
     )
     return [dict(r) for r in cached]
 

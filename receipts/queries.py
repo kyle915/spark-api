@@ -37,11 +37,9 @@ from utils.graphql.relay import (
     connection_from_queryset_async,
 )
 
-# Page ceiling for the receipts admin queue. The web admin loads a tenant's
-# receipts and filters client-side, so we lift the default 50 cap the same
-# way the recaps list does (RECAPS_LIST_MAX_LIMIT). default_limit is left at
-# the service default, so callers passing no `first` still get a small page.
-RECEIPTS_LIST_MAX_LIMIT = 2000
+# Page ceiling for the receipts admin queue. Lowered to 500 to bound memory
+# and serialization cost per request while supporting Relay cursor pagination.
+RECEIPTS_LIST_MAX_LIMIT = 500
 
 
 # ---------------------------------------------------------------------------
@@ -57,7 +55,7 @@ async def _enforce_client_tenant(
     filters_tenant_id: int | None,
 ) -> int | None:
     user = await service.get_user(info)
-    role_slug = service.get_role_slug(user)
+    role_slug = await run_offthread(service.get_role_slug, user)
     if role_slug == "client":
         tenant = await service.get_user_tenant(info, tenant_id=filters_tenant_id)
         return tenant.id
@@ -322,7 +320,7 @@ class ReceiptQueries:
 
         # Tenant gate: client-role users may only address their own tenant's
         # events. Admins pass through.
-        if service.get_role_slug(user) == "client":
+        if await run_offthread(service.get_role_slug, user) == "client":
             user_tenant = await service.get_user_tenant(info)
             if event.tenant_id != user_tenant.id:
                 raise GraphQLError("Event not found.")
@@ -697,6 +695,7 @@ class ReceiptQueries:
                 _compute,
                 ttl=300,
                 deepcopy_result=False,
+                domain="pilot_pos",
             )
 
         return await run_offthread(_build)

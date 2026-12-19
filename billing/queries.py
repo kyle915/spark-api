@@ -136,6 +136,10 @@ class InvoiceQueriesService(SparkGraphQLMixin):
         return queryset.order_by("-created_at")
 
 
+INVOICES_DEFAULT_LIMIT = 200
+INVOICES_MAX_LIMIT = 500
+
+
 @strawberry.type
 class BillingQueries:
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
@@ -143,6 +147,8 @@ class BillingQueries:
         self,
         info: strawberry.Info,
         filters: InvoiceFiltersInput | None = None,
+        limit: int | None = None,
+        offset: int | None = None,
     ) -> list[types.InvoiceType]:
         """Tenant-scoped list of invoices (excludes soft-deleted; newest first)."""
         await _require_admin_or_client(info)
@@ -169,11 +175,17 @@ class BillingQueries:
         if not is_admin and status and status.strip().lower() == models.Invoice.STATUS_DRAFT:
             return []
 
+        eff_limit = (
+            INVOICES_DEFAULT_LIMIT
+            if limit is None
+            else max(1, min(int(limit), INVOICES_MAX_LIMIT))
+        )
+        eff_offset = 0 if offset is None else max(0, int(offset))
         queryset = service.get_ordered_queryset(
             tenant_id=tenant_id,
             status=status,
             exclude_drafts=not is_admin,
-        )
+        )[eff_offset : eff_offset + eff_limit]
         return await run_offthread(list, queryset)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])

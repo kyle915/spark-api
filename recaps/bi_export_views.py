@@ -290,6 +290,11 @@ def _handle_bi_csv_export(request: HttpRequest, dataset: str) -> HttpResponse:
         )
         return render_dataset_csv(headers, rows)
 
+    bi_domain = (
+        "shelf_readings"
+        if ds == "shelf"
+        else ("pilot_pos" if ds in {"pos", "rebates"} else "core_recaps")
+    )
     csv_body = cached_tenant_report(
         f"bi_csv:{ds}",
         tenant.id,
@@ -297,6 +302,7 @@ def _handle_bi_csv_export(request: HttpRequest, dataset: str) -> HttpResponse:
         _build_csv,
         ttl=300,
         deepcopy_result=False,
+        domain=bi_domain,
     )
     slug = (tenant.slug or "brand").strip() or "brand"
     resp = HttpResponse(csv_body, content_type="text/csv; charset=utf-8")

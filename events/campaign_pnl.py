@@ -255,6 +255,7 @@ class CampaignPnlQueries:
                             _tid, _name, start, end
                         ),
                         deepcopy_result=False,
+                        domain="pilot_pos",
                     )
                     if entry is None:
                         continue
@@ -318,6 +319,7 @@ class CampaignPnlQueries:
                         }
                     ),
                     deepcopy_result=False,
+                    domain="pilot_pos",
                 )
 
             # Which tenants are in scope AND actually have events in range.

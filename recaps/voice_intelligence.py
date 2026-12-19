@@ -516,6 +516,7 @@ def build_voice_intelligence(
             distributor_ids=norm_dist,
         ),
         deepcopy_result=False,
+        domain="core_recaps",
     )
 
 

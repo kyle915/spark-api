@@ -1108,6 +1108,7 @@ def _build_plan_results(
             include_internal_labor=include_internal_labor,
         ),
         ttl=300,
+        domain="all",
     )
 
 

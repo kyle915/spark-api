@@ -393,6 +393,7 @@ def build_month_highlight(
             distributor_ids=norm_dist or None,
         ),
         deepcopy_result=False,
+        domain="core_recaps",
     )
 
 

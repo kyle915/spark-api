@@ -413,6 +413,7 @@ def tenant_field_efficiency(
             chains=norm_chains,
             distributor_ids=norm_dist or None,
         ),
+        domain="core_recaps",
     )
 
 

@@ -30,12 +30,21 @@ class AiConnection:
 
 
 @strawberry.type
+class AiToolUsage:
+    tool: str
+    calls_last_30_days: int
+    errors_last_30_days: int
+    avg_latency_ms: int | None = None
+
+
+@strawberry.type
 class AiConnectorInfo:
     connector_url: str
     help_url: str
     daily_call_limit: int
     is_admin_view: bool
     connections: list[AiConnection]
+    tool_usage_last_30_days: list[AiToolUsage] = strawberry.field(default_factory=list)
 
 
 @strawberry.type
@@ -88,6 +97,44 @@ def _connections_for(user_id: int, *, everyone: bool) -> list[AiConnection]:
     ]
 
 
+def _tool_usage_for(user_id: int, *, everyone: bool) -> list[AiToolUsage]:
+    from datetime import timedelta
+
+    from django.db.models import Avg, Count, Q
+
+    from .models import McpToolCall
+
+    since = timezone.now() - timedelta(days=30)
+    qs = McpToolCall.objects.filter(
+        created_at__gte=since,
+        connection__revoked_at__isnull=True,
+    )
+    if not everyone:
+        qs = qs.filter(connection__user_id=user_id)
+    rows = (
+        qs.values("tool")
+        .annotate(
+            calls=Count("id"),
+            errors=Count("id", filter=~Q(status=McpToolCall.STATUS_OK)),
+            avg_latency=Avg("latency_ms"),
+        )
+        .order_by("-calls", "tool")[:50]
+    )
+    return [
+        AiToolUsage(
+            tool=row["tool"],
+            calls_last_30_days=int(row["calls"] or 0),
+            errors_last_30_days=int(row["errors"] or 0),
+            avg_latency_ms=(
+                round(float(row["avg_latency"]))
+                if row["avg_latency"] is not None
+                else None
+            ),
+        )
+        for row in rows
+    ]
+
+
 @strawberry.type
 class AiConnectionQueries:
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
@@ -100,12 +147,16 @@ class AiConnectionQueries:
         connections = await sync_to_async(_connections_for, thread_sensitive=True)(
             user.pk, everyone=admin
         )
+        tool_usage = await sync_to_async(_tool_usage_for, thread_sensitive=True)(
+            user.pk, everyone=admin
+        )
         return AiConnectorInfo(
             is_admin_view=admin,
             connector_url=conf.resource_url(),
             help_url=f"{conf.frontend_url()}/help/ai-connector",
             daily_call_limit=conf.daily_calls_per_tenant(),
             connections=connections,
+            tool_usage_last_30_days=tool_usage,
         )
 
 

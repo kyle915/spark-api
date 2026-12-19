@@ -2190,6 +2190,7 @@ class ProgramDashboardInsightsQueries:
                 ),
                 deepcopy_result=False,
                 ttl=REPORT_CACHE_TTL_SECONDS,
+                domain="all",
             )
             return _hydrate_result(data)
 

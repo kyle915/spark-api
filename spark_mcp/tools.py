@@ -3984,6 +3984,7 @@ def get_buyer_report_and_merchandising_lift(
             ),
             deepcopy_result=False,
             ttl=REPORT_CACHE_TTL_SECONDS,
+            domain="all",
         ) or {}
     except RuntimeError as exc:
         if "Database access not allowed" not in str(exc):

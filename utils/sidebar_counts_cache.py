@@ -1,35 +1,43 @@
-"""Short-TTL in-process cache for SidebarCountsQuery resolvers.
+"""Short-TTL shared cache for SidebarCountsQuery resolvers.
 
-Because Cloud Run runs with ``--min-instances 1`` (one warm serving container
-handling steady traffic), a tiny 15-second in-memory cache eliminates ~60%+ of
-redundant ``COUNT(*)`` scans from 90s tab heartbeats, tab-focus refreshes, and
-concurrent staff sessions — with zero Redis/Memorystore cost.
+Stores entries and versioned invalidation counters in Django ``CACHES["default"]``
+(shared Redis/Memorystore when ``CACHE_REDIS_URL``/``REDIS_URL`` is configured,
+with ``LocMemCache`` fallback locally and in tests). Cloud Run scales from zero
+(``--min-instances 0``) with ``WEB_CONCURRENCY=2`` Hypercorn workers, so moving
+values off an in-process dict avoids split-brain badge counts across workers.
 
 Correctness guarantee:
-  Any ``post_save`` or ``post_delete`` on ``Request``, ``Event``, ``Recap``,
-  ``CustomRecap``, ``AmbassadorEvent``, or ``EventType`` increments ``_EPOCH``
-  in memory (~50ns, zero DB/IO), immediately invalidating cached entries so
-  post-mutation refreshes and unit tests always read fresh counts.
+  Any ``post_save`` or ``post_delete`` on relevant sidebar models bumps the
+  scoped tenant/admin epoch counter in both memory and ``CACHES["default"]``,
+  immediately invalidating cached entries so post-mutation refreshes and unit
+  tests always read fresh counts.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
+import logging
 import threading
-import time
 from typing import Any, Callable, TypeVar
 
 from django.conf import settings
+from django.core.cache import cache
 from django.db.models.signals import post_delete, post_save
 
+logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
+_CACHE_PREFIX = "sidebar_counts:v1"
+_GLOBAL_EPOCH_KEY = f"{_CACHE_PREFIX}:epoch:global"
+_GLOBAL_ADMIN_EPOCH_KEY = f"{_CACHE_PREFIX}:epoch:admin"
+_MISS = object()
+
 _LOCK = threading.Lock()
-_CACHE: dict[tuple[Any, ...], tuple[float, Any, Any]] = {}
 _EPOCH = 0
 _GLOBAL_ADMIN_EPOCH = 0
 _TENANT_EPOCH: dict[int, int] = {}
 _SIGNALS_CONNECTED = False
-_MAX_ENTRIES = 512
 
 
 _IGNORED_SIGNAL_MODELS = frozenset(
@@ -166,10 +174,55 @@ def _key_tenant_scope(key: tuple[Any, ...]) -> frozenset[int] | None:
     return None
 
 
-def _epoch_snapshot_unlocked(scope: frozenset[int] | None) -> tuple[Any, ...]:
+def _tenant_epoch_key(tid: int) -> str:
+    return f"{_CACHE_PREFIX}:epoch:tenant:{tid}"
+
+
+def _bump_shared_epoch(cache_key: str) -> None:
+    try:
+        cache.add(cache_key, 0, timeout=None)
+        cache.incr(cache_key)
+    except ValueError:
+        try:
+            current = int(cache.get(cache_key, 0) or 0)
+            cache.set(cache_key, current + 1, timeout=None)
+        except Exception:  # noqa: BLE001
+            logger.debug("sidebar_counts_cache epoch bump skipped key=%s", cache_key)
+    except Exception:  # noqa: BLE001
+        logger.debug("sidebar_counts_cache epoch bump skipped key=%s", cache_key)
+
+
+def _read_shared_epoch(cache_key: str) -> int:
+    try:
+        return int(cache.get(cache_key, 0) or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _epoch_snapshot(scope: frozenset[int] | None) -> tuple[Any, ...]:
+    with _LOCK:
+        local_global = _EPOCH
+        local_admin = _GLOBAL_ADMIN_EPOCH
+        local_tenants = (
+            tuple((tid, _TENANT_EPOCH.get(tid, 0)) for tid in sorted(scope))
+            if scope is not None
+            else ()
+        )
+    shared_global = _read_shared_epoch(_GLOBAL_EPOCH_KEY)
     if scope is None:
-        return (_EPOCH, _GLOBAL_ADMIN_EPOCH)
-    return (_EPOCH, tuple((tid, _TENANT_EPOCH.get(tid, 0)) for tid in sorted(scope)))
+        shared_admin = _read_shared_epoch(_GLOBAL_ADMIN_EPOCH_KEY)
+        return (local_global, shared_global, local_admin, shared_admin)
+    shared_tenants = tuple(
+        (tid, _read_shared_epoch(_tenant_epoch_key(tid))) for tid in sorted(scope)
+    )
+    return (local_global, shared_global, local_tenants, shared_tenants)
+
+
+def _build_cache_key(key: tuple[Any, ...], epoch: tuple[Any, ...]) -> str:
+    payload = json.dumps({"k": key, "e": epoch}, sort_keys=True, default=str)
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:28]
+    prefix = str(key[0]) if key else "default"
+    return f"{_CACHE_PREFIX}:val:{prefix}:{digest}"
 
 
 def invalidate_sidebar_counts(
@@ -197,14 +250,16 @@ def invalidate_sidebar_counts(
         if tid is not None:
             _TENANT_EPOCH[tid] = _TENANT_EPOCH.get(tid, 0) + 1
             _GLOBAL_ADMIN_EPOCH += 1
-            for k in list(_CACHE.keys()):
-                scope = _key_tenant_scope(k)
-                if scope is None or tid in scope:
-                    _CACHE.pop(k, None)
         else:
             _EPOCH += 1
             _GLOBAL_ADMIN_EPOCH += 1
-            _CACHE.clear()
+
+    if tid is not None:
+        _bump_shared_epoch(_tenant_epoch_key(tid))
+        _bump_shared_epoch(_GLOBAL_ADMIN_EPOCH_KEY)
+    else:
+        _bump_shared_epoch(_GLOBAL_EPOCH_KEY)
+        _bump_shared_epoch(_GLOBAL_ADMIN_EPOCH_KEY)
 
 
 def _ensure_signals_connected() -> None:
@@ -233,20 +288,19 @@ def cached_sidebar_value(key: tuple[Any, ...], compute: Callable[[], T]) -> T:
         return compute()
 
     scope = _key_tenant_scope(key)
-    now = time.monotonic()
-    with _LOCK:
-        epoch = _epoch_snapshot_unlocked(scope)
-        hit = _CACHE.get(key)
-        if hit is not None:
-            expires_at, hit_epoch, val = hit
-            if hit_epoch == epoch and now < expires_at:
-                return val
+    epoch = _epoch_snapshot(scope)
+    cache_key = _build_cache_key(key, epoch)
+    try:
+        hit = cache.get(cache_key, _MISS)
+    except Exception:  # noqa: BLE001
+        hit = _MISS
+    if hit is not _MISS:
+        return hit  # type: ignore[return-value]
 
     val = compute()
-    now_after = time.monotonic()
-    with _LOCK:
-        if _epoch_snapshot_unlocked(scope) == epoch:
-            if len(_CACHE) >= _MAX_ENTRIES:
-                _CACHE.clear()
-            _CACHE[key] = (now_after + ttl, epoch, val)
+    if _epoch_snapshot(scope) == epoch:
+        try:
+            cache.set(cache_key, val, timeout=ttl)
+        except Exception:  # noqa: BLE001
+            logger.debug("sidebar_counts_cache write skipped key=%s", cache_key)
     return val

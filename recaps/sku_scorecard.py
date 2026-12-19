@@ -1113,6 +1113,7 @@ def _compute_scorecard_sync(
             if cache_state["ai_failed"]
             else REPORT_CACHE_TTL_SECONDS
         ),
+        domain="core_recaps",
     )
 
 

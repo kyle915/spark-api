@@ -331,6 +331,7 @@ def _portfolio_tenant_rollup(
         tid,
         cache_params,
         _compute,
+        domain="pilot_pos",
     )
 
 

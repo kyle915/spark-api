@@ -200,7 +200,7 @@ class TestAccountMapPinRepairAndIntel(EventsGraphQLTestCase):
         assert (rmp.lat, rmp.lng) == MENOMONIE_WI
 
     def test_compute_wave_route_with_google_routes_api(self):
-        intel._CACHE.clear()
+        intel.clear_intel_cache()
         stops = [
             intel.AccountMapRouteStopInput(key="s1", name="Stop A", lat=28.5383, lng=-81.3792),
             intel.AccountMapRouteStopInput(key="s2", name="Stop B", lat=28.2919, lng=-81.4076),
@@ -234,7 +234,7 @@ class TestAccountMapPinRepairAndIntel(EventsGraphQLTestCase):
         assert len(route.path) == 2
 
     def test_discover_nearby_prospects_excludes_existing_tenant_stores(self):
-        intel._CACHE.clear()
+        intel.clear_intel_cache()
         em.Request.objects.create(
             name="Bronson Liquors",
             address="2264 E Irlo Bronson Memorial Hwy, Kissimmee, FL 34744",

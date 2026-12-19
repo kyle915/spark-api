@@ -1318,6 +1318,7 @@ def _build_activation_breakdown(
         },
         _compute,
         deepcopy_result=False,
+        domain="core_recaps",
     )
 
 
@@ -1404,6 +1405,7 @@ def _build_program_health(
         },
         _compute,
         deepcopy_result=False,
+        domain="core_recaps",
     )
 
 
@@ -1740,6 +1742,7 @@ def _build_tenant_kpis(
         cache_params,
         _compute,
         deepcopy_result=False,
+        domain="core_recaps",
     )
 
 
@@ -1851,6 +1854,7 @@ def _build_tenant_kpi_comparison(
         lambda: _call_with_supported_kwargs(
             tenant_kpi_comparison, tenant_id, period, **scope_kw
         ),
+        domain="core_recaps",
     )
     return TenantKpiComparison(
         period=data["period"],
@@ -1926,6 +1930,7 @@ def _build_market_performance(
             chains=norm_chains or None,
             **dist_kw,
         ),
+        domain="core_recaps",
     )
     return [
         MarketPerformance(
@@ -2027,6 +2032,7 @@ def _build_metro_breakdown(
         },
         _compute,
         deepcopy_result=False,
+        domain="core_recaps",
     )
 
 
@@ -2116,6 +2122,7 @@ def _build_ba_leaderboard(
             mask_email=mask_email,
             **scope_kw,
         ),
+        domain="core_recaps",
     )
     return [
         BaLeaderboardEntry(
@@ -2510,6 +2517,7 @@ def _build_tenant_goals(
         cache_params,
         _compute,
         deepcopy_result=False,
+        domain="core_recaps",
     )
 
 
@@ -4811,6 +4819,7 @@ class CampaignReportQueries:
                     end,
                     **scope_kw,
                 ),
+                domain="core_recaps",
             )
 
         try:
@@ -6066,6 +6075,7 @@ class ReportSubscriptionQueries:
                     chains=norm_chains or None,
                     **dist_kw,
                 ),
+                domain="core_recaps",
             )
 
         try:

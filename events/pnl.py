@@ -282,5 +282,6 @@ def event_pnl_rows(tenant_id: int, start: date, end: date) -> list[dict]:
             {"start": start.isoformat(), "end": end.isoformat()},
             lambda: _compute_event_pnl_rows(tenant_id, start, end),
             ttl=300,
+            domain="pilot_pos",
         )
     return _compute_event_pnl_rows(tenant_id, start, end)

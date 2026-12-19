@@ -329,6 +329,27 @@ _STAMP_EXPR_PILOT_AND_RECEIPTS = """  (SELECT CONCAT_WS(':',
          FROM receipts_consumerreceipt WHERE tenant_id = %s)
    ))"""
 
+_EVENTS_REQUESTS_STAMP_EXPRS = (
+    _STAMP_EXPR_TENANT,
+    _STAMP_EXPR_EVENT,
+    _STAMP_EXPR_REQUEST,
+    _STAMP_EXPR_RETAILER,
+    _STAMP_EXPR_RETAILER_ALIAS,
+    _STAMP_EXPR_REQUEST_MAP_POINT,
+    _STAMP_EXPR_EVENT_MAP_POINT,
+)
+
+_PILOT_POS_STAMP_EXPRS = (
+    _STAMP_EXPR_TENANT,
+    _STAMP_EXPR_PRODUCT,
+    _STAMP_EXPR_EVENT,
+    _STAMP_EXPR_CUSTOM_RECAP,
+    _STAMP_EXPR_RECAP,
+    _STAMP_EXPR_RETAILER,
+    _STAMP_EXPR_RETAILER_ALIAS,
+    _STAMP_EXPR_PILOT_AND_RECEIPTS,
+)
+
 _CORE_RECAP_STAMP_EXPRS = (
     _STAMP_EXPR_TENANT,
     _STAMP_EXPR_PRODUCT,
@@ -369,6 +390,8 @@ _ALL_STAMP_EXPRS = (
 )
 
 _STAMP_SQL_BY_DOMAIN: dict[str, str] = {
+    "events_requests": "SELECT\n" + ",\n".join(_EVENTS_REQUESTS_STAMP_EXPRS) + "\n",
+    "pilot_pos": "SELECT\n" + ",\n".join(_PILOT_POS_STAMP_EXPRS) + "\n",
     "core_recaps": "SELECT\n" + ",\n".join(_CORE_RECAP_STAMP_EXPRS) + "\n",
     "shelf_readings": "SELECT\n" + ",\n".join(_SHELF_READINGS_STAMP_EXPRS) + "\n",
     "all": "SELECT\n" + ",\n".join(_ALL_STAMP_EXPRS) + "\n",

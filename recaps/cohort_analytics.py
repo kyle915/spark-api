@@ -621,6 +621,7 @@ def build_cohort_matrix(
             hide_spend=eff_hide_spend,
         ),
         deepcopy_result=False,
+        domain="pilot_pos",
     )
 
 
@@ -958,6 +959,7 @@ def build_repeat_visit_curve(
             distributor_ids=norm_dist or None,
         ),
         deepcopy_result=False,
+        domain="pilot_pos",
     )
 
 

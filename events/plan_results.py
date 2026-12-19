@@ -584,6 +584,7 @@ def build_plan_results(plan, *, is_admin: bool) -> dict:
             {"plan_id": int(plan.id), "is_admin": bool(is_admin)},
             _compute,
             ttl=300,
+            domain="core_recaps",
         )
     return _compute()
 

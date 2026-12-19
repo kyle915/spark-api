@@ -931,6 +931,7 @@ def build_inventory_workspace(tenant: Tenant) -> dict[str, Any]:
             {"tenant_id": int(tenant_id)},
             _compute,
             ttl=180,
+            domain="core_recaps",
         )
     return _compute()
 

@@ -923,6 +923,10 @@ def evaluate_finance_exceptions(
     return active_results
 
 
+FINANCE_QUEUE_DEFAULT_LIMIT = 200
+FINANCE_QUEUE_MAX_LIMIT = 500
+
+
 def list_finance_exceptions(
     access: ResolvedWorkspaceAccess,
     *,
@@ -932,6 +936,8 @@ def list_finance_exceptions(
     store_key: str | None = None,
     period_start: date | None = None,
     period_end: date | None = None,
+    limit: int | None = None,
+    offset: int | None = None,
 ) -> list[FinanceException]:
     if not access.can_view_brand_consolidated:
         raise PermissionError(
@@ -968,7 +974,13 @@ def list_finance_exceptions(
         qs = qs.filter(canonical_visit__visit_date__gte=period_start)
     if period_end:
         qs = qs.filter(canonical_visit__visit_date__lte=period_end)
-    return list(qs)
+    eff_limit = (
+        FINANCE_QUEUE_DEFAULT_LIMIT
+        if limit is None
+        else max(1, min(int(limit), FINANCE_QUEUE_MAX_LIMIT))
+    )
+    eff_offset = 0 if offset is None else max(0, int(offset))
+    return list(qs[eff_offset : eff_offset + eff_limit])
 
 
 def list_operational_field_notices(

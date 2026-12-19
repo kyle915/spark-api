@@ -75,39 +75,76 @@ _HTTP_TIMEOUT = 8.0
 _REPAIR_BATCH_MAX = 30
 _REPAIR_BUDGET_SECONDS = 7.5
 
-# Short in-memory TTL cache (max 512 entries, 20-minute TTL) so clicking back
-# and forth across pins or toggling prospects costs zero repeat API calls.
-_CACHE_LOCK = threading.Lock()
-_CACHE: dict[str, tuple[float, object]] = {}
+# Shared Django cache (Redis when configured, LocMemCache fallback locally/tests)
+# with a 20-minute TTL so clicking back and forth across pins or toggling prospects
+# costs zero repeat API calls across workers.
+_CACHE_PREFIX = "account_map_intel:v1:"
+_CACHE_GEN_KEY = f"{_CACHE_PREFIX}gen"
+_CACHE_GEN_LOCAL = 0
+_CACHE_GEN_LOCK = threading.Lock()
 _CACHE_TTL_SECONDS = 20 * 60
-_CACHE_MAX_SIZE = 512
+
+
+def _cache_gen() -> tuple[int, int]:
+    from django.core.cache import cache
+
+    try:
+        shared_gen = int(cache.get(_CACHE_GEN_KEY, 0) or 0)
+    except Exception:  # noqa: BLE001
+        shared_gen = 0
+    with _CACHE_GEN_LOCK:
+        return (_CACHE_GEN_LOCAL, shared_gen)
+
+
+def clear_intel_cache() -> None:
+    """Invalidate the Account Map intel cache (used by tests)."""
+    from django.core.cache import cache
+
+    global _CACHE_GEN_LOCAL
+    with _CACHE_GEN_LOCK:
+        _CACHE_GEN_LOCAL += 1
+    try:
+        cache.add(_CACHE_GEN_KEY, 0, timeout=None)
+        cache.incr(_CACHE_GEN_KEY)
+    except ValueError:
+        try:
+            cache.set(
+                _CACHE_GEN_KEY,
+                int(cache.get(_CACHE_GEN_KEY, 0) or 0) + 1,
+                timeout=None,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _shared_cache_key(key: str) -> str:
+    import hashlib
+
+    local_gen, shared_gen = _cache_gen()
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+    return f"{_CACHE_PREFIX}{local_gen}:{shared_gen}:{digest}"
 
 
 def _cache_get(key: str):
-    now = time.monotonic()
-    with _CACHE_LOCK:
-        entry = _CACHE.get(key)
-        if entry is None:
-            return None
-        expires_at, val = entry
-        if now >= expires_at:
-            _CACHE.pop(key, None)
-            return None
-        return val
+    from django.core.cache import cache
+
+    try:
+        return cache.get(_shared_cache_key(key))
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _cache_set(key: str, val: object, ttl: float = _CACHE_TTL_SECONDS) -> None:
-    now = time.monotonic()
-    with _CACHE_LOCK:
-        if len(_CACHE) >= _CACHE_MAX_SIZE:
-            expired = [k for k, (exp, _) in _CACHE.items() if now >= exp]
-            for k in expired:
-                _CACHE.pop(k, None)
-            if len(_CACHE) >= _CACHE_MAX_SIZE:
-                # Drop oldest ~25%
-                for k in list(_CACHE.keys())[: _CACHE_MAX_SIZE // 4]:
-                    _CACHE.pop(k, None)
-        _CACHE[key] = (now + ttl, val)
+    from django.core.cache import cache
+
+    if ttl <= 0:
+        return
+    try:
+        cache.set(_shared_cache_key(key), val, timeout=int(ttl))
+    except Exception:  # noqa: BLE001
+        pass
 
 
 async def _resolve_optional_tenant(

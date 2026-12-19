@@ -532,6 +532,7 @@ type AiConnectorInfo {
   dailyCallLimit: Int!
   isAdminView: Boolean!
   connections: [AiConnection!]!
+  toolUsageLast30Days: [AiToolUsage!]!
 }
 
 type AiDraftFaqDto {
@@ -581,6 +582,13 @@ type AiTelemetryType {
   byFeature: [AiTelemetryRow!]!
   byModel: [AiTelemetryRow!]!
   byTenant: [AiTelemetryRow!]!
+}
+
+type AiToolUsage {
+  tool: String!
+  callsLast30Days: Int!
+  errorsLast30Days: Int!
+  avgLatencyMs: Int
 }
 
 """
@@ -8708,6 +8716,7 @@ type Mutation {
   requestIgniteStaffing(input: RequestIgniteStaffingInput!): RequestIgniteStaffingResult!
   updateIgniteStaffingRequestStatus(input: UpdateIgniteStaffingRequestInput!): UpdateIgniteStaffingRequestResult!
   triggerNoShowCascade(input: TriggerNoShowCascadeInput!): TriggerNoShowCascadeResult!
+  resolveNoShowCascade(input: ResolveNoShowCascadeInput!): ResolveNoShowCascadeResult!
   acceptLegalTerms(version: String!): AcceptLegalTermsResponse!
   switchWorkspaceContext(membershipUuid: String = null, tenantUuid: String = null): PilotMutationOutcome!
   registerProviderOrganization(name: String!, contactEmail: String! = "", slug: String! = ""): PilotMutationOutcome!
@@ -8726,6 +8735,7 @@ type Mutation {
   upsertBrandCostLine(visitUuid: String!, category: String!, sourceType: String! = "invoice_line", amount: String = null, isConfirmedZero: Boolean! = false, quantity: String = null, unitRate: String = null, description: String! = "", settlementStatus: String! = "invoiced", evidenceStatus: String = null, providerUuid: String = null, agreementUuid: String = null, lineUuid: String = null): PilotMutationOutcome!
   linkCostEvidence(costLineUuid: String!, proofUrl: String! = "", label: String! = "Receipt proof", recapFileId: Int = null, receiptReadingId: Int = null, verifiedAmount: String = null, isItemized: Boolean! = true): PilotMutationOutcome!
   allocateSharedVisitCost(totalAmount: String!, category: String!, allocationsJson: String!, allocationMode: String! = "percentage", description: String! = "", providerUuid: String = null): PilotMutationOutcome!
+  refreshFinanceQueue(tenantId: ID = null, syncVisits: Boolean! = true): PilotMutationOutcome!
   assignFinanceException(exceptionUuid: String!, ownerUserId: Int = null): PilotMutationOutcome!
   attachFinanceExceptionProof(exceptionUuid: String!, proofUrl: String! = "", label: String! = "Uploaded proof", isItemized: Boolean! = true, verifiedAmount: String = null): PilotMutationOutcome!
   fixFinanceExceptionMatch(exceptionUuid: String!, visitUuid: String!, costLineUuid: String = null, category: String! = "product"): PilotMutationOutcome!
@@ -10478,7 +10488,7 @@ type Query {
   receiptCampaigns(filters: ReceiptCampaignFiltersInput = null): [ReceiptCampaignType!]!
   eventReceiptUploadLink(eventId: ID!): EventReceiptUploadLinkType!
   receiptCampaignAnalytics(tenantId: ID = null, campaignId: ID = null, startDate: String = null, endDate: String = null): ReceiptCampaignAnalytics!
-  invoices(filters: InvoiceFiltersInput = null): [Invoice!]!
+  invoices(filters: InvoiceFiltersInput = null, limit: Int = null, offset: Int = null): [Invoice!]!
   invoice(id: ID!): Invoice
   unbilledRevenueRollup(startDate: String!, endDate: String!): UnbilledRevenueRollup!
   jobBoard(tenantId: ID = null): JobBoard!
@@ -10498,7 +10508,7 @@ type Query {
   providerImportWorkspace(providerUuid: String = null): ProviderImportWorkspace!
   canonicalVisits(periodStart: String = null, periodEnd: String = null, storeKey: String = null, providerUuid: String = null): [CanonicalVisitItem!]!
   brandCostDashboard(groupBy: String! = "store", periodStart: String = null, periodEnd: String = null, providerUuid: String = null, states: [String!] = null, chains: [String!] = null): BrandCostDashboard!
-  financeExceptionQueue(exceptionType: String = null, status: String = null, providerUuid: String = null, storeKey: String = null, periodStart: String = null, periodEnd: String = null): FinanceQueueView!
+  financeExceptionQueue(exceptionType: String = null, status: String = null, providerUuid: String = null, storeKey: String = null, periodStart: String = null, periodEnd: String = null, limit: Int = null, offset: Int = null): FinanceQueueView!
   financeExceptionDisputePack(exceptionUuid: String!, polish: Boolean! = false): FinanceDisputePack
   retailerPosDashboard(periodStart: String = null, periodEnd: String = null, storeKey: String = null, contributionPerUnit: String = null, states: [String!] = null, chains: [String!] = null): RetailerPosDashboard!
   storeRecommendationActions(storeKey: String = null): [StoreActionItem!]!
@@ -12179,6 +12189,20 @@ input ResetPasswordWithCodeInput {
   code: String!
   password1: String!
   password2: String!
+}
+
+input ResolveNoShowCascadeInput {
+  clientMutationId: ID = null
+  alertUuid: String!
+  status: String! = "resolved"
+  notes: String = null
+}
+
+type ResolveNoShowCascadeResult {
+  success: Boolean!
+  message: String!
+  clientMutationId: ID
+  alert: NoShowCascadeAlertType
 }
 
 input ResolveRecapClientFeedbackInput {
@@ -16069,13 +16093,13 @@ type UserType {
   isActive: Boolean!
   dateJoined: DateTime!
   status: UserStatusType!
-  firstName: String
 
   """Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only."""
   username: String!
   email: String!
-  lastName: String
+  firstName: String
   id: ID!
+  lastName: String
   archived: Boolean!
   verified: Boolean!
 }

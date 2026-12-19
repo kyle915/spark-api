@@ -8,11 +8,10 @@ staff/admins only — ambassadors and client contacts.
 
 from __future__ import annotations
 
-from collections import Counter, OrderedDict
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime
 import threading
-import time
 import uuid as uuid_mod
 
 import strawberry
@@ -39,7 +38,6 @@ from utils.graphql.permissions import (
 DEFAULT_LIMIT = 6
 MAX_LIMIT = 12
 MAX_QUERY_LEN = 120
-_STORE_CACHE_MAX_TENANTS = 64
 _STORE_CACHE_TTL_SECONDS = 60.0
 
 
@@ -118,16 +116,43 @@ class _CachedTenantStore:
     search_blob: str
 
 
+_STORE_CACHE_GEN_KEY = "jump_store_dir:v1:gen"
+_STORE_CACHE_GEN_LOCAL = 0
 _STORE_CACHE_LOCK = threading.Lock()
-_TENANT_STORE_CACHE: OrderedDict[
-    int, tuple[tuple[object, ...], float, tuple[_CachedTenantStore, ...]]
-] = OrderedDict()
+
+
+def _store_cache_gen() -> tuple[int, int]:
+    from django.core.cache import cache
+
+    try:
+        shared_gen = int(cache.get(_STORE_CACHE_GEN_KEY, 0) or 0)
+    except Exception:  # noqa: BLE001
+        shared_gen = 0
+    with _STORE_CACHE_LOCK:
+        return (_STORE_CACHE_GEN_LOCAL, shared_gen)
 
 
 def clear_jump_store_cache() -> None:
-    """Clear the in-process Jump store directory cache (used by tests)."""
+    """Invalidate the Jump store directory cache (used by tests)."""
+    from django.core.cache import cache
+
+    global _STORE_CACHE_GEN_LOCAL
     with _STORE_CACHE_LOCK:
-        _TENANT_STORE_CACHE.clear()
+        _STORE_CACHE_GEN_LOCAL += 1
+    try:
+        cache.add(_STORE_CACHE_GEN_KEY, 0, timeout=None)
+        cache.incr(_STORE_CACHE_GEN_KEY)
+    except ValueError:
+        try:
+            cache.set(
+                _STORE_CACHE_GEN_KEY,
+                int(cache.get(_STORE_CACHE_GEN_KEY, 0) or 0) + 1,
+                timeout=None,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _empty_result() -> JumpSearchResult:
@@ -429,27 +454,30 @@ def _build_tenant_store_directory(tenant_id: int) -> tuple[_CachedTenantStore, .
 
 
 def _get_tenant_store_directory(tenant_id: int) -> tuple[_CachedTenantStore, ...]:
+    from django.core.cache import cache
+
     watermark = _tenant_store_watermark(tenant_id)
     if watermark[0] == 0:
         return ()
 
-    now_mono = time.monotonic()
-    with _STORE_CACHE_LOCK:
-        cached = _TENANT_STORE_CACHE.get(tenant_id)
-        if (
-            cached is not None
-            and cached[0] == watermark
-            and (now_mono - cached[1]) < _STORE_CACHE_TTL_SECONDS
-        ):
-            _TENANT_STORE_CACHE.move_to_end(tenant_id)
-            return cached[2]
+    local_gen, shared_gen = _store_cache_gen()
+    cache_key = f"jump_store_dir:v1:{tenant_id}:{local_gen}:{shared_gen}"
+    try:
+        cached = cache.get(cache_key)
+    except Exception:  # noqa: BLE001
+        cached = None
+    if (
+        isinstance(cached, tuple)
+        and len(cached) == 2
+        and cached[0] == watermark
+    ):
+        return cached[1]
 
     directory = _build_tenant_store_directory(tenant_id)
-    with _STORE_CACHE_LOCK:
-        _TENANT_STORE_CACHE[tenant_id] = (watermark, now_mono, directory)
-        _TENANT_STORE_CACHE.move_to_end(tenant_id)
-        while len(_TENANT_STORE_CACHE) > _STORE_CACHE_MAX_TENANTS:
-            _TENANT_STORE_CACHE.popitem(last=False)
+    try:
+        cache.set(cache_key, (watermark, directory), timeout=int(_STORE_CACHE_TTL_SECONDS))
+    except Exception:  # noqa: BLE001
+        pass
     return directory
 
 

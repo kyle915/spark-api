@@ -1034,6 +1034,7 @@ def shelf_summary(
             chains=norm_chains or None,
             distributor_ids=norm_dist or None,
         ),
+        domain="shelf_readings",
     )
 
 

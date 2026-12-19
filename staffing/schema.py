@@ -511,6 +511,13 @@ class UpdateIgniteStaffingRequestResult:
     request: IgniteStaffingRequestType | None = None
 
 
+@strawberry.input
+class ResolveNoShowCascadeInput(SparkGraphQLInput):
+    alert_uuid: str
+    status: str = NoShowCascadeAlert.STATUS_RESOLVED
+    notes: str | None = None
+
+
 @strawberry.type
 class TriggerNoShowCascadeResult:
     success: bool
@@ -518,6 +525,14 @@ class TriggerNoShowCascadeResult:
     client_mutation_id: strawberry.ID | None = None
     alert: NoShowCascadeAlertType | None = None
     created: bool = False
+
+
+@strawberry.type
+class ResolveNoShowCascadeResult:
+    success: bool
+    message: str
+    client_mutation_id: strawberry.ID | None = None
+    alert: NoShowCascadeAlertType | None = None
 
 
 def _person_name(user) -> str | None:
@@ -966,4 +981,79 @@ class IgniteStaffingMutations:
             input_obj=input,
             alert=_alert_type(alert) if alert is not None else None,
             created=bool(created),
+        )
+
+    @strawberry.mutation(permission_classes=[StrictIsAuthenticated])
+    async def resolve_no_show_cascade(
+        self, info: strawberry.Info, input: ResolveNoShowCascadeInput
+    ) -> ResolveNoShowCascadeResult:
+        """Close out a no-show backup cascade alert (covered, resolved, or dismissed)."""
+        access = _StaffingAccess()
+        if not await access.is_ignite_staff(info):
+            return build_mutation_response(
+                ResolveNoShowCascadeResult,
+                success=False,
+                message="Only Ignite staff can resolve backup cascade alerts.",
+                input_obj=input,
+            )
+
+        target_status = (input.status or NoShowCascadeAlert.STATUS_RESOLVED).strip().lower()
+        allowed_close_statuses = frozenset(
+            {
+                NoShowCascadeAlert.STATUS_COVERED,
+                NoShowCascadeAlert.STATUS_RESOLVED,
+                NoShowCascadeAlert.STATUS_DISMISSED,
+            }
+        )
+        if target_status not in allowed_close_statuses:
+            return build_mutation_response(
+                ResolveNoShowCascadeResult,
+                success=False,
+                message=(
+                    "Resolution status must be one of: covered, resolved, dismissed."
+                ),
+                input_obj=input,
+            )
+
+        raw_uuid = (input.alert_uuid or "").strip()
+        try:
+            parsed_uuid = uuid_lib.UUID(raw_uuid)
+        except ValueError:
+            return build_mutation_response(
+                ResolveNoShowCascadeResult,
+                success=False,
+                message="Alert not found.",
+                input_obj=input,
+            )
+
+        def _resolve() -> NoShowCascadeAlert | None:
+            alert = (
+                NoShowCascadeAlert.objects.select_related("tenant", "event")
+                .filter(uuid=parsed_uuid)
+                .first()
+            )
+            if alert is None:
+                return None
+            alert.status = target_status
+            alert.resolved_at = alert.resolved_at or timezone.now()
+            note = (input.notes or "").strip()[:2000]
+            if note:
+                alert.notes = f"{alert.notes}\n{note}".strip() if alert.notes else note
+            alert.save(update_fields=["status", "notes", "resolved_at", "updated_at"])
+            return alert
+
+        alert = await sync_to_async(_resolve, thread_sensitive=True)()
+        if alert is None:
+            return build_mutation_response(
+                ResolveNoShowCascadeResult,
+                success=False,
+                message="Alert not found.",
+                input_obj=input,
+            )
+        return build_mutation_response(
+            ResolveNoShowCascadeResult,
+            success=True,
+            message=f"Cascade alert marked {target_status}.",
+            input_obj=input,
+            alert=_alert_type(alert),
         )

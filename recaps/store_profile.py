@@ -1325,6 +1325,7 @@ def build_store_profile(
             int(tenant_id), clean_key, staff=bool(staff), today=eff_today
         ),
         deepcopy_result=False,
+        domain="all",
     )
 
 

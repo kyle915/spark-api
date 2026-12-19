@@ -705,6 +705,7 @@ def build_field_sampling_report(
         cache_params,
         _compute,
         ttl=300,
+        domain="core_recaps",
     )
 
 

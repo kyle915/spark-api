@@ -597,6 +597,7 @@ def build_store_identity_index(tenant_id: int | None = None) -> StoreIndex:
         {},
         lambda: _compute_store_identity_index(int(tenant_id)),
         deepcopy_result=False,
+        domain="core_recaps",
     )
     return cached.clone_identity()
 
@@ -719,4 +720,5 @@ def build_store_index(tenant_id: int | None = None, *, now=None) -> StoreIndex:
         {"now": now_key},
         lambda: _compute_store_index(int(tenant_id), now=eff_now),
         deepcopy_result=False,
+        domain="core_recaps",
     )

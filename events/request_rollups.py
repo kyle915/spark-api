@@ -199,6 +199,7 @@ def compute_tenant_requests_rollup(
             chains=chains,
         ),
         deepcopy_result=False,
+        domain="events_requests",
     )
 
 
