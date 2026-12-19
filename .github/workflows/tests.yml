@@ -41,7 +41,7 @@ jobs:
       CORS_ALLOWED_ORIGINS: "http://localhost"
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
       - name: Install dependencies
@@ -144,7 +144,7 @@ jobs:
       CORS_ALLOWED_ORIGINS: "http://localhost"
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
       - name: Install dependencies
