@@ -33,6 +33,21 @@ def test_blocks_whole_number_and_accepts_cents():
     assert spend_amount_error("24.89") is None
     assert spend_amount_error("24.8") is None
     assert spend_amount_error("2489.00") is None
+    assert spend_amount_error("38") is None
+    assert spend_amount_error("999") is None
+    assert spend_amount_error("0") is None
+    assert spend_amount_error("38,50") is None
+    assert spend_amount_error("38,00") is None
+    assert spend_amount_error("38,") is None
+    assert spend_amount_error("2,489.00") is None
+    assert spend_amount_error("1000") == SPEND_CENTS_MESSAGE
+    assert spend_amount_stored("38") == "38.00"
+    assert spend_amount_stored("999") == "999.00"
+    assert spend_amount_stored("0") == "0.00"
+    assert spend_amount_stored("38,50") == "38.50"
+    assert spend_amount_stored("38,00") == "38.00"
+    assert spend_amount_stored("38,5") == "38.50"
+    assert spend_amount_stored("2,489.00") == "2489.00"
     assert spend_amount_stored("24.89") == "24.89"
     assert spend_amount_stored("24.8") == "24.80"
     assert spend_amount_stored("2489.00") == "2489.00"

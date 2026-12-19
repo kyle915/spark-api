@@ -1,8 +1,10 @@
 """Dollar spend fields on walk-up recaps.
 
-A whole number with no period (2489) is rejected. 24.89, 24.8, and 2489.00
-are stored as a numeric dollar string. This does not rewrite rows that are
-not part of the current submit.
+Ambiguous 4+ digit whole numbers with no period (2489) are rejected so a
+missing decimal is never silently saved as thousands. 1-3 digit whole dollars
+(38 -> 38.00), comma decimals from non-US keyboards (38,50 -> 38.50), and
+standard decimals (24.89, 24.8, 2489.00) are stored as a numeric dollar string.
+This does not rewrite rows that are not part of the current submit.
 """
 
 from __future__ import annotations
@@ -47,7 +49,12 @@ def is_spend_amount_field(name: str | None, type_name: str | None = "") -> bool:
 
 
 def sanitize_spend_amount(raw: str | None) -> str:
-    stripped = str(raw or "").replace("$", "").replace(",", "").replace(" ", "")
+    stripped = re.sub(r"[^0-9.,]", "", str(raw or ""))
+    # Treat a single comma followed by 0-2 digits (and no period) as a decimal
+    # separator for European/non-US phone keyboards (e.g. "38,50", "38,").
+    # Thousands grouping like "2,489" or "2,489.00" still strips commas.
+    if "." not in stripped and re.fullmatch(r"\d*,\d{0,2}", stripped):
+        stripped = stripped.replace(",", ".")
     out: list[str] = []
     seen_dot = False
     for ch in stripped:
@@ -61,9 +68,12 @@ def sanitize_spend_amount(raw: str | None) -> str:
 
 
 def _parsed_dollars(cleaned: str) -> float | None:
-    if not cleaned or cleaned == "." or "." not in cleaned:
+    if not cleaned or cleaned == ".":
         return None
-    if not re.fullmatch(r"\d*\.\d*", cleaned):
+    if "." in cleaned:
+        if not re.fullmatch(r"\d*\.\d*", cleaned):
+            return None
+    elif not re.fullmatch(r"\d{1,3}", cleaned):
         return None
     try:
         amount = float(cleaned)
@@ -79,8 +89,6 @@ def spend_amount_error(raw: str | None) -> str | None:
     if not trimmed or trimmed == "$":
         return None
     cleaned = sanitize_spend_amount(trimmed)
-    if not cleaned or cleaned == "." or "." not in cleaned:
-        return SPEND_CENTS_MESSAGE
     if _parsed_dollars(cleaned) is None:
         return SPEND_CENTS_MESSAGE
     return None
