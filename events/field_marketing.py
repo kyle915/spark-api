@@ -32,6 +32,11 @@ from events.request_soft_delete import soft_delete_request
 from events.plan_actuals import counted_recaps, result_counts, sum_metrics
 from recaps import plan_metrics as pm
 from recaps.models import CustomRecap, Recap
+from tenants.capabilities import (
+    matches_field_marketing,
+    matches_real_american_beer,
+    matches_torch_field_marketing,
+)
 from tenants.models import Tenant, TenantedUser
 from utils.graphql.inputs import SparkGraphQLInput
 from utils.graphql.mixins import SparkGraphQLMixin, resolve_id_to_int
@@ -41,9 +46,6 @@ from utils.utils import ROLE_ID, build_mutation_response
 
 logger = logging.getLogger(__name__)
 
-TORCH_SLUGS = frozenset({"torch", "torch-thc", "keee-torch-thc"})
-REAL_AMERICAN_BEER_SLUGS = frozenset({"real-american-beer"})
-FIELD_MARKETING_SLUGS = TORCH_SLUGS | REAL_AMERICAN_BEER_SLUGS
 # Staffed plan rows book as Event Activation — not the old catch-all
 # "Field Marketing" type, and never auto-approve / retail-sheet.
 EVENT_ACTIVATION_TYPE_NAME = "Event Activation"
@@ -223,26 +225,17 @@ class _Market:
     phone: str
 
 
-def _tenant_slugs(tenant) -> tuple[str, str]:
-    slug = (getattr(tenant, "slug", None) or "").strip().lower()
-    url = (getattr(tenant, "request_url_name", None) or "").strip().lower()
-    return slug, url
-
-
 def is_strict_torch_tenant(tenant) -> bool:
-    slug, url = _tenant_slugs(tenant)
-    return slug in TORCH_SLUGS or url in TORCH_SLUGS
+    return matches_torch_field_marketing(tenant)
 
 
 def is_real_american_beer_tenant(tenant) -> bool:
-    slug, url = _tenant_slugs(tenant)
-    return slug in REAL_AMERICAN_BEER_SLUGS or url in REAL_AMERICAN_BEER_SLUGS
+    return matches_real_american_beer(tenant)
 
 
 def is_torch_tenant(tenant) -> bool:
     """Whether this brand has the Field Marketing Plans & Scorecard program."""
-    slug, url = _tenant_slugs(tenant)
-    return slug in FIELD_MARKETING_SLUGS or url in FIELD_MARKETING_SLUGS
+    return matches_field_marketing(tenant)
 
 
 is_field_marketing_tenant = is_torch_tenant

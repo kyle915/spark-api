@@ -48,12 +48,15 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import threading
 import time
 from urllib.parse import quote, unquote, urlparse
 
 from django.conf import settings
 from django.core.cache import cache as django_cache
+
+logger = logging.getLogger(__name__)
 
 MEDIA_PATH_PREFIX = "/api/public/media/o/"
 
@@ -370,7 +373,7 @@ def signed_read_url(
                 _SIGNED_CACHE[cache_key] = entry
             return entry
     except Exception:
-        pass
+        logger.debug("Failed reading shared signed-URL cache", exc_info=True)
 
     ttl = signed_ttl_seconds()
     url = generate_download_url(
@@ -391,7 +394,7 @@ def signed_read_url(
             timeout=max(60, ttl - reuse_floor),
         )
     except Exception:
-        pass
+        logger.debug("Failed writing shared signed-URL cache", exc_info=True)
     return entry
 
 

@@ -40,9 +40,12 @@ recap (or any failure) returns the all-``na`` list.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 from collections import Counter
+
+logger = logging.getLogger(__name__)
 
 # Five engagements or samples a minute, every minute of the shift, is
 # beyond what a person handing out samples can do; past it the number is
@@ -505,7 +508,10 @@ def _bulk_load_attendance_and_bookings(
                                 (row.event_id, row.ambassador_id), []
                             ).append(row)
             except Exception:
-                pass
+                logger.warning(
+                    "Failed loading attendance rows for recap review checks",
+                    exc_info=True,
+                )
         for r in recaps:
             if r.event_id is None:
                 att_by_recap[r.id] = []
@@ -1127,7 +1133,11 @@ def _check_clock_punches(facts: _Facts, attendance: list) -> dict:
         if is_timesheet_only(facts.tenant):
             return _na("clock_punches", label)
     except Exception:
-        pass
+        logger.warning(
+            "Failed checking timesheet-only policy for tenant=%s",
+            getattr(facts.tenant, "id", None),
+            exc_info=True,
+        )
     reported_start = str(clock_meta.get("reportedStart") or "").strip()
     reported_end = str(clock_meta.get("reportedEnd") or "").strip()
     reported_note = str(clock_meta.get("note") or "").strip()

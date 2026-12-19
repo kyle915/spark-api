@@ -80,7 +80,11 @@ def _cache_set_suppressed(cache_key: str, suppressed: bool) -> None:
             timeout=_CACHE_TTL_SUPPRESSED if suppressed else _CACHE_TTL_ALLOWED,
         )
     except Exception:
-        pass
+        logger.warning(
+            "Failed caching email suppression state for key=%s",
+            cache_key,
+            exc_info=True,
+        )
 
 
 def is_email_suppressed(email: str) -> bool:

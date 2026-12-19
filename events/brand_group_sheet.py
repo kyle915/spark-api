@@ -12,11 +12,14 @@ in column H.
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 
 from events.models import Product
 from tenants.models import Tenant
+
+logger = logging.getLogger(__name__)
 
 BRAND_GROUP_SHEET_ID = "1xnnzFb3s0mAV-6abyzmPzEX3wjtObD8Bv4qQsr8VB6A"
 
@@ -149,7 +152,9 @@ def standing_checkin_code(slug: str) -> str:
         if db_code:
             return db_code
     except Exception:
-        pass
+        logger.warning(
+            "Failed loading standing checkin_code for slug=%s", key, exc_info=True
+        )
     return _STANDING_BY_SLUG.get(key, "")
 
 

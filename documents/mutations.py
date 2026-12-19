@@ -1,15 +1,17 @@
 import datetime
+import logging
 
 import strawberry
 from strawberry import relay
 from asgiref.sync import sync_to_async
-from django.utils import timezone
 
 from utils.graphql.permissions import StrictIsAuthenticated
 from utils.utils import build_mutation_response
 from utils.gcs import extract_blob_name_from_url, delete_blob
 from ambassadors.models import Ambassador
 from . import models, types, inputs
+
+logger = logging.getLogger(__name__)
 
 
 def _parse_date(raw: str | None) -> datetime.date | None:
@@ -128,7 +130,7 @@ class DocumentMobileMutations:
             try:
                 await sync_to_async(delete_blob)(blob)
             except Exception:
-                pass
+                logger.warning("Failed deleting document blob=%s", blob, exc_info=True)
         return build_mutation_response(
             types.DeleteDocumentResponse,
             success=True,

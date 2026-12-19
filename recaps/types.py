@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import logging
 import re
 
 import strawberry_django
@@ -24,6 +25,8 @@ from .recap_types import recap_type_key
 from . import metric_mapping
 from .numbers import is_clean_count, parse_count
 from utils.graphql.permissions import _is_admin_access, resolve_request_user_access
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -708,7 +711,10 @@ async def _request_confirmed_metrics(info) -> dict:
             try:
                 holder._spark_confirmed_metrics = task
             except Exception:
-                pass
+                logger.debug(
+                    "Failed caching _spark_confirmed_metrics task on holder",
+                    exc_info=True,
+                )
     try:
         return await task
     except Exception:

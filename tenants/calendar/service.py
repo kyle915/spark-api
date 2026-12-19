@@ -332,7 +332,11 @@ class GoogleCalendarService:
                 try:
                     return ZoneInfo(candidate), candidate
                 except Exception:
-                    pass
+                    logger.warning(
+                        "Invalid mapped timezone candidate=%s",
+                        candidate,
+                        exc_info=True,
+                    )
 
             if tz_name_raw:
                 candidates = [tz_name_raw]

@@ -1,4 +1,5 @@
 import datetime
+import logging
 
 from django.conf import settings
 
@@ -6,6 +7,8 @@ from utils.brand_color import tenant_brand_hex
 from utils.mailer import Envelope, Mailer
 from events import models
 from events.co_brands import co_brand_lines
+
+logger = logging.getLogger(__name__)
 
 
 def brand_accent(tenant) -> str | None:
@@ -378,7 +381,6 @@ class RequestorRequestApprovedMailer(Mailer):
 
     def envelope(self) -> Envelope:
         offset = _get_timezone_offset_minutes(self.request)
-        request_id = f"REQ-{self.request.id}" if self.request.id else "-"
         location_name = "-"
         if self.location and self.location.name:
             location_name = self.location.name
@@ -515,7 +517,6 @@ class RequestorRequestDeclinedMailer(Mailer):
 
     def envelope(self) -> Envelope:
         offset = _get_timezone_offset_minutes(self.request)
-        request_id = f"REQ-{self.request.id}" if self.request.id else "-"
         location_name = "-"
         if self.location and self.location.name:
             location_name = self.location.name
@@ -836,7 +837,11 @@ class RequestorRequestCreatedMailer(Mailer):
                     or rmm.email
                 )
         except Exception:
-            pass
+            logger.warning(
+                "Failed reading assigned RMM for request=%s",
+                getattr(self.request, "id", None),
+                exc_info=True,
+            )
 
         # Requestor identity — explicit fields on the request, falling
         # back to client_name / requestor_email.

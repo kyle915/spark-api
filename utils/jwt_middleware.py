@@ -29,6 +29,7 @@ maintenance:
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 
 from django.core.exceptions import ObjectDoesNotExist
@@ -47,6 +48,8 @@ from gqlauth.core.types_ import GQLAuthError, GQLAuthErrors
 from gqlauth.core.utils import app_settings
 from gqlauth.settings_type import token_finder as default_token_finder
 from utils.db import run_offthread
+
+logger = logging.getLogger(__name__)
 
 
 def _has_jwt_token(request: HttpRequest) -> bool:
@@ -105,7 +108,10 @@ def _ensure_usable_connection() -> None:
             try:
                 conn.close()
             except Exception:
-                pass
+                logger.debug(
+                    "Failed force-closing stale DB connection in JWT middleware",
+                    exc_info=True,
+                )
 
 
 def _is_pool_timeout(exc: BaseException) -> bool:
@@ -142,7 +148,10 @@ def _release_ephemeral_connections() -> None:
             ):
                 conn.close()
         except Exception:
-            pass
+            logger.debug(
+                "Failed closing DB connection after JWT middleware",
+                exc_info=True,
+            )
 
 
 def _enforce_active_user(user_or_error: UserOrError) -> UserOrError:

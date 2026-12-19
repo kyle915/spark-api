@@ -31,6 +31,11 @@ from events.envelopes import (
 )
 from events.mutations import _get_request_cc_emails
 from events.outbound_policy import apply_outbound_policy
+from tenants.capabilities import (
+    REAL_AMERICAN_BEER_SLUGS,
+    TORCH_FIELD_MARKETING_SLUGS,
+    tenant_field_marketing_program,
+)
 from utils.mailer import Envelope, Mailer
 
 logger = logging.getLogger(__name__)
@@ -70,21 +75,21 @@ RAB_PLAN_SUBMIT_MAIL = PlanSubmitMail(
     internal_emails=TORCH_PLAN_SUBMIT_INTERNAL_EMAILS,
 )
 
-PLAN_SUBMIT_MAIL_BY_SLUG: dict[str, PlanSubmitMail] = {
+PLAN_SUBMIT_MAIL_BY_PROGRAM: dict[str, PlanSubmitMail] = {
     "torch": TORCH_PLAN_SUBMIT_MAIL,
-    "torch-thc": TORCH_PLAN_SUBMIT_MAIL,
-    "keee-torch-thc": TORCH_PLAN_SUBMIT_MAIL,
-    "real-american-beer": RAB_PLAN_SUBMIT_MAIL,
+    "real_american_beer": RAB_PLAN_SUBMIT_MAIL,
+}
+
+PLAN_SUBMIT_MAIL_BY_SLUG: dict[str, PlanSubmitMail] = {
+    **{slug: TORCH_PLAN_SUBMIT_MAIL for slug in TORCH_FIELD_MARKETING_SLUGS},
+    **{slug: RAB_PLAN_SUBMIT_MAIL for slug in REAL_AMERICAN_BEER_SLUGS},
 }
 
 
 def plan_submit_mail_for(tenant) -> PlanSubmitMail | None:
     """Exact slug first, then exact request_url_name. None = brand not opted in."""
-    slug = (getattr(tenant, "slug", None) or "").strip().lower()
-    if slug in PLAN_SUBMIT_MAIL_BY_SLUG:
-        return PLAN_SUBMIT_MAIL_BY_SLUG[slug]
-    url_name = (getattr(tenant, "request_url_name", None) or "").strip().lower()
-    return PLAN_SUBMIT_MAIL_BY_SLUG.get(url_name)
+    program = tenant_field_marketing_program(tenant)
+    return PLAN_SUBMIT_MAIL_BY_PROGRAM.get(program) if program else None
 
 
 def _portal_url(setting_name: str, canonical: str) -> str:

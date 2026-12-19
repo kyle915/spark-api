@@ -3,6 +3,7 @@ import datetime
 from django.conf import settings
 
 from jobs import models
+from tenants.capabilities import tenant_uses_liquid_death_job_email_template
 from utils.mailer import Envelope, Mailer
 from utils.tz import format_venue_local
 
@@ -94,8 +95,6 @@ class AmbassadorJobApprovedNotificationMailer(Mailer):
 
 
 class AmbassadorApprovedForJobMailer(Mailer):
-    LIQUID_DEATH_TENANT_SLUG = "liquid-death"
-
     def __init__(
         self,
         ambassador_job: models.AmbassadorJob,
@@ -110,12 +109,9 @@ class AmbassadorApprovedForJobMailer(Mailer):
 
     def envelope(self) -> Envelope:
         context = _build_ambassador_job_email_context(self.ambassador_job)
-        tenant_slug = (
-            (getattr(self.ambassador_job.tenant, "slug", None) or "").strip().lower()
-        )
         template = (
             "jobs.templates.emails.ambassador_assigned_to_job"
-            if tenant_slug == self.LIQUID_DEATH_TENANT_SLUG
+            if tenant_uses_liquid_death_job_email_template(self.ambassador_job.tenant)
             else "jobs.templates.emails.ambassador_approved_for_job"
         )
 
@@ -137,8 +133,6 @@ class AmbassadorApprovedForJobMailer(Mailer):
 
 
 class AmbassadorAssignedToJobMailer(Mailer):
-    LIQUID_DEATH_TENANT_SLUG = "liquid-death"
-
     def __init__(
         self,
         ambassador_job: models.AmbassadorJob,
@@ -153,12 +147,9 @@ class AmbassadorAssignedToJobMailer(Mailer):
 
     def envelope(self) -> Envelope:
         context = _build_ambassador_job_email_context(self.ambassador_job)
-        tenant_slug = (
-            (getattr(self.ambassador_job.tenant, "slug", None) or "").strip().lower()
-        )
         template = (
             "jobs.templates.emails.ambassador_assigned_to_job"
-            if tenant_slug == self.LIQUID_DEATH_TENANT_SLUG
+            if tenant_uses_liquid_death_job_email_template(self.ambassador_job.tenant)
             else "jobs.templates.emails.ambassador_assigned_to_job_default"
         )
 
@@ -620,8 +611,6 @@ class AmbassadorUnassignedFromJobMailer(Mailer):
 
 
 class AmbassadorEventSuspendedMailer(Mailer):
-    LIQUID_DEATH_TENANT_SLUG = "liquid-death"
-
     def __init__(
         self,
         ambassador_job: models.AmbassadorJob,
@@ -636,12 +625,9 @@ class AmbassadorEventSuspendedMailer(Mailer):
 
     def envelope(self) -> Envelope:
         context = _build_ambassador_job_email_context(self.ambassador_job)
-        tenant_slug = (
-            (getattr(self.ambassador_job.tenant, "slug", None) or "").strip().lower()
-        )
         template = (
             "jobs.templates.emails.ambassador_event_suspended_liquid_death"
-            if tenant_slug == self.LIQUID_DEATH_TENANT_SLUG
+            if tenant_uses_liquid_death_job_email_template(self.ambassador_job.tenant)
             else "jobs.templates.emails.ambassador_event_suspended"
         )
 
@@ -663,8 +649,6 @@ class AmbassadorEventSuspendedMailer(Mailer):
 
 
 class AmbassadorEventReminderMailer(Mailer):
-    LIQUID_DEATH_TENANT_SLUG = "liquid-death"
-
     def __init__(
         self,
         ambassador_job: models.AmbassadorJob,
@@ -679,12 +663,9 @@ class AmbassadorEventReminderMailer(Mailer):
 
     def envelope(self) -> Envelope:
         context = _build_ambassador_job_email_context(self.ambassador_job)
-        tenant_slug = (
-            (getattr(self.ambassador_job.tenant, "slug", None) or "").strip().lower()
-        )
         template = (
             "jobs.templates.emails.ambassador_job_event_reminder_liquid_death"
-            if tenant_slug == self.LIQUID_DEATH_TENANT_SLUG
+            if tenant_uses_liquid_death_job_email_template(self.ambassador_job.tenant)
             else "jobs.templates.emails.ambassador_job_event_reminder"
         )
 
@@ -706,8 +687,6 @@ class AmbassadorEventReminderMailer(Mailer):
 
 
 class AmbassadorEventReminder3HoursMailer(Mailer):
-    LIQUID_DEATH_TENANT_SLUG = "liquid-death"
-
     def __init__(
         self,
         ambassador_job: models.AmbassadorJob,
@@ -722,12 +701,9 @@ class AmbassadorEventReminder3HoursMailer(Mailer):
 
     def envelope(self) -> Envelope:
         context = _build_ambassador_job_email_context(self.ambassador_job)
-        tenant_slug = (
-            (getattr(self.ambassador_job.tenant, "slug", None) or "").strip().lower()
-        )
         template = (
             "jobs.templates.emails.ambassador_job_event_reminder_3h_liquid_death"
-            if tenant_slug == self.LIQUID_DEATH_TENANT_SLUG
+            if tenant_uses_liquid_death_job_email_template(self.ambassador_job.tenant)
             else "jobs.templates.emails.ambassador_job_event_reminder_3h"
         )
 

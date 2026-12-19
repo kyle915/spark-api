@@ -25,6 +25,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from events.market import parse_address_geo
+from tenants.capabilities import ROUTED_TENANT_SLUGS, is_routed_public_form_slug
 
 logger = logging.getLogger(__name__)
 
@@ -142,9 +143,8 @@ def merge_always_include_internal(
         out.append(email)
     return out
 
-# Tenants where we apply the territory map. The slug is what the BA
-# types in the public form URL: /spark-form/ighn-liquid-death.
-ROUTED_TENANT_SLUGS = {"ighn-liquid-death"}
+# Tenants where we apply the territory map live in `tenants.capabilities`.
+_ = ROUTED_TENANT_SLUGS
 
 def _parse_territory_json(raw: str) -> dict[str, list[str]]:
     """Parse `{ "email@brand.com": ["NY", "NJ"], ... }` from env."""
@@ -282,7 +282,7 @@ def territory_emails_for_state(tenant_slug: str, state_code: str | None) -> list
     nominal owner). Routing to Ignite-only instead surfaces the
     problem to the team that can actually fix it, rather than spamming
     every LD RMM with a request they don't own."""
-    if tenant_slug not in ROUTED_TENANT_SLUGS:
+    if not is_routed_public_form_slug(tenant_slug):
         return []
     state_code = (state_code or "").upper()
     owners = [
@@ -310,7 +310,7 @@ def _is_retail_sampling(request) -> bool:
 
 def public_form_rmm_emails(tenant_slug: str, request) -> list[str]:
     """TO list for a public-form request on a routed tenant ([] = Ignite-only triage)."""
-    if tenant_slug not in ROUTED_TENANT_SLUGS:
+    if not is_routed_public_form_slug(tenant_slug):
         return []
     if _is_retail_sampling(request):
         return list(LIQUID_DEATH_RETAIL_RMMS)

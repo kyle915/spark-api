@@ -11,9 +11,15 @@ from events.event_confirmations import (
     is_mab_tenant,
 )
 from tenants.capabilities import (
+    is_routed_public_form_slug,
+    matches_field_marketing,
+    matches_real_american_beer,
+    matches_torch_field_marketing,
     tenant_auto_labels_multi_shift_recap,
     tenant_confirmation_product_fallback,
+    tenant_field_marketing_program,
     tenant_prefers_legacy_confirmation_products,
+    tenant_uses_liquid_death_job_email_template,
 )
 
 
@@ -51,3 +57,32 @@ def test_torch_fallback_and_feel_free_multi_shift_policy():
     assert is_feel_free_tenant(ff) is True
     assert tenant_auto_labels_multi_shift_recap(ff) is True
     assert tenant_auto_labels_multi_shift_recap(_tenant(slug="other", name="Other")) is False
+
+
+def test_field_marketing_routing_and_job_email_policies():
+    torch = _tenant(slug="torch-thc", name="Torch THC", request_url_name="keee-torch-thc")
+    rab = _tenant(slug="real-american-beer", name="Real American Beer")
+    mixed = _tenant(slug="real-american-beer", request_url_name="torch")
+    ld = _tenant(slug="liquid-death", name="Liquid Death", request_url_name="ighn-liquid-death")
+    ld_alias = _tenant(slug="ighn-liquid-death", name="Liquid Death")
+
+    assert matches_torch_field_marketing(torch) is True
+    assert matches_torch_field_marketing(rab) is False
+    assert matches_real_american_beer(rab) is True
+    assert matches_field_marketing(torch) is True
+    assert matches_field_marketing(rab) is True
+    assert matches_field_marketing(ld) is False
+
+    assert tenant_field_marketing_program(torch) == "torch"
+    assert tenant_field_marketing_program(rab) == "real_american_beer"
+    # Slug takes precedence over request_url_name to match legacy mail opt-in.
+    assert tenant_field_marketing_program(mixed) == "real_american_beer"
+    assert tenant_field_marketing_program(ld) is None
+
+    assert tenant_uses_liquid_death_job_email_template(ld) is True
+    assert tenant_uses_liquid_death_job_email_template(ld_alias) is False
+    assert tenant_uses_liquid_death_job_email_template(torch) is False
+
+    assert is_routed_public_form_slug("ighn-liquid-death") is True
+    assert is_routed_public_form_slug("liquid-death") is False
+    assert is_routed_public_form_slug(None) is False

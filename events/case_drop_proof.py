@@ -218,7 +218,11 @@ def _resolve_proof_photo_url(raw_obj: dict[str, Any]) -> str | None:
         try:
             return public_url(blob)
         except Exception:
-            pass
+            logger.warning(
+                "Failed resolving case-drop proof photo url for blob=%s",
+                blob,
+                exc_info=True,
+            )
     url = (raw_obj.get("photoUrl") or "").strip()
     if url.startswith("https://") or url.startswith("http://"):
         return url

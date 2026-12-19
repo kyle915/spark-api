@@ -825,7 +825,10 @@ def generate_structured_answer(
                     bypass_cap=bypass_cap,
                 )
             except Exception:
-                pass
+                logger.warning(
+                    "Anthropic structured-answer call failed; falling back",
+                    exc_info=True,
+                )
         # ANY structured-path failure (HTTP/model error incl. a model that
         # rejects json_schema, empty completion, bad/garbled JSON) degrades
         # to the plain text answer. We deliberately catch broadly — the text

@@ -44,6 +44,12 @@ from events.event_confirmations import (
 from events.routing import extract_state_code
 from events.torch_portal import is_torch_tenant
 from events.us_states import US_STATE_NAME_TO_CODE
+from tenants.capabilities import (
+    LIQUID_DEATH_ROUTED_URL_NAME,
+    LIQUID_DEATH_TENANT_SLUG,
+    MAB_TENANT_SLUG,
+    TORCH_TENANT_SLUG,
+)
 from utils.geocoding import photon_geocode_feature
 from utils.torch_public_form_sheet import (
     TORCH_PUBLIC_FORM_SHEET_ID,
@@ -57,13 +63,10 @@ from utils.tz import iana_for_us_state, iana_for_latlng
 
 logger = logging.getLogger(__name__)
 
-TORCH_TENANT_SLUG = "keee-torch-thc"
-LIQUID_DEATH_TENANT_SLUG = "liquid-death"
 LIQUID_DEATH_SHEET_ID = "1P1k5bpGuce_qAeh1qg9kNI4QjzRYLZhHTDm2vnQQKi0"
 # Ignite EVENT CALENDAR workbook — Long Drink tab only (gid below).
 LONG_DRINK_SHEET_ID = "1eNIuGiOqkLIwgF7al5LkGvwYtmNHrKoct4qu1UnYHMc"
 LONG_DRINK_TAB_GID = 1367810944
-MAB_TENANT_SLUG = "mark-anthony-brands"
 # Standing Mark Anthony Brands walk-up. Do not remint.
 MAB_CHECKIN_CODE = "MAB-V696HM"
 # Long Drink samplings are always 3 hours. The sheet Hours column is pay /
@@ -148,7 +151,7 @@ LIQUID_DEATH_CONFIG = SheetConfirmationConfig(
     key="liquid-death",
     sheet_id=LIQUID_DEATH_SHEET_ID,
     tenant_slug=LIQUID_DEATH_TENANT_SLUG,
-    tenant_aliases=("ighn-liquid-death",),
+    tenant_aliases=(LIQUID_DEATH_ROUTED_URL_NAME,),
     tab_title=None,  # resolved by gid on first stamp
     tab_gid=0,
     known_status_cols={

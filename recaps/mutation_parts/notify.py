@@ -527,7 +527,11 @@ async def _notify_recap_ready_for_review_to_admins(
                 if full:
                     return full
         except Exception:
-            pass
+            logger.warning(
+                "Failed reading ambassador name for recap=%s",
+                getattr(recap, "id", None),
+                exc_info=True,
+            )
         return (getattr(recap, "external_ba_name", "") or "").strip()
 
     ba_name = await sync_to_async(_ba_label)()

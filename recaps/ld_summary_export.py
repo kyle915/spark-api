@@ -36,7 +36,7 @@ from recaps.report_service import (
     _ba_display_name,
     _confirmed_metrics_for,
 )
-from utils.sheets_mirror import _col_letter, _service, extract_sheet_id
+from utils.sheets_mirror import _service, extract_sheet_id
 
 logger = logging.getLogger(__name__)
 
@@ -146,7 +146,11 @@ def _recap_state_code(recap) -> str | None:
                 if c:
                     return c
     except Exception:
-        pass
+        logger.warning(
+            "Failed extracting state code for recap=%s",
+            getattr(recap, "id", None),
+            exc_info=True,
+        )
     return None
 
 
@@ -450,7 +454,7 @@ def compute_ld_program_breakdowns(tenant) -> dict:
     sheet's market→RMM model); state falls back recap.state → event.state."""
     from collections import defaultdict
 
-    from django.db.models import Count, Sum
+    from django.db.models import Sum
 
     from events.models import Event
     from recaps.models import ConsumerEngagements, Recap

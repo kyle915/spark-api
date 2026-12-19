@@ -13,11 +13,14 @@ This command will:
    - ID 2: "Spark Admin"
 """
 
+import logging
+
 from django.core.management.base import BaseCommand
 from django.contrib.auth import get_user_model
 from tenants.models import Tenant, Role, TenantedUser
 from gqlauth.models import UserStatus
 
+logger = logging.getLogger(__name__)
 User = get_user_model()
 
 
@@ -44,7 +47,7 @@ class Command(BaseCommand):
                 # Try to get any existing user
                 system_user = User.objects.first()
         except Exception:
-            pass
+            logger.warning("Failed querying existing system user", exc_info=True)
 
         # If no user exists, create a system user
         if not system_user:

@@ -33,7 +33,6 @@ Usage::
 from __future__ import annotations
 
 import asyncio
-import datetime
 import logging
 from typing import Any
 
@@ -81,7 +80,7 @@ def _close_thread_connections() -> None:
         try:
             conn.close()
         except Exception:
-            pass  # closing must never break a send
+            logger.debug("Failed closing DB connection during push send", exc_info=True)
 
 
 def _db_sync(func):

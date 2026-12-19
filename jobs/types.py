@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import logging
+
 import strawberry_django
 import strawberry
 from strawberry.relay import Node
-from typing import List, Optional
+from typing import List
 from asgiref.sync import sync_to_async
 
 from . import models
 from events.types import Location, Event
 from tenants.types import TenantType as Tenant
 from ambassadors.types import Ambassador, Attendance
+
+logger = logging.getLogger(__name__)
 
 
 @strawberry_django.type(models.Status)
@@ -276,7 +280,11 @@ class Job(Node):
 
                 title, body = enrich_job_briefing(self, title, body)
             except Exception:
-                pass
+                logger.warning(
+                    "Failed enriching job briefing for job=%s",
+                    getattr(self, "id", None),
+                    exc_info=True,
+                )
             tpl_uuid = None
             tpl_id = getattr(self, "briefing_template_id", None)
             if tpl_id:

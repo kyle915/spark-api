@@ -8,6 +8,7 @@ public-safe dict and (optionally) branded PDF bytes.
 from __future__ import annotations
 
 import concurrent.futures as cf
+import logging
 from typing import Any
 
 from django.db.models import Prefetch
@@ -22,6 +23,8 @@ from recaps.pdf import (
     should_embed_recap_file,
 )
 from utils.gcs import download_blob_bytes, extract_blob_name_from_url, public_url
+
+logger = logging.getLogger(__name__)
 
 
 def load_shared_recap(kind: str, recap_id: int):
@@ -228,7 +231,11 @@ def _signoff_payload(recap) -> dict | None:
             payload["resolvedAt"] = resolution["at"]
             payload["resolvedBy"] = resolution["by"] or ""
     except Exception:
-        pass
+        logger.warning(
+            "Failed loading signoff resolution for shared recap=%s",
+            getattr(recap, "id", None),
+            exc_info=True,
+        )
     return payload
 
 

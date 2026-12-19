@@ -186,7 +186,11 @@ def request_demo_cancellation(
                 },
             )
         except Exception:
-            pass
+            logger.warning(
+                "Failed recording demo cancellation activity log for request=%s",
+                getattr(request, "id", None),
+                exc_info=True,
+            )
 
     for ev_id in suspended_event_ids:
         try:
@@ -382,7 +386,11 @@ def _cancel_recipients(request: models.Request) -> list[str]:
                 if clean and not is_placeholder_recipient_email(clean):
                     extra.append(clean)
         except Exception:
-            pass
+            logger.warning(
+                "Failed resolving tenant request CC emails for tenant=%s",
+                getattr(tenant, "id", None),
+                exc_info=True,
+            )
 
     out: list[str] = []
     seen: set[str] = set()

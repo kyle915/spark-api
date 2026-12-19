@@ -22,7 +22,8 @@ Usage:
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+import logging
+from datetime import datetime
 
 from django.core.management.base import BaseCommand, CommandError
 from django.db.models import Count
@@ -31,6 +32,8 @@ from django.utils import timezone as djtz
 from events.models import Request
 from tenants.models import Tenant
 from utils import sheets_mirror as _sm
+
+logger = logging.getLogger(__name__)
 
 
 def _raw(dt) -> str:
@@ -45,7 +48,7 @@ def _raw(dt) -> str:
     try:
         off = dt.utcoffset()
     except Exception:
-        pass
+        logger.warning("Failed computing UTC offset for %r", dt, exc_info=True)
     mins = int(off.total_seconds() // 60) if off is not None else 0
     sign = "+" if mins >= 0 else "-"
     return (

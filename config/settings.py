@@ -369,8 +369,13 @@ if GS_CREDENTIALS_JSON:
         GS_CREDENTIALS = json.loads(GS_CREDENTIALS_JSON)
     except json.JSONDecodeError as e:
         # Log the error but don't crash - allows development without GCS
-        print(f"Warning: Invalid GCS_CREDENTIALS JSON: {e}")
-        print("GCS functionality will be disabled. Please check your .env file.")
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "Invalid GCS_CREDENTIALS JSON: %s. GCS functionality will be disabled. "
+            "Please check your .env file.",
+            e,
+        )
         GS_CREDENTIALS = None
 else:
     GS_CREDENTIALS = None
@@ -464,7 +469,12 @@ if GOOGLE_CALENDAR_CREDENTIALS_JSON:
     try:
         GOOGLE_CALENDAR_CREDENTIALS = json.loads(GOOGLE_CALENDAR_CREDENTIALS_JSON)
     except json.JSONDecodeError as e:
-        print(f"Warning: Invalid GOOGLE_CALENDAR_CREDENTIALS JSON: {e}")
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "Invalid GOOGLE_CALENDAR_CREDENTIALS JSON: %s",
+            e,
+        )
         GOOGLE_CALENDAR_CREDENTIALS = None
 else:
     GOOGLE_CALENDAR_CREDENTIALS = None

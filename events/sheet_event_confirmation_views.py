@@ -61,7 +61,10 @@ def default_brand_group_sheet_id() -> str:
             if sid:
                 return sid
     except Exception:
-        pass
+        logger.warning(
+            "Failed resolving brand-group retail sheet id from tenant rows",
+            exc_info=True,
+        )
     return BRAND_GROUP_SHEET_ID
 
 logger = logging.getLogger(__name__)

@@ -9,6 +9,8 @@ digest goes to the full retail list, including the weekly-only people.
 
 from __future__ import annotations
 
+import logging
+
 from events.routing import _state_code_from_request, extract_state_code
 from events.outbound_policy import apply_outbound_policy
 from recaps.recap_types import (
@@ -19,6 +21,8 @@ from recaps.recap_types import (
     RECAP_TYPE_SEEDING,
     recap_type_key,
 )
+
+logger = logging.getLogger(__name__)
 
 # Always on every retail recap (and on the weekly rollup).
 TORCH_RETAIL_ALL_STATES: tuple[tuple[str, str], ...] = (
@@ -153,11 +157,19 @@ def state_code_from_event(event) -> str | None:
         if state is not None and getattr(state, "code", None):
             return str(state.code).strip().upper()
     except Exception:
-        pass
+        logger.warning(
+            "Failed reading event.state.code for event=%s",
+            getattr(event, "id", None),
+            exc_info=True,
+        )
     try:
         req = getattr(event, "request", None)
         if req is not None:
             return _state_code_from_request(req)
     except Exception:
-        pass
+        logger.warning(
+            "Failed reading state code from event.request for event=%s",
+            getattr(event, "id", None),
+            exc_info=True,
+        )
     return None

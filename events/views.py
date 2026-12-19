@@ -119,7 +119,11 @@ def _serialize_request_for_public(req: models.Request) -> dict[str, Any]:
             status_slug = (getattr(status_obj, "slug", "") or "").lower()
             status_name = getattr(status_obj, "name", "") or ""
         except Exception:
-            pass
+            logger.warning(
+                "Failed loading RequestStatus for request=%s",
+                getattr(req, "id", None),
+                exc_info=True,
+            )
 
     retailer_name = ""
     if getattr(req, "retailer", None):
@@ -141,7 +145,11 @@ def _serialize_request_for_public(req: models.Request) -> dict[str, Any]:
                 except Exception:
                     brand_payload = None
         except Exception:
-            pass
+            logger.warning(
+                "Failed loading tenant payload for request=%s",
+                getattr(req, "id", None),
+                exc_info=True,
+            )
 
     return {
         "id": req.id,

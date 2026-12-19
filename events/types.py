@@ -7,6 +7,7 @@ import strawberry_django
 from strawberry.relay import Node
 
 import datetime
+import logging
 from django.utils import timezone
 from asgiref.sync import sync_to_async
 from tenants.types import SparkUserType, TenantType
@@ -15,6 +16,8 @@ from utils.gcs import extract_blob_name_from_url, public_url
 from . import models
 from .co_brands import co_brand_lines, co_brand_rows
 from .market import market_for
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from events.activation_plans import ActivationPlanType
@@ -104,7 +107,11 @@ def _get_tz_row_from_instance(instance):
             for row in models.TimeZone.objects.all():
                 _TZ_ROW_BY_ID_CACHE[row.id] = row
         except Exception:
-            pass
+            logger.warning(
+                "Failed populating TimeZone cache for tz_id=%s",
+                tz_id,
+                exc_info=True,
+            )
         if tz_id in _TZ_ROW_BY_ID_CACHE:
             return _TZ_ROW_BY_ID_CACHE[tz_id]
         return getattr(instance, "timezone", None)

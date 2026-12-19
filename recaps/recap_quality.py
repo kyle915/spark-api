@@ -63,7 +63,10 @@ GraphQL resolver in :mod:`recaps.report_types` wraps the entry point in
 
 from __future__ import annotations
 
+import logging
 import re
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Tunables — penalties, thresholds, and the required-photo expectation.
@@ -808,7 +811,12 @@ def _maybe_ai_flag(recap_id: int, is_custom: bool, facts: _RecapFacts) -> dict |
             if winner is not None:
                 return _flag_from_snapshot(winner)
         except Exception:
-            pass
+            logger.warning(
+                "Failed reloading RecapQualitySnapshot for recap_id=%s is_custom=%s",
+                recap_id,
+                is_custom,
+                exc_info=True,
+            )
         return flag
     except Exception:
         # Persist failed for a non-race reason; return the already-computed

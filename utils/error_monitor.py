@@ -176,4 +176,4 @@ class ErrorEventLogHandler(logging.Handler):
                 tb=tb,
             )
         except Exception:
-            pass
+            _internal_logger.warning("error-monitor handler emit failed", exc_info=True)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
 from functools import lru_cache
 from html import escape
@@ -32,6 +33,8 @@ from recaps.types import (
     _sold_unit_lines,
     _sold_units_from_fields,
 )
+
+logger = logging.getLogger(__name__)
 
 # We import WeasyPrint lazily inside build_recap_pdf to avoid startup crashes
 # when the native dependencies are missing.
@@ -120,7 +123,7 @@ def _spark_mark_src(*, invert: bool = False) -> str:
         if uri:
             return uri
     except Exception:
-        pass
+        logger.warning("Failed generating inverted Spark mark data URI", exc_info=True)
     return SPARK_MARK_URL
 
 
@@ -1092,7 +1095,11 @@ def _metric_pairs(recap) -> list[tuple[str | None, str | None]]:
     try:
         recap._spark_metric_pairs = pairs
     except Exception:
-        pass
+        logger.debug(
+            "Failed caching _spark_metric_pairs on recap=%s",
+            getattr(recap, "id", None),
+            exc_info=True,
+        )
     return pairs
 
 

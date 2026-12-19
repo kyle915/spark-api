@@ -2278,7 +2278,11 @@ class BackfillEventStateView(View):
                         ev.save(update_fields=["state", "updated_at"])
                         written += 1
                     except Exception:
-                        pass
+                        logger.warning(
+                            "Failed saving backfilled state for event=%s",
+                            getattr(ev, "id", None),
+                            exc_info=True,
+                        )
             else:
                 unresolved += 1
                 if len(unresolved_samples) < 40:

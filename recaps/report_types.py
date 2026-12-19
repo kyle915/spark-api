@@ -3207,7 +3207,12 @@ class _CampaignReportService(SparkGraphQLMixin):
                     tenant = await self.get_tenant(user, tenant_id=requested)
                     return tenant.id
                 except Exception:
-                    pass  # not theirs: fall back to their own tenant
+                    logger.debug(
+                        "Requested tenant %s unavailable for user=%s; falling back to default tenant",
+                        requested,
+                        getattr(user, "id", None),
+                        exc_info=True,
+                    )
             tenant = await self.get_user_tenant(info, user=user)
             return tenant.id
 

@@ -31,6 +31,18 @@ def _list_workflows(ref: str) -> dict[str, str]:
     return hashes
 
 
+# CI/deploy workflows whose branch triggers target `develop` only. They still
+# live on `main` (so `workflow_dispatch` on the default branch does not 404),
+# but their `paths-ignore` and action-version edits are intentionally allowed
+# to evolve on `develop` without failing parity checks on shared ops workflows.
+DEVELOP_ONLY_CI_WORKFLOWS = frozenset(
+    {
+        ".github/workflows/deploy-cloud-run.yml",
+        ".github/workflows/tests.yml",
+    }
+)
+
+
 def main() -> int:
     try:
         dev = _list_workflows("develop")
@@ -40,10 +52,15 @@ def main() -> int:
         return 2
 
     missing_on_main = sorted(set(dev) - set(main_wfs))
-    drifted = sorted(p for p in set(dev) & set(main_wfs) if dev[p] != main_wfs[p])
+    checked_shared = sorted((set(dev) & set(main_wfs)) - DEVELOP_ONLY_CI_WORKFLOWS)
+    drifted = sorted(p for p in checked_shared if dev[p] != main_wfs[p])
 
     if not missing_on_main and not drifted:
-        print(f"OK: all {len(dev)} workflow files match between develop and main.")
+        skipped = len((set(dev) & set(main_wfs)) & DEVELOP_ONLY_CI_WORKFLOWS)
+        print(
+            f"OK: {len(checked_shared)} shared workflow files match between develop "
+            f"and main ({skipped} develop-only CI files allowlisted)."
+        )
         return 0
 
     if missing_on_main:

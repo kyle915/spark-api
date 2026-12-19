@@ -298,7 +298,12 @@ def create_pending_jobs_for_request(request: Request) -> int:
                 if row:
                     return row
             except Exception:
-                pass
+                logger.warning(
+                    "Failed loading tenant-scoped %s for tenant_id=%s",
+                    getattr(model, "__name__", model),
+                    tenant_id,
+                    exc_info=True,
+                )
             try:
                 return model.objects.order_by("id").first()
             except Exception:

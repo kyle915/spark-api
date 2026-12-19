@@ -136,7 +136,11 @@ def _state_code(request) -> str:
         if code:
             return str(code).upper()
     except Exception:
-        pass
+        logger.warning(
+            "Failed reading request.state.code for request=%s",
+            getattr(request, "id", None),
+            exc_info=True,
+        )
     return extract_state_code(getattr(request, "address", None)) or ""
 
 

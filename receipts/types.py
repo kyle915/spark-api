@@ -20,6 +20,7 @@ the admin to send (and then mark paid).
 
 from __future__ import annotations
 
+import logging
 from decimal import Decimal
 
 import strawberry
@@ -33,6 +34,8 @@ from tenants import types as tenant_types
 from utils.gcs import extract_blob_name_from_url, public_url
 
 from . import models, precheck
+
+logger = logging.getLogger(__name__)
 
 
 def _anno_int(instance, key: str) -> int:
@@ -400,12 +403,20 @@ class ConsumerReceiptType(Node):
                 try:
                     _ = self.campaign
                 except Exception:
-                    pass
+                    logger.warning(
+                        "Failed loading receipt campaign for receipt=%s",
+                        getattr(self, "id", None),
+                        exc_info=True,
+                    )
             if getattr(self, "event_id", None) and "event" not in self.__dict__:
                 try:
                     _ = self.event
                 except Exception:
-                    pass
+                    logger.warning(
+                        "Failed loading receipt event for receipt=%s",
+                        getattr(self, "id", None),
+                        exc_info=True,
+                    )
             t = self.__dict__.get("tenant")
             if t is None and getattr(self, "tenant_id", None):
                 try:

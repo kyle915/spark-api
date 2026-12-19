@@ -61,7 +61,11 @@ def _invalidate_signoff_resolution_cache(recap) -> None:
         if hasattr(recap, _SIGNOFF_CACHE_ATTR):
             delattr(recap, _SIGNOFF_CACHE_ATTR)
     except Exception:
-        pass
+        logger.debug(
+            "Failed clearing signoff cache attribute on recap=%s",
+            getattr(recap, "id", None),
+            exc_info=True,
+        )
 
 
 def _clear_signoff_resolution(recap, *, kind: str | None = None) -> None:
@@ -107,7 +111,11 @@ def get_signoff_resolution(
     try:
         setattr(recap, _SIGNOFF_CACHE_ATTR, (status, result))
     except Exception:
-        pass
+        logger.debug(
+            "Failed caching signoff resolution on recap=%s",
+            getattr(recap, "id", None),
+            exc_info=True,
+        )
     return result
 
 

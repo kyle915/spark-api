@@ -293,7 +293,12 @@ def gather_signals(recap_id: int, is_custom: bool) -> list[dict]:
         ).exists():
             signals["low_feedback_quality"] = {}
     except Exception:
-        pass
+        logger.warning(
+            "Failed checking RecapQualitySnapshot for recap_id=%s is_custom=%s",
+            recap_id,
+            is_custom,
+            exc_info=True,
+        )
 
     # recapFlagExplanation answers Ignite staff only (null for brand users).
     for check in recap_review_checks(

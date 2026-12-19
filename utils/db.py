@@ -28,11 +28,14 @@ main request path keeps its ``CONN_MAX_AGE`` pooling untouched.
 
 from __future__ import annotations
 
+import logging
 import os
 from functools import wraps
 from typing import Any, Callable, TypeVar
 
 from django.db import connection, connections
+
+logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 
@@ -48,7 +51,7 @@ def close_thread_connections() -> None:
         try:
             conn.close()
         except Exception:
-            pass
+            logger.debug("Failed closing worker-thread DB connection", exc_info=True)
 
 
 def fresh_db_connection(fn: Callable[..., _T]) -> Callable[..., _T]:

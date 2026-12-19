@@ -55,15 +55,38 @@ def matches_tenant_identity(tenant, spec: BrandIdentitySpec) -> bool:
     return False
 
 
+LIQUID_DEATH_TENANT_SLUG = "liquid-death"
+LIQUID_DEATH_ROUTED_URL_NAME = "ighn-liquid-death"
+MAB_TENANT_SLUG = "mark-anthony-brands"
+TORCH_TENANT_SLUG = "keee-torch-thc"
+
+TORCH_FIELD_MARKETING_SLUGS = frozenset({"torch", "torch-thc", "keee-torch-thc"})
+REAL_AMERICAN_BEER_SLUGS = frozenset({"real-american-beer"})
+FIELD_MARKETING_SLUGS = TORCH_FIELD_MARKETING_SLUGS | REAL_AMERICAN_BEER_SLUGS
+
+# Tenants whose public request form applies the RMM territory map.
+# Keys match the public form URL segment: /spark-form/ighn-liquid-death.
+ROUTED_TENANT_SLUGS: frozenset[str] = frozenset({LIQUID_DEATH_ROUTED_URL_NAME})
+
 LIQUID_DEATH_IDENTITY = BrandIdentitySpec(
-    slugs=frozenset({"liquid-death", "ighn-liquid-death"}),
-    url_names=frozenset({"ighn-liquid-death", "liquid-death"}),
+    slugs=frozenset({LIQUID_DEATH_TENANT_SLUG, LIQUID_DEATH_ROUTED_URL_NAME}),
+    url_names=frozenset({LIQUID_DEATH_ROUTED_URL_NAME, LIQUID_DEATH_TENANT_SLUG}),
     exact_names=frozenset({"liquid death"}),
 )
 
 MAB_IDENTITY = BrandIdentitySpec(
-    slugs=frozenset({"mark-anthony-brands", "mab", "mark-anthony"}),
+    slugs=frozenset({MAB_TENANT_SLUG, "mab", "mark-anthony"}),
     name_substrings=("mark anthony",),
+)
+
+TORCH_IDENTITY = BrandIdentitySpec(
+    slugs=TORCH_FIELD_MARKETING_SLUGS,
+    url_names=TORCH_FIELD_MARKETING_SLUGS,
+)
+
+REAL_AMERICAN_BEER_IDENTITY = BrandIdentitySpec(
+    slugs=REAL_AMERICAN_BEER_SLUGS,
+    url_names=REAL_AMERICAN_BEER_SLUGS,
 )
 
 FEEL_FREE_IDENTITY = BrandIdentitySpec(
@@ -96,6 +119,48 @@ def matches_mark_anthony(tenant) -> bool:
 def matches_feel_free(tenant) -> bool:
     """True for the Feel Free brand only (standing link ``FF-YMMK3Q``)."""
     return matches_tenant_identity(tenant, FEEL_FREE_IDENTITY)
+
+
+def matches_torch_field_marketing(tenant) -> bool:
+    """True for Torch THC tenants matched strictly by slug or ``request_url_name``."""
+    return matches_tenant_identity(tenant, TORCH_IDENTITY)
+
+
+def matches_real_american_beer(tenant) -> bool:
+    """True for Real American Beer tenants matched by slug or ``request_url_name``."""
+    return matches_tenant_identity(tenant, REAL_AMERICAN_BEER_IDENTITY)
+
+
+def matches_field_marketing(tenant) -> bool:
+    """True for brands enrolled in Field Marketing Plans & Scorecard."""
+    return matches_torch_field_marketing(tenant) or matches_real_american_beer(tenant)
+
+
+def tenant_field_marketing_program(tenant) -> str | None:
+    """Return ``"torch"`` or ``"real_american_beer"`` (slug first, then URL name)."""
+    if tenant is None:
+        return None
+    slug = _norm_key(getattr(tenant, "slug", None))
+    if slug in TORCH_FIELD_MARKETING_SLUGS:
+        return "torch"
+    if slug in REAL_AMERICAN_BEER_SLUGS:
+        return "real_american_beer"
+    url_name = _norm_key(getattr(tenant, "request_url_name", None))
+    if url_name in TORCH_FIELD_MARKETING_SLUGS:
+        return "torch"
+    if url_name in REAL_AMERICAN_BEER_SLUGS:
+        return "real_american_beer"
+    return None
+
+
+def tenant_uses_liquid_death_job_email_template(tenant) -> bool:
+    """Whether ambassador job mailers should render the Liquid Death templates."""
+    return _norm_key(getattr(tenant, "slug", None)) == LIQUID_DEATH_TENANT_SLUG
+
+
+def is_routed_public_form_slug(tenant_slug: str | None) -> bool:
+    """Whether a public form slug uses the RMM territory map."""
+    return (tenant_slug or "") in ROUTED_TENANT_SLUGS
 
 
 def tenant_prefers_legacy_confirmation_products(tenant) -> bool:

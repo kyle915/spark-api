@@ -1,3 +1,5 @@
+import logging
+
 import strawberry
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -9,6 +11,7 @@ from utils.utils import ROLE_ID
 
 from gqlauth.jwt.types_ import TokenType
 
+logger = logging.getLogger(__name__)
 User = get_user_model()
 
 
@@ -77,7 +80,12 @@ async def authenticate_or_create_social_user(
                     )
                 await create_tenant_user()
             except Exception:
-                pass  # Log error if needed
+                logger.warning(
+                    "Failed creating TenantedUser for user=%s tenant_id=%s",
+                    getattr(user, "id", None),
+                    tenant_id,
+                    exc_info=True,
+                )
 
         return user, True
 

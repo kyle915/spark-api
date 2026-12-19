@@ -48,11 +48,14 @@ Usage:
 """
 from __future__ import annotations
 
+import logging
 import re
 
 from django.core.management.base import BaseCommand, CommandError
 
 from utils.sheets_mirror import _service, extract_sheet_id
+
+logger = logging.getLogger(__name__)
 
 WORKBOOK_URL = (
     "https://docs.google.com/spreadsheets/d/"
@@ -344,7 +347,11 @@ class Command(BaseCommand):
                         except ValueError:
                             pass
                 except Exception:
-                    pass
+                    logger.warning(
+                        "Failed computing delta column values for tab=%s",
+                        tab,
+                        exc_info=True,
+                    )
 
                 self.stdout.write(
                     f"  + {label} (C{row_idx}): {current}  →  {fixed}"

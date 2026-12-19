@@ -184,7 +184,11 @@ class Command(BaseCommand):
                         if tid:
                             tenant_counter[tid] += 1
                     except Exception:
-                        pass
+                        logger.warning(
+                            "Failed resolving tenant for recap file id=%s",
+                            rid,
+                            exc_info=True,
+                        )
                 if tenant_counter:
                     self.stdout.write("")
                     self.stdout.write(
