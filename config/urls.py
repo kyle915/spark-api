@@ -89,6 +89,8 @@ urlpatterns = [
     path("api/admin/ai-telemetry", include("utils.ai_telemetry_urls")),
     # Ignite admin-only cross-tenant morning ops triage counts across brands.
     path("api/admin/ops-triage", include("utils.ops_triage_urls")),
+    # Ignite admin-only workspace preview, regional market rosters & system ops summary.
+    path("api/admin/ops/", include("utils.admin_ops_urls")),
     # Authenticated read-only BI CSV feeds (/api/exports/v1/<dataset>.csv)
     path("api/exports/v1/", include("recaps.bi_export_urls")),
     # Public, token-authenticated endpoints (no JWT). These power the

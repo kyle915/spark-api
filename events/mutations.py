@@ -1769,7 +1769,6 @@ class EventTypeMutations:
     ) -> types.EventTypeDetailResponse:
         """Create a new event type."""
         try:
-            print("INPUT", input)
             event_type: models.EventType = (
                 await EventTypeMutationService.process_create_or_update(
                     input=input,
@@ -2474,8 +2473,8 @@ class ProductMutations:
                     from recaps.report_cache import bump_tenant_report_cache
 
                     bump_tenant_report_cache(product.tenant_id)
-                except Exception:
-                    pass
+                except Exception:  # noqa: BLE001
+                    logger.warning("events.mutations: non-fatal side-effect failed near line 2476", exc_info=True)
                 return product
 
             product = await _toggle()
@@ -3076,8 +3075,8 @@ class PublicRequestMutations:
                         summary="Public Torch form · auto-approved",
                         metadata={"from": "pending", "to": "approved"},
                     )
-                except Exception:
-                    pass
+                except Exception:  # noqa: BLE001
+                    logger.warning("events.mutations: non-fatal side-effect failed near line 3078", exc_info=True)
                 await _notify_torch_portal_request_approved(
                     request_with_relations, location, delay_seconds=1
                 )
@@ -3203,7 +3202,7 @@ class PublicRequestMutations:
                     },
                 )
             except Exception:  # noqa: BLE001
-                pass
+                logger.warning("events.mutations: non-fatal side-effect failed near line 3204", exc_info=True)
 
             return build_mutation_response(
                 types.RequestDetailResponse,
@@ -3269,8 +3268,8 @@ async def _log_request_auto_approved(request: models.Request, summary: str) -> N
             summary=summary,
             metadata={"from": "pending", "to": "approved"},
         )
-    except Exception:
-        pass
+    except Exception:  # noqa: BLE001
+        logger.warning("events.mutations: non-fatal side-effect failed near line 3271", exc_info=True)
 
 
 def _localize_naive_to_offset(value, offset_minutes):
@@ -4495,8 +4494,8 @@ class RequestMutations:
                     ),
                     metadata={},
                 )
-            except Exception:
-                pass
+            except Exception:  # noqa: BLE001
+                logger.warning("events.mutations: non-fatal side-effect failed near line 4497", exc_info=True)
 
             is_client = service.user is not None and await service.user.role.is_client
             if is_client:
@@ -4549,8 +4548,8 @@ class RequestMutations:
                                 summary="Logged by admin · auto-approved",
                                 metadata={"from": "pending", "to": "approved"},
                             )
-                        except Exception:
-                            pass
+                        except Exception:  # noqa: BLE001
+                            logger.warning("events.mutations: non-fatal side-effect failed near line 4551", exc_info=True)
                         # Materialize the approved Event + Pending Job so the
                         # activation lands on the Master Tracker as approved
                         # and shows Assign-BA / Post-to-board. Shared with the
@@ -4574,8 +4573,8 @@ class RequestMutations:
                     await _notify_requestor_for_request_auto_approved(
                         request_with_relations, location, delay_seconds=1
                     )
-                except Exception:
-                    pass
+                except Exception:  # noqa: BLE001
+                    logger.warning("events.mutations: non-fatal side-effect failed near line 4576", exc_info=True)
 
             try:
                 from pilot.webhooks import dispatch_webhook_event
@@ -4616,7 +4615,7 @@ class RequestMutations:
                     },
                 )
             except Exception:  # noqa: BLE001
-                pass
+                logger.warning("events.mutations: non-fatal side-effect failed near line 4617", exc_info=True)
 
             return build_mutation_response(
                 types.RequestDetailResponse,
@@ -4841,8 +4840,8 @@ class RequestMutations:
                         summary=f"Cloned from {str(source.uuid)[:8]}",
                         metadata={"source_request_uuid": str(source.uuid)},
                     )
-                except Exception:
-                    pass
+                except Exception:  # noqa: BLE001
+                    logger.warning("events.mutations: non-fatal side-effect failed near line 4843", exc_info=True)
             return created_uuids
 
         try:
@@ -5083,8 +5082,8 @@ class RequestMutations:
                                 "total_occurrences": occurrences,
                             },
                         )
-                    except Exception:
-                        pass
+                    except Exception:  # noqa: BLE001
+                        logger.warning("events.mutations: non-fatal side-effect failed near line 5085", exc_info=True)
 
             return clones, created_dates, source_is_approved, source.created_by
 
@@ -5324,8 +5323,8 @@ class RequestMutations:
                             "silent": True,
                         },
                     )
-                except Exception:
-                    pass
+                except Exception:  # noqa: BLE001
+                    logger.warning("events.mutations: non-fatal side-effect failed near line 5326", exc_info=True)
 
                 return build_mutation_response(
                     types.ApproveRequestResponse,
@@ -5350,8 +5349,8 @@ class RequestMutations:
                     summary=f"Status: {prev_status_slug or '—'} → approved",
                     metadata={"from": prev_status_slug, "to": "approved"},
                 )
-            except Exception:
-                pass
+            except Exception:  # noqa: BLE001
+                logger.warning("events.mutations: non-fatal side-effect failed near line 5352", exc_info=True)
 
             # Materialize a real Event row (+ its Pending Job) so Ignite ops
             # can staff against it. The approved email promises "Ignite staffs
@@ -5485,8 +5484,8 @@ class RequestMutations:
                             "silent": True,
                         },
                     )
-                except Exception:
-                    pass
+                except Exception:  # noqa: BLE001
+                    logger.warning("events.mutations: non-fatal side-effect failed near line 5487", exc_info=True)
 
                 return build_mutation_response(
                     types.DeclineRequestResponse,
@@ -5514,8 +5513,8 @@ class RequestMutations:
                         "decline_reason": (input.decline_reason or "")[:500],
                     },
                 )
-            except Exception:
-                pass
+            except Exception:  # noqa: BLE001
+                logger.warning("events.mutations: non-fatal side-effect failed near line 5516", exc_info=True)
             location = await _resolve_request_location(request)
             reviewed_by_name = (user.get_full_name() or user.email or "").strip() or "-"
             reviewed_by_email = (user.email or "").strip() or "-"

@@ -1,0 +1,79 @@
+name: Ops Dispatch (Unified)
+
+# Single parameterized manual dispatcher for Spark's common read-only audits
+# and operational utilities — reduces the need to add more single-purpose
+# workflow_dispatch YAML files. Existing Cloud Scheduler / cron workflows remain
+# intact and unaffected.
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: "Operational endpoint under /internal/cron/"
+        required: true
+        type: choice
+        options:
+          - check-cron-health
+          - inspect-tenants
+          - list-tenants
+          - list-checkin-links
+          - audit-tenant-onboarding
+          - recap-data-health
+          - seed-workspace-preview
+      tenant:
+        description: "Optional exact tenant slug (e.g. real-american-beer)"
+        required: false
+        default: ""
+        type: string
+      mode:
+        description: "Optional mode (used by seed-workspace-preview: seed | purge)"
+        required: false
+        default: ""
+        type: string
+      apply:
+        description: "Apply changes (false = dry-run / read-only)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  SERVICE_URL: https://spark-api-new-490085168610.us-central1.run.app
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run selected ops task
+        env:
+          INTERNAL_CRON_SECRET: ${{ secrets.INTERNAL_CRON_SECRET }}
+          INPUT_TASK: ${{ inputs.task }}
+          INPUT_TENANT: ${{ inputs.tenant }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_APPLY: ${{ inputs.apply }}
+        run: |
+          set -euo pipefail
+          PAYLOAD=$(python3 - <<'PY'
+          import json, os
+          body = {"apply": "true" if os.environ.get("INPUT_APPLY") == "true" else "false"}
+          tenant = (os.environ.get("INPUT_TENANT") or "").strip()
+          if tenant:
+              body["tenant"] = tenant
+          mode = (os.environ.get("INPUT_MODE") or "").strip().lower()
+          if mode == "purge":
+              body["purge"] = "true"
+          print(json.dumps(body))
+          PY
+          )
+          RESP=$(curl -sS -w "\n%{http_code}" -X POST \
+            -H "X-Cron-Secret: ${INTERNAL_CRON_SECRET}" \
+            -H "Content-Type: application/json" \
+            -d "${PAYLOAD}" \
+            "${SERVICE_URL}/internal/cron/${INPUT_TASK}")
+          CODE=$(echo "${RESP}" | tail -n1)
+          BODY=$(echo "${RESP}" | sed '$d')
+          echo "Task: ${INPUT_TASK} -> HTTP ${CODE}"
+          echo "${BODY}"
+          test "${CODE}" -eq 200
