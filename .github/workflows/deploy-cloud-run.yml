@@ -49,7 +49,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # Service-account JSON → ADC via the google-github-actions/auth
       # action. The secret needs Cloud Run Admin + Service Account User
@@ -57,12 +57,12 @@ jobs:
       # Setup steps for the service account are in the PR body — the
       # same secret can be reused for any other gcloud-CLI workflow.
       - name: Authenticate to Google Cloud
-        uses: google-github-actions/auth@v2
+        uses: google-github-actions/auth@v3
         with:
           credentials_json: ${{ secrets.GCP_DEPLOY_SERVICE_ACCOUNT }}
 
       - name: Set up Cloud SDK
-        uses: google-github-actions/setup-gcloud@v2
+        uses: google-github-actions/setup-gcloud@v3
 
       # Drop non-serving unhealthy revisions AND prune excess retired revisions
       # beyond the 10 newest Ready revisions (preserving any revision referenced

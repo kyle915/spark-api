@@ -1,0 +1,18 @@
+# Local PostgreSQL 16 test database matching `.github/workflows/tests.yml`.
+# Usage: ./scripts/test_postgres.sh [pytest args...]
+services:
+  postgres-test:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: spark_tests
+    ports:
+      - "${SPARK_TEST_PG_PORT:-5433}:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d spark_tests"]
+      interval: 2s
+      timeout: 3s
+      retries: 15

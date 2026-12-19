@@ -149,6 +149,7 @@ from tenants.models import (
     normalize_shopper_faqs,
 )
 from utils import gcs
+from utils.fk_reassign import reassign_user_references
 from utils.outbound import suppress_outbound
 from utils.tz import resolve_zoneinfo
 from utils.utils import ROLE_ID
@@ -2748,21 +2749,11 @@ class Command(BaseCommand):
             narrations.delete()
             insights.delete()
             ambassadors.delete()
-            for model in (
-                CustomFieldValue,
-                CustomRecapProductSample,
-                CustomRecapSalePerformance,
-                CustomRecap,
-                FileType,
-                RequestStatus,
-                CustomRecapFieldType,
-            ):
-                concrete = {f.name for f in model._meta.concrete_fields}
-                for attr in ("created_by", "updated_by", "approved_by"):
-                    if attr in concrete:
-                        model.objects.filter(**{f"{attr}__in": demo_users}).update(
-                            **{attr: creator}
-                        )
+            reassign_user_references(
+                demo_users,
+                creator,
+                include_nullable_audit_fields=True,
+            )
             demo_users.exclude(email__iexact=SEEDER_EMAIL).delete()
             demo_users.delete()
 

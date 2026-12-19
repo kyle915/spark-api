@@ -75,6 +75,14 @@ if not DEBUG:
     SECURE_REFERRER_POLICY = "strict-origin-when-cross-origin"
     X_FRAME_OPTIONS = "SAMEORIGIN"
 
+# Cloud Run terminates TLS at Google Front End and forwards X-Forwarded-Proto,
+# so Django's SECURE_SSL_REDIRECT stays False (security.W008). SAMEORIGIN is
+# intentional for same-origin PDF/document previews (security.W019).
+SILENCED_SYSTEM_CHECKS = [
+    "security.W008",
+    "security.W019",
+]
+
 # Optional primary Fernet key(s) (comma-separated for rotation) used by
 # utils/encryption.py via MultiFernet, falling back to SECRET_KEY-derived Fernet.
 FIELD_ENCRYPTION_KEY = env("FIELD_ENCRYPTION_KEY", default="")

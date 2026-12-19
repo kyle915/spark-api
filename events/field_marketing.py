@@ -248,9 +248,55 @@ def is_torch_tenant(tenant) -> bool:
 is_field_marketing_tenant = is_torch_tenant
 
 
+def _configured_market_tuples(
+    tenant,
+) -> tuple[tuple[str, str, str, str, str], ...] | None:
+    """Read optional Field Marketing market rosters from ``tenant.checkin_markets``.
+
+    Accepts list entries shaped like ``{"key": "west", "label": "West",
+    "managerName": "...", "managerEmail": "...", "managerPhone": "..."}``.
+    Returns ``None`` when the tenant only uses plain string market names or has
+    no structured roster configured.
+    """
+    raw = getattr(tenant, "checkin_markets", None)
+    if not isinstance(raw, list) or not raw:
+        return None
+    rows: list[tuple[str, str, str, str, str]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label") or item.get("name") or "").strip()
+        raw_key = str(item.get("key") or item.get("slug") or label).strip().lower()
+        key = "-".join(
+            part
+            for part in "".join(ch if ch.isalnum() else " " for ch in raw_key).split()
+        )
+        if not key or not label:
+            continue
+        if not any(
+            str(item.get(k) or "").strip()
+            for k in ("managerName", "managerEmail", "managerPhone", "manager")
+        ):
+            continue
+        rows.append(
+            (
+                key,
+                label,
+                str(item.get("managerName") or item.get("manager") or "").strip(),
+                str(item.get("managerEmail") or item.get("email") or "").strip(),
+                str(item.get("managerPhone") or item.get("phone") or "").strip(),
+            )
+        )
+    return tuple(rows) if rows else None
+
+
 def _market_tuples(tenant=None) -> tuple[tuple[str, str, str, str, str], ...]:
-    if tenant is not None and is_real_american_beer_tenant(tenant):
-        return RAB_MARKETS
+    if tenant is not None:
+        configured = _configured_market_tuples(tenant)
+        if configured:
+            return configured
+        if is_real_american_beer_tenant(tenant):
+            return RAB_MARKETS
     return MARKETS
 
 

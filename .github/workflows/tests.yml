@@ -40,8 +40,8 @@ jobs:
       ALLOWED_HOSTS: "*"
       CORS_ALLOWED_ORIGINS: "http://localhost"
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
         with:
           enable-cache: true
       - name: Install dependencies
@@ -97,6 +97,8 @@ jobs:
               sys.exit(1)
           print("schema_clients.graphql matches live schema.")
           PY
+      - name: Pyrefly blocking import & module-attribute check
+        run: uv run python scripts/check_pyrefly_imports.py digest utils/fk_reassign.py tenants/workspace_preview.py tenants/management/commands/seed_workspace_preview.py
       - name: Pyrefly static analysis (advisory summary)
         continue-on-error: true
         run: uv run pyrefly check
@@ -141,8 +143,8 @@ jobs:
       ALLOWED_HOSTS: "*"
       CORS_ALLOWED_ORIGINS: "http://localhost"
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
         with:
           enable-cache: true
       - name: Install dependencies
