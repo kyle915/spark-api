@@ -5,7 +5,8 @@ Exposed only to Ignite staff via ``todayAttentionQueue`` (not brand clients).
 Four buckets, each capped so the strip stays scannable:
 
 * ``receipt_checks`` — open finance exceptions (brand-visible cost proof
-  issues). Staff also see unresolved recap staff flags.
+  issues) plus unresolved recap staff flags (receipt, clock, photo, and filing
+  audits).
 * ``missing_recaps`` — events that owe a filed recap (same definition as
   ``/recaps/missing``).
 * ``unstaffed`` — events starting within the next 48 hours with nobody
@@ -77,6 +78,97 @@ class AttentionQueue:
     total_count: int
 
 
+_FLAG_ACTION_LABELS: dict[str, str] = {
+    "short_clock": "Review clock",
+    "late_staff_filing": "Review filing",
+    "duplicate_photo": "Review photo",
+}
+
+
+def _short_date_label(value) -> str:
+    if value is None:
+        return ""
+    try:
+        dt = timezone.localtime(value) if hasattr(value, "hour") else value
+        return dt.strftime("%b %-d")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _short_ba_label(recap) -> str:
+    if recap is None:
+        return ""
+    amb = getattr(recap, "ambassador", None)
+    user = getattr(amb, "user", None) if amb is not None else None
+    if user is not None:
+        first = (getattr(user, "first_name", "") or "").strip()
+        last = (getattr(user, "last_name", "") or "").strip()
+        if first and last:
+            return f"{first} {last[0]}."
+        if first:
+            return first
+    ext = (getattr(recap, "external_ba_name", "") or "").strip()
+    if ext:
+        parts = ext.split()
+        if len(parts) >= 2:
+            return f"{parts[0]} {parts[-1][0]}."
+        return parts[0]
+    return ""
+
+
+def _compact_store_label(recap) -> str:
+    if recap is None:
+        return ""
+    event = getattr(recap, "event", None)
+    retailer = getattr(recap, "retailer", None) or (
+        getattr(event, "retailer", None) if event is not None else None
+    )
+    name = (getattr(retailer, "name", "") or "").strip()
+    store_num = (getattr(recap, "store_number", "") or "").strip()
+    if name and store_num and f"#{store_num}" not in name:
+        return f"{name} #{store_num}"
+    if name:
+        return name
+    typed = (getattr(recap, "typed_store_name", "") or "").strip()
+    if typed:
+        return typed
+    return (getattr(event, "name", "") or "").strip()
+
+
+def _receipt_flag_subtitle(flag) -> str:
+    recap = getattr(flag, "custom_recap", None)
+    event = getattr(recap, "event", None) if recap is not None else None
+    store = _compact_store_label(recap)
+    when = _short_date_label(
+        getattr(event, "date", None)
+        or getattr(event, "start_time", None)
+        if event is not None
+        else None
+    )
+    ba = _short_ba_label(recap)
+    parts = [p for p in (store, when, ba) if p]
+    if parts:
+        return " · ".join(parts)
+    explanation = " ".join(str(getattr(flag, "explanation", "") or "").split())
+    return explanation
+
+
+def _receipt_flag_title(flag, fallback_label: str) -> str:
+    kind = str(getattr(flag, "kind", "") or "")
+    if kind == "short_clock":
+        explanation = str(getattr(flag, "explanation", "") or "")
+        for token in ("seconds", "second", "minutes", "minute"):
+            marker = f" {token}"
+            if marker in explanation.lower():
+                import re
+
+                match = re.search(r"(\d+\s+(?:second|minute)s?)", explanation, re.I)
+                if match:
+                    return f"{fallback_label} ({match.group(1)})"
+                break
+    return fallback_label
+
+
 def _receipt_items(
     access: ResolvedWorkspaceAccess,
     *,
@@ -103,13 +195,21 @@ def _receipt_items(
 
     total = fin_qs.count()
     for ex in fin_qs[:RECEIPT_CAP]:
-        visit_label = ""
+        visit_parts: list[str] = []
         if ex.canonical_visit_id:
-            visit_label = (
+            store_label = (
                 ex.canonical_visit.store_label
                 or ex.canonical_visit.store_key
                 or ""
+            ).strip()
+            if store_label:
+                visit_parts.append(store_label)
+            visit_date = _short_date_label(
+                getattr(ex.canonical_visit, "visit_date", None)
             )
+            if visit_date:
+                visit_parts.append(visit_date)
+        subtitle = " · ".join(visit_parts) or " ".join((ex.explanation or "").split())
         sev: Severity = "high" if ex.severity == FinanceException.SEV_HIGH else (
             "medium" if ex.severity == FinanceException.SEV_MEDIUM else "low"
         )
@@ -117,7 +217,7 @@ def _receipt_items(
             AttentionItem(
                 bucket="receipt_checks",
                 title=ex.get_exception_type_display(),
-                subtitle=visit_label or (ex.explanation or "")[:120],
+                subtitle=subtitle,
                 severity=sev,
                 action_url="/finance-queue",
                 action_label="Open finance queue",
@@ -127,16 +227,20 @@ def _receipt_items(
 
     if is_staff:
         flag_total = 0
-        flags: list = []
+        flag_rows: list = []
+        kind_labels: dict[str, str] = {}
         try:
             from recaps.models import RecapFlag
-            from recaps.receipt_audit_schema import list_flags
+            from recaps.receipt_flags import KIND_LABELS
 
+            kind_labels = KIND_LABELS
             flag_qs = RecapFlag.objects.filter(
                 tenant_id=access.tenant.id,
                 resolved_at__isnull=True,
             )
-            # Flag ref_ids are numeric primary keys (not UUIDs).
+            # Exclude UUID dismissals (RecapStaffFlag.id is row.uuid) and any
+            # legacy numeric IDs so total count matches visible items.
+            flag_qs = _exclude_dismissed_uuids(flag_qs, dismissed)
             numeric_dismissed = {
                 int(r) for r in dismissed if str(r).isdigit()
             }
@@ -144,43 +248,35 @@ def _receipt_items(
                 flag_qs = flag_qs.exclude(id__in=numeric_dismissed)
             flag_total = flag_qs.count()
             if len(items) < RECEIPT_CAP:
-                # Over-fetch so dismissed flags do not starve the strip cap.
-                flags = list_flags(
-                    tenant_id=access.tenant.id,
-                    date_from=None,
-                    date_to=None,
-                    kind=None,
-                    unresolved_only=True,
-                    first=RECEIPT_CAP + len(dismissed),
+                remaining = RECEIPT_CAP - len(items)
+                flag_rows = list(
+                    flag_qs.select_related(
+                        "custom_recap",
+                        "custom_recap__event",
+                        "custom_recap__event__retailer",
+                        "custom_recap__retailer",
+                        "custom_recap__ambassador__user",
+                    ).order_by("-created_at", "-id")[:remaining]
                 )
         except Exception:  # noqa: BLE001
             flag_total = 0
-            flags = []
-        for flag in flags:
-            if len(items) >= RECEIPT_CAP:
-                break
-            ref = str(getattr(flag, "id", "") or "")
-            if ref and ref in dismissed:
-                continue
-            title = (
-                getattr(flag, "kind_label", None)
-                or getattr(flag, "kind", None)
-                or "Receipt flag"
-            )
+            flag_rows = []
+        for flag in flag_rows:
+            kind = str(getattr(flag, "kind", "") or "")
+            base_label = str(kind_labels.get(kind, kind) or "Receipt flag")
+            title = _receipt_flag_title(flag, base_label)
+            action_label = _FLAG_ACTION_LABELS.get(kind, "Review receipt")
+            ref = str(getattr(flag, "uuid", "") or getattr(flag, "id", "") or "")
             items.append(
                 AttentionItem(
                     bucket="receipt_checks",
-                    title=str(title),
-                    subtitle=str(
-                        getattr(flag, "explanation", None)
-                        or getattr(flag, "event_name", None)
-                        or ""
-                    )[:120],
+                    title=title,
+                    subtitle=_receipt_flag_subtitle(flag),
                     severity="high"
                     if str(getattr(flag, "severity", "")).lower() == "high"
                     else "medium",
                     action_url="/receipt-checks",
-                    action_label="Review receipt",
+                    action_label=action_label,
                     ref_id=ref or f"flag-{len(items)}",
                 )
             )
@@ -361,7 +457,7 @@ def build_today_attention_queue(
     buckets = [
         AttentionBucket(
             key="receipt_checks",
-            label="Receipt checks",
+            label="Receipt & clock checks",
             count=receipt_total,
             items=receipt_items,
         ),

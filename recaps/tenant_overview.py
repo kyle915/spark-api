@@ -2385,10 +2385,12 @@ _ACTIVATION_STATUS_Q = (
     Q(status__slug__icontains="done")
     | Q(status__slug__icontains="complete")
     | Q(status__slug__icontains="scheduled")
+    | Q(status__slug__icontains="confirm")
     | Q(status__slug__icontains="approved")
     | Q(status__name__icontains="done")
     | Q(status__name__icontains="complete")
     | Q(status__name__icontains="scheduled")
+    | Q(status__name__icontains="confirm")
     | Q(status__name__icontains="approved")
 )
 
