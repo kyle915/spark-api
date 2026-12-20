@@ -7,12 +7,15 @@ from .schema_ambassador import schema_ambassador
 from .schema_client import schema_clients
 from .schema_spark import schema_spark
 from .schema_mobile import schema_mobile
+from billing import views as billing_views
 from events.sheet_event_confirmation_views import (
     BrandGroupSheetEventConfirmationView,
     LiquidDeathSheetEventConfirmationView,
     LongDrinkSheetEventConfirmationView,
     TorchSheetEventConfirmationView,
 )
+from pilot import views as pilot_views
+from utils.admin_ops_views import admin_ba_reliability_view
 
 urlpatterns = [
     path(
@@ -91,6 +94,17 @@ urlpatterns = [
     path("api/admin/ops-triage", include("utils.ops_triage_urls")),
     # Ignite admin-only workspace preview, regional market rosters & system ops summary.
     path("api/admin/ops/", include("utils.admin_ops_urls")),
+    # Ignite admin-only unified BA reliability scorecard (show-up, on-time, recap, rating).
+    path("api/admin/ba-reliability", admin_ba_reliability_view, name="admin-ba-reliability"),
+    path("api/admin/ba-reliability/", admin_ba_reliability_view, name="admin-ba-reliability-slash"),
+    # Ignite admin-only batch draft invoice generation (zero schema churn).
+    path("api/billing/invoices/batch-draft", billing_views.batch_draft_invoices_view, name="billing-batch-draft-invoices"),
+    path("api/billing/invoices/batch-draft/", billing_views.batch_draft_invoices_view, name="billing-batch-draft-invoices-slash"),
+    # Authenticated BrandWorkspace shared links list & revoke (tokens masked).
+    path("api/pilot/workspace-share-links/<str:link_id>/revoke", pilot_views.revoke_workspace_share_link_view, name="pilot-workspace-share-links-revoke"),
+    path("api/pilot/workspace-share-links/<str:link_id>/revoke/", pilot_views.revoke_workspace_share_link_view, name="pilot-workspace-share-links-revoke-slash"),
+    path("api/pilot/workspace-share-links", pilot_views.workspace_share_links_view, name="pilot-workspace-share-links"),
+    path("api/pilot/workspace-share-links/", pilot_views.workspace_share_links_view, name="pilot-workspace-share-links-slash"),
     # Authenticated read-only BI CSV feeds (/api/exports/v1/<dataset>.csv)
     path("api/exports/v1/", include("recaps.bi_export_urls")),
     # Public, token-authenticated endpoints (no JWT). These power the

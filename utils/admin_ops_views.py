@@ -341,3 +341,51 @@ def admin_system_ops_summary_view(request: HttpRequest) -> JsonResponse:
             "opsQueue": ops_queue,
         }
     )
+
+
+@csrf_exempt
+@require_http_methods(["GET"])
+def admin_ba_reliability_view(request: HttpRequest) -> JsonResponse:
+    """Staff-only unified BA reliability scorecard (``GET /api/admin/ba-reliability``)."""
+    _user, denied = _require_admin(request)
+    if denied is not None:
+        return denied
+
+    raw_tenant = (
+        request.GET.get("tenantId")
+        or request.GET.get("tenant")
+        or request.GET.get("tenantUuid")
+        or ""
+    ).strip()
+    tenant = _resolve_tenant_ref(raw_tenant) if raw_tenant else None
+    if raw_tenant and tenant is None:
+        return _no_store(
+            {"ok": False, "error": "tenant_not_found", "message": "Brand not found."},
+            status=404,
+        )
+
+    try:
+        days = max(1, min(int(request.GET.get("days") or 90), 365))
+    except (TypeError, ValueError):
+        days = 90
+    try:
+        limit = max(1, min(int(request.GET.get("limit") or 100), 500))
+    except (TypeError, ValueError):
+        limit = 100
+
+    from ambassadors.reliability import build_unified_ba_reliability_scorecard
+
+    rows = build_unified_ba_reliability_scorecard(
+        tenant_id=tenant.id if tenant is not None else None,
+        days=days,
+        limit=limit,
+    )
+    return _no_store(
+        {
+            "ok": True,
+            "days": days,
+            "tenantSlug": tenant.slug if tenant is not None else None,
+            "count": len(rows),
+            "rows": rows,
+        }
+    )

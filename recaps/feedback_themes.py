@@ -892,3 +892,120 @@ class FeedbackThemeMutations:
             states=states,
             chains=chains,
         )
+
+
+# ─── Overnight OpenAI Batch API (/v1/batches) helpers ────────────────
+
+
+def build_feedback_themes_batch_requests(
+    items: list[dict],
+    *,
+    model: str | None = None,
+    max_tokens: int = 2000,
+) -> list[dict]:
+    """Build ``/v1/chat/completions`` Batch API envelopes for feedback themes.
+
+    Each item must supply ``tenant_id``, ``digest``, and ``comments``.
+    Compatible with :func:`utils.batch_jobs.submit_overnight_json_batch`
+    (job ``"feedback_themes"``).
+    """
+    from utils.ai_text import (
+        _completion_cap,
+        _resolve_model_effort,
+        _small_model,
+        _supports_reasoning_effort,
+    )
+
+    chosen_model = (model or _small_model()).strip()
+    effort = _resolve_model_effort(chosen_model, explicit_effort=None, small=True)
+    requests_list: list[dict] = []
+    for item in items or ():
+        comments = list(item.get("comments") or ())
+        if not comments:
+            continue
+        tenant_id = int(item["tenant_id"])
+        digest = str(item.get("digest") or source_hash(comments))
+        body: dict = {
+            "model": chosen_model,
+            "messages": [
+                {"role": "system", "content": _SYSTEM_PROMPT},
+                {"role": "user", "content": compose_prompt(comments)},
+            ],
+            "max_completion_tokens": _completion_cap(max_tokens, effort=effort),
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "feedback_themes",
+                    "strict": True,
+                    "schema": THEMES_JSON_SCHEMA,
+                },
+            },
+            "store": False,
+        }
+        if effort and _supports_reasoning_effort(chosen_model):
+            body["reasoning_effort"] = effort
+        custom_id = str(item.get("custom_id") or f"ft:{tenant_id}:{digest[:16]}")
+        requests_list.append(
+            {
+                "custom_id": custom_id,
+                "method": "POST",
+                "url": "/v1/chat/completions",
+                "body": body,
+            }
+        )
+    return requests_list
+
+
+def apply_feedback_themes_batch_results(
+    records: list[dict],
+    *,
+    context_by_custom_id: dict[str, dict],
+    apply: bool = False,
+) -> dict:
+    """Validate (and optionally persist) completed ``feedback_themes`` Batch outputs."""
+    from tenants.models import TenantFeedbackThemes as TenantFeedbackThemesModel
+
+    stored = 0
+    failed = 0
+    skipped = 0
+    results: dict[str, dict] = {}
+
+    for rec in records or ():
+        custom_id = str(rec.get("custom_id") or "")
+        ctx = context_by_custom_id.get(custom_id)
+        if ctx is None:
+            skipped += 1
+            continue
+        raw = rec.get("parsed")
+        if not rec.get("ok") or not isinstance(raw, dict):
+            failed += 1
+            continue
+        comments = list(ctx.get("comments") or ())
+        themes = count_themes(raw, comments)
+        if not themes:
+            failed += 1
+            continue
+        sentences = keep_section_sentences(raw, themes)
+        results[custom_id] = {"themes": themes, "sentences": sentences}
+        if apply:
+            digest = str(ctx.get("digest") or source_hash(comments))
+            TenantFeedbackThemesModel.objects.update_or_create(
+                tenant_id=int(ctx["tenant_id"]),
+                source_hash=digest,
+                defaults={
+                    "start_date": ctx.get("start_date"),
+                    "end_date": ctx.get("end_date"),
+                    "payload": {"themes": themes, "sentences": sentences},
+                    "recap_count": len({c.recap for c in comments}),
+                    "comment_count": len(comments),
+                },
+            )
+            stored += 1
+
+    return {
+        "dry_run": not apply,
+        "stored": stored,
+        "failed": failed,
+        "skipped": skipped,
+        "results": results,
+    }

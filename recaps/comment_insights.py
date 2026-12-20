@@ -1286,3 +1286,134 @@ class CommentInsightQueries:
             states=states,
             chains=chains,
         )
+
+
+# ─── Overnight OpenAI Batch API (/v1/batches) helpers ────────────────
+
+
+def build_comment_insights_batch_requests(
+    items: list[dict],
+    *,
+    model: str | None = None,
+    max_tokens: int = 2000,
+) -> list[dict]:
+    """Build ``/v1/chat/completions`` Batch API envelopes for comment insights.
+
+    Supports ``kind=KIND_COMPETITORS`` and ``kind=KIND_PRODUCT_FEELING``. Each
+    item must supply ``tenant_id``, ``kind``, ``digest``, ``comments``, ``brand``,
+    and ``products`` (``list[tuple[int, str]]``). Compatible with
+    :func:`utils.batch_jobs.submit_overnight_json_batch` (job ``"comment_insights"``).
+    """
+    from utils.ai_text import (
+        _completion_cap,
+        _resolve_model_effort,
+        _small_model,
+        _supports_reasoning_effort,
+    )
+
+    chosen_model = (model or _small_model()).strip()
+    effort = _resolve_model_effort(chosen_model, explicit_effort=None, small=True)
+    requests_list: list[dict] = []
+    for item in items or ():
+        comments = list(item.get("comments") or ())
+        if not comments:
+            continue
+        tenant_id = int(item["tenant_id"])
+        kind = str(item.get("kind") or KIND_COMPETITORS)
+        digest = str(item.get("digest") or "")
+        brand = str(item.get("brand") or "")
+        products = list(item.get("products") or ())
+        if kind == KIND_PRODUCT_FEELING:
+            sys_text = feeling_system_prompt(brand, products)
+            schema = FEELINGS_JSON_SCHEMA
+            schema_name = "comment_product_feelings"
+        else:
+            sys_text = competitor_system_prompt(
+                brand, [name for _pid, name in products]
+            )
+            schema = MENTIONS_JSON_SCHEMA
+            schema_name = "comment_competitor_mentions"
+        body: dict = {
+            "model": chosen_model,
+            "messages": [
+                {"role": "system", "content": sys_text},
+                {"role": "user", "content": compose_prompt(comments)},
+            ],
+            "max_completion_tokens": _completion_cap(max_tokens, effort=effort),
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": schema_name,
+                    "strict": True,
+                    "schema": schema,
+                },
+            },
+            "store": False,
+        }
+        if effort and _supports_reasoning_effort(chosen_model):
+            body["reasoning_effort"] = effort
+        custom_id = str(item.get("custom_id") or f"ci:{tenant_id}:{kind}:{digest[:16]}")
+        requests_list.append(
+            {
+                "custom_id": custom_id,
+                "method": "POST",
+                "url": "/v1/chat/completions",
+                "body": body,
+            }
+        )
+    return requests_list
+
+
+def apply_comment_insights_batch_results(
+    records: list[dict],
+    *,
+    context_by_custom_id: dict[str, dict],
+    apply: bool = False,
+) -> dict:
+    """Interpret (and optionally persist) completed ``comment_insights`` Batch outputs."""
+    stored = 0
+    failed = 0
+    skipped = 0
+    payloads: dict[str, dict | list] = {}
+
+    for rec in records or ():
+        custom_id = str(rec.get("custom_id") or "")
+        ctx = context_by_custom_id.get(custom_id)
+        if ctx is None:
+            skipped += 1
+            continue
+        raw = rec.get("parsed")
+        if not rec.get("ok") or not isinstance(raw, dict) or not isinstance(raw.get("mentions"), list):
+            failed += 1
+            continue
+        kind = str(ctx.get("kind") or KIND_COMPETITORS)
+        comments = list(ctx.get("comments") or ())
+        brand = str(ctx.get("brand") or "")
+        products = list(ctx.get("products") or ())
+        if kind == KIND_PRODUCT_FEELING:
+            payload: dict | list = keep_feelings(raw, comments, products, brand)
+            store_payload: dict = {"mentions": payload}
+        else:
+            payload = count_mentions(
+                raw, comments, brand, [name for _pid, name in products]
+            )
+            store_payload = payload
+        payloads[custom_id] = payload
+        if apply:
+            _store(
+                int(ctx["tenant_id"]),
+                kind,
+                str(ctx["digest"]),
+                ctx.get("start_date"),
+                ctx.get("end_date"),
+                store_payload,
+            )
+            stored += 1
+
+    return {
+        "dry_run": not apply,
+        "stored": stored,
+        "failed": failed,
+        "skipped": skipped,
+        "results": payloads,
+    }

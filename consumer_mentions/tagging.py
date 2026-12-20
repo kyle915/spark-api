@@ -495,3 +495,134 @@ def tag_tenant(
     if not dry_run and result.tagged:
         result.promoted = [t["label"] for t in promote(tenant_id)]
     return result
+
+
+# ─── Overnight OpenAI Batch API (/v1/batches) helpers ────────────────
+
+
+def build_consumer_mentions_batch_requests(
+    items: list[dict],
+    *,
+    model: str | None = None,
+    max_tokens: int = 4000,
+) -> list[dict]:
+    """Build ``/v1/chat/completions`` Batch API envelopes for consumer mentions tagging.
+
+    Each item must provide ``tenant_id``, ``batch_index`` (default 0), ``comments``
+    (numbered :class:`Comment` list), ``themes``, ``brand``, and ``product_names``.
+    Compatible with :func:`utils.batch_jobs.submit_overnight_json_batch`
+    (job ``"consumer_mentions"``).
+    """
+    from utils.ai_text import (
+        _completion_cap,
+        _resolve_model_effort,
+        _small_model,
+        _supports_reasoning_effort,
+    )
+
+    chosen_model = (model or _small_model()).strip()
+    effort = _resolve_model_effort(chosen_model, explicit_effort=None, small=True)
+    requests_list: list[dict] = []
+    for idx, item in enumerate(items or ()):
+        numbered = list(item.get("comments") or ())
+        if not numbered:
+            continue
+        tenant_id = int(item["tenant_id"])
+        batch_index = int(item.get("batch_index", idx))
+        sys_text = system_prompt(
+            str(item.get("brand") or ""),
+            list(item.get("product_names") or ()),
+            list(item.get("themes") or ()),
+        )
+        usr_text = user_prompt(numbered)
+        body: dict = {
+            "model": chosen_model,
+            "messages": [
+                {"role": "system", "content": sys_text},
+                {"role": "user", "content": usr_text},
+            ],
+            "max_completion_tokens": _completion_cap(max_tokens, effort=effort),
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "consumer_mentions_tags",
+                    "strict": True,
+                    "schema": TAGS_JSON_SCHEMA,
+                },
+            },
+            "store": False,
+        }
+        if effort and _supports_reasoning_effort(chosen_model):
+            body["reasoning_effort"] = effort
+        custom_id = str(item.get("custom_id") or f"cm:{tenant_id}:{batch_index}")
+        requests_list.append(
+            {
+                "custom_id": custom_id,
+                "method": "POST",
+                "url": "/v1/chat/completions",
+                "body": body,
+            }
+        )
+    return requests_list
+
+
+def apply_consumer_mentions_batch_results(
+    records: list[dict],
+    *,
+    context_by_custom_id: dict[str, dict],
+    apply: bool = False,
+) -> dict:
+    """Validate (and optionally persist) completed ``consumer_mentions`` Batch outputs."""
+    from consumer_mentions.models import RecapMentionTag
+
+    tagged = 0
+    failed = 0
+    skipped = 0
+    parsed_by_id: dict[str, dict] = {}
+
+    for rec in records or ():
+        custom_id = str(rec.get("custom_id") or "")
+        ctx = context_by_custom_id.get(custom_id)
+        if ctx is None:
+            skipped += 1
+            continue
+        raw = rec.get("parsed")
+        if not rec.get("ok") or not isinstance(raw, dict) or not isinstance(raw.get("comments"), list):
+            failed += 1
+            continue
+        numbered = list(ctx.get("comments") or ())
+        tags = read_tags(
+            raw,
+            numbered,
+            list(ctx.get("themes") or ()),
+            str(ctx.get("brand") or ""),
+            list(ctx.get("product_names") or ()),
+        )
+        parsed_by_id[custom_id] = tags
+        comments_by_key = ctx.get("comments_by_key") or {}
+        recap_keys = list(ctx.get("recap_keys") or tags.keys())
+        tenant_id = int(ctx["tenant_id"])
+        for key in recap_keys:
+            found = tags.get(key, {"themes": [], "brands": []})
+            if apply:
+                key_comments = comments_by_key.get(key) or [
+                    c for c in numbered if c.recap == key
+                ]
+                RecapMentionTag.objects.update_or_create(
+                    tenant_id=tenant_id,
+                    recap_key=key,
+                    defaults={
+                        "source_hash": source_hash(key_comments),
+                        "themes": found["themes"],
+                        "brands": found["brands"],
+                    },
+                )
+            tagged += 1
+
+    return {
+        "dry_run": not apply,
+        "tagged": tagged,
+        "failed": failed,
+        "skipped": skipped,
+        "results": parsed_by_id,
+    }

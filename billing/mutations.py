@@ -592,6 +592,111 @@ def _build_draft_invoice_from_events_sync(
     return invoice, len(events)
 
 
+def generate_draft_invoices_batch(
+    tenant_ids: list[int | str] | tuple[int | str, ...],
+    *,
+    start_date: date,
+    end_date: date,
+    user,
+    due_in_days: int = 30,
+    notes: str = "",
+) -> list[dict]:
+    """Generate draft invoices across multiple tenants without aborting on partial failures.
+
+    Reuses :func:`_build_draft_invoice_from_events_sync` per tenant so agreement
+    matching, pass-through lines, admin fees, and tax math stay identical to the
+    single-tenant GraphQL mutation.
+    """
+    if start_date > end_date:
+        raise ValueError("start_date must be on or before end_date.")
+    safe_due_days = max(0, int(due_in_days))
+    clean_notes = (notes or "").strip()
+
+    results: list[dict] = []
+    seen_ids: set[int] = set()
+    for raw_tid in tenant_ids or ():
+        tid_label = str(raw_tid).strip()
+        if not tid_label:
+            continue
+        try:
+            if isinstance(raw_tid, bool):
+                raise ValueError(f"Invalid tenant ID: {raw_tid}")
+            if isinstance(raw_tid, int):
+                tenant_id = raw_tid
+            elif tid_label.isdigit():
+                tenant_id = int(tid_label)
+            else:
+                tenant_id = resolve_id_to_int(tid_label)
+            if not tenant_id or tenant_id <= 0:
+                raise ValueError(f"Invalid tenant ID: {raw_tid}")
+        except (TypeError, ValueError, GraphQLError) as exc:
+            results.append(
+                {
+                    "tenantId": tid_label,
+                    "ok": False,
+                    "invoiceId": None,
+                    "invoiceNumber": None,
+                    "total": None,
+                    "eventCount": 0,
+                    "error": str(exc),
+                }
+            )
+            continue
+
+        if tenant_id in seen_ids:
+            continue
+        seen_ids.add(tenant_id)
+
+        try:
+            invoice, event_count = _build_draft_invoice_from_events_sync(
+                tenant_id=tenant_id,
+                start_date=start_date,
+                end_date=end_date,
+                due_in_days=safe_due_days,
+                notes=clean_notes,
+                user=user,
+            )
+            results.append(
+                {
+                    "tenantId": str(tenant_id),
+                    "ok": True,
+                    "invoiceId": str(invoice.id),
+                    "invoiceNumber": invoice.number or "",
+                    "total": f"{Decimal(str(invoice.total or 0)):.2f}",
+                    "eventCount": int(event_count),
+                    "error": None,
+                }
+            )
+        except GraphQLError as exc:
+            results.append(
+                {
+                    "tenantId": str(tenant_id),
+                    "ok": False,
+                    "invoiceId": None,
+                    "invoiceNumber": None,
+                    "total": None,
+                    "eventCount": 0,
+                    "error": str(exc),
+                }
+            )
+        except Exception as exc:  # noqa: BLE001 — isolate per-tenant failure
+            logger.exception(
+                "generate_draft_invoices_batch: failed for tenant_id=%s", tenant_id
+            )
+            results.append(
+                {
+                    "tenantId": str(tenant_id),
+                    "ok": False,
+                    "invoiceId": None,
+                    "invoiceNumber": None,
+                    "total": None,
+                    "eventCount": 0,
+                    "error": str(exc)[:300] or "Failed to generate draft invoice.",
+                }
+            )
+    return results
+
+
 def _build_line_item_models(
     invoice: models.Invoice,
     line_inputs: list[inputs.InvoiceLineItemInput] | None,

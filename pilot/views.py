@@ -986,3 +986,220 @@ def public_sandbox_brand_view(request: HttpRequest) -> JsonResponse:
     resp = JsonResponse(build_sandbox_sample_brand())
     resp["Cache-Control"] = "public, max-age=300, stale-while-revalidate=600"
     return resp
+
+
+def _mask_share_token(token: str) -> str:
+    clean = (token or "").strip()
+    if len(clean) <= 12:
+        return "••••••••"
+    return f"{clean[:8]}…{clean[-4:]}"
+
+
+def _serialize_workspace_share_link(link: WorkspaceSharedLink, *, now) -> dict[str, Any]:
+    if link.revoked_at is not None:
+        status = "revoked"
+    elif link.expires_at < now:
+        status = "expired"
+    else:
+        status = "active"
+
+    visit = link.canonical_visit
+    params = link.report_params if isinstance(link.report_params, dict) else {}
+    label = str(params.get("label") or params.get("title") or "").strip()
+    if not label and visit is not None:
+        label = (
+            f"{visit.store_label} ({visit.visit_date.isoformat()})"
+            if visit.store_label and visit.visit_date
+            else (visit.store_label or "Visit recap")
+        )
+    if not label:
+        label = link.get_resource_type_display()
+
+    creator = link.created_by
+    creator_name = ""
+    if creator is not None:
+        creator_name = (
+            f"{getattr(creator, 'first_name', '') or ''} {getattr(creator, 'last_name', '') or ''}".strip()
+            or getattr(creator, "email", "")
+            or ""
+        )
+
+    return {
+        "id": str(link.id),
+        "uuid": str(link.uuid),
+        "resourceType": link.resource_type,
+        "label": label,
+        "tokenPreview": _mask_share_token(link.token),
+        "status": status,
+        "createdAt": link.created_at.isoformat() if link.created_at else None,
+        "expiresAt": link.expires_at.isoformat() if link.expires_at else None,
+        "revokedAt": link.revoked_at.isoformat() if link.revoked_at else None,
+        "createdBy": creator_name,
+    }
+
+
+def _resolve_share_link_tenant(raw_ref: str):
+    import uuid as _uuid_mod
+
+    from tenants.models import Tenant
+
+    text = (raw_ref or "").strip()
+    if not text:
+        return None
+    if text.isdigit():
+        return Tenant.objects.filter(pk=int(text)).first()
+    try:
+        parsed_uuid = _uuid_mod.UUID(text)
+    except (ValueError, TypeError, AttributeError):
+        return Tenant.objects.filter(slug__iexact=text).first()
+    return Tenant.objects.filter(uuid=parsed_uuid).first()
+
+
+@csrf_exempt
+@require_http_methods(["GET"])
+def workspace_share_links_view(request: HttpRequest) -> JsonResponse:
+    """GET `/api/pilot/workspace-share-links?tenantUuid=...` — list active/recent
+    revocable shared links without ever exposing raw secret tokens."""
+    from pilot.permissions import resolve_workspace_access
+    from tenants.brand_kit_studio import _authenticated_user
+
+    user = _authenticated_user(request)
+    if user is None:
+        resp = JsonResponse(
+            {"ok": False, "error": "authentication_required", "message": "Sign in required."},
+            status=401,
+        )
+        resp["Cache-Control"] = "private, no-store"
+        return resp
+
+    raw_tenant = (
+        request.GET.get("tenantUuid")
+        or request.GET.get("tenantId")
+        or request.GET.get("tenant")
+        or ""
+    ).strip()
+    tenant = _resolve_share_link_tenant(raw_tenant)
+    if tenant is None:
+        resp = JsonResponse(
+            {"ok": False, "error": "tenant_not_found", "message": "Workspace not found."},
+            status=404,
+        )
+        resp["Cache-Control"] = "private, no-store"
+        return resp
+
+    try:
+        access = resolve_workspace_access(user, tenant=tenant, request=request)
+    except PermissionError as exc:
+        resp = JsonResponse(
+            {"ok": False, "error": "forbidden", "message": str(exc)},
+            status=403,
+        )
+        resp["Cache-Control"] = "private, no-store"
+        return resp
+
+    if not access.can_view_brand_consolidated:
+        resp = JsonResponse(
+            {
+                "ok": False,
+                "error": "forbidden",
+                "message": "Only brand workspace members can view shared links.",
+            },
+            status=403,
+        )
+        resp["Cache-Control"] = "private, no-store"
+        return resp
+
+    now = timezone.now()
+    links = list(
+        WorkspaceSharedLink.objects.select_related("canonical_visit", "created_by")
+        .filter(tenant=tenant)
+        .order_by("-created_at", "-id")[:100]
+    )
+    resp = JsonResponse(
+        {
+            "ok": True,
+            "tenantUuid": str(tenant.uuid),
+            "links": [_serialize_workspace_share_link(link, now=now) for link in links],
+        }
+    )
+    resp["Cache-Control"] = "private, no-store"
+    return resp
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def revoke_workspace_share_link_view(
+    request: HttpRequest, link_id: str
+) -> JsonResponse:
+    """POST `/api/pilot/workspace-share-links/<id>/revoke` — revoke a shared link
+    by numeric id or UUID, reusing ``pilot.workspaces.revoke_workspace_shared_link``."""
+    import uuid as _uuid_mod
+
+    from pilot.permissions import resolve_workspace_access
+    from pilot.workspaces import revoke_workspace_shared_link
+    from tenants.brand_kit_studio import _authenticated_user
+
+    user = _authenticated_user(request)
+    if user is None:
+        resp = JsonResponse(
+            {"ok": False, "error": "authentication_required", "message": "Sign in required."},
+            status=401,
+        )
+        resp["Cache-Control"] = "private, no-store"
+        return resp
+
+    ref = (link_id or "").strip()
+    link: WorkspaceSharedLink | None = None
+    qs = WorkspaceSharedLink.objects.select_related(
+        "tenant", "canonical_visit", "created_by"
+    )
+    if ref.isdigit():
+        link = qs.filter(id=int(ref)).first()
+    else:
+        try:
+            parsed_uuid = _uuid_mod.UUID(ref)
+        except (ValueError, TypeError, AttributeError):
+            parsed_uuid = None
+        if parsed_uuid is not None:
+            link = qs.filter(uuid=parsed_uuid).first()
+
+    if link is None:
+        resp = JsonResponse(
+            {"ok": False, "error": "not_found", "message": "Shared link not found."},
+            status=404,
+        )
+        resp["Cache-Control"] = "private, no-store"
+        return resp
+
+    try:
+        access = resolve_workspace_access(user, tenant=link.tenant, request=request)
+        if link.revoked_at is None:
+            link = revoke_workspace_shared_link(access, token=link.token)
+            link = qs.filter(id=link.id).first() or link
+        elif not access.is_brand_admin and not access.can_edit_brand_ops:
+            raise PermissionError(
+                "Only brand administrators or reviewers can revoke shared links."
+            )
+    except PermissionError as exc:
+        resp = JsonResponse(
+            {"ok": False, "error": "forbidden", "message": str(exc)},
+            status=403,
+        )
+        resp["Cache-Control"] = "private, no-store"
+        return resp
+    except ValueError as exc:
+        resp = JsonResponse(
+            {"ok": False, "error": "not_found", "message": str(exc)},
+            status=404,
+        )
+        resp["Cache-Control"] = "private, no-store"
+        return resp
+
+    resp = JsonResponse(
+        {
+            "ok": True,
+            "link": _serialize_workspace_share_link(link, now=timezone.now()),
+        }
+    )
+    resp["Cache-Control"] = "private, no-store"
+    return resp

@@ -17,19 +17,22 @@ Bad / expired tokens 4xx in the SAME shape as the other public flows:
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import time
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from django.conf import settings
 from django.core.cache import cache
 from django.db import connection
 from django.http import HttpRequest, HttpResponse, JsonResponse
+from django.utils.dateparse import parse_date
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
 from billing import models
+from billing.email_service import build_public_invoice_url
 from billing.pdf import InvoicePdfError, generate_invoice_pdf
 from billing.tokens import BadSignature, SignatureExpired, verify_invoice_token
 from utils.abuse.identity import client_ip
@@ -40,27 +43,31 @@ logger = logging.getLogger(__name__)
 _PUBLIC_PDF_IP_PER_MIN = 10
 _PUBLIC_PDF_IP_PER_HOUR = 40
 _PUBLIC_PDF_CACHE_TTL_SECONDS = 600
+_PUBLIC_CHECKOUT_IP_PER_MIN = 10
+_PUBLIC_CHECKOUT_IP_PER_HOUR = 30
+_MAX_BATCH_INVOICE_TENANTS = 100
 
 
-def _check_pdf_rate_limit(request: HttpRequest) -> HttpResponse | None:
-    """Tight per-IP rate limit on public WeasyPrint invoice PDF renders."""
+def _check_public_rate_limit(
+    request: HttpRequest,
+    *,
+    bucket: str,
+    per_min: int,
+    per_hr: int,
+    message: str,
+) -> HttpResponse | None:
+    """Per-IP rate limit on public invoice actions (PDF render / checkout session)."""
     if not getattr(settings, "ABUSE_GUARDRAILS_ENABLED", True):
         return None
     if not getattr(settings, "ABUSE_HTTP_RATE_LIMIT_ENABLED", True):
         return None
 
     ip = client_ip(request)
-    per_min = int(
-        getattr(settings, "PUBLIC_PDF_IP_PER_MINUTE", _PUBLIC_PDF_IP_PER_MIN)
-    )
-    per_hr = int(
-        getattr(settings, "PUBLIC_PDF_IP_PER_HOUR", _PUBLIC_PDF_IP_PER_HOUR)
-    )
     active = [
         (k[:200], lim, win)
         for k, lim, win in (
-            (f"pub:invoice_pdf:ip:{ip}:1m", per_min, 60),
-            (f"pub:invoice_pdf:ip:{ip}:1h", per_hr, 3600),
+            (f"pub:{bucket}:ip:{ip}:1m", per_min, 60),
+            (f"pub:{bucket}:ip:{ip}:1h", per_hr, 3600),
         )
         if lim > 0
     ]
@@ -69,10 +76,7 @@ def _check_pdf_rate_limit(request: HttpRequest) -> HttpResponse | None:
 
     def _resp_429(retry_after: int) -> JsonResponse:
         resp = JsonResponse(
-            {
-                "error": "rate_limited",
-                "message": "Too many PDF requests — please slow down and try again shortly.",
-            },
+            {"error": "rate_limited", "message": message},
             status=429,
         )
         resp["Retry-After"] = str(max(int(retry_after), 1))
@@ -104,9 +108,9 @@ def _check_pdf_rate_limit(request: HttpRequest) -> HttpResponse | None:
     worst_retry = 0
     try:
         for key, lim, win in active:
-            bucket = int(now // win)
-            retry_after = int((bucket + 1) * win - now) + 1
-            ckey = f"rl:v1:{key}:{bucket}"
+            bucket_idx = int(now // win)
+            retry_after = int((bucket_idx + 1) * win - now) + 1
+            ckey = f"rl:v1:{key}:{bucket_idx}"
             if cache.add(ckey, 1, timeout=win + 5):
                 count = 1
             else:
@@ -120,6 +124,21 @@ def _check_pdf_rate_limit(request: HttpRequest) -> HttpResponse | None:
     except Exception:  # noqa: BLE001
         return None
     return _resp_429(worst_retry) if worst_retry > 0 else None
+
+
+def _check_pdf_rate_limit(request: HttpRequest) -> HttpResponse | None:
+    """Tight per-IP rate limit on public WeasyPrint invoice PDF renders."""
+    return _check_public_rate_limit(
+        request,
+        bucket="invoice_pdf",
+        per_min=int(
+            getattr(settings, "PUBLIC_PDF_IP_PER_MINUTE", _PUBLIC_PDF_IP_PER_MIN)
+        ),
+        per_hr=int(
+            getattr(settings, "PUBLIC_PDF_IP_PER_HOUR", _PUBLIC_PDF_IP_PER_HOUR)
+        ),
+        message="Too many PDF requests — please slow down and try again shortly.",
+    )
 
 
 def _invoice_pdf_cache_key(invoice_id: int, invoice) -> str:
@@ -364,4 +383,245 @@ async def public_invoice_pdf_view(request: HttpRequest, token: str) -> HttpRespo
     return await run_offthread(_public_invoice_pdf_sync, request, token)
 
 
-__all__ = ["public_invoice_view", "public_invoice_pdf_view"]
+def _no_store_json(payload: dict[str, Any], *, status: int = 200) -> JsonResponse:
+    resp = JsonResponse(payload, status=status)
+    resp["Cache-Control"] = "private, no-store"
+    resp["X-Robots-Tag"] = "noindex, nofollow"
+    return resp
+
+
+def _public_invoice_checkout_sync(request: HttpRequest, token: str) -> HttpResponse:
+    """Create a stateless Stripe Checkout payment session for a shared invoice."""
+    limited = _check_public_rate_limit(
+        request,
+        bucket="invoice_checkout",
+        per_min=int(
+            getattr(
+                settings, "PUBLIC_CHECKOUT_IP_PER_MINUTE", _PUBLIC_CHECKOUT_IP_PER_MIN
+            )
+        ),
+        per_hr=int(
+            getattr(
+                settings, "PUBLIC_CHECKOUT_IP_PER_HOUR", _PUBLIC_CHECKOUT_IP_PER_HOUR
+            )
+        ),
+        message="Too many payment requests — please try again shortly.",
+    )
+    if limited is not None:
+        return limited
+
+    verified = _verify_or_4xx(token)
+    if isinstance(verified, HttpResponse):
+        return verified
+    invoice_id = verified
+
+    loaded = _load_invoice_or_404(invoice_id)
+    if isinstance(loaded, HttpResponse):
+        return loaded
+    invoice: models.Invoice = loaded
+
+    if invoice.status == models.Invoice.STATUS_PAID:
+        return _no_store_json(
+            {"ok": False, "reason": "Invoice is already paid."}, status=400
+        )
+    if invoice.status == models.Invoice.STATUS_VOID:
+        return _no_store_json(
+            {"ok": False, "reason": "Invoice is void and cannot be paid."}, status=400
+        )
+
+    total_dec = Decimal(str(invoice.total or 0))
+    if total_dec <= Decimal("0.00"):
+        return _no_store_json(
+            {"ok": False, "reason": "Invoice total must be greater than zero."},
+            status=400,
+        )
+    amount_cents = int((total_dec * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+    from pilot.subscriptions import StripeBillingAdapter
+
+    try:
+        adapter = StripeBillingAdapter()
+    except PermissionError as exc:
+        logger.warning("public_invoice_checkout: Stripe mode mismatch: %s", exc)
+        return _no_store_json(
+            {"ok": False, "reason": "Payments not enabled"}, status=200
+        )
+    if not adapter.has_remote_credentials:
+        return _no_store_json(
+            {"ok": False, "reason": "Payments not enabled"}, status=200
+        )
+
+    public_url = build_public_invoice_url(invoice)
+    sep = "&" if "?" in public_url else "?"
+    idem_bucket = int(time.time() // 300)
+    idempotency_key = f"inv_pay:{invoice.id}:{amount_cents}:{idem_bucket}"
+    try:
+        session = adapter.create_invoice_checkout_session(
+            invoice_id=invoice.id,
+            invoice_uuid=str(invoice.uuid),
+            invoice_number=invoice.number or "",
+            tenant_uuid=str(getattr(invoice.tenant, "uuid", "")),
+            amount_cents=amount_cents,
+            currency=invoice.currency or "USD",
+            idempotency_key=idempotency_key,
+            success_url=f"{public_url}{sep}paid=1",
+            cancel_url=f"{public_url}{sep}paid=cancelled",
+        )
+    except Exception:  # noqa: BLE001 — avoid leaking upstream secrets
+        logger.exception(
+            "public_invoice_checkout: failed to create Stripe session for invoice_id=%s",
+            invoice.id,
+        )
+        return _no_store_json(
+            {
+                "ok": False,
+                "reason": "Unable to start payment session right now. Please try again shortly.",
+            },
+            status=502,
+        )
+    return _no_store_json(
+        {
+            "ok": True,
+            "sessionId": session["session_id"],
+            "url": session["checkout_url"],
+        },
+        status=200,
+    )
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+async def public_invoice_checkout_view(request: HttpRequest, token: str) -> HttpResponse:
+    """Async off-thread wrapper for stateless public invoice Stripe Checkout."""
+    from utils.db import run_offthread
+
+    return await run_offthread(_public_invoice_checkout_sync, request, token)
+
+
+def _batch_draft_invoices_sync(request: HttpRequest) -> HttpResponse:
+    from billing.mutations import generate_draft_invoices_batch
+    from tenants.brand_kit_studio import _authenticated_user
+    from utils.graphql.permissions import user_grants_ignite_admin
+
+    user = _authenticated_user(request)
+    if user is None:
+        return _no_store_json(
+            {"ok": False, "error": "authentication_required", "message": "Sign in required."},
+            status=401,
+        )
+    if not user_grants_ignite_admin(user):
+        return _no_store_json(
+            {"ok": False, "error": "forbidden", "message": "Ignite admin access required."},
+            status=403,
+        )
+
+    try:
+        body = json.loads((request.body or b"{}").decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return _no_store_json(
+            {"ok": False, "error": "invalid_json", "message": "Invalid JSON body."},
+            status=400,
+        )
+    if not isinstance(body, dict):
+        return _no_store_json(
+            {"ok": False, "error": "invalid_json", "message": "JSON object expected."},
+            status=400,
+        )
+
+    raw_tenant_ids = body.get("tenantIds") or body.get("tenant_ids")
+    if not isinstance(raw_tenant_ids, list) or not raw_tenant_ids:
+        return _no_store_json(
+            {
+                "ok": False,
+                "error": "invalid_tenants",
+                "message": "Provide a non-empty tenantIds list.",
+            },
+            status=400,
+        )
+    if len(raw_tenant_ids) > _MAX_BATCH_INVOICE_TENANTS:
+        return _no_store_json(
+            {
+                "ok": False,
+                "error": "too_many_tenants",
+                "message": f"Limit {_MAX_BATCH_INVOICE_TENANTS} tenants per batch.",
+            },
+            status=400,
+        )
+
+    start_raw = str(body.get("startDate") or body.get("start_date") or "")[:10]
+    end_raw = str(body.get("endDate") or body.get("end_date") or "")[:10]
+    start_date = parse_date(start_raw) if start_raw else None
+    end_date = parse_date(end_raw) if end_raw else None
+    if start_date is None or end_date is None:
+        return _no_store_json(
+            {
+                "ok": False,
+                "error": "invalid_dates",
+                "message": "Valid ISO startDate and endDate (YYYY-MM-DD) are required.",
+            },
+            status=400,
+        )
+    if start_date > end_date:
+        return _no_store_json(
+            {
+                "ok": False,
+                "error": "invalid_dates",
+                "message": "startDate must be on or before endDate.",
+            },
+            status=400,
+        )
+
+    raw_due = body.get("dueInDays", body.get("due_in_days", 30))
+    try:
+        if isinstance(raw_due, bool):
+            raise ValueError("bool")
+        due_in_days = int(str(raw_due))
+        if due_in_days < 0:
+            raise ValueError("negative")
+    except (TypeError, ValueError):
+        return _no_store_json(
+            {
+                "ok": False,
+                "error": "invalid_due_days",
+                "message": "dueInDays must be a non-negative integer.",
+            },
+            status=400,
+        )
+    notes = str(body.get("notes") or "").strip()
+
+    results = generate_draft_invoices_batch(
+        raw_tenant_ids,
+        start_date=start_date,
+        end_date=end_date,
+        user=user,
+        due_in_days=due_in_days,
+        notes=notes,
+    )
+    created_count = sum(1 for r in results if r["ok"])
+    failed_count = len(results) - created_count
+    return _no_store_json(
+        {
+            "ok": True,
+            "createdCount": created_count,
+            "failedCount": failed_count,
+            "results": results,
+        },
+        status=200,
+    )
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+async def batch_draft_invoices_view(request: HttpRequest) -> HttpResponse:
+    """Staff-only REST endpoint ``POST /api/billing/invoices/batch-draft``."""
+    from utils.db import run_offthread
+
+    return await run_offthread(_batch_draft_invoices_sync, request)
+
+
+__all__ = [
+    "public_invoice_view",
+    "public_invoice_pdf_view",
+    "public_invoice_checkout_view",
+    "batch_draft_invoices_view",
+]

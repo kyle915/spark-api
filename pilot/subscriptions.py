@@ -311,6 +311,68 @@ class StripeBillingAdapter:
             "provider_transport": "stripe_api",
         }
 
+    def create_invoice_checkout_session(
+        self,
+        *,
+        invoice_id: int,
+        invoice_uuid: str,
+        invoice_number: str,
+        tenant_uuid: str,
+        amount_cents: int,
+        currency: str = "USD",
+        idempotency_key: str,
+        success_url: str,
+        cancel_url: str,
+        customer_email: str = "",
+    ) -> dict[str, str]:
+        """Create a stateless one-time Stripe Checkout session for a client invoice.
+
+        Leaves ``payment_method_types`` unset so Stripe automatically offers
+        whatever payment methods (card, ACH bank transfer, Link) are enabled on
+        the Stripe account without failing on unconfigured rails.
+        """
+        if not self.has_remote_credentials:
+            raise PermissionError("STRIPE_SECRET_KEY is not configured.")
+        if int(amount_cents) <= 0:
+            raise ValueError("Invoice total must be greater than zero.")
+
+        inv_label = (invoice_number or f"INV-{invoice_id:05d}").strip()
+        form_data: dict[str, str] = {
+            "mode": "payment",
+            "success_url": success_url,
+            "cancel_url": cancel_url,
+            "line_items[0][price_data][currency]": (currency or "USD").strip().lower(),
+            "line_items[0][price_data][unit_amount]": str(int(amount_cents)),
+            "line_items[0][price_data][product_data][name]": f"Invoice {inv_label}",
+            "line_items[0][quantity]": "1",
+            "client_reference_id": str(invoice_uuid),
+            "metadata[spark_kind]": "invoice_payment",
+            "metadata[invoice_id]": str(invoice_id),
+            "metadata[invoice_uuid]": str(invoice_uuid),
+            "metadata[tenant_uuid]": str(tenant_uuid),
+            "payment_intent_data[metadata][spark_kind]": "invoice_payment",
+            "payment_intent_data[metadata][invoice_id]": str(invoice_id),
+        }
+        if customer_email:
+            form_data["customer_email"] = customer_email
+
+        resp = httpx.post(
+            f"{self.api_base}/v1/checkout/sessions",
+            data=form_data,
+            headers={
+                "Authorization": f"Bearer {self.secret_key}",
+                "Idempotency-Key": idempotency_key,
+            },
+            timeout=15.0,
+        )
+        resp.raise_for_status()
+        body = resp.json()
+        return {
+            "session_id": str(body["id"]),
+            "checkout_url": str(body["url"]),
+            "provider_transport": "stripe_api",
+        }
+
     def create_billing_portal_session(
         self,
         *,
@@ -1159,6 +1221,176 @@ def _resolve_tenant_for_stripe_object(obj: dict[str, Any]) -> Tenant | None:
     return None
 
 
+def _handle_invoice_payment_webhook(
+    *,
+    event: dict[str, Any],
+    event_id: str,
+    event_type: str,
+    created_ts: int,
+    livemode: bool,
+    data_obj: dict[str, Any],
+) -> dict[str, Any]:
+    """Idempotently mark a ``billing.Invoice`` paid on Stripe checkout completion.
+
+    Isolated from SaaS subscription state and ``BrandSubscription`` watermarks;
+    zero DB migrations required.
+    """
+    from billing.models import Invoice
+
+    metadata = data_obj.get("metadata") or {}
+    raw_invoice_id = str(metadata.get("invoice_id") or "").strip()
+    if not raw_invoice_id.isdigit():
+        try:
+            StripeWebhookEvent.objects.create(
+                stripe_event_id=event_id,
+                event_type=event_type,
+                stripe_created_ts=created_ts,
+                livemode=livemode,
+                tenant=None,
+                processing_status=StripeWebhookEvent.PROC_UNMATCHED,
+                note="invoice_payment webhook missing valid metadata.invoice_id.",
+                payload=event,
+            )
+        except IntegrityError:
+            return {
+                "ok": True,
+                "event_id": event_id,
+                "status": StripeWebhookEvent.PROC_DUPLICATE,
+            }
+        return {
+            "ok": True,
+            "event_id": event_id,
+            "status": StripeWebhookEvent.PROC_UNMATCHED,
+        }
+
+    invoice = (
+        Invoice.objects.select_for_update()
+        .filter(id=int(raw_invoice_id), deleted_at__isnull=True)
+        .first()
+    )
+    meta_tenant_uuid = str(metadata.get("tenant_uuid") or "").strip()
+    if invoice is None or (
+        meta_tenant_uuid
+        and str(getattr(getattr(invoice, "tenant", None), "uuid", ""))
+        and str(invoice.tenant.uuid) != meta_tenant_uuid
+    ):
+        try:
+            StripeWebhookEvent.objects.create(
+                stripe_event_id=event_id,
+                event_type=event_type,
+                stripe_created_ts=created_ts,
+                livemode=livemode,
+                tenant=None,
+                processing_status=StripeWebhookEvent.PROC_UNMATCHED,
+                note=f"No matching invoice for invoice_id={raw_invoice_id}.",
+                payload=event,
+            )
+        except IntegrityError:
+            return {
+                "ok": True,
+                "event_id": event_id,
+                "status": StripeWebhookEvent.PROC_DUPLICATE,
+            }
+        return {
+            "ok": True,
+            "event_id": event_id,
+            "status": StripeWebhookEvent.PROC_UNMATCHED,
+        }
+
+    payment_status = str(data_obj.get("payment_status") or "").strip().lower()
+    if payment_status and payment_status != "paid":
+        try:
+            StripeWebhookEvent.objects.create(
+                stripe_event_id=event_id,
+                event_type=event_type,
+                stripe_created_ts=created_ts,
+                livemode=livemode,
+                tenant_id=getattr(invoice, "tenant_id", None),
+                processing_status=StripeWebhookEvent.PROC_UNMATCHED,
+                note=f"Invoice {invoice.id} checkout not yet paid (payment_status={payment_status}).",
+                payload=event,
+            )
+        except IntegrityError:
+            return {
+                "ok": True,
+                "event_id": event_id,
+                "status": StripeWebhookEvent.PROC_DUPLICATE,
+            }
+        return {
+            "ok": True,
+            "event_id": event_id,
+            "status": StripeWebhookEvent.PROC_UNMATCHED,
+            "invoice_id": invoice.id,
+        }
+
+    if invoice.status == Invoice.STATUS_VOID:
+        try:
+            StripeWebhookEvent.objects.create(
+                stripe_event_id=event_id,
+                event_type=event_type,
+                stripe_created_ts=created_ts,
+                livemode=livemode,
+                tenant_id=getattr(invoice, "tenant_id", None),
+                processing_status=StripeWebhookEvent.PROC_UNMATCHED,
+                note=f"Ignored payment for void invoice {invoice.id}.",
+                payload=event,
+            )
+        except IntegrityError:
+            return {
+                "ok": True,
+                "event_id": event_id,
+                "status": StripeWebhookEvent.PROC_DUPLICATE,
+            }
+        return {
+            "ok": True,
+            "event_id": event_id,
+            "status": StripeWebhookEvent.PROC_UNMATCHED,
+            "invoice_id": invoice.id,
+        }
+
+    already_paid = invoice.status == Invoice.STATUS_PAID
+    if not already_paid:
+        now = timezone.now()
+        update_fields = ["status", "updated_at"]
+        invoice.status = Invoice.STATUS_PAID
+        if invoice.sent_at is None:
+            invoice.sent_at = now
+            update_fields.append("sent_at")
+        if invoice.paid_at is None:
+            invoice.paid_at = now
+            update_fields.append("paid_at")
+        invoice.save(update_fields=update_fields)
+
+    try:
+        StripeWebhookEvent.objects.create(
+            stripe_event_id=event_id,
+            event_type=event_type,
+            stripe_created_ts=created_ts,
+            livemode=livemode,
+            tenant_id=getattr(invoice, "tenant_id", None),
+            processing_status=StripeWebhookEvent.PROC_PROCESSED,
+            note=(
+                f"Invoice {invoice.number or invoice.id} already paid."
+                if already_paid
+                else f"Marked invoice {invoice.number or invoice.id} paid via Stripe Checkout."
+            ),
+            payload=event,
+        )
+    except IntegrityError:
+        return {
+            "ok": True,
+            "event_id": event_id,
+            "status": StripeWebhookEvent.PROC_DUPLICATE,
+        }
+    return {
+        "ok": True,
+        "event_id": event_id,
+        "status": StripeWebhookEvent.PROC_PROCESSED,
+        "invoice_id": invoice.id,
+        "already_paid": already_paid,
+    }
+
+
 @transaction.atomic
 def process_stripe_webhook(
     raw_body: bytes,
@@ -1228,6 +1460,20 @@ def process_stripe_webhook(
             "event_id": event_id,
             "status": StripeWebhookEvent.PROC_PROCESSED,
         }
+
+    obj_metadata = data_obj.get("metadata") or {}
+    if (
+        event_type == "checkout.session.completed"
+        and str(obj_metadata.get("spark_kind") or "").strip() == "invoice_payment"
+    ):
+        return _handle_invoice_payment_webhook(
+            event=event,
+            event_id=event_id,
+            event_type=event_type,
+            created_ts=created_ts,
+            livemode=livemode,
+            data_obj=data_obj,
+        )
 
     if tenant is None:
         try:

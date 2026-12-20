@@ -1480,3 +1480,175 @@ def compare_spend_to_receipts(
         "label": label,
         "detail": f"${entered_d:,.2f} entered, {count} total ${total:,.2f}",
     }
+
+
+# ─── Overnight OpenAI Batch API (/v1/batches) helpers ────────────────
+
+
+def build_receipt_batch_requests(
+    items: list[dict],
+    *,
+    model: str | None = None,
+    max_tokens: int = 1200,
+) -> list[dict]:
+    """Build ``/v1/chat/completions`` Batch API envelopes for receipt OCR.
+
+    Each item must provide ``file_id`` and ``image_bytes`` (plus optional
+    ``content_type`` and ``brand_hint``). Compatible with
+    :func:`utils.batch_jobs.submit_overnight_json_batch` (job ``"receipt_reader"``).
+    """
+    import base64
+
+    from utils.ai_text import (
+        _completion_cap,
+        _resolve_model_effort,
+        _small_model,
+        _supports_reasoning_effort,
+    )
+
+    use_small = bool(getattr(settings, "RECEIPT_READER_USE_SMALL_MODEL", False))
+    chosen_model = (
+        model
+        or (
+            _small_model()
+            if use_small
+            else (getattr(settings, "OPENAI_MODEL", "") or _small_model())
+        )
+    ).strip()
+    effort = _resolve_model_effort(chosen_model, explicit_effort=None, small=use_small)
+    requests_list: list[dict] = []
+    for item in items or ():
+        file_id = int(item["file_id"])
+        image_bytes = item.get("image_bytes") or b""
+        if not image_bytes:
+            continue
+        content_type = str(item.get("content_type") or "image/jpeg").strip() or "image/jpeg"
+        brand_hint = str(item.get("brand_hint") or "").strip()
+        user_text = RECEIPT_USER_V3
+        if brand_hint:
+            user_text += "\nThe brand and its products: " + brand_hint[:600]
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        body: dict = {
+            "model": chosen_model,
+            "messages": [
+                {"role": "system", "content": RECEIPT_SYSTEM_V3},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": user_text},
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": f"data:{content_type};base64,{b64}",
+                                "detail": "high",
+                            },
+                        },
+                    ],
+                },
+            ],
+            "max_completion_tokens": _completion_cap(max_tokens, effort=effort),
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "receipt_reading_v3",
+                    "strict": True,
+                    "schema": _RECEIPT_SCHEMA_V3,
+                },
+            },
+            "store": False,
+        }
+        if effort and _supports_reasoning_effort(chosen_model):
+            body["reasoning_effort"] = effort
+        requests_list.append(
+            {
+                "custom_id": f"receipt:{file_id}:v{READER_VERSION}",
+                "method": "POST",
+                "url": "/v1/chat/completions",
+                "body": body,
+            }
+        )
+    return requests_list
+
+
+def apply_receipt_batch_results(
+    records: list[dict],
+    *,
+    tokens_by_file_id: dict[int, set[str]] | None = None,
+    apply: bool = False,
+) -> dict:
+    """Interpret (and optionally persist) completed ``receipt_reader`` Batch outputs.
+
+    ``records`` come from :func:`utils.batch_jobs.parse_overnight_json_batch_output`
+    or :func:`utils.batch_jobs.collect_overnight_json_batch`.
+    """
+    from recaps.models import CustomRecapFile, ReceiptReading
+
+    tokens_map = tokens_by_file_id or {}
+    parsed_readings: list[dict] = []
+    counts = {"read": 0, "unreadable": 0, "not_a_receipt": 0, "failed": 0, "skipped": 0}
+    persisted = 0
+
+    for rec in records or ():
+        custom_id = str(rec.get("custom_id") or "")
+        match = re.match(r"^receipt:(\d+)(?::v\d+)?$", custom_id)
+        if not match:
+            counts["skipped"] += 1
+            continue
+        file_id = int(match.group(1))
+        if not rec.get("ok") or not isinstance(rec.get("parsed"), dict):
+            counts["failed"] += 1
+            parsed_readings.append(
+                {
+                    "file_id": file_id,
+                    "status": "failed",
+                    "error": str(rec.get("error") or "batch_error"),
+                }
+            )
+            continue
+        raw = rec["parsed"]
+        usage = rec.get("usage") or {}
+        reading = {
+            **interpret_reading(raw),
+            **interpret_detail(raw, tokens_map.get(file_id)),
+            "file_id": file_id,
+            "model": str(rec.get("model") or ""),
+            "input_tokens": usage.get("input_tokens"),
+            "output_tokens": usage.get("output_tokens"),
+            "raw": scrub_card_numbers(raw),
+        }
+        if raw.get("isReceipt") is not True:
+            reading["status"] = "not_a_receipt"
+        status = str(reading.get("status") or "unreadable")
+        counts[status if status in counts else "unreadable"] += 1
+        parsed_readings.append(reading)
+
+        if apply:
+            rf = CustomRecapFile.objects.filter(id=file_id).first()
+            if rf is None:
+                counts["skipped"] += 1
+                continue
+            defaults = {
+                "status": status,
+                "total": reading.get("total"),
+                "merchant": reading.get("merchant", ""),
+                "receipt_date": reading.get("receipt_date", ""),
+                "store_number": reading.get("store_number", ""),
+                "charges": reading.get("charges", []),
+                "reader_version": READER_VERSION,
+                "error": "",
+                "model_called_at": timezone.now(),
+            }
+            for field in _SAVED_FIELDS:
+                if field in reading:
+                    defaults[field] = reading[field]
+            ReceiptReading.objects.update_or_create(
+                custom_recap_file=rf, defaults=defaults
+            )
+            persisted += 1
+
+    return {
+        **counts,
+        "dry_run": not apply,
+        "persisted": persisted,
+        "readings": parsed_readings,
+    }

@@ -572,6 +572,7 @@ def test_ops_clean_queue_grouping_sorting_and_triage_reuse():
         return {"label": "needs_eyes", "reasons": [{"code": "missing_photo"}]}
 
     fake_tenants = MagicMock()
+    fake_tenants.filter.return_value = fake_tenants
     fake_tenants.values_list.return_value = [(10, "Torch THC"), (20, "Brew Co")]
 
     with patch(
@@ -581,7 +582,7 @@ def test_ops_clean_queue_grouping_sorting_and_triage_reuse():
         "recaps.ops_clean_queue.pending_legacy_tenant_rollup_qs",
         return_value=legacy_rollups,
     ), patch(
-        "recaps.ops_clean_queue.Tenant.objects.filter",
+        "recaps.ops_clean_queue.Tenant.active",
         return_value=fake_tenants,
     ), patch(
         "recaps.ops_clean_queue.pending_custom_recaps_for_tenant_qs",

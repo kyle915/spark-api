@@ -16,12 +16,17 @@ from django.urls import path
 from billing import views
 
 urlpatterns = [
-    # NOTE: the `/pdf` path is registered FIRST so it wins the match — a bare
-    # `<str:token>` would otherwise greedily swallow "token/pdf".
+    # NOTE: `/pdf` and `/checkout` are registered FIRST so they win the match —
+    # a bare `<str:token>` would otherwise greedily swallow them.
     path(
         "invoice/<str:token>/pdf",
         views.public_invoice_pdf_view,
         name="billing.public_invoice_pdf",
+    ),
+    path(
+        "invoice/<str:token>/checkout",
+        views.public_invoice_checkout_view,
+        name="billing.public_invoice_checkout",
     ),
     path(
         "invoice/<str:token>",
