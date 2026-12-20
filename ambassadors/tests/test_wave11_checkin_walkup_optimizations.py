@@ -490,9 +490,14 @@ def test_store_change_refusal_allows_not_started():
 def test_checkin_field_issue_includes_new_non_issue_kinds_without_choices():
     assert "hours_reported" in CheckinFieldIssue.KINDS
     assert "wrong_store_flagged" in CheckinFieldIssue.KINDS
+    assert "geofence_prompt" in CheckinFieldIssue.KINDS
     assert "hours_reported" in CheckinFieldIssue.NON_ISSUE_KINDS
     assert "wrong_store_flagged" in CheckinFieldIssue.NON_ISSUE_KINDS
+    assert "geofence_prompt" not in CheckinFieldIssue.NON_ISSUE_KINDS
     kind_field = CheckinFieldIssue._meta.get_field("kind")
+    from recaps.checkin_issue_schema import KIND_LABELS
+
+    assert KIND_LABELS["geofence_prompt"] == "Distance warning (>0.5 mi)"
     assert not kind_field.choices
 
 

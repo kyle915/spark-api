@@ -1383,6 +1383,8 @@ class CheckinFieldIssue(models.Model):
         "punch_not_saved",
         "storage_unavailable",
         "recap_submit_failed",
+        # BA hit the >0.5 mi distance confirmation prompt on clock-in (409).
+        "geofence_prompt",
         # The check-in page hit an error it could not render past and showed
         # its "your recap is saved on this phone" screen instead of a blank one.
         "page_crashed",

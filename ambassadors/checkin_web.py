@@ -1905,18 +1905,19 @@ def resolve_force_new_shift_label(
 ) -> str:
     """Pick the durable shift label for a force_new standing filing.
 
-    Explicit ``shift_label`` from the walk-up page wins. Feel Free auto-fills
-    "Second shift" (or Third / Shift N) so a BA who only taps forceNew still
-    lands a distinguishable admin title. Other standing brands stay unlabeled
-    unless the page sends a label — Liquid Death / Grub Hub one-per-store
-    paths must not suddenly grow "Second shift" titles.
+    Explicit ``shift_label`` from the walk-up page wins. ``shift_label="auto"``
+    (or Feel Free standing links) auto-fills "Second shift" (or Third / Shift N)
+    so a BA filing a second same-day recap lands a distinguishable admin title.
+    Other standing brands without an explicit label stay unlabeled — legacy
+    one-per-store paths must not suddenly grow "Second shift" titles.
     """
     explicit = (shift_label or "").strip()
-    if explicit:
+    auto_requested = explicit.lower() == "auto"
+    if explicit and not auto_requested:
         return explicit[:80]
     if not force_new:
         return ""
-    if not tenant_auto_labels_multi_shift_recap(tenant):
+    if not auto_requested and not tenant_auto_labels_multi_shift_recap(tenant):
         return ""
     from recaps import models as rmodels
     from recaps.filed import custom_filed_q

@@ -1122,6 +1122,23 @@ def public_checkin_clock(request: HttpRequest, code: str) -> HttpResponse:
             event, coordinates, confirm_far=confirm_far
         )
         if geofence_err is not None:
+            try:
+                from recaps.models import CheckinFieldIssue
+
+                CheckinFieldIssue.objects.create(
+                    kind="geofence_prompt",
+                    detail=f"{geofence_mismatch:.1f} mi from venue"[:200],
+                    code=code[:64],
+                    tenant_id=event.tenant_id,
+                    event_id=event.id,
+                )
+            except Exception:  # noqa: BLE001 — telemetry never blocks clock-in response
+                logger.debug(
+                    "checkin: failed to record geofence_prompt code=%s event=%s",
+                    code,
+                    getattr(event, "id", None),
+                    exc_info=True,
+                )
             return JsonResponse(geofence_err, status=409)
 
     try:
