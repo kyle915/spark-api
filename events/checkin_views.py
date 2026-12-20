@@ -1129,8 +1129,8 @@ def public_checkin_clock(request: HttpRequest, code: str) -> HttpResponse:
                     kind="geofence_prompt",
                     detail=f"{geofence_mismatch:.1f} mi from venue"[:200],
                     code=code[:64],
-                    tenant_id=event.tenant_id,
-                    event_id=event.id,
+                    tenant_id=getattr(event, "tenant_id", None),
+                    event_id=getattr(event, "id", None),
                 )
             except Exception:  # noqa: BLE001 — telemetry never blocks clock-in response
                 logger.debug(
