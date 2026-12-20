@@ -461,7 +461,7 @@ class TestRecapStoreGeocoderAndRecapStores(EventsGraphQLTestCase):
             assert "temperature" not in payload
             assert payload["max_completion_tokens"] >= ai_text._MIN_COMPLETION_TOKENS
             assert timeout == 20.0
-            if payload["model"] in ("gpt-6.1-terra", "gpt-5.4", "gpt-4.1"):
+            if payload["model"] in ("gpt-6.1-terra", "gpt-6.2-sol", "gpt-5.4"):
                 raise AiUnavailable("not enabled")
             return {
                 "choices": [
@@ -498,9 +498,10 @@ class TestRecapStoreGeocoderAndRecapStores(EventsGraphQLTestCase):
             res = resolve_event_store_location(ev.pk)
 
         assert res.outcome == geocoding.OK
-        assert seen_models == ["gpt-6.1-terra", "gpt-5.4", "gpt-4.1", "gpt-4o"]
+        assert seen_models == ["gpt-6.1-terra", "gpt-6.2-sol", "gpt-5.4", "gpt-4.1"]
         assert "gpt-5-mini" not in seen_models
         assert "gpt-4o-mini" not in seen_models
+        assert "gpt-4o" not in seen_models
 
     # ── 2. Unified Store Grouping, Pin Emission, Profiles, Signals & Waves ──
 

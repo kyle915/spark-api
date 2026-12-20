@@ -631,7 +631,7 @@ def _run_post_ingest_alias_handoff(
         )
 
         access = system_workspace_access(cfg.tenant, actor=cfg.created_by)
-        ai_res = suggest_pos_aliases_with_ai(access, limit=40)
+        ai_res = suggest_pos_aliases_with_ai(access, limit=40, service_tier="flex")
         suggestions = (
             ai_res.get("suggestions") if isinstance(ai_res, dict) else None
         ) or []

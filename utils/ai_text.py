@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures
+import contextvars
 import hashlib
 import inspect
 import json
@@ -79,6 +80,24 @@ _VALID_VISION_DETAILS = frozenset({"low", "high", "auto"})
 # Thread-safe connection-pooled requests.Session shared across OpenAI calls.
 _HTTP_SESSION_LOCK = threading.Lock()
 _HTTP_SESSION = None
+_UNSET = object()
+_LAST_EFFECTIVE_TIER: contextvars.ContextVar[object] = contextvars.ContextVar(
+    "spark_ai_last_effective_tier", default=_UNSET
+)
+
+
+def _effective_service_tier(
+    body: dict | None, requested_tier: str | None
+) -> str | None:
+    """Resolve the billed service tier after any Flex -> standard fallback."""
+    if isinstance(body, dict):
+        reported = str(body.get("service_tier") or "").strip().lower()
+        if reported:
+            return None if reported in ("default", "auto") else reported
+    last = _LAST_EFFECTIVE_TIER.get()
+    if last is not _UNSET:
+        return str(last) if last else None
+    return requested_tier
 
 # Reasoning models (the GPT-5 and GPT-6 families) spend part of
 # ``max_completion_tokens`` thinking before they write. A small cap, sized
@@ -462,7 +481,9 @@ def _post_json_with_tier(
     """POST ``payload`` via :func:`_post_json`, transparently stripping
     optional ``service_tier='flex'`` or ``prompt_cache_retention`` if rejected."""
     try:
-        return _post_json(url, payload, headers, timeout=timeout)
+        body = _post_json(url, payload, headers, timeout=timeout)
+        _LAST_EFFECTIVE_TIER.set(payload.get("service_tier"))
+        return body
     except AiUnavailable as exc:
         msg = str(exc).lower()
         status = getattr(exc, "status_code", None)
@@ -498,7 +519,9 @@ def _post_json_with_tier(
                     "openai prompt_cache_retention rejected (status=%s); retrying without retention",
                     status,
                 )
-            return _post_json(url, fallback_payload, headers, timeout=timeout)
+            body = _post_json(url, fallback_payload, headers, timeout=timeout)
+            _LAST_EFFECTIVE_TIER.set(fallback_payload.get("service_tier"))
+            return body
         raise
 
 
@@ -576,6 +599,7 @@ def generate_summary(
             if tier:
                 payload["service_tier"] = tier
             t0 = time.perf_counter()
+            _LAST_EFFECTIVE_TIER.set(_UNSET)
             body = _post_json_with_tier(
                 OPENAI_CHAT_COMPLETIONS_URL,
                 payload,
@@ -586,7 +610,7 @@ def generate_summary(
                 "summary",
                 model_name,
                 _extract_usage_details(body),
-                service_tier=tier,
+                service_tier=_effective_service_tier(body, tier),
                 latency_ms=int((time.perf_counter() - t0) * 1000),
             )
             return _extract_message_text(body)
@@ -784,6 +808,7 @@ def generate_structured_answer(
         if tier:
             payload["service_tier"] = tier
         t0 = time.perf_counter()
+        _LAST_EFFECTIVE_TIER.set(_UNSET)
         body = _post_json_with_tier(
             OPENAI_CHAT_COMPLETIONS_URL,
             payload,
@@ -794,7 +819,7 @@ def generate_structured_answer(
             "structured_answer",
             model_name,
             _extract_usage_details(body),
-            service_tier=tier,
+            service_tier=_effective_service_tier(body, tier),
             latency_ms=int((time.perf_counter() - t0) * 1000),
         )
         content = _extract_message_text(body)
@@ -969,6 +994,7 @@ def generate_json(
         if tier:
             payload["service_tier"] = tier
         t0 = time.perf_counter()
+        _LAST_EFFECTIVE_TIER.set(_UNSET)
         body = _post_json_with_tier(
             OPENAI_CHAT_COMPLETIONS_URL,
             payload,
@@ -979,7 +1005,7 @@ def generate_json(
             "json",
             model_name,
             _extract_usage_details(body),
-            service_tier=tier,
+            service_tier=_effective_service_tier(body, tier),
             latency_ms=int((time.perf_counter() - t0) * 1000),
         )
         content = _extract_message_text(body)
@@ -1203,6 +1229,7 @@ def generate_vision_json(
         if tier:
             payload["service_tier"] = tier
         t0 = time.perf_counter()
+        _LAST_EFFECTIVE_TIER.set(_UNSET)
         body = _post_json_with_tier(
             OPENAI_CHAT_COMPLETIONS_URL,
             payload,
@@ -1214,7 +1241,7 @@ def generate_vision_json(
             "vision",
             model_name,
             details,
-            service_tier=tier,
+            service_tier=_effective_service_tier(body, tier),
             latency_ms=int((time.perf_counter() - t0) * 1000),
         )
         if meta is not None:
@@ -1716,6 +1743,7 @@ def chat_with_tools(
             model, allow_tools=allow_tools, is_initial_tool_round=is_initial_tool_round
         )
         t0 = time.perf_counter()
+        _LAST_EFFECTIVE_TIER.set(_UNSET)
         body = _post_json_with_tier(
             OPENAI_CHAT_COMPLETIONS_URL,
             payload,
@@ -1741,7 +1769,7 @@ def chat_with_tools(
             "chat_tools",
             model,
             details,
-            service_tier=payload.get("service_tier"),
+            service_tier=_effective_service_tier(body, payload.get("service_tier")),
             latency_ms=int((time.perf_counter() - t0) * 1000),
         )
         return choices[0].get("message") or {}
@@ -1952,6 +1980,7 @@ def generate_web_search_json(
         if tier:
             payload["service_tier"] = tier
         t0 = time.perf_counter()
+        _LAST_EFFECTIVE_TIER.set(_UNSET)
         body = _post_json_with_tier(
             OPENAI_RESPONSES_URL,
             payload,
@@ -1962,7 +1991,7 @@ def generate_web_search_json(
             "web_search",
             model_name,
             _extract_usage_details(body),
-            service_tier=tier,
+            service_tier=_effective_service_tier(body, tier),
             latency_ms=int((time.perf_counter() - t0) * 1000),
         )
         output_text, _calls, citations = _extract_responses_output(body)
@@ -3076,6 +3105,7 @@ def generate_responses_json(
         if tier:
             payload["service_tier"] = tier
         t0 = time.perf_counter()
+        _LAST_EFFECTIVE_TIER.set(_UNSET)
         body = _post_json_with_tier(
             OPENAI_RESPONSES_URL, payload, headers, timeout=timeout
         )
@@ -3083,7 +3113,7 @@ def generate_responses_json(
             "responses_json",
             model_name,
             _extract_usage_details(body),
-            service_tier=tier,
+            service_tier=_effective_service_tier(body, tier),
             latency_ms=int((time.perf_counter() - t0) * 1000),
         )
         output_text, _calls, _cites = _extract_responses_output(body)
@@ -3170,6 +3200,7 @@ def generate_multi_vision_json(
         if tier:
             payload["service_tier"] = tier
         t0 = time.perf_counter()
+        _LAST_EFFECTIVE_TIER.set(_UNSET)
         body = _post_json_with_tier(
             OPENAI_RESPONSES_URL, payload, headers, timeout=timeout
         )
@@ -3177,7 +3208,7 @@ def generate_multi_vision_json(
             "multi_vision",
             model_name,
             _extract_usage_details(body),
-            service_tier=tier,
+            service_tier=_effective_service_tier(body, tier),
             latency_ms=int((time.perf_counter() - t0) * 1000),
         )
         output_text, _calls, _cites = _extract_responses_output(body)
@@ -3276,6 +3307,7 @@ def generate_document_json(
         if tier:
             payload["service_tier"] = tier
         t0 = time.perf_counter()
+        _LAST_EFFECTIVE_TIER.set(_UNSET)
         body = _post_json_with_tier(
             OPENAI_RESPONSES_URL, payload, headers, timeout=timeout
         )
@@ -3283,7 +3315,7 @@ def generate_document_json(
             "document_vision",
             model_name,
             _extract_usage_details(body),
-            service_tier=tier,
+            service_tier=_effective_service_tier(body, tier),
             latency_ms=int((time.perf_counter() - t0) * 1000),
         )
         output_text, _calls, _cites = _extract_responses_output(body)
@@ -3358,6 +3390,7 @@ def extract_pdf_text_responses(
         if tier:
             payload["service_tier"] = tier
         t0 = time.perf_counter()
+        _LAST_EFFECTIVE_TIER.set(_UNSET)
         body = _post_json_with_tier(
             OPENAI_RESPONSES_URL, payload, headers, timeout=timeout
         )
@@ -3365,7 +3398,7 @@ def extract_pdf_text_responses(
             "pdf_extract",
             model_name,
             _extract_usage_details(body),
-            service_tier=tier,
+            service_tier=_effective_service_tier(body, tier),
             latency_ms=int((time.perf_counter() - t0) * 1000),
         )
         text, _calls, _cites = _extract_responses_output(body)

@@ -169,6 +169,7 @@ def suggest_pos_aliases_with_ai(
     access: ResolvedWorkspaceAccess,
     *,
     limit: int = 30,
+    service_tier: str | None = None,
 ) -> dict[str, Any]:
     """Propose store and SKU alias mappings for active unmatched POS rows.
 
@@ -248,6 +249,7 @@ def suggest_pos_aliases_with_ai(
             schema=_AI_ALIAS_SCHEMA,
             max_tokens=1600,
             small=True,
+            service_tier=service_tier,
             timeout=20.0,
             prompt_cache_key=f"spark:pos_alias:t{access.tenant.id}",
         )

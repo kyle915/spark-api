@@ -656,7 +656,6 @@ def check_receipt_image_count(
             max_tokens=80,
             small=True,
             detail="low",
-            reasoning_effort="low",
             timeout=min(_FAST_COUNT_TIMEOUT, remaining),
             deadline=deadline,
         )

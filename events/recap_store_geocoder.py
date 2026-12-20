@@ -3,7 +3,7 @@
 Strict Google Maps Platform ToS & privacy posture:
   - Flow is strictly 1-way:
     Spark internal DB strings -> OpenAI query normalization (flagship model tier:
-    ``OPENAI_STORE_GEOCODE_MODEL`` / ``OPENAI_MODEL`` -> ``gpt-5.4`` -> ``gpt-4.1`` -> ``gpt-4o``
+    ``OPENAI_STORE_GEOCODE_MODEL`` / ``OPENAI_MODEL`` -> ``gpt-6.2-sol`` -> ``gpt-5.4`` -> ``gpt-4.1``
     with deterministic fallback) -> Google Places API (New) ``places:searchText``
     -> deterministic Python US-state guardrail -> ``EventMapPoint`` / ``RequestMapPoint``.
   - NEVER pass any Google Maps / Places response (``displayName``,
@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 PLACES_TEXT_URL = "https://places.googleapis.com/v1/places:searchText"
 PLACES_TIMEOUT_SECONDS = 6.0
 OPENAI_TIMEOUT_SECONDS = 20.0
-_FLAGSHIP_FALLBACK_MODELS = ("gpt-5.4", "gpt-4.1", "gpt-4o")
+_FLAGSHIP_FALLBACK_MODELS = ("gpt-6.2-sol", "gpt-5.4", "gpt-4.1")
 
 _MARKET_FIELD_RE = re.compile(r"\bmarket\b", re.I)
 

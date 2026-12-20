@@ -96,6 +96,7 @@ def _batch_explain(flags_with_keys: list[tuple[object, str]]) -> dict[str, str]:
             schema_name="hours_check_explanations",
             max_tokens=min(2400, 90 * len(flags_with_keys) + 200),
             small=True,
+            service_tier="flex",
             timeout=15.0,
         )
     except AiUnavailable:

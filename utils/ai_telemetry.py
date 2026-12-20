@@ -128,7 +128,7 @@ def estimate_cost_usd(
     usd = (
         (uncached_tok * in_p) + (cached_tok * cached_p) + (out_tok * out_p)
     ) / 1_000_000.0
-    if (service_tier or "").strip().lower() == "flex":
+    if (service_tier or "").strip().lower() in ("flex", "batch"):
         usd *= 0.5
     return round(usd, 6)
 

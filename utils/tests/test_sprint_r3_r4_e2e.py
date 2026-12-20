@@ -898,8 +898,8 @@ class TestRecapStoreGeocoderContract(SimpleTestCase):
             cfv_pairs=[("Store Name", "New Seasons Market Division")],
         )
 
-        # Flagship chain tries OPENAI_STORE_GEOCODE_MODEL -> OPENAI_MODEL -> gpt-5.4 -> gpt-4.1 -> gpt-4o
-        # and NEVER uses small=True, gpt-5-mini, or gpt-4o-mini.
+        # Flagship chain tries OPENAI_STORE_GEOCODE_MODEL -> OPENAI_MODEL -> gpt-6.2-sol -> gpt-5.4 -> gpt-4.1
+        # and NEVER uses small=True, gpt-5-mini, gpt-4o-mini, or legacy gpt-4o.
         seen_models: list[str] = []
         seen_payloads: list[dict] = []
         seen_timeouts: list[float] = []
@@ -908,7 +908,7 @@ class TestRecapStoreGeocoderContract(SimpleTestCase):
             seen_models.append(payload["model"])
             seen_payloads.append(payload)
             seen_timeouts.append(timeout)
-            if payload["model"] != "gpt-4o":
+            if payload["model"] != "gpt-4.1":
                 raise ai_text.AiUnavailable("model unavailable on probe")
             return {
                 "choices": [
@@ -941,7 +941,7 @@ class TestRecapStoreGeocoderContract(SimpleTestCase):
 
         self.assertEqual(
             seen_models,
-            ["gpt-5.4-override", "gpt-6.1-terra", "gpt-5.4", "gpt-4.1", "gpt-4o"],
+            ["gpt-5.4-override", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-5.4", "gpt-4.1"],
         )
         for m in seen_models:
             self.assertNotIn("mini", m.lower())
@@ -3896,7 +3896,7 @@ class TestRecapAccountStoresE2EDB(AmbassadorsGraphQLTestCase):
 
         def fake_ai_post(url, payload, headers, timeout=30.0):
             ai_calls.append({"url": url, "payload": payload, "timeout": timeout})
-            if payload["model"] in ("gpt-5.4-flagship", "gpt-6.1-terra", "gpt-5.4", "gpt-4.1"):
+            if payload["model"] in ("gpt-5.4-flagship", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-5.4"):
                 raise ai_text.AiUnavailable("fallback probe")
             return {
                 "choices": [
@@ -3957,9 +3957,10 @@ class TestRecapAccountStoresE2EDB(AmbassadorsGraphQLTestCase):
         assert r_ok.resolved_address == "2302 NE 117th St, Vancouver, WA 98686, USA"
 
         tried_models = [c["payload"]["model"] for c in ai_calls]
-        assert tried_models == ["gpt-5.4-flagship", "gpt-6.1-terra", "gpt-5.4", "gpt-4.1", "gpt-4o"]
+        assert tried_models == ["gpt-5.4-flagship", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-5.4", "gpt-4.1"]
         assert "gpt-5-mini" not in tried_models
         assert "gpt-4o-mini" not in tried_models
+        assert "gpt-4o" not in tried_models
         for call in ai_calls:
             assert "temperature" not in call["payload"]
             assert call["payload"]["max_completion_tokens"] >= 4000

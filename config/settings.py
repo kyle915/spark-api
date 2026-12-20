@@ -834,10 +834,11 @@ SALES_ASSIST_WEB_SEARCH_ENABLED = env.bool("SALES_ASSIST_WEB_SEARCH_ENABLED", de
 PRODUCT_KNOWLEDGE_HYBRID_EMBEDDINGS = env.bool("PRODUCT_KNOWLEDGE_HYBRID_EMBEDDINGS", default=True)
 # Flagship model override for recap store-name/address normalization
 # (events/recap_store_geocoder.py); empty falls through OPENAI_MODEL ->
-# gpt-5.4 -> gpt-4.1 -> gpt-4o.
+# gpt-6.2-sol -> gpt-5.4 -> gpt-4.1.
 OPENAI_STORE_GEOCODE_MODEL = env("OPENAI_STORE_GEOCODE_MODEL", default="")
 # Speech-to-text for the check-in voice recap. Falls back to whisper-1 when
-# this id is not available on the account.
+# this id is not available on the account. Set to gpt-4o-mini-transcribe to
+# A/B test ~50% lower audio transcription cost ($1.25/$5 vs $2.50/$10 per 1M).
 OPENAI_TRANSCRIBE_MODEL = env("OPENAI_TRANSCRIBE_MODEL", default="gpt-4o-transcribe")
 
 # OpenAI Images API for live in-app Brand Kit Visual Studio tools
