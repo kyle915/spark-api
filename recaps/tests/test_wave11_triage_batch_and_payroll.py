@@ -242,6 +242,8 @@ def test_ops_clean_queue_uses_batch_by_default_and_respects_monkeypatch():
 
     fake_tenants = MagicMock()
     fake_tenants.values_list.return_value = [(10, "Torch THC")]
+    fake_active = MagicMock()
+    fake_active.filter.return_value = fake_tenants
 
     # 1) Default path calls recap_review_triage_for_ids in one batch with max_batch=len(pks)
     batch_calls: list[tuple[list[int], bool, int]] = []
@@ -260,8 +262,8 @@ def test_ops_clean_queue_uses_batch_by_default_and_respects_monkeypatch():
         "recaps.ops_clean_queue.pending_legacy_tenant_rollup_qs",
         return_value=[],
     ), patch(
-        "recaps.ops_clean_queue.Tenant.objects.filter",
-        return_value=fake_tenants,
+        "recaps.ops_clean_queue.Tenant.active",
+        return_value=fake_active,
     ), patch(
         "recaps.ops_clean_queue.pending_custom_recaps_for_tenant_qs",
         return_value=_SliceableRows([(101, u1), (102, u2)]),
@@ -293,8 +295,8 @@ def test_ops_clean_queue_uses_batch_by_default_and_respects_monkeypatch():
         "recaps.ops_clean_queue.pending_legacy_tenant_rollup_qs",
         return_value=[],
     ), patch(
-        "recaps.ops_clean_queue.Tenant.objects.filter",
-        return_value=fake_tenants,
+        "recaps.ops_clean_queue.Tenant.active",
+        return_value=fake_active,
     ), patch(
         "recaps.ops_clean_queue.pending_custom_recaps_for_tenant_qs",
         return_value=_SliceableRows([(101, u1), (102, u2)]),

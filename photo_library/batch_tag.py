@@ -64,8 +64,32 @@ logger = logging.getLogger(__name__)
 
 MAX_BATCH_CALLS = 500
 DEFAULT_BATCH_CALLS = 200
+PHOTO_TAG_BATCH_JOB = "photo_library_tag"
 _CUSTOM_ID_RE = re.compile(r"^rpf:(\d+):([0-9a-f]{0,16})$")
 _EST_TOKENS_PER_LOW_PHOTO = 450
+
+
+def get_cached_photo_tag_batch_id(*, tenant_id: int | None = None) -> str:
+    """Return the active cached Batch API job ID for photo tagging, if any."""
+    from utils.batch_jobs import get_active_batch_id
+
+    return get_active_batch_id(PHOTO_TAG_BATCH_JOB, tenant_id=tenant_id)
+
+
+def set_cached_photo_tag_batch_id(
+    batch_id: str, *, tenant_id: int | None = None
+) -> None:
+    """Persist (or clear when empty) the active photo-tagging Batch job ID."""
+    from utils.batch_jobs import set_active_batch_id
+
+    set_active_batch_id(PHOTO_TAG_BATCH_JOB, batch_id, tenant_id=tenant_id)
+
+
+def clear_cached_photo_tag_batch_id(*, tenant_id: int | None = None) -> None:
+    """Clear the cached photo-tagging Batch job ID."""
+    from utils.batch_jobs import clear_active_batch_id
+
+    clear_active_batch_id(PHOTO_TAG_BATCH_JOB, tenant_id=tenant_id)
 
 
 def make_custom_id(recap_file_id: int, sha: str) -> str:

@@ -121,7 +121,7 @@ def event_ics_download_url(event_or_id, *, request=None) -> str:
     """Build a signed public .ics download URL for one shift.
 
     Uses ``tenants.calendar.ical.build_event_ics_url`` (taking numeric ``event.id``)
-    when available, falling back to ``make_event_ics_url`` / ``make_event_ics_token``
+    when available, falling back to ``make_event_ics_token``
     or a local ``Signer(salt="spark.ical.event.v1")``.
     """
     from urllib.parse import quote
@@ -144,12 +144,6 @@ def event_ics_download_url(event_or_id, *, request=None) -> str:
             from tenants.calendar.ical import build_event_ics_url
 
             return str(build_event_ics_url(event_pk, request=request))
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            from tenants.calendar.ical import make_event_ics_url
-
-            return str(make_event_ics_url(event_pk))
         except Exception:  # noqa: BLE001
             pass
         try:

@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from typing import Any, cast
 
 from ambassadors.checkin_web import _brand_primary_color
 from events.envelopes import brand_accent
@@ -70,11 +71,11 @@ def test_pdf_and_rollup_accents_fall_back_cleanly_when_primary_is_white_or_oklch
     pdf_hex = _recap_accent_color(recap_oklch)
     assert pdf_hex.startswith("#") and len(pdf_hex) == 7 and pdf_hex != _DEFAULT_PDF_ACCENT
 
-    dummy_rollup = SimpleNamespace(report_date=None, rows=[])
+    dummy_rollup: Any = SimpleNamespace(report_date=None, rows=[])
     mailer_white = DailyRetailRollupMailer(
         recipients=["ops@igniteproductions.co"],
         tenant_name="Dark Brand",
-        rollup=dummy_rollup,
+        rollup=cast(Any, dummy_rollup),
         brand_color="#FAF9F5",
     )
     assert mailer_white.brand_color == "#c5f546"
@@ -82,7 +83,7 @@ def test_pdf_and_rollup_accents_fall_back_cleanly_when_primary_is_white_or_oklch
     mailer_oklch = DailyRetailRollupMailer(
         recipients=["ops@igniteproductions.co"],
         tenant_name="Daisy Brand",
-        rollup=dummy_rollup,
+        rollup=cast(Any, dummy_rollup),
         brand_color="oklch(55% 0.19 250)",
     )
     assert mailer_oklch.brand_color == pdf_hex

@@ -2054,10 +2054,9 @@ class BaLeaderboardEntry:
     * ``recaps_filed`` — legacy + custom recaps the BA filed for the tenant.
     * ``avg_rating`` — mean 1-5 gig rating, or ``null`` when the BA is unrated.
     * ``ratings_count`` — number of ratings behind ``avg_rating`` (0 when unrated).
-    * ``reliability_pct`` — on-time %, or ``null``. Always ``null`` today: the
-      attendance data does not cleanly support it (see
-      :data:`recaps.tenant_ba_leaderboard.RELIABILITY_SUPPORTED`); the field is
-      carried so a clean signal can light it up later with no schema change.
+    * ``reliability_pct`` — completed / assigned % (1 dp) across past shifts
+      for the tenant, or ``null`` when there are no eligible past assignments
+      (see :func:`recaps.tenant_ba_leaderboard._hours_and_reliability`).
     """
 
     ba_id: strawberry.ID

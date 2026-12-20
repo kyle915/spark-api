@@ -2691,10 +2691,42 @@ class RecapQueries:
                             )
                         )
 
+            from datetime import date as _date, datetime as _datetime, timezone as _dt_tz
+
             rows: List[types.MissingRecapEventType] = []
             for ev in events:
                 hours_overdue: int | None = None
-                end = getattr(ev, "end_time", None) or getattr(ev, "start_time", None)
+                end = (
+                    getattr(ev, "end_time", None)
+                    or getattr(ev, "start_time", None)
+                    or getattr(ev, "last_punch", None)
+                    or getattr(ev, "date", None)
+                )
+                if end:
+                    if isinstance(end, _datetime):
+                        if timezone.is_naive(end):
+                            end = timezone.make_aware(end, _dt_tz.utc)
+                        if (
+                            not getattr(ev, "end_time", None)
+                            and not getattr(ev, "start_time", None)
+                            and not getattr(ev, "last_punch", None)
+                            and end.hour == 0
+                            and end.minute == 0
+                            and end.second == 0
+                        ):
+                            end = end.replace(hour=23, minute=59, second=59)
+                    elif isinstance(end, _date):
+                        end = _datetime(
+                            end.year,
+                            end.month,
+                            end.day,
+                            23,
+                            59,
+                            59,
+                            tzinfo=_dt_tz.utc,
+                        )
+                    else:
+                        end = None
                 if end:
                     delta = now - end
                     hours_overdue = max(0, int(delta.total_seconds() // 3600))

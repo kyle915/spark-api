@@ -4614,9 +4614,24 @@ class PilotMutations:
                     else None
                 )
                 from utils.abuse.identity import client_ip as _abuse_client_ip
+                from utils.abuse.limiter import hit_many as _abuse_hit_many
 
                 resolved_ip = _abuse_client_ip(req)
                 ip_addr = "127.0.0.1" if resolved_ip == "unknown" else resolved_ip
+                norm_email = (email or "").strip().lower()
+                rate_rules: list[tuple[str, int, int]] = []
+                if resolved_ip and resolved_ip != "unknown":
+                    rate_rules.append((f"self_serve_onboarding:ip:m:{resolved_ip}", 10, 60))
+                    rate_rules.append((f"self_serve_onboarding:ip:h:{resolved_ip}", 30, 3600))
+                if norm_email:
+                    rate_rules.append((f"self_serve_onboarding:email:h:{norm_email}", 10, 3600))
+                if rate_rules:
+                    limited = _abuse_hit_many(rate_rules)
+                    if limited is not None:
+                        return OnboardingSessionPayload(
+                            ok=False,
+                            error="Too many signup attempts. Please wait a moment and try again.",
+                        )
                 ua = req.META.get("HTTP_USER_AGENT", "spark-self-serve")
                 marketing_attribution = {
                     "utm_source": utm_source,

@@ -37,12 +37,14 @@ def outbound_suppressed() -> bool:
     return _BLOCKED.get() is not None
 
 
-def block_if_suppressed(kind: str, detail: object = "") -> bool:
+def block_if_suppressed(kind: str, detail: object = "", *, context: str = "") -> bool:
     """True (and records the attempt) when outbound is suppressed."""
     blocked = _BLOCKED.get()
     if blocked is None:
         return False
     entry = f"{kind}: {detail}" if detail != "" else kind
+    if context:
+        entry = f"{entry} ({context})"
     blocked.append(entry)
     logger.info("outbound suppressed — %s", entry)
     return True

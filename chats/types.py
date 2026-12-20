@@ -83,6 +83,10 @@ class ChatMessage:
         """Files attached to this message (images + PDFs). Empty list
         for plain text messages. Exposed on both the web-admin and
         mobile chat surfaces so either side can render them."""
+        prefetched = getattr(self, "_prefetched_objects_cache", None)
+        if prefetched is not None and "attachments" in prefetched:
+            return list(prefetched["attachments"])
+
         @sync_to_async
         def _fetch():
             return list(
@@ -231,12 +235,14 @@ class ChatThread:
 
     @strawberry.field
     async def unread_for_admin(self) -> int:
-        """Messages sent by the BA that no admin has read yet. Cheap
-        — one count(*) keyed on the (thread, sender_is_ambassador)
-        index. Returns 0 for archived threads to keep nav badges
-        clean."""
+        """Messages sent by the BA that no admin has read yet. Uses the
+        queryset annotation when present, falling back to a single
+        count(*) query when unannotated. Returns 0 for archived threads
+        to keep nav badges clean."""
         if getattr(self, "archived_at", None):
             return 0
+        if "_unread_for_admin_count" in self.__dict__:
+            return int(self.__dict__["_unread_for_admin_count"] or 0)
 
         @sync_to_async
         def _count():
@@ -253,6 +259,8 @@ class ChatThread:
         """Messages sent by an admin that the BA hasn't read yet."""
         if getattr(self, "archived_at", None):
             return 0
+        if "_unread_for_ambassador_count" in self.__dict__:
+            return int(self.__dict__["_unread_for_ambassador_count"] or 0)
 
         @sync_to_async
         def _count():
@@ -284,6 +292,7 @@ class ChatThread:
         def _fetch():
             qs = (
                 models.ChatMessage.objects.select_related("sender")
+                .prefetch_related("attachments")
                 .filter(thread_id=self.id)
                 .order_by("-created_at")
             )
@@ -293,6 +302,7 @@ class ChatThread:
                     # Newer than the newest we already have (ascending for merge).
                     newer = list(
                         models.ChatMessage.objects.select_related("sender")
+                        .prefetch_related("attachments")
                         .filter(thread_id=self.id, created_at__gt=anchor.created_at)
                         .order_by("created_at")[:first]
                     )

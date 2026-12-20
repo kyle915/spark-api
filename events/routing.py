@@ -436,7 +436,7 @@ def compute_request_routing(request):
     return assigned, state_code, state_obj
 
 
-def route_request_sync(request) -> tuple[object | None, str | None]:
+def route_request_sync(request) -> tuple[object | None, str | None, bool]:
     """Synchronous, signal-free RMM routing + state stamping for ONE request.
 
     Parity with the public-form `assign_rmm_for_request`, but for

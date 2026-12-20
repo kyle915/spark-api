@@ -533,3 +533,310 @@ def build_multi_brand_portfolio(
             "per-brand rows alongside portfolio totals."
         ),
     }
+
+
+def accessible_provider_portfolio_scopes(
+    user,
+    *,
+    requested_tenant_ids: list[int] | None = None,
+    limit: int = 30,
+) -> list[tuple[Tenant, int]]:
+    """Return ``(tenant, provider_id)`` pairs strictly for active ``PROVIDER_ROLES`` memberships.
+
+    Never widens brand-side :func:`accessible_portfolio_tenants` access: agency
+    users remain strictly scoped to their own ``primary_provider_id`` visits with
+    zero visibility into sibling providers or internal brand budgets.
+    """
+    if not user or not getattr(user, "is_authenticated", False):
+        return []
+    if _resolve_user_role_slug(user) == Role.AMBASSADOR_SLUG:
+        return []
+
+    revoked_pairs = {
+        (int(tid), int(pid))
+        for tid, pid in WorkspaceMembership.objects.filter(
+            user=user,
+            status=WorkspaceMembership.STATUS_REVOKED,
+            provider__isnull=False,
+        ).values_list("tenant_id", "provider_id")
+        if tid and pid
+    }
+    wm_qs = WorkspaceMembership.objects.filter(
+        user=user,
+        status=WorkspaceMembership.STATUS_ACTIVE,
+        workspace_role__in=WorkspaceMembership.PROVIDER_ROLES,
+        provider__isnull=False,
+    )
+    if requested_tenant_ids:
+        wm_qs = wm_qs.filter(tenant_id__in=[int(x) for x in requested_tenant_ids])
+
+    tenant_provider_pairs: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for tid, pid in wm_qs.order_by("tenant__name", "provider_id").values_list(
+        "tenant_id", "provider_id"
+    ):
+        if not tid or not pid:
+            continue
+        pair = (int(tid), int(pid))
+        if pair in revoked_pairs or pair in seen:
+            continue
+        seen.add(pair)
+        tenant_provider_pairs.append(pair)
+        if len(tenant_provider_pairs) >= max(1, int(limit)):
+            break
+
+    if not tenant_provider_pairs:
+        return []
+
+    tenants_by_id = {
+        int(t.id): t
+        for t in Tenant.active().filter(
+            id__in={tid for tid, _pid in tenant_provider_pairs}
+        )
+    }
+    out: list[tuple[Tenant, int]] = []
+    for tid, pid in tenant_provider_pairs:
+        tenant = tenants_by_id.get(tid)
+        if tenant is not None:
+            out.append((tenant, pid))
+    return out
+
+
+def build_provider_scoped_portfolio(
+    user,
+    *,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    requested_tenant_ids: list[int] | None = None,
+) -> dict[str, Any]:
+    """Scoped agency multi-brand visit rollup limited strictly to own provider visits.
+
+    Excludes internal brand budgets, spend pacing, and sibling providers.
+    """
+    today = timezone.localdate()
+    eff_end = end_date or today
+    eff_start = start_date or (eff_end - timedelta(days=29))
+    if eff_start > eff_end:
+        eff_start, eff_end = eff_end, eff_start
+
+    scopes = accessible_provider_portfolio_scopes(
+        user, requested_tenant_ids=requested_tenant_ids
+    )
+    if not scopes:
+        return {
+            "can_access_portfolio": False,
+            "scope": "provider_only",
+            "brand_count": 0,
+            "start_date": eff_start.isoformat(),
+            "end_date": eff_end.isoformat(),
+            "total_visits": 0,
+            "completed_visits": 0,
+            "scheduled_visits": 0,
+            "needs_review_visits": 0,
+            "brands": [],
+        }
+
+    scope_q = Q()
+    for tenant, provider_id in scopes:
+        scope_q |= Q(tenant_id=int(tenant.id), primary_provider_id=int(provider_id))
+
+    counts_by_pair: dict[tuple[int, int], dict[str, int]] = {}
+    visit_qs = CanonicalVisit.objects.filter(
+        scope_q,
+        exclude_from_aggregates=False,
+        visit_date__gte=eff_start,
+        visit_date__lte=eff_end,
+    )
+    for row in (
+        visit_qs.values("tenant_id", "primary_provider_id", "status").annotate(
+            cnt=Count("id")
+        )
+    ):
+        tid = row.get("tenant_id")
+        pid = row.get("primary_provider_id")
+        if tid is None or pid is None:
+            continue
+        key = (int(tid), int(pid))
+        bucket = counts_by_pair.setdefault(
+            key,
+            {
+                "total_visits": 0,
+                "completed_visits": 0,
+                "scheduled_visits": 0,
+                "needs_review_visits": 0,
+            },
+        )
+        cnt = int(row["cnt"] or 0)
+        status = str(row.get("status") or "")
+        bucket["total_visits"] += cnt
+        if status == CanonicalVisit.STATUS_COMPLETED:
+            bucket["completed_visits"] += cnt
+        elif status == CanonicalVisit.STATUS_SCHEDULED:
+            bucket["scheduled_visits"] += cnt
+        elif status == CanonicalVisit.STATUS_NEEDS_REVIEW:
+            bucket["needs_review_visits"] += cnt
+
+    brand_rows: list[dict[str, Any]] = []
+    tot_visits = 0
+    tot_completed = 0
+    tot_scheduled = 0
+    tot_needs_review = 0
+    for tenant, provider_id in scopes:
+        tid = int(tenant.id)
+        counts = counts_by_pair.get(
+            (tid, provider_id),
+            {
+                "total_visits": 0,
+                "completed_visits": 0,
+                "scheduled_visits": 0,
+                "needs_review_visits": 0,
+            },
+        )
+        tot_visits += counts["total_visits"]
+        tot_completed += counts["completed_visits"]
+        tot_scheduled += counts["scheduled_visits"]
+        tot_needs_review += counts["needs_review_visits"]
+        brand_rows.append(
+            {
+                "tenant_id": str(tid),
+                "tenant_uuid": str(tenant.uuid),
+                "tenant_name": tenant.name or "",
+                "provider_id": str(provider_id),
+                **counts,
+            }
+        )
+
+    brand_rows.sort(
+        key=lambda r: (
+            -r["completed_visits"],
+            -r["total_visits"],
+            r["tenant_name"].lower(),
+        )
+    )
+    return {
+        "can_access_portfolio": True,
+        "scope": "provider_only",
+        "brand_count": len(brand_rows),
+        "start_date": eff_start.isoformat(),
+        "end_date": eff_end.isoformat(),
+        "total_visits": tot_visits,
+        "completed_visits": tot_completed,
+        "scheduled_visits": tot_scheduled,
+        "needs_review_visits": tot_needs_review,
+        "brands": brand_rows,
+    }
+
+
+def build_staff_margin_ar_summary(
+    user,
+    *,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    tenant_ids: list[int] | None = None,
+) -> dict[str, Any]:
+    """Staff-only ``Invoice.total`` vs ``PayrollApproval.estimated_pay`` margin & AR rollup."""
+    today = timezone.localdate()
+    eff_end = end_date or today
+    eff_start = start_date or (eff_end - timedelta(days=29))
+    if eff_start > eff_end:
+        eff_start, eff_end = eff_end, eff_start
+
+    if not user or not getattr(user, "is_authenticated", False) or not is_ignite_staff_user(user):
+        return {
+            "allowed": False,
+            "start_date": eff_start.isoformat(),
+            "end_date": eff_end.isoformat(),
+            "total_invoiced": 0.0,
+            "total_payroll_estimated_pay": 0.0,
+            "total_gross_margin": 0.0,
+            "overall_margin_pct": None,
+            "total_overdue_ar": 0.0,
+            "brands": [],
+        }
+
+    from billing.models import Invoice
+    from events.models import PayrollApproval
+
+    inv_qs = Invoice.objects.filter(deleted_at__isnull=True).exclude(
+        status=Invoice.STATUS_VOID
+    )
+    pay_qs = PayrollApproval.objects.filter(
+        period_start__lte=eff_end,
+        period_end__gte=eff_start,
+    )
+    if tenant_ids:
+        clean_tids = [int(t) for t in tenant_ids]
+        inv_qs = inv_qs.filter(tenant_id__in=clean_tids)
+        pay_qs = pay_qs.filter(tenant_id__in=clean_tids)
+
+    inv_in_window = inv_qs.filter(
+        Q(issue_date__gte=eff_start, issue_date__lte=eff_end)
+        | Q(issue_date__isnull=True, created_at__date__gte=eff_start, created_at__date__lte=eff_end)
+    )
+    overdue_qs = inv_qs.filter(status=Invoice.STATUS_SENT, due_date__lt=today)
+
+    invoiced_by_tenant: dict[int, Decimal] = {
+        int(row["tenant_id"]): Decimal(row["total"] or 0)
+        for row in inv_in_window.values("tenant_id").annotate(total=Sum("total"))
+        if row.get("tenant_id") is not None
+    }
+    overdue_by_tenant: dict[int, Decimal] = {
+        int(row["tenant_id"]): Decimal(row["total"] or 0)
+        for row in overdue_qs.values("tenant_id").annotate(total=Sum("total"))
+        if row.get("tenant_id") is not None
+    }
+    payroll_by_tenant: dict[int, Decimal] = {
+        int(row["tenant_id"]): Decimal(row["total"] or 0)
+        for row in pay_qs.values("tenant_id").annotate(total=Sum("estimated_pay"))
+        if row.get("tenant_id") is not None
+    }
+
+    all_tids = sorted(
+        set(invoiced_by_tenant) | set(overdue_by_tenant) | set(payroll_by_tenant)
+    )
+    names_by_id = {
+        int(tid): (name or "")
+        for tid, name in Tenant.objects.filter(id__in=all_tids).values_list("id", "name")
+    } if all_tids else {}
+
+    tot_inv = Decimal("0.00")
+    tot_pay = Decimal("0.00")
+    tot_overdue = Decimal("0.00")
+    rows: list[dict[str, Any]] = []
+    for tid in all_tids:
+        inv_amt = invoiced_by_tenant.get(tid, Decimal("0.00"))
+        pay_amt = payroll_by_tenant.get(tid, Decimal("0.00"))
+        overdue_amt = overdue_by_tenant.get(tid, Decimal("0.00"))
+        margin = inv_amt - pay_amt
+        margin_pct = round(float(margin / inv_amt) * 100.0, 1) if inv_amt > 0 else None
+        tot_inv += inv_amt
+        tot_pay += pay_amt
+        tot_overdue += overdue_amt
+        rows.append(
+            {
+                "tenant_id": str(tid),
+                "tenant_name": names_by_id.get(tid, ""),
+                "invoiced_total": float(inv_amt),
+                "payroll_estimated_pay": float(pay_amt),
+                "gross_margin": float(margin),
+                "margin_pct": margin_pct,
+                "overdue_ar_total": float(overdue_amt),
+            }
+        )
+
+    rows.sort(key=lambda r: (-r["invoiced_total"], -r["payroll_estimated_pay"], r["tenant_name"].lower()))
+    tot_margin = tot_inv - tot_pay
+    overall_margin_pct = (
+        round(float(tot_margin / tot_inv) * 100.0, 1) if tot_inv > 0 else None
+    )
+    return {
+        "allowed": True,
+        "start_date": eff_start.isoformat(),
+        "end_date": eff_end.isoformat(),
+        "total_invoiced": float(tot_inv),
+        "total_payroll_estimated_pay": float(tot_pay),
+        "total_gross_margin": float(tot_margin),
+        "overall_margin_pct": overall_margin_pct,
+        "total_overdue_ar": float(tot_overdue),
+        "brands": rows,
+    }

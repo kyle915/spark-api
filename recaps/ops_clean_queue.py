@@ -22,7 +22,7 @@ from recaps.review_triage import (
     recap_review_triage,
     recap_review_triage_for_ids,
 )
-from tenants.models import Tenant
+from tenants.models import ARCHIVED_NAME_PREFIX, Tenant
 from utils.db import run_offthread
 from utils.graphql.permissions import IsSparkAdminAccess
 
@@ -53,6 +53,7 @@ def pending_custom_tenant_rollup_qs():
             archived_at__isnull=True,
             tenant_id__isnull=False,
         )
+        .exclude(tenant__name__istartswith=ARCHIVED_NAME_PREFIX)
         .values("tenant_id")
         .annotate(total=Count("id"), oldest=Min("created_at"))
     )
@@ -65,6 +66,7 @@ def pending_legacy_tenant_rollup_qs():
             archived_at__isnull=True,
             event__tenant_id__isnull=False,
         )
+        .exclude(event__tenant__name__istartswith=ARCHIVED_NAME_PREFIX)
         .values("event__tenant_id")
         .annotate(total=Count("id"), oldest=Min("created_at"))
     )
@@ -119,7 +121,9 @@ def build_ops_clean_recap_queue(
 
     tenant_names = {
         int(tid): (name or "").strip()
-        for tid, name in Tenant.objects.filter(id__in=list(rollups)).values_list("id", "name")
+        for tid, name in Tenant.active()
+        .filter(id__in=list(rollups))
+        .values_list("id", "name")
     }
     ordered_tids = sorted(
         (tid for tid in rollups if tid in tenant_names),

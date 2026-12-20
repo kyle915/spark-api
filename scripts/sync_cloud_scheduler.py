@@ -627,6 +627,40 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
 )
 
 
+# Opt-in / dry-run-safe Cloud Scheduler specs kept separate from SCHEDULED_JOBS
+# so adding them never silently creates or fires live jobs without explicit
+# review (`--include-optional`).
+OPTIONAL_SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
+    CronJobSpec(
+        job_id="tag-recap-photos-batch-submit",
+        slug="tag-recap-photos-batch",
+        schedule="15 4 * * *",
+        query_params=(("mode", "submit"), ("apply", "false")),
+        attempt_deadline_s=540,
+        description="Nightly photo-library /v1/batches submit (dry-run default until reviewed)",
+        workflow_file="",
+    ),
+    CronJobSpec(
+        job_id="tag-recap-photos-batch-collect",
+        slug="tag-recap-photos-batch",
+        schedule="15 12 * * *",
+        query_params=(("mode", "collect"), ("apply", "false")),
+        attempt_deadline_s=540,
+        description="Morning photo-library /v1/batches collect (dry-run default until reviewed)",
+        workflow_file="",
+    ),
+    CronJobSpec(
+        job_id="reconcile-wingspan-payroll",
+        slug="reconcile-wingspan-payroll",
+        schedule="45 14 * * *",
+        query_params=(("apply", "false"),),
+        attempt_deadline_s=300,
+        description="Daily Wingspan payroll approval reconciliation (dry-run default until reviewed)",
+        workflow_file="",
+    ),
+)
+
+
 def redact_text(text: str, secret: str | None = None) -> str:
     """Ensure secret values never leak into stdout or stderr."""
     cleaned = text
@@ -809,6 +843,7 @@ def sync_jobs(
     base_url: str,
     secret_name: str,
     secret_env: str,
+    include_optional: bool = False,
 ) -> int:
     secret = resolve_cron_secret(
         secret_env=secret_env,
@@ -818,17 +853,22 @@ def sync_jobs(
     )
     effective_secret = secret or "<REDACTED>"
     existing = list_existing_jobs(project=project, location=location, apply=apply)
+    jobs_to_sync = (
+        SCHEDULED_JOBS + OPTIONAL_SCHEDULED_JOBS
+        if include_optional
+        else SCHEDULED_JOBS
+    )
 
     mode_label = "APPLY" if apply else "DRY-RUN"
     print(
         f"Cloud Scheduler sync [{mode_label}] project={project} location={location} "
-        f"base_url={base_url.rstrip('/')} jobs={len(SCHEDULED_JOBS)} "
+        f"base_url={base_url.rstrip('/')} jobs={len(jobs_to_sync)} "
         f"existing={len(existing)}"
     )
 
     created = 0
     updated = 0
-    for spec in SCHEDULED_JOBS:
+    for spec in jobs_to_sync:
         action = "update" if spec.job_id in existing else "create"
         cmd = build_scheduler_command(
             spec,
@@ -858,7 +898,7 @@ def sync_jobs(
         else:
             updated += 1
 
-    print(f"Summary [{mode_label}]: total={len(SCHEDULED_JOBS)} create={created} update={updated}")
+    print(f"Summary [{mode_label}]: total={len(jobs_to_sync)} create={created} update={updated}")
     return 0
 
 
@@ -904,6 +944,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=DEFAULT_SECRET_ENV,
         help=f"Environment variable holding X-Cron-Secret (default: {DEFAULT_SECRET_ENV}).",
     )
+    parser.add_argument(
+        "--include-optional",
+        action="store_true",
+        help="Include dry-run-safe opt-in jobs from OPTIONAL_SCHEDULED_JOBS.",
+    )
     return parser.parse_args(argv)
 
 
@@ -918,6 +963,7 @@ def main(argv: list[str] | None = None) -> int:
             base_url=args.base_url,
             secret_name=args.secret_name,
             secret_env=args.secret_env,
+            include_optional=bool(args.include_optional),
         )
     except RuntimeError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

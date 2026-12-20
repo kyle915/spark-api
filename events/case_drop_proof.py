@@ -321,11 +321,12 @@ def _load_seeding_request_or_404(req_id: int) -> models.Request | HttpResponse:
 
 
 def _brand_theme_primary(tenant) -> str | None:
+    if tenant is None:
+        return None
     try:
-        from tenants.brand_kit import get_brand_theme_vars
+        from tenants.types import _tenant_primary_color
 
-        css = get_brand_theme_vars(tenant) or {}
-        return css.get("--color-primary")
+        return _tenant_primary_color(tenant)
     except Exception:
         return None
 

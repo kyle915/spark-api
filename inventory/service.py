@@ -28,18 +28,18 @@ LOW_STOCK_ALERT_COOLDOWN = timedelta(hours=24)
 
 
 def _carrier_tracking_url(tracking: str) -> tuple[str, str]:
-    """Return ``(carrier, url)`` using ``events.activation_plans`` parser when available."""
+    """Return ``(carrier, url)`` using ``events.case_drop_proof`` parser when available."""
     raw = (tracking or "").strip()
     if not raw:
         return ("", "")
     try:
-        from events.activation_plans import parse_carrier_tracking
+        from events.case_drop_proof import parse_carrier_tracking
 
-        parsed = parse_carrier_tracking(raw)
+        parsed = parse_carrier_tracking(raw, allow_raw=True)
         if isinstance(parsed, dict):
             return (
                 str(parsed.get("carrier") or ""),
-                str(parsed.get("url") or ""),
+                str(parsed.get("trackingUrl") or parsed.get("url") or ""),
             )
     except Exception:  # noqa: BLE001
         pass

@@ -5395,6 +5395,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             def _notify_declined_ba():
                 from ambassadors.draft_reminders import standing_checkin_url
                 from ambassadors.shift_sms import (
+                    QuoSendError,
                     normalize_us_phone,
                     quo_says_opted_out,
                     send_quo_sms,
@@ -5452,8 +5453,8 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 link_line = f"\nOpen your shift check-in link: {link}" if link else ""
 
                 if email and not is_placeholder_recipient_email(email):
-                    if not block_if_suppressed("email", email, context="recap_decline_retake"):
-                        try:
+                    try:
+                        if not block_if_suppressed("email", email, context="recap_decline_retake"):
                             Mailer().send_now(
                                 Envelope(
                                     to_emails=[email],
@@ -5467,30 +5468,38 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                                     template="recaps.declined_retake",
                                 )
                             )
-                        except Exception:  # noqa: BLE001
-                            logger.warning(
-                                "decline_custom_recap email failed recap=%s",
-                                rec.id,
-                                exc_info=True,
-                            )
+                    except Exception:  # noqa: BLE001
+                        logger.warning(
+                            "decline_custom_recap email failed recap=%s",
+                            rec.id,
+                            exc_info=True,
+                        )
                 if phone and sms_configured() and not getattr(amb, "sms_opt_out", False):
                     e164 = normalize_us_phone(phone)
-                    if e164 and not block_if_suppressed(
-                        "sms", e164, context="recap_decline_retake"
-                    ):
-                        sms_parts = [
-                            f"Spark ({brand_name}): Your recap for {venue} {action_phrase}."
-                        ]
-                        if reason_clean:
-                            sms_parts.append(f"Note: {reason_clean[:120]}")
-                        if link:
-                            sms_parts.append(f"Update here: {link}")
+                    if e164:
                         try:
-                            res = send_quo_sms(e164, " ".join(sms_parts))
-                            if not res.ok and quo_says_opted_out(res.detail or ""):
+                            if not block_if_suppressed(
+                                "sms", e164, context="recap_decline_retake"
+                            ):
+                                sms_parts = [
+                                    f"Spark ({brand_name}): Your recap for {venue} {action_phrase}."
+                                ]
+                                if reason_clean:
+                                    sms_parts.append(f"Note: {reason_clean[:120]}")
+                                if link:
+                                    sms_parts.append(f"Update here: {link}")
+                                send_quo_sms(to=e164, body=" ".join(sms_parts))
+                        except QuoSendError as exc:
+                            if quo_says_opted_out(str(exc)):
                                 if amb is not None and not amb.sms_opt_out:
                                     amb.sms_opt_out = True
                                     amb.save(update_fields=["sms_opt_out"])
+                            else:
+                                logger.warning(
+                                    "decline_custom_recap sms failed recap=%s",
+                                    rec.id,
+                                    exc_info=True,
+                                )
                         except Exception:  # noqa: BLE001
                             logger.warning(
                                 "decline_custom_recap sms failed recap=%s",

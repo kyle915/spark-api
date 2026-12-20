@@ -1584,21 +1584,11 @@ def compute_program_dashboard_insights(
 
     vision_telemetry_data: dict[str, Any] | None = None
     try:
-        import inspect
         from photo_library.vision_insights import build_vision_telemetry
 
-        if distributor_ids:
-            sig = inspect.signature(build_vision_telemetry)
-            if "distributor_ids" in sig.parameters:
-                vision_telemetry_data = build_vision_telemetry(
-                    tenant_id,
-                    start,
-                    end,
-                    states=clean_states or None,
-                    chains=clean_chains or None,
-                    distributor_ids=distributor_ids,
-                )
-        else:
+        # build_vision_telemetry does not filter by distributor_ids yet;
+        # skip when distributor-scoped to avoid leaking cross-distributor totals.
+        if not distributor_ids:
             vision_telemetry_data = build_vision_telemetry(
                 tenant_id,
                 start,

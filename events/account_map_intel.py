@@ -641,8 +641,15 @@ def _build_first_party_store_brief(
     signals_here = []
     if tenant_id is not None:
         try:
-            for sig in list_account_map_store_signals(tenant_id=tenant_id, days=90, limit=60):
-                if getattr(sig, "store_key", "") == store_key:
+            for sig in list_account_map_store_signals(
+                tenant_id=tenant_id, lookback_days=90, limit=60
+            ):
+                sig_store_key = (
+                    sig.get("store_key", "")
+                    if isinstance(sig, dict)
+                    else getattr(sig, "store_key", "")
+                )
+                if sig_store_key == store_key:
                     signals_here.append(sig)
         except Exception:  # noqa: BLE001
             signals_here = []
@@ -687,12 +694,21 @@ def _build_first_party_store_brief(
 
     sig_bits: list[str] = []
     for sig in signals_here[:3]:
-        if getattr(sig, "stockout_risk", ""):
-            sig_bits.append(f"OOS risk: {sig.stockout_risk}")
-        if getattr(sig, "reorder_opportunity", ""):
-            sig_bits.append(f"Reorder lead: {sig.reorder_opportunity}")
-        if getattr(sig, "competitor_promo", ""):
-            sig_bits.append(f"Competitor promo: {sig.competitor_promo}")
+        def _sig_get(field: str, _sig=sig) -> str:
+            return str(
+                (_sig.get(field, "") if isinstance(_sig, dict) else getattr(_sig, field, ""))
+                or ""
+            )
+
+        stockout_risk = _sig_get("stockout_risk")
+        reorder_opportunity = _sig_get("reorder_opportunity")
+        competitor_promo = _sig_get("competitor_promo")
+        if stockout_risk:
+            sig_bits.append(f"OOS risk: {stockout_risk}")
+        if reorder_opportunity:
+            sig_bits.append(f"Reorder lead: {reorder_opportunity}")
+        if competitor_promo:
+            sig_bits.append(f"Competitor promo: {competitor_promo}")
 
     visit_n = len(event_ids)
     avg_units = round(total_units / visit_n, 1) if visit_n > 0 and total_units > 0 else 0

@@ -817,6 +817,16 @@ ANTHROPIC_FALLBACK_MODEL = env("ANTHROPIC_FALLBACK_MODEL", default="claude-haiku
 AI_PROSE_PROVIDER = env("AI_PROSE_PROVIDER", default="openai")
 AI_ASK_SPARK_PROVIDER = env("AI_ASK_SPARK_PROVIDER", default="openai")
 AI_CROSS_PROVIDER_FAILOVER = env.bool("AI_CROSS_PROVIDER_FAILOVER", default=True)
+# Optional Google Gemini credit lane (utils/gemini_text.py). Default OFF so
+# OpenAI stays primary; set GEMINI_API_KEY and opt in per lane. Usage is
+# tracked separately (provider="gemini") so promotional credits never trip
+# OPENAI_DAILY_SPEND_CAP_USD.
+GEMINI_API_KEY = env("GEMINI_API_KEY", default="")
+GEMINI_MODEL = env("GEMINI_MODEL", default="gemini-2.5-flash")
+GEMINI_MODEL_PRO = env("GEMINI_MODEL_PRO", default="gemini-2.5-pro")
+AI_BATCH_VISION_PROVIDER = env("AI_BATCH_VISION_PROVIDER", default="openai")
+AI_LONG_CONTEXT_PROVIDER = env("AI_LONG_CONTEXT_PROVIDER", default="openai")
+AI_GEMINI_DAILY_CREDIT_USD = env.float("AI_GEMINI_DAILY_CREDIT_USD", default=0.0)
 # OpenAI Flex service tier (~50% lower token cost) for non-interactive cron/bulk
 # jobs. Automatically retries without flex if rejected or capacity-constrained.
 OPENAI_FLEX_TIER_ENABLED = env.bool("OPENAI_FLEX_TIER_ENABLED", default=True)
@@ -862,8 +872,10 @@ OPENAI_API_BASE_URL = env(
 # OPENAI_MODEL_SMALL instead of OPENAI_MODEL (cheaper, less exact).
 RECEIPT_READER_DAILY_MAX_READS = env.int("RECEIPT_READER_DAILY_MAX_READS", default=300)
 RECEIPT_READER_USE_SMALL_MODEL = env.bool("RECEIPT_READER_USE_SMALL_MODEL", default=False)
-# Staff-only fraud / quality flags on recaps. Off until switched on; the
-# readings and spend work either way.
+# Staff-only fraud / quality flags on recaps. Off until calibrated:
+# run POST /internal/cron/read-recap-receipts?dry_run=true&flags=force,
+# inspect flag counts/false positives, then flip RECEIPT_FLAGS_ENABLED=true
+# in Cloud Run env. Readings and spend work either way.
 RECEIPT_FLAGS_ENABLED = env.bool("RECEIPT_FLAGS_ENABLED", default=False)
 RECEIPT_FLAG_SHORT_CLOCK_MINUTES = env.int("RECEIPT_FLAG_SHORT_CLOCK_MINUTES", default=15)
 RECEIPT_FLAG_LATE_FILING_DAYS = env.int("RECEIPT_FLAG_LATE_FILING_DAYS", default=7)

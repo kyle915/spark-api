@@ -1,6 +1,7 @@
 from uuid6 import uuid7
 
 from django.db import models
+from django.db.models.functions import Lower
 from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
 
@@ -490,7 +491,7 @@ class Skill(Asyncable, models.Model):
             # defaults per tenant until #772). If this migration fails on an
             # environment, run `manage.py dedupe_skills --execute` first.
             models.UniqueConstraint(
-                models.functions.Lower("name"),
+                Lower("name"),
                 name="ambassadors_skill_name_ci_unique",
             )
         ]

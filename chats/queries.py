@@ -8,6 +8,7 @@ from typing import List, Optional
 
 import strawberry
 from asgiref.sync import sync_to_async
+from django.db.models import Count, Q
 from graphql import GraphQLError
 
 from chats import models
@@ -16,13 +17,33 @@ from chats.services import resolve_caller_context
 from utils.graphql.permissions import StrictIsAuthenticated
 
 
+def _annotate_thread_unreads(qs):
+    return qs.annotate(
+        _unread_for_admin_count=Count(
+            "messages",
+            filter=Q(
+                messages__sender_is_ambassador=True,
+                messages__read_by_admin_at__isnull=True,
+            ),
+        ),
+        _unread_for_ambassador_count=Count(
+            "messages",
+            filter=Q(
+                messages__sender_is_ambassador=False,
+                messages__read_by_ambassador_at__isnull=True,
+            ),
+        ),
+    )
+
+
 @sync_to_async
 def _scope_threads_for_caller(
     *, ambassador_id: Optional[int], tenant_ids: List[int], include_archived: bool
 ):
-    qs = (
-        models.ChatThread.objects.select_related("ambassador", "ambassador__user", "job", "tenant")
-        .filter(tenant_id__in=tenant_ids)
+    qs = _annotate_thread_unreads(
+        models.ChatThread.objects.select_related(
+            "ambassador", "ambassador__user", "job", "tenant"
+        ).filter(tenant_id__in=tenant_ids)
     )
     if ambassador_id is not None:
         qs = qs.filter(ambassador_id=ambassador_id)
@@ -102,9 +123,11 @@ class ChatQueries:
 
         @sync_to_async
         def _load():
-            qs = models.ChatThread.objects.select_related(
-                "ambassador", "ambassador__user", "job", "tenant"
-            ).filter(uuid=str(uuid), tenant_id__in=tenant_ids)
+            qs = _annotate_thread_unreads(
+                models.ChatThread.objects.select_related(
+                    "ambassador", "ambassador__user", "job", "tenant"
+                ).filter(uuid=str(uuid), tenant_id__in=tenant_ids)
+            )
             if is_ba and amb is not None:
                 qs = qs.filter(ambassador_id=amb.id)
             return qs.first()

@@ -1,0 +1,62 @@
+name: Send overdue invoice reminders
+
+# Manual dry-run / re-fire trigger for `/internal/cron/send-overdue-invoice-reminders`.
+# Cloud Scheduler owns the weekday schedule (`0 15 * * 1-5`); this workflow is
+# intentionally `workflow_dispatch`-only so it never double-fires.
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Log overdue invoice reminders without sending emails"
+        required: false
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+      tenant_id:
+        description: "Optional tenant ID to restrict reminder sweep"
+        required: false
+        default: ""
+      limit:
+        description: "Optional max overdue invoices to process"
+        required: false
+        default: ""
+
+permissions: {}
+
+jobs:
+  send-overdue-invoice-reminders:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fire overdue invoice reminders cron endpoint
+        env:
+          CRON_URL: https://spark-api-new-490085168610.us-central1.run.app/internal/cron/send-overdue-invoice-reminders
+          CRON_SECRET: ${{ secrets.INTERNAL_CRON_SECRET }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'true' }}
+          TENANT_ID: ${{ github.event.inputs.tenant_id || '' }}
+          LIMIT: ${{ github.event.inputs.limit || '' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CRON_SECRET" ]; then
+            echo "::error::INTERNAL_CRON_SECRET is not set in repo secrets."
+            exit 1
+          fi
+
+          QS="dry_run=$DRY_RUN"
+          if [ -n "$TENANT_ID" ]; then
+            QS="$QS&tenant_id=$TENANT_ID"
+          fi
+          if [ -n "$LIMIT" ]; then
+            QS="$QS&limit=$LIMIT"
+          fi
+          STATUS=$(curl -sS -o /tmp/cron-response.json -w '%{http_code}' \
+            -X POST "$CRON_URL?$QS" \
+            -H "X-Cron-Secret: $CRON_SECRET")
+          echo "HTTP $STATUS"
+          cat /tmp/cron-response.json
+          if [ "$STATUS" != "200" ]; then
+            echo "::error::Cron endpoint returned $STATUS — see body above."
+            exit 1
+          fi

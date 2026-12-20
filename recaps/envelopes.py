@@ -13,8 +13,8 @@ from recaps.recap_tokens import make_recap_token
 from utils.mailer import Envelope, Mailer
 
 if TYPE_CHECKING:
-    from digest.daily_rollup import DailyRetailRollup
-    from digest.services import WeeklyDigest
+    from recaps.daily_retail_rollup import DailyRetailRollup
+    from recaps.weekly_digest import WeeklyDigest
 
 
 def _format_dt_no_tz(

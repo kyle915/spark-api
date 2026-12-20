@@ -6477,7 +6477,7 @@ def _registered_views() -> dict[str, Any]:
     without each one being re-exported explicitly.
     """
     return {
-        "send-admin-digest": SendAdminDigestView,
+        "send-admin-digest": SendAdminDigestWithExceptionsView,
         "send-executive-summary": SendExecutiveSummaryView,
         "send-new-gig-digest": SendNewGigDigestView,
         "send-recap-reminders": SendRecapRemindersView,
@@ -6677,6 +6677,8 @@ def _registered_views() -> dict[str, Any]:
         "check-pilot-lifecycle": CheckPilotLifecycleView,
         "sync-event-calendar-schedule": SyncEventCalendarScheduleView,
         "seed-workspace-preview": SeedWorkspacePreviewView,
+        "tag-recap-photos-batch": TagRecapPhotosBatchView,
+        "reconcile-wingspan-payroll": ReconcileWingspanPayrollView,
     }
 
 
@@ -7047,5 +7049,510 @@ class CheckPilotLifecycleView(View):
         if deny is not None:
             return deny
         return JsonResponse({"ok": True, "endpoint": "check-pilot-lifecycle"})
+
+
+def _collect_admin_digest_exceptions(
+    *,
+    tenant_id: int | None = None,
+    as_of: Any = None,
+) -> dict[str, Any]:
+    """Fail-open morning digest exception rollup (hours check, receipts, AR, POS)."""
+    from datetime import timedelta
+    from decimal import Decimal
+
+    from django.conf import settings
+    from django.db import connection
+    from django.db.models import Count, Sum
+    from django.utils import timezone
+
+    today = as_of or timezone.localdate()
+    yesterday = today - timedelta(days=1)
+    summary: dict[str, Any] = {
+        "as_of": today.isoformat(),
+        "yesterday": yesterday.isoformat(),
+        "hours_check_high": 0,
+        "receipt_flags": {
+            "enabled": bool(getattr(settings, "RECEIPT_FLAGS_ENABLED", False)),
+            "open_total": 0,
+            "high": 0,
+            "medium": 0,
+            "low": 0,
+        },
+        "overdue_ar": {
+            "over_15d_count": 0,
+            "over_15d_total": "0.00",
+            "over_30d_count": 0,
+            "over_30d_total": "0.00",
+            "over_60d_count": 0,
+            "over_60d_total": "0.00",
+        },
+        "pos_missing_baseline": 0,
+    }
+
+    ensure = getattr(connection, "ensure_connection", None)
+    if getattr(ensure, "__name__", "") == "_blocking_wrapper":
+        return summary
+
+    # 1. Unreviewed HIGH hours_check flags for yesterday.
+    try:
+        from hours_check.rules import HIGH as HC_HIGH
+        from hours_check.service import run_check_many
+        from tenants.models import Tenant
+
+        tids = (
+            [int(tenant_id)]
+            if tenant_id is not None
+            else list(Tenant.active().values_list("id", flat=True)[:50])
+        )
+        reports = run_check_many(tids, yesterday, yesterday)
+        high_count = 0
+        for report in reports.values():
+            for shift in report.shifts:
+                high_count += sum(
+                    1
+                    for cf in shift.flags
+                    if not cf.reviewed and cf.flag.severity == HC_HIGH
+                )
+        summary["hours_check_high"] = high_count
+    except Exception:  # noqa: BLE001 — fail open
+        logger.debug("admin digest hours_check rollup skipped", exc_info=True)
+
+    # 2. Open receipt/recap flags (only when RECEIPT_FLAGS_ENABLED is True).
+    if summary["receipt_flags"]["enabled"]:
+        try:
+            from recaps.models import RecapFlag
+
+            rf_qs = RecapFlag.objects.filter(resolved_at__isnull=True)
+            if tenant_id is not None:
+                rf_qs = rf_qs.filter(tenant_id=int(tenant_id))
+            counts = {
+                str(row["severity"]): int(row["cnt"] or 0)
+                for row in rf_qs.values("severity").annotate(cnt=Count("id"))
+            }
+            summary["receipt_flags"]["high"] = counts.get(RecapFlag.SEVERITY_HIGH, 0)
+            summary["receipt_flags"]["medium"] = counts.get(RecapFlag.SEVERITY_MEDIUM, 0)
+            summary["receipt_flags"]["low"] = counts.get(RecapFlag.SEVERITY_LOW, 0)
+            summary["receipt_flags"]["open_total"] = sum(counts.values())
+        except Exception:  # noqa: BLE001 — fail open
+            logger.debug("admin digest receipt_flags rollup skipped", exc_info=True)
+
+    # 3. Overdue AR invoices (>15d / >30d / >60d past due_date).
+    try:
+        from billing.models import Invoice
+
+        inv_base = Invoice.objects.filter(
+            deleted_at__isnull=True,
+            status=Invoice.STATUS_SENT,
+            due_date__isnull=False,
+        )
+        if tenant_id is not None:
+            inv_base = inv_base.filter(tenant_id=int(tenant_id))
+        for days in (15, 30, 60):
+            cutoff = today - timedelta(days=days)
+            agg = inv_base.filter(due_date__lt=cutoff).aggregate(
+                cnt=Count("id"),
+                total=Sum("total"),
+            )
+            summary["overdue_ar"][f"over_{days}d_count"] = int(agg.get("cnt") or 0)
+            total_val = Decimal(agg.get("total") or 0).quantize(Decimal("0.01"))
+            summary["overdue_ar"][f"over_{days}d_total"] = str(total_val)
+    except Exception:  # noqa: BLE001 — fail open
+        logger.debug("admin digest overdue AR rollup skipped", exc_info=True)
+
+    # 4. Active POS rows missing baseline_units.
+    try:
+        from pilot.models import RetailerSalesRow
+
+        pos_qs = RetailerSalesRow.objects.filter(
+            sales_import__is_active_version=True,
+            baseline_units__isnull=True,
+        )
+        if tenant_id is not None:
+            pos_qs = pos_qs.filter(tenant_id=int(tenant_id))
+        summary["pos_missing_baseline"] = int(pos_qs.count())
+    except Exception:  # noqa: BLE001 — fail open
+        logger.debug("admin digest POS baseline rollup skipped", exc_info=True)
+
+    return summary
+
+
+def _format_exceptions_block(exceptions: dict[str, Any]) -> str:
+    """Format a concise plain-text 'Yesterday's exceptions' summary block."""
+    if not isinstance(exceptions, dict):
+        return ""
+    lines: list[str] = []
+    hc = int(exceptions.get("hours_check_high") or 0)
+    if hc:
+        lines.append(f"- Hours check HIGH flags (unreviewed): {hc}")
+    rf = exceptions.get("receipt_flags") or {}
+    if rf.get("enabled") and int(rf.get("open_total") or 0):
+        lines.append(
+            f"- Open receipt flags: {int(rf['open_total'])} "
+            f"(high={int(rf.get('high') or 0)}, medium={int(rf.get('medium') or 0)}, low={int(rf.get('low') or 0)})"
+        )
+    ar = exceptions.get("overdue_ar") or {}
+    if int(ar.get("over_15d_count") or 0):
+        lines.append(
+            f"- Overdue AR: >15d={int(ar.get('over_15d_count') or 0)} (${ar.get('over_15d_total', '0.00')}), "
+            f">30d={int(ar.get('over_30d_count') or 0)} (${ar.get('over_30d_total', '0.00')}), "
+            f">60d={int(ar.get('over_60d_count') or 0)} (${ar.get('over_60d_total', '0.00')})"
+        )
+    pos_missing = int(exceptions.get("pos_missing_baseline") or 0)
+    if pos_missing:
+        lines.append(f"- Active POS rows missing baseline_units: {pos_missing}")
+    if not lines:
+        return ""
+    return "Yesterday's exceptions:\n" + "\n".join(lines)
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class SendAdminDigestWithExceptionsView(SendAdminDigestView):
+    """Wrap ``SendAdminDigestView`` with a fail-open 'Yesterday's exceptions' rollup."""
+
+    def post(self, request: HttpRequest) -> HttpResponse:
+        resp = super().post(request)
+        if getattr(resp, "status_code", 0) != 200:
+            return resp
+        try:
+            body = json.loads(resp.content.decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            return resp
+        if not isinstance(body, dict) or not body.get("ok"):
+            return resp
+
+        raw_tenant = (
+            request.GET.get("tenant_id") or request.POST.get("tenant_id") or ""
+        ).strip()
+        tenant_id: int | None = None
+        if raw_tenant:
+            try:
+                tenant_id = int(raw_tenant)
+            except ValueError:
+                tenant_id = None
+        try:
+            exceptions = _collect_admin_digest_exceptions(tenant_id=tenant_id)
+            block = _format_exceptions_block(exceptions)
+            body["exceptions"] = exceptions
+            body["exceptions_summary"] = block
+            if block:
+                existing_log = str(body.get("log") or "")
+                body["log"] = f"{existing_log}\n{block}".strip()
+            return JsonResponse(body)
+        except Exception:  # noqa: BLE001 — fail open
+            logger.debug("admin digest exceptions attachment skipped", exc_info=True)
+            return resp
+
+
+def _parse_cron_bool(request: HttpRequest, name: str, default: bool = False) -> bool:
+    raw = (request.GET.get(name) or request.POST.get(name) or "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on")
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class TagRecapPhotosBatchView(View):
+    """POST `/internal/cron/tag-recap-photos-batch` (`submit` & `collect` modes).
+
+    Dry-run by default unless ``apply=true``; persists the active OpenAI
+    ``batch_id`` in Django cache via :mod:`utils.batch_jobs`.
+    """
+
+    def post(self, request: HttpRequest) -> HttpResponse:
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+
+        mode = (
+            request.GET.get("mode") or request.POST.get("mode") or "submit"
+        ).strip().lower()
+        if mode not in ("submit", "collect"):
+            return JsonResponse(
+                {"ok": False, "error": "mode must be 'submit' or 'collect'"},
+                status=400,
+            )
+        apply = _parse_cron_bool(request, "apply", default=False)
+
+        raw_tenant = (
+            request.GET.get("tenant_id")
+            or request.POST.get("tenant_id")
+            or request.GET.get("tenant")
+            or request.POST.get("tenant")
+            or ""
+        ).strip()
+        tenant_id: int | None = None
+        if raw_tenant:
+            try:
+                tenant_id = int(raw_tenant)
+            except ValueError:
+                return JsonResponse(
+                    {"ok": False, "error": "invalid-tenant_id"}, status=400
+                )
+
+        def _parse_int(param: str, default: int) -> int | None:
+            raw = (request.GET.get(param) or request.POST.get(param) or "").strip()
+            if not raw:
+                return default
+            try:
+                return int(raw)
+            except ValueError:
+                return None
+
+        max_calls = _parse_int("max_calls", 200)
+        max_files = _parse_int("max_files", 200)
+        if max_calls is None or max_files is None:
+            return JsonResponse(
+                {"ok": False, "error": "max_calls/max_files must be integers"},
+                status=400,
+            )
+
+        explicit_batch_id = (
+            request.GET.get("batch_id") or request.POST.get("batch_id") or ""
+        ).strip()
+
+        from photo_library import batch_tag
+        from utils.batch_jobs import (
+            TERMINAL_BATCH_STATUSES,
+            clear_active_batch_id,
+            get_active_batch_id,
+            set_active_batch_id,
+        )
+
+        with cron_advisory_lock("tag-recap-photos-batch") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                if mode == "submit":
+                    result = batch_tag.submit_photo_tag_batch(
+                        tenant_id=tenant_id,
+                        max_calls=max_calls,
+                        max_files=max_files,
+                        apply=apply,
+                    )
+                    batch_id = str(result.get("batch_id") or "").strip()
+                    if apply and batch_id:
+                        set_active_batch_id(
+                            batch_tag.PHOTO_TAG_BATCH_JOB,
+                            batch_id,
+                            tenant_id=tenant_id,
+                        )
+                    return JsonResponse(
+                        {"ok": True, "mode": "submit", "apply": apply, **result}
+                    )
+
+                batch_id = explicit_batch_id or get_active_batch_id(
+                    batch_tag.PHOTO_TAG_BATCH_JOB, tenant_id=tenant_id
+                )
+                if not batch_id:
+                    return JsonResponse(
+                        {
+                            "ok": True,
+                            "mode": "collect",
+                            "apply": apply,
+                            "dry_run": not apply,
+                            "batch_id": "",
+                            "status": "no_active_batch",
+                        }
+                    )
+                result = batch_tag.collect_photo_tag_batch(batch_id, apply=apply)
+                if apply and str(result.get("status") or "") in TERMINAL_BATCH_STATUSES:
+                    clear_active_batch_id(
+                        batch_tag.PHOTO_TAG_BATCH_JOB, tenant_id=tenant_id
+                    )
+                return JsonResponse(
+                    {"ok": True, "mode": "collect", "apply": apply, **result}
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("tag-recap-photos-batch cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": _concise_exc(exc)}, status=500
+                )
+
+    def get(self, request: HttpRequest) -> HttpResponse:
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+        from photo_library.batch_tag import PHOTO_TAG_BATCH_JOB
+        from utils.batch_jobs import get_active_batch_id
+
+        return JsonResponse(
+            {
+                "ok": True,
+                "endpoint": "tag-recap-photos-batch",
+                "active_batch_id": get_active_batch_id(PHOTO_TAG_BATCH_JOB),
+            }
+        )
+
+
+def _send_wingspan_reconcile_ops_alert(
+    *,
+    start_date: str,
+    end_date: str,
+    result: dict[str, Any],
+    drift_rows: list[dict[str, Any]],
+) -> bool:
+    """Send ops email ONLY when apply=true detects unmatched or amount-drift rows."""
+    from html import escape
+
+    from django.conf import settings
+
+    from utils.mailer import Envelope, Mailer
+
+    recipients = list(getattr(settings, "BACKEND_ERROR_ALERT_EMAILS", None) or [])
+    if not recipients:
+        return False
+
+    unmatched = int(result.get("unmatched_approvals") or 0)
+    drift_items = "".join(
+        f"<li>{escape(str(r.get('ambassador_email') or ''))} "
+        f"({escape(str(r.get('tenant_name') or ''))}): "
+        f"expected ${float(r.get('expected_amount') or 0):.2f} vs "
+        f"paid ${float(r.get('amount') or 0):.2f} "
+        f"(payment {escape(str(r.get('payment_id') or ''))})</li>"
+        for r in drift_rows[:25]
+    )
+    drift_section = (
+        f"<p><b>Amount drift rows ({len(drift_rows)}):</b></p><ul>{drift_items}</ul>"
+        if drift_rows
+        else ""
+    )
+    html = (
+        '<div style="font-family:Helvetica,Arial,sans-serif;color:#111;line-height:1.45">'
+        f"<h3>Wingspan payroll reconciliation exceptions ({escape(start_date)} → {escape(end_date)})</h3>"
+        f"<p>Checked approvals: <b>{int(result.get('checked_approvals') or 0)}</b> · "
+        f"Matched: <b>{int(result.get('matched_count') or 0)}</b> · "
+        f"Updated: <b>{int(result.get('updated_count') or 0)}</b> · "
+        f"Unmatched: <b>{unmatched}</b></p>"
+        f"{drift_section}"
+        "</div>"
+    )
+
+    class _ReconcileAlertMailer(Mailer):
+        def envelope(self) -> Envelope:
+            return Envelope(
+                subject=(
+                    f"Wingspan reconciliation exceptions ({start_date}–{end_date}): "
+                    f"{unmatched} unmatched, {len(drift_rows)} amount drift"
+                ),
+                html=html,
+                to_emails=recipients,
+            )
+
+    return _ReconcileAlertMailer().send_now() is True
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class ReconcileWingspanPayrollView(View):
+    """POST `/internal/cron/reconcile-wingspan-payroll`.
+
+    Dry-run by default unless ``apply=true``. Emails ops only when
+    ``apply=true`` and Wingspan reports unmatched approvals or amount drift.
+    """
+
+    def post(self, request: HttpRequest) -> HttpResponse:
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+
+        from datetime import date as _date, timedelta
+
+        from asgiref.sync import async_to_sync
+        from django.utils import timezone
+
+        apply = _parse_cron_bool(request, "apply", default=False)
+        today = timezone.localdate()
+
+        raw_days = (request.GET.get("days") or request.POST.get("days") or "").strip()
+        lookback_days = 30
+        if raw_days:
+            try:
+                lookback_days = max(1, min(180, int(raw_days)))
+            except ValueError:
+                return JsonResponse(
+                    {"ok": False, "error": "invalid-days"}, status=400
+                )
+
+        raw_start = (
+            request.GET.get("start_date") or request.POST.get("start_date") or ""
+        ).strip()
+        raw_end = (
+            request.GET.get("end_date") or request.POST.get("end_date") or ""
+        ).strip()
+        try:
+            end_d = _date.fromisoformat(raw_end) if raw_end else today
+            start_d = (
+                _date.fromisoformat(raw_start)
+                if raw_start
+                else (end_d - timedelta(days=lookback_days))
+            )
+        except ValueError:
+            return JsonResponse(
+                {"ok": False, "error": "invalid-date-format"}, status=400
+            )
+        if end_d < start_d:
+            return JsonResponse(
+                {"ok": False, "error": "end_date-before-start_date"}, status=400
+            )
+
+        with cron_advisory_lock("reconcile-wingspan-payroll") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                from events.payroll import reconcile_wingspan_payroll_approvals
+
+                result = async_to_sync(reconcile_wingspan_payroll_approvals)(
+                    start_d, end_d, dry_run=not apply
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("reconcile-wingspan-payroll cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": _concise_exc(exc)}, status=500
+                )
+
+        matches = result.get("matches") or []
+        drift_rows = [
+            m
+            for m in matches
+            if isinstance(m, dict)
+            and abs(float(m.get("amount") or 0) - float(m.get("expected_amount") or 0))
+            > 0.01
+        ]
+        unmatched = int(result.get("unmatched_approvals") or 0)
+        alert_sent = False
+        if (
+            apply
+            and result.get("connected")
+            and (unmatched > 0 or len(drift_rows) > 0)
+        ):
+            try:
+                alert_sent = _send_wingspan_reconcile_ops_alert(
+                    start_date=start_d.isoformat(),
+                    end_date=end_d.isoformat(),
+                    result=result,
+                    drift_rows=drift_rows,
+                )
+            except Exception:  # noqa: BLE001 — never crash reconciliation cron
+                logger.warning(
+                    "reconcile-wingspan-payroll ops alert failed", exc_info=True
+                )
+
+        return JsonResponse(
+            {
+                "ok": bool(result.get("success", True)),
+                "apply": apply,
+                "start_date": start_d.isoformat(),
+                "end_date": end_d.isoformat(),
+                "amount_drift_count": len(drift_rows),
+                "ops_alert_sent": alert_sent,
+                **result,
+            },
+            status=200 if result.get("success", True) else 502,
+        )
+
+    def get(self, request: HttpRequest) -> HttpResponse:
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+        return JsonResponse({"ok": True, "endpoint": "reconcile-wingspan-payroll"})
 
 

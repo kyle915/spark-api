@@ -187,7 +187,12 @@ def _serialize_ops_queue_totals() -> dict[str, int]:
     recaps = overdue_recaps = 0
     for qs in (legacy_recap_qs, custom_recap_qs):
         for row in qs:
-            tenant_ids.add(int(row["tenant_id"]))
+            tid = row.get("event__tenant_id")
+            if tid is None:
+                tid = row.get("tenant_id")
+            if tid is None:
+                continue
+            tenant_ids.add(int(tid))
             recaps += int(row["pending"] or 0)
             overdue_recaps += int(row["overdue"] or 0)
 

@@ -706,8 +706,8 @@ class AmbassadorMutations:
                 success=False,
                 message="You do not have permission to staff the selected events.",
                 client_mutation_id=input.client_mutation_id,
-                assigned=0,
-                failed=failed,
+                assigned_count=0,
+                failed_count=failed,
             )
 
         # One "you're booked" summary push (best-effort). type=shift_confirmation
