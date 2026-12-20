@@ -3245,7 +3245,6 @@ class AmbassadorGroupMutationService(BaseMutationService):
         response_class: type | None = None,
     ) -> Any:
         try:
-            from graphql import GraphQLError
             from utils.graphql.mixins import resolve_id_to_int
 
             resolved_group_id = resolve_id_to_int(input.group_id)
@@ -3388,7 +3387,6 @@ class AmbassadorGroupMutationService(BaseMutationService):
         response_class: type | None = None,
     ) -> Any:
         try:
-            from graphql import GraphQLError
             from utils.graphql.mixins import resolve_id_to_int
             from django.db import transaction
 
@@ -3450,8 +3448,6 @@ class AmbassadorGroupMutationService(BaseMutationService):
     ) -> Any:
         """Assign an existing ambassador group to a job."""
         try:
-            from graphql import GraphQLError
-
             service = cls.with_input(input)
             await service.set_user_and_tenant(info)
 

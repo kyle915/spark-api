@@ -219,9 +219,9 @@ def suggest_pos_aliases_with_ai(
     ai_map: dict[tuple[str, str], dict[str, Any]] = {}
     source = "deterministic"
 
-    try:
-        from utils.ai_text import AiUnavailable, generate_json
+    from utils.ai_text import AiUnavailable, generate_json
 
+    try:
         prompt_payload = {
             "unmatched_stores": [
                 {
