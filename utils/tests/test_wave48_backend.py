@@ -334,8 +334,8 @@ def test_workflows_enable_receipt_flags_and_harden_ci_timeouts():
     tests_yml = (REPO_ROOT / ".github" / "workflows" / "tests.yml").read_text(
         encoding="utf-8"
     )
-    assert "timeout-minutes: 25" in tests_yml
+    assert "timeout-minutes: 35" in tests_yml
     assert "timeout-minutes: 45" not in tests_yml
     assert 'PYTHONFAULTHANDLER: "1"' in tests_yml
-    assert "timeout --signal=TERM --kill-after=30 1200 xargs uv run pytest" in tests_yml
+    assert "timeout --signal=TERM --kill-after=30 1800 xargs uv run pytest" in tests_yml
     assert "--durations=25" in tests_yml
