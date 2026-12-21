@@ -110,7 +110,7 @@ async def _ambassador_event_scope(info: strawberry.Info):
     user = getattr(info.context.request, "user", None)
     if not user or not getattr(user, "is_authenticated", False):
         return None
-    access = await resolve_request_user_access(user)
+    access = await resolve_request_user_access(user, request=info.context.request)
     if _is_admin_access(*access) or (access[0] or "") != "ambassador":
         return None
 
@@ -345,6 +345,7 @@ class BaseEventQueriesService(SparkGraphQLMixin):
             tenant = await self._get_tenant_without_membership(
                 tenant_id=resolved_tenant_id,
                 tenant_uuid=tenant_uuid,
+                request=getattr(getattr(info, "context", None), "request", None),
             )
             return tenant.id
 
@@ -1633,6 +1634,7 @@ class RequestQueriesService(_StaffOnlyCrossTenantMixin, BaseEventQueriesService)
         row's primary `event`, the BA-assigned chip, and the open-shift chip.
         """
         from django.db.models import Prefetch
+        from ambassadors.models import OpenShift
         from recaps.filed import custom_filed_q, legacy_filed_q
         from recaps.models import Recap, CustomRecap, RecapDismissal
 
@@ -1649,8 +1651,10 @@ class RequestQueriesService(_StaffOnlyCrossTenantMixin, BaseEventQueriesService)
                 )
                 .order_by("tenant__name", "id"),
             ),
-            "event_set",
-            "event_set__timezone",
+            Prefetch(
+                "event_set",
+                queryset=models.Event.objects.select_related("timezone"),
+            ),
             # Count-only filed rows: id + event_id is all recapsFiledCount /
             # recapEventUuid need. Empty clock-out stubs are excluded here
             # so the in-memory count matches "filed = submitted content".
@@ -1675,9 +1679,12 @@ class RequestQueriesService(_StaffOnlyCrossTenantMixin, BaseEventQueriesService)
                     restored_at__isnull=True
                 ).only("id", "event_id", "ambassador_id"),
             ),
-            "event_set__open_shifts",
-            "event_set__open_shifts__released_by",
-            "event_set__open_shifts__claimed_by",
+            Prefetch(
+                "event_set__open_shifts",
+                queryset=OpenShift.objects.select_related(
+                    "released_by", "claimed_by"
+                ),
+            ),
         )
 
 
@@ -1949,10 +1956,17 @@ class RequestQueries:
         queryset = service.get_filtered_queryset(tenant_id=resolved_tenant_id, q=q)
         from events.distributor_scope import user_distributor_ids
 
-        dist_scope = await run_offthread(
-            user_distributor_ids,
-            getattr(getattr(info.context, "request", None), "user", None),
-            resolved_tenant_id,
+        req_user = getattr(getattr(info.context, "request", None), "user", None)
+        is_admin = await service.is_admin_request(info, user=req_user)
+        dist_scope = (
+            None
+            if is_admin
+            else await run_offthread(
+                user_distributor_ids,
+                req_user,
+                resolved_tenant_id,
+                is_admin=False,
+            )
         )
         if dist_scope:
             queryset = queryset.filter(distributor_id__in=dist_scope)
@@ -2019,10 +2033,17 @@ class RequestQueries:
         queryset = service.get_filtered_queryset(tenant_id=resolved_tenant_id, q=q)
         from events.distributor_scope import user_distributor_ids
 
-        dist_scope = await run_offthread(
-            user_distributor_ids,
-            getattr(getattr(info.context, "request", None), "user", None),
-            resolved_tenant_id,
+        req_user = getattr(getattr(info.context, "request", None), "user", None)
+        is_admin = await service.is_admin_request(info, user=req_user)
+        dist_scope = (
+            None
+            if is_admin
+            else await run_offthread(
+                user_distributor_ids,
+                req_user,
+                resolved_tenant_id,
+                is_admin=False,
+            )
         )
         if dist_scope:
             queryset = queryset.filter(distributor_id__in=dist_scope)
@@ -2099,19 +2120,27 @@ class RequestQueries:
             from utils.sidebar_counts_cache import cached_sidebar_value
 
             def _compute():
+                recaps_disabled = False
+                if resolved_tenant_id is not None:
+                    recaps_disabled = missing_recaps_disabled_for_tenant_id(
+                        resolved_tenant_id
+                    )
+                else:
+                    tenant_ids = list(
+                        qs.order_by()
+                        .values_list("tenant_id", flat=True)
+                        .distinct()[:2]
+                    )
+                    if len(tenant_ids) == 1:
+                        recaps_disabled = missing_recaps_disabled_for_tenant_id(
+                            tenant_ids[0]
+                        )
                 data = admin_payloads.compute_sidebar_request_counts(
-                    qs, tenant_id=resolved_tenant_id
+                    qs,
+                    tenant_id=resolved_tenant_id,
+                    skip_missing_recaps=recaps_disabled,
                 )
-                recaps_due = data.recaps_due
-                # Per-tenant Missing Recaps gate (empty by default). Zero the
-                # sidebar badge only when a slug is re-added to the disabled set.
-                tenant_ids = list(
-                    qs.order_by().values_list("tenant_id", flat=True).distinct()[:2]
-                )
-                if len(tenant_ids) == 1 and missing_recaps_disabled_for_tenant_id(
-                    tenant_ids[0]
-                ):
-                    recaps_due = 0
+                recaps_due = 0 if recaps_disabled else data.recaps_due
                 return types.SidebarRequestCounts(
                     tracker=data.tracker,
                     approvals=data.approvals,

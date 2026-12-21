@@ -132,7 +132,11 @@ from pilot.workspaces import (
 )
 from tenants.models import Tenant
 from utils.graphql.mixins import resolve_id_to_int
-from utils.graphql.permissions import StrictIsAuthenticated
+from utils.graphql.permissions import (
+    StrictIsAuthenticated,
+    _is_admin_access,
+    resolve_request_user_access,
+)
 
 
 def _opt_date(val: str | None) -> date | None:
@@ -1223,8 +1227,15 @@ class PilotQueries:
     async def my_workspace_contexts(
         self, info: strawberry.Info
     ) -> list[WorkspaceContextItem]:
+        req = info.context.request
+        user = req.user
+        role_slug, is_staff_flag, is_super, email = await resolve_request_user_access(
+            user, request=req
+        )
+        is_staff = _is_admin_access(role_slug, is_staff_flag, is_super, email)
+
         def _run():
-            items = list_user_workspace_contexts(info.context.request.user)
+            items = list_user_workspace_contexts(user, is_staff=is_staff)
             return [WorkspaceContextItem(**i) for i in items]
 
         return await run_offthread(_run)

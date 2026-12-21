@@ -757,6 +757,20 @@ class CoActivationInfo:
     brand_names: List[str]
 
 
+def _fk_chain_loaded(obj, *attrs: str) -> bool:
+    """True when every FK hop in ``attrs`` is already cached in ``_state.fields_cache``."""
+    cur = obj
+    for attr in attrs:
+        if cur is None:
+            return True
+        state = getattr(cur, "_state", None)
+        fc = getattr(state, "fields_cache", None) if state is not None else None
+        if not isinstance(fc, dict) or attr not in fc:
+            return False
+        cur = fc[attr]
+    return True
+
+
 def _co_activation_info(recap) -> CoActivationInfo | None:
     key = getattr(recap, "co_activation_key", None)
     if not key:
@@ -777,6 +791,46 @@ def _co_activation_info(recap) -> CoActivationInfo | None:
         is_primary=recap.co_activation_parent_id is None,
         brand_names=names,
     )
+
+
+async def _batch_load_co_activations(
+    keys: list[tuple[str, int, bool]],
+) -> list[CoActivationInfo | None]:
+    """Batch-load co-activation sibling brand names across a page of custom recaps."""
+    unique_keys = list({k for k, _rid, _is_primary in keys if k})
+    if not unique_keys:
+        return [None] * len(keys)
+
+    def _load() -> list[CoActivationInfo | None]:
+        rows_by_key: dict[str, list[tuple[int, str]]] = {}
+        for row_id, co_key, tenant_name in (
+            models.CustomRecap.objects.filter(co_activation_key__in=unique_keys)
+            .order_by("id")
+            .values_list("id", "co_activation_key", "tenant__name")
+        ):
+            name = (tenant_name or "").strip()
+            rows_by_key.setdefault(str(co_key), []).append((int(row_id), name))
+
+        out: list[CoActivationInfo | None] = []
+        for co_key, recap_id, is_primary in keys:
+            if not co_key:
+                out.append(None)
+                continue
+            names: list[str] = []
+            for other_id, name in rows_by_key.get(co_key, ()):
+                if other_id == recap_id or not name or name in names:
+                    continue
+                names.append(name)
+            out.append(
+                CoActivationInfo(
+                    key=co_key,
+                    is_primary=is_primary,
+                    brand_names=names,
+                )
+            )
+        return out
+
+    return await sync_to_async(_load, thread_sensitive=True)()
 
 
 @strawberry.type
@@ -2030,7 +2084,20 @@ class CustomRecap(Node):
             "activation. Names only — never another brand's numbers."
         )
     )
-    async def co_activation(self) -> CoActivationInfo | None:
+    async def co_activation(self, info: strawberry.Info) -> CoActivationInfo | None:
+        key = getattr(self, "co_activation_key", None)
+        if not key:
+            return None
+        load_key = (
+            str(key),
+            int(self.id),
+            getattr(self, "co_activation_parent_id", None) is None,
+        )
+        loader = _get_request_dataloader(
+            info, "_spark_co_activation_loader", _batch_load_co_activations
+        )
+        if loader is not None:
+            return await loader.load(load_key)
         return await sync_to_async(_co_activation_info)(self)
 
     # ---- Lightweight list-card aggregates -----------------------------
@@ -2344,12 +2411,13 @@ class CustomRecap(Node):
         if not getattr(self, "event_id", None):
             return None
 
-        @sync_to_async
         def _get():
             d = _resolve_event_date(getattr(self, "event", None))
             return d.isoformat() if d else None
 
-        return await _get()
+        if _fk_chain_loaded(self, "event", "request"):
+            return _get()
+        return await sync_to_async(_get)()
 
     @strawberry.field
     async def event_address(self) -> str | None:
@@ -2362,7 +2430,6 @@ class CustomRecap(Node):
         if not getattr(self, "event_id", None):
             return None
 
-        @sync_to_async
         def _get():
             ev = getattr(self, "event", None)
             if ev is None:
@@ -2384,7 +2451,11 @@ class CustomRecap(Node):
                     return req_addr
             return None
 
-        return await _get()
+        if _fk_chain_loaded(self, "event", "retailer") and _fk_chain_loaded(
+            self, "event", "request"
+        ):
+            return _get()
+        return await sync_to_async(_get)()
 
     @strawberry.field
     async def event_venue(self) -> str | None:
@@ -2394,7 +2465,6 @@ class CustomRecap(Node):
         if not getattr(self, "event_id", None):
             return None
 
-        @sync_to_async
         def _get():
             ev = getattr(self, "event", None)
             if ev is None:
@@ -2407,7 +2477,11 @@ class CustomRecap(Node):
             req_name = (getattr(req, "retailer_name", None) or "").strip() if req else ""
             return req_name or None
 
-        return await _get()
+        if _fk_chain_loaded(self, "event", "retailer") and _fk_chain_loaded(
+            self, "event", "request"
+        ):
+            return _get()
+        return await sync_to_async(_get)()
 
     @strawberry.field
     async def retailer_proposal(self, info: strawberry.Info) -> RetailerProposalType | None:
@@ -2426,7 +2500,6 @@ class CustomRecap(Node):
         if not getattr(self, "event_id", None):
             return None
 
-        @sync_to_async
         def _get():
             ev = getattr(self, "event", None)
             if ev is None:
@@ -2450,7 +2523,11 @@ class CustomRecap(Node):
                     return req_name
             return None
 
-        return await _get()
+        if _fk_chain_loaded(self, "event", "retailer") and _fk_chain_loaded(
+            self, "event", "request", "retailer"
+        ):
+            return _get()
+        return await sync_to_async(_get)()
 
     @strawberry.field
     async def event_city(self) -> str | None:
@@ -2459,7 +2536,6 @@ class CustomRecap(Node):
         if not getattr(self, "event_id", None):
             return None
 
-        @sync_to_async
         def _get():
             ev = getattr(self, "event", None)
             if ev is None:
@@ -2473,7 +2549,11 @@ class CustomRecap(Node):
             r_loc_name = (getattr(r_loc, "name", None) or "").strip() if r_loc else ""
             return r_loc_name or None
 
-        return await _get()
+        if _fk_chain_loaded(self, "event", "location") and _fk_chain_loaded(
+            self, "event", "retailer", "location"
+        ):
+            return _get()
+        return await sync_to_async(_get)()
 
     @strawberry.field
     async def event_state(self) -> str | None:
@@ -2483,7 +2563,6 @@ class CustomRecap(Node):
         if not getattr(self, "event_id", None):
             return None
 
-        @sync_to_async
         def _get():
             ev = getattr(self, "event", None)
             if ev is None:
@@ -2507,7 +2586,13 @@ class CustomRecap(Node):
             )
             return r_state_name or None
 
-        return await _get()
+        if (
+            _fk_chain_loaded(self, "event", "state")
+            and _fk_chain_loaded(self, "event", "location", "state")
+            and _fk_chain_loaded(self, "event", "retailer", "location", "state")
+        ):
+            return _get()
+        return await sync_to_async(_get)()
 
     @strawberry.field
     async def payable_miles(self) -> float | None:

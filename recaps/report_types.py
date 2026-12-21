@@ -145,10 +145,10 @@ def _caller_distributor_ids(
     info: strawberry.Info,
     tenant_id: int,
     *,
-    is_admin: bool = False,
+    is_admin: bool | None = None,
 ) -> list[int] | None:
     """Resolve assigned Distributor PKs for a non-admin caller, else None."""
-    if is_admin or info is None:
+    if is_admin is True or info is None:
         return None
     req = getattr(info.context, "request", None)
     user = getattr(req, "user", None) if req is not None else None
@@ -156,7 +156,7 @@ def _caller_distributor_ids(
         return None
     from events.distributor_scope import user_distributor_ids
 
-    return user_distributor_ids(user, tenant_id)
+    return user_distributor_ids(user, tenant_id, is_admin=is_admin)
 
 # System prompt for the executive-summary generator. Pins the persona +
 # the hard constraint that the model must only use the numbers we hand it
@@ -3076,8 +3076,9 @@ class _CampaignReportService(SparkGraphQLMixin):
         rather than raising.
         """
         user = await self.get_user(info)
+        request = getattr(getattr(info, "context", None), "request", None)
         role_slug, is_staff, is_super, email = await resolve_request_user_access(
-            user
+            user, request=request
         )
 
         if not _is_admin_access(role_slug, is_staff, is_super, email):
@@ -6067,11 +6068,19 @@ class ReportSubscriptionQueries:
         if target is None:
             return None
         start_d, end_d = _iso_date(start_date), _iso_date(end_date)
+        req = getattr(getattr(info, "context", None), "request", None)
+        user = getattr(req, "user", None) if req is not None else None
+        is_admin: bool | None = None
+        if user is not None and getattr(user, "is_authenticated", False):
+            role_slug, is_staff, is_super, email = await resolve_request_user_access(
+                user, request=req
+            )
+            is_admin = _is_admin_access(role_slug, is_staff, is_super, email)
 
         def _build():
             from recaps.consumer_breakdown import tenant_consumer_breakdown
 
-            dids = _caller_distributor_ids(info, target)
+            dids = _caller_distributor_ids(info, target, is_admin=is_admin)
             dist_kw = {"distributor_ids": dids} if dids else {}
             ch_kw = {"channel": channel} if channel else {}
             return tenant_consumer_breakdown(

@@ -119,19 +119,17 @@ def events_missing_filed_recap(qs: QuerySet) -> QuerySet:
     )
 
     return (
-        qs.annotate(
-            _has_filed_legacy=Exists(
+        qs.filter(
+            ~Exists(
                 Recap.objects.filter(event_id=OuterRef("pk")).filter(legacy_filed_q())
             ),
-            _has_filed_custom=Exists(
+            ~Exists(
                 CustomRecap.objects.filter(event_id=OuterRef("pk")).filter(
                     custom_filed_q()
                 )
             ),
-            _sibling_has_filed=sibling_filed,
         )
-        .filter(_has_filed_legacy=False, _has_filed_custom=False)
-        .filter(Q(request_id__isnull=True) | Q(_sibling_has_filed=False))
+        .filter(Q(request_id__isnull=True) | ~sibling_filed)
     )
 
 
@@ -177,18 +175,26 @@ def missing_recap_events_queryset(
     """
     from datetime import timedelta
 
-    from django.db.models import Max
+    from django.db.models import Max, Subquery
     from django.utils import timezone
 
+    from ambassadors.models import Attendance
     from events.models import Event
 
     now = now or timezone.now()
     days = max(1, min(int(lookback_days or 30), MISSING_RECAPS_MAX_LOOKBACK_DAYS))
     cutoff = now - timedelta(days=days)
     still_upcoming = Q(start_time__gt=now) | Q(date__gt=now)
+    last_punch_sq = (
+        Attendance.objects.filter(event_id=OuterRef("pk"))
+        .order_by()
+        .values("event_id")
+        .annotate(_max_clock=Max("clock_time"))
+        .values("_max_clock")[:1]
+    )
     qs = (
         Event.objects.exclude(request__deleted_at__isnull=False)
-        .annotate(last_punch=Max("attendance__clock_time"))
+        .annotate(last_punch=Subquery(last_punch_sq))
         .filter(
             Q(end_time__lt=now, end_time__gte=cutoff)
             | Q(

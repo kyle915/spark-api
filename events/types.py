@@ -71,6 +71,23 @@ def _get_field(instance, name: str):
         return None
 
 
+def _market_sync_ready(obj) -> bool:
+    """True when ``location`` (and its ``state``) and ``state`` are already loaded."""
+    state = getattr(obj, "_state", None)
+    fc = getattr(state, "fields_cache", None) if state is not None else None
+    if not isinstance(fc, dict):
+        return False
+    if "location" not in fc or "state" not in fc:
+        return False
+    loc = fc["location"]
+    if loc is not None:
+        loc_state = getattr(loc, "_state", None)
+        loc_fc = getattr(loc_state, "fields_cache", None) if loc_state is not None else None
+        if not isinstance(loc_fc, dict) or "state" not in loc_fc:
+            return False
+    return True
+
+
 def _get_offset_minutes_from_instance(instance) -> int:
     """Return timezone offset in minutes without extra queries.
 
@@ -503,10 +520,14 @@ class Request(Node):
     async def market(self) -> str | None:
         """"City, ST" from this request's own address (then its location /
         state). Never the shared banner retailer's location."""
+        if _market_sync_ready(self):
+            return market_for(self).label
         return (await sync_to_async(market_for)(self)).label
 
     @strawberry.field
     async def market_state_code(self) -> str | None:
+        if _market_sync_ready(self):
+            return market_for(self).state_code
         return (await sync_to_async(market_for)(self)).state_code
 
     @strawberry.field
@@ -682,8 +703,31 @@ class Request(Node):
         return await sync_to_async(_collect)()
 
     @staticmethod
+    def _open_shifts_prefetched(self_req) -> bool:
+        req_pc = getattr(self_req, "_prefetched_objects_cache", None)
+        if not isinstance(req_pc, dict) or "event_set" not in req_pc:
+            return False
+        for ev in req_pc["event_set"]:
+            ev_pc = getattr(ev, "_prefetched_objects_cache", None)
+            if not isinstance(ev_pc, dict) or "open_shifts" not in ev_pc:
+                return False
+            for r in ev_pc["open_shifts"]:
+                r_state = getattr(r, "_state", None)
+                r_fc = getattr(r_state, "fields_cache", None) if r_state is not None else None
+                if not isinstance(r_fc, dict):
+                    return False
+                if getattr(r, "released_by_id", None) is not None and "released_by" not in r_fc:
+                    return False
+                if getattr(r, "claimed_by_id", None) is not None and "claimed_by" not in r_fc:
+                    return False
+        return True
+
+    @staticmethod
     def _open_shift_rows(self_req) -> list:
         """Collect open-shift admin rows from prefetch (shared by list + scalars)."""
+        memo = getattr(self_req, "_cached_open_shift_rows", None)
+        if memo is not None:
+            return memo
 
         def _name(u):
             if not u:
@@ -731,6 +775,11 @@ class Request(Node):
                     )
                 )
         out.sort(key=lambda x: x.created_at or "", reverse=True)
+        if Request._open_shifts_prefetched(self_req):
+            try:
+                setattr(self_req, "_cached_open_shift_rows", out)
+            except Exception:
+                pass
         return out
 
     @strawberry.field
@@ -738,11 +787,15 @@ class Request(Node):
         """Shift-swap activity across this request's events — dropped slots
         that reopened for self-serve claim (open or claimed). Reads from the
         event_set__open_shifts prefetch when present (no N+1)."""
+        if Request._open_shifts_prefetched(self):
+            return list(Request._open_shift_rows(self))
         return await sync_to_async(Request._open_shift_rows)(self)
 
     @strawberry.field
     async def open_shifts_open(self) -> int:
         """Count of still-open dropped shifts (Master Tracker chip)."""
+        if Request._open_shifts_prefetched(self):
+            return sum(1 for r in Request._open_shift_rows(self) if r.status == "open")
 
         def _go() -> int:
             return sum(1 for r in Request._open_shift_rows(self) if r.status == "open")
@@ -752,6 +805,8 @@ class Request(Node):
     @strawberry.field
     async def open_shifts_total(self) -> int:
         """Total open+claimed dropped shifts for this request."""
+        if Request._open_shifts_prefetched(self):
+            return len(Request._open_shift_rows(self))
 
         def _go() -> int:
             return len(Request._open_shift_rows(self))
@@ -762,9 +817,9 @@ class Request(Node):
     async def open_shifts_tooltip(self) -> str:
         """Single tooltip string for Master Tracker open-shift chip."""
 
-        def _go() -> str:
+        def _fmt(rows: list) -> str:
             parts: list[str] = []
-            for s in Request._open_shift_rows(self):
+            for s in rows:
                 who = s.released_by_name or "A BA"
                 if s.status == "claimed":
                     claim = (
@@ -776,6 +831,12 @@ class Request(Node):
                 else:
                     parts.append(f"{who} dropped — still open")
             return " · ".join(parts)
+
+        if Request._open_shifts_prefetched(self):
+            return _fmt(Request._open_shift_rows(self))
+
+        def _go() -> str:
+            return _fmt(Request._open_shift_rows(self))
 
         return await sync_to_async(_go)()
 
@@ -1563,6 +1624,10 @@ class Event(Node):
         cached_custom = getattr(self, "_prefetched_objects_cache", {}).get(
             "custom_recap"
         )
+        if cached_legacy is not None and cached_custom is not None:
+            return count_filed_from_cache(
+                cached_legacy, is_custom=False
+            ) + count_filed_from_cache(cached_custom, is_custom=True)
 
         def _count() -> int:
             legacy = (

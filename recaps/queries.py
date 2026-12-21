@@ -136,6 +136,35 @@ def _selection_requests_node_field(info: strawberry.Info, target_name: str) -> b
     return _walk(getattr(info, "selected_fields", None))
 
 
+def _selection_might_request_node_field(
+    info: strawberry.Info | None, target_name: str
+) -> bool:
+    """Fail-safe variant of ``_selection_requests_node_field`` (True on FragmentSpread/missing info)."""
+    if info is None:
+        return True
+    root = getattr(info, "selected_fields", None)
+    if not root:
+        return True
+
+    def _walk(selections, depth: int = 0) -> bool:
+        if depth > 8:
+            return True
+        for sel in selections:
+            if type(sel).__name__ == "FragmentSpread":
+                return True
+            name = getattr(sel, "name", None)
+            if name == target_name:
+                return True
+            sub = getattr(sel, "selections", None)
+            if sub and _walk(sub, depth + 1):
+                return True
+            if sub is None and name is None:
+                return True
+        return False
+
+    return _walk(root)
+
+
 def _activation_bucket_name_q(field: str, bucket: str) -> Q | None:
     """Build a Q that matches request-type / template names for ``bucket``.
 
@@ -1328,7 +1357,10 @@ async def _enforce_client_tenant(
     filters_tenant_id: int | None,
 ) -> int | None:
     user = await service.get_user(info)
-    role_slug, is_staff, is_super, email = await resolve_request_user_access(user)
+    request = getattr(getattr(info, "context", None), "request", None)
+    role_slug, is_staff, is_super, email = await resolve_request_user_access(
+        user, request=request
+    )
     if _is_admin_access(role_slug, is_staff, is_super, email):
         return filters_tenant_id
     # Excluded former admins or genuine client users are pinned strictly to a
@@ -1418,12 +1450,14 @@ async def _is_client_only_user(info: strawberry.Info) -> bool:
 async def _assert_caller_authorized_to_read_recap_tenant(
     user,
     tenant_id: int | None,
+    *,
+    request=None,
 ) -> None:
     if user is None:
         raise GraphQLError("Authentication required.")
 
     role_slug, is_staff, is_super, email = await resolve_request_user_access(
-        user
+        user, request=request
     )
     if _is_admin_access(role_slug, is_staff, is_super, email):
         return
@@ -1536,10 +1570,16 @@ async def _legacy_recaps_list_queryset(
             queryset = queryset.filter(ch_q)
     from events.distributor_scope import recap_distributor_q, user_distributor_ids
 
-    dist_scope = await run_offthread(
-        user_distributor_ids,
-        getattr(getattr(info.context, "request", None), "user", None),
-        tenant_id,
+    is_admin = await service.is_admin_request(info)
+    dist_scope = (
+        None
+        if is_admin
+        else await run_offthread(
+            user_distributor_ids,
+            getattr(getattr(info.context, "request", None), "user", None),
+            tenant_id,
+            is_admin=False,
+        )
     )
     if dist_scope:
         queryset = queryset.filter(recap_distributor_q(dist_scope))
@@ -1603,10 +1643,16 @@ async def _custom_recaps_list_queryset(
             queryset = queryset.filter(ch_q)
     from events.distributor_scope import recap_distributor_q, user_distributor_ids
 
-    dist_scope = await run_offthread(
-        user_distributor_ids,
-        getattr(getattr(info.context, "request", None), "user", None),
-        tenant_id,
+    is_admin = await service.is_admin_request(info)
+    dist_scope = (
+        None
+        if is_admin
+        else await run_offthread(
+            user_distributor_ids,
+            getattr(getattr(info.context, "request", None), "user", None),
+            tenant_id,
+            is_admin=False,
+        )
     )
     if dist_scope:
         queryset = queryset.filter(recap_distributor_q(dist_scope))
@@ -1701,9 +1747,22 @@ class RecapQueries:
                 max_limit=RECAPS_LIST_MAX_LIMIT,
                 queryset=service.get_model().objects.none(),
             )
-        queryset = with_recap_type(
-            queryset, getattr(filters, "recap_type", None) if filters else None
+        recap_type_filter = getattr(filters, "recap_type", None) if filters else None
+        from recaps.recap_types import normalize_recap_type
+
+        filters_by_recap_type = normalize_recap_type(recap_type_filter) is not None
+        needs_recap_type = filters_by_recap_type or _selection_might_request_node_field(
+            info, "recapType"
         )
+        # Keep totalCount free of the 7-table _recap_type CASE/iregex joins and
+        # correlated file-count subqueries when recap_type isn't filtering.
+        count_queryset = (
+            None
+            if filters_by_recap_type
+            else queryset.select_related(None).prefetch_related(None)
+        )
+        if needs_recap_type:
+            queryset = with_recap_type(queryset, recap_type_filter)
         client_only = await _is_client_only_user(info)
         # List cards only need hero + count + flat event labels.
         # Use a correlated scalar Subquery for `_recap_files_count` and
@@ -1757,14 +1816,19 @@ class RecapQueries:
                 ),
             )
         )
-        return await service.get_connection(
-            first=first,
-            after=after,
-            last=last,
-            before=before,
-            max_limit=RECAPS_LIST_MAX_LIMIT,
-            queryset=queryset,
-        )
+        try:
+            return await connection_from_queryset_async(
+                queryset,
+                first=first,
+                after=after,
+                last=last,
+                before=before,
+                default_limit=10,
+                max_limit=RECAPS_LIST_MAX_LIMIT,
+                count_queryset=count_queryset,
+            )
+        except ValueError as exc:
+            raise GraphQLError(str(exc)) from exc
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def recap_type_counts(
@@ -1890,7 +1954,9 @@ class RecapQueries:
             # tenant FK — its tenant is reached via the event, which the
             # service queryset select_related's, so this read is async-safe.
             await _assert_caller_authorized_to_read_recap_tenant(
-                user, getattr(recap.event, "tenant_id", None)
+                user,
+                getattr(recap.event, "tenant_id", None),
+                request=getattr(getattr(info, "context", None), "request", None),
             )
             # Client-only users never see unapproved drafts. Return None
             # rather than raising — same posture as the tenant mismatch
@@ -1933,9 +1999,22 @@ class RecapQueries:
                 max_limit=RECAPS_LIST_MAX_LIMIT,
                 queryset=service.get_model().objects.none(),
             )
-        queryset = with_recap_type(
-            queryset, getattr(filters, "recap_type", None) if filters else None
+        recap_type_filter = getattr(filters, "recap_type", None) if filters else None
+        from recaps.recap_types import normalize_recap_type
+
+        filters_by_recap_type = normalize_recap_type(recap_type_filter) is not None
+        needs_recap_type = filters_by_recap_type or _selection_might_request_node_field(
+            info, "recapType"
         )
+        # Keep totalCount free of the 7-table _recap_type CASE/iregex joins and
+        # correlated file-count subqueries when recap_type isn't filtering.
+        count_queryset = (
+            None
+            if filters_by_recap_type
+            else queryset.select_related(None).prefetch_related(None)
+        )
+        if needs_recap_type:
+            queryset = with_recap_type(queryset, recap_type_filter)
         client_only = await _is_client_only_user(info)
         needs_cfv = _selection_requests_custom_field_values(info)
         needs_full_fields = needs_cfv and _selection_requests_node_field(
@@ -2049,14 +2128,19 @@ class RecapQueries:
             )
             .prefetch_related(*list_prefetches)
         )
-        return await service.get_connection(
-            first=first,
-            after=after,
-            last=last,
-            before=before,
-            max_limit=RECAPS_LIST_MAX_LIMIT,
-            queryset=queryset,
-        )
+        try:
+            return await connection_from_queryset_async(
+                queryset,
+                first=first,
+                after=after,
+                last=last,
+                before=before,
+                default_limit=10,
+                max_limit=RECAPS_LIST_MAX_LIMIT,
+                count_queryset=count_queryset,
+            )
+        except ValueError as exc:
+            raise GraphQLError(str(exc)) from exc
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def custom_recap(
@@ -2086,7 +2170,9 @@ class RecapQueries:
             # by-id/uuid accessor open cross-tenant. CustomRecap carries a
             # direct tenant FK.
             await _assert_caller_authorized_to_read_recap_tenant(
-                user, record.tenant_id
+                user,
+                record.tenant_id,
+                request=getattr(getattr(info, "context", None), "request", None),
             )
             # Hide unapproved drafts from client-only users — same
             # posture as the legacy Recap resolver above. Archived is

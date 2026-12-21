@@ -594,29 +594,61 @@ def revoke_provider_from_workspace(
     return len(affected_memberships)
 
 
-def list_user_workspace_contexts(user: User) -> list[dict[str, Any]]:
+def list_user_workspace_contexts(
+    user: User,
+    *,
+    is_staff: bool | None = None,
+) -> list[dict[str, Any]]:
     """Return every active workspace context available to the authenticated user."""
     if not user or not getattr(user, "is_authenticated", False):
         return []
 
-    is_staff = is_ignite_staff_user(user)
-    active_ctx = (
-        UserActiveWorkspaceContext.objects.select_related("membership", "tenant")
-        .filter(user=user)
+    if is_staff is None:
+        is_staff = is_ignite_staff_user(user)
+    active_row = (
+        UserActiveWorkspaceContext.objects.filter(user=user)
+        .values_list("membership_id", "tenant_id")
         .first()
     )
-    active_membership_id = active_ctx.membership_id if active_ctx else None
-    active_tenant_id = active_ctx.tenant_id if active_ctx else None
+    active_membership_id, active_tenant_id = active_row if active_row else (None, None)
 
     contexts: list[dict[str, Any]] = []
     seen_brand_tenants: set[int] = set()
+    revoked_tenant_ids: set[int] = set()
 
+    statuses = (
+        (WorkspaceMembership.STATUS_ACTIVE,)
+        if is_staff
+        else (WorkspaceMembership.STATUS_ACTIVE, WorkspaceMembership.STATUS_REVOKED)
+    )
     memberships = (
         WorkspaceMembership.objects.select_related("tenant", "provider")
-        .filter(user=user, status=WorkspaceMembership.STATUS_ACTIVE)
+        .filter(user=user, status__in=statuses)
+        .only(
+            "id",
+            "uuid",
+            "tenant_id",
+            "provider_id",
+            "workspace_role",
+            "can_approve_recaps",
+            "can_approve_finance",
+            "can_approve_spend",
+            "status",
+            "tenant__id",
+            "tenant__uuid",
+            "tenant__name",
+            "tenant__slug",
+            "provider__id",
+            "provider__uuid",
+            "provider__name",
+            "provider__is_active",
+        )
         .order_by("tenant__name", "id")
     )
     for m in memberships:
+        if m.status == WorkspaceMembership.STATUS_REVOKED:
+            revoked_tenant_ids.add(m.tenant_id)
+            continue
         if m.provider and not m.provider.is_active:
             continue
         if _is_archived_tenant(m.tenant) and m.tenant_id != active_tenant_id:
@@ -667,12 +699,18 @@ def list_user_workspace_contexts(user: User) -> list[dict[str, Any]]:
         staff_tenants = list(
             Tenant.active()
             .exclude(id__in=seen_brand_tenants)
+            .only("id", "uuid", "name", "slug")
             .order_by("name", "id")
         )
-        if active_tenant_id and active_tenant_id not in seen_brand_tenants:
+        staff_tenant_ids = {t.id for t in staff_tenants}
+        if (
+            active_tenant_id
+            and active_tenant_id not in seen_brand_tenants
+            and active_tenant_id not in staff_tenant_ids
+        ):
             active_archived = (
                 Tenant.objects.filter(id=active_tenant_id)
-                .exclude(id__in={t.id for t in staff_tenants})
+                .only("id", "uuid", "name", "slug")
                 .first()
             )
             if active_archived is not None:
@@ -702,15 +740,18 @@ def list_user_workspace_contexts(user: User) -> list[dict[str, Any]]:
 
     # Non-staff: strictly restricted to the caller's own active TenantedUser
     # brand memberships that haven't been revoked (and aren't archived unless active).
-    revoked_tenant_ids = set(
-        WorkspaceMembership.objects.filter(
-            user=user, status=WorkspaceMembership.STATUS_REVOKED
-        ).values_list("tenant_id", flat=True)
-    )
     legacy_tus = (
         TenantedUser.objects.select_related("tenant")
         .filter(user=user, is_active=True)
         .exclude(tenant_id__in=seen_brand_tenants | revoked_tenant_ids)
+        .only(
+            "id",
+            "tenant_id",
+            "tenant__id",
+            "tenant__uuid",
+            "tenant__name",
+            "tenant__slug",
+        )
         .order_by("tenant__name")
     )
     for tu in legacy_tus:

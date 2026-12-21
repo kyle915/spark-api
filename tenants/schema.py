@@ -774,15 +774,59 @@ class SystemHealthMutations:
         )
 
 
+def _selection_requests_any_field(
+    info: strawberry.Info | None, target_names: frozenset[str]
+) -> bool:
+    """Fail-safe check whether a GraphQL selection requests any field in ``target_names``."""
+    if info is None:
+        return True
+    root = getattr(info, "selected_fields", None)
+    if not root:
+        return True
+
+    def _walk(selections, depth: int = 0) -> bool:
+        if depth > 6:
+            return True
+        for sel in selections:
+            if type(sel).__name__ == "FragmentSpread":
+                return True
+            name = getattr(sel, "name", None)
+            if name in target_names:
+                return True
+            sub = getattr(sel, "selections", None)
+            if sub and _walk(sub, depth + 1):
+                return True
+            if sub is None and name is None:
+                return True
+        return False
+
+    return _walk(root)
+
+
+_CHECKIN_EVENT_TYPES_FIELDS = frozenset(
+    {
+        "checkinPrograms",
+        "checkin_programs",
+        "checkinEventTypeNames",
+        "checkin_event_type_names",
+    }
+)
+
+
 async def _scoped_tenants_queryset(
     user,
     *,
     user_uuid: strawberry.ID | None = None,
     filters: TenantFiltersInput | None = None,
+    request=None,
+    info: strawberry.Info | None = None,
 ):
-    role_slug, is_staff, is_super, email = await resolve_request_user_access(user)
+    role_slug, is_staff, is_super, email = await resolve_request_user_access(
+        user, request=request
+    )
     caller_uuid = str(getattr(user, "uuid", "") or "").strip().lower()
     requested_uuid = str(user_uuid).strip().lower() if user_uuid else ""
+    needs_distinct = False
 
     if _is_admin_access(role_slug, is_staff, is_super, email):
         queryset = Tenant.active()
@@ -791,6 +835,7 @@ async def _scoped_tenants_queryset(
                 tenanted_users__is_active=True,
                 tenanted_users__user__uuid=user_uuid,
             )
+            needs_distinct = True
     else:
         if requested_uuid and requested_uuid != caller_uuid:
             queryset = Tenant.objects.none()
@@ -799,6 +844,7 @@ async def _scoped_tenants_queryset(
                 tenanted_users__is_active=True,
                 tenanted_users__user=user,
             )
+            needs_distinct = True
 
     if filters:
         if filters.name:
@@ -808,13 +854,18 @@ async def _scoped_tenants_queryset(
                 request_url_name__icontains=filters.request_url_name
             )
 
-    return queryset.distinct().select_related(
-        "checkin_event_type"
-    ).prefetch_related("checkin_event_types")
+    if needs_distinct:
+        queryset = queryset.distinct()
+    queryset = queryset.select_related("checkin_event_type", "default_external_rmm")
+    if _selection_requests_any_field(info, _CHECKIN_EVENT_TYPES_FIELDS):
+        queryset = queryset.prefetch_related("checkin_event_types")
+    return queryset
 
 
-async def _scoped_single_tenant_queryset(user):
-    role_slug, is_staff, is_super, email = await resolve_request_user_access(user)
+async def _scoped_single_tenant_queryset(user, *, request=None):
+    role_slug, is_staff, is_super, email = await resolve_request_user_access(
+        user, request=request
+    )
     if _is_admin_access(role_slug, is_staff, is_super, email):
         return Tenant.objects.all()
     return Tenant.objects.filter(
@@ -906,7 +957,8 @@ class QuerySpark(
             raise GraphQLError("Provide id or uuid to fetch a tenant.")
 
         queryset = await _scoped_single_tenant_queryset(
-            info.context.request.user
+            info.context.request.user,
+            request=info.context.request,
         )
         try:
             if id:
@@ -1032,6 +1084,8 @@ class QuerySpark(
             info.context.request.user,
             user_uuid=user_uuid,
             filters=filters,
+            request=info.context.request,
+            info=info,
         )
 
         try:
@@ -1238,7 +1292,8 @@ class QueryClients(
             raise GraphQLError("Provide id or uuid to fetch a tenant.")
 
         queryset = await _scoped_single_tenant_queryset(
-            info.context.request.user
+            info.context.request.user,
+            request=info.context.request,
         )
 
         try:
@@ -1366,6 +1421,8 @@ class QueryClients(
             info.context.request.user,
             user_uuid=user_uuid,
             filters=filters,
+            request=info.context.request,
+            info=info,
         )
         try:
             return await connection_from_queryset_async(
@@ -1449,6 +1506,8 @@ class QueryMobile(TenantThemingQuery):
             info.context.request.user,
             user_uuid=user_uuid,
             filters=filters,
+            request=info.context.request,
+            info=info,
         )
         try:
             return await connection_from_queryset_async(

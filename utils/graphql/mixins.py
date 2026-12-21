@@ -202,6 +202,7 @@ class SparkGraphQLMixin:
                 tenant = await self._get_tenant_without_membership(
                     tenant_id=resolved_tenant_id,
                     tenant_uuid=tenant_uuid,
+                    request=request,
                 )
             else:
                 tenant = await self.get_tenant(
@@ -273,6 +274,8 @@ class SparkGraphQLMixin:
         self,
         tenant_id: int | str | None = None,
         tenant_uuid: str | None = None,
+        *,
+        request: Any = None,
     ) -> Tenant:
         """Fetch a tenant directly without checking user membership."""
         filters: dict[str, Any] = {}
@@ -287,10 +290,30 @@ class SparkGraphQLMixin:
         else:
             raise GraphQLError("Tenant identifier is required.")
 
+        cache_key = ("id", filters["id"]) if "id" in filters else ("uuid", str(filters["uuid"]))
+        req_cache = (
+            getattr(request, "_spark_tenant_lookup_cache", None)
+            if request is not None
+            else None
+        )
+        if isinstance(req_cache, dict) and cache_key in req_cache:
+            return req_cache[cache_key]
+
         try:
-            return await sync_to_async(Tenant.objects.get)(**filters)
+            tenant = await sync_to_async(Tenant.objects.get)(**filters)
         except Tenant.DoesNotExist:
             raise GraphQLError("Tenant not found.")
+
+        if request is not None:
+            if not isinstance(req_cache, dict):
+                req_cache = {}
+                try:
+                    setattr(request, "_spark_tenant_lookup_cache", req_cache)
+                except Exception:
+                    req_cache = None
+            if isinstance(req_cache, dict):
+                req_cache[cache_key] = tenant
+        return tenant
 
     async def resolve_tenant_id(
         self,

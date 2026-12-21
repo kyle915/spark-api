@@ -48,17 +48,25 @@ def _resolve_int(raw: Any) -> int | None:
             return None
 
 
-def user_distributor_ids(user: Any, tenant_id: int | None = None) -> list[int] | None:
+def user_distributor_ids(
+    user: Any,
+    tenant_id: int | None = None,
+    *,
+    is_admin: bool | None = None,
+) -> list[int] | None:
     """Return assigned Distributor PKs for a scoped non-admin user, else ``None``.
 
     ``None`` means unrestricted (admin, or regular brand user with no
     ``UserDistributor`` assignments). A non-empty ``list[int]`` means the caller
     is a distributor/broker stakeholder whose reads must be restricted to those
-    distributor IDs.
+    distributor IDs. When callers have already resolved admin status on the
+    request, passing ``is_admin`` skips a duplicate DB user/status lookup.
     """
     if not user or not getattr(user, "is_authenticated", False):
         return None
-    if _is_ignite_admin(user):
+    if is_admin is True:
+        return None
+    if is_admin is None and _is_ignite_admin(user):
         return None
 
     from events.models import UserDistributor

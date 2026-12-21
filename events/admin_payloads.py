@@ -63,6 +63,7 @@ def compute_sidebar_request_counts(
     *,
     now=None,
     tenant_id: int | None = None,
+    skip_missing_recaps: bool = False,
 ) -> SidebarRequestCountsData:
     """Badge integers that used to be tallied client-side off 2,000 rows.
 
@@ -88,9 +89,13 @@ def compute_sidebar_request_counts(
     approval_q = _status_q(*APPROVAL_SLUGS)
     upcoming_q = _status_q(*UPCOMING_SLUGS)
 
-    recaps_due = missing_recap_events_queryset(
-        now=now, lookback_days=30, tenant_id=tenant_id
-    ).count()
+    recaps_due = (
+        0
+        if skip_missing_recaps
+        else missing_recap_events_queryset(
+            now=now, lookback_days=30, tenant_id=tenant_id
+        ).count()
+    )
 
     req_ids = qs.values("pk")
     # Event.date window = program activity in the last 30 calendar days

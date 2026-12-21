@@ -40,7 +40,7 @@ def missing_recaps_disabled_for_tenant(tenant) -> bool:
 
 
 def missing_recaps_disabled_for_tenant_id(tenant_id: int | None) -> bool:
-    if tenant_id is None:
+    if tenant_id is None or not MISSING_RECAPS_DISABLED_SLUGS:
         return False
     from tenants.models import Tenant
 

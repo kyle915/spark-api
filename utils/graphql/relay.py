@@ -145,6 +145,7 @@ def connection_from_queryset_sync(
     before: str | None = None,
     default_limit: int = 10,
     max_limit: int = 50,
+    count_queryset: QuerySet | None = None,
 ) -> CountableConnection[NodeType]:
     """Build a relay connection from a queryset synchronously."""
     first, last = _validate_limits(
@@ -153,7 +154,7 @@ def connection_from_queryset_sync(
         max_limit=max_limit,
         default_limit=default_limit,
     )
-    total_count = queryset.count()
+    total_count = (count_queryset if count_queryset is not None else queryset).count()
     start_offset, end_offset = _calculate_slice_bounds(
         total_count,
         first=first,
@@ -180,6 +181,7 @@ async def connection_from_queryset_async(
     before: str | None = None,
     default_limit: int = 10,
     max_limit: int = 50,
+    count_queryset: QuerySet | None = None,
 ) -> CountableConnection[NodeType]:
     """Build a relay connection from a queryset asynchronously."""
     first, last = _validate_limits(
@@ -188,7 +190,9 @@ async def connection_from_queryset_async(
         max_limit=max_limit,
         default_limit=default_limit,
     )
-    total_count = await sync_to_async(queryset.count)()
+    total_count = await sync_to_async(
+        (count_queryset if count_queryset is not None else queryset).count
+    )()
     start_offset, end_offset = _calculate_slice_bounds(
         total_count,
         first=first,
