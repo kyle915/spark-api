@@ -37,6 +37,7 @@ from pilot.models import (
 )
 from pilot.subscriptions import process_stripe_webhook
 from pilot.workspaces import resolve_assignment_by_submission_code
+from utils.db import run_offthread
 
 logger = logging.getLogger(__name__)
 
@@ -761,9 +762,7 @@ def public_workspace_shared_link_view(
     )
 
 
-@csrf_exempt
-@require_http_methods(["POST"])
-def stripe_billing_webhook_view(request: HttpRequest) -> JsonResponse:
+def _stripe_billing_webhook_sync(request: HttpRequest) -> JsonResponse:
     """Signed Stripe Billing webhook endpoint (`/api/public/stripe-billing/webhook`).
     Verifies HMAC signature + timestamp tolerance, enforces test-vs-live safety,
     deduplicates replayed event IDs, and ignores stale out-of-order deliveries."""
@@ -784,8 +783,13 @@ def stripe_billing_webhook_view(request: HttpRequest) -> JsonResponse:
 
 
 @csrf_exempt
-@require_http_methods(["GET", "POST"])
-def public_pos_feed_drop_view(request: HttpRequest, token: str) -> JsonResponse:
+@require_http_methods(["POST"])
+async def stripe_billing_webhook_view(request: HttpRequest) -> JsonResponse:
+    """Async off-thread wrapper for signed Stripe Billing webhooks."""
+    return await run_offthread(_stripe_billing_webhook_sync, request)
+
+
+def _public_pos_feed_drop_sync(request: HttpRequest, token: str) -> JsonResponse:
     """Inbound automated POS CSV drop for a ``PosFeedConfig.ingest_token``.
 
     POST JSON ``{csvText|csv_text, filename?, fromEmail?, messageId?}`` or
@@ -914,8 +918,13 @@ def public_pos_feed_drop_view(request: HttpRequest, token: str) -> JsonResponse:
 
 
 @csrf_exempt
-@require_http_methods(["POST"])
-def public_pos_feed_inbound_email_view(request: HttpRequest) -> JsonResponse:
+@require_http_methods(["GET", "POST"])
+async def public_pos_feed_drop_view(request: HttpRequest, token: str) -> JsonResponse:
+    """Async off-thread wrapper for automated POS CSV drops."""
+    return await run_offthread(_public_pos_feed_drop_sync, request, token)
+
+
+def _public_pos_feed_inbound_email_sync(request: HttpRequest) -> JsonResponse:
     """POST `/api/public/pos-feed/inbound-email`.
 
     Accepts forwarded POS CSV emails from Postmark, Resend, SendGrid, Mailgun,
@@ -971,7 +980,14 @@ def public_pos_feed_inbound_email_view(request: HttpRequest) -> JsonResponse:
     return JsonResponse(summary)
 
 
-def public_sandbox_brand_view(request: HttpRequest) -> JsonResponse:
+@csrf_exempt
+@require_http_methods(["POST"])
+async def public_pos_feed_inbound_email_view(request: HttpRequest) -> JsonResponse:
+    """Async off-thread wrapper for forwarded POS CSV inbound email."""
+    return await run_offthread(_public_pos_feed_inbound_email_sync, request)
+
+
+def _public_sandbox_brand_sync(request: HttpRequest) -> JsonResponse:
     """GET `/api/public/sandbox-brand` — public read-only Sample Brand Sandbox.
 
     Returns the deterministic, 100% fictional Meadowlark Botanicals dataset with
@@ -986,6 +1002,11 @@ def public_sandbox_brand_view(request: HttpRequest) -> JsonResponse:
     resp = JsonResponse(build_sandbox_sample_brand())
     resp["Cache-Control"] = "public, max-age=300, stale-while-revalidate=600"
     return resp
+
+
+async def public_sandbox_brand_view(request: HttpRequest) -> JsonResponse:
+    """Async off-thread wrapper for the public read-only Sample Brand Sandbox."""
+    return await run_offthread(_public_sandbox_brand_sync, request)
 
 
 def _mask_share_token(token: str) -> str:
@@ -1055,9 +1076,7 @@ def _resolve_share_link_tenant(raw_ref: str):
     return Tenant.objects.filter(uuid=parsed_uuid).first()
 
 
-@csrf_exempt
-@require_http_methods(["GET"])
-def workspace_share_links_view(request: HttpRequest) -> JsonResponse:
+def _workspace_share_links_sync(request: HttpRequest) -> JsonResponse:
     """GET `/api/pilot/workspace-share-links?tenantUuid=...` — list active/recent
     revocable shared links without ever exposing raw secret tokens."""
     from pilot.permissions import resolve_workspace_access
@@ -1127,8 +1146,13 @@ def workspace_share_links_view(request: HttpRequest) -> JsonResponse:
 
 
 @csrf_exempt
-@require_http_methods(["POST"])
-def revoke_workspace_share_link_view(
+@require_http_methods(["GET"])
+async def workspace_share_links_view(request: HttpRequest) -> JsonResponse:
+    """Async off-thread wrapper for listing revocable workspace shared links."""
+    return await run_offthread(_workspace_share_links_sync, request)
+
+
+def _revoke_workspace_share_link_sync(
     request: HttpRequest, link_id: str
 ) -> JsonResponse:
     """POST `/api/pilot/workspace-share-links/<id>/revoke` — revoke a shared link
@@ -1203,3 +1227,12 @@ def revoke_workspace_share_link_view(
     )
     resp["Cache-Control"] = "private, no-store"
     return resp
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+async def revoke_workspace_share_link_view(
+    request: HttpRequest, link_id: str
+) -> JsonResponse:
+    """Async off-thread wrapper for revoking a workspace shared link."""
+    return await run_offthread(_revoke_workspace_share_link_sync, request, link_id)

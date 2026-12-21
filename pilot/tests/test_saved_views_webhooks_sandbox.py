@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import date, datetime, timezone as dt_tz
 from types import SimpleNamespace
 
@@ -174,14 +175,14 @@ def test_sandbox_brand_payload_and_model_sql_compilation():
     # with cache headers and strict GET-only enforcement.
     rf = RequestFactory()
     anon_req = rf.get("/api/public/sandbox-brand")
-    anon_resp = public_sandbox_brand_view(anon_req)
+    anon_resp = asyncio.run(public_sandbox_brand_view(anon_req))
     assert anon_resp.status_code == 200
     assert "public" in anon_resp["Cache-Control"]
     assert "max-age=300" in anon_resp["Cache-Control"]
     assert json.loads(anon_resp.content)["brand"]["name"] == "Meadowlark Botanicals"
 
     post_req = rf.post("/api/public/sandbox-brand")
-    post_resp = public_sandbox_brand_view(post_req)
+    post_resp = asyncio.run(public_sandbox_brand_view(post_req))
     assert post_resp.status_code == 405
 
     # Compile ORM queries for all 3 new models to verify zero FieldError issues.

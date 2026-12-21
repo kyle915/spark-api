@@ -435,7 +435,9 @@ def test_workspace_share_links_list_masks_tokens_and_revokes():
     rf = RequestFactory()
     # 401 unauthenticated
     with patch("tenants.brand_kit_studio._authenticated_user", return_value=None):
-        resp = pilot_views.workspace_share_links_view(rf.get(f"/api/pilot/workspace-share-links?tenantUuid={tenant.uuid}"))
+        resp = asyncio.run(
+            pilot_views.workspace_share_links_view(rf.get(f"/api/pilot/workspace-share-links?tenantUuid={tenant.uuid}"))
+        )
     assert resp.status_code == 401
 
     # 403 outside provider
@@ -444,7 +446,9 @@ def test_workspace_share_links_list_masks_tokens_and_revokes():
         patch("pilot.views._resolve_share_link_tenant", return_value=tenant),
         patch("pilot.permissions.resolve_workspace_access", return_value=provider_access),
     ):
-        resp = pilot_views.workspace_share_links_view(rf.get(f"/api/pilot/workspace-share-links?tenantUuid={tenant.uuid}"))
+        resp = asyncio.run(
+            pilot_views.workspace_share_links_view(rf.get(f"/api/pilot/workspace-share-links?tenantUuid={tenant.uuid}"))
+        )
     assert resp.status_code == 403
 
     # 200 brand member sees masked previews, NEVER raw tokens
@@ -456,7 +460,9 @@ def test_workspace_share_links_list_masks_tokens_and_revokes():
         patch("pilot.permissions.resolve_workspace_access", return_value=brand_access),
         patch("pilot.views.WorkspaceSharedLink.objects.select_related", return_value=mock_qs),
     ):
-        resp = pilot_views.workspace_share_links_view(rf.get(f"/api/pilot/workspace-share-links?tenantUuid={tenant.uuid}"))
+        resp = asyncio.run(
+            pilot_views.workspace_share_links_view(rf.get(f"/api/pilot/workspace-share-links?tenantUuid={tenant.uuid}"))
+        )
     assert resp.status_code == 200
     body = json.loads(resp.content)
     assert raw_secret not in resp.content.decode("utf-8")
@@ -476,7 +482,9 @@ def test_workspace_share_links_list_masks_tokens_and_revokes():
         patch("pilot.permissions.resolve_workspace_access", return_value=brand_access),
         patch("pilot.workspaces.revoke_workspace_shared_link", return_value=revoked_copy) as m_rev,
     ):
-        resp_rev = pilot_views.revoke_workspace_share_link_view(rf.post("/api/pilot/workspace-share-links/11/revoke"), "11")
+        resp_rev = asyncio.run(
+            pilot_views.revoke_workspace_share_link_view(rf.post("/api/pilot/workspace-share-links/11/revoke"), "11")
+        )
     assert resp_rev.status_code == 200
     assert json.loads(resp_rev.content)["link"]["status"] == "revoked"
     m_rev.assert_called_once_with(brand_access, token=raw_secret)
@@ -628,18 +636,18 @@ def test_unified_ba_reliability_scorecard_computation_and_endpoint():
     # Admin REST endpoint auth + success
     rf = RequestFactory()
     with patch("utils.admin_ops_views._authenticated_user", return_value=None):
-        assert admin_ops_views.admin_ba_reliability_view(rf.get("/api/admin/ba-reliability")).status_code == 401
+        assert asyncio.run(admin_ops_views.admin_ba_reliability_view(rf.get("/api/admin/ba-reliability"))).status_code == 401
     with (
         patch("utils.admin_ops_views._authenticated_user", return_value=_client_user()),
         patch("utils.admin_ops_views.user_grants_ignite_admin", return_value=False),
     ):
-        assert admin_ops_views.admin_ba_reliability_view(rf.get("/api/admin/ba-reliability")).status_code == 403
+        assert asyncio.run(admin_ops_views.admin_ba_reliability_view(rf.get("/api/admin/ba-reliability"))).status_code == 403
     with (
         patch("utils.admin_ops_views._authenticated_user", return_value=_admin_user()),
         patch("utils.admin_ops_views.user_grants_ignite_admin", return_value=True),
         patch("ambassadors.reliability.build_unified_ba_reliability_scorecard", return_value=rows),
     ):
-        ok_resp = admin_ops_views.admin_ba_reliability_view(rf.get("/api/admin/ba-reliability?days=30"))
+        ok_resp = asyncio.run(admin_ops_views.admin_ba_reliability_view(rf.get("/api/admin/ba-reliability?days=30")))
     assert ok_resp.status_code == 200
     assert json.loads(ok_resp.content)["count"] == 1
 

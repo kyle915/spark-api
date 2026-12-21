@@ -6678,6 +6678,7 @@ def _registered_views() -> dict[str, Any]:
         "sync-event-calendar-schedule": SyncEventCalendarScheduleView,
         "seed-workspace-preview": SeedWorkspacePreviewView,
         "tag-recap-photos-batch": TagRecapPhotosBatchView,
+        "ai-batch-overnight": AiBatchOvernightView,
         "reconcile-wingspan-payroll": ReconcileWingspanPayrollView,
     }
 
@@ -7554,5 +7555,112 @@ class ReconcileWingspanPayrollView(View):
         if deny is not None:
             return deny
         return JsonResponse({"ok": True, "endpoint": "reconcile-wingspan-payroll"})
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class AiBatchOvernightView(View):
+    """POST `/internal/cron/ai-batch-overnight` (dry-run by default).
+
+    Delegates to ``recaps.management.commands.run_ai_batch_jobs`` to coordinate
+    the four Wave 47 ``utils.batch_jobs`` helpers (``receipts``, ``mentions``,
+    ``comments``, ``feedback``). Defaults to ``dry_run=true`` so zero paid
+    OpenAI Batch API uploads happen unless callers explicitly pass
+    ``dry_run=false``.
+    """
+
+    def post(self, request: HttpRequest) -> HttpResponse:
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+
+        from recaps.management.commands.run_ai_batch_jobs import (
+            JOB_CHOICES,
+            MODE_CHOICES,
+            run_ai_batch_jobs,
+        )
+
+        def _param(name: str, default: str = "") -> str:
+            return (request.GET.get(name) or request.POST.get(name) or default).strip()
+
+        job = _param("job", "all").lower()
+        if job not in JOB_CHOICES:
+            return JsonResponse(
+                {"ok": False, "error": f"job must be one of {list(JOB_CHOICES)}"},
+                status=400,
+            )
+        mode = _param("mode", "submit").lower()
+        if mode not in MODE_CHOICES:
+            return JsonResponse(
+                {"ok": False, "error": f"mode must be one of {list(MODE_CHOICES)}"},
+                status=400,
+            )
+        dry_run = _parse_cron_bool(request, "dry_run", default=True)
+
+        raw_tenant = _param("tenant_id") or _param("tenant")
+        tenant_id: int | None = None
+        if raw_tenant:
+            try:
+                tenant_id = int(raw_tenant)
+            except ValueError:
+                return JsonResponse(
+                    {"ok": False, "error": "invalid-tenant_id"}, status=400
+                )
+
+        def _parse_int(name: str, default: int) -> int | None:
+            raw = _param(name)
+            if not raw:
+                return default
+            try:
+                return int(raw)
+            except ValueError:
+                return None
+
+        limit = _parse_int("limit", 100)
+        since_days = _parse_int("since_days", 45)
+        if limit is None or since_days is None:
+            return JsonResponse(
+                {"ok": False, "error": "limit/since_days must be integers"},
+                status=400,
+            )
+
+        with cron_advisory_lock("ai-batch-overnight") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                summary = run_ai_batch_jobs(
+                    job=job,
+                    mode=mode,
+                    apply=not dry_run,
+                    limit=limit,
+                    tenant_id=tenant_id,
+                    since_days=since_days,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("ai-batch-overnight cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": _concise_exc(exc)}, status=500
+                )
+        return JsonResponse({"ok": True, **summary})
+
+    def get(self, request: HttpRequest) -> HttpResponse:
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+        from utils.batch_jobs import get_active_batch_id
+
+        jobs = (
+            "receipt_reader",
+            "consumer_mentions",
+            "comment_insights",
+            "feedback_themes",
+        )
+        return JsonResponse(
+            {
+                "ok": True,
+                "endpoint": "ai-batch-overnight",
+                "active_batches": {name: get_active_batch_id(name) for name in jobs},
+            }
+        )
+
 
 

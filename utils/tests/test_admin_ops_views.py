@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from typing import Any
+
 import django
 from django.db.models import Count
 from django.test import RequestFactory
@@ -27,13 +30,14 @@ def test_admin_ops_views_fail_closed_unauthenticated(monkeypatch):
     rf = RequestFactory()
     monkeypatch.setattr("utils.admin_ops_views._authenticated_user", lambda _req: None)
 
-    for view, method, path in (
+    views: tuple[tuple[Any, str, str], ...] = (
         (admin_workspace_preview_view, "post", "/api/admin/ops/workspace-preview"),
         (admin_field_markets_view, "get", "/api/admin/ops/field-markets?tenantId=1"),
         (admin_system_ops_summary_view, "get", "/api/admin/ops/system-ops-summary"),
-    ):
+    )
+    for view, method, path in views:
         req = getattr(rf, method)(path)
-        resp = view(req)
+        resp = asyncio.run(view(req))
         assert resp.status_code == 401
         assert "no-store" in resp["Cache-Control"]
 

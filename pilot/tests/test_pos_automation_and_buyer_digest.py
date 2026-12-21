@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import date
 from unittest.mock import patch
@@ -148,7 +149,7 @@ class PosAutomationAndBuyerDigestTests(TestCase):
 
         # Lightweight GET smoke via the public view callable.
         req = RequestFactory().get(f"/api/public/pos-feed/{cfg.ingest_token}")
-        resp = public_pos_feed_drop_view(req, cfg.ingest_token)
+        resp = asyncio.run(public_pos_feed_drop_view(req, cfg.ingest_token))
         self.assertEqual(resp.status_code, 200)
         self.assertTrue(json.loads(resp.content)["ok"])
 

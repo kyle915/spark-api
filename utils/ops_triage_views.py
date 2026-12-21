@@ -32,6 +32,7 @@ from receipts.models import ConsumerReceipt
 from tenants.brand_kit_studio import _authenticated_user
 from tenants.models import ARCHIVED_NAME_PREFIX, Tenant
 from tenants.types import _tenant_image_url
+from utils.db import run_offthread
 from utils.graphql.permissions import user_grants_ignite_admin
 
 _KIND_PRIORITY: dict[str, int] = {
@@ -501,9 +502,7 @@ def get_cross_tenant_ops_triage(*, now=None, limit: int = 25) -> dict:
     }
 
 
-@csrf_exempt
-@require_GET
-def admin_ops_triage_view(request: HttpRequest) -> JsonResponse:
+def _admin_ops_triage_sync(request: HttpRequest) -> JsonResponse:
     """Return cross-tenant morning ops triage counts for Ignite platform admins."""
     user = _authenticated_user(request)
     if user is None:
@@ -541,3 +540,10 @@ def admin_ops_triage_view(request: HttpRequest) -> JsonResponse:
     resp = JsonResponse(payload)
     resp["Cache-Control"] = "private, no-store"
     return resp
+
+
+@csrf_exempt
+@require_GET
+async def admin_ops_triage_view(request: HttpRequest) -> JsonResponse:
+    """Async off-thread wrapper for cross-tenant morning ops triage."""
+    return await run_offthread(_admin_ops_triage_sync, request)

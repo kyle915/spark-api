@@ -1392,7 +1392,7 @@ def apply_comment_insights_batch_results(
         products = list(ctx.get("products") or ())
         if kind == KIND_PRODUCT_FEELING:
             payload: dict | list = keep_feelings(raw, comments, products, brand)
-            store_payload: dict = {"mentions": payload}
+            store_payload: dict = {"tags": payload}
         else:
             payload = count_mentions(
                 raw, comments, brand, [name for _pid, name in products]

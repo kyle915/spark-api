@@ -45,6 +45,7 @@ jobs:
       DEBUG: "true"
       ALLOWED_HOSTS: "*"
       CORS_ALLOWED_ORIGINS: "http://localhost"
+      PYTHONFAULTHANDLER: "1"
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.2
@@ -116,7 +117,7 @@ jobs:
     runs-on: ubuntu-latest
     # Split across 10 shards weighted by file line count (snake-dealt largest
     # first) so heavy E2E/seed test suites never cluster onto one slow shard.
-    timeout-minutes: 45
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -147,6 +148,7 @@ jobs:
       DEBUG: "true"
       ALLOWED_HOSTS: "*"
       CORS_ALLOWED_ORIGINS: "http://localhost"
+      PYTHONFAULTHANDLER: "1"
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.2
@@ -195,7 +197,7 @@ jobs:
           echo "$(wc -l < shard-files.txt) test files in this job"
           test -s shard-files.txt
       - name: Run test suite
-        run: xargs uv run pytest -n 2 --dist loadscope -q -p no:cacheprovider --durations=15 < shard-files.txt
+        run: timeout --signal=TERM --kill-after=30 1200 xargs uv run pytest -n 2 --dist loadscope -q -p no:cacheprovider --durations=25 < shard-files.txt
 
   pytest:
     # One result for the whole suite, under the name the single job used to

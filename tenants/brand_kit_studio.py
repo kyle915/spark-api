@@ -1,7 +1,8 @@
 """Live in-app OpenAI Brand Kit Visual Studio endpoints (zero DB migrations).
 
 Two visual workflows powered by OpenAI's Images REST API
-(``gpt-image-1.5`` with automatic ``gpt-image-1`` fallback via
+(``gpt-image-2.6-sunburst`` with automatic ``gpt-image-2.6-flare`` and
+legacy ``gpt-image-1.5`` / ``gpt-image-1`` fallback via
 ``POST /v1/images/edits`` and ``POST /v1/images/generations``) reusing Spark's
 existing ``OPENAI_API_KEY``, tenant-level JWT authorization, per-tenant hourly
 rate limiting, and shared daily AI spend cap:
@@ -698,9 +699,11 @@ def call_openai_image_studio(
 ) -> tuple[bytes, str]:
     """Call OpenAI ``/v1/images/edits`` (with refs) or ``/v1/images/generations``.
 
-    Tries ``OPENAI_IMAGE_MODEL`` (``gpt-image-1.5``) first, automatically
-    stripping optional parameters like ``input_fidelity`` or falling back to
-    ``gpt-image-1`` if rejected by the OpenAI account.
+    Tries ``OPENAI_IMAGE_MODEL`` (default ``gpt-image-2.6-sunburst``) first,
+    automatically stripping optional parameters like ``input_fidelity`` or
+    falling back through ``OPENAI_IMAGE_FALLBACK_MODEL``
+    (``gpt-image-2.6-flare``) and legacy ``gpt-image-1.5`` / ``gpt-image-1``
+    if rejected by the OpenAI account.
     """
     api_key = _openai_api_key()
     if not api_key:

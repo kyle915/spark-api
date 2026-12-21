@@ -34,6 +34,7 @@ from recaps.report_cache import invalidate_tenant_reports
 from tenants.brand_kit_studio import _authenticated_user
 from tenants.models import Tenant
 from tenants.workspace_preview import purge_workspace_preview, seed_workspace_preview
+from utils.db import run_offthread
 from utils.graphql.permissions import user_grants_ignite_admin
 from utils.ops_triage_views import _build_triage_querysets
 
@@ -219,9 +220,7 @@ def _serialize_ops_queue_totals() -> dict[str, int]:
     }
 
 
-@csrf_exempt
-@require_POST
-def admin_workspace_preview_view(request: HttpRequest) -> JsonResponse:
+def _admin_workspace_preview_sync(request: HttpRequest) -> JsonResponse:
     """Seed or purge outbound-suppressed preview data for any tenant."""
     user, denied = _require_admin(request)
     if denied is not None:
@@ -249,8 +248,13 @@ def admin_workspace_preview_view(request: HttpRequest) -> JsonResponse:
 
 
 @csrf_exempt
-@require_http_methods(["GET", "POST"])
-def admin_field_markets_view(request: HttpRequest) -> JsonResponse:
+@require_POST
+async def admin_workspace_preview_view(request: HttpRequest) -> JsonResponse:
+    """Async off-thread wrapper for seeding or purging workspace preview data."""
+    return await run_offthread(_admin_workspace_preview_sync, request)
+
+
+def _admin_field_markets_sync(request: HttpRequest) -> JsonResponse:
     """Read or update structured regional Field Marketing rosters on ``Tenant.checkin_markets``."""
     _user, denied = _require_admin(request)
     if denied is not None:
@@ -301,8 +305,13 @@ def admin_field_markets_view(request: HttpRequest) -> JsonResponse:
 
 
 @csrf_exempt
-@require_GET
-def admin_system_ops_summary_view(request: HttpRequest) -> JsonResponse:
+@require_http_methods(["GET", "POST"])
+async def admin_field_markets_view(request: HttpRequest) -> JsonResponse:
+    """Async off-thread wrapper for regional Field Marketing market rosters."""
+    return await run_offthread(_admin_field_markets_sync, request)
+
+
+def _admin_system_ops_summary_sync(request: HttpRequest) -> JsonResponse:
     """Return photo-library vision tagging health and cross-tenant ops queue totals."""
     _user, denied = _require_admin(request)
     if denied is not None:
@@ -344,8 +353,13 @@ def admin_system_ops_summary_view(request: HttpRequest) -> JsonResponse:
 
 
 @csrf_exempt
-@require_http_methods(["GET"])
-def admin_ba_reliability_view(request: HttpRequest) -> JsonResponse:
+@require_GET
+async def admin_system_ops_summary_view(request: HttpRequest) -> JsonResponse:
+    """Async off-thread wrapper for system ops health summary."""
+    return await run_offthread(_admin_system_ops_summary_sync, request)
+
+
+def _admin_ba_reliability_sync(request: HttpRequest) -> JsonResponse:
     """Staff-only unified BA reliability scorecard (``GET /api/admin/ba-reliability``)."""
     _user, denied = _require_admin(request)
     if denied is not None:
@@ -389,3 +403,10 @@ def admin_ba_reliability_view(request: HttpRequest) -> JsonResponse:
             "rows": rows,
         }
     )
+
+
+@csrf_exempt
+@require_http_methods(["GET"])
+async def admin_ba_reliability_view(request: HttpRequest) -> JsonResponse:
+    """Async off-thread wrapper for the staff-only BA reliability scorecard."""
+    return await run_offthread(_admin_ba_reliability_sync, request)

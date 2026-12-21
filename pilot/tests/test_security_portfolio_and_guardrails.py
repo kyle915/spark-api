@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone as dt_tz
 from decimal import Decimal
+import asyncio
 import json
 import sys
 from types import SimpleNamespace
@@ -910,7 +911,7 @@ def test_pos_inbound_email_settings_and_fail_closed_503_and_hmac():
                 data="{}",
                 content_type="application/json",
             )
-            resp = public_pos_feed_inbound_email_view(req)
+            resp = asyncio.run(public_pos_feed_inbound_email_view(req))
             assert resp.status_code == 503
             assert json.loads(resp.content)["error"] == "service_unavailable"
 
@@ -922,7 +923,7 @@ def test_pos_inbound_email_settings_and_fail_closed_503_and_hmac():
             content_type="application/json",
             HTTP_X_POS_INBOUND_SECRET="wrong-key",
         )
-        assert public_pos_feed_inbound_email_view(bad_req).status_code == 403
+        assert asyncio.run(public_pos_feed_inbound_email_view(bad_req)).status_code == 403
 
         good_req = rf.post(
             "/api/public/pos-feed/inbound-email",
@@ -940,7 +941,7 @@ def test_pos_inbound_email_settings_and_fail_closed_503_and_hmac():
                 return_value={"ok": True, "drops": []},
             ),
         ):
-            ok_resp = public_pos_feed_inbound_email_view(good_req)
+            ok_resp = asyncio.run(public_pos_feed_inbound_email_view(good_req))
             assert ok_resp.status_code == 200
             assert json.loads(ok_resp.content)["ok"] is True
 

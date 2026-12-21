@@ -603,6 +603,19 @@ def evaluate_finance_exceptions(
 
     # 3. Suspected duplicate charges on the same visit (two separate cost lines
     # of the same category & positive amount without shared evidence).
+    event_ids = [v.event_id for v in visits if v.event_id]
+    dup_flags_by_event: dict[int, list[RecapFlag]] = {}
+    if event_ids:
+        for flag in RecapFlag.objects.select_related("custom_recap").filter(
+            tenant=tenant,
+            kind=RecapFlag.KIND_DUPLICATE_RECEIPT,
+            resolved_at__isnull=True,
+            custom_recap__event_id__in=event_ids,
+        ):
+            ev_id = flag.custom_recap.event_id
+            if ev_id is not None:
+                dup_flags_by_event.setdefault(ev_id, []).append(flag)
+
     for v in visits:
         v_lines = [
             ln
@@ -642,23 +655,34 @@ def evaluate_finance_exceptions(
                 seen_by_cat_amt[key] = ln
 
         # Also surface OCR duplicate_receipt RecapFlag on the visit's event.
-        if v.event_id:
-            dup_flags = RecapFlag.objects.filter(
-                tenant=tenant,
-                custom_recap__event_id=v.event_id,
-                kind=RecapFlag.KIND_DUPLICATE_RECEIPT,
-                resolved_at__isnull=True,
-            )
-            for flag in dup_flags:
+        v_event_id = getattr(v, "event_id", None)
+        if v_event_id is not None:
+            for flag in dup_flags_by_event.get(v_event_id, []):
+                details = flag.details if isinstance(flag.details, dict) else {}
+                other_recap = details.get("otherRecap")
+                other_tenant_id = (
+                    other_recap.get("tenantId")
+                    if isinstance(other_recap, dict)
+                    else None
+                )
+                is_same_tenant = (
+                    other_tenant_id is not None
+                    and str(other_tenant_id) == str(tenant.id)
+                )
+                safe_explanation = (
+                    (flag.explanation or "Receipt matches another filed receipt.")
+                    if is_same_tenant
+                    else "Receipt matches another filed receipt."
+                )
                 _emit(
                     FinanceException.TYPE_SUSPECTED_DUPLICATE,
                     f"recap-dup-receipt:{flag.id}",
                     severity=FinanceException.SEV_HIGH,
-                    explanation=flag.explanation or "Receipt matches another filed receipt.",
-                    fp_data={"flag_id": flag.id, "explanation": flag.explanation},
+                    explanation=safe_explanation,
+                    fp_data={"flag_id": flag.id, "explanation": safe_explanation},
                     canonical_visit=v,
                     provider_id=v.primary_provider_id,
-                    recap_file_id=(flag.details or {}).get("file_id"),
+                    recap_file_id=details.get("file_id") or details.get("fileId"),
                     source_label="Duplicate receipt OCR match",
                 )
 
@@ -997,6 +1021,8 @@ def list_operational_field_notices(
         tenant=access.tenant,
         kind__in=OPERATIONAL_ADVISORY_FLAG_KINDS,
     )
+    if not access.is_ignite_admin:
+        flags_qs = flags_qs.exclude(kind=RecapFlag.KIND_LATE_STAFF_FILING)
     if visit_uuid:
         visit = CanonicalVisit.objects.filter(
             tenant=access.tenant, uuid=visit_uuid
@@ -1007,12 +1033,31 @@ def list_operational_field_notices(
 
     notices: list[dict[str, Any]] = []
     for f in flags_qs.order_by("-created_at")[:100]:
+        detail = f.explanation
+        if not access.is_ignite_admin and f.kind in (
+            RecapFlag.KIND_DUPLICATE_PHOTO,
+            RecapFlag.KIND_STORE_MISMATCH,
+        ):
+            details = f.details if isinstance(f.details, dict) else {}
+            other_recap = details.get("otherRecap")
+            if isinstance(other_recap, dict):
+                other_tenant_id = other_recap.get("tenantId")
+                is_same_tenant = (
+                    other_tenant_id is not None
+                    and str(other_tenant_id) == str(access.tenant.id)
+                )
+                if not is_same_tenant:
+                    detail = (
+                        "Photo matches another filed recap."
+                        if f.kind == RecapFlag.KIND_DUPLICATE_PHOTO
+                        else "Receipt store does not match this event."
+                    )
         notices.append(
             {
                 "id": f.id,
                 "kind": f.kind,
                 "status": "resolved" if f.resolved_at else "open",
-                "detail": f.explanation,
+                "detail": detail,
                 "event_id": f.custom_recap.event_id if f.custom_recap_id else None,
                 "created_at": f.created_at.isoformat(),
                 "is_advisory_only": True,
