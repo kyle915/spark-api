@@ -347,7 +347,7 @@ def test_recap_quality_custom_load_omits_unused_custom_field_value_prefetch():
 
 def test_cloud_scheduler_check_cron_health_and_cloud_run_timeout():
     by_id = {spec.job_id: spec for spec in sync_cloud_scheduler.SCHEDULED_JOBS}
-    assert len(sync_cloud_scheduler.SCHEDULED_JOBS) == 53
+    assert len(sync_cloud_scheduler.SCHEDULED_JOBS) == 54
 
     # 3 newly shipped crons registered in both Cloud Scheduler and check_cron_health
     for slug in (

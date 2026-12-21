@@ -480,7 +480,7 @@ def test_saved_views_forwards_filters_and_handles_retailer_pos_surface():
 
 def test_cloud_scheduler_includes_refresh_product_knowledge_and_sales_assist():
     by_id = {spec.job_id: spec for spec in sync_cloud_scheduler.SCHEDULED_JOBS}
-    assert len(sync_cloud_scheduler.SCHEDULED_JOBS) == 53
+    assert len(sync_cloud_scheduler.SCHEDULED_JOBS) == 54
 
     rpk = by_id["refresh-product-knowledge"]
     assert rpk.slug == "refresh-product-knowledge"

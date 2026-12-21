@@ -231,6 +231,7 @@ jobs:
               "OPENAI_MODEL_SMALL": "gpt-6.1-terra",
               "OPENAI_MODEL_REASONING": "gpt-6.2-sol",
               "RECEIPT_FLAGS_ENABLED": "true",
+              "BRAND_CHAT_CODE_INTERPRETER_ENABLED": "true",
           }
           if "CLOUD_TASKS_SECRET" not in by_name:
               sec = secrets.token_hex(32)

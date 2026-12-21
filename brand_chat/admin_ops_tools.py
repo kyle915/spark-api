@@ -17,6 +17,12 @@ Covers:
    <30m tight turnarounds, and >=40h weekly overtime warnings across active brands.
 6. ``ops_clean_recap_triage_queue`` — cross-brand pending recap review queue split
    into Clean (ready for bulk approval) vs Needs Eyes with oldest queue age in hours.
+7. ``ops_ba_reliability_lookup`` — unified staff-only BA reliability scorecard
+   (show-up %, on-time clock-in %, recap-on-time %, drops/claims, open flags, ratings).
+8. ``ops_unbilled_revenue_summary`` — agency-wide completed unbilled events and
+   estimated billable revenue rollup ready to invoice.
+9. ``ops_ai_spend_status`` — read-only OpenAI spend, cache-hit %, cap state, and
+   top callers across the last 24h and 7d.
 """
 
 from __future__ import annotations
@@ -817,4 +823,190 @@ def ops_clean_recap_triage_queue(
             "by_brand": by_brand,
         },
         total_pending,
+    )
+
+
+def ops_ba_reliability_lookup(
+    ctx: mcp.ToolContext, args: dict
+) -> tuple[dict, int]:
+    """Unified staff-only BA reliability scorecard lookup (optionally filtered by brand)."""
+    from ambassadors.reliability import build_unified_ba_reliability_scorecard
+    from tenants.models import Tenant
+
+    try:
+        days = max(1, min(365, int(args.get("days") or 90)))
+    except (TypeError, ValueError):
+        days = 90
+    try:
+        limit = max(1, min(100, int(args.get("limit") or 20)))
+    except (TypeError, ValueError):
+        limit = 20
+    tenant_only = bool(args.get("current_brand_only"))
+    brand_query = str(args.get("brand") or "").strip()
+
+    tenant_id: int | None = None
+    brand_label = "All active brands"
+    scope = "all_brands"
+    if tenant_only:
+        tenant_id = ctx.tenant_id
+        brand_label = ctx.tenant_name
+        scope = "current_brand"
+    elif brand_query:
+        matched = (
+            Tenant.active().filter(name__icontains=brand_query).order_by("id").first()
+        )
+        if matched is None:
+            return (
+                {
+                    "scope": "brand_filter",
+                    "brand": brand_query,
+                    "days": days,
+                    "total_returned": 0,
+                    "ambassadors": [],
+                    "note": f"No active brand matched '{brand_query}'.",
+                },
+                0,
+            )
+        tenant_id = int(matched.id)
+        brand_label = matched.name
+        scope = "brand_filter"
+
+    rows = list(
+        build_unified_ba_reliability_scorecard(
+            tenant_id=tenant_id,
+            days=days,
+            limit=limit,
+        )
+        or []
+    )
+    return (
+        {
+            "scope": scope,
+            "brand": brand_label,
+            "days": days,
+            "total_returned": len(rows),
+            "ambassadors": rows[:limit],
+        },
+        len(rows),
+    )
+
+
+def ops_unbilled_revenue_summary(
+    ctx: mcp.ToolContext, args: dict
+) -> tuple[dict, int]:
+    """Agency-wide (or active-brand) completed unbilled events and estimated revenue rollup."""
+    from datetime import date as _date
+
+    from billing.schema import compute_unbilled_revenue_rollup
+    from utils.graphql.mixins import resolve_id_to_int
+
+    today = mcp._ops_today()
+    raw_start = str(args.get("start_date") or "").strip()
+    raw_end = str(args.get("end_date") or "").strip()
+    try:
+        end_d = _date.fromisoformat(raw_end) if raw_end else today
+    except ValueError as exc:
+        raise mcp.ToolInputError("end_date must be YYYY-MM-DD.") from exc
+    try:
+        start_d = (
+            _date.fromisoformat(raw_start)
+            if raw_start
+            else (end_d - timedelta(days=89))
+        )
+    except ValueError as exc:
+        raise mcp.ToolInputError("start_date must be YYYY-MM-DD.") from exc
+    if end_d < start_d:
+        raise mcp.ToolInputError("end_date must be on or after start_date.")
+    try:
+        limit = max(1, min(50, int(args.get("limit") or 20)))
+    except (TypeError, ValueError):
+        limit = 20
+    tenant_only = bool(args.get("current_brand_only"))
+
+    rollup = compute_unbilled_revenue_rollup(start_d, end_d)
+    rows = list(getattr(rollup, "rows", None) or [])
+    if tenant_only:
+        filtered = []
+        for row in rows:
+            matched_id: int | None = None
+            try:
+                matched_id = int(resolve_id_to_int(str(row.tenant_id)))
+            except Exception:  # noqa: BLE001
+                matched_id = None
+            if (
+                matched_id is not None and matched_id == ctx.tenant_id
+            ) or (
+                matched_id is None
+                and str(row.tenant_name or "").strip().casefold()
+                == str(ctx.tenant_name or "").strip().casefold()
+            ):
+                filtered.append(row)
+        rows = filtered
+
+    total_events = sum(int(r.unbilled_events_count or 0) for r in rows)
+    total_revenue = round(sum(float(r.estimated_revenue or 0.0) for r in rows), 2)
+    brands = [
+        {
+            "tenant_id": str(r.tenant_id),
+            "brand": str(r.tenant_name),
+            "unbilled_events_count": int(r.unbilled_events_count or 0),
+            "estimated_revenue": round(float(r.estimated_revenue or 0.0), 2),
+            "earliest_date": r.earliest_date,
+            "latest_date": r.latest_date,
+        }
+        for r in rows[:limit]
+    ]
+    return (
+        {
+            "scope": "current_brand" if tenant_only else "all_brands",
+            "start_date": start_d.isoformat(),
+            "end_date": end_d.isoformat(),
+            "ready_to_invoice_brands": len(rows),
+            "total_unbilled_events": total_events,
+            "total_estimated_revenue": total_revenue,
+            "brands": brands,
+        },
+        total_events,
+    )
+
+
+def ops_ai_spend_status(
+    ctx: mcp.ToolContext, args: dict
+) -> tuple[dict, int]:
+    """Read-only OpenAI spend, cache-hit %, cap state, and top callers (24h & 7d)."""
+    from utils.ai_telemetry import get_ai_telemetry_snapshot
+
+    snap_24h = get_ai_telemetry_snapshot(hours=24) or {}
+    snap_7d = get_ai_telemetry_snapshot(hours=168) or {}
+
+    def _summarize(snap: dict) -> dict:
+        return {
+            "window_hours": int(snap.get("windowHours") or 0),
+            "calls": int(snap.get("calls") or 0),
+            "errors": int(snap.get("errors") or 0),
+            "fallbacks": int(snap.get("fallbacks") or 0),
+            "input_tokens": int(snap.get("inputTokens") or 0),
+            "cached_tokens": int(snap.get("cachedTokens") or 0),
+            "output_tokens": int(snap.get("outputTokens") or 0),
+            "reasoning_tokens": int(snap.get("reasoningTokens") or 0),
+            "cache_hit_rate_pct": float(snap.get("cacheHitRatePct") or 0.0),
+            "flex_share_pct": float(snap.get("flexSharePct") or 0.0),
+            "avg_latency_ms": int(snap.get("avgLatencyMs") or 0),
+            "spend_usd": float(snap.get("windowSpendUsd") or 0.0),
+            "top_features": list(snap.get("byFeature") or [])[:8],
+            "top_models": list(snap.get("byModel") or [])[:8],
+            "top_tenants": list(snap.get("byTenant") or [])[:8],
+        }
+
+    return (
+        {
+            "daily_spend_usd": float(snap_24h.get("dailySpendUsd") or 0.0),
+            "daily_cap_usd": float(snap_24h.get("dailyCapUsd") or 0.0),
+            "cap_exceeded": bool(snap_24h.get("capExceeded")),
+            "store_disabled": bool(snap_24h.get("storeDisabled", True)),
+            "prompt_cache_retention": str(snap_24h.get("promptCacheRetention") or ""),
+            "last_24h": _summarize(snap_24h),
+            "last_7d": _summarize(snap_7d),
+        },
+        int(snap_24h.get("calls") or 0),
     )

@@ -773,9 +773,9 @@ class TestCloudSchedulerSyncScript(SimpleTestCase):
                 "jobs=53 existing=0",
                 out,
             )
-            self.assertIn("Summary [DRY-RUN]: total=53 create=53 update=0", out)
+            self.assertIn("Summary [DRY-RUN]: total=54 create=54 update=0", out)
             create_lines = [ln for ln in out.splitlines() if ln.startswith("[CREATE] ")]
-            self.assertEqual(len(create_lines), 53)
+            self.assertEqual(len(create_lines), 54)
 
             self.assertIn("monthly-client-drafts", out)
             self.assertIn("period=month&dry_run=false", out)

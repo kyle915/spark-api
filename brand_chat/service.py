@@ -37,6 +37,7 @@ answer, tools used, tokens and estimated cost.
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import logging
@@ -659,6 +660,201 @@ def _align_runs_to_result(runs: list[dict], ordered_runs: list | None) -> list[d
     return aligned
 
 
+_REPEAT_CACHE_MAX_QUESTION_CHARS = 240
+_CI_DAILY_CACHE_TTL_SECONDS = 90_000
+_LIVE_QUESTION_RE = re.compile(
+    r"\b(?:live|right\s+now|checked\s+in|clocked\s+in|today|this\s+hour)\b",
+    re.IGNORECASE,
+)
+_ANALYTICAL_RE = re.compile(
+    r"\b(?:"
+    r"why|drop(?:ped|s)?|declin(?:e|ed|ing|es)|compar(?:e|ing|ed|ison)|"
+    r"trend(?:s|ing)?|forecast(?:s|ing|ed)?|rebook(?:s|ed|ing)?|"
+    r"recommend(?:s|ed|ation|ations)?|root\s+cause|versus|vs\.?|"
+    r"correlat(?:e|ion|ed|ing)|outlier(?:s)?|margin(?:s)?|roi"
+    r")\b",
+    re.IGNORECASE,
+)
+_ADMIN_MULTI_SIGNAL_RE = re.compile(
+    r"\b(?:"
+    r"conflict(?:s)?|overtime|sla|breach(?:es)?|unbilled|invoice(?:s)?|"
+    r"reliability|scorecard|triage|cross[- ]brand|across\s+all|portfolio|"
+    r"ai\s+spend|spend|runway|compliance|overdue|unstaffed"
+    r")\b",
+    re.IGNORECASE,
+)
+_GREETING_RE = re.compile(
+    r"^(?:hi|hello|hey|good\s+(?:morning|afternoon|evening)|thanks?|thank\s+you)\b[!.,?\s]*$",
+    re.IGNORECASE,
+)
+_HELP_FAQ_RE = re.compile(
+    r"^(?:help|how\s+do\s+i|where\s+(?:do\s+i|is|are|can)|what\s+(?:is|does)|explain\s+how)\b",
+    re.IGNORECASE,
+)
+_SINGLE_METRIC_RE = re.compile(
+    r"^(?:how\s+many|total|count|list|sum|show\s+(?:me\s+)?(?:the\s+)?(?:total|count|list))\b",
+    re.IGNORECASE,
+)
+
+
+def classify_chat_turn(question: str, *, admin_ops: bool = False) -> tuple[str, str]:
+    """Deterministically route a chat turn to ``(model_tier, reasoning_effort)``.
+
+    Returns:
+        - ``("default", "none")`` for greetings, help FAQs, and short single-metric
+          lookups (<12 words without analytical triggers) — lowest latency/cost on
+          ``gpt-6.1-terra``.
+        - ``("reasoning", "low")`` for comparative, causal, multi-store, strategic,
+          or multi-signal ``admin_ops`` questions — routed to ``OPENAI_MODEL_REASONING``.
+    """
+    text = " ".join((question or "").split())
+    if not text:
+        return ("default", "none")
+    if _GREETING_RE.match(text):
+        return ("default", "none")
+    if _ANALYTICAL_RE.search(text):
+        return ("reasoning", "low")
+    words = text.split()
+    if admin_ops and (_ADMIN_MULTI_SIGNAL_RE.search(text) or len(words) >= 12):
+        return ("reasoning", "low")
+    if _HELP_FAQ_RE.search(text):
+        return ("default", "none")
+    if len(words) < 12 and _SINGLE_METRIC_RE.search(text):
+        return ("default", "none")
+    return ("reasoning", "low")
+
+
+def _resolve_chat_model(model_tier: str) -> str | None:
+    """Resolve ``"reasoning"`` or ``"default"`` tier to the configured OpenAI model."""
+    from django.conf import settings
+
+    default_model = (getattr(settings, "OPENAI_MODEL", "") or "").strip() or None
+    if model_tier == "reasoning":
+        reasoning_model = (getattr(settings, "OPENAI_MODEL_REASONING", "") or "").strip()
+        return reasoning_model or default_model
+    return default_model
+
+
+def _ci_daily_cache_key(tenant_id: int, now: datetime | None = None) -> str:
+    local_day = (now or timezone.now()).astimezone(OPS_TZ).date().isoformat()
+    return f"brand_chat:ci_daily:v1:{tenant_id}:{local_day}"
+
+
+def code_interpreter_allowed_for_tenant(
+    tenant_id: int, now: datetime | None = None
+) -> bool:
+    """True only when code_interpreter is enabled and tenant is under its daily cap.
+
+    Fails closed (returns False) on cache errors so container fees stay capped.
+    """
+    if not conf.code_interpreter_enabled():
+        return False
+    cap = conf.code_interpreter_daily_cap_per_tenant()
+    if cap <= 0:
+        return False
+    from django.core.cache import cache
+
+    key = _ci_daily_cache_key(tenant_id, now)
+    try:
+        used = int(cache.get(key) or 0)
+    except Exception:  # noqa: BLE001 — fail closed to protect container budget
+        logger.warning("brand chat CI cap check failed tenant=%s", tenant_id, exc_info=True)
+        return False
+    return used < cap
+
+
+def record_code_interpreter_usage(
+    tenant_id: int, sessions: int, now: datetime | None = None
+) -> int:
+    """Increment the tenant's daily code_interpreter session counter in Django cache."""
+    delta = max(0, int(sessions or 0))
+    if delta <= 0:
+        return 0
+    from django.core.cache import cache
+
+    key = _ci_daily_cache_key(tenant_id, now)
+    try:
+        try:
+            new_val = int(cache.incr(key, delta))
+        except ValueError:
+            cache.set(key, delta, timeout=_CI_DAILY_CACHE_TTL_SECONDS)
+            new_val = delta
+        return new_val
+    except Exception:  # noqa: BLE001
+        logger.warning("brand chat CI cap increment failed tenant=%s", tenant_id, exc_info=True)
+        return 0
+
+
+def _repeat_cache_watermark(tenant_id: int) -> str:
+    """Cheap tenant data watermark from approved CustomRecap rows (fail-open '')."""
+    try:
+        from django.db.models import Count, Max
+        from recaps.models import CustomRecap
+
+        agg = CustomRecap.objects.filter(
+            tenant_id=tenant_id,
+            approved=True,
+            archived_at__isnull=True,
+        ).aggregate(cnt=Count("id"), max_id=Max("id"), max_upd=Max("updated_at"))
+        cnt = int(agg.get("cnt") or 0)
+        max_id = int(agg.get("max_id") or 0)
+        max_upd = agg.get("max_upd")
+        upd_str = max_upd.isoformat() if max_upd is not None else ""
+        return f"{cnt}:{max_id}:{upd_str}"
+    except Exception:  # noqa: BLE001 — fail open with empty watermark
+        return ""
+
+
+def _repeat_cache_key(
+    tenant_id: int, role_tag: str, question: str, watermark: str
+) -> str:
+    normalized = " ".join((question or "").casefold().split())
+    raw = f"chat_ans:v1:{tenant_id}:{role_tag}:{normalized}:{watermark}"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return f"brand_chat:ans:v1:{digest}"
+
+
+def _is_repeat_cache_eligible(
+    *,
+    admin_ops: bool,
+    tenant_id: int | None,
+    history: list[dict],
+    question: str,
+    has_scope_filter: bool,
+) -> bool:
+    if admin_ops or not tenant_id or history or has_scope_filter:
+        return False
+    q = " ".join((question or "").split())
+    if not q or len(q) > _REPEAT_CACHE_MAX_QUESTION_CHARS:
+        return False
+    if _LIVE_QUESTION_RE.search(q):
+        return False
+    return True
+
+
+def _get_cached_repeat_answer(cache_key: str) -> dict | None:
+    from django.core.cache import cache
+
+    try:
+        val = cache.get(cache_key)
+    except Exception:  # noqa: BLE001
+        return None
+    if isinstance(val, dict) and isinstance(val.get("answer"), str) and val["answer"].strip():
+        return val
+    return None
+
+
+def _set_cached_repeat_answer(cache_key: str, payload: dict, ttl_seconds: int) -> None:
+    if ttl_seconds <= 0:
+        return
+    from django.core.cache import cache
+
+    try:
+        cache.set(cache_key, payload, timeout=ttl_seconds)
+    except Exception:  # noqa: BLE001
+        logger.debug("brand chat repeat cache write skipped", exc_info=True)
+
+
 def ask(
     user,
     tenant,
@@ -756,6 +952,39 @@ def ask(
             )
         return text, ok
 
+    role_tag = "ops" if admin_ops else ("adm" if caller_is_admin else "usr")
+    has_scope_filter = bool(
+        norm_states or norm_chains or dist_ids or reporting_period or start_date or end_date
+    )
+    repeat_ttl = conf.repeat_cache_ttl_seconds()
+    repeat_key: str | None = None
+    if repeat_ttl > 0 and _is_repeat_cache_eligible(
+        admin_ops=admin_ops,
+        tenant_id=tenant.id,
+        history=history,
+        question=question,
+        has_scope_filter=has_scope_filter,
+    ):
+        repeat_key = _repeat_cache_key(
+            tenant.id, role_tag, question, _repeat_cache_watermark(tenant.id)
+        )
+        cached_hit = _get_cached_repeat_answer(repeat_key)
+        if cached_hit is not None:
+            turn.answer = cached_hit["answer"][:MAX_ANSWER_CHARS]
+            turn.status = BrandChatTurn.STATUS_ANSWERED
+            turn.sources = list(cached_hit.get("sources") or [])
+            turn.links = list(cached_hit.get("links") or [])
+            turn.tools_used = list(cached_hit.get("tools_used") or [])
+            turn.tool_calls = 0
+            turn.model = "cache"
+            turn.prompt_tokens = 0
+            turn.completion_tokens = 0
+            turn.cost_micro_usd = 0
+            turn.duration_ms = int((time.monotonic() - started) * 1000)
+            turn.save()
+            turn.cached = True  # type: ignore[attr-defined]
+            return turn
+
     workspace_ctx = workspace_calendar_context(
         tenant.name, today, is_admin=caller_is_admin, ops_mode=admin_ops
     )
@@ -776,28 +1005,39 @@ def ask(
         *history,
         {
             "role": "user",
-            "content": f"{workspace_ctx}\n\n{user_msg_content}",
+            "content": f"{user_msg_content}\n\n[Context]\n{workspace_ctx}",
         },
     ]
     tool_defs = chat_tools.openai_tools(is_admin=admin_ops)
-    role_tag = "ops" if admin_ops else ("adm" if caller_is_admin else "usr")
     chat_cache_key = f"spark:chat:v2:{role_tag}"
+    model_tier, routed_effort = classify_chat_turn(question, admin_ops=admin_ops)
+    selected_model = _resolve_chat_model(model_tier)
+    use_reasoning = model_tier == "reasoning"
+    chat_kwargs: dict = {
+        "max_tool_calls": conf.max_tool_calls(),
+        "max_rounds": conf.max_rounds(),
+        "timeout": conf.request_timeout_seconds(),
+        "deadline_seconds": conf.turn_deadline_seconds(),
+        "response_schema": ANSWER_SCHEMA,
+        "reasoning": use_reasoning,
+        "tool_reasoning_effort": routed_effort,
+        "prompt_cache_key": chat_cache_key,
+    }
+    if routed_effort == "none" and _fn_accepts_kwarg(chat_with_tools, "reasoning_effort"):
+        chat_kwargs["reasoning_effort"] = "none"
+    if selected_model and _fn_accepts_kwarg(chat_with_tools, "model"):
+        chat_kwargs["model"] = selected_model
+
     prompt_tokens = completion_tokens = cached_tokens = reasoning_tokens = 0
     model = ""
     answer, used = "", []
+    bad: list[str] = []
     try:
         result = chat_with_tools(
             messages,
             tool_defs,
             run_tool,
-            max_tool_calls=conf.max_tool_calls(),
-            max_rounds=conf.max_rounds(),
-            timeout=conf.request_timeout_seconds(),
-            deadline_seconds=conf.turn_deadline_seconds(),
-            response_schema=ANSWER_SCHEMA,
-            reasoning=True,
-            tool_reasoning_effort="low",
-            prompt_cache_key=chat_cache_key,
+            **chat_kwargs,
         )
         with runs_lock:
             runs = _align_runs_to_result(runs, getattr(result, "runs", None))
@@ -820,18 +1060,23 @@ def ask(
                 {"role": "user", "content": _RETRY.format(bad=", ".join(bad[:10]))},
             ]
             try:
+                retry_kwargs: dict = {
+                    "max_tool_calls": 0,
+                    "max_rounds": 1,
+                    "timeout": conf.request_timeout_seconds(),
+                    "deadline_seconds": conf.turn_deadline_seconds(),
+                    "response_schema": ANSWER_SCHEMA,
+                    "allow_tools": False,
+                    "reasoning": True,
+                    "prompt_cache_key": chat_cache_key,
+                }
+                if use_reasoning and selected_model and _fn_accepts_kwarg(chat_with_tools, "model"):
+                    retry_kwargs["model"] = selected_model
                 again = chat_with_tools(
                     follow,
                     tool_defs,
                     run_tool,
-                    max_tool_calls=0,
-                    max_rounds=1,
-                    timeout=conf.request_timeout_seconds(),
-                    deadline_seconds=conf.turn_deadline_seconds(),
-                    response_schema=ANSWER_SCHEMA,
-                    allow_tools=False,
-                    reasoning=True,
-                    prompt_cache_key=chat_cache_key,
+                    **retry_kwargs,
                 )
                 prompt_tokens += again.prompt_tokens
                 completion_tokens += again.completion_tokens
@@ -871,6 +1116,24 @@ def ask(
     )
     turn.duration_ms = int((time.monotonic() - started) * 1000)
     turn.save()
+    turn.cached = False  # type: ignore[attr-defined]
+    if (
+        repeat_key
+        and repeat_ttl > 0
+        and status == BrandChatTurn.STATUS_ANSWERED
+        and not bad
+        and turn.answer
+    ):
+        _set_cached_repeat_answer(
+            repeat_key,
+            {
+                "answer": turn.answer,
+                "sources": list(turn.sources or []),
+                "links": list(turn.links or []),
+                "tools_used": list(turn.tools_used or []),
+            },
+            repeat_ttl,
+        )
     logger.info(
         "brand chat turn tenant=%s user=%s status=%s model=%s tools=%s tokens=%s/%s cached=%s reasoning=%s cost_micro=%s",
         tenant.id,
@@ -936,9 +1199,12 @@ def _fn_accepts_kwarg(fn: object, name: str) -> bool:
     target = getattr(fn, "side_effect", None)
     probe = target if callable(target) else fn
     try:
-        return name in inspect.signature(probe).parameters  # type: ignore[arg-type]
+        params = inspect.signature(probe).parameters  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return False
+    return name in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
 
 
 def ask_stream(
@@ -1089,6 +1355,52 @@ def ask_stream(
     if _is_cancelled():
         return
 
+    role_tag = "ops" if admin_ops else ("adm" if caller_is_admin else "usr")
+    has_scope_filter = bool(
+        norm_states or norm_chains or dist_ids or reporting_period or start_date or end_date
+    )
+    repeat_ttl = conf.repeat_cache_ttl_seconds()
+    repeat_key: str | None = None
+    if repeat_ttl > 0 and _is_repeat_cache_eligible(
+        admin_ops=admin_ops,
+        tenant_id=tenant.id,
+        history=history,
+        question=question,
+        has_scope_filter=has_scope_filter,
+    ):
+        repeat_key = _repeat_cache_key(
+            tenant.id, role_tag, question, _repeat_cache_watermark(tenant.id)
+        )
+        cached_hit = _get_cached_repeat_answer(repeat_key)
+        if cached_hit is not None:
+            turn.answer = cached_hit["answer"][:MAX_ANSWER_CHARS]
+            turn.status = BrandChatTurn.STATUS_ANSWERED
+            turn.sources = list(cached_hit.get("sources") or [])
+            turn.links = list(cached_hit.get("links") or [])
+            turn.tools_used = list(cached_hit.get("tools_used") or [])
+            turn.tool_calls = 0
+            turn.model = "cache"
+            turn.prompt_tokens = 0
+            turn.completion_tokens = 0
+            turn.cost_micro_usd = 0
+            turn.duration_ms = int((time.monotonic() - started) * 1000)
+            turn.save()
+            turn.cached = True  # type: ignore[attr-defined]
+            yield ("delta", {"text": turn.answer})
+            yield (
+                "done",
+                {
+                    "ok": True,
+                    "reason": None,
+                    "cached": True,
+                    "conversationId": str(turn.conversation),
+                    "questionsPerHour": conf.questions_per_hour_per_user(),
+                    "questionsLeftThisHour": _questions_left(user.pk, tenant.id),
+                    "turn": serialize_turn_dict(turn),
+                },
+            )
+            return
+
     base_system = system_prompt(
         tenant.name,
         today,
@@ -1115,15 +1427,19 @@ def ask_stream(
     )
     stream_input_items = [
         *history,
-        {"role": "user", "content": f"{workspace_ctx}\n\n{user_msg_content}"},
+        {"role": "user", "content": f"{user_msg_content}\n\n[Context]\n{workspace_ctx}"},
     ]
     tool_defs = chat_tools.openai_tools(is_admin=admin_ops)
-    role_tag = "ops" if admin_ops else ("adm" if caller_is_admin else "usr")
     chat_cache_key = f"spark:chat:v2:{role_tag}"
     stream_cache_key = chat_cache_key
+    model_tier, routed_effort = classify_chat_turn(question, admin_ops=admin_ops)
+    selected_model = _resolve_chat_model(model_tier)
+    use_reasoning = model_tier == "reasoning"
+    within_ci_cap = code_interpreter_allowed_for_tenant(tenant.id)
     prompt_tokens = completion_tokens = cached_tokens = reasoning_tokens = 0
     model = ""
     answer, used = "", []
+    bad: list[str] = []
     emitted_delta = False
     raw_stream_buf = ""
     emitted_scrubbed_len = 0
@@ -1135,11 +1451,17 @@ def ask_stream(
         "max_rounds": conf.max_rounds(),
         "timeout": conf.request_timeout_seconds(),
         "deadline_seconds": conf.turn_deadline_seconds(),
-        "reasoning": True,
-        "tool_reasoning_effort": "low",
+        "reasoning": use_reasoning,
+        "tool_reasoning_effort": routed_effort,
         "prompt_cache_key": stream_cache_key,
-        "enable_code_interpreter": conf.code_interpreter_enabled(),
+        "enable_code_interpreter": conf.code_interpreter_enabled() and within_ci_cap,
     }
+    if routed_effort == "none" and _fn_accepts_kwarg(
+        iter_responses_chat_with_tools, "reasoning_effort"
+    ):
+        iter_kwargs["reasoning_effort"] = "none"
+    if selected_model and _fn_accepts_kwarg(iter_responses_chat_with_tools, "model"):
+        iter_kwargs["model"] = selected_model
     if cancel_event is not None and _fn_accepts_kwarg(
         iter_responses_chat_with_tools, "cancel_event"
     ):
@@ -1213,18 +1535,25 @@ def ask_stream(
                 {"role": "system", "content": base_system},
                 *stream_input_items,
             ]
+            fallback_kwargs: dict = {
+                "max_tool_calls": conf.max_tool_calls(),
+                "max_rounds": conf.max_rounds(),
+                "timeout": conf.request_timeout_seconds(),
+                "deadline_seconds": conf.turn_deadline_seconds(),
+                "response_schema": ANSWER_SCHEMA,
+                "reasoning": use_reasoning,
+                "tool_reasoning_effort": routed_effort,
+                "prompt_cache_key": chat_cache_key,
+            }
+            if routed_effort == "none" and _fn_accepts_kwarg(chat_with_tools, "reasoning_effort"):
+                fallback_kwargs["reasoning_effort"] = "none"
+            if selected_model and _fn_accepts_kwarg(chat_with_tools, "model"):
+                fallback_kwargs["model"] = selected_model
             fallback_res = chat_with_tools(
                 fallback_messages,
                 tool_defs,
                 run_tool,
-                max_tool_calls=conf.max_tool_calls(),
-                max_rounds=conf.max_rounds(),
-                timeout=conf.request_timeout_seconds(),
-                deadline_seconds=conf.turn_deadline_seconds(),
-                response_schema=ANSWER_SCHEMA,
-                reasoning=True,
-                tool_reasoning_effort="low",
-                prompt_cache_key=chat_cache_key,
+                **fallback_kwargs,
             )
             stream_result = fallback_res
             with runs_lock:
@@ -1343,12 +1672,35 @@ def ask_stream(
     turn.model = model[:80]
     turn.prompt_tokens = prompt_tokens
     turn.completion_tokens = completion_tokens
-    ci_sessions = getattr(stream_result, "code_interpreter_sessions", 0) if stream_result is not None else 0
+    ci_sessions = int(
+        (getattr(stream_result, "code_interpreter_sessions", 0) if stream_result is not None else 0)
+        or 0
+    )
+    if ci_sessions > 0:
+        record_code_interpreter_usage(tenant.id, ci_sessions)
     turn.cost_micro_usd = cost_micro_usd(
         prompt_tokens, completion_tokens, cached_tokens=cached_tokens, model=model
-    ) + (30_000 * int(ci_sessions or 0))
+    ) + (30_000 * ci_sessions)
     turn.duration_ms = int((time.monotonic() - started) * 1000)
     turn.save()
+    turn.cached = False  # type: ignore[attr-defined]
+    if (
+        repeat_key
+        and repeat_ttl > 0
+        and status == BrandChatTurn.STATUS_ANSWERED
+        and not bad
+        and turn.answer
+    ):
+        _set_cached_repeat_answer(
+            repeat_key,
+            {
+                "answer": turn.answer,
+                "sources": list(turn.sources or []),
+                "links": list(turn.links or []),
+                "tools_used": list(turn.tools_used or []),
+            },
+            repeat_ttl,
+        )
     logger.info(
         "brand chat stream turn tenant=%s user=%s status=%s model=%s tools=%s tokens=%s/%s cached=%s reasoning=%s cost_micro=%s",
         tenant.id,
@@ -1367,6 +1719,7 @@ def ask_stream(
         {
             "ok": True,
             "reason": None,
+            "cached": False,
             "conversationId": str(turn.conversation),
             "questionsPerHour": conf.questions_per_hour_per_user(),
             "questionsLeftThisHour": _questions_left(user.pk, tenant.id),

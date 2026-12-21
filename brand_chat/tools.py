@@ -918,6 +918,80 @@ ADMIN_OPS_TOOLS: dict[str, ChatTool] = {
             "/recaps/list",
             "Recaps Triage",
         ),
+        ChatTool(
+            "ops_ba_reliability_lookup",
+            "BA reliability scorecard",
+            "Ignite Admin Ops only: unified BA reliability scorecard over a rolling "
+            "window (show-up %, on-time clock-in %, recap-on-time %, drops/claims, "
+            "open flags, average rating). Optionally filter by brand name or active brand.",
+            {
+                "type": "object",
+                "properties": {
+                    "days": {
+                        "type": "integer",
+                        "description": "Rolling lookback window in days (1-365, default 90).",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of ambassadors to return (1-100, default 20).",
+                    },
+                    "brand": {
+                        "type": "string",
+                        "description": "Optional active brand name filter (case-insensitive substring match).",
+                    },
+                    "current_brand_only": {
+                        "type": "boolean",
+                        "description": "Set true to limit to the active brand; false (default) scans all brands.",
+                    },
+                },
+            },
+            ops_tools.ops_ba_reliability_lookup,
+            "/people/ambassadors",
+            "BA Reliability",
+        ),
+        ChatTool(
+            "ops_unbilled_revenue_summary",
+            "Unbilled revenue summary",
+            "Ignite Admin Ops only: summarize completed unbilled events and estimated "
+            "billable revenue ready to invoice across brands (or the active brand).",
+            {
+                "type": "object",
+                "properties": {
+                    "start_date": {
+                        "type": "string",
+                        "description": "Optional ISO start date YYYY-MM-DD (default: 90 days ago).",
+                    },
+                    "end_date": {
+                        "type": "string",
+                        "description": "Optional ISO end date YYYY-MM-DD (default: today).",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of brands to include (1-50, default 20).",
+                    },
+                    "current_brand_only": {
+                        "type": "boolean",
+                        "description": "Set true to limit to the active brand; false (default) scans all brands.",
+                    },
+                },
+            },
+            ops_tools.ops_unbilled_revenue_summary,
+            "/billing",
+            "Billing & Invoices",
+        ),
+        ChatTool(
+            "ops_ai_spend_status",
+            "AI spend & cache status",
+            "Ignite Admin Ops only: read-only OpenAI spend, daily cap state, prompt "
+            "cache-hit %, and top callers (features, models, tenants) for the last 24h and 7d.",
+            {
+                "type": "object",
+                "properties": {},
+            },
+            ops_tools.ops_ai_spend_status,
+            "/system-health",
+            "System Health",
+        ),
     ]
 }
 

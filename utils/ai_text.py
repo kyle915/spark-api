@@ -414,14 +414,22 @@ def _reasoning_model() -> str:
     ).strip() or _configured_model()
 
 
-def _model_candidates(*, small: bool = False, reasoning: bool = False) -> list[str]:
+def _model_candidates(
+    *,
+    small: bool = False,
+    reasoning: bool = False,
+    model: str | None = None,
+) -> list[str]:
     """Ordered, deduplicated model chain for fallback resolution."""
+    override = (model or "").strip()
     if reasoning:
         raw = [_reasoning_model(), "gpt-6.2-sol", _configured_model(), _FALLBACK_MODEL]
     elif small:
         raw = [_small_model(), _FALLBACK_MODEL]
     else:
         raw = [_configured_model(), _FALLBACK_MODEL]
+    if override:
+        raw = [override, *raw]
     seen: set[str] = set()
     out: list[str] = []
     for m in raw:
@@ -1629,6 +1637,7 @@ def chat_with_tools(
     reasoning: bool = False,
     reasoning_effort: str | None = None,
     tool_reasoning_effort: str | None = None,
+    model: str | None = None,
     service_tier: str | None = None,
     prompt_cache_key: str | None = None,
     bypass_cap: bool = False,
@@ -1718,11 +1727,12 @@ def chat_with_tools(
                 "type": "json_schema",
                 "json_schema": {"name": "chat_answer", "strict": True, "schema": response_schema},
             }
-        effort = (
+        raw_effort = (
             tool_reasoning_effort
             if (is_initial_tool_round and allow_tools and tool_reasoning_effort)
             else reasoning_effort
         )
+        effort = _resolve_model_effort(model, explicit_effort=raw_effort, small=False)
         if effort and _supports_reasoning_effort(model):
             payload["reasoning_effort"] = effort
         sys_seed = str((convo[0].get("content") if convo else "") or "")
@@ -1776,7 +1786,7 @@ def chat_with_tools(
 
     # First request walks the candidate chain (reasoning -> configured -> fallback),
     # stopping immediately if a transient error exhausted retries (allow_fallback=False).
-    candidates = _model_candidates(reasoning=reasoning)
+    candidates = _model_candidates(reasoning=reasoning, model=model)
     model = candidates[0]
     message = None
     for idx, candidate in enumerate(candidates):
@@ -2211,6 +2221,7 @@ def iter_responses_chat_with_tools(
     reasoning: bool = True,
     reasoning_effort: str | None = None,
     tool_reasoning_effort: str | None = "low",
+    model: str | None = None,
     prompt_cache_key: str | None = None,
     enable_code_interpreter: bool = False,
     cancel_event: threading.Event | None = None,
@@ -2341,10 +2352,13 @@ def iter_responses_chat_with_tools(
             or (not allow_tools and effective_prev_id is None)
         ):
             payload["store"] = False
-        effort = (
+        raw_effort = (
             tool_reasoning_effort
             if (is_initial_tool_round and allow_tools and tool_reasoning_effort)
             else reasoning_effort
+        )
+        effort = _resolve_model_effort(
+            model_name, explicit_effort=raw_effort, small=False
         )
         if effort and _supports_reasoning_effort(model_name):
             payload["reasoning"] = {"effort": effort}
@@ -2516,7 +2530,7 @@ def iter_responses_chat_with_tools(
         yield ("result", result)
         return
 
-    candidates = _model_candidates(reasoning=reasoning)
+    candidates = _model_candidates(reasoning=reasoning, model=model)
     model = candidates[0]
     resp_id: str | None = None
     output_text = ""
@@ -2719,6 +2733,7 @@ def stream_responses_chat_with_tools(
     reasoning: bool = True,
     reasoning_effort: str | None = None,
     tool_reasoning_effort: str | None = "low",
+    model: str | None = None,
     prompt_cache_key: str | None = None,
     on_tool_start: Callable[[str, dict], None] | None = None,
     on_text_delta: Callable[[str], None] | None = None,
@@ -2742,6 +2757,7 @@ def stream_responses_chat_with_tools(
         reasoning=reasoning,
         reasoning_effort=reasoning_effort,
         tool_reasoning_effort=tool_reasoning_effort,
+        model=model,
         prompt_cache_key=prompt_cache_key,
         cancel_event=cancel_event,
         store=store,

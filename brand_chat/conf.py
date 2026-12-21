@@ -3,12 +3,39 @@ the feature works without any new env vars."""
 
 from __future__ import annotations
 
+import os
+
 from django.conf import settings
 
 
 def _get(name: str, default):
     value = getattr(settings, name, None)
     return default if value in (None, "") else value
+
+
+def _get_env_fallback(name: str, default):
+    value = getattr(settings, name, None)
+    if value not in (None, ""):
+        return value
+    env_val = os.environ.get(name)
+    if env_val not in (None, ""):
+        return env_val
+    return default
+
+
+def _parse_bool(value, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if not text:
+        return default
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    return default
 
 
 def enabled() -> bool:
@@ -18,7 +45,25 @@ def enabled() -> bool:
 
 def code_interpreter_enabled() -> bool:
     """Allow Responses API code_interpreter container for Python math/tables."""
-    return bool(_get("BRAND_CHAT_CODE_INTERPRETER_ENABLED", False))
+    return _parse_bool(_get_env_fallback("BRAND_CHAT_CODE_INTERPRETER_ENABLED", False), False)
+
+
+def code_interpreter_daily_cap_per_tenant() -> int:
+    """Max code_interpreter sessions per tenant per Pacific ops day."""
+    raw = _get_env_fallback("BRAND_CHAT_CODE_INTERPRETER_DAILY_CAP", 25)
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return 25
+
+
+def repeat_cache_ttl_seconds() -> int:
+    """Short TTL (seconds) for $0 repeat-answer caching of deterministic questions."""
+    raw = _get_env_fallback("BRAND_CHAT_REPEAT_CACHE_TTL_SECONDS", 180)
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return 180
 
 
 def questions_per_hour_per_user() -> int:

@@ -13,21 +13,370 @@ Strictly gated to Ignite platform admins (:func:`user_grants_ignite_admin`).
 from __future__ import annotations
 
 import concurrent.futures
+import datetime as dt
+import logging
+import re
 import time
 from typing import Any
 
 from asgiref.sync import sync_to_async
 from django.conf import settings
+from django.core.cache import cache
+from django.db.models import Count, Q, Sum
+from django.db.models.functions import Coalesce
 from django.http import HttpRequest, JsonResponse
+from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
 from tenants.brand_kit_studio import _authenticated_user
 from utils import ai_text, anthropic_text
-from utils.ai_telemetry import get_ai_telemetry_snapshot, record_ai_usage
+from utils.ai_telemetry import (
+    _hour_key,
+    get_ai_telemetry_snapshot,
+    record_ai_usage,
+)
 from utils.graphql.permissions import user_grants_ignite_admin
 
+logger = logging.getLogger(__name__)
+
 _PING_TIMEOUT_SECONDS = 15.0
+_MAX_QUALITY_DAYS = 90
+_MAX_CACHE_SCAN_HOURS = 31 * 24
+_CACHE_CHUNK_HOURS = 168
+_MAX_FEEDBACK_SCAN_ROWS = 200
+_MAX_THUMBS_DOWN_CLUSTERS = 8
+_MAX_CLUSTER_TOPIC_CHARS = 120
+# Feature keys emitted exclusively by Ask Spark (brand_chat.service -> ai_text / anthropic_text).
+_ASK_SPARK_FEATURE_KEYS = (
+    "chat_tools",
+    "responses_stream",
+    "anthropic_stream",
+    "brand_chat",
+    "ask_spark",
+)
+
+
+def _empty_role_bucket() -> dict[str, int]:
+    return {
+        "turnsTotal": 0,
+        "promptTokens": 0,
+        "completionTokens": 0,
+        "unsupportedTurns": 0,
+        "thumbsDown": 0,
+    }
+
+
+def _empty_chat_quality_rollup(days: int) -> dict[str, Any]:
+    return {
+        "windowDays": days,
+        "turnsTotal": 0,
+        "promptTokens": 0,
+        "cachedTokens": 0,
+        "completionTokens": 0,
+        "reasoningTokens": 0,
+        "cacheHitPct": 0.0,
+        "avgReasoningTokens": 0.0,
+        "thumbsUp": 0,
+        "thumbsDown": 0,
+        "unsupportedTurns": 0,
+        "topThumbsDownClusters": [],
+        "byRole": {
+            "admin": _empty_role_bucket(),
+            "client": _empty_role_bucket(),
+        },
+    }
+
+
+def _normalize_utc_now(now: dt.datetime | None) -> dt.datetime:
+    if now is None:
+        return timezone.now().astimezone(dt.timezone.utc)
+    if timezone.is_naive(now):
+        return timezone.make_aware(now, dt.timezone.utc)
+    return now.astimezone(dt.timezone.utc)
+
+
+def _sanitize_cluster_text(raw: str) -> str:
+    """Collapse whitespace, redact emails/phones via spark_mcp.privacy regexes, then cap."""
+    from spark_mcp.privacy import REDACTED_EMAIL, REDACTED_PHONE, _EMAIL_RE, _PHONE_RE
+
+    collapsed = " ".join((raw or "").split())
+    if not collapsed:
+        return ""
+    scrubbed = _EMAIL_RE.sub(REDACTED_EMAIL, collapsed)
+    scrubbed = _PHONE_RE.sub(REDACTED_PHONE, scrubbed)
+    return " ".join(scrubbed.split())[:_MAX_CLUSTER_TOPIC_CHARS].strip()
+
+
+def _cluster_topic_key(sanitized: str) -> str:
+    from brand_chat.help_knowledge import tokenize
+
+    tokens = tokenize(sanitized)
+    if tokens:
+        return " ".join(tokens[:16])[:_MAX_CLUSTER_TOPIC_CHARS]
+    stripped = re.sub(r"[^a-z0-9\[\]\s]+", " ", sanitized.lower())
+    return " ".join(stripped.split())[:_MAX_CLUSTER_TOPIC_CHARS]
+
+
+def _row_is_ignite_admin(row: dict[str, Any]) -> bool:
+    from utils.graphql.permissions import (
+        UntrustedIgniteEmail,
+        _is_admin_access,
+        ignite_domain_account_trusted,
+        is_ignite_domain_email,
+    )
+
+    role_slug = (row.get("user__role__slug") or "").lower() or None
+    is_staff = bool(row.get("user__is_staff"))
+    is_superuser = bool(row.get("user__is_superuser"))
+    is_active = bool(row.get("user__is_active"))
+    email = (row.get("user__email") or "").lower()
+    verified = bool(row.get("user__status__verified"))
+    if is_ignite_domain_email(email) and not ignite_domain_account_trusted(
+        role_slug=role_slug,
+        is_active=is_active,
+        verified=verified,
+    ):
+        email = UntrustedIgniteEmail(email)
+    return _is_admin_access(role_slug, is_staff, is_superuser, email)
+
+
+def _read_ask_spark_cache_tokens(*, days: int, now: dt.datetime) -> tuple[int, int]:
+    """Read Ask Spark-only cached (and optional per-feature reasoning) tokens from cache buckets.
+
+    Fail-open: returns ``(0, 0)`` if cache is empty or unavailable. Never pulls
+    platform-wide ``bucket["reasoning_tokens"]`` because non-chat features also use
+    reasoning models.
+    """
+    hours = min(days * 24, _MAX_CACHE_SCAN_HOURS)
+    keys = [_hour_key(now - dt.timedelta(hours=offset)) for offset in range(hours)]
+    raw_map: dict[str, Any] = {}
+    try:
+        for start_idx in range(0, len(keys), _CACHE_CHUNK_HOURS):
+            chunk = cache.get_many(keys[start_idx : start_idx + _CACHE_CHUNK_HOURS]) or {}
+            raw_map.update(chunk)
+    except Exception:  # noqa: BLE001 - cache faults must not break telemetry
+        return 0, 0
+
+    cached_tokens = 0
+    reasoning_tokens = 0
+    for key in keys:
+        bucket = raw_map.get(key)
+        if not isinstance(bucket, dict):
+            continue
+        by_feature = bucket.get("by_feature")
+        if not isinstance(by_feature, dict):
+            continue
+        for feat in _ASK_SPARK_FEATURE_KEYS:
+            row = by_feature.get(feat)
+            if not isinstance(row, dict):
+                continue
+            cached_tokens += max(0, int(row.get("cached_tokens") or 0))
+            reasoning_tokens += max(0, int(row.get("reasoning_tokens") or 0))
+    return cached_tokens, reasoning_tokens
+
+
+def _ask_spark_turn_role_qs(cutoff: dt.datetime, ref_now: dt.datetime):
+    from brand_chat.models import BrandChatTurn
+
+    return (
+        BrandChatTurn.objects.filter(created_at__gte=cutoff, created_at__lte=ref_now)
+        .values(
+            "user__is_staff",
+            "user__is_superuser",
+            "user__is_active",
+            "user__role__slug",
+            "user__email",
+            "user__status__verified",
+        )
+        .annotate(
+            turns_total=Count("id"),
+            prompt_tokens=Coalesce(Sum("prompt_tokens"), 0),
+            completion_tokens=Coalesce(Sum("completion_tokens"), 0),
+            unsupported_turns=Count(
+                "id", filter=Q(status=BrandChatTurn.STATUS_NOT_GROUNDED)
+            ),
+        )
+    )
+
+
+def _ask_spark_feedback_gap_qs(cutoff: dt.datetime, ref_now: dt.datetime):
+    from brand_chat.models import SparkHelpGap
+
+    return SparkHelpGap.objects.filter(
+        last_asked_at__gte=cutoff,
+        last_asked_at__lte=ref_now,
+    ).filter(
+        Q(reason=SparkHelpGap.REASON_NOT_HELPFUL)
+        | Q(source_surface=SparkHelpGap.SURFACE_FEEDBACK)
+    )
+
+
+def _format_last_seen(value: dt.datetime | None) -> str:
+    if value is None:
+        return ""
+    if timezone.is_naive(value):
+        value = timezone.make_aware(value, dt.timezone.utc)
+    return value.astimezone(dt.timezone.utc).isoformat()
+
+
+def build_ask_spark_quality_rollup(
+    days: int = 7, *, now: dt.datetime | None = None
+) -> dict[str, Any]:
+    """Build a bounded, Ignite-admin-only Ask Spark quality & token rollup.
+
+    Zero-migration data sources:
+    * ``BrandChatTurn`` — ``turnsTotal``, ``promptTokens``, ``completionTokens``,
+      ``unsupportedTurns`` (``status="not_grounded"``), and ``byRole`` breakdown.
+    * ``utils.ai_telemetry`` hourly cache buckets (``by_feature`` scoped strictly to
+      Ask Spark feature keys) — ``cachedTokens`` and per-feature ``reasoningTokens``
+      when present (``0`` today because ``by_feature`` does not record reasoning
+      tokens separately from non-chat reasoning calls).
+    * ``SparkHelpGap`` feedback rows (``reason="not_helpful"`` or
+      ``source_surface="feedback"``) — ``thumbsDown`` and PII-redacted
+      ``topThumbsDownClusters``. ``thumbsUp`` is honestly ``0`` because no
+      thumbs-up persistence exists on ``BrandChatTurn``.
+    """
+    bounded_days = max(1, min(_MAX_QUALITY_DAYS, int(days or 7)))
+    ref_now = _normalize_utc_now(now)
+    cutoff = ref_now - dt.timedelta(days=bounded_days)
+
+    result = _empty_chat_quality_rollup(bounded_days)
+    by_role: dict[str, dict[str, int]] = result["byRole"]
+
+    turns_total = 0
+    prompt_tokens = 0
+    completion_tokens = 0
+    unsupported_turns = 0
+
+    try:
+        from brand_chat.models import BrandChatTurn
+
+        agg = BrandChatTurn.objects.filter(
+            created_at__gte=cutoff, created_at__lte=ref_now
+        ).aggregate(
+            turns_total=Count("id"),
+            prompt_tokens=Coalesce(Sum("prompt_tokens"), 0),
+            completion_tokens=Coalesce(Sum("completion_tokens"), 0),
+            unsupported_turns=Count(
+                "id", filter=Q(status=BrandChatTurn.STATUS_NOT_GROUNDED)
+            ),
+        )
+        turns_total = max(0, int(agg.get("turns_total") or 0))
+        prompt_tokens = max(0, int(agg.get("prompt_tokens") or 0))
+        completion_tokens = max(0, int(agg.get("completion_tokens") or 0))
+        unsupported_turns = max(0, int(agg.get("unsupported_turns") or 0))
+
+        if turns_total > 0:
+            for row in _ask_spark_turn_role_qs(cutoff, ref_now):
+                role_key = "admin" if _row_is_ignite_admin(row) else "client"
+                bucket = by_role[role_key]
+                bucket["turnsTotal"] += max(0, int(row.get("turns_total") or 0))
+                bucket["promptTokens"] += max(0, int(row.get("prompt_tokens") or 0))
+                bucket["completionTokens"] += max(
+                    0, int(row.get("completion_tokens") or 0)
+                )
+                bucket["unsupportedTurns"] += max(
+                    0, int(row.get("unsupported_turns") or 0)
+                )
+    except Exception:  # noqa: BLE001 - fail gracefully so admin telemetry never 500s
+        logger.warning("build_ask_spark_quality_rollup turn query failed", exc_info=True)
+
+    raw_cached, raw_reasoning = _read_ask_spark_cache_tokens(
+        days=bounded_days, now=ref_now
+    )
+    cached_tokens = min(raw_cached, prompt_tokens) if prompt_tokens > 0 else 0
+    reasoning_tokens = raw_reasoning if turns_total > 0 else 0
+    cache_hit_pct = (
+        round(100.0 * cached_tokens / prompt_tokens, 1) if prompt_tokens > 0 else 0.0
+    )
+    avg_reasoning_tokens = (
+        round(reasoning_tokens / turns_total, 1) if turns_total > 0 else 0.0
+    )
+
+    thumbs_down = 0
+    clusters: dict[str, dict[str, Any]] = {}
+    try:
+        gap_qs = _ask_spark_feedback_gap_qs(cutoff, ref_now)
+        for role_row in gap_qs.values("caller_role").annotate(
+            total=Coalesce(Sum("asked_count"), 0)
+        ):
+            cnt = max(0, int(role_row.get("total") or 0))
+            thumbs_down += cnt
+            role_key = "admin" if role_row.get("caller_role") == "admin" else "client"
+            by_role[role_key]["thumbsDown"] += cnt
+
+        top_rows = (
+            gap_qs.order_by("-asked_count", "-last_asked_at", "-id").values(
+                "question", "asked_count", "last_asked_at"
+            )[:_MAX_FEEDBACK_SCAN_ROWS]
+        )
+        for gap_row in top_rows:
+            sanitized = _sanitize_cluster_text(str(gap_row.get("question") or ""))
+            if not sanitized:
+                continue
+            key = _cluster_topic_key(sanitized)
+            if not key:
+                continue
+            cnt = max(0, int(gap_row.get("asked_count") or 0))
+            last_seen = gap_row.get("last_asked_at")
+            last_seen_ts = (
+                last_seen.timestamp() if isinstance(last_seen, dt.datetime) else 0.0
+            )
+            existing = clusters.get(key)
+            if existing is None:
+                clusters[key] = {
+                    "topic": sanitized,
+                    "count": cnt,
+                    "lastSeen": _format_last_seen(last_seen),
+                    "_ts": last_seen_ts,
+                    "_best_row_cnt": cnt,
+                }
+            else:
+                existing["count"] += cnt
+                if cnt > existing["_best_row_cnt"] or (
+                    cnt == existing["_best_row_cnt"] and last_seen_ts > existing["_ts"]
+                ):
+                    existing["topic"] = sanitized
+                    existing["_best_row_cnt"] = cnt
+                if last_seen_ts > existing["_ts"]:
+                    existing["_ts"] = last_seen_ts
+                    existing["lastSeen"] = _format_last_seen(last_seen)
+    except Exception:  # noqa: BLE001 - fail gracefully if feedback query fails
+        logger.warning(
+            "build_ask_spark_quality_rollup feedback query failed", exc_info=True
+        )
+        thumbs_down = 0
+        clusters = {}
+        by_role["admin"]["thumbsDown"] = 0
+        by_role["client"]["thumbsDown"] = 0
+
+    ranked_clusters = sorted(
+        clusters.values(),
+        key=lambda item: (-item["count"], -item["_ts"], item["topic"]),
+    )[:_MAX_THUMBS_DOWN_CLUSTERS]
+    top_clusters = [
+        {"topic": item["topic"], "count": item["count"], "lastSeen": item["lastSeen"]}
+        for item in ranked_clusters
+    ]
+
+    result.update(
+        {
+            "turnsTotal": turns_total,
+            "promptTokens": prompt_tokens,
+            "cachedTokens": cached_tokens,
+            "completionTokens": completion_tokens,
+            "reasoningTokens": reasoning_tokens,
+            "cacheHitPct": cache_hit_pct,
+            "avgReasoningTokens": avg_reasoning_tokens,
+            "thumbsUp": 0,
+            "thumbsDown": thumbs_down,
+            "unsupportedTurns": unsupported_turns,
+            "topThumbsDownClusters": top_clusters,
+            "byRole": by_role,
+        }
+    )
+    return result
 
 
 def _mask_key(raw: str) -> str:
@@ -302,7 +651,10 @@ def admin_ai_telemetry_view(request: HttpRequest) -> JsonResponse:
     hours = max(1, min(720, hours))
 
     snapshot = get_ai_telemetry_snapshot(hours=hours)
-    resp = JsonResponse({"ok": True, "telemetry": snapshot})
+    chat_quality = build_ask_spark_quality_rollup(days=max(1, (hours + 23) // 24))
+    resp = JsonResponse(
+        {"ok": True, "telemetry": snapshot, "chatQuality": chat_quality}
+    )
     resp["Cache-Control"] = "private, no-store"
     return resp
 
