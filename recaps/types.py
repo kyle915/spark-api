@@ -143,6 +143,24 @@ _CONSUMERS_SAMPLED_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Tier 2 fallback used ONLY when a template has no explicit "consumers sampled"
+# (or demographics "who sampled (total)") field. Covers engagement-led brand
+# templates that ask for people approached/interacted/served instead of tasting:
+#   - Luckin Coffee: "Number of people approached and engaged"
+#   - Bastion Buntin / Brand Revolution / Breakaway: "How many people did you
+#     [personally] interact with...?"
+#   - Dude Wipes: "Consumer interaction count"
+#   - Sipli: "Number of unique people served"
+# Never preempts Girl Beer's "Men/Women who sampled (Total)" or any explicit
+# consumers-sampled field.
+_ENGAGED_FALLBACK_RE = re.compile(
+    r"people\s+approached\s+and\s+engaged|"
+    r"people\s+did\s+you\s+(?:\w+\s+)?interact\s+with|"
+    r"consumer\s+interaction\s+count|"
+    r"unique\s+people\s+served",
+    re.IGNORECASE,
+)
+
 # A field can MENTION "consumers sampled" in its label yet be a free-text
 # DESCRIPTION, not a count — e.g. Stone House Bread's "General demographics of
 # consumers sampled (age range, gender, ethnicity)". Its prose answer
@@ -368,7 +386,22 @@ def _consumers_sampled_from_fields(
         if parsed is not None:
             total += parsed
             matched = True
-    return total if matched else None
+    if matched:
+        return total
+    # Tier 2 fallback ONLY when the template has neither a "consumers sampled"
+    # nor a demographics "who sampled (Total)" count (Luckin Coffee, Brand
+    # Revolution, Bastion Buntin, Breakaway, Dude Wipes, Sipli).
+    for name, value in pairs:
+        if not name or not _ENGAGED_FALLBACK_RE.search(name):
+            continue
+        if _SAMPLED_DESC_EXCLUDE_RE.search(name):
+            continue
+        if not _is_clean_count(value):
+            continue
+        parsed = _parse_recap_int(value)
+        if parsed is not None:
+            return parsed
+    return None
 
 
 def _tried_before_from_fields(

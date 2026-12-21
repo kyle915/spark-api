@@ -243,9 +243,24 @@ def vocabulary_metrics(names: Iterable[str | None]) -> dict[str, str]:
     if headline is not None:
         out[headline] = CONSUMERS_SAMPLED
     else:
-        for name in clean:
-            if recap_types._SAMPLED_TOTAL_RE.search(name):
+        sampled_totals = [
+            name for name in clean if recap_types._SAMPLED_TOTAL_RE.search(name)
+        ]
+        if sampled_totals:
+            for name in sampled_totals:
                 out[name] = CONSUMERS_SAMPLED
+        else:
+            engaged_fallback = next(
+                (
+                    n
+                    for n in clean
+                    if recap_types._ENGAGED_FALLBACK_RE.search(n)
+                    and not recap_types._SAMPLED_DESC_EXCLUDE_RE.search(n)
+                ),
+                None,
+            )
+            if engaged_fallback is not None:
+                out[engaged_fallback] = CONSUMERS_SAMPLED
     return out
 
 

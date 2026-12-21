@@ -584,7 +584,14 @@ _CUSTOM_KPI_NAME_RE = re.compile(
     # samples headline (see recaps.types._SAMPLED_TOTAL_RE/_SAMPLES_GIVEN_RE)
     r"|who sampled|samples? (given|distributed|handed)"
     # Dry demo flag and People engaged — the dry-demo CONV base.
-    r"|dry ?demo|people engaged",
+    r"|dry ?demo|people engaged"
+    # Engagement-led brand fallback vocabulary (mirror of
+    # recaps.types._ENGAGED_FALLBACK_RE — Luckin Coffee, Bastion Buntin,
+    # Brand Revolution, Breakaway, Dude Wipes, Sipli).
+    r"|people\s+approached\s+and\s+engaged"
+    r"|people\s+did\s+you\s+(?:\w+\s+)?interact"
+    r"|consumer\s+interaction\s+count"
+    r"|unique\s+people\s+served",
     re.IGNORECASE,
 )
 
