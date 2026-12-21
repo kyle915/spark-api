@@ -770,7 +770,7 @@ class TestCloudSchedulerSyncScript(SimpleTestCase):
             self.assertIn(
                 "Cloud Scheduler sync [DRY-RUN] project=spark-479222 location=us-central1 "
                 "base_url=https://spark-api-new-490085168610.us-central1.run.app "
-                "jobs=53 existing=0",
+                "jobs=54 existing=0",
                 out,
             )
             self.assertIn("Summary [DRY-RUN]: total=54 create=54 update=0", out)
