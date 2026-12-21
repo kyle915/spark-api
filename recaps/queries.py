@@ -1953,9 +1953,10 @@ class RecapQueries:
             # everyone else only their own). The legacy Recap has NO direct
             # tenant FK — its tenant is reached via the event, which the
             # service queryset select_related's, so this read is async-safe.
+            recap_event = getattr(recap, "event", None)
             await _assert_caller_authorized_to_read_recap_tenant(
                 user,
-                getattr(recap.event, "tenant_id", None),
+                getattr(recap_event, "tenant_id", None),
                 request=getattr(getattr(info, "context", None), "request", None),
             )
             # Client-only users never see unapproved drafts. Return None
@@ -2171,7 +2172,7 @@ class RecapQueries:
             # direct tenant FK.
             await _assert_caller_authorized_to_read_recap_tenant(
                 user,
-                record.tenant_id,
+                getattr(record, "tenant_id", None),
                 request=getattr(getattr(info, "context", None), "request", None),
             )
             # Hide unapproved drafts from client-only users — same

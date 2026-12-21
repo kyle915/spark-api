@@ -647,7 +647,7 @@ def list_user_workspace_contexts(
     )
     for m in memberships:
         if m.status == WorkspaceMembership.STATUS_REVOKED:
-            revoked_tenant_ids.add(m.tenant_id)
+            revoked_tenant_ids.add(m.tenant.id)
             continue
         if m.provider and not m.provider.is_active:
             continue

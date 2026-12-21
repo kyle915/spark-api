@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
@@ -81,9 +82,9 @@ def test_selection_requests_any_field_is_failsafe():
     info_fragment = SimpleNamespace(selected_fields=[FragmentSpread()])
     target = frozenset({"checkinPrograms", "checkinEventTypeNames"})
 
-    assert _selection_requests_any_field(info_without, target) is False
-    assert _selection_requests_any_field(info_with, target) is True
-    assert _selection_requests_any_field(info_fragment, target) is True
+    assert _selection_requests_any_field(cast(Any, info_without), target) is False
+    assert _selection_requests_any_field(cast(Any, info_with), target) is True
+    assert _selection_requests_any_field(cast(Any, info_fragment), target) is True
     assert _selection_requests_any_field(None, target) is True
 
 
@@ -100,9 +101,9 @@ def test_selection_might_request_node_field_is_failsafe():
 
     info_fragment = SimpleNamespace(selected_fields=[FragmentSpread()])
 
-    assert _selection_might_request_node_field(info_without, "recapType") is False
-    assert _selection_might_request_node_field(info_with, "recapType") is True
-    assert _selection_might_request_node_field(info_fragment, "recapType") is True
+    assert _selection_might_request_node_field(cast(Any, info_without), "recapType") is False
+    assert _selection_might_request_node_field(cast(Any, info_with), "recapType") is True
+    assert _selection_might_request_node_field(cast(Any, info_fragment), "recapType") is True
     assert _selection_might_request_node_field(None, "recapType") is True
 
 
@@ -122,26 +123,26 @@ def test_scoped_tenants_queryset_sql_distinct_and_joins():
         new=AsyncMock(return_value=("spark-admin", True, False, "ops@igniteproductions.co")),
     ) as mock_access:
         qs = asyncio.run(
-            _scoped_tenants_queryset(user, request=req, info=info_no_programs)
+            _scoped_tenants_queryset(user, request=req, info=cast(Any, info_no_programs))
         )
         assert mock_access.call_args.kwargs["request"] is req
         assert qs.query.distinct is False
-        assert "checkin_event_types" not in qs._prefetch_related_lookups
+        assert "checkin_event_types" not in cast(Any, qs)._prefetch_related_lookups
         sql = _compile(qs)
         assert "default_external_rmm_id" in sql
         assert "DISTINCT" not in sql
 
         qs_programs = asyncio.run(
-            _scoped_tenants_queryset(user, request=req, info=info_with_programs)
+            _scoped_tenants_queryset(user, request=req, info=cast(Any, info_with_programs))
         )
-        assert "checkin_event_types" in qs_programs._prefetch_related_lookups
+        assert "checkin_event_types" in cast(Any, qs_programs)._prefetch_related_lookups
 
         qs_other_user = asyncio.run(
             _scoped_tenants_queryset(
                 user,
-                user_uuid="00000000-0000-0000-0000-000000000002",
+                user_uuid=cast(Any, "00000000-0000-0000-0000-000000000002"),
                 request=req,
-                info=info_no_programs,
+                info=cast(Any, info_no_programs),
             )
         )
         assert qs_other_user.query.distinct is True
@@ -151,7 +152,7 @@ def test_scoped_tenants_queryset_sql_distinct_and_joins():
         new=AsyncMock(return_value=("client", False, False, "client@brand.com")),
     ):
         qs_client = asyncio.run(
-            _scoped_tenants_queryset(user, request=req, info=info_no_programs)
+            _scoped_tenants_queryset(user, request=req, info=cast(Any, info_no_programs))
         )
         assert qs_client.query.distinct is True
         assert "DISTINCT" in _compile(qs_client)
@@ -165,7 +166,7 @@ def test_request_list_queryset_folds_timezone_and_openshift_prefetches():
     assert "events_request" in sql
     lookups = [
         p if isinstance(p, str) else p.prefetch_to
-        for p in qs._prefetch_related_lookups
+        for p in cast(Any, qs)._prefetch_related_lookups
     ]
     assert "event_set" in lookups
     assert "event_set__timezone" not in lookups
@@ -252,8 +253,8 @@ def test_market_sync_ready_and_request_fast_paths():
     assert _market_sync_ready(req_unloaded) is False
 
     with patch("events.types.sync_to_async") as mock_sta:
-        assert asyncio.run(RequestGql.market(req_loaded)) == "San Diego, CA"
-        assert asyncio.run(RequestGql.market_state_code(req_loaded)) == "CA"
+        assert asyncio.run(cast(Any, RequestGql.market)(req_loaded)) == "San Diego, CA"
+        assert asyncio.run(cast(Any, RequestGql.market_state_code)(req_loaded)) == "CA"
         mock_sta.assert_not_called()
 
 
@@ -278,10 +279,10 @@ def test_open_shifts_memoized_and_skip_thread_hop_when_prefetched():
 
     assert RequestGql._open_shifts_prefetched(req_obj) is True
     with patch("events.types.sync_to_async") as mock_sta:
-        open_cnt = asyncio.run(RequestGql.open_shifts_open(req_obj))
-        total_cnt = asyncio.run(RequestGql.open_shifts_total(req_obj))
-        tooltip = asyncio.run(RequestGql.open_shifts_tooltip(req_obj))
-        rows = asyncio.run(RequestGql.open_shifts(req_obj))
+        open_cnt = asyncio.run(cast(Any, RequestGql.open_shifts_open)(req_obj))
+        total_cnt = asyncio.run(cast(Any, RequestGql.open_shifts_total)(req_obj))
+        tooltip = asyncio.run(cast(Any, RequestGql.open_shifts_tooltip)(req_obj))
+        rows = asyncio.run(cast(Any, RequestGql.open_shifts)(req_obj))
         mock_sta.assert_not_called()
 
     assert open_cnt == 1
@@ -296,7 +297,7 @@ def test_event_recaps_filed_count_skips_thread_hop_when_prefetched():
         _prefetched_objects_cache={"recaps": [], "custom_recap": []},
     )
     with patch("events.types.sync_to_async") as mock_sta:
-        assert asyncio.run(EventGql.recaps_filed_count(ev)) == 0
+        assert asyncio.run(cast(Any, EventGql.recaps_filed_count)(ev)) == 0
         mock_sta.assert_not_called()
 
 
@@ -343,10 +344,10 @@ def test_custom_recap_fk_chain_loaded_and_sync_fast_path():
     assert _fk_chain_loaded(cr, "event", "location", "state") is True
 
     with patch("recaps.types.sync_to_async") as mock_sta:
-        assert asyncio.run(CustomRecapGql.event_date(cr)) == ev_row.date.isoformat()
-        assert asyncio.run(CustomRecapGql.event_address(cr)) == "99 Venue Blvd"
-        assert asyncio.run(CustomRecapGql.event_retailer(cr)) == "Req Store"
-        assert asyncio.run(CustomRecapGql.event_state(cr)) == "California"
+        assert asyncio.run(cast(Any, CustomRecapGql.event_date)(cr)) == ev_row.date.isoformat()
+        assert asyncio.run(cast(Any, CustomRecapGql.event_address)(cr)) == "99 Venue Blvd"
+        assert asyncio.run(cast(Any, CustomRecapGql.event_retailer)(cr)) == "Req Store"
+        assert asyncio.run(cast(Any, CustomRecapGql.event_state)(cr)) == "California"
         mock_sta.assert_not_called()
 
 
@@ -390,21 +391,21 @@ def test_tenants_default_external_rmm_no_n_plus_one():
     client_role, _ = Role.objects.get_or_create(
         slug=Role.CLIENT_SLUG, defaults={"name": "Client"}
     )
-    admin = User.objects.create_user(
+    admin = cast(Any, User.objects).create_user(
         email="ops@igniteproductions.co",
         username="ops_perf",
         password="pw",
         role=admin_role,
         is_staff=True,
     )
-    client = User.objects.create_user(
+    client = cast(Any, User.objects).create_user(
         email="brand@example.com",
         username="brand_perf",
         password="pw",
         role=client_role,
     )
     rmms = [
-        User.objects.create_user(
+        cast(Any, User.objects).create_user(
             email=f"rmm{i}@example.com",
             username=f"rmm_perf_{i}",
             password="pw",
@@ -429,16 +430,16 @@ def test_tenants_default_external_rmm_no_n_plus_one():
     req = SimpleNamespace()
     with CaptureQueriesContext(connection) as ctx:
         qs = asyncio.run(
-            _scoped_tenants_queryset(admin, request=req, info=info_no_programs)
+            _scoped_tenants_queryset(admin, request=req, info=cast(Any, info_no_programs))
         )
         rows = list(qs)
-        rmm_emails = [t.default_external_rmm.email for t in rows if t.default_external_rmm_id]
+        rmm_emails = [t.default_external_rmm.email for t in rows if cast(Any, t).default_external_rmm_id]
     assert len(rmm_emails) >= 4
     # Bounded: User access (+ optional UserStatus) + 1 SELECT tenants (with default_external_rmm JOIN)
     assert len(ctx) <= 3
 
     client_qs = asyncio.run(
-        _scoped_tenants_queryset(client, request=SimpleNamespace(), info=info_no_programs)
+        _scoped_tenants_queryset(client, request=SimpleNamespace(), info=cast(Any, info_no_programs))
     )
     assert [t.id for t in client_qs] == [tenants[0].id]
 
@@ -454,13 +455,13 @@ def test_my_workspace_contexts_query_bounds_and_semantics():
     admin_role, _ = Role.objects.get_or_create(
         slug=Role.SPARK_ADMIN_SLUG, defaults={"name": "Spark Admin"}
     )
-    member = User.objects.create_user(
+    member = cast(Any, User.objects).create_user(
         email="member@brand.test",
         username="member_ws_perf",
         password="pw",
         role=client_role,
     )
-    staff = User.objects.create_user(
+    staff = cast(Any, User.objects).create_user(
         email="staff@igniteproductions.co",
         username="staff_ws_perf",
         password="pw",
@@ -517,7 +518,7 @@ def test_missing_recap_events_queryset_semantics_and_last_punch():
     ba_role, _ = Role.objects.get_or_create(
         slug=Role.AMBASSADOR_SLUG, defaults={"name": "Ambassador"}
     )
-    user = User.objects.create_user(
+    user = cast(Any, User.objects).create_user(
         email="ba@miss.test", username="ba_miss_perf", password="pw", role=ba_role
     )
     tenant = Tenant.objects.create(
@@ -635,7 +636,7 @@ def test_co_activation_batch_loader_single_query():
     admin_role, _ = Role.objects.get_or_create(
         slug=Role.SPARK_ADMIN_SLUG, defaults={"name": "Spark Admin"}
     )
-    user = User.objects.create_user(
+    user = cast(Any, User.objects).create_user(
         email="co@test.co", username="co_perf_user", password="pw", role=admin_role
     )
     t_host = Tenant.objects.create(
@@ -689,5 +690,5 @@ def test_co_activation_batch_loader_single_query():
             )
         )
     assert len(ctx) == 1
-    assert results[0].brand_names == ["Sib A"]
-    assert results[1].brand_names == ["Sib B"]
+    assert cast(Any, results[0]).brand_names == ["Sib A"]
+    assert cast(Any, results[1]).brand_names == ["Sib B"]
