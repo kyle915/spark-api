@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Idempotently sync Spark's 53 scheduled cron jobs to Google Cloud Scheduler.
+"""Idempotently sync Spark's 54 scheduled cron jobs to Google Cloud Scheduler.
 
-Targets 50 unique `/internal/cron/*` endpoints across all scheduled automations
+Targets 51 unique `/internal/cron/*` endpoints across all scheduled automations
 (`weekly-client-summaries` and `monthly-client-drafts` share
 `/internal/cron/generate-weekly-client-summaries`; `sales-assist`,
 `sales-assist-renewals-due`, and `sales-assist-renewals-quarterly` share
@@ -88,6 +88,20 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
         attempt_deadline_s=540,
         description="Email never-signed-in BAs with upcoming shifts (72h window)",
         workflow_file="activation-autopilot.yml",
+    ),
+    CronJobSpec(
+        job_id="ai-batch-overnight",
+        slug="ai-batch-overnight",
+        schedule="40 9 * * *",
+        query_params=(
+            ("dry_run", "true"),
+            ("job", "all"),
+            ("mode", "submit"),
+            ("limit", "100"),
+        ),
+        attempt_deadline_s=900,
+        description="Overnight AI batch helper coordinator (dry-run default until reviewed)",
+        workflow_file="ai-batch-overnight.yml",
     ),
     CronJobSpec(
         job_id="audit-brand-group-sheet-config",
