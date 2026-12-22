@@ -18,6 +18,7 @@ from typing import Any, List, Optional
 import strawberry
 from asgiref.sync import sync_to_async
 from django.db.models import Q
+from graphql import GraphQLError
 
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import StrictIsAuthenticated
@@ -80,6 +81,18 @@ def user_distributor_ids(
 
 def is_distributor_scoped_user(user: Any, tenant_id: int | None = None) -> bool:
     return bool(user_distributor_ids(user, tenant_id))
+
+
+async def refuse_distributor_write(
+    user: Any, tenant_id: Any, action: str
+) -> None:
+    """Raise when ``user`` is a read-only distributor login on this brand."""
+    if tenant_id is not None and await sync_to_async(is_distributor_scoped_user)(
+        user, tenant_id
+    ):
+        raise GraphQLError(
+            f"Distributor accounts have read-only access and cannot {action}."
+        )
 
 
 def distributor_names_for_user(user: Any, tenant_id: int | None = None) -> list[str]:
