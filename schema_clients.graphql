@@ -297,6 +297,7 @@ type ActivationPlanPipeline {
   staffed: Int!
   executed: Int!
   verified: Int!
+  recapsDue: Int!
 }
 
 type ActivationPlanQuoteRow {
