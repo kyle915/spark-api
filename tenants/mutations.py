@@ -30,6 +30,7 @@ from utils.graphql.permissions import (
     _is_admin_access,
     resolve_request_user_access,
 )
+from utils.abuse.limiter import hit
 from utils.utils import ROLE_ID
 from utils.gcs import delete_blob, extract_blob_name_from_url
 from .models import Role, TenantedUser, Tenant, TenantTheme, PasswordResetCode
@@ -49,6 +50,10 @@ from events.models import EventStatus, EventType, RequestStatus, RequestType
 from jobs.models import Status as JobStatus, RateType
 from recaps.models import FileRecapCategory, TypeOfGood
 from ambassadors.models import AttendanceStatus, Skill
+
+# Tries allowed for one password reset code, and per account per day.
+RESET_TRIES_PER_CODE = 5
+RESET_TRIES_PER_DAY = 20
 
 
 async def _spark_admin_refusal(info) -> str | None:
@@ -1677,16 +1682,22 @@ class SparkUserMutations:
             if not user:
                 return False
 
-            reset_code = (
-                PasswordResetCode.objects.filter(
-                    user=user,
-                    code=code,
-                    is_used=False,
-                    expires_at__gt=timezone.now(),
-                )
-                .order_by("-created_at")
-                .first()
+            live = PasswordResetCode.objects.filter(
+                user=user, is_used=False, expires_at__gt=timezone.now()
             )
+            latest = live.order_by("-created_at").first()
+            if not latest:
+                return False
+            # Count each try first. Past the limit the code no longer works and
+            # the person asks for a new one.
+            tries = [
+                hit(f"pwreset:code:{latest.pk}", RESET_TRIES_PER_CODE, 86400),
+                hit(f"pwreset:user:{user.pk}", RESET_TRIES_PER_DAY, 86400),
+            ]
+            if any(t.degraded or not t.allowed for t in tries):
+                live.update(is_used=True, used_at=timezone.now())
+                return False
+            reset_code = live.filter(code=code).order_by("-created_at").first()
             if not reset_code:
                 return False
 

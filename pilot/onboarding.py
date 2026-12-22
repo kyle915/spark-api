@@ -281,6 +281,13 @@ def start_or_resume_self_serve_onboarding(
                 or bool(getattr(existing_user, "is_superuser", False))
             )
         else:
+            # Ignite accounts come from an admin or Google sign-in, as on the
+            # other sign-up forms.
+            from utils.graphql.permissions import reserved_signup_email_error
+
+            reserved = reserved_signup_email_error(clean_email)
+            if reserved:
+                raise PermissionError(reserved)
             if not accept_terms:
                 raise ValueError(
                     "Please accept the Spark Terms of Service to create your workspace."
