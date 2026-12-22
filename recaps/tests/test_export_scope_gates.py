@@ -310,12 +310,11 @@ class TestExportScopeGates(AmbassadorsGraphQLTestCase):
         with _stub_pdf() as rendered, patch(
             "recaps.envelopes.CampaignReportMailer", mailer
         ):
-            payload = await self._run(
-                EMAIL, {"recapIds": [_gid("RecapType", self.approved.id)]},
-                self.ba_user,
-            )
-        assert payload["success"] is False, payload
-        assert payload["message"] == NOT_FOUND
+            with pytest.raises(AssertionError, match="Ambassador accounts can't"):
+                await self._run(
+                    EMAIL, {"recapIds": [_gid("RecapType", self.approved.id)]},
+                    self.ba_user,
+                )
         assert rendered == []
         mailer.assert_not_called()
 

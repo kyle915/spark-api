@@ -555,7 +555,7 @@ class TestSendAsyncSafe(AmbassadorsGraphQLTestCase):
         assert result.errors is not None
         blob = " ".join(str(e) for e in result.errors).lower()
         assert (
-            "only admins" in blob
+            "ambassador accounts can't" in blob
             or "cannot query field" in blob
             or "didn't know how to handle" in blob
         ), result.errors

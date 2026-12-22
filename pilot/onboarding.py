@@ -494,11 +494,16 @@ def start_or_resume_self_serve_onboarding(
         .first()
     )
     if legacy_tu is not None and not force_new_workspace:
-        ensure_workspace_profile(
-            legacy_tu.tenant,
-            mode=WorkspaceProfile.MODE_MANAGED,
-            plan_tier=WorkspaceProfile.PLAN_MANAGED_SOW,
-        )
+        if user.role.slug == Role.AMBASSADOR_SLUG:
+            # Being booked leaves the same row, and is no reason to change the
+            # plan the brand is on.
+            ensure_workspace_profile(legacy_tu.tenant)
+        else:
+            ensure_workspace_profile(
+                legacy_tu.tenant,
+                mode=WorkspaceProfile.MODE_MANAGED,
+                plan_tier=WorkspaceProfile.PLAN_MANAGED_SOW,
+            )
         ensure_brand_subscription(legacy_tu.tenant)
         UserActiveWorkspaceContext.objects.update_or_create(
             user=user,

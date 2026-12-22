@@ -191,9 +191,8 @@ class TestClientReschedule(AmbassadorsGraphQLTestCase):
 
     @pytest.mark.asyncio
     async def test_ambassador_refused_even_as_member(self):
-        res = await self._move(self.ba_user)
-        assert res["success"] is False
-        assert res["message"] == "Event not found."
+        with pytest.raises(AssertionError, match="Ambassador accounts can't"):
+            await self._move(self.ba_user)
         ev = await self._reload(em.Event, self.event.pk)
         assert ev.start_time == self._at(self.day, time(10, 0))
 

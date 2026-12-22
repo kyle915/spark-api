@@ -229,7 +229,10 @@ class TestCrossTenantIsolation(AmbassadorsGraphQLTestCase):
                 {"input": {"id": str(self.plan_b.id), "name": "Hijacked"}},
                 user,
             )
-            assert res.data["updateActivationPlan"]["success"] is False
+            if user is self.ba_a:
+                assert "Ambassador accounts can't" in str(res.errors)
+            else:
+                assert res.data["updateActivationPlan"]["success"] is False
         plan = await sync_to_async(em.ActivationPlan.objects.get)(id=self.plan_b.id)
         assert plan.name == "B plan"
 
@@ -239,7 +242,10 @@ class TestCrossTenantIsolation(AmbassadorsGraphQLTestCase):
             res = await self._q(
                 DELETE_PLAN, {"input": {"id": str(self.plan_b.id)}}, user
             )
-            assert res.data["deleteActivationPlan"]["success"] is False
+            if user is self.ba_a:
+                assert "Ambassador accounts can't" in str(res.errors)
+            else:
+                assert res.data["deleteActivationPlan"]["success"] is False
         assert await sync_to_async(
             em.ActivationPlan.objects.filter(id=self.plan_b.id).exists
         )()
@@ -262,7 +268,10 @@ class TestCrossTenantIsolation(AmbassadorsGraphQLTestCase):
             res = await self._q(
                 DETACH, {"input": {"requestIds": [str(self.req_b.id)]}}, user
             )
-            assert (res.data["detachRequestsFromPlan"]["updatedCount"] or 0) == 0
+            if user is self.ba_a:
+                assert "Ambassador accounts can't" in str(res.errors)
+            else:
+                assert (res.data["detachRequestsFromPlan"]["updatedCount"] or 0) == 0
         req = await sync_to_async(em.Request.objects.get)(id=self.req_b.id)
         assert req.activation_plan_id == self.plan_b.id
 

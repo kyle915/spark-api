@@ -92,8 +92,11 @@ class TestUserAdminGates(BaseGraphQLTestCase):
     async def test_invite_refused_for_non_admins(self, who):
         user = {"anon": None, "ba": self.ba, "client": self.client_user}[who]
         result, sent = await self._invite(user)
-        assert result.errors is None
-        assert result.data["inviteUser"]["success"] is False
+        if who == "ba":
+            assert "Ambassador accounts can't" in str(result.errors)
+        else:
+            assert result.errors is None
+            assert result.data["inviteUser"]["success"] is False
         assert sent == 0
         exists = await sync_to_async(
             User.objects.filter(email__iexact="new-admin@evil.test").exists
@@ -136,8 +139,11 @@ class TestUserAdminGates(BaseGraphQLTestCase):
     async def test_delete_refused_for_non_admins(self, who):
         user = {"anon": None, "ba": self.ba, "client": self.client_user}[who]
         result = await self._delete(user, self.victim)
-        assert result.errors is None
-        assert result.data["deleteUser"]["success"] is False
+        if who == "ba":
+            assert "Ambassador accounts can't" in str(result.errors)
+        else:
+            assert result.errors is None
+            assert result.data["deleteUser"]["success"] is False
         await sync_to_async(self.victim.refresh_from_db)()
         assert self.victim.is_active is True
 

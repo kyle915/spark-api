@@ -285,9 +285,7 @@ class TestShareRecapsByEmail(AmbassadorsGraphQLTestCase):
             self.ba_user,
             self.endpoint_path,
         )
-        assert result.errors is None, result.errors
-        payload = result.data["shareRecapsByEmail"]
-        assert payload["success"] is False, payload
+        assert "Ambassador accounts can't" in str(result.errors)
         assert len(mail.outbox) == 0
 
     @pytest.mark.asyncio

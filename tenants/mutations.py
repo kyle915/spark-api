@@ -829,6 +829,38 @@ def _ensure_verified(user) -> None:
     )
 
 
+def _ensure_brand_client(user, tenant, invited_by=None) -> None:
+    """Make an ambassador login a client of ``tenant`` as well.
+
+    A login has one role on every brand, and being booked leaves the same
+    brand link a client has, so the link cannot say that this person is a
+    client here. A brand membership can, with what any client of the brand may
+    do. One they already hold is left as it is.
+    """
+    from events.distributor_scope import brand_memberships
+    from pilot.models import WorkspaceMembership
+
+    if getattr(user.role, "slug", None) != Role.AMBASSADOR_SLUG:
+        return
+    if brand_memberships(user).filter(tenant=tenant).exists():
+        return
+    WorkspaceMembership.objects.update_or_create(
+        tenant=tenant,
+        user=user,
+        membership_scope="brand",
+        defaults={
+            "workspace_role": WorkspaceMembership.ROLE_BRAND_REVIEWER,
+            "can_approve_recaps": True,
+            "can_approve_finance": False,
+            "can_approve_spend": True,
+            "status": WorkspaceMembership.STATUS_ACTIVE,
+            "revoked_at": None,
+            "revoked_by": None,
+            "created_by_id": getattr(invited_by, "pk", None),
+        },
+    )
+
+
 @strawberry.type
 class SparkUserMutations:
     @relay.mutation
@@ -1142,6 +1174,7 @@ class SparkUserMutations:
                 client_mutation_id=input.client_mutation_id,
             )
         role_id = role_map[role_slug]
+        inviter = getattr(getattr(info.context, "request", None), "user", None)
         email = (input.email or "").strip().lower()
         if not email:
             return UpdateUserResponse(
@@ -1184,6 +1217,8 @@ class SparkUserMutations:
                     if not was_created and not obj.is_active:
                         obj.is_active = True
                         obj.save(update_fields=["is_active"])
+                    if role_slug == "client":
+                        _ensure_brand_client(user, t, inviter)
 
             existing = User.objects.filter(email__iexact=email).first()
             if existing:
@@ -1411,6 +1446,7 @@ class SparkUserMutations:
                 if not link_created and not link.is_active:
                     link.is_active = True
                     link.save(update_fields=["is_active"])
+                _ensure_brand_client(user, tenant, requester)
             return user, created
 
         results: list[ClientInviteRowResult] = []
@@ -1558,6 +1594,17 @@ class SparkUserMutations:
             # invite lists immediately.
             TenantedUser = __import__("tenants.models", fromlist=["TenantedUser"]).TenantedUser
             TenantedUser.objects.filter(user_id=uid).update(is_active=False)
+            # A removed ambassador who comes back to work shifts is not also a
+            # client again until somebody invites them as one.
+            if getattr(target.role, "slug", None) == Role.AMBASSADOR_SLUG:
+                from events.distributor_scope import brand_memberships
+                from pilot.models import WorkspaceMembership
+
+                brand_memberships(target).update(
+                    status=WorkspaceMembership.STATUS_REVOKED,
+                    revoked_at=timezone.now(),
+                    revoked_by_id=getattr(actor, "pk", None),
+                )
             # If the user is a Brand Ambassador, deactivate the BA profile too
             # so a removed BA drops out of rosters / staffing / eligible lists
             # — not just loses sign-in. No-op for admins/clients (no profile).

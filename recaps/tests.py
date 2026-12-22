@@ -1681,6 +1681,10 @@ class TestBaRecapEditGuards(JobsGraphQLTestCase):
         # (it carries event_id) with NO ambassadorId. It must still attribute
         # the recap to the authenticated BA — otherwise the recap lands with
         # no ambassador and the BA's name is missing from the report.
+        await AmbassadorEvent.objects.acreate(
+            ambassador=self.owner_ambassador, event=self.event,
+            tenant=self.tenant, is_approved=True, created_by=self.spark_user,
+        )
         variables = {
             "input": {
                 "name": "BA app recap",

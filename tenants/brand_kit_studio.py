@@ -48,9 +48,11 @@ from PIL import Image, ImageOps
 from events.models import Product
 from tenants.models import (
     MAX_CHECKIN_RESOURCES,
+    Role,
     Tenant,
     TenantCommentInsight,
     TenantedUser,
+    User,
     normalize_checkin_resources,
 )
 from utils.abuse.limiter import hit as abuse_hit
@@ -210,6 +212,23 @@ def _resolve_tenant_for_user(user, raw_tenant_id: Any) -> Tenant:
     if not has_membership:
         raise StudioGenerationError(
             "forbidden", "You do not have access to this workspace.", status=403
+        )
+    return tenant
+
+
+def _resolve_tenant_to_change(user, raw_tenant_id: Any) -> Tenant:
+    """The same, for a call that replaces the brand's images. An ambassador is
+    a member of every brand they are booked by, so that is not enough here."""
+    from events.distributor_scope import brand_memberships
+
+    tenant = _resolve_tenant_for_user(user, raw_tenant_id)
+    if (
+        User.objects.filter(pk=user.pk, role__slug=Role.AMBASSADOR_SLUG).exists()
+        and not user_grants_ignite_admin(user)
+        and not brand_memberships(user).filter(tenant_id=tenant.id).exists()
+    ):
+        raise StudioGenerationError(
+            "forbidden", "Ambassador accounts can't make this change.", status=403
         )
     return tenant
 
@@ -1440,7 +1459,7 @@ def _handle_sku_packshot(request: HttpRequest) -> JsonResponse:
         style_notes = str(body.get("styleNotes") or "")
 
     try:
-        tenant = _resolve_tenant_for_user(user, tenant_id_raw)
+        tenant = _resolve_tenant_to_change(user, tenant_id_raw)
         product = _resolve_product_for_tenant(tenant, product_id_raw)
         result = generate_sku_studio_packshot(
             tenant=tenant,
@@ -1485,7 +1504,7 @@ def _handle_revert_sku_packshot(request: HttpRequest) -> JsonResponse:
         body = {}
 
     try:
-        tenant = _resolve_tenant_for_user(user, body.get("tenantId"))
+        tenant = _resolve_tenant_to_change(user, body.get("tenantId"))
         product = _resolve_product_for_tenant(tenant, body.get("productId"))
         result = revert_sku_studio_packshot(
             tenant=tenant,
@@ -1529,7 +1548,7 @@ def _handle_pitch_cover(request: HttpRequest) -> JsonResponse:
         body = {}
 
     try:
-        tenant = _resolve_tenant_for_user(user, body.get("tenantId"))
+        tenant = _resolve_tenant_to_change(user, body.get("tenantId"))
         result = generate_pitch_cover_banner(
             tenant=tenant,
             cover_style=str(body.get("coverStyle") or ""),
@@ -1571,7 +1590,7 @@ def _handle_ideal_setup(request: HttpRequest) -> JsonResponse:
         body = {}
 
     try:
-        tenant = _resolve_tenant_for_user(user, body.get("tenantId"))
+        tenant = _resolve_tenant_to_change(user, body.get("tenantId"))
         result = generate_ideal_tasting_setup(
             tenant=tenant,
             setup_notes=str(body.get("setupNotes") or ""),
@@ -1613,7 +1632,7 @@ def _handle_shelf_concept(request: HttpRequest) -> JsonResponse:
         body = {}
 
     try:
-        tenant = _resolve_tenant_for_user(user, body.get("tenantId"))
+        tenant = _resolve_tenant_to_change(user, body.get("tenantId"))
         result = generate_retail_shelf_concept(
             tenant=tenant,
             retail_format=str(body.get("retailFormat") or ""),

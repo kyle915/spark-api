@@ -1042,12 +1042,11 @@ class TestApproveAmbassador(AmbassadorsGraphQLTestCase):
             self.mutation, variables, ambassador_user2, self.endpoint_path
         )
 
-        # Permission class rejects at GraphQL level, so data is None and errors contain the rejection
+        # Refused before it runs, so data is None and errors contain the refusal
         assert result.data is None
         assert result.errors is not None
         assert len(result.errors) > 0
-        assert "permission" in str(result.errors[0].message).lower(
-        ) or "ignite admins" in str(result.errors[0].message).lower()
+        assert "Ambassador accounts can't" in str(result.errors[0].message)
 
     @pytest.mark.asyncio
     async def test_approve_ambassador_not_found(self):

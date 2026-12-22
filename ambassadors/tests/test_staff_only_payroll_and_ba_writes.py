@@ -78,9 +78,9 @@ mutation M($input: DeleteAmbassadorSkillInput!) {
 """
 
 
-def _assert_refused(result, field):
+def _assert_refused(result, field, message="Only Ignite admins"):
     assert result.errors, f"{field}: brand user must be refused"
-    assert "Only Ignite admins" in str(result.errors[0].message)
+    assert message in str(result.errors[0].message)
     assert result.data is None or result.data.get(field) is None
 
 
@@ -215,7 +215,7 @@ class TestStaffOnlyPayrollAndBaWrites(AmbassadorsGraphQLTestCase):
     async def test_ba_writes_refused_for_ba(self):
         for query, field, input_ in self._write_cases():
             result = await self._run(query, {"input": input_}, self.ba_user)
-            _assert_refused(result, field)
+            _assert_refused(result, field, "Ambassador accounts can't")
 
     @pytest.mark.asyncio
     async def test_staff_can_update_and_approve_ba(self):

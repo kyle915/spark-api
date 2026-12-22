@@ -211,7 +211,7 @@ class TestCreateAmbassadorGroup(AmbassadorsGraphQLTestCase):
         assert result.data is None
         assert result.errors is not None
         assert len(result.errors) > 0
-        assert "Only Ignite admins" in str(result.errors[0].message)
+        assert "Ambassador accounts can't" in str(result.errors[0].message)
 
     @pytest.mark.asyncio
     async def test_create_ambassador_group_unauthorized_anonymous(self):

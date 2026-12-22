@@ -215,10 +215,7 @@ class TestRecapDeleteAndMultiPerEvent(AmbassadorsGraphQLTestCase):
             self.ba_user,
             self.endpoint_path,
         )
-        assert result.errors is None, f"errored: {result.errors}"
-        payload = result.data["deleteRecap"]
-        assert payload["success"] is False
-        assert "authorized" in payload["message"].lower()
+        assert "Ambassador accounts can't" in str(result.errors)
         # Still in the DB.
         still = await sync_to_async(
             recap_models.Recap.objects.filter(id=recap.id).exists

@@ -76,14 +76,17 @@ class TestInsightsAccess(ClientAccessCase):
     @pytest.mark.asyncio
     async def test_only_staff_start_a_run(self):
         with patch("tenants.dashboard.mutations.Queues") as queues:
-            result = await self._execute_mutation(
-                GENERATE, {"enqueue": True, **self.args}, self.endpoint_path,
-                user=self.distributor_user,
-            )
-            assert result.errors[0].message == (
-                "Distributor accounts have read-only access."
-            )
-            for user in (self.client_a, self.client_b, self.ba_user):
+            for user, message in (
+                (self.distributor_user, "Distributor accounts have read-only access."),
+                (self.ba_user, "Ambassador accounts can't make this change."),
+            ):
+                result = await self._execute_mutation(
+                    GENERATE, {"enqueue": True, **self.args}, self.endpoint_path,
+                    user=user,
+                )
+                assert result.data is None, user.email
+                assert result.errors[0].message == message
+            for user in (self.client_a, self.client_b):
                 data = await self.ask(user, GENERATE, enqueue=True, **self.args)
                 assert data["generateInsights"] == {
                     "success": False, "enqueued": False, "insights": None,

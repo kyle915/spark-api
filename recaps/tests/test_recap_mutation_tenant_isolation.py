@@ -266,10 +266,7 @@ class TestRecapMutationTenantIsolation(AmbassadorsGraphQLTestCase):
             self.ba_user,
             self.endpoint_path,
         )
-        assert result.errors is None, f"errored: {result.errors}"
-        payload = result.data["approveRecap"]
-        assert payload["success"] is False, payload
-        assert "authorized" in payload["message"].lower()
+        assert "Ambassador accounts can't" in str(result.errors)
         refreshed = await self._refresh_recap(recap)
         assert refreshed.approved is False
 

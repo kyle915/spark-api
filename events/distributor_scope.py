@@ -18,12 +18,14 @@ from typing import Any, Callable, List, Optional
 
 import strawberry
 from asgiref.sync import sync_to_async
+from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db.models import Exists, OuterRef, Q, QuerySet
 from django.db.models.functions import Lower
 from graphql import ExecutionResult, GraphQLError, OperationType
 from strawberry.extensions import SchemaExtension
 
+from tenants.managers import WRITING_FOR
 from utils.db import run_offthread
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import (
@@ -316,6 +318,43 @@ DISTRIBUTOR_MUTATIONS = frozenset(
     }
 )
 
+# What an ambassador login may run: all of the above plus their own work. Each
+# of these is held to the caller's own profile, bookings, recaps or chats where
+# it is resolved, so a new one belongs here only once that is true of it.
+# Everything else refuses.
+AMBASSADOR_MUTATIONS = DISTRIBUTOR_MUTATIONS | {
+    # sign-up, the public booking form and moving between their own brands
+    "register", "createPublicAmbassador", "walkupSignUp",
+    "acceptAmbassadorInvitation", "acceptByToken", "startSelfServeOnboarding",
+    "createRequestByUrl", "switchWorkspaceContext",
+    # their own profile, availability and paperwork
+    "updateBaProfile", "disableAmbassadorMobile", "setAvailability",
+    "clearAvailability", "addDocument", "deleteDocument",
+    # applying for work and answering offers
+    "applyToJob", "withdrawJobApplication", "updateJobPreferences",
+    "applyAmbassadorJob", "applyAmbassadorEvent",
+    "acceptAmbassadorJobInvitation", "respondToShiftOffer", "claimOpenShift",
+    "releaseMyShift", "startWalkupShift",
+    # their own shifts, clock and mileage
+    "confirmShift", "reportShiftStatus", "arriveAtShift", "clockInToShift",
+    "clockOutOfShift", "requestExtension", "createAttendance",
+    "updateAttendance", "locationPing", "startMileageSession",
+    "recordMileageBreadcrumbs", "stopMileageSession",
+    # their own chat with staff
+    "openChatThread", "sendChatMessage", "markChatThreadRead",
+    # their own recaps and photos
+    "createRecap", "createCustomRecap", "createCustomRecapMobile",
+    "updateRecap", "updateCustomRecap", "updateCustomRecapMobile",
+    "addRecapFile", "addCustomRecapFile", "removeRecapFile",
+    "setCustomRecapFileCategory", "readReceiptPhoto",
+    # field agency managers: their own agency's work only
+    "respondProviderAssignment", "respondStoreInsightAction",
+    "verifyRestockStoreAction", "completeRebookStoreAction",
+    "previewProviderCsvImport", "commitProviderCsvImport",
+    # reads that happen to be mutations
+    "requestBatchTemplateDownloadUrl",
+}
+
 
 # Writes that check the brand of the record itself, so the call need not say it.
 RECORD_BRAND_MUTATIONS = frozenset({"approveRequest", "declineRequest"})
@@ -336,44 +375,57 @@ def _named_tenants(value: Any) -> set[str]:
     return found
 
 
-def _refuses_write(
-    request: Any, user: Any, arguments: list[dict], writes: set[str]
-) -> bool:
-    """True when this caller is a distributor login on the brand the write is
-    for. Somebody who is a full client of another brand as well may write
-    there, when the call says so or when every one of ``writes`` checks the
-    brand of its own record."""
-    from events.models import UserDistributor
-    from tenants.models import Role, Tenant, TenantedUser
+def brand_memberships(user: Any):
+    """The brands this person is a client of whatever role their login has.
+
+    ``User.role`` is the one role a login has, on every brand. ``TenantedUser``
+    carries no role, and booking an ambassador creates the same row as inviting
+    a client, so for an ambassador it proves nothing. ``WorkspaceMembership``
+    is the per-brand role, and a brand role there makes them a client of it.
+    """
+    from pilot.models import WorkspaceMembership
+
+    return WorkspaceMembership.objects.filter(
+        user_id=user.pk,
+        status=WorkspaceMembership.STATUS_ACTIVE,
+        workspace_role__in=WorkspaceMembership.BRAND_ROLES,
+    )
+
+
+def works_shifts_only(user_id: int, tenant_id: int) -> bool:
+    """An ambassador login that is not also a client of this brand: what it may
+    do here comes from its bookings, not from its link to the brand."""
+    from tenants.models import Role
+
+    user = (
+        get_user_model()
+        .objects.filter(pk=user_id, role__slug=Role.AMBASSADOR_SLUG)
+        .first()
+    )
+    return (
+        user is not None
+        and not brand_memberships(user).filter(tenant_id=tenant_id).exists()
+    )
+
+
+def _named_brands(
+    request: Any, arguments: list[dict], full: set[int]
+) -> set[int] | None:
+    """The brands the call says it is for (in its arguments, else the
+    selected-brand header): empty unless every one of them is in ``full``, None
+    when the call names no brand."""
+    from tenants.models import Tenant
     from utils.graphql.mixins import SELECTED_TENANT_HEADER
 
-    if _is_ignite_admin(user):
-        return False
-    scoped = set(
-        UserDistributor.objects.filter(user_id=user.pk).values_list(
-            "distributor__tenant_id", flat=True
-        )
-    )
-    # An ambassador only ever writes their own shifts and recaps.
-    if (
-        not scoped
-        or type(user).objects.filter(pk=user.pk, role__slug=Role.AMBASSADOR_SLUG).exists()
-    ):
-        return False
-    full = set(
-        TenantedUser.objects.filter(user_id=user.pk, is_active=True)
-        .exclude(tenant_id__in=scoped)
-        .values_list("tenant_id", flat=True)
-    )
     if not full:
-        return True
+        return set()
     named = {name for args in arguments for name in _named_tenants(args)}
     if not named:
         header = (getattr(request, "headers", None) or {}).get(SELECTED_TENANT_HEADER)
         named = {header} if header else set()
     if not named:
-        return not writes <= RECORD_BRAND_MUTATIONS
-    ids = set()
+        return None
+    ids: set = set()
     for name in named:
         pk = _resolve_int(name)
         if pk is None:
@@ -382,11 +434,66 @@ def _refuses_write(
             except (ValueError, ValidationError):
                 pass
         ids.add(pk)
-    return not ids <= full
+    return ids if ids <= full else set()
+
+
+def _write_refusal(
+    request: Any, user: Any, names: set[str], arguments: list[dict]
+) -> tuple[str | None, set[int] | None]:
+    """Why this login may not run these mutations (None when it may), and the
+    brands it is held to while they run (None for no limit).
+
+    A distributor login is read-only on the brands it is a distributor for. An
+    ambassador login writes only its own work. Either may still write for a
+    brand where the same person is a full client, when the call says so. A
+    distributor login need not say it for writes that all check the brand of
+    their own record.
+    """
+    from events.models import UserDistributor
+    from tenants.models import Role, TenantedUser
+
+    if getattr(user, "is_staff", False) or getattr(user, "is_superuser", False):
+        return None, None
+    ambassador = (
+        get_user_model()
+        .objects.filter(pk=user.pk, role__slug=Role.AMBASSADOR_SLUG)
+        .exists()
+    )
+    if ambassador and names <= AMBASSADOR_MUTATIONS:
+        return None, None
+    scoped = set(
+        UserDistributor.objects.filter(user_id=user.pk).values_list(
+            "distributor__tenant_id", flat=True
+        )
+    )
+    if not (ambassador or scoped) or _is_ignite_admin(user):
+        return None, None
+    if ambassador:
+        members: Any = brand_memberships(user)
+        message = "Ambassador accounts can't make this change."
+    else:
+        members = TenantedUser.objects.filter(user_id=user.pk, is_active=True)
+        message = "Distributor accounts have read-only access."
+    full = set(
+        members.exclude(tenant_id__in=scoped).values_list("tenant_id", flat=True)
+    )
+    brands = _named_brands(request, arguments, full)
+    if (
+        brands is None
+        and not ambassador
+        and names - DISTRIBUTOR_MUTATIONS <= RECORD_BRAND_MUTATIONS
+    ):
+        return None, None
+    if not brands:
+        return message, None
+    # The call can name one brand and carry a record of another. The person has
+    # a membership there too, so they are held to the brands the call names.
+    return None, brands
 
 
 class DistributorReadOnly(SchemaExtension):
-    """One gate for every write, so a new mutation is refused by default."""
+    """One gate for every write by a distributor or ambassador login, so a new
+    mutation is refused by default."""
 
     async def on_execute(self):
         from utils.abuse.graphql_extension import (
@@ -398,7 +505,8 @@ class DistributorReadOnly(SchemaExtension):
 
         ctx = self.execution_context
         request = getattr(ctx.context, "request", None)
-        user = getattr(request, "user", None)
+        user: Any = getattr(request, "user", None)
+        brands = None
         document = ctx.graphql_document
         op = _operation(document, ctx.operation_name) if document is not None else None
         if (
@@ -407,22 +515,25 @@ class DistributorReadOnly(SchemaExtension):
             and getattr(user, "is_authenticated", False)
         ):
             roots = _root_fields(op, _fragments(document))
-            writes = {f.name.value for f in roots} - DISTRIBUTOR_MUTATIONS
-            if writes:
+            names = {f.name.value for f in roots}
+            if not names <= DISTRIBUTOR_MUTATIONS:
                 arguments = [_args(f, ctx.variables) for f in roots]
-                if await sync_to_async(_refuses_write)(
-                    request, user, arguments, writes
-                ):
+                refusal, brands = await sync_to_async(_write_refusal)(
+                    request, user, names, arguments
+                )
+                if refusal:
                     # A result set here makes strawberry skip execution.
                     ctx.result = ExecutionResult(
-                        data=None,
-                        errors=[
-                            GraphQLError(
-                                "Distributor accounts have read-only access."
-                            )
-                        ],
+                        data=None, errors=[GraphQLError(refusal)]
                     )
-        yield
+        if not brands:
+            yield
+            return
+        WRITING_FOR.set((user.pk, frozenset(brands)))
+        try:
+            yield
+        finally:
+            WRITING_FOR.set(None)
 
 
 def distributor_names_for_user(user: Any, tenant_id: int | None = None) -> list[str]:

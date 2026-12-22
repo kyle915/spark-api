@@ -384,4 +384,4 @@ class TestLaunchGraphQL(BaseGraphQLTestCase):
             self.endpoint_path,
             user=ba,
         )
-        assert blocked.data["launchTenant"]["success"] is False
+        assert "Ambassador accounts can't" in str(blocked.errors)

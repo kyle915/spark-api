@@ -142,8 +142,7 @@ class TestUpdateTenantGate(AmbassadorsGraphQLTestCase):
     @pytest.mark.asyncio
     async def test_ambassador_cannot_update_other_brands_event(self):
         result = await self._update_event(self.event_b, self.ba_a)
-        assert result.errors is None
-        assert result.data["updateEvent"]["success"] is False
+        assert "Ambassador accounts can't" in str(result.errors)
         row = await self._event_row(self.event_b)
         assert row == {"name": "B event", "tenant_id": self.tenant_b.id}
 
@@ -267,12 +266,15 @@ class TestUpdateTenantGate(AmbassadorsGraphQLTestCase):
             BULK_CLONE, self._clone_input(), self.endpoint_path, user=None,
         )
         assert anon.errors or not anon.data["bulkCloneRequest"]["success"]
-        for user in (self.client_a, self.ba_a):
-            result = await self._execute_mutation(
+        client, ba = [
+            await self._execute_mutation(
                 BULK_CLONE, self._clone_input(), self.endpoint_path, user=user,
             )
-            assert result.errors is None
-            assert result.data["bulkCloneRequest"]["success"] is False
+            for user in (self.client_a, self.ba_a)
+        ]
+        assert client.errors is None
+        assert client.data["bulkCloneRequest"]["success"] is False
+        assert "Ambassador accounts can't" in str(ba.errors)
         assert await self._request_count() == before
 
     @pytest.mark.asyncio
