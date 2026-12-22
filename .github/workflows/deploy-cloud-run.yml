@@ -225,6 +225,7 @@ jobs:
               "CLOUD_TASKS_HANDLER_BASE_URL": "https://spark-api-new-490085168610.us-central1.run.app",
               "PUBLIC_API_BASE_URL": "https://api.igniteproductions.co",
               "PRIVATE_MEDIA_ENABLED": "true",
+              "PRIVATE_MEDIA_DIRECT_PUBLIC_PREFIXES": "false",
               "DB_CONN_MAX_AGE": "0",
               "DB_POOL_ENABLED": "false",
               "OPENAI_MODEL": "gpt-6.1-terra",
