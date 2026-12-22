@@ -554,6 +554,7 @@ def test_vision_telemetry_pure_aggregation_and_sql_compile():
             "restock_count": 0,
             "fix_placement_count": 0,
             "deprioritize_count": 0,
+            "needs_data_count": 0,
             "rows": [],
         },
         "shelf_before_after": [],

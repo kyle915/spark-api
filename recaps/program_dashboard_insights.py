@@ -2198,7 +2198,7 @@ class ProgramDashboardInsightsQueries:
             if hide_spend:
                 extra_kw["hide_spend"] = True
             data = cached_tenant_report(
-                "tenant_program_dashboard_insights",
+                "tenant_program_dashboard_insights_v2",
                 target,
                 cache_params,
                 lambda: compute_program_dashboard_insights(

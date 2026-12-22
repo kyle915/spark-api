@@ -3970,7 +3970,7 @@ def get_buyer_report_and_merchandising_lift(
     insights_data: dict = {}
     try:
         insights_data = cached_tenant_report(
-            "tenant_program_dashboard_insights",
+            "tenant_program_dashboard_insights_v2",
             ctx.tenant_id,
             cache_params,
             lambda: compute_program_dashboard_insights(
