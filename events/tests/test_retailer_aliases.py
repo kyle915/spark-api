@@ -117,6 +117,8 @@ query ConsumerBreakdownQuery($tenantId: ID!, $startDate: String, $endDate: Strin
     stateCount
     byWeek { weekStart consumers recaps }
     byStore { label kind consumers recaps }
+    byRetailer { label kind consumers recaps }
+    retailerCount
     byState { label kind consumers recaps }
   }
 }
@@ -355,6 +357,8 @@ class TestRetailerAliases(AmbassadorsGraphQLTestCase):
         self._visit(retailer=self._retailer("Kroger"), consumers=60)
 
     async def _stores(self, user=None):
+        """The chart by name, which is what an alias changes. ``byStore`` groups
+        by physical location instead, whatever each recap called the store."""
         res = await self._execute_mutation(
             FE_BREAKDOWN_QUERY,
             {"tenantId": str(self.tenant.id), "startDate": "2026-10-01", "endDate": "2026-10-31"},
@@ -363,7 +367,7 @@ class TestRetailerAliases(AmbassadorsGraphQLTestCase):
         )
         assert res.errors is None, res.errors
         data = res.data["tenantConsumerBreakdown"]
-        return {r["label"]: r["consumers"] for r in data["byStore"]}, data
+        return {r["label"]: r["consumers"] for r in data["byRetailer"]}, data
 
     def _snapshot(self):
         """Everything that must never change: retailers and stored names."""
@@ -504,7 +508,14 @@ class TestRetailerAliases(AmbassadorsGraphQLTestCase):
         before = await sync_to_async(self._snapshot)()
         as_typed = {"HEB": 205, "H-E-B": 40, "Heb 725": 7, "HEB #725": 3, "Kroger": 60}
         stores, data = await self._stores()
-        assert stores == as_typed and data["total"] == 315 and data["storeCount"] == 5
+        assert stores == as_typed and data["total"] == 315 and data["retailerCount"] == 5
+
+        # Every visit here is at one address, so two spellings of one store are
+        # already one location. A name with a store number stays apart.
+        by_store = {r["label"]: r["consumers"] for r in data["byStore"]}
+        assert by_store == {
+            "HEB — Austin, TX": 245, "Heb 725 — Austin, TX": 10, "Kroger — Austin, TX": 60,
+        }
 
         # Proposed: nothing moves.
         await sync_to_async(ra.propose_for_tenant)(self.tenant.id, use_ai=False)
@@ -557,7 +568,7 @@ class TestRetailerAliases(AmbassadorsGraphQLTestCase):
         }
         stores, data = await self._stores()
         assert stores == {"HEB": 245, "Heb 725": 7, "HEB #725": 3, "Kroger": 60}
-        assert data["total"] == 315 and data["storeCount"] == 4
+        assert data["total"] == 315 and data["retailerCount"] == 4
         # A brand's own user sees the same, tidied chart.
         client_stores, _ = await self._stores(user=self.brand_user)
         assert client_stores == stores
