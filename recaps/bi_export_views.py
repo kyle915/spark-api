@@ -312,8 +312,100 @@ def _handle_bi_csv_export(request: HttpRequest, dataset: str) -> HttpResponse:
     return resp
 
 
+def _handle_bi_recaps_xlsx_export(request: HttpRequest) -> HttpResponse:
+    import re
+
+    from brand_chat.views import _authenticated_user
+    from events.distributor_scope import _is_ignite_admin
+    from recaps.raw_excel_export import build_raw_recaps_xlsx
+    from utils.graphql.territory import normalize_chains, normalize_states
+
+    limited = _check_bi_export_rate_limit(request)
+    if limited is not None:
+        return limited
+
+    tenant, err_resp = _resolve_tenant_for_bi_request(request, dataset="recaps")
+    if err_resp is not None or tenant is None:
+        return err_resp or JsonResponse({"ok": False, "error": "Unauthorized."}, status=401)
+
+    using_feed_token = bool((request.GET.get("token") or "").strip())
+    auth_header = (request.META.get("HTTP_AUTHORIZATION") or "").strip()
+    using_mcp_bearer = auth_header.lower().startswith("bearer ")
+    resolved_user = None
+    if not using_feed_token and not using_mcp_bearer:
+        resolved_user = _authenticated_user(request)
+        if _is_bi_export_denied_for_user(resolved_user, tenant.id):
+            return JsonResponse(
+                {
+                    "ok": False,
+                    "error": "Outside field agencies and distributor accounts cannot export consolidated brand recaps.",
+                },
+                status=403,
+            )
+
+    # Default strictly client-safe & approved-only for every caller.
+    raw_cs = (request.GET.get("client_safe") or request.GET.get("clientSafe") or "1").strip().lower()
+    wants_internal = raw_cs in {"0", "false", "no"}
+    is_admin = bool(resolved_user is not None and _is_ignite_admin(resolved_user))
+    client_safe = True if (not is_admin or not wants_internal) else False
+
+    start_d = _parse_date(request.GET.get("start_date") or request.GET.get("startDate"))
+    end_d = _parse_date(request.GET.get("end_date") or request.GET.get("endDate"))
+    raw_states = (request.GET.get("states") or "").strip()
+    raw_chains = (request.GET.get("chains") or "").strip()
+    states = [s.strip() for s in raw_states.split(",") if s.strip()] if raw_states else None
+    chains = [c.strip() for c in raw_chains.split(",") if c.strip()] if raw_chains else None
+    event_type = (request.GET.get("event_type") or request.GET.get("eventType") or "").strip() or None
+    retailer = (request.GET.get("retailer") or "").strip() or None
+
+    norm_states = sorted(normalize_states(states))
+    norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+    xlsx_bytes = build_raw_recaps_xlsx(
+        tenant,
+        start=start_d,
+        end=end_d,
+        states=norm_states or None,
+        chains=norm_chains or None,
+        client_safe=client_safe,
+        approved_only=True if client_safe else (
+            (request.GET.get("approved_only") or "1").strip().lower() not in {"0", "false", "no"}
+        ),
+        event_type=event_type,
+        retailer=retailer,
+    )
+
+    raw_slug = (tenant.slug or "brand").strip() or "brand"
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", raw_slug).strip("-") or "brand"
+    if start_d and end_d:
+        range_part = f"{start_d.isoformat()}-to-{end_d.isoformat()}"
+    elif start_d:
+        range_part = f"from-{start_d.isoformat()}"
+    elif end_d:
+        range_part = f"through-{end_d.isoformat()}"
+    else:
+        range_part = "all-dates"
+    mode = "approved-recaps" if client_safe else "recaps-internal"
+    filename = f"{slug}-{mode}-{range_part}.xlsx"
+
+    resp = HttpResponse(
+        xlsx_bytes,
+        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    resp["Content-Disposition"] = f'attachment; filename="{filename}"'
+    resp["Cache-Control"] = "private, no-store"
+    resp["X-Robots-Tag"] = "noindex, nofollow"
+    return resp
+
+
 @require_GET
 async def bi_csv_export_view(request: HttpRequest, dataset: str) -> HttpResponse:
     from utils.db import run_offthread
 
     return await run_offthread(_handle_bi_csv_export, request, dataset)
+
+
+@require_GET
+async def bi_recaps_xlsx_export_view(request: HttpRequest) -> HttpResponse:
+    from utils.db import run_offthread
+
+    return await run_offthread(_handle_bi_recaps_xlsx_export, request)
