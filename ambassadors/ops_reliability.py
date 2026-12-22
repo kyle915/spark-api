@@ -12,7 +12,8 @@ from statistics import median
 from typing import Any
 
 import strawberry
-from django.db.models import Min, Q
+from django.db.models import Max, Min, OuterRef, Q, Subquery
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from ambassadors.reliability import ON_TIME_GRACE_MINUTES, RECAP_ON_TIME_HOURS
@@ -25,6 +26,88 @@ from utils.graphql.permissions import (
 )
 
 
+def _wrapped_events(tenant_id: int | None, cutoff, now):
+    """Finished demos in the window, with ``ended`` when it is known.
+
+    Same idea of "finished" as the missing-recaps list: a scheduled demo ends
+    at its end time, and a walk-up demo, which has none, ends at its last
+    check-in or check-out once that is a few hours old. Demos with neither
+    (imports) count from the day after their date, with ``ended`` left empty.
+    Demos staff marked as owing no recap are left out.
+    """
+    from ambassadors.models import Attendance
+    from events.models import Event
+    from recaps.dismissals import exclude_dismissed_events
+    from recaps.filed import WALKIN_WRAP_GRACE_HOURS
+
+    last_punch = (
+        Attendance.objects.filter(event_id=OuterRef("pk"))
+        .order_by()
+        .values("event_id")
+        .annotate(_last=Max("clock_time"))
+        .values("_last")[:1]
+    )
+    day_ago = now - timedelta(days=1)
+    events = (
+        Event.objects.filter(exclude_from_dashboard=False)
+        .annotate(last_punch=Subquery(last_punch))
+        .annotate(ended=Coalesce("end_time", "last_punch"))
+        .filter(
+            Q(end_time__gte=cutoff, end_time__lt=now)
+            | Q(
+                end_time__isnull=True,
+                last_punch__gte=cutoff,
+                last_punch__lt=now - timedelta(hours=WALKIN_WRAP_GRACE_HOURS),
+            )
+            | Q(
+                end_time__isnull=True,
+                last_punch__isnull=True,
+                date__gte=cutoff,
+                date__lt=day_ago,
+            )
+        )
+        .exclude(Q(start_time__gt=now) | Q(date__gt=now))
+        .filter(
+            Q(request__isnull=True)
+            | (Q(request__deleted_at__isnull=True) & _confirmed_request_q())
+        )
+        .order_by()
+    )
+    if tenant_id is not None:
+        events = events.filter(tenant_id=int(tenant_id))
+    return exclude_dismissed_events(events)
+
+
+def _filed_recaps(event_ids):
+    """``(event id, filed at, approved, approved at)`` for every filed recap.
+    An empty stub made at check-out is not a filed recap."""
+    from recaps.filed import custom_filed_q, legacy_filed_q
+    from recaps.models import CustomRecap, Recap
+
+    for model, filed_q, sent in (
+        (CustomRecap, custom_filed_q(), "submitted_at"),
+        (Recap, legacy_filed_q(), "submited_at"),
+    ):
+        yield from (
+            model.objects.filter(event_id__in=event_ids, archived_at__isnull=True)
+            .filter(filed_q)
+            .order_by()
+            .values_list(
+                "event_id", Coalesce(sent, "created_at"), "approved", "approved_at"
+            )
+        )
+
+
+def _checked_in(event_ids) -> set[int]:
+    from ambassadors.models import Attendance
+
+    return set(
+        Attendance.objects.filter(
+            event_id__in=event_ids, source__name="clock_in", clock_time__isnull=False
+        ).values_list("event_id", flat=True)
+    )
+
+
 def field_reliability(tenant_id: int | None, days: int = 30, *, now=None) -> dict[str, Any]:
     """Counts over scheduled shifts that started in the last ``days`` days.
 
@@ -32,11 +115,11 @@ def field_reliability(tenant_id: int | None, days: int = 30, *, now=None) -> dic
       check-in is no later than the start plus the grace period. Walk-ups are
       left out because their start time is the check-in itself. Booked shifts
       with no check-in are counted separately, never as on time.
-    * Recap within a day: demos somebody checked in to that ended more than
-      24 hours ago. A demo whose recap never arrived counts as missed.
+    * Recap within a day: every demo somebody checked in to that ended more
+      than 24 hours ago, walk-ups included, whether or not the walk-up has been
+      confirmed yet. A demo whose recap never arrived counts as missed.
     """
     from ambassadors.models import AmbassadorEvent, Attendance
-    from recaps.models import CustomRecap, Recap
 
     now = now or timezone.now()
     cutoff = now - timedelta(days=max(1, min(int(days or 30), 180)))
@@ -54,9 +137,9 @@ def field_reliability(tenant_id: int | None, days: int = 30, *, now=None) -> dic
         bookings = bookings.filter(event__tenant_id=int(tenant_id))
 
     shifts = {
-        (event_id, ba_id): (source, start, end)
-        for event_id, ba_id, source, start, end in bookings.values_list(
-            "event_id", "ambassador_id", "source", "event__start_time", "event__end_time"
+        (event_id, ba_id): (source, start)
+        for event_id, ba_id, source, start in bookings.values_list(
+            "event_id", "ambassador_id", "source", "event__start_time"
         )
     }
     event_ids = bookings.values("event_id")
@@ -72,29 +155,26 @@ def field_reliability(tenant_id: int | None, days: int = 30, *, now=None) -> dic
 
     grace = timedelta(minutes=ON_TIME_GRACE_MINUTES)
     scheduled = checked_in = on_time = 0
-    worked_until: dict[int, Any] = {}
-    for key, (source, start, end) in shifts.items():
+    for key, (source, start) in shifts.items():
+        if source == AmbassadorEvent.SOURCE_WALKUP:
+            continue
+        scheduled += 1
         at = first_in.get(key)
-        if source != AmbassadorEvent.SOURCE_WALKUP:
-            scheduled += 1
-            if at is not None:
-                checked_in += 1
-                on_time += at <= start + grace
         if at is not None:
-            worked_until[key[0]] = end or start
+            checked_in += 1
+            on_time += at <= start + grace
 
     window = timedelta(hours=RECAP_ON_TIME_HOURS)
-    due = {eid: end for eid, end in worked_until.items() if end + window <= now}
+    ends = dict(_wrapped_events(tenant_id, cutoff, now).values_list("id", "ended"))
+    due = {
+        eid: ends[eid]
+        for eid in _checked_in(list(ends))
+        if ends[eid] is not None and ends[eid] + window <= now
+    }
     filed: dict[int, Any] = {}
-    for model in (CustomRecap, Recap):
-        for event_id, at in (
-            model.objects.filter(event_id__in=event_ids, archived_at__isnull=True)
-            .order_by()
-            .values_list("event_id")
-            .annotate(first=Min("created_at"))
-        ):
-            if at is not None and (event_id not in filed or at < filed[event_id]):
-                filed[event_id] = at
+    for event_id, at, _approved, _approved_at in _filed_recaps(list(due)):
+        if event_id not in filed or at < filed[event_id]:
+            filed[event_id] = at
     recaps_on_time = sum(
         1 for eid, end in due.items() if eid in filed and filed[eid] <= end + window
     )
@@ -112,61 +192,40 @@ def field_reliability(tenant_id: int | None, days: int = 30, *, now=None) -> dic
 def demo_completion(tenant_id: int | None, days: int = 30, *, now=None) -> dict[str, Any]:
     """Demos that ended in the last ``days`` days, counted at each step.
 
-    * Booked: on the calendar as confirmed, whether or not anyone was staffed.
+    * Booked: on the calendar as confirmed, whether or not anyone was staffed,
+      plus walk-up demos, which are created when somebody checks in.
     * Worked: somebody checked in. A filed recap also counts, because some
       brands do not use check-in, so each step is never larger than the last.
     * Filed and approved use the same rules as the missing-recaps list.
 
     ``client_wait_hours`` is the median time from a demo's end to its first
-    approval, which is when the client can see it. Demos with no end time are
+    approval, which is when the client can see it. Demos with no known end are
     left out and ``client_wait_demos`` says how many were measured.
     """
-    from ambassadors.models import Attendance
-    from events.models import Event
-    from recaps.filed import custom_filed_q, legacy_filed_q
-    from recaps.models import CustomRecap, Recap
+    from recaps.filed import events_missing_filed_recap
 
     now = now or timezone.now()
     cutoff = now - timedelta(days=max(1, min(int(days or 30), 180)))
-    events = (
-        Event.objects.filter(exclude_from_dashboard=False)
-        .filter(
-            Q(end_time__gte=cutoff, end_time__lt=now)
-            | Q(end_time__isnull=True, start_time__gte=cutoff, start_time__lt=now)
-        )
-        .filter(
-            Q(request__isnull=True)
-            | (Q(request__deleted_at__isnull=True) & _confirmed_request_q())
-        )
-        .order_by()
-    )
-    if tenant_id is not None:
-        events = events.filter(tenant_id=int(tenant_id))
-    ends = dict(events.values_list("id", "end_time"))
+    events = _wrapped_events(tenant_id, cutoff, now)
+    ends = dict(events.values_list("id", "ended"))
+    worked = _checked_in(list(ends))
 
-    worked = set(
-        Attendance.objects.filter(
-            event_id__in=events.values("id"),
-            source__name="clock_in",
-            clock_time__isnull=False,
-        ).values_list("event_id", flat=True)
-    )
     filed: set[int] = set()
     approved: set[int] = set()
     seen_at: dict[int, Any] = {}
-    for model, filed_q in ((CustomRecap, custom_filed_q()), (Recap, legacy_filed_q())):
-        for event_id, is_approved, at in (
-            model.objects.filter(event_id__in=events.values("id"), archived_at__isnull=True)
-            .filter(filed_q)
-            .order_by()
-            .values_list("event_id", "approved", "approved_at")
-        ):
-            filed.add(event_id)
-            if not is_approved:
-                continue
-            approved.add(event_id)
-            if at is not None and (event_id not in seen_at or at < seen_at[event_id]):
-                seen_at[event_id] = at
+    for event_id, _at, is_approved, at in _filed_recaps(list(ends)):
+        filed.add(event_id)
+        if not is_approved:
+            continue
+        approved.add(event_id)
+        if at is not None and (event_id not in seen_at or at < seen_at[event_id]):
+            seen_at[event_id] = at
+
+    # A request can hold two copies of one demo, with the recap on the other.
+    unfiled = set(
+        events_missing_filed_recap(events).values_list("id", flat=True)
+    )
+    ends = {eid: end for eid, end in ends.items() if eid in filed or eid in unfiled}
 
     waits = [
         max(0.0, (at - ends[eid]).total_seconds() / 3600)
