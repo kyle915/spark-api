@@ -30,6 +30,8 @@ from django.core.management.base import BaseCommand
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
+from utils.mobile_app import mobile_app_enabled
+
 logger = logging.getLogger(__name__)
 
 
@@ -64,6 +66,11 @@ class Command(BaseCommand):
         from ambassadors.push import _send_push_to_user_sync
         from recaps.filed import custom_filed_q, legacy_filed_q
         from recaps.models import CustomRecap, Recap
+
+        if not mobile_app_enabled():
+            # Phone push only. Sending nothing must not mark anyone as reminded.
+            self.stdout.write("The mobile app is retired. Nothing to send.")
+            return
 
         max_age_days = max(1, int(opts["max_age_days"]))
         grace_hours = max(0, int(opts["grace_hours"]))

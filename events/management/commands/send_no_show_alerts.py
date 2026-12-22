@@ -36,6 +36,8 @@ from datetime import timedelta
 from django.core.management.base import BaseCommand
 from django.utils import timezone
 
+from utils.mobile_app import mobile_app_enabled
+
 logger = logging.getLogger(__name__)
 
 # Ops asked to stop the "[Spark] N BAs not clocked in" digest (Aug 2026).
@@ -145,7 +147,7 @@ class Command(BaseCommand):
             )
         )
         nudged = 0
-        if not dry:
+        if not dry and mobile_app_enabled():
             from ambassadors.push import _send_push_to_user_sync
 
             for r in no_shows:

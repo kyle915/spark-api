@@ -41,6 +41,7 @@ from utils.graphql.permissions import (
 )
 from utils.graphql.relay import ensure_relay_mutation
 from utils.graphql.mixins import SparkGraphQLMixin, resolve_id_to_int
+from utils.mobile_app import NO_APP_NUDGE_MESSAGE, mobile_app_enabled
 from utils.utils import ROLE_ID, build_mutation_response
 from utils.gcs import (
     public_url,
@@ -8468,6 +8469,17 @@ class RecapMutations:
                     types.NudgeRecapResponse,
                     success=False,
                     message="Recap already filed — no nudge sent.",
+                    input_obj=input,
+                    devices_notified=0,
+                )
+
+            if not mobile_app_enabled():
+                # The nudge is a phone push, so it would reach nobody. Say so,
+                # and leave the row unmarked.
+                return build_mutation_response(
+                    types.NudgeRecapResponse,
+                    success=False,
+                    message=NO_APP_NUDGE_MESSAGE,
                     input_obj=input,
                     devices_notified=0,
                 )

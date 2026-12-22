@@ -118,6 +118,7 @@ from .services import (
 )
 from .envelopes import AmbassadorEventApplicationMailer, NotifyApplicationToClientMailer
 from utils.mailer import MailChain
+from utils.mobile_app import NO_APP_INVITE_MESSAGE, mobile_app_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -381,6 +382,14 @@ class AmbassadorMutations:
                 client_mutation_id=input.client_mutation_id,
             )
 
+        if not getattr(input, "approved", False) and not mobile_app_enabled():
+            # An offer could only be accepted in the phone app.
+            return InviteAmbassadorToShiftResponse(
+                success=False,
+                message=NO_APP_INVITE_MESSAGE,
+                client_mutation_id=input.client_mutation_id,
+            )
+
         # Cross-tenant double-booking guard: prevent overlapping assignments
         # unless the staff caller explicitly opts in with forceOverlap=true.
         target_start = getattr(event, "start_time", None) or getattr(
@@ -516,6 +525,8 @@ class AmbassadorMutations:
                     "This BA is already assigned to this shift."
                     if action == "already-approved"
                     else "Assigned — the BA is booked and notified."
+                    if mobile_app_enabled()
+                    else "Assigned. The ambassador is booked."
                 ),
                 client_mutation_id=input.client_mutation_id,
                 ambassador_event_uuid=strawberry.ID(str(ae.uuid)),
@@ -1076,6 +1087,15 @@ class AmbassadorMutations:
             return BulkInviteResponse(
                 success=False,
                 message="You do not have permission to invite BAs to this event.",
+                client_mutation_id=input.client_mutation_id,
+                invited=0,
+                skipped=len(input.ambassador_ids or []),
+            )
+
+        if not getattr(input, "approved", False) and not mobile_app_enabled():
+            return BulkInviteResponse(
+                success=False,
+                message=NO_APP_INVITE_MESSAGE,
                 client_mutation_id=input.client_mutation_id,
                 invited=0,
                 skipped=len(input.ambassador_ids or []),
