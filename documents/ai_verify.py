@@ -1,4 +1,9 @@
-"""OpenAI Vision + Native PDF auto-verification for BA compliance documents.
+"""OpenAI Vision + Native PDF auto-verification for BA certificates.
+
+Only certificates are ever sent (:data:`AI_READABLE_DOC_TYPES`). Government IDs
+and driver's licenses, and uploads marked "Other", are never sent to a model:
+staff review those by eye. The ambassador's name is not sent either; it is
+compared with the document here.
 
 Extracts holder name (cross-checked against the BA's profile), credential type,
 issuing state, certificate number, expiration date, blur/legibility, and
@@ -44,10 +49,24 @@ _DOC_TYPES = (
     "unreadable",
 )
 
+# The only documents a model may read. An allow-list, so a new document type is
+# private until someone decides otherwise. Never add an identity document.
+AI_READABLE_DOC_TYPES = frozenset({"food_handler", "alcohol_cert", "certification"})
+
+NOT_SENT_MESSAGE = (
+    "IDs and other personal documents are not scanned. Please review this one yourself."
+)
+
+
+def may_send_to_ai(doc_type: str | None) -> bool:
+    """Whether a document of this type may be sent to a model at all."""
+    return (doc_type or "").strip().lower() in AI_READABLE_DOC_TYPES
+
+
 _VERIFY_SYSTEM = (
-    "You inspect one Brand Ambassador compliance credential (TIPS, TABC, "
-    "ServSafe, Food Handler card, alcohol server permit, driver's license, "
-    "or government ID) uploaded as an image or PDF. Extract ONLY facts clearly "
+    "You inspect one Brand Ambassador compliance certificate (TIPS, TABC, "
+    "ServSafe, Food Handler card or alcohol server permit) "
+    "uploaded as an image or PDF. Extract ONLY facts clearly "
     "printed on the document; leave fields empty string if absent or illegible. "
     "Never invent dates or numbers. For expiresOn return YYYY-MM-DD when a clear "
     "expiration date is printed, otherwise empty string. For issuingState return "
@@ -305,7 +324,12 @@ def analyze_document_bytes(
     claimed_doc_type: str = "",
     timeout: float = 25.0,
 ) -> dict[str, Any]:
-    """Run OpenAI Vision / Native PDF extraction on one compliance document."""
+    """Run OpenAI Vision / Native PDF extraction on one certificate.
+
+    Any other kind of document returns an unchecked result and never leaves
+    Spark."""
+    if not may_send_to_ai(claimed_doc_type):
+        return interpret_verification(None)
     if not file_bytes or len(file_bytes) > _MAX_ANALYZE_BYTES:
         return interpret_verification(
             None, expected_name=expected_name, claimed_doc_type=claimed_doc_type
@@ -315,10 +339,11 @@ def analyze_document_bytes(
             None, expected_name=expected_name, claimed_doc_type=claimed_doc_type
         )
 
+    # A file name often holds the person's name, so only its ending is passed on.
+    ending = (filename or "").rsplit(".", 1)[-1].lower() if "." in (filename or "") else ""
+    safe_name = f"certificate.{ending if ending.isalnum() and len(ending) <= 5 else 'pdf'}"
     user_prompt = (
-        f"Claimed document type: {claimed_doc_type or 'unknown'}\n"
-        f"Expected ambassador name: {expected_name or 'unknown'}\n"
-        f"Filename: {(filename or 'document')[:120]}\n"
+        f"Claimed document type: {claimed_doc_type}\n"
         "Extract holder name, issuing state, certificate number, expiration date, "
         "legibility, and any mismatches or warnings."
     )
@@ -328,7 +353,7 @@ def analyze_document_bytes(
                 _VERIFY_SYSTEM,
                 user_prompt,
                 file_bytes=file_bytes,
-                filename=filename or "document.pdf",
+                filename=safe_name,
                 content_type=content_type or "application/pdf",
                 schema=_VERIFY_SCHEMA,
                 max_tokens=500,
@@ -354,7 +379,11 @@ def analyze_document_bytes(
 
 
 def analyze_ambassador_document(doc) -> dict[str, Any]:
-    """Download ``AmbassadorDocument`` bytes from GCS and run AI verification."""
+    """Download ``AmbassadorDocument`` bytes from GCS and run AI verification.
+
+    An ID is not even downloaded for this."""
+    if not may_send_to_ai(getattr(doc, "doc_type", "")):
+        return interpret_verification(None)
     blob = getattr(doc.file, "name", None) if getattr(doc, "file", None) else None
     if not blob:
         return interpret_verification(None)

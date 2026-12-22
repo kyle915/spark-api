@@ -406,7 +406,8 @@ class DocumentMutationsClient:
     async def analyze_ambassador_document(
         self, info: strawberry.Info, document_id: strawberry.ID
     ) -> VerifyDocumentResponse:
-        """Run on-demand OpenAI Vision / PDF extraction on one uploaded BA credential."""
+        """Run on-demand OpenAI Vision / PDF extraction on one BA certificate.
+        IDs and driver's licenses are refused and never sent."""
         try:
             await _require_admin(info)
             doc_pk = resolve_id_to_int(document_id)
@@ -414,7 +415,13 @@ class DocumentMutationsClient:
             return VerifyDocumentResponse(success=False, message=str(exc))
 
         def _analyze() -> tuple[bool, str, ComplianceDocumentDto | None]:
-            from documents.ai_verify import analyze_ambassador_document as run_verify
+            from documents.ai_verify import (
+                NOT_SENT_MESSAGE,
+                may_send_to_ai,
+            )
+            from documents.ai_verify import (
+                analyze_ambassador_document as run_verify,
+            )
 
             doc = (
                 AmbassadorDocument.objects.select_related(
@@ -425,6 +432,8 @@ class DocumentMutationsClient:
             )
             if doc is None:
                 return False, "Credential document not found.", None
+            if not may_send_to_ai(doc.doc_type):
+                return False, NOT_SENT_MESSAGE, serialize_compliance_document(doc)
             result = run_verify(doc)
             if not result.get("checked"):
                 return (
