@@ -95,12 +95,11 @@ class TestResendBaWelcome(EventsGraphQLTestCase):
         assert self.user.password == old_password
         assert len(mail.outbox) == 0
 
-    def test_apply_resets_and_sends(self):
+    def test_apply_sends_and_leaves_the_password_alone(self):
         old_password = self.user.password
         self._run("--apply")
         self.user.refresh_from_db()
-        assert self.user.password != old_password
-        assert self.user.requires_password_change is True
+        assert self.user.password == old_password
         assert Ambassador.objects.filter(user=self.user, is_active=True).exists()
         assert len(mail.outbox) == 1
         assert "Welcome to Spark" in mail.outbox[0].subject

@@ -107,6 +107,7 @@ class Command(BaseCommand):
         from staffing.cascade import _email_configured
         from staffing.rescue import mint_shift_confirm_token, shift_confirm_url
         from utils.mailer import is_placeholder_recipient_email
+        from utils.mobile_app import mobile_app_enabled
 
         lead_hours = max(1, int(opts["lead_hours"]))
         alert_hours = max(1, int(opts["alert_hours"]))
@@ -159,6 +160,7 @@ class Command(BaseCommand):
                 if c.ambassador_event_id and c.ambassador_event_id not in conf_by_ae:
                     conf_by_ae[c.ambassador_event_id] = c
 
+        app_on = mobile_app_enabled()
         sms_ready = sms_configured()
         email_ready = _email_configured()
 
@@ -171,7 +173,7 @@ class Command(BaseCommand):
             user = getattr(amb, "user", None)
             user_id = getattr(amb, "user_id", None)
 
-            has_push = bool(user_id and user_id in device_user_ids)
+            has_push = app_on and bool(user_id and user_id in device_user_ids)
             phone = normalize_us_phone(getattr(amb, "phone", None))
             can_sms = bool(
                 phone

@@ -41,6 +41,7 @@ from django.contrib.auth import get_user_model
 from django.db import connections
 from django.utils import timezone
 
+from utils.mobile_app import mobile_app_enabled
 from utils.outbound import block_if_suppressed
 from utils.expo_push import (
     ExpoPushClient,
@@ -208,6 +209,11 @@ async def send_push_to_user(
             "failed to record push notification for user_id=%s", user_id, exc_info=True
         )
 
+    # No phone to reach while the app is retired. The record above still feeds
+    # the notification bell on the web.
+    if not mobile_app_enabled():
+        return 0
+
     # Respect the BA's push opt-outs for discretionary categories. The inbox
     # record above is already written, so muting silences the banner without
     # losing history. Best-effort: a preference lookup failure must never
@@ -324,6 +330,8 @@ async def send_silent_update_check_push(
     Returns ``(ok_count, total_count)``. Best-effort per device: a bad
     ticket for one device never blocks the rest.
     """
+    if not mobile_app_enabled():
+        return 0, 0
     client = client or expo_push_client
 
     devices = await _db_sync(

@@ -26,6 +26,8 @@ from datetime import timedelta
 from django.core.management.base import BaseCommand
 from django.utils import timezone
 
+from utils.mobile_app import mobile_app_enabled
+
 logger = logging.getLogger(__name__)
 
 
@@ -52,6 +54,11 @@ class Command(BaseCommand):
         from ambassadors.models import Ambassador, PushDevice
         from ambassadors.push import _send_push_to_user_sync
         from jobs import models as jm
+
+        if not mobile_app_enabled():
+            # Phone push only. Sending nothing must not mark anyone as reminded.
+            self.stdout.write("The mobile app is retired. Nothing to send.")
+            return
 
         hours = max(1, int(opts["hours"]))
         dry = bool(opts["dry_run"])

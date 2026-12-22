@@ -616,6 +616,28 @@ class TestNudgeAmbassadorForRecap(AmbassadorsGraphQLTestCase):
         assert self.ambassador_event.recap_nudge_sent_at is None
 
     @pytest.mark.asyncio
+    async def test_says_nothing_was_sent_once_the_app_is_retired(self):
+        from ambassadors.models import PushDevice
+        from django.test import override_settings
+        from utils.mobile_app import NO_APP_NUDGE_MESSAGE
+
+        await sync_to_async(PushDevice.objects.create)(
+            user=self.ba_user, token="ExponentPushToken[old-phone]", platform="ios"
+        )
+        with override_settings(MOBILE_APP_ENABLED=False):
+            result = await self._execute_mutation(
+                NUDGE_MUTATION,
+                {"input": {"ambassadorEventUuid": str(self.ambassador_event.uuid)}},
+                self.endpoint_path,
+                user=self.admin,
+            )
+        payload = result.data["nudgeAmbassadorForRecap"]
+        assert payload["success"] is False
+        assert payload["message"] == NO_APP_NUDGE_MESSAGE
+        await sync_to_async(self.ambassador_event.refresh_from_db)()
+        assert self.ambassador_event.recap_nudge_sent_at is None
+
+    @pytest.mark.asyncio
     async def test_stamps_intentional_no_device_zero(self):
         # No PushDevice row — Expo returns 0 legitimately. Stamp so
         # ops see lastNudgedAt and bulk overdue skips the 12h window;

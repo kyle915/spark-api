@@ -397,7 +397,7 @@ def trigger_noshow_cascade_for_event(
             + (
                 f"Tap to claim in 1 click: {claim_url}"
                 if claim_url
-                else "Reply or open Spark if you can cover."
+                else "Reply if you can cover."
             )
         )
         delivery_audit.append(

@@ -359,7 +359,20 @@ class TestSendInvitationMailToAmbassadorMailer(AmbassadorsGraphQLTestCase):
         assert envelope.to_emails == [invitation.email]
         assert envelope.context["brand_name"] == self.tenant.name
         assert envelope.context["recipient_first_name"] == "there"
-        assert envelope.context["deep_link"].startswith("spark://my-gigs/")
+        # No web link set up for this brand or event: the button is left out.
+        assert envelope.context["deep_link"] == ""
+
+        self.event.walkup_code = "AB-1234"
+        await sync_to_async(self.event.save)(update_fields=["walkup_code"])
+        invitation = await sync_to_async(
+            AmbassadorInvitation.objects.select_related("job__event", "tenant").get
+        )(pk=invitation.pk)
+        envelope = await sync_to_async(
+            SendInvitationMailToAmbassadorMailer(invitation).envelope
+        )()
+        link = envelope.context["deep_link"]
+        assert link.startswith("http")
+        assert link.endswith("/checkin/AB-1234")
 
     @pytest.mark.asyncio
     async def test_send_invitation_mail_to_ambassador_mailer_template_renders(self):

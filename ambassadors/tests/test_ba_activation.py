@@ -70,11 +70,12 @@ class TestBaActivation(EventsGraphQLTestCase):
         rows = self._rows(self.ba_user)
         assert rows == []
 
-    def test_reset_service_sends_welcome_and_forces_change(self):
+    def test_reset_service_sends_welcome_and_leaves_the_password_alone(self):
+        before = self.ba_user.password
         msg = reset_ba_welcome_and_email("gabyiglesiaspr@gmail.com")
         assert "Welcome email sent" in msg
         self.ba_user.refresh_from_db()
-        assert self.ba_user.requires_password_change is True
+        assert self.ba_user.password == before
         assert len(mail.outbox) == 1
         assert "Welcome to Spark" in mail.outbox[0].subject
 

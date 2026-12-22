@@ -16,6 +16,7 @@ from events.sheet_event_confirmation_views import (
 )
 from pilot import views as pilot_views
 from utils.admin_ops_views import admin_ba_reliability_view
+from utils.mobile_app import mobile_app_view
 
 urlpatterns = [
     path(
@@ -47,7 +48,7 @@ urlpatterns = [
     ),
     path(
         "api/v270986/graphql/mobile",
-        csrf_exempt(
+        mobile_app_view(
             AsyncGraphQLView.as_view(
                 schema=schema_mobile,
                 graphql_ide="graphiql" if settings.DEBUG else None,
@@ -56,7 +57,7 @@ urlpatterns = [
     ),
     path(
         "api/v348263/graphql/mobile",
-        csrf_exempt(
+        mobile_app_view(
             AsyncGraphQLView.as_view(
                 schema=schema_mobile,
                 graphql_ide="graphiql" if settings.DEBUG else None,
