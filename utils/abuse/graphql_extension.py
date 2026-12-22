@@ -295,6 +295,11 @@ class GuardrailsExtension(SchemaExtension):
                         code="BULK_LIMIT", retry_after=1,
                     )
 
+            # One sign-in action per request, so the rules below count each one.
+            if sum(f.name.value in policy.LOGIN_FIELDS for f in roots) > 1:
+                raise RateLimitExceeded(policy.THROTTLE_MESSAGES["LOGIN_THROTTLED"],
+                                        code="LOGIN_THROTTLED", retry_after=60)
+
             # 3) rate limits — one round trip for every applicable rule
             rules, code_for_key = self._rules(identity, ip, root_names, root_args, lim)
             blocked = None
