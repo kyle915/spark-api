@@ -1036,6 +1036,7 @@ class Event(AddressGeoSyncMixin, models.Model):
             # nullable but that's fine — NULLs sort together and the leading
             # tenant column still narrows the scan.
             models.Index(fields=["tenant", "date"], name="ev_event_tenant_date_idx"),
+            models.Index(fields=["tenant", "end_time"], name="ev_event_tenant_end_idx"),
         ]
 
 

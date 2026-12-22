@@ -315,7 +315,8 @@ jobs:
       # from the previous deploy would otherwise leave the new
       # revision at 0%.
       #
-      # Right-sized to 1 vCPU / 2 GiB with --min-instances 0
+      # Right-sized to 1 vCPU / 2 GiB with --min-instances 1 (keeps one warm
+      # container to eliminate cold-start & DB pool spin-up latency)
       # and --cpu-boost: 1 vCPU captures ~90% of the compute savings while
       # 2 GiB (~$6/mo incremental) gives the 2 Hypercorn workers + Pillow /
       # WeasyPrint / photo-tagging crons headroom so concurrent jobs never
@@ -337,7 +338,7 @@ jobs:
               --project "$GCP_PROJECT_ID" \
               --cpu 1 \
               --memory 2Gi \
-              --min-instances 0 \
+              --min-instances 1 \
               --max-instances 10 \
               --timeout=900 \
               --cpu-boost \

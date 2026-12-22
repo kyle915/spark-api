@@ -943,6 +943,14 @@ class Attendance(models.Model):
     created_at = models.DateTimeField(auto_now_add=True, editable=False)
     updated_at = models.DateTimeField(auto_now=True)
 
+    class Meta:
+        indexes = [
+            models.Index(
+                fields=["event", "-clock_time"],
+                name="amb_att_ev_clock_desc_idx",
+            ),
+        ]
+
 
 # Models Related to the Ambassador Groups
 class GroupType(models.Model):

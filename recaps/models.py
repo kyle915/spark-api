@@ -1,5 +1,6 @@
 from uuid6 import uuid7
 from django.db import models
+from django.db.models import Q
 from django.conf import settings
 from django.utils import timezone
 from ambassadors.models import FileType, Ambassador
@@ -185,6 +186,10 @@ class Recap(models.Model):
             ),
             models.Index(fields=["submited_at"], name="rc_recap_submited_idx"),
             models.Index(fields=["shared_at"], name="rc_recap_shared_idx"),
+            models.Index(
+                fields=["event", "approved", "archived_at"],
+                name="rc_recap_ev_app_arch_idx",
+            ),
         ]
 
     @property
@@ -243,6 +248,15 @@ class RecapFile(models.Model):
 
     created_at = models.DateTimeField(auto_now_add=True, editable=False)
     updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        indexes = [
+            models.Index(
+                fields=["recap"],
+                condition=Q(file__isnull=False) & ~Q(file=""),
+                name="rc_rfile_r_nonempty_idx",
+            ),
+        ]
 
 
 class ConsumerEngagements(models.Model):
@@ -909,6 +923,19 @@ class CustomFieldValue(models.Model):
     created_at = models.DateTimeField(auto_now_add=True, editable=False)
     updated_at = models.DateTimeField(auto_now=True)
 
+    class Meta:
+        indexes = [
+            models.Index(
+                fields=["custom_recap", "custom_field"],
+                name="rc_cfv_cr_cf_idx",
+            ),
+            models.Index(
+                fields=["custom_recap"],
+                condition=~Q(value=""),
+                name="rc_cfv_cr_nonempty_idx",
+            ),
+        ]
+
 
 class CustomRecapFile(models.Model):
     id = models.BigAutoField(primary_key=True)
@@ -956,6 +983,15 @@ class CustomRecapFile(models.Model):
 
     created_at = models.DateTimeField(auto_now_add=True, editable=False)
     updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        indexes = [
+            models.Index(
+                fields=["custom_recap"],
+                condition=Q(url__isnull=False) & ~Q(url=""),
+                name="rc_crfile_cr_nonempty_idx",
+            ),
+        ]
 
 
 class RecapQualitySnapshot(models.Model):
