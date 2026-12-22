@@ -207,7 +207,9 @@ query B($tenantId: ID!, $startDate: String, $endDate: String) {
     storeCount
     stateCount
     byWeek { weekStart consumers recaps }
-    byStore { label kind consumers recaps }
+    byStore { label kind consumers recaps storeKey }
+    byRetailer { label kind consumers recaps }
+    retailerCount
     byState { label kind consumers recaps }
   }
 }
@@ -423,7 +425,7 @@ class TestConsumerBreakdownSchema(AmbassadorsGraphQLTestCase):
             ("BBQ Fest", "venue", 5000),
             ("Savor St Pete", "venue", 850),
             ("Costco", "named", 100),
-            ("Sunoco", "named", 28),
+            ("Sunoco — Austin, TX", "named", 28),
             ("", "missing", 12),
         ]
         assert b["storeCount"] == 4

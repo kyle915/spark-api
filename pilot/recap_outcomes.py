@@ -1,0 +1,142 @@
+"""Approved recaps as visits, for the reports built on ``CanonicalVisit``.
+
+A visit row only exists once a receipt is booked or an import runs, and one
+made from a receipt stays "scheduled" with no units. Reports that read visit
+rows alone therefore missed most demos and showed no units sold. These
+helpers fill the gap when a report is read. Nothing here is saved.
+"""
+
+from __future__ import annotations
+
+from datetime import date, timedelta
+from typing import Any
+
+from pilot.models import CanonicalVisit, ProviderSourceInclusionRule
+
+
+def recap_outcomes_by_event(tenant_id: int, start: date, end: date) -> dict[int, dict]:
+    """``{event id: {day, store, city, state, units, sampled}}`` from approved
+    recaps, on the same basis as the program report (``recap_facts``).
+    ``units`` / ``sampled`` are None when no recap recorded them."""
+    from recaps.explain_facts import recap_facts
+
+    out: dict[int, dict] = {}
+    for f in recap_facts(tenant_id, start, end):
+        event_id = f.get("event_id")
+        if not event_id:
+            continue
+        row = out.setdefault(
+            int(event_id),
+            {
+                "day": f["day"],
+                "store": f.get("store") or f.get("title_place") or "",
+                "city": f.get("city") or "",
+                "state": f.get("state") or "",
+                "units": None,
+                "sampled": None,
+            },
+        )
+        for target, source in (("units", "units"), ("sampled", "consumers")):
+            if f.get(source) is not None:
+                row[target] = (row[target] or 0) + int(f[source])
+    return out
+
+
+def fill_visit_outcomes(visits: list[Any], outcomes: dict[int, dict]) -> None:
+    """Set units / samples on in-memory ``visits`` from their event's recaps.
+
+    A number already on any visit of the event wins, and an event with
+    several visit rows is filled once, so nothing is counted twice.
+    """
+    for field, source in (
+        ("rep_observed_units", "units"),
+        ("samples_distributed", "sampled"),
+    ):
+        done = {
+            v.event_id for v in visits if v.event_id and getattr(v, field) is not None
+        }
+        for v in visits:
+            if not v.event_id or v.event_id in done:
+                continue
+            outcome = outcomes.get(v.event_id)
+            value = outcome.get(source) if outcome else None
+            if value is not None:
+                setattr(v, field, int(value))
+                done.add(v.event_id)
+
+
+def visits_from_recaps(
+    tenant, start: date, end: date, outcomes: dict[int, dict]
+) -> list[Any]:
+    """Visits for recapped events that no completed visit row covers.
+
+    Uses the event's open visit row when there is one (it holds the booked
+    costs), else an unsaved one. An event whose visit was completed,
+    cancelled, archived or left out of combined reporting is not re-added.
+    """
+    from events.models import Event
+    from brand_insights.facts import store_identity
+
+    in_window = {eid for eid, o in outcomes.items() if start <= o["day"] <= end}
+    if not in_window:
+        return []
+    excluded_providers: set[Any] = set(
+        ProviderSourceInclusionRule.objects.filter(
+            tenant=tenant, include_in_combined_reporting=False
+        ).values_list("provider_id", flat=True)
+    )
+    closed = {
+        CanonicalVisit.STATUS_COMPLETED,
+        CanonicalVisit.STATUS_CANCELLED,
+        CanonicalVisit.STATUS_ARCHIVED,
+    }
+    open_rows: dict[int, Any] = {}
+    settled: set[int] = set()
+    rows: list[Any] = list(
+        CanonicalVisit.objects.filter(tenant=tenant, event_id__in=in_window)
+        .select_related("primary_provider")
+        .prefetch_related("cost_lines")
+        .order_by("id")
+    )
+    for v in rows:
+        if (
+            v.status in closed
+            or v.exclude_from_aggregates
+            or v.primary_provider_id in excluded_providers
+        ):
+            settled.add(v.event_id)
+        else:
+            open_rows.setdefault(v.event_id, v)
+
+    out: list[Any] = [v for eid, v in open_rows.items() if eid not in settled]
+    missing = in_window - settled - set(open_rows)
+    for event in Event.objects.filter(tenant=tenant, id__in=missing).select_related(
+        "retailer"
+    ):
+        o = outcomes[event.id]
+        name = o["store"] or (event.retailer.name if event.retailer else "")
+        s_key, s_label, c_key, c_label = store_identity(
+            name, event.address or "", o["city"], o["state"]
+        )
+        out.append(
+            CanonicalVisit(
+                tenant=tenant,
+                event=event,
+                store_key=s_key,
+                store_label=s_label,
+                chain_key=c_key,
+                chain_label=c_label,
+                address=event.address or "",
+                city=o["city"],
+                state_code=o["state"],
+                market=o["city"] or o["state"],
+                visit_date=o["day"],
+                status=CanonicalVisit.STATUS_COMPLETED,
+            )
+        )
+    return out
+
+
+def recap_window(start: date, end: date) -> tuple[date, date]:
+    """A day wider each side: a visit is dated at the venue, a recap by event."""
+    return start - timedelta(days=1), end + timedelta(days=1)

@@ -3473,7 +3473,7 @@ def tenant_channel_split(
     """
     from ambassadors.models import Attendance
     from events.models import Event
-    from recaps.consumer_breakdown import consumer_rows
+    from recaps.consumer_breakdown import consumer_rows, locate_rows
     from recaps.recap_types import (
         CHANNEL_ONPREM,
         CHANNEL_RETAIL,
@@ -3519,6 +3519,8 @@ def tenant_channel_split(
             chains=norm_chains or None,
             **dist_kw,
         )
+        # Doors are physical stores, not store names: 40 Total Wines are 40.
+        rows_all = locate_rows(tenant_id, rows_all)
         rows_store = [
             r
             for r in rows_all
@@ -3758,7 +3760,7 @@ def tenant_channel_split(
         for r in rows_store:
             rt = r.get("recap_type") or RECAP_TYPE_RETAIL
             c = int(r.get("consumers") or 0)
-            place = (r.get("store") or "").strip().casefold()
+            place = r.get("door") or ""
             if rt == RECAP_TYPE_RETAIL:
                 retail_sampled += c
                 if place:
@@ -3770,7 +3772,7 @@ def tenant_channel_split(
 
         for r in rows_field:
             c = int(r.get("consumers") or 0)
-            place = (r.get("store") or "").strip().casefold()
+            place = r.get("door") or ""
             field_sampled += c
             if place:
                 field_venues.add(place)
@@ -3867,7 +3869,7 @@ def tenant_channel_split(
         }
 
     return cached_tenant_report(
-        "tenant_channel_split",
+        "tenant_channel_split_v2",
         tenant_id,
         cache_params,
         _compute,

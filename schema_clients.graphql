@@ -3661,6 +3661,8 @@ type ConsumerBreakdown {
   byState: [ConsumerBreakdownRow!]!
   storeCount: Int!
   stateCount: Int!
+  byRetailer: [ConsumerBreakdownRow!]!
+  retailerCount: Int!
 }
 
 type ConsumerBreakdownRow {
@@ -3668,6 +3670,7 @@ type ConsumerBreakdownRow {
   kind: String!
   consumers: Int!
   recaps: Int!
+  storeKey: String
 }
 
 """

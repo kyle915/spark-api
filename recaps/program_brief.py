@@ -624,7 +624,7 @@ def brief_facts(tenant_id: int, start: date, end: date) -> dict:
             ),
         }
 
-    stores = [row for row in breakdown["by_store"] if row["kind"] in LABELED_KINDS][:MAX_STORES]
+    stores = [row for row in breakdown["by_retailer"] if row["kind"] in LABELED_KINDS][:MAX_STORES]
     if stores:
         facts["stores"] = [
             {
