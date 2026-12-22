@@ -7,7 +7,7 @@ import pytest
 from django.utils import timezone
 
 from ambassadors.models import AmbassadorEvent, Attendance, Source
-from ambassadors.ops_reliability import field_reliability
+from ambassadors.ops_reliability import demo_completion, field_reliability
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
 from config.schema_client import schema_clients
 from recaps.models import Recap
@@ -52,8 +52,35 @@ class TestFieldReliability(AmbassadorsGraphQLTestCase):
         if recap_after is not None:
             recap = Recap.objects.create(name="R", event=event, created_by=self.sys)
             Recap.objects.filter(pk=recap.pk).update(
-                created_at=end + timedelta(hours=recap_after)
+                submited_at=end + timedelta(hours=recap_after)
             )
+        return event
+
+    def _walkup(self, *, hours_ago, recap_after=None, stub=False):
+        """Made by the check-in link: a date and punches, no start or end time."""
+        begin = self.now - timedelta(hours=hours_ago)
+        event = self.create_event(
+            name="Walk-up", tenant=self.tenant, address="1 St", date=begin,
+            start_time=None, end_time=None,
+        )
+        type(event).objects.filter(pk=event.pk).update(start_time=None, end_time=None)
+        AmbassadorEvent.objects.create(
+            ambassador=self.ba, event=event, tenant=self.tenant, is_approved=False,
+            source="walkup", created_by=self.sys,
+        )
+        for name, at in (("clock_in", begin), ("clock_out", begin + timedelta(hours=3))):
+            source, _ = Source.objects.get_or_create(name=name)
+            Attendance.objects.create(
+                ambassador=self.ba, event=event, source=source, clock_time=at,
+                created_by=self.sys,
+            )
+        if stub or recap_after is not None:
+            recap = Recap.objects.create(name="W", event=event, created_by=self.sys)
+            if recap_after is not None:
+                Recap.objects.filter(pk=recap.pk).update(
+                    submited_at=begin + timedelta(hours=3 + recap_after)
+                )
+        return event
 
     def test_counts(self):
         self._shift(hours_ago=72, late=5, recap_after=2)
@@ -68,9 +95,41 @@ class TestFieldReliability(AmbassadorsGraphQLTestCase):
         out = field_reliability(self.tenant.id, 30, now=self.now)
         assert out == {
             "days": 30, "scheduled_shifts": 5, "checked_in_shifts": 4,
-            "on_time_check_ins": 3, "demos_due_recap": 4, "recaps_within_day": 2,
+            "on_time_check_ins": 3, "demos_due_recap": 5, "recaps_within_day": 2,
+            "recaps_missing": 2,
+        }
+
+    def test_walkup_only_brand(self):
+        """Walk-up demos have no start or end time, and most brands use them."""
+        self._walkup(hours_ago=72, recap_after=2)
+        self._walkup(hours_ago=80, recap_after=30)
+        self._walkup(hours_ago=90, stub=True)     # empty check-out stub is not a recap
+        self._walkup(hours_ago=4)                 # checked out an hour ago
+        Recap.objects.filter(submited_at__isnull=False).update(approved=True)
+        for recap in Recap.objects.filter(approved=True):
+            Recap.objects.filter(pk=recap.pk).update(
+                approved_at=recap.submited_at + timedelta(hours=1)
+            )
+        out = field_reliability(self.tenant.id, 30, now=self.now)
+        assert out == {
+            "days": 30, "scheduled_shifts": 0, "checked_in_shifts": 0,
+            "on_time_check_ins": 0, "demos_due_recap": 3, "recaps_within_day": 1,
             "recaps_missing": 1,
         }
+        assert demo_completion(self.tenant.id, 30, now=self.now) == {
+            "days": 30, "booked": 3, "worked": 3, "filed": 2, "approved": 2,
+            "client_wait_hours": 17.0, "client_wait_demos": 2,
+        }
+
+    def test_steps_match_the_missing_recaps_list(self):
+        from recaps.filed import missing_recap_events_queryset
+
+        self._walkup(hours_ago=72, recap_after=2)
+        self._walkup(hours_ago=90, stub=True)
+        self._shift(hours_ago=60, late=0)
+        out = demo_completion(self.tenant.id, 30, now=self.now)
+        missing = missing_recap_events_queryset(now=self.now, tenant_id=self.tenant.id)
+        assert out["booked"] - out["filed"] == missing.count() == 2
 
     def test_nothing_measured(self):
         assert field_reliability(self.tenant.id, 30)["scheduled_shifts"] == 0
@@ -96,3 +155,50 @@ class TestFieldReliability(AmbassadorsGraphQLTestCase):
             assert (data is not None) is seen, res.errors
             if data is not None:
                 assert data["onTimeCheckIns"] == data["recapsWithinDay"] == 1
+
+    def test_demo_completion_steps_and_client_wait(self):
+        self._shift(hours_ago=72, late=5, recap_after=2)      # filed, approved
+        self._shift(hours_ago=96, late=5, recap_after=2)      # filed, approved
+        self._shift(hours_ago=120, late=5, recap_after=2)     # filed, waiting
+        self._shift(hours_ago=130, late=5)                    # worked, no recap
+        self._shift(hours_ago=140)                            # nobody came
+        self._shift(hours_ago=1, late=0)                      # still running
+        self._shift(hours_ago=24 * 60, late=0, recap_after=1)  # outside the window
+        recaps = list(Recap.objects.order_by("-event__start_time"))[:3]
+        Recap.objects.update(products_sold=1)
+        for recap, wait in zip(recaps[:2], (10, 30)):
+            Recap.objects.filter(pk=recap.pk).update(
+                approved=True, approved_at=recap.event.end_time + timedelta(hours=wait)
+            )
+
+        assert demo_completion(self.tenant.id, 30, now=self.now) == {
+            "days": 30, "booked": 5, "worked": 4, "filed": 3, "approved": 2,
+            "client_wait_hours": 20.0, "client_wait_demos": 2,
+        }
+
+    def test_completion_counts_a_recap_without_a_check_in_as_worked(self):
+        self._shift(hours_ago=72, recap_after=2)
+        Recap.objects.update(products_sold=1)
+        out = demo_completion(self.tenant.id, 30, now=self.now)
+        assert (out["worked"], out["filed"], out["client_wait_hours"]) == (1, 1, None)
+
+    @pytest.mark.asyncio
+    async def test_completion_is_staff_only(self):
+        from asgiref.sync import sync_to_async
+
+        await sync_to_async(self._shift)(hours_ago=72, late=5)
+        for role, email, seen in (
+            ("spark_admin", "dc_admin@t.com", True),
+            ("client", "dc_client@t.com", False),
+        ):
+            user = await sync_to_async(self.create_user)(
+                username=email, email=email, role=self.roles[role]
+            )
+            await sync_to_async(self.create_tenanted_user)(user=user, tenant=self.tenant)
+            res = await self._execute_query_authenticated(
+                query="query($t: ID) { demoCompletion(tenantId: $t) { booked worked } }",
+                user=user, endpoint_path=self.endpoint_path,
+                variables={"t": str(self.tenant.id)},
+            )
+            data = (res.data or {}).get("demoCompletion")
+            assert (data is not None) is seen, res.errors

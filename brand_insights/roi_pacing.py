@@ -10,7 +10,7 @@ demo dollar — never invents lift when POS/baseline inputs are missing.
 from __future__ import annotations
 
 import calendar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal
 from typing import Any, Literal
@@ -86,6 +86,7 @@ class PacingSummary:
     ntb_base: int = 0
     ntb_share_pct: float | None = None
     cost_per_ntb_trier: Decimal | None = None
+    labor_missing_visits: int = 0
 
 
 @dataclass(frozen=True)
@@ -102,6 +103,41 @@ class LeaderboardRow:
     ntb_consumers: int | None = None
     ntb_share_pct: float | None = None
     cost_per_ntb_trier: Decimal | None = None
+
+
+COST_RATES_HELD_NOTE = "Cost rates are hidden until every visit has its demo fee."
+
+
+def visits_missing_labor(
+    visits: list[CanonicalVisit],
+    lines_by_visit: dict[int, list[BrandCostLine]],
+    today: date,
+) -> int:
+    """Past visits with no demo fee on file. Their spend is receipts only, so any
+    "per dollar" or "cost per" figure over them would look better than it was."""
+    return sum(
+        1
+        for v in visits
+        if v.visit_date <= today
+        and not any(
+            line.category == BrandCostLine.CAT_DEMO_FEE and line.amount is not None
+            for line in lines_by_visit.get(v.id, [])
+        )
+    )
+
+
+def _withhold_cost_rates(rows: list[LeaderboardRow]) -> list[LeaderboardRow]:
+    held = [
+        replace(
+            r,
+            units_per_dollar=None,
+            revenue_per_dollar=None,
+            cost_per_ntb_trier=None,
+            note=COST_RATES_HELD_NOTE,
+        )
+        for r in rows
+    ]
+    return sorted(held, key=lambda r: (-(r.units or 0), r.group_label))
 
 
 def compute_ntb_economics(
@@ -599,6 +635,10 @@ def _compute_pacing_from_preloaded(
         ft_den = 0
         ntb_c, ntb_pct, cost_ntb = 0, None, None
 
+    labor_missing = visits_missing_labor(visits_list, lines_by_visit, today)
+    if labor_missing:
+        cost_ntb = None
+
     target = workspace_target(targets)
     expected = (
         quantize_money(target * elapsed_pct) if target is not None else None
@@ -628,6 +668,7 @@ def _compute_pacing_from_preloaded(
         ntb_base=ft_den,
         ntb_share_pct=ntb_pct,
         cost_per_ntb_trier=cost_ntb,
+        labor_missing_visits=labor_missing,
     )
 
 
@@ -834,6 +875,12 @@ def compute_roi_leaderboard(
         lines_by_visit = {}
         for line in lines:
             lines_by_visit.setdefault(line.canonical_visit_id, []).append(line)
+
+    finish = (
+        _withhold_cost_rates
+        if visits_missing_labor(visits, lines_by_visit, today)
+        else list
+    )
 
     # POS sales for the month window (matched rows from active import versions only).
     sales_qs = RetailerSalesRow.objects.filter(
@@ -1060,7 +1107,7 @@ def compute_roi_leaderboard(
                 ),
                 reverse=True,
             )
-            return fallback_rows
+            return finish(fallback_rows)
 
         # Count visits per store for visit_count attribution.
         visits_by_store: dict[str, int] = {}
@@ -1144,7 +1191,7 @@ def compute_roi_leaderboard(
             ),
             reverse=reverse,
         )
-        return rows
+        return finish(rows)
 
     # retailer / market buckets: fold in POS sales by store_key.
     rows = []
@@ -1233,7 +1280,7 @@ def compute_roi_leaderboard(
         ),
         reverse=True,
     )
-    return rows
+    return finish(rows)
 
 
 def upsert_budget_target(

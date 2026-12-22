@@ -3550,6 +3550,7 @@ def get_budget_pacing_and_roi_leaderboard(
     from decimal import Decimal
 
     from brand_insights.roi_pacing import (
+        COST_RATES_HELD_NOTE,
         _month_starts_ending_at,
         compute_budget_pacing,
         compute_roi_leaderboard,
@@ -3670,6 +3671,7 @@ def get_budget_pacing_and_roi_leaderboard(
         else:
             zero = Decimal("0.00")
             merged: dict[str, dict] = {}
+            rates_held = False
             for ms in _month_starts_ending_at(anchor_month, months_back):
                 for r in compute_roi_leaderboard(
                     access,
@@ -3697,6 +3699,8 @@ def get_budget_pacing_and_roi_leaderboard(
                     )
                     b["visit_count"] += int(r.visit_count)
                     b["demo_dollars"] += r.demo_dollars or zero
+                    # One month without demo fees understates the whole span.
+                    rates_held = rates_held or r.note == COST_RATES_HELD_NOTE
                     if r.units is not None:
                         b["units"] += int(r.units)
                         b["has_units"] = True
@@ -3717,18 +3721,18 @@ def get_budget_pacing_and_roi_leaderboard(
                 )
                 upd = (
                     quantize_money(Decimal(units_opt) / demo)
-                    if units_opt is not None and demo > zero
+                    if units_opt is not None and demo > zero and not rates_held
                     else None
                 )
                 rpd = (
                     quantize_money(sales_opt / demo)
-                    if sales_opt is not None and demo > zero
+                    if sales_opt is not None and demo > zero and not rates_held
                     else None
                 )
                 ntb_c = b["ntb_consumers"] if b["has_ntb"] else None
                 cost_ntb = (
                     quantize_money(demo / Decimal(ntb_c))
-                    if ntb_c and ntb_c > 0 and demo > zero
+                    if ntb_c and ntb_c > 0 and demo > zero and not rates_held
                     else None
                 )
                 leaderboard.append(
@@ -3744,7 +3748,7 @@ def get_budget_pacing_and_roi_leaderboard(
                         "ntb_consumers": ntb_c,
                         "ntb_share_pct": None,
                         "cost_per_ntb_trier": str(cost_ntb) if cost_ntb is not None else None,
-                        "note": None,
+                        "note": COST_RATES_HELD_NOTE if rates_held else None,
                     }
                 )
             leaderboard.sort(
@@ -3794,6 +3798,7 @@ def get_budget_pacing_and_roi_leaderboard(
         "pace_note": pacing.pace_note,
         "visit_count": int(pacing.visit_count),
         "incomplete_cost_visits": int(pacing.incomplete_cost_visits),
+        "labor_missing_visits": int(pacing.labor_missing_visits),
         "ntb_consumers": int(pacing.ntb_consumers or 0),
         "ntb_share_pct": pacing.ntb_share_pct,
         "cost_per_ntb_trier": (
@@ -3970,7 +3975,7 @@ def get_buyer_report_and_merchandising_lift(
     insights_data: dict = {}
     try:
         insights_data = cached_tenant_report(
-            "tenant_program_dashboard_insights_v2",
+            "tenant_program_dashboard_insights_v3",
             ctx.tenant_id,
             cache_params,
             lambda: compute_program_dashboard_insights(

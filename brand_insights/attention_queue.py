@@ -79,7 +79,7 @@ class AttentionQueue:
 
 
 _FLAG_ACTION_LABELS: dict[str, str] = {
-    "short_clock": "Review clock",
+    "short_clock": "Review check-in",
     "late_staff_filing": "Review filing",
     "duplicate_photo": "Review photo",
 }

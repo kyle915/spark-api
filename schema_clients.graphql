@@ -5365,6 +5365,7 @@ type DemoBudgetPacingAndLeaderboard {
   ntbConsumers: Int!
   ntbSharePct: Float
   costPerNtbTrier: String
+  laborMissingVisits: Int!
 }
 
 type DemoBudgetTargetItem {
@@ -5380,6 +5381,16 @@ type DemoBudgetTargetResult {
   ok: Boolean!
   reason: String
   target: DemoBudgetTargetItem
+}
+
+type DemoCompletion {
+  days: Int!
+  booked: Int!
+  worked: Int!
+  filed: Int!
+  approved: Int!
+  clientWaitHours: Float
+  clientWaitDemos: Int!
 }
 
 type DemoKitCustodyDto {
@@ -6378,6 +6389,16 @@ type FieldMarketingManager {
   phone: String!
 }
 
+type FieldReliability {
+  days: Int!
+  scheduledShifts: Int!
+  checkedInShifts: Int!
+  onTimeCheckIns: Int!
+  demosDueRecap: Int!
+  recapsWithinDay: Int!
+  recapsMissing: Int!
+}
+
 type FieldSamplingCalloutSummary {
   summary: String
 }
@@ -6779,6 +6800,22 @@ type HoursRuleCount {
 type HoursThreshold {
   key: String!
   value: Float!
+}
+
+type IgniteRateCard {
+  demoFee: String
+  includedHours: String!
+  extraHourRate: String
+  mileageRate: String
+  adminFeePercent: String!
+  adminFeeBases: [String!]!
+  updatedAt: String!
+}
+
+type IgniteRateCardResult {
+  ok: Boolean!
+  error: String
+  rateCard: IgniteRateCard
 }
 
 type IgniteStaffingRequestType {
@@ -10119,6 +10156,7 @@ type Query {
   recentLocationPings(withinMinutes: Int! = 30, tenantId: ID = null): [LocationPingType!]!
   staffingBoard(startDate: String!, endDate: String!, tenantId: ID = null): [StaffingBoardShift!]!
   fieldReliability(tenantId: ID = null, days: Int! = 30): FieldReliability
+  demoCompletion(tenantId: ID = null, days: Int! = 30): DemoCompletion
   calendarStaffingWeek(startDate: String!, endDate: String!, tenantId: ID = null): CalendarStaffingWeekPayload!
   staffingSearch(question: String = null, filter: StaffingSearchFilterInput = null): StaffingSearchResult
   clientLiveToken(tenantId: ID!): String!
@@ -13498,32 +13536,6 @@ type StaffingBoardBA {
   certStatus: String!
 }
 
-type FieldReliability {
-  days: Int!
-  scheduledShifts: Int!
-  checkedInShifts: Int!
-  onTimeCheckIns: Int!
-  demosDueRecap: Int!
-  recapsWithinDay: Int!
-  recapsMissing: Int!
-}
-
-type IgniteRateCard {
-  demoFee: String
-  includedHours: String!
-  extraHourRate: String
-  mileageRate: String
-  adminFeePercent: String!
-  adminFeeBases: [String!]!
-  updatedAt: String!
-}
-
-type IgniteRateCardResult {
-  ok: Boolean!
-  error: String
-  rateCard: IgniteRateCard
-}
-
 type StaffingBoardShift {
   eventUuid: String!
   eventId: String!
@@ -16127,13 +16139,13 @@ type UserType {
   isActive: Boolean!
   dateJoined: DateTime!
   status: UserStatusType!
-  id: ID!
-  lastName: String
-  email: String!
 
   """Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only."""
   username: String!
   firstName: String
+  id: ID!
+  lastName: String
+  email: String!
   archived: Boolean!
   verified: Boolean!
 }

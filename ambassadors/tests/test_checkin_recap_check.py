@@ -731,7 +731,7 @@ class TestRecapContradictions(_RecapCheckForm):
         res = self._check(self._values(sampled=40, cans=12))
 
         item = self._item(res, "clock_vs_schedule")
-        assert item["message"].startswith("You were on the clock 9h for a 4h shift.")
+        assert item["message"].startswith("You were checked in 9h for a 4h shift.")
 
     def test_clock_well_short_of_the_shift(self, monkeypatch):
         self._no_model(monkeypatch)
@@ -741,7 +741,7 @@ class TestRecapContradictions(_RecapCheckForm):
         res = self._check(self._values(sampled=40, cans=12))
 
         assert self._item(res, "clock_vs_schedule")["message"].startswith(
-            "You were on the clock 2h for a 4h shift."
+            "You were checked in 2h for a 4h shift."
         )
 
     def test_clock_within_tolerance_says_nothing(self, monkeypatch):

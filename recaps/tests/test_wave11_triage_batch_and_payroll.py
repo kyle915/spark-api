@@ -111,7 +111,7 @@ def test_clock_punches_flags_zero_punches_with_and_without_ba_reported_times():
     assert res["code"] == "clock_punches"
     assert res["label"] == "Clock punches"
     assert res["status"] == "flag"
-    assert res["detail"] == "No clock-in/out punches recorded (0h on timesheet)"
+    assert res["detail"] == "No check-in or check-out recorded (0h on timesheet)"
 
     reported = _base_facts(
         has_booking=False,
@@ -126,7 +126,7 @@ def test_clock_punches_flags_zero_punches_with_and_without_ba_reported_times():
     res_rep = _check_clock_punches(reported, [])
     assert res_rep["status"] == "flag"
     assert res_rep["detail"] == (
-        "No clock-in/out punches recorded (0h on timesheet) "
+        "No check-in or check-out recorded (0h on timesheet) "
         "· BA reported 11:00–15:00 (phone died)"
     )
 
@@ -139,21 +139,21 @@ def test_clock_punches_flags_open_clock_in_and_passes_complete_pair():
     facts = _base_facts()
     open_shift = _check_clock_punches(facts, [_punch("clock_in", t0)])
     assert open_shift["status"] == "flag"
-    assert open_shift["detail"] == "Clocked in with no clock-out punch recorded yet"
+    assert open_shift["detail"] == "Checked in with no check-out recorded yet"
 
     reopened = _check_clock_punches(
         facts,
         [_punch("clock_in", t0), _punch("clock_out", t1), _punch("clock_in", t2)],
     )
     assert reopened["status"] == "flag"
-    assert reopened["detail"] == "Clocked in with no clock-out punch recorded yet"
+    assert reopened["detail"] == "Checked in with no check-out recorded yet"
 
     complete = _check_clock_punches(
         facts,
         [_punch("clock_in", t0), _punch("clock_out", t1)],
     )
     assert complete["status"] == "pass"
-    assert complete["detail"] == "Clock-in and clock-out recorded"
+    assert complete["detail"] == "Check-in and check-out recorded"
 
 
 def test_evaluate_checks_hides_clock_punches_from_client_views():
