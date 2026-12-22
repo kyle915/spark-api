@@ -416,6 +416,13 @@ async def test_list_resolvers_annotate_photos_count_without_n1():
         captured_custom.append(kwargs["queryset"])
         return SimpleNamespace(edges=[], total_count=0)
 
+    async def _fake_connection(queryset, **kwargs):
+        if queryset.model is recap_models.Recap:
+            captured_legacy.append(queryset)
+        else:
+            captured_custom.append(queryset)
+        return SimpleNamespace(edges=[], total_count=0)
+
     root = recap_queries.RecapQueries()
     recaps_fn = recap_queries.RecapQueries.recaps
     custom_recaps_fn = recap_queries.RecapQueries.custom_recaps
@@ -463,6 +470,9 @@ async def test_list_resolvers_annotate_photos_count_without_n1():
                 recap_queries.CustomRecapQueriesService,
                 "get_connection",
                 _fake_custom_conn,
+            ),
+            patch.object(
+                recap_queries, "connection_from_queryset_async", _fake_connection
             ),
         ):
             await recaps_fn(root, info, first=25)
