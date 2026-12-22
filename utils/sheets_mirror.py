@@ -19,6 +19,7 @@ must never roll back a Request save. Wrap with try/except.
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
 import socket
@@ -32,7 +33,8 @@ from django.conf import settings
 from django.utils import timezone
 from google.oauth2 import service_account
 from google_auth_httplib2 import AuthorizedHttp
-from googleapiclient.discovery import build
+from googleapiclient.discovery import build, build_from_document
+from googleapiclient.discovery_cache import get_static_doc
 from googleapiclient.errors import HttpError
 
 from tenants.models import Tenant
@@ -180,7 +182,24 @@ def _execute_sheets(request: Any, *, op: str) -> dict:
     raise last_exc
 
 
-def _service():
+def _light_document() -> dict | None:
+    """The client library's own description of the Sheets API, without the
+    shape of each answer. Those are only used to write help text, which takes
+    about 60 MB and is written again for every ``svc.spreadsheets()``. The
+    calls that can be made, and what they send, are the same."""
+    content = get_static_doc("sheets", "v4")
+    if not content:
+        return None
+    document = json.loads(content)
+    document["schemas"] = {
+        name: {"id": name, "type": "object"} for name in document["schemas"]
+    }
+    return document
+
+
+def _service(*, light: bool = False):
+    """A Sheets client, or None without credentials. ``light`` leaves out the
+    library's help text, for jobs that must keep their memory small."""
     creds = _credentials()
     if not creds:
         return None
@@ -188,6 +207,9 @@ def _service():
         http = AuthorizedHttp(
             creds, http=httplib2.Http(timeout=_SHEETS_HTTP_TIMEOUT_SECONDS)
         )
+        document = _light_document() if light else None
+        if document:
+            return build_from_document(document, http=http)
         return build("sheets", "v4", http=http, cache_discovery=False)
     except Exception as e:
         logger.warning("sheets_mirror: failed to build service: %s", e)

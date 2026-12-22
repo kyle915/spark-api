@@ -10,7 +10,7 @@ Usage:
 
 from __future__ import annotations
 
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 
 
 class Command(BaseCommand):
@@ -32,3 +32,7 @@ class Command(BaseCommand):
             f"{result['ambiguous']} ambiguous"
             + (" (dry-run, nothing stored)" if result["dry_run"] else "")
         )
+        # Said last, so every other tab is already done. The caller retries on
+        # an error, and a repeated run changes nothing that is already right.
+        if result["not_stored"]:
+            raise CommandError(f"{result['not_stored']} tabs could not be stored")

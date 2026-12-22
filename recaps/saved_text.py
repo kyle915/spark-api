@@ -38,6 +38,8 @@ MARK_KEY = "answers"
 # "+" for every try that saved nothing. The job runs every three hours, so this
 # is a day of tries.
 WAITING = "waiting"
+# In its place once the tries are used up, until the next edit or approval.
+STOPPED = "stopped"
 _TRIES = 8
 
 _BUCKETS = ("stockout_risk", "reorder_opportunity", "manager_contact", "competitor_promo")
@@ -244,10 +246,27 @@ def _clear_tags(recap, is_custom: bool) -> None:
     from recaps.models import RecapAiReview
 
     RecapAiReview.objects.filter(
-        Q(extracted_at__isnull=False) | Q(feedback_extract__isnull=False),
+        Q(extracted_at__isnull=False)
+        | Q(feedback_extract__isnull=False)
+        | Q(feedback_source_hash=STOPPED),
         recap_id=recap.pk,
         is_custom=is_custom,
     ).update(feedback_extract=None, feedback_source_hash=WAITING, extracted_at=None)
+
+
+def tags_wait(recap_id: int, is_custom: bool) -> None:
+    """The comments changed while a model was reading them: read them later."""
+    from recaps.models import RecapAiReview
+
+    RecapAiReview.objects.update_or_create(
+        recap_id=recap_id,
+        is_custom=is_custom,
+        defaults={
+            "feedback_extract": None,
+            "feedback_source_hash": WAITING,
+            "extracted_at": None,
+        },
+    )
 
 
 def clear_saved_text(recap) -> None:
@@ -267,23 +286,28 @@ def _signals_changed(recap) -> bool:
         .first()
     )
     recap.store_signals = saved
-    mark = answers_mark(answer_rows([recap.pk]).get(recap.pk, []))
-    return not (isinstance(saved, dict) and saved.get(MARK_KEY) == mark)
+    if not isinstance(saved, dict):
+        return True
+    if MARK_KEY not in saved:
+        # Saved before the mark existed, so nothing says which answers these
+        # came from. Staff keep them, and a brand only gets what the answers
+        # still say (:func:`client_signals`). Working them out again by rule
+        # would lose what a model had read.
+        return False
+    return saved[MARK_KEY] != answers_mark(answer_rows([recap.pk]).get(recap.pk, []))
 
 
 def _tags_changed(recap, is_custom: bool) -> bool:
     from recaps.models import RecapAiReview
     from recaps.recap_ai import _feedback_snippets, _source_hash
 
-    digest = (
-        RecapAiReview.objects.filter(
-            recap_id=recap.pk, is_custom=is_custom, extracted_at__isnull=False
-        )
-        .values_list("feedback_source_hash", flat=True)
+    digest, made_at = (
+        RecapAiReview.objects.filter(recap_id=recap.pk, is_custom=is_custom)
+        .values_list("feedback_source_hash", "extracted_at")
         .first()
-    )
-    if digest is None:
-        return False
+    ) or (None, None)
+    if made_at is None:
+        return digest == STOPPED
     return digest != _source_hash(_feedback_snippets(recap.pk, is_custom))
 
 
@@ -328,7 +352,7 @@ def waiting_tags(tenant_id: int | None = None):
 def make_waiting_tags(*, tenant_id: int | None = None, until: float) -> int:
     """Make the waiting tags, for a scheduled job: one model call for each recap,
     none started after ``until`` (``time.monotonic``). A recap that gives nothing
-    is left alone after a few tries. How many recaps got an answer."""
+    is left alone after a few tries, until someone edits or approves it again. How many recaps got an answer."""
     from recaps.models import RecapAiReview
     from recaps.recap_ai import _api_key_configured, extract_recap_feedback
 
@@ -344,7 +368,7 @@ def make_waiting_tags(*, tenant_id: int | None = None, until: float) -> int:
         tried = mark.count("+") + 1
         # Still marked: too little text, or no answer from the model.
         left = RecapAiReview.objects.filter(pk=pk, feedback_source_hash=mark).update(
-            feedback_source_hash=f"{mark}+" if tried < _TRIES else ""
+            feedback_source_hash=f"{mark}+" if tried < _TRIES else STOPPED
         )
         made += not left
     return made

@@ -39,7 +39,7 @@ from recaps.recap_quality import (
     _is_blank,
     deterministic_quality_flags,
 )
-from recaps.saved_text import SENTENCE_END_RE
+from recaps.saved_text import SENTENCE_END_RE, tags_wait
 from recaps.shared_answers import is_private_label
 from utils.ai_text import (
     AiUnavailable,
@@ -461,6 +461,9 @@ def extract_recap_feedback(recap_id: int, is_custom: bool) -> None:
         return
     payload = _clean_extract(raw, source)
     try:
+        if _source_hash(_feedback_snippets(int(recap_id), bool(is_custom))) != digest:
+            tags_wait(int(recap_id), bool(is_custom))
+            return
         _save_extract(int(recap_id), bool(is_custom), digest, payload)
     except Exception:
         logger.warning("recap feedback extract save failed recap=%s", recap_id)

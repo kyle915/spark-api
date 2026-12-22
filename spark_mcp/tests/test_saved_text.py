@@ -375,6 +375,29 @@ def test_an_edit_elsewhere_keeps_both_copies(brand):
     assert "Low on cans" in brand.pages(BRAND)["account map"]
 
 
+def test_signals_saved_before_the_mark_are_kept(brand):
+    """Nothing says which answers they came from, and the rules cannot find
+    again what a model read."""
+    recap = brand.file(FIRST)
+    written = {
+        **recap.store_signals,
+        "stockout_risk": {"flagged": True, "detail": "Shelf nearly empty by five"},
+    }
+    del written[MARK_KEY]
+    recap_models.CustomRecap.objects.filter(pk=recap.pk).update(store_signals=written)
+
+    brand.approve(recap)
+    recap.refresh_from_db()
+    assert recap.store_signals == written
+
+    brand.edit(recap, CORRECTED)
+    recap.refresh_from_db()
+    assert recap.store_signals == written
+    # The brand still only gets what the answers say now.
+    page = brand.pages(BRAND)["account map"]
+    assert "9 cans left" in page and "nearly empty" not in page
+
+
 def test_a_failed_rebuild_leaves_nothing(brand):
     recap = brand.file(FIRST)
     brand.save_tags(recap)
@@ -458,6 +481,53 @@ def test_the_scheduled_job_gives_up_on_a_comment_that_gives_nothing(brand, setti
             assert runs < 20
     assert runs > 1
     assert brand.tags(recap) is None
+
+
+def test_a_comment_the_job_gave_up_on_is_tried_again_after_an_edit(brand, settings):
+    settings.OPENAI_API_KEY = "test"
+    recap = brand.file(FIRST)
+    brand.save_tags(recap)
+    brand.edit(recap, CORRECTED)
+    brand.approve(recap)
+
+    def job(answer):
+        with (
+            patch("recaps.recap_ai.generate_json", side_effect=answer) as model,
+            patch("recaps.recap_ai.moderate_content", return_value={"flagged": False}),
+        ):
+            make_waiting_tags(until=time.monotonic() + 60)
+        return model.call_count
+
+    runs = 0
+    while waiting_tags(brand.tenant.id).exists():
+        assert job(AiUnavailable("down")) == 1
+        runs += 1
+        assert runs < 20
+    assert job([TAGS]) == 0
+
+    brand.edit(recap, FIRST)
+    assert job([TAGS]) == 1
+    assert brand.tags(recap)["themes"] == TAGS["themes"]
+
+
+def test_a_comment_edited_during_the_model_call_waits_for_the_next_run(brand, settings):
+    settings.OPENAI_API_KEY = "test"
+    recap = brand.file(FIRST)
+    brand.save_tags(recap)
+    brand.edit(recap, CORRECTED)
+    brand.approve(recap)
+
+    def edited_meanwhile(*_args, **_kwargs):
+        brand.edit(recap, FIRST)
+        return TAGS
+
+    for answer, made in ((edited_meanwhile, 0), (lambda *_a, **_k: TAGS, 1)):
+        with (
+            patch("recaps.recap_ai.generate_json", side_effect=answer),
+            patch("recaps.recap_ai.moderate_content", return_value={"flagged": False}),
+        ):
+            assert make_waiting_tags(until=time.monotonic() + 60) == made
+        assert (brand.tags(recap) is not None) == bool(made)
 
 
 def test_every_way_to_approve_refreshes_the_copies(brand):
