@@ -401,6 +401,8 @@ def test_unit_ambassador_and_brand_clients_and_cross_tenant_are_rejected():
             "recaps.mutations.resolve_request_user_access",
             new=AsyncMock(return_value=("client", False, False, "client@brand.com")),
         ),
+        patch("recaps.mutations._opens_recap", return_value=True),
+        patch("recaps.mutations.refuse_distributor_write", new=AsyncMock()),
         patch(
             "recaps.mutations._find_custom_recap_file_by_flexible_id",
             return_value=file_row,
@@ -713,6 +715,10 @@ if not _IS_SQLITE:
         @pytest.mark.asyncio
         async def test_ambassador_and_clients_and_cross_tenant_rejected(self):
             recap = await sync_to_async(self._make_recap)(self.tenant, self.event)
+            # A brand opens approved recaps only.
+            await recap_models.CustomRecap.objects.filter(pk=recap.pk).aupdate(
+                approved=True
+            )
             rec_file = await sync_to_async(self._make_file)(
                 recap, category=self.cat_table
             )

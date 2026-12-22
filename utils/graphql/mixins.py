@@ -320,7 +320,8 @@ class SparkGraphQLMixin:
         info: strawberry.Info,
         filters: SparkGraphQLInput | None = None,
     ) -> int | str | None:
-        """Resolve tenant id for queries; restrict only for client role."""
+        """Resolve tenant id for queries. Only Ignite staff may name any brand;
+        everyone else gets one they are an active member of, or an error."""
         filters_tenant_id = getattr(filters, "tenant_id", None)
         user = await self.get_user(info)
         role_slug = self.get_role_slug(user)
@@ -332,7 +333,10 @@ class SparkGraphQLMixin:
             except (TypeError, ValueError, GraphQLError) as exc:
                 raise GraphQLError("Invalid tenant ID.") from exc
 
-        if role_slug == "client":
+        if role_slug == "client" or (
+            resolved_tenant_id is not None
+            and not await self.is_admin_request(info, user=user)
+        ):
             tenant = await self.get_user_tenant(
                 info,
                 tenant_id=resolved_tenant_id,
@@ -340,6 +344,64 @@ class SparkGraphQLMixin:
             return tenant.id
 
         return resolved_tenant_id
+
+
+# Tables with no tenant column of their own, and how to reach their brand.
+_TENANT_PATHS = {
+    "CompanyFile": ("companies_cover__tenant_id", "companies_profile_image__tenant_id"),
+    "CompanyReview": ("company__tenant_id",),
+    "JobFile": ("job__tenant_id",),
+    "JobRequirementFile": ("job_requirement__tenant_id",),
+    "PayTiming": ("company_review__company__tenant_id",),
+    "ReviewScore": ("company_review__company__tenant_id",),
+}
+
+
+def _row_tenants(model_class, row_id) -> set[int]:
+    """The brand(s) a row belongs to; empty when it is shared or unknown."""
+    if any(f.attname == "tenant_id" for f in model_class._meta.concrete_fields):
+        paths = ("tenant_id",)
+    else:
+        paths = _TENANT_PATHS.get(model_class.__name__, ())
+    if not paths:
+        return set()
+    rows = model_class.objects.filter(id=row_id).values_list(*paths)
+    return {tenant for row in rows for tenant in row if tenant is not None}
+
+
+def foreign_parent(model_class, values: dict, user) -> str | None:
+    """Name of the first link in ``values`` ({"job_id": ...}) to a row of a
+    brand ``user`` is not on, or None. An ambassador belongs to no brand, so
+    theirs is any brand that deals with them, and always their own."""
+    from events.queries import brand_ambassadors
+
+    mine: set | None = None
+    for field in model_class._meta.concrete_fields:
+        raw = values.get(field.attname)
+        if not field.is_relation or raw is None or field.name == "tenant":
+            continue
+        try:
+            row_id = resolve_id_to_int(raw)
+        except (TypeError, ValueError, GraphQLError):
+            continue  # save() reports a bad id
+        if mine is None:
+            mine = set(
+                TenantedUser.objects.filter(user=user, is_active=True).values_list(
+                    "tenant_id", flat=True
+                )
+            )
+        parent = field.related_model
+        if parent.__name__ == "Ambassador":
+            known = (
+                parent.objects.filter(pk=row_id, user=user).exists()
+                or brand_ambassadors(mine).filter(pk=row_id).exists()
+            )
+        else:
+            known = _row_tenants(parent, row_id) <= mine
+        if not known:
+            name = str(field.verbose_name)
+            return f"{name[:1].upper()}{name[1:]}"
+    return None
 
 
 class BaseMutationService(SparkGraphQLMixin):
@@ -631,6 +693,7 @@ class BaseMutationService(SparkGraphQLMixin):
             tenant = await self.get_tenant(self.user, tenant_id)
             self.tenant_id = tenant.id
             self.tenant_id = await self._existing_row_tenant_for_member(row_id)
+            await self._assert_parents_are_own_brand()
             return self
 
         if self.is_spark_schema and tenant_id:
@@ -638,7 +701,18 @@ class BaseMutationService(SparkGraphQLMixin):
         else:
             tenant = await self.get_tenant(self.user, tenant_id)
             self.tenant_id = tenant.id
+        if not self.is_spark_schema:
+            await self._assert_parents_are_own_brand()
         return self
+
+    async def _assert_parents_are_own_brand(self) -> None:
+        """A non-admin may not hang a row off another brand's job, event,
+        company and so on: the answer would read that record back."""
+        name = await sync_to_async(foreign_parent)(
+            self.get_model(), vars(self.input), self.user
+        )
+        if name:
+            raise GraphQLError(f"{name} not found.")
 
     async def _caller_is_admin(self) -> bool:
         """DB-backed admin check (``_is_admin_access``). Never the JWT
@@ -679,8 +753,8 @@ class BaseMutationService(SparkGraphQLMixin):
         caller is an active member of it. Raises "<Model> not found."
         otherwise.
 
-        Models without a tenant column keep the previous behaviour (no
-        tenant to check or reassign)."""
+        A model without a tenant column is checked through its parent
+        (_TENANT_PATHS); a file nothing points at yet is its uploader's."""
         model_class = self.get_model()
         label = getattr(model_class._meta, "verbose_name", None) or model_class.__name__
         label = str(label)[:1].upper() + str(label)[1:]
@@ -698,7 +772,16 @@ class BaseMutationService(SparkGraphQLMixin):
         def _load():
             qs = model_class.objects.filter(id=resolved_id)
             if not has_tenant:
-                return qs.exists(), None, False
+                tenants = _row_tenants(model_class, resolved_id)
+                if not tenants:
+                    return qs.filter(created_by=user).exists(), None, False
+                return (
+                    TenantedUser.objects.filter(
+                        user=user, tenant_id__in=tenants, is_active=True
+                    ).exists(),
+                    None,
+                    False,
+                )
             rows = list(qs.values_list("tenant_id", flat=True)[:1])
             if not rows:
                 return False, None, False
@@ -780,7 +863,10 @@ class BaseMutationService(SparkGraphQLMixin):
                 resolved_id = resolve_id_to_int(model_id)
             except (TypeError, ValueError, GraphQLError):
                 raise GraphQLError(f"Invalid ID: {model_id}")
-            model = await sync_to_async(model_class.objects.get)(id=resolved_id)
+            try:
+                model = await sync_to_async(model_class.objects.get)(id=resolved_id)
+            except model_class.DoesNotExist:
+                raise GraphQLError(f"{model_class.__name__} not found.")
             if self.user:
                 setattr(model, "updated_by", self.user)
         else:

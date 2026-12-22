@@ -27,6 +27,7 @@ from django.utils import timezone
 from graphql import GraphQLError
 from strawberry.scalars import JSON
 
+from events.distributor_scope import hears_about_brand, is_distributor_scoped_user
 from events.models import Event
 from staffing.cascade import trigger_noshow_cascade_for_event
 from staffing.matching import compute_smart_ba_matches
@@ -250,6 +251,7 @@ def _notify_brand_staffing_request_updated(
         if row.requested_by_id:
             req_pair = (
                 User.objects.filter(pk=row.requested_by_id, is_active=True)
+                .filter(hears_about_brand(row, user="pk"))
                 .exclude(email__in=_SYNTHETIC_SYSTEM_EMAILS)
                 .values_list("id", "email")
                 .first()
@@ -262,6 +264,7 @@ def _notify_brand_staffing_request_updated(
 
         admin_members = list(
             WorkspaceMembership.objects.filter(
+                hears_about_brand(),
                 tenant_id=row.tenant_id,
                 status=WorkspaceMembership.STATUS_ACTIVE,
                 provider__isnull=True,
@@ -280,6 +283,7 @@ def _notify_brand_staffing_request_updated(
         if not admin_members:
             tu_members = list(
                 TenantedUser.objects.filter(
+                    hears_about_brand(),
                     tenant_id=row.tenant_id,
                     is_active=True,
                     user__is_active=True,
@@ -414,6 +418,30 @@ def _resolve_event(identifier: str, scope_tenant_id: int | None) -> Event | None
             return qs.filter(id=int(clean)).first()
         except (ValueError, TypeError):
             return None
+
+
+def _events_of_brand(identifiers: List[str] | None, tenant_id: int) -> list[str]:
+    """The event ids (row id, relay id or uuid) that belong to this brand, as
+    they were sent."""
+    asked: list[tuple[str, int | uuid_lib.UUID]] = []
+    for raw in identifiers or []:
+        clean = str(raw).strip()
+        try:
+            asked.append((raw, uuid_lib.UUID(clean)))
+        except ValueError:
+            try:
+                asked.append((raw, int(resolve_id_to_int(clean))))
+            except (GraphQLError, TypeError, ValueError):
+                continue
+    if not asked:
+        return []
+    own = Event.objects.filter(
+        Q(pk__in=[ref for _raw, ref in asked if isinstance(ref, int)])
+        | Q(uuid__in=[ref for _raw, ref in asked if not isinstance(ref, int)]),
+        tenant_id=tenant_id,
+    ).values_list("pk", "uuid")
+    kept = {ref for row in own for ref in row}
+    return [raw for raw, ref in asked if ref in kept]
 
 
 # ---------------------------------------------------------------------------
@@ -667,9 +695,11 @@ class IgniteStaffingQueries:
         tenant_id: strawberry.ID | None = None,
         limit: int | None = 20,
     ) -> List[SmartBaMatch]:
-        """Ranked BA shortlist with contact fields — client / staff only."""
+        """Ranked BA shortlist with contact fields. Ignite staff only; anyone
+        else gets an empty list."""
         access = _StaffingAccess()
-        scope = await access.scope_tenant_id(info)
+        if not await access.is_ignite_staff(info):
+            return []
 
         try:
             cap = int(limit) if limit is not None else 20
@@ -681,7 +711,7 @@ class IgniteStaffingQueries:
             event_pk: int | None = None
 
             if event_id is not None:
-                event = _resolve_event(str(event_id), scope)
+                event = _resolve_event(str(event_id), None)
                 if event is None:
                     return []
                 target_tenant = int(event.tenant_id)
@@ -691,11 +721,7 @@ class IgniteStaffingQueries:
                     tid = resolve_id_to_int(tenant_id)
                 except Exception:
                     return []
-                if scope is not None and tid != scope:
-                    return []
                 target_tenant = tid
-            elif scope is not None:
-                target_tenant = scope
             else:
                 return []
 
@@ -719,8 +745,12 @@ class IgniteStaffingQueries:
     ) -> List[IgniteStaffingRequestType]:
         access = _StaffingAccess()
         scope = await access.scope_tenant_id(info)
+        user = await access.get_user(info)
 
         def _load() -> List[IgniteStaffingRequestType]:
+            # A request covers the whole brand's stores and dates.
+            if scope is not None and is_distributor_scoped_user(user, scope):
+                return []
             qs = IgniteStaffingRequest.objects.select_related(
                 "tenant", "requested_by", "assigned_ops_owner"
             ).order_by("-created_at", "-id")
@@ -749,16 +779,17 @@ class IgniteStaffingQueries:
         tenant_id: strawberry.ID | None = None,
         first: int | None = 50,
     ) -> List[NoShowCascadeAlertType]:
+        """No-shows and who was asked to cover. Ignite staff only; anyone else
+        gets an empty list."""
         access = _StaffingAccess()
-        scope = await access.scope_tenant_id(info)
+        if not await access.is_ignite_staff(info):
+            return []
 
         def _load() -> List[NoShowCascadeAlertType]:
             qs = NoShowCascadeAlert.objects.select_related(
                 "tenant", "event"
             ).order_by("-created_at", "-id")
-            if scope is not None:
-                qs = qs.filter(tenant_id=scope)
-            elif tenant_id is not None:
+            if tenant_id is not None:
                 try:
                     qs = qs.filter(tenant_id=resolve_id_to_int(tenant_id))
                 except Exception:
@@ -816,7 +847,7 @@ class IgniteStaffingMutations:
                 requested_ba_count=ba_count,
                 requested_dates=list(input.requested_dates or []),
                 requested_stores=list(input.requested_stores or []),
-                event_ids=list(input.event_ids or []),
+                event_ids=_events_of_brand(input.event_ids, tenant.id),
                 notes=(input.notes or "").strip()[:4000],
             )
 

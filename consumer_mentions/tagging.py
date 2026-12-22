@@ -54,6 +54,7 @@ from recaps.feedback_themes import (
 )
 from recaps.models import CustomFieldValue
 from recaps.scoped_ai import _BA_NAME_FIELD_RE
+from recaps.shared_answers import is_private_label
 from recaps.tenant_overview import _event_date_expr
 from utils.ai_text import AiUnavailable, generate_json
 
@@ -189,7 +190,7 @@ def recap_comments(tenant_id: int) -> dict[str, list[Comment]]:
 
     for recap_id, name, value, first, last, external in _competitor_rows(tenant_id).iterator():
         _note(first, last, external)
-        if _BA_NAME_FIELD_RE.search(name or ""):
+        if _BA_NAME_FIELD_RE.search(name or "") or is_private_label(name):
             continue
         raw.append((f"C{recap_id}", KIND_COMPETITOR, value))
 

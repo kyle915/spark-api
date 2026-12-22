@@ -25,6 +25,7 @@ from recaps.drop_off_locations import (
 from events.event_confirmations import PRODUCT_CATEGORY_SEPARATOR
 from recaps.products_sampled import is_products_sampled_field
 from recaps.sample_qty import sample_qty_labels
+from recaps.shared_answers import is_private_label, shared_answer
 from recaps.signoff import signature_data_url, signature_pdf_html
 from recaps.template_fallback import is_activation_template
 from recaps.types import (
@@ -448,6 +449,7 @@ def _custom_field_sections(
     recap,
     *,
     client_safe: bool = False,
+    include_internal_notes: bool = False,
     headline_numbers: set[int] | None = None,
     redundant_names: set[str] | None = None,
 ) -> dict[str, list[tuple[str, object]]]:
@@ -455,7 +457,8 @@ def _custom_field_sections(
 
     Drop-off Locations answers stay structured (a list of stops) so the
     renderer can print one row per stop. When ``client_safe=True``, internal
-    ops/retro prompts and exact header/metric echoes are omitted."""
+    ops/retro prompts and exact header/metric echoes are omitted. Every recap
+    PDF can reach the brand, so each answer follows ``shared_answer``."""
     sections: dict[str, list[tuple[str, object]]] = {}
     known_names = {n.strip().lower() for n in (redundant_names or set()) if n and n.strip()}
     known_counts = headline_numbers or set()
@@ -468,12 +471,19 @@ def _custom_field_sections(
         field_name = getattr(custom_field, "name", None) or "Custom field"
         if client_safe and is_internal_ops_field(field_name):
             continue
-        stops = _drop_off_value(field_name, custom_field_value.value)
+        answer = shared_answer(
+            field_name,
+            custom_field_value.value,
+            include_internal=include_internal_notes,
+        )
+        if _is_blank_answer(answer):
+            continue
+        stops = _drop_off_value(field_name, answer)
         if stops is not None:
             if stops:
                 sections.setdefault(section_name, []).append((field_name, stops))
             continue
-        raw = custom_field_value.value
+        raw = answer
         if client_safe:
             raw_str = str(raw).strip()
             if _REDUNDANT_EVENT_NAME_FIELD_RE.match(field_name) and raw_str.lower() in known_names:
@@ -486,10 +496,6 @@ def _custom_field_sections(
                         continue
         if is_products_sampled_field(field_name):
             raw = _sku_names_only(raw)
-        elif is_ba_name_field(field_name):
-            raw = _client_safe_free_name(str(raw))
-            if not raw:
-                continue
         sections.setdefault(section_name, []).append(
             (field_name, _format_field_value(raw))
         )
@@ -919,15 +925,13 @@ _SYNTHETIC_EMAIL_DOMAINS = ("walkup.spark",)
 
 def client_safe_ba_name(first: str | None, last: str | None, fallback: str = "") -> str:
     """'Adaiah Dotson' → 'Adaiah D.'. Never returns an email or a phone."""
-    first = (first or "").strip()
-    last = (last or "").strip()
-    if first and last:
-        return f"{first} {last[0].upper()}."
-    if first:
-        return first
-    if last:
-        # A last-name-only record must not print the full surname.
-        return f"{last[0].upper()}."
+    from utils.graphql.ba_privacy import short_ba_name_parts
+
+    # A last-name-only record must not print the full surname, nor a first-name
+    # box that holds the whole name.
+    name = " ".join(short_ba_name_parts(first, last)).strip()
+    if name:
+        return name
     fallback = (fallback or "").strip()
     if not fallback or "@" in fallback or re.fullmatch(r"[\d\s()+.-]{7,}", fallback):
         return ""
@@ -944,25 +948,9 @@ def _client_safe_user_name(user) -> str:
 
 def _client_safe_free_name(raw: str | None) -> str:
     """A typed full name (external BA) → first name + last initial."""
-    parts = (raw or "").strip().split()
-    if not parts:
-        return ""
-    if len(parts) == 1:
-        return client_safe_ba_name(parts[0], "")
-    return client_safe_ba_name(parts[0], parts[-1])
+    from utils.graphql.ba_privacy import short_ba_name
 
-
-# Custom fields that hold the ambassador's typed name ("BA Name",
-# "Ambassador Full Name", "Brand Ambassador's Name"). Their answers get the
-# same "First L." treatment as the Summary ambassador row.
-_BA_NAME_FIELD_RE = re.compile(
-    r"^\s*(?:ba|brand\s+ambassador|ambassador)(?:'s|\u2019s)?\s+(?:full\s+)?name\b",
-    re.IGNORECASE,
-)
-
-
-def is_ba_name_field(field_name: str | None) -> bool:
-    return bool(_BA_NAME_FIELD_RE.match(field_name or ""))
+    return short_ba_name(raw)
 
 
 _LEADING_DATE_RE = re.compile(r"^\s*\d{1,2}/\d{1,2}/\d{2,4}\s*[-–—:]\s*")
@@ -1254,6 +1242,7 @@ def build_recap_pdf_html(
     public_share: bool = False,
     invert_spark_mark: bool = False,
     client_safe: bool = False,
+    include_internal_notes: bool = False,
     venue_hint: str | None = None,
     seen_campaign_hashes: list[tuple[str | None, int | None]] | None = None,
 ) -> str:
@@ -1333,6 +1322,7 @@ def build_recap_pdf_html(
     custom_field_sections = _custom_field_sections(
         recap,
         client_safe=effective_client_safe,
+        include_internal_notes=include_internal_notes,
         headline_numbers=headline_numbers,
         redundant_names=redundant_names,
     )
@@ -2528,7 +2518,7 @@ def _extract_campaign_cover_highlights(
                 not fname
                 or is_internal_ops_field(fname)
                 or is_products_sampled_field(fname)
-                or is_ba_name_field(fname)
+                or is_private_label(fname)
                 or is_drop_off_locations_field(fname)
                 or _COVER_HIGHLIGHT_EXCLUDE_FIELD_RE.search(fname)
                 or not _COVER_HIGHLIGHT_FIELD_RE.search(fname)
@@ -2832,6 +2822,7 @@ def build_campaign_report_pdf(
                 images,
                 invert_spark_mark=False,
                 client_safe=not include_internal_notes,
+                include_internal_notes=include_internal_notes,
                 venue_hint=venue_hints.get(idx),
                 seen_campaign_hashes=seen_campaign_hashes,
             )

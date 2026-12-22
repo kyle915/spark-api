@@ -17,6 +17,7 @@ import time
 import urllib.error
 import urllib.request
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -112,7 +113,9 @@ async def test_activation_plan_resolver_uses_select_related_cache_without_db_hit
 
     with patch("events.models.ActivationPlan.objects") as mock_mgr:
         mock_mgr.filter.side_effect = AssertionError("must not hit DB when prefetched")
-        resolved = await RequestGraphQLType.activation_plan(fake_req)
+        resolver: Any = RequestGraphQLType.activation_plan
+        info = SimpleNamespace(context=SimpleNamespace(request=None))
+        resolved = await resolver(fake_req, info)
 
     assert resolved is not None
     assert str(resolved.id) == "42"

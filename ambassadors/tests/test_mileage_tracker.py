@@ -20,7 +20,7 @@ from unittest.mock import patch
 import pytest
 from django.contrib.auth import get_user_model
 
-from ambassadors.models import MileageSession
+from ambassadors.models import AmbassadorEvent, MileageSession
 from ambassadors.services import MileageService
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
 
@@ -108,6 +108,11 @@ class TestMileageTracker(AmbassadorsGraphQLTestCase):
         self.no_track_event = self.create_event(
             name="No-Track Gig", tenant=self.tenant,
         )
+        for event in (self.event, self.no_track_event):
+            AmbassadorEvent.objects.create(
+                ambassador=self.ambassador, event=event, tenant=self.tenant,
+                is_approved=True, created_by=self.get_system_user(),
+            )
 
     @pytest.mark.asyncio
     async def test_full_start_record_stop_flow(self):

@@ -764,10 +764,18 @@ class ShelfCheckQueries:
 
         is_admin, allowed = await _accessible_tenants(info.context.request.user)
 
+        from events.queries import caller_event_scope
+
+        # Inside the brand a distributor login has only its own events.
+        scope = None if is_admin else await caller_event_scope(info)
+
         def _tenant_id() -> int | None:
             from events.models import Event
 
-            return Event.objects.filter(id=eid).values_list("tenant_id", flat=True).first()
+            rows = Event.objects.filter(id=eid)
+            if scope is not None:
+                rows = rows.filter(scope)
+            return rows.values_list("tenant_id", flat=True).first()
 
         tenant_id = await sync_to_async(_tenant_id, thread_sensitive=True)()
         if tenant_id is None:

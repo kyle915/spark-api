@@ -48,6 +48,7 @@ from django.db.models import Count, Exists, F, Max, Min, OuterRef, Q, Sum, TextF
 from django.db.models.functions import Coalesce, NullIf, TruncMonth
 from django.utils import timezone
 
+from events.distributor_scope import event_distributor_q, recap_distributor_q
 from events.models import Event, Request
 from recaps.models import (
     ConsumerEngagements,
@@ -4188,7 +4189,12 @@ def tenant_field_cadence(
 _LIVE_REQUEST_Q = Q(request__isnull=True) | Q(request__deleted_at__isnull=True)
 
 
-def _recent_event_lines(tenant_id: int, *, client_safe: bool = False) -> list[str]:
+def _recent_event_lines(
+    tenant_id: int,
+    *,
+    client_safe: bool = False,
+    distributor_ids: list[int] | None = None,
+) -> list[str]:
     """Up to :data:`MAX_RECENT_EVENTS` recent events as 'name · date · city, ST'.
 
     Ordered most-recent-first by event date (NULL dates last). Only the
@@ -4198,6 +4204,8 @@ def _recent_event_lines(tenant_id: int, *, client_safe: bool = False) -> list[st
     events = Event.objects.filter(tenant_id=tenant_id)
     if client_safe:
         events = events.filter(_LIVE_REQUEST_Q)
+    if distributor_ids:
+        events = events.filter(event_distributor_q(distributor_ids))
     events = events.select_related("location", "state").order_by("-date", "-id")[
         :MAX_RECENT_EVENTS
     ]
@@ -4225,7 +4233,12 @@ def _clean_quote(text: str | None) -> str | None:
     return cleaned
 
 
-def _recent_quote_lines(tenant_id: int, *, client_safe: bool = False) -> list[str]:
+def _recent_quote_lines(
+    tenant_id: int,
+    *,
+    client_safe: bool = False,
+    distributor_ids: list[int] | None = None,
+) -> list[str]:
     """Up to :data:`MAX_RECENT_QUOTES` recent consumer quotes/highlights.
 
     Pulls only the ``quotes`` / ``positive_stories`` text columns from the
@@ -4244,6 +4257,10 @@ def _recent_quote_lines(tenant_id: int, *, client_safe: bool = False) -> list[st
             | Q(recap__event__request__deleted_at__isnull=True),
             recap__approved=True,
             recap__archived_at__isnull=True,
+        )
+    if distributor_ids:
+        rows = rows.filter(
+            recap_distributor_q(distributor_ids, event_prefix="recap__event__")
         )
     rows = rows.order_by("-created_at", "-id").values_list(
         "quotes", "positive_stories"
@@ -4265,7 +4282,12 @@ def _recent_quote_lines(tenant_id: int, *, client_safe: bool = False) -> list[st
     return lines
 
 
-def build_tenant_overview(tenant_id: int, *, client_safe: bool = False) -> str:
+def build_tenant_overview(
+    tenant_id: int,
+    *,
+    client_safe: bool = False,
+    distributor_ids: list[int] | None = None,
+) -> str:
     """Render a compact plaintext summary of ONE tenant's whole dataset.
 
     Includes the brand/tenant name; headline totals (# campaigns, #
@@ -4284,15 +4306,19 @@ def build_tenant_overview(tenant_id: int, *, client_safe: bool = False) -> str:
     and counts are approved-only for everyone; with ``client_safe`` the
     quotes are too, and events and dates under a soft-deleted request are
     left out. Staff callers leave it off and get the text they always got.
+    ``distributor_ids`` keeps the whole text to those distributors' events.
     """
     tenant = Tenant.objects.get(id=tenant_id)
 
     # Headline counts — each a single COUNT(*) in the DB. Event/recap
     # counts come from the shared helper the structured resolver also uses.
-    campaign_count = Request.objects.filter(
-        tenant_id=tenant_id, deleted_at__isnull=True
-    ).count()
-    event_count, recap_count = tenant_event_recap_counts(tenant_id)
+    campaigns = Request.objects.filter(tenant_id=tenant_id, deleted_at__isnull=True)
+    if distributor_ids:
+        campaigns = campaigns.filter(distributor_id__in=distributor_ids)
+    campaign_count = campaigns.count()
+    event_count, recap_count = tenant_event_recap_counts(
+        tenant_id, distributor_ids=distributor_ids
+    )
 
     # Overall activity date range over the tenant's events (reuse the
     # campaign report's label formatter). Min/Max are computed in the DB —
@@ -4300,6 +4326,8 @@ def build_tenant_overview(tenant_id: int, *, client_safe: bool = False) -> str:
     span_events = Event.objects.filter(tenant_id=tenant_id, date__isnull=False)
     if client_safe:
         span_events = span_events.filter(_LIVE_REQUEST_Q)
+    if distributor_ids:
+        span_events = span_events.filter(event_distributor_q(distributor_ids))
     span = span_events.aggregate(_lo=Min("date"), _hi=Max("date"))
     lo, hi = span["_lo"], span["_hi"]
     if lo and hi:
@@ -4313,7 +4341,7 @@ def build_tenant_overview(tenant_id: int, *, client_safe: bool = False) -> str:
     else:
         date_range = None
 
-    kpis = tenant_kpi_totals(tenant_id)
+    kpis = tenant_kpi_totals(tenant_id, distributor_ids=distributor_ids)
 
     lines = [
         f"Brand: {tenant.name or 'N/A'}",
@@ -4334,13 +4362,17 @@ def build_tenant_overview(tenant_id: int, *, client_safe: bool = False) -> str:
         f"- Willing to purchase: {kpis.willing_to_purchase}",
     ]
 
-    event_lines = _recent_event_lines(tenant_id, client_safe=client_safe)
+    event_lines = _recent_event_lines(
+        tenant_id, client_safe=client_safe, distributor_ids=distributor_ids
+    )
     if event_lines:
         lines.append("")
         lines.append(f"Most recent events (up to {MAX_RECENT_EVENTS}):")
         lines.extend(event_lines)
 
-    quote_lines = _recent_quote_lines(tenant_id, client_safe=client_safe)
+    quote_lines = _recent_quote_lines(
+        tenant_id, client_safe=client_safe, distributor_ids=distributor_ids
+    )
     if quote_lines:
         lines.append("")
         lines.append(f"Recent consumer quotes (up to {MAX_RECENT_QUOTES}):")

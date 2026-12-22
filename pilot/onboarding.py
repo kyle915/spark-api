@@ -1068,6 +1068,16 @@ def approve_canonical_visit_recap(
     )
     if visit is None:
         raise ValueError("Visit not found in this brand workspace.")
+    # Ignite approves the recaps of the brands it runs.
+    if (
+        access.is_legacy_managed_member
+        and VisitSubmissionSource.objects.filter(
+            tenant=access.tenant, canonical_visit=visit, custom_recap__approved=False
+        ).exists()
+    ):
+        raise PermissionError(
+            "You do not have recap approval permission in this workspace."
+        )
 
     now = completed_at or timezone.now()
     visit.status = CanonicalVisit.STATUS_COMPLETED

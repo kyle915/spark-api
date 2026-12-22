@@ -172,19 +172,24 @@ class SendExecutiveSummaryView(View):
             cmd_args.extend(["--tenant-id", str(tenant_id)])
 
         out = io.StringIO()
-        try:
-            _call_command("send_executive_summary", *cmd_args, stdout=out)
-        except Exception as exc:  # noqa: BLE001 — surface to caller
-            logger.exception("Executive summary cron failed")
-            return JsonResponse(
-                {
-                    "ok": False,
-                    "error": "command-failed",
-                    "detail": str(exc),
-                    "log": out.getvalue(),
-                },
-                status=500,
-            )
+        with _cron_advisory_lock("send-executive-summary") as acquired:
+            if not acquired:
+                # The first try is still working through the brands.
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                _call_command("send_executive_summary", *cmd_args, stdout=out)
+            except Exception as exc:  # noqa: BLE001 — surface to caller
+                # Some brands failed. A retry only sends what did not go out.
+                logger.exception("Executive summary cron failed")
+                return JsonResponse(
+                    {
+                        "ok": False,
+                        "error": "command-failed",
+                        "detail": str(exc),
+                        "log": out.getvalue(),
+                    },
+                    status=500,
+                )
 
         return JsonResponse(
             {

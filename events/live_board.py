@@ -16,8 +16,16 @@ from __future__ import annotations
 from datetime import date as _date, timedelta
 
 import strawberry
+from django.db.models import Q
 
+from events.distributor_scope import (
+    caller_distributor_ids,
+    distributor_rows_q,
+    event_distributor_q,
+    recap_distributor_q,
+)
 from events.models import Event
+from recaps.shared_answers import is_private_label
 from utils.db import run_offthread
 from utils.graphql.permissions import IsClientOrSparkAdmin
 from utils.graphql.mixins import resolve_id_to_int
@@ -469,6 +477,7 @@ def compute_upcoming_low_stock_shifts(
     states: list[str] | None = None,
     chains: list[str] | None = None,
     include_unapproved: bool = False,
+    own_events: Q | None = None,
 ) -> list[UpcomingLowStockShift]:
     """Cross-check shifts in the next ``hours`` against each store's latest shelf reading & signals."""
     from django.db.models import Q
@@ -501,6 +510,8 @@ def compute_upcoming_low_stock_shifts(
         if not target_tids:
             return []
         ev_qs = ev_qs.filter(tenant_id__in=target_tids)
+    if own_events is not None:
+        ev_qs = ev_qs.filter(own_events)
     st_q = event_states_q(states)
     if st_q is not None:
         ev_qs = ev_qs.filter(st_q)
@@ -593,7 +604,11 @@ def compute_upcoming_low_stock_shifts(
                     custom_recap_id__in=missing_sig_ids
                 ).values_list("custom_recap_id", "custom_field__name", "value"):
                     v = (val or "").strip()
-                    if len(v) >= 8 and not v.startswith("data:image/"):
+                    if (
+                        len(v) >= 8
+                        and not v.startswith("data:image/")
+                        and not is_private_label(fname)
+                    ):
                         text_by_rid.setdefault(int(rid), []).append(
                             f"{fname}: {v}" if fname else v
                         )
@@ -754,6 +769,9 @@ class LiveBoardQueries:
         except Exception:  # noqa: BLE001
             raise ValueError("Invalid tenant id.")
         if not is_admin and tid not in (allowed or set()):
+            raise ValueError("Not allowed for this tenant.")
+        # The page shows the whole brand, so a distributor login has no link.
+        if await caller_distributor_ids(info, tid) is not None:
             raise ValueError("Not allowed for this tenant.")
         from events.client_live_tokens import make_client_live_token
 
@@ -1157,6 +1175,11 @@ class LiveBoardQueries:
             )
             if target_tids is not None:
                 scoped = scoped.filter(tenant_id__in=target_tids)
+            own_events = (
+                None if is_admin else distributor_rows_q(user, event_distributor_q)
+            )
+            if own_events is not None:
+                scoped = scoped.filter(own_events)
             st_q = event_states_q(states)
             if st_q is not None:
                 scoped = scoped.filter(st_q)
@@ -1304,6 +1327,13 @@ class LiveBoardQueries:
             )
             if target_tids is not None:
                 photo_qs = photo_qs.filter(custom_recap__tenant_id__in=target_tids)
+            if own_events is not None:
+                own_photos = distributor_rows_q(
+                    user,
+                    lambda ids: recap_distributor_q(ids, "custom_recap__event__"),
+                    "custom_recap__tenant_id",
+                )
+                photo_qs = photo_qs.filter(own_photos)
             photo_qs = _approved_only(photo_qs, "custom_recap__")
             img_q = Q()
             for suffix in _IMAGE_SUFFIXES:
@@ -1380,6 +1410,7 @@ class LiveBoardQueries:
                 states=states,
                 chains=chains,
                 include_unapproved=False,
+                own_events=own_events,
             )
 
             return ClientLiveSummary(
@@ -1428,10 +1459,14 @@ class LiveBoardQueries:
             target_tids = [resolved_tid] if resolved_tid is not None else None
 
         return await run_offthread(
-            compute_upcoming_low_stock_shifts,
-            target_tids,
-            hours=hours,
-            states=states,
-            chains=chains,
-            include_unapproved=bool(is_admin),
+            lambda: compute_upcoming_low_stock_shifts(
+                target_tids,
+                hours=hours,
+                states=states,
+                chains=chains,
+                include_unapproved=bool(is_admin),
+                own_events=(
+                    None if is_admin else distributor_rows_q(user, event_distributor_q)
+                ),
+            )
         )

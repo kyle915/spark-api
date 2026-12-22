@@ -27,6 +27,11 @@ from graphql import GraphQLError
 from strawberry import relay
 
 from events import models
+from events.distributor_scope import (
+    caller_distributor_ids,
+    event_distributor_q,
+    user_distributor_ids,
+)
 from events.inputs import BaseTenantInput
 from events.staffing_board import _accessible_tenants
 from recaps.ai_report_briefs import ReportAiBrief
@@ -1680,6 +1685,10 @@ class ActivationPlanQueries:
         user = await service.get_user(info)
         is_admin = await service.is_admin_request(info, user=user)
         tenant = await service.resolve_tenant_for_user(info, tenant_id)
+        # A plan is the brand's: its budget and targets, and the results of
+        # every distributor in it.
+        if await caller_distributor_ids(info, tenant.id):
+            return []
 
         def _list() -> list[ActivationPlanType]:
             rows = list(
@@ -1737,7 +1746,8 @@ class ActivationPlanQueries:
                 ok = TenantedUser.objects.filter(
                     user_id=user.id, tenant_id=plan.tenant_id, is_active=True
                 ).exists()
-                if not ok:
+                brand_id = getattr(plan, "tenant_id", None)
+                if not ok or user_distributor_ids(user, brand_id, is_admin=False):
                     return None
             return _serialize_plan(
                 plan,
@@ -1775,7 +1785,8 @@ class ActivationPlanQueries:
                 ok = TenantedUser.objects.filter(
                     user_id=user.id, tenant_id=plan.tenant_id, is_active=True
                 ).exists()
-                if not ok:
+                brand_id = getattr(plan, "tenant_id", None)
+                if not ok or user_distributor_ids(user, brand_id, is_admin=False):
                     return None
             return _build_plan_results(
                 plan,
@@ -1828,7 +1839,8 @@ class ActivationPlanQueries:
                 ok = TenantedUser.objects.filter(
                     user_id=user.id, tenant_id=plan.tenant_id, is_active=True
                 ).exists()
-                if not ok:
+                brand_id = getattr(plan, "tenant_id", None)
+                if not ok or user_distributor_ids(user, brand_id, is_admin=False):
                     return ReportAiBrief(
                         ok=False,
                         headline="",
@@ -1968,12 +1980,14 @@ class ActivationPlanQueries:
         states: list[str] | None = None,
         chains: list[str] | None = None,
     ) -> ProgramPacingType:
-        """Tenant-scoped completed / scheduled / target activation pacing."""
+        """Tenant-scoped completed / scheduled / target activation pacing. A
+        distributor login counts its own events, with no brand target."""
         user = info.context.request.user
         is_admin, allowed = await _accessible_tenants(user)
         tid = resolve_id_to_int(tenant_id)
         if not is_admin and tid not in (allowed or set()):
             raise GraphQLError("Not allowed for this tenant.")
+        distributor_ids = await caller_distributor_ids(info, tid)
 
         start_d = _parse_date(start_date)
         end_d = _parse_date(end_date)
@@ -2019,6 +2033,8 @@ class ActivationPlanQueries:
                     )
                 agg = plan_qs.aggregate(total=Sum("target_count"))
                 target = agg["total"]
+            if distributor_ids:
+                target = plan_name = None
 
             approved_legacy = rm.Recap.objects.filter(
                 legacy_filed_q(),
@@ -2038,6 +2054,8 @@ class ActivationPlanQueries:
             ).filter(Q(request__isnull=True) | Q(request__deleted_at__isnull=True))
             if plan is not None:
                 ev_qs = ev_qs.filter(request__activation_plan_id=plan.id)
+            if distributor_ids:
+                ev_qs = ev_qs.filter(event_distributor_q(distributor_ids))
             window = _inclusive_dates_to_window(eff_start, eff_end)
             if window is not None:
                 win_start, win_end = window
@@ -2078,6 +2096,8 @@ class ActivationPlanQueries:
             ).filter(_ACTIVATION_STATUS_Q)
             if plan is not None:
                 req_qs = req_qs.filter(activation_plan_id=plan.id)
+            if distributor_ids:
+                req_qs = req_qs.filter(distributor_id__in=distributor_ids)
             if eff_start is not None:
                 req_qs = req_qs.filter(date__date__gte=eff_start)
             if eff_end is not None:

@@ -458,3 +458,30 @@ class TestKpiExplain(AmbassadorsGraphQLTestCase):
             self.client_user,
         )
         assert data["recapTemplateMetricPreview"] is None
+
+    @pytest.mark.asyncio
+    async def test_a_distributor_login_gets_no_brand_totals(self):
+        """Both add up the whole brand, and a distributor reads its own events."""
+        from events.models import Distributor, UserDistributor
+
+        def _distributor():
+            user = self.create_user(
+                username="kpi-dist", email="kpi-dist@brand.test",
+                role=self.roles["client"],
+            )
+            self.create_tenanted_user(user, self.tenant)
+            UserDistributor.objects.create(
+                name="Rep", user=user, created_by=self.admin,
+                distributor=Distributor.objects.create(
+                    tenant=self.tenant, name="UNFI", created_by=self.admin
+                ),
+            )
+            return user
+
+        distributor = await sync_to_async(_distributor)()
+        assert await self._status(distributor) == {"untrackedMetrics": [], "pending": []}
+        assert await self._explain("products_sold", distributor) is None
+        # The brand's own people keep the hint.
+        for user in (self.client_user, self.admin):
+            assert (await self._status(user))["pending"]
+            assert (await self._explain("products_sold", user))["total"] == 16

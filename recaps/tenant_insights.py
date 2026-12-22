@@ -307,7 +307,12 @@ def _day_span(start: date, end: date) -> str:
     return f"{mon} {start.day}–{end.day}"
 
 
-def _sales_momentum_bucket(tenant_id: int, today: date | None = None) -> dict | None:
+def _sales_momentum_bucket(
+    tenant_id: int,
+    today: date | None = None,
+    *,
+    distributor_ids: list[int] | None = None,
+) -> dict | None:
     """Units sold month-to-date vs the same days of the prior month.
 
     Like-for-like on purpose: comparing a 3-day-old month with a whole prior
@@ -319,8 +324,12 @@ def _sales_momentum_bucket(tenant_id: int, today: date | None = None) -> dict | 
     prev_month_end = cur_start - timedelta(days=1)
     prev_start = prev_month_end.replace(day=1)
     prev_end = min(prev_start + timedelta(days=today.day - 1), prev_month_end)
-    cur = sales_program_metrics(tenant_id, cur_start, today)
-    prev = sales_program_metrics(tenant_id, prev_start, prev_end)
+    cur = sales_program_metrics(
+        tenant_id, cur_start, today, distributor_ids=distributor_ids
+    )
+    prev = sales_program_metrics(
+        tenant_id, prev_start, prev_end, distributor_ids=distributor_ids
+    )
     if cur["recaps"] == 0 and prev["recaps"] == 0:
         return None
 
@@ -390,7 +399,11 @@ def _sales_momentum_bucket(tenant_id: int, today: date | None = None) -> dict | 
 
 
 def _sales_buckets(
-    tenant_id: int, start: date | None, end: date | None
+    tenant_id: int,
+    start: date | None,
+    end: date | None,
+    *,
+    distributor_ids: list[int] | None = None,
 ) -> list[dict]:
     """Cards for ``sales`` trend-series tenants (Torch).
 
@@ -399,9 +412,9 @@ def _sales_buckets(
     the cards match Conversion, Program KPIs and the Monthly trend. No
     engagements: Torch tracks consumers sampled and units sold.
     """
-    m = sales_program_metrics(tenant_id, start, end)
-    momentum = _sales_momentum_bucket(tenant_id)
-    emails = _emails_bucket(tenant_id, start, end)
+    m = sales_program_metrics(tenant_id, start, end, distributor_ids=distributor_ids)
+    momentum = _sales_momentum_bucket(tenant_id, distributor_ids=distributor_ids)
+    emails = _emails_bucket(tenant_id, start, end, distributor_ids=distributor_ids)
     if m["recaps"] == 0 and momentum is None and emails is None:
         return []
 
@@ -466,13 +479,21 @@ def _sales_buckets(
     return buckets
 
 
-def _emails_bucket(tenant_id: int, start: date | None, end: date | None) -> dict | None:
+def _emails_bucket(
+    tenant_id: int,
+    start: date | None,
+    end: date | None,
+    *,
+    distributor_ids: list[int] | None = None,
+) -> dict | None:
     """"Emails collected" — only when at least one recap in the window answered.
 
     Every program counts (sign-ups aren't a conversion metric), and the
     figure is never merged into consumers sampled.
     """
-    e = emails_collected_metrics(tenant_id, start, end)
+    e = emails_collected_metrics(
+        tenant_id, start, end, distributor_ids=distributor_ids
+    )
     if e["recaps"] == 0:
         return None
     n = e["recaps"]
@@ -493,23 +514,31 @@ def _emails_bucket(tenant_id: int, start: date | None, end: date | None) -> dict
 
 
 def build_insight_buckets_scoped(
-    tenant_id: int, start: date | None = None, end: date | None = None
+    tenant_id: int,
+    start: date | None = None,
+    end: date | None = None,
+    *,
+    distributor_ids: list[int] | None = None,
 ) -> tuple[list[dict], str | None]:
     """Buckets plus a scope label for the panel header.
 
     ``sales`` tenants are scoped to the inclusive ``start``..``end`` page
     range (``None`` = all time); other tenants keep whole-program buckets
-    and no label.
+    and no label. ``distributor_ids`` keeps every card to those distributors'
+    own events.
     """
     from tenants.models import Tenant
 
     if tenant_trend_program(tenant_id) != Tenant.TREND_SERIES_SALES:
-        return build_insight_buckets(tenant_id), None
+        return build_insight_buckets(tenant_id, distributor_ids=distributor_ids), None
     if start is None and end is None:
         label = "All time"
     else:
         label = f"{start or 'start'} → {end or 'today'}"
-    return _sales_buckets(tenant_id, start, end), label
+    return (
+        _sales_buckets(tenant_id, start, end, distributor_ids=distributor_ids),
+        label,
+    )
 
 
 def _activity_cards(event_count: int, recap_count: int, k, trend: list) -> list[dict]:
@@ -637,7 +666,9 @@ def build_insight_buckets_for_week(
     return _activity_cards(event_count, recap_count, totals, [])
 
 
-def build_insight_buckets(tenant_id: int) -> list[dict]:
+def build_insight_buckets(
+    tenant_id: int, *, distributor_ids: list[int] | None = None
+) -> list[dict]:
     """Deterministic proactive-insight buckets for one tenant (or ``[]``).
 
     Pulls the headline counts, the nine summable KPIs, and the monthly trend
@@ -659,11 +690,15 @@ def build_insight_buckets(tenant_id: int) -> list[dict]:
     from tenants.models import Tenant
 
     if tenant_trend_program(tenant_id) == Tenant.TREND_SERIES_SALES:
-        return _sales_buckets(tenant_id, None, None)
+        return _sales_buckets(
+            tenant_id, None, None, distributor_ids=distributor_ids
+        )
 
-    event_count, recap_count = tenant_event_recap_counts(tenant_id)
-    totals = tenant_kpi_totals(tenant_id)
-    trend = tenant_monthly_trend(tenant_id)
+    event_count, recap_count = tenant_event_recap_counts(
+        tenant_id, distributor_ids=distributor_ids
+    )
+    totals = tenant_kpi_totals(tenant_id, distributor_ids=distributor_ids)
+    trend = tenant_monthly_trend(tenant_id, distributor_ids=distributor_ids)
     return _activity_cards(event_count, recap_count, totals, trend)
 
 

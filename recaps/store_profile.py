@@ -39,6 +39,8 @@ from utils.db import run_offthread
 from django.db.models import Sum
 from django.db.models.functions import Coalesce
 
+from events.distributor_scope import caller_distributor_ids, distributor_has_event
+from recaps.shared_answers import is_private_label
 from utils.graphql.permissions import StrictIsAuthenticated
 
 logger = logging.getLogger(__name__)
@@ -400,10 +402,15 @@ def _activation(*names) -> str:
     return RECAP_TYPE_RETAIL
 
 
-def _store_events(tenant_id: int, places, key: str) -> dict[int, dict]:
+def _store_events(
+    tenant_id: int, places, key: str, distributor_ids: list[int] | None = None
+) -> dict[int, dict]:
+    from events.distributor_scope import event_distributor_q
     from recaps.store_places import live_events
 
     events = live_events(tenant_id)
+    if distributor_ids:
+        events = events.filter(event_distributor_q(distributor_ids))
     ids = [pk for pk, store in places.for_events(events).items() if store == key]
     out: dict[int, dict] = {}
     rows = (
@@ -714,7 +721,13 @@ def _store_coordinates(
 
 
 def _build_store_profile_uncached(
-    tenant_id: int, raw_key, *, staff: bool, today: date
+    tenant_id: int,
+    raw_key,
+    *,
+    staff: bool,
+    today: date,
+    distributor_ids: list[int] | None = None,
+    note_only: bool = False,
 ) -> StoreProfile | None:
     from recaps import explain_text
     from recaps.explain_facts import recap_facts
@@ -774,7 +787,9 @@ def _build_store_profile_uncached(
     if not places.has(key):
         return None
     header = store_header(tenant_id, places, key)
-    events = _store_events(tenant_id, places, key)
+    events = _store_events(tenant_id, places, key, distributor_ids)
+    if distributor_ids and not events:
+        return None
     recaps = _store_recaps(events)
     by_recap = {(r["kind"], r["id"]): r for r in recaps}
 
@@ -865,12 +880,15 @@ def _build_store_profile_uncached(
     draft = summary_draft(
         header["name"], totals, products[0]["label"] if products else None
     )
-    if draft is not None:
+    if draft is not None and distributor_ids:
+        # The written text is kept per store, so it is not made per distributor.
+        summary, source = draft.template, explain_text.SOURCE_TEMPLATE
+    elif draft is not None and not note_only:
         written = explain_text.write(tenant_id, KIND, key, [draft])[0]
         summary, source = written.text, written.source
 
     comments: list[StoreComment] = []
-    if custom_ids or legacy_ids:
+    if (custom_ids or legacy_ids) and not note_only:
         found, _cut = gather_comments(
             tenant_id, None, None, legacy_ids=legacy_ids, custom_ids=custom_ids
         )
@@ -898,7 +916,7 @@ def _build_store_profile_uncached(
     store_lat, store_lng = _store_coordinates(tenant_id, places, key)
 
     rebate_summary: StoreRebateSummary | None = None
-    if events:
+    if events and not note_only:
         try:
             from decimal import Decimal as _Dec
             from django.db.models import Count as _Count, Q as _Q, Sum as _Sum
@@ -963,7 +981,7 @@ def _build_store_profile_uncached(
         from events.retailer_aliases import accepted_alias_map
         from recaps.catalog_hygiene import clean_store_display_name
 
-        if all_facts:
+        if all_facts and not note_only and not distributor_ids:
             aliases_bm = accepted_alias_map(tenant_id)
             store_chain = clean_store_display_name(
                 header["name"], aliases_bm, strip_store_number=True
@@ -1186,7 +1204,11 @@ def _build_store_profile_uncached(
                     custom_recap_id__in=missing_sig_cids
                 ).values_list("custom_recap_id", "custom_field__name", "value"):
                     v = (val or "").strip()
-                    if len(v) >= 8 and not v.startswith("data:image/"):
+                    if (
+                        len(v) >= 8
+                        and not v.startswith("data:image/")
+                        and not is_private_label(fname)
+                    ):
                         fallback_text.setdefault(int(rid), []).append(
                             f"{fname}: {v}" if fname else v
                         )
@@ -1223,7 +1245,7 @@ def _build_store_profile_uncached(
         from tenants.models import Tenant
 
         t_obj = Tenant.objects.filter(id=tenant_id).first()
-        if t_obj is not None:
+        if t_obj is not None and not note_only and not distributor_ids:
             store_visits = list(
                 brand_included_visits_queryset(t_obj).filter(store_key=key)
             )
@@ -1289,7 +1311,9 @@ def _build_store_profile_uncached(
             for p in products
         ],
         comments=comments,
-        photos=[StorePhoto(**p) for p in _photos(tenant_id, custom_ids)],
+        photos=(
+            [] if note_only else [StorePhoto(**p) for p in _photos(tenant_id, custom_ids)]
+        ),
         staff=_staff_view(events, recaps) if staff else None,
         logistics_notes=logistics_notes,
         logistics_notes_updated_at=logistics_notes_updated_at,
@@ -1301,13 +1325,24 @@ def _build_store_profile_uncached(
         shelf_before_after=shelf_before_after,
         field_signals=field_signals,
         pos_halo=pos_halo,
-        share_token=share_token,
+        # The shared page covers the whole brand's visits to the store.
+        share_token="" if distributor_ids else share_token,
     )
 
 
 def build_store_profile(
-    tenant_id: int, raw_key, *, staff: bool, today: date | None = None
+    tenant_id: int,
+    raw_key,
+    *,
+    staff: bool,
+    today: date | None = None,
+    distributor_ids: list[int] | None = None,
+    note_only: bool = False,
 ) -> StoreProfile | None:
+    """``distributor_ids`` keeps it to one distributor's visits, with no brand
+    averages, retail sales or share link, and None without a visit. ``note_only``
+    is for a reader of the name, totals and field signals: no model call, no
+    comments, photos or comparisons."""
     from events.live_board import _ops_today
     from recaps.report_cache import cached_tenant_report
 
@@ -1320,16 +1355,29 @@ def build_store_profile(
             "key": clean_key,
             "staff": bool(staff),
             "today": eff_today.isoformat(),
+            "distributors": sorted(distributor_ids or []),
+            "note_only": bool(note_only),
         },
         lambda: _build_store_profile_uncached(
-            int(tenant_id), clean_key, staff=bool(staff), today=eff_today
+            int(tenant_id),
+            clean_key,
+            staff=bool(staff),
+            today=eff_today,
+            distributor_ids=distributor_ids,
+            note_only=bool(note_only),
         ),
         deepcopy_result=False,
         domain="all",
     )
 
 
-def recap_store_key(tenant_id: int, raw_recap_id: str, *, staff: bool) -> str | None:
+def recap_store_key(
+    tenant_id: int,
+    raw_recap_id: str,
+    *,
+    staff: bool,
+    distributor_ids: list[int] | None = None,
+) -> str | None:
     """The store a recap was filed at, or None when it cannot be told, or
     when the caller may not see the recap."""
     from recaps.scoped_ai import _load_recap
@@ -1337,6 +1385,8 @@ def recap_store_key(tenant_id: int, raw_recap_id: str, *, staff: bool) -> str | 
 
     recap = _load_recap(tenant_id, str(raw_recap_id or ""), client_safe=not staff)
     if recap is None or not getattr(recap, "event_id", None):
+        return None
+    if not distributor_has_event(distributor_ids, recap.event_id):
         return None
     return tenant_places(tenant_id).for_event_ids([recap.event_id]).get(recap.event_id)
 
@@ -1354,10 +1404,20 @@ class StoreProfileQueries:
         target, staff = await _scope(info, tenant_id)
         if target is None:
             return None
-        try:
-            return await run_offthread(
-                lambda: build_store_profile(target, store_key, staff=staff)
+        user = info.context.request.user
+
+        def _build(brand_id: int) -> StoreProfile | None:
+            from events.distributor_scope import user_distributor_ids
+
+            return build_store_profile(
+                brand_id,
+                store_key,
+                staff=staff,
+                distributor_ids=user_distributor_ids(user, brand_id),
             )
+
+        try:
+            return await run_offthread(_build, target)
         except Exception as exc:  # noqa: BLE001
             logger.exception("storeProfile failed tenant=%s: %s", target, exc)
             return None
@@ -1372,9 +1432,15 @@ class StoreProfileQueries:
         target, staff = await _scope(info, tenant_id)
         if target is None:
             return None
+        distributor_ids = await caller_distributor_ids(info, target)
         try:
             return await run_offthread(
-                lambda: recap_store_key(target, str(recap_id), staff=staff)
+                lambda: recap_store_key(
+                    target,
+                    str(recap_id),
+                    staff=staff,
+                    distributor_ids=distributor_ids,
+                )
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception("recapStoreKey failed tenant=%s: %s", target, exc)
@@ -1392,8 +1458,11 @@ class StoreProfileQueries:
         target, _staff = await _scope(info, tenant_id)
         if target is None:
             return []
+        distributor_ids = await caller_distributor_ids(info, target)
         try:
-            rows = await run_offthread(lambda: named_store_links(target))
+            rows = await run_offthread(
+                lambda: named_store_links(target, distributor_ids)
+            )
         except Exception as exc:  # noqa: BLE001
             logger.exception("tenantStoreLinks failed tenant=%s: %s", target, exc)
             return []

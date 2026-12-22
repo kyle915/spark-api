@@ -48,6 +48,7 @@ class TestInsightsService(BaseGraphQLTestCase):
         self.recap = Recap.objects.create(
             name="Test Recap",
             event=self.event,
+            approved=True,
             created_by=self.system_user,
         )
     def test_init_requires_openai_api_key(self):
@@ -86,6 +87,7 @@ class TestInsightsService(BaseGraphQLTestCase):
             other_recap = Recap.objects.create(
                 name="Other Recap",
                 event=other_event,
+                approved=True,
                 created_by=self.system_user,
             )
             feedback2 = ConsumerFeedback.objects.create(

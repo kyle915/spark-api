@@ -1,20 +1,29 @@
 from __future__ import annotations
 
-from typing import List, TYPE_CHECKING, Annotated
+from typing import Any, List, TYPE_CHECKING, Annotated
 
 import strawberry
 import strawberry_django
 from strawberry.relay import Node
 
+import dataclasses
 import datetime
 import logging
+from django.db.models import Exists, OuterRef, Q, QuerySet
 from django.utils import timezone
 from asgiref.sync import sync_to_async
 from tenants.types import SparkUserType, TenantType
 from utils.gcs import extract_blob_name_from_url, public_url
+from utils.graphql.ba_privacy import (
+    BaViewer,
+    resolve_ba_viewer,
+    short_ba_name,
+    short_ba_user_name,
+)
 
 from . import models
 from .co_brands import co_brand_lines, co_brand_rows
+from .distributor_scope import caller_distributor_ids
 from .market import market_for
 
 logger = logging.getLogger(__name__)
@@ -575,13 +584,15 @@ class Request(Node):
         )
 
     @strawberry.field
-    async def activation_plan(self) -> Annotated[
+    async def activation_plan(self, info: strawberry.Info) -> Annotated[
         "ActivationPlanType", strawberry.lazy("events.activation_plans")
     ] | None:
         """Optional Activation Plan this request belongs to (FMM slate).
 
         List rows return the plan identity only (pipeline zeros) so Master
-        Tracker stays cheap; Plan detail recomputes pipeline counts.
+        Tracker stays cheap; Plan detail recomputes pipeline counts. A
+        distributor login gets the plan's name and dates, not the brand's
+        brief, budget and targets.
         """
         from events.activation_plans import (
             ActivationPlanPipeline,
@@ -606,6 +617,16 @@ class Request(Node):
             plan = await sync_to_async(_load)()
         if plan is None:
             return None
+        if await caller_distributor_ids(info, getattr(plan, "tenant_id", None)):
+            return ActivationPlanType(
+                id=strawberry.ID(str(plan.id)),
+                uuid=str(plan.uuid),
+                name=plan.name or "",
+                concept_brief="",
+                start_date=plan.start_date.isoformat() if plan.start_date else None,
+                end_date=plan.end_date.isoformat() if plan.end_date else None,
+                markets=[],
+            )
         budget_val = getattr(plan, "budget_dollars", None)
         return ActivationPlanType(
             id=strawberry.ID(str(plan.id)),
@@ -782,14 +803,30 @@ class Request(Node):
                 pass
         return out
 
+    @staticmethod
+    def _open_shift_rows_for(self_req, viewer: BaViewer) -> list:
+        """The same rows with "First L." names unless the viewer is staff."""
+        rows = Request._open_shift_rows(self_req)
+        if viewer.sees_all:
+            return list(rows)
+        return [
+            dataclasses.replace(
+                r,
+                released_by_name=short_ba_name(r.released_by_name) or None,
+                claimed_by_name=short_ba_name(r.claimed_by_name) or None,
+            )
+            for r in rows
+        ]
+
     @strawberry.field
-    async def open_shifts(self) -> List[OpenShiftAdminType]:
+    async def open_shifts(self, info: strawberry.Info) -> List[OpenShiftAdminType]:
         """Shift-swap activity across this request's events — dropped slots
         that reopened for self-serve claim (open or claimed). Reads from the
         event_set__open_shifts prefetch when present (no N+1)."""
+        viewer = await resolve_ba_viewer(info)
         if Request._open_shifts_prefetched(self):
-            return list(Request._open_shift_rows(self))
-        return await sync_to_async(Request._open_shift_rows)(self)
+            return Request._open_shift_rows_for(self, viewer)
+        return await sync_to_async(Request._open_shift_rows_for)(self, viewer)
 
     @strawberry.field
     async def open_shifts_open(self) -> int:
@@ -814,8 +851,9 @@ class Request(Node):
         return await sync_to_async(_go)()
 
     @strawberry.field
-    async def open_shifts_tooltip(self) -> str:
+    async def open_shifts_tooltip(self, info: strawberry.Info) -> str:
         """Single tooltip string for Master Tracker open-shift chip."""
+        viewer = await resolve_ba_viewer(info)
 
         def _fmt(rows: list) -> str:
             parts: list[str] = []
@@ -833,10 +871,10 @@ class Request(Node):
             return " · ".join(parts)
 
         if Request._open_shifts_prefetched(self):
-            return _fmt(Request._open_shift_rows(self))
+            return _fmt(Request._open_shift_rows_for(self, viewer))
 
         def _go() -> str:
-            return _fmt(Request._open_shift_rows(self))
+            return _fmt(Request._open_shift_rows_for(self, viewer))
 
         return await sync_to_async(_go)()
 
@@ -1134,43 +1172,25 @@ class Request(Node):
     updated_at: str
 
     @strawberry.field
-    async def activity_log(self) -> List["RequestActivityLogEntry"]:
+    async def activity_log(
+        self, info: strawberry.Info
+    ) -> List["RequestActivityLogEntry"]:
         """Audit trail of every meaningful change to this request.
 
         Newest first. Powers the timeline panel on the front-end
         request detail page so kyle / RMMs can answer "who did what
         when" without going to the DB.
         """
+        from .activity_log import activity_entry_fields, visible_activity
         from .models import RequestActivityLog as _Log
 
-        rows = await sync_to_async(list)(
-            _Log.objects.filter(request=self)
-            .select_related("actor_user")
-            .order_by("-created_at")[:200]
+        rows, is_staff = await visible_activity(
+            info, _Log.objects.filter(request=self)
         )
+        rows = rows.select_related("actor_user").order_by("-created_at")[:200]
         return [
-            RequestActivityLogEntry(
-                uuid=str(r.uuid),
-                kind=r.kind,
-                summary=r.summary or "",
-                metadata_json=__import__("json").dumps(r.metadata or {}),
-                actor_email=(r.actor_user.email if r.actor_user_id else None),
-                actor_name=(
-                    " ".join(
-                        filter(
-                            None,
-                            [
-                                getattr(r.actor_user, "first_name", None),
-                                getattr(r.actor_user, "last_name", None),
-                            ],
-                        )
-                    )
-                    if r.actor_user_id
-                    else None
-                ),
-                created_at=r.created_at.isoformat() if r.created_at else "",
-            )
-            for r in rows
+            RequestActivityLogEntry(**activity_entry_fields(r, is_staff=is_staff))
+            async for r in rows
         ]
 
 
@@ -1315,6 +1335,40 @@ class EventAmbassador:
     # not asked yet —.
     confirmation_requested_at: str | None = None
     confirmed_at: str | None = None
+
+
+def _approved_filers(event: Any) -> set[int] | None:
+    """Ambassadors with an approved recap on this event, read from recaps that
+    came with the list; None when the list did not bring them."""
+    cache = getattr(event, "_prefetched_objects_cache", {})
+    if "recaps" not in cache or "custom_recap" not in cache:
+        return None
+    filers: set[int] = set()
+    for recap in (*cache["recaps"], *cache["custom_recap"]):
+        if not {"ambassador_id", "approved", "archived_at"} <= recap.__dict__.keys():
+            return None
+        if recap.approved and recap.archived_at is None and recap.ambassador_id:
+            filers.add(recap.ambassador_id)
+    return filers
+
+
+def _shown_bookings(event: Any) -> QuerySet:
+    """The bookings a brand is shown for this event. Approving a recap has not
+    always approved its booking, so an approved recap is enough."""
+    from ambassadors.models import AmbassadorEvent
+    from recaps.models import CustomRecap, Recap
+
+    done = {
+        "event_id": OuterRef("event_id"),
+        "ambassador_id": OuterRef("ambassador_id"),
+        "approved": True,
+        "archived_at__isnull": True,
+    }
+    return AmbassadorEvent.objects.filter(event_id=event.pk).filter(
+        Q(is_approved=True)
+        | Exists(Recap.objects.filter(**done))
+        | Exists(CustomRecap.objects.filter(**done))
+    )
 
 
 @strawberry_django.type(models.Event)
@@ -1495,15 +1549,18 @@ class Event(Node):
         leak through here even though /recap/list filters them — a
         client viewing a Request page could read raw BA submissions
         before they're approved. Archived recaps are excluded the same
-        way (never client-visible).
+        way (never client-visible). An ambassador's login sees its own.
         """
         # Local import to avoid circular import at module load time
         # (events.types ⇄ recaps.queries pull in each other).
         from recaps.queries import _is_client_only_user
 
         is_client_only = await _is_client_only_user(info)
+        viewer = await resolve_ba_viewer(info)
 
         def _client_visible(r) -> bool:
+            if viewer.ambassador_login and not viewer.is_own(r.ambassador_id):
+                return False
             return bool(getattr(r, "approved", False)) and getattr(
                 r, "archived_at", None
             ) is None
@@ -1518,14 +1575,17 @@ class Event(Node):
         qs = self.recaps.order_by("-created_at")
         if is_client_only:
             qs = qs.filter(approved=True, archived_at__isnull=True)
+        if viewer.ambassador_login:
+            qs = qs.filter(ambassador_id__in=viewer.ambassador_ids)
         return await sync_to_async(list)(qs)
 
     @strawberry.field
-    async def assigned_ambassadors_count(self) -> int:
+    async def assigned_ambassadors_count(self, info: strawberry.Info) -> int:
         """Total BAs assigned to this event (invited + confirmed).
 
-        Counts every AmbassadorEvent row for the event regardless of
-        approval state. Powers the Master Tracker "BA assigned"
+        For Ignite staff, every AmbassadorEvent row for the event regardless
+        of approval state; for anyone else, the ones ``ambassadors`` lists for
+        a brand: an approved booking, or an approved recap by that ambassador. Powers the Master Tracker "BA assigned"
         indicator. Reuses the `event_set__ambassadors_events` prefetch
         on the requests resolver (no extra query per row); falls back to
         a single COUNT when the relation wasn't prefetched.
@@ -1533,6 +1593,11 @@ class Event(Node):
         cached = getattr(self, "_prefetched_objects_cache", {}).get(
             "ambassadors_events"
         )
+        if not (await resolve_ba_viewer(info)).sees_all:
+            done = _approved_filers(self)
+            if cached is None or done is None:
+                return await _shown_bookings(self).acount()
+            return sum(1 for ae in cached if ae.is_approved or ae.ambassador_id in done)
         if cached is not None:
             return len(cached)
         return await sync_to_async(self.ambassadors_events.count)()
@@ -1555,8 +1620,12 @@ class Event(Node):
         )()
 
     @strawberry.field
-    async def ambassadors(self) -> List[EventAmbassador]:
+    async def ambassadors(self, info: strawberry.Info) -> List[EventAmbassador]:
         """Full BA roster for this event — powers the /event/view panel.
+
+        Ignite staff get every booking with full name and email. Anyone else
+        gets approved bookings, and those with an approved recap, as "First L." with no email; an
+        ambassador still gets their own booking in full.
 
         Each entry is one AmbassadorEvent flattened to name/email plus
         `is_approved` so the UI can split confirmed BAs from still-invited
@@ -1569,6 +1638,7 @@ class Event(Node):
         cached = getattr(self, "_prefetched_objects_cache", {}).get(
             "ambassadors_events"
         )
+        viewer = await resolve_ba_viewer(info)
 
         def _build() -> List[EventAmbassador]:
             if cached is not None:
@@ -1579,11 +1649,21 @@ class Event(Node):
                         "ambassador__user"
                     ).all()
                 )
+            shown = set()
+            if not viewer.sees_all:
+                shown = set(_shown_bookings(self).values_list("pk", flat=True))
             roster: List[EventAmbassador] = []
             for ae in rows:
+                in_full = viewer.sees_all or viewer.is_own(ae.ambassador_id)
+                if not in_full and ae.pk not in shown:
+                    continue
                 user = getattr(ae.ambassador, "user", None)
-                full_name = (user.get_full_name() if user else "") or ""
-                email = (user.email if user else "") or ""
+                if in_full:
+                    full_name = (user.get_full_name() if user else "") or ""
+                    email = (user.email if user else "") or ""
+                else:
+                    full_name = short_ba_user_name(user) or "Ambassador"
+                    email = ""
                 roster.append(
                     EventAmbassador(
                         uuid=str(ae.uuid),
@@ -1668,8 +1748,11 @@ class Event(Node):
         from recaps.queries import _is_client_only_user
 
         is_client_only = await _is_client_only_user(info)
+        viewer = await resolve_ba_viewer(info)
 
         def _client_visible(r) -> bool:
+            if viewer.ambassador_login and not viewer.is_own(r.ambassador_id):
+                return False
             return bool(getattr(r, "approved", False)) and getattr(
                 r, "archived_at", None
             ) is None
@@ -1686,6 +1769,8 @@ class Event(Node):
         qs = self.custom_recap.order_by("-created_at")
         if is_client_only:
             qs = qs.filter(approved=True, archived_at__isnull=True)
+        if viewer.ambassador_login:
+            qs = qs.filter(ambassador_id__in=viewer.ambassador_ids)
         return await sync_to_async(list)(qs)
 
 

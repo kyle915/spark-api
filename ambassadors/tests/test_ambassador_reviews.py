@@ -17,7 +17,7 @@ from django.contrib.auth import get_user_model
 from django.utils import timezone
 from datetime import timedelta, datetime
 
-from ambassadors.models import Ambassador, AmbassadorReview
+from ambassadors.models import Ambassador, AmbassadorEvent, AmbassadorReview
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
 from events.models import Client
 from tenants.models import Tenant, TenantedUser
@@ -63,6 +63,14 @@ class TestCreateAmbassadorReview(AmbassadorsGraphQLTestCase):
             address="123 Test St",
             coordinates=[40.7128, -74.0060],
             is_active=True,
+        )
+
+        # A brand user may only review an ambassador booked on their brand.
+        AmbassadorEvent.objects.create(
+            ambassador=self.ambassador,
+            event=self.create_event("Demo", self.tenant, "1 Main St"),
+            tenant=self.tenant,
+            created_by=self.get_system_user(),
         )
 
         # Create client

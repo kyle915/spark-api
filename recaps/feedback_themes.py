@@ -37,6 +37,7 @@ import strawberry
 
 from recaps.models import ConsumerFeedback, CustomFieldValue
 from recaps.scoped_ai import _BA_NAME_FIELD_RE, _hide_names
+from recaps.shared_answers import is_private_label
 from recaps.tenant_overview import (
     _approved_only,
     _event_date_expr,
@@ -112,7 +113,7 @@ _COMMENT_FIELD_RE = re.compile(_COMMENT_FIELD_IREGEX.replace(r"\y", r"\b"), re.I
 
 def is_comment_field(name: str | None) -> bool:
     """Whether a custom-recap field holds consumer comments, by its name."""
-    return bool(_COMMENT_FIELD_RE.search(name or ""))
+    return bool(_COMMENT_FIELD_RE.search(name or "")) and not is_private_label(name)
 
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 # Ten to fifteen digits with the usual separators between them.
@@ -292,7 +293,7 @@ def _comment_field_names(tenant_id: int) -> dict[int, str]:
         for fid, fname in CustomField.objects.filter(
             q, name__iregex=_COMMENT_FIELD_IREGEX
         ).values_list("id", "name")
-        if not _BA_NAME_FIELD_RE.search(fname or "")
+        if not _BA_NAME_FIELD_RE.search(fname or "") and not is_private_label(fname)
     }
 
 

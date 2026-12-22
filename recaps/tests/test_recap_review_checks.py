@@ -17,6 +17,12 @@ from recaps.recap_review_checks import (
 )
 
 
+def _staff_checks(recap):
+    return _by_code(
+        recap_review_checks(recap.id, is_custom=True, include_staff_only=True)
+    )
+
+
 def _by_code(result):
     return {c["code"]: c for c in result}
 
@@ -90,7 +96,7 @@ class TestRecapReviewChecks(AmbassadorsGraphQLTestCase):
         recap = self._recap()
         self._file(recap, "recap_files/a.jpg", self.sampling_cat)
         self._file(recap, "recap_files/b.jpg", self.spend_cat)
-        checks = _by_code(recap_review_checks(recap.id, is_custom=True))
+        checks = _staff_checks(recap)
         assert checks["photo_buckets"]["status"] == "pass"
         assert checks["duplicate_photos"]["status"] == "pass"
         assert checks["engagements_rate"]["status"] == "pass"
@@ -110,7 +116,7 @@ class TestRecapReviewChecks(AmbassadorsGraphQLTestCase):
     def test_gps_far_flags_and_shows_distance(self):
         recap = self._recap()
         self._attendance(recap, [41.0, -74.0], timezone.now())  # ~69 mi north
-        checks = _by_code(recap_review_checks(recap.id, is_custom=True))
+        checks = _staff_checks(recap)
         assert checks["gps_distance"]["status"] == "flag"
         assert "mi" in checks["gps_distance"]["label"]
 
@@ -125,7 +131,7 @@ class TestRecapReviewChecks(AmbassadorsGraphQLTestCase):
         t0 = self.event.start_time
         self._punch(recap, "clock_in", [40.0005, -74.0005], t0)
         self._punch(recap, "clock_out", [40.09, -74.0], t0 + timedelta(hours=2))  # ~6 mi
-        checks = _by_code(recap_review_checks(recap.id, is_custom=True))
+        checks = _staff_checks(recap)
         assert checks["gps_distance"]["status"] == "pass"
         assert checks["clock_out_distance"]["status"] == "flag"
         assert "mi" in checks["clock_out_distance"]["label"]
@@ -134,11 +140,11 @@ class TestRecapReviewChecks(AmbassadorsGraphQLTestCase):
         recap = self._recap()
         t0 = self.event.start_time
         self._punch(recap, "clock_in", [40.0005, -74.0005], t0)
-        checks = _by_code(recap_review_checks(recap.id, is_custom=True))
+        checks = _staff_checks(recap)
         assert checks["clock_out_distance"]["status"] == "na"
         assert checks["shift_overrun"]["status"] == "na"
         self._punch(recap, "clock_out", [40.0005, -74.0005], t0 + timedelta(hours=2))
-        checks = _by_code(recap_review_checks(recap.id, is_custom=True))
+        checks = _staff_checks(recap)
         assert checks["clock_out_distance"]["status"] == "pass"
 
     def test_shift_overrun_flags_a_forgotten_clock_out(self):
@@ -161,7 +167,7 @@ class TestRecapReviewChecks(AmbassadorsGraphQLTestCase):
     def test_gps_near_passes(self):
         recap = self._recap()
         self._attendance(recap, [40.001, -74.001], timezone.now())
-        checks = _by_code(recap_review_checks(recap.id, is_custom=True))
+        checks = _staff_checks(recap)
         assert checks["gps_distance"]["status"] == "pass"
 
     def test_missing_bucket_named(self):
@@ -388,7 +394,10 @@ class TestRecapReviewChecksResolver(AmbassadorsGraphQLTestCase):
         codes = {f["code"] for f in flags.data["recapReviewFlags"][0]["flags"]}
         assert {"ba_check_sold_line_zero", "ba_check_clock_out_before_in"} <= codes
 
-        # A brand user of the SAME tenant never gets them, by either field.
+        # A brand user of the SAME tenant never gets them, by either field, on a
+        # recap the brand can open.
+        self.recap.approved = True
+        await sync_to_async(self.recap.save)(update_fields=["approved"])
         client = await sync_to_async(self.create_user, thread_sensitive=True)(
             username="review-client", email="review-client@brand-example.com",
             role=self.roles["client"])

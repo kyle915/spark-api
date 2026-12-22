@@ -6,6 +6,7 @@ from strawberry_django.optimizer import DjangoOptimizerExtension
 from utils.graphql.monitored_schema import MonitoredJwtSchema as JwtSchema
 from events.schema import EventQueryClient, EventMutationsClient
 from events.distributor_scope import (
+    DistributorReadOnly,
     DistributorScopeMutations,
     DistributorScopeQueries,
 )
@@ -227,6 +228,7 @@ schema_clients = JwtSchema(
         PersistedQueryExtension,
         DjangoOptimizerExtension,
         BlockIntrospectionForAnonymous,
+        DistributorReadOnly,
         LegalAcceptanceGate,
         # Anti-scraping guardrails: token/depth/alias limits, per-user rate
         # limits, brand page-size cap, export/bulk caps + audit, usage log.

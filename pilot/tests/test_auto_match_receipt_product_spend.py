@@ -73,9 +73,11 @@ class AutoMatchReceiptProductSpendTests(TestCase):
             created_by=self.staff,
         )
         self.admin = _mk_user("admin-auto@automatch.example")
-        staff_access = resolve_workspace_access(self.staff, tenant=self.brand)
+        # The recap is not approved yet, so its receipts are in the queue for
+        # Ignite staff only.
+        self.staff_access = resolve_workspace_access(self.staff, tenant=self.brand)
         upsert_workspace_membership(
-            staff_access,
+            self.staff_access,
             target_user=self.admin,
             workspace_role=WorkspaceMembership.ROLE_BRAND_ADMIN,
         )
@@ -219,7 +221,7 @@ class AutoMatchReceiptProductSpendTests(TestCase):
         evaluate_finance_exceptions(self.brand)
         open_unmatched = [
             e
-            for e in list_finance_exceptions(self.access)
+            for e in list_finance_exceptions(self.staff_access)
             if e.exception_type == FinanceException.TYPE_UNMATCHED_TXN
             and e.status == FinanceException.STATUS_OPEN
         ]
@@ -250,12 +252,18 @@ class AutoMatchReceiptProductSpendTests(TestCase):
         evaluate_finance_exceptions(self.brand)
         open_unmatched = [
             e
-            for e in list_finance_exceptions(self.access)
+            for e in list_finance_exceptions(self.staff_access)
             if e.exception_type == FinanceException.TYPE_UNMATCHED_TXN
             and e.status == FinanceException.STATUS_OPEN
             and e.dedupe_key == f"unmatched-receipt:{reading.id}"
         ]
         self.assertEqual(len(open_unmatched), 1)
+
+        # The brand gets the receipt's item once it can open the recap.
+        item = open_unmatched[0]
+        self.assertNotIn(item, list_finance_exceptions(self.access))
+        CustomRecap.objects.filter(pk=self.recap.pk).update(approved=True)
+        self.assertIn(item, list_finance_exceptions(self.access))
 
     def test_zero_or_failed_ocr_no_link(self):
         self._product_line("40.00")
@@ -303,7 +311,7 @@ class AutoMatchReceiptProductSpendTests(TestCase):
         )
         open_unmatched = [
             e
-            for e in list_finance_exceptions(self.access)
+            for e in list_finance_exceptions(self.staff_access)
             if e.exception_type == FinanceException.TYPE_UNMATCHED_TXN
             and e.status == FinanceException.STATUS_OPEN
         ]

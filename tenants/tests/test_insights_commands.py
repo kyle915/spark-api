@@ -50,6 +50,7 @@ class TestGenerateInsightsCommand(BaseGraphQLTestCase):
         self.recap = Recap.objects.create(
             name="Test Recap",
             event=self.event,
+            approved=True,
             created_by=self.system_user,
         )
 

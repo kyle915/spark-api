@@ -38,15 +38,15 @@ def _annotate_thread_unreads(qs):
 
 @sync_to_async
 def _scope_threads_for_caller(
-    *, ambassador_id: Optional[int], tenant_ids: List[int], include_archived: bool
+    *, own_user_id: Optional[int], tenant_ids: List[int], include_archived: bool
 ):
     qs = _annotate_thread_unreads(
         models.ChatThread.objects.select_related(
             "ambassador", "ambassador__user", "job", "tenant"
         ).filter(tenant_id__in=tenant_ids)
     )
-    if ambassador_id is not None:
-        qs = qs.filter(ambassador_id=ambassador_id)
+    if own_user_id is not None:
+        qs = qs.filter(ambassador__user_id=own_user_id)
     if not include_archived:
         qs = qs.filter(archived_at__isnull=True)
     return list(qs.order_by("-last_message_at", "-created_at")[:200])
@@ -94,15 +94,15 @@ class ChatQueries:
         their own (their Ambassador row's threads). Empty list if the
         caller has neither role hydrated.
         """
-        user, amb, is_ba, is_admin, _ = await resolve_caller_context(info)
+        user, _amb, _is_ba, is_admin, _ = await resolve_caller_context(info)
         if user is None:
             return []
         tenant_ids = await _accessible_tenant_ids_for_user(user.pk, is_admin)
         if not tenant_ids:
             return []
-        ambassador_id = amb.id if (is_ba and amb is not None) else None
         return await _scope_threads_for_caller(
-            ambassador_id=ambassador_id,
+            # Anyone but Ignite staff reads only threads about themselves.
+            own_user_id=None if is_admin else user.pk,
             tenant_ids=tenant_ids,
             include_archived=include_archived,
         )
@@ -116,10 +116,11 @@ class ChatQueries:
         """Single thread by uuid. Returns None on cross-tenant or
         cross-ambassador access — same posture as recap(uuid) so we
         don't leak existence of other-tenant rows."""
-        user, amb, is_ba, is_admin, _ = await resolve_caller_context(info)
+        user, _amb, _is_ba, is_admin, _ = await resolve_caller_context(info)
         if user is None:
             return None
         tenant_ids = await _accessible_tenant_ids_for_user(user.pk, is_admin)
+        own_user_id = None if is_admin else user.pk
 
         @sync_to_async
         def _load():
@@ -128,8 +129,8 @@ class ChatQueries:
                     "ambassador", "ambassador__user", "job", "tenant"
                 ).filter(uuid=str(uuid), tenant_id__in=tenant_ids)
             )
-            if is_ba and amb is not None:
-                qs = qs.filter(ambassador_id=amb.id)
+            if own_user_id is not None:
+                qs = qs.filter(ambassador__user_id=own_user_id)
             return qs.first()
 
         return await _load()
@@ -159,7 +160,7 @@ class ChatQueries:
         with NO tenant in scope we return an EMPTY list rather than
         leaking another brand's BAs. `q` filters by name/email.
         """
-        user, amb, is_ba, is_admin, _ = await resolve_caller_context(info)
+        user, _amb, _is_ba, is_admin, _ = await resolve_caller_context(info)
         if user is None or not is_admin:
             return []
 
@@ -193,12 +194,13 @@ class ChatQueries:
         Powers the nav badge on both mobile and admin web. Admins see
         unread admin-side counts; BAs see unread BA-side counts.
         """
-        user, amb, is_ba, is_admin, _ = await resolve_caller_context(info)
+        user, _amb, _is_ba, is_admin, _ = await resolve_caller_context(info)
         if user is None:
             return 0
         tenant_ids = await _accessible_tenant_ids_for_user(user.pk, is_admin)
         if not tenant_ids:
             return 0
+        own_user_id = None if is_admin else user.pk
 
         @sync_to_async
         def _count():
@@ -206,9 +208,9 @@ class ChatQueries:
                 thread__tenant_id__in=tenant_ids,
                 thread__archived_at__isnull=True,
             )
-            if is_ba and amb is not None:
+            if own_user_id is not None:
                 base = base.filter(
-                    thread__ambassador_id=amb.id,
+                    thread__ambassador__user_id=own_user_id,
                     sender_is_ambassador=False,
                     read_by_ambassador_at__isnull=True,
                 )

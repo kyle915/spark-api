@@ -1,12 +1,14 @@
 """Approve-notify + recap data-quality helpers."""
 import logging
 import re
+from typing import Any
 
 from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.utils import timezone
 
+from events.distributor_scope import distributor_logins, hears_about_brand
 from events.outbound_policy import apply_outbound_policy
 from events.torch_portal import is_torch_tenant
 from events.torch_retail_routing import (
@@ -213,6 +215,13 @@ async def _kick_torch_portal_recap_submit_notify(recap, recap_kind: str) -> None
         )
 
 
+def _is_another_distributors_login(user: Any, event: Any) -> bool:
+    return (
+        isinstance(user, User)
+        and distributor_logins(event.tenant_id, event).filter(user_id=user.pk).exists()
+    )
+
+
 def _collect_requestor_recipients(
     recap: models.Recap | models.CustomRecap,
 ) -> list[tuple[str, str]]:
@@ -240,9 +249,10 @@ def _collect_requestor_recipients(
 
     # `requestor_email` is the public-form override — wins if set.
     add(getattr(req, "requestor_email", None), None)
-    # Authenticated creator (admin/client portal submission).
+    # Authenticated creator (admin/client portal submission). Not a login of
+    # another distributor than the event's.
     cb = getattr(req, "created_by", None)
-    if cb:
+    if cb and not _is_another_distributors_login(cb, recap.event):
         add(getattr(cb, "email", None), getattr(cb, "first_name", None))
     return out
 
@@ -351,8 +361,10 @@ def _collect_recap_approved_recipients(
     # an RMM fallback. The client should receive the approved recap whether
     # or not an RMM is assigned, and regardless of how the BA/recap was
     # created (e.g. an admin manually filing for an externally-staffed BA).
+    # A distributor login only hears about its own distributor's events.
     client_rows = list(
         TenantedUser.objects.filter(
+            hears_about_brand(event),
             tenant_id=event.tenant_id,
             is_active=True,
             user__role__slug=Role.CLIENT_SLUG,

@@ -15,6 +15,7 @@ from chats.schema import ChatQueryMobile, ChatMutationsMobile
 from availability.schema import AvailabilityQueryMobile, AvailabilityMutationsMobile
 from documents.schema import DocumentQueryMobile, DocumentMutationsMobile
 from announcements.schema import AnnouncementQueryMobile
+from events.distributor_scope import DistributorReadOnly
 from utils.abuse.graphql_extension import MobileGuardrails, guardrail_extensions
 from utils.abuse.persisted_queries import PersistedQueryExtension
 from utils.graphql.gcs_schema import GCSQuery
@@ -56,6 +57,7 @@ schema_mobile = JwtSchema(
         PersistedQueryExtension,
         DjangoOptimizerExtension,
         BlockIntrospectionForAnonymous,
+        DistributorReadOnly,
         *guardrail_extensions(MobileGuardrails),
     ],
 )

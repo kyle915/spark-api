@@ -10,6 +10,7 @@ from graphql import GraphQLError
 
 from tenants.insights.service import InsightsService
 from tenants.insights.tasks import generate_insights_for_tenant
+from utils.graphql.ba_privacy import resolve_ba_viewer
 from utils.graphql.mixins import SparkGraphQLMixin
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import StrictIsAuthenticated
@@ -58,6 +59,13 @@ class DashboardMutations(SparkGraphQLMixin):
         """
         root = self if self is not None else _mixin
         user = await root.get_user(info)
+        if not await root.is_admin_request(info, user=user):
+            # Each run is a paid model call over raw comments: staff only.
+            return GenerateInsightsPayload(
+                success=False,
+                enqueued=False,
+                insights=None,
+            )
         tenant = await root.get_user_tenant(info, tenant_id=tenant_id, user=user)
 
         from_d = parse_iso_date_optional(from_date, "fromDate")
@@ -142,7 +150,7 @@ class DashboardMutations(SparkGraphQLMixin):
         await sync_to_async(DashboardQueriesService.invalidate_cache_for_tenant)(
             0, ["event_dashboard"]
         )
-        return _goal_model_to_graphql(goal_model, current=None)
+        return _goal_model_to_graphql(goal_model, await resolve_ba_viewer(info))
 
     @strawberry.mutation(permission_classes=[StrictIsAuthenticated])
     async def enqueue_create_goals_for_tenant(

@@ -87,8 +87,8 @@ class TestCreateAmbassadorNote(AmbassadorsGraphQLTestCase):
         """
 
     @pytest.mark.asyncio
-    async def test_create_ambassador_note_success_by_client(self):
-        """Test successful note creation by client."""
+    async def test_create_ambassador_note_refused_for_client(self):
+        """Ignite staff only."""
         variables = {
             "input": {
                 "ambassadorId": str(self.ambassador.id),
@@ -101,25 +101,9 @@ class TestCreateAmbassadorNote(AmbassadorsGraphQLTestCase):
             self.mutation, variables, self.client_user, self.endpoint_path
         )
 
-        assert result.errors is None
-        assert result.data is not None
-        assert result.data["createAmbassadorNote"]["success"] is True
-        assert "created successfully" in result.data["createAmbassadorNote"]["message"].lower(
-        )
-        assert result.data["createAmbassadorNote"]["clientMutationId"] == "test-123"
-        assert result.data["createAmbassadorNote"]["ambassadorNote"]["note"] == "Great ambassador, very professional!"
-
-        # Verify in DB
-        @sync_to_async
-        def get_note():
-            return AmbassadorNote.objects.select_related('tenant', 'created_by').get(
-                ambassador=self.ambassador,
-                tenant=self.tenant
-            )
-        note = await get_note()
-        assert note.note == "Great ambassador, very professional!"
-        assert note.tenant == self.tenant
-        assert note.created_by == self.client_user
+        assert result.errors
+        assert "Only Ignite admins" in str(result.errors[0].message)
+        assert not await AmbassadorNote.objects.aexists()
 
     @pytest.mark.asyncio
     async def test_create_ambassador_note_success_by_spark_admin(self):
@@ -142,8 +126,8 @@ class TestCreateAmbassadorNote(AmbassadorsGraphQLTestCase):
         assert result.data["createAmbassadorNote"]["success"] is True
 
     @pytest.mark.asyncio
-    async def test_create_ambassador_note_success_by_ambassador(self):
-        """Test successful note creation by ambassador (any authenticated user can create)."""
+    async def test_create_ambassador_note_refused_for_ambassador(self):
+        """Ignite staff only."""
         # Create another ambassador to note about
         unique_id = str(uuid.uuid4())[:8]
         ambassador_user2 = await sync_to_async(self.create_user)(
@@ -170,9 +154,9 @@ class TestCreateAmbassadorNote(AmbassadorsGraphQLTestCase):
             self.mutation, variables, self.ambassador_user, self.endpoint_path
         )
 
-        assert result.errors is None
-        assert result.data is not None
-        assert result.data["createAmbassadorNote"]["success"] is True
+        assert result.errors
+        assert "Only Ignite admins" in str(result.errors[0].message)
+        assert not await AmbassadorNote.objects.aexists()
 
     @pytest.mark.asyncio
     async def test_create_ambassador_note_ambassador_not_found(self):
@@ -186,7 +170,7 @@ class TestCreateAmbassadorNote(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_mutation_authenticated(
-            self.mutation, variables, self.client_user, self.endpoint_path
+            self.mutation, variables, self.spark_admin_user, self.endpoint_path
         )
 
         assert result.data is not None
@@ -201,12 +185,13 @@ class TestCreateAmbassadorNote(AmbassadorsGraphQLTestCase):
             "input": {
                 "ambassadorId": str(self.ambassador.id),
                 "note": "",
+                "tenantId": str(self.tenant.id),
                 "clientMutationId": "test-empty",
             }
         }
 
         result = await self._execute_mutation_authenticated(
-            self.mutation, variables, self.client_user, self.endpoint_path
+            self.mutation, variables, self.spark_admin_user, self.endpoint_path
         )
 
         # Empty note is allowed by the model (TextField with null=False but no blank=False)
@@ -301,8 +286,8 @@ class TestUpdateAmbassadorNote(AmbassadorsGraphQLTestCase):
         """
 
     @pytest.mark.asyncio
-    async def test_update_ambassador_note_success_by_client(self):
-        """Test successful note update by client."""
+    async def test_update_ambassador_note_refused_for_client(self):
+        """Ignite staff only."""
         variables = {
             "input": {
                 "noteId": str(self.note.id),
@@ -315,20 +300,10 @@ class TestUpdateAmbassadorNote(AmbassadorsGraphQLTestCase):
             self.mutation, variables, self.client_user, self.endpoint_path
         )
 
-        assert result.errors is None
-        assert result.data is not None
-        assert result.data["updateAmbassadorNote"]["success"] is True
-        assert "updated successfully" in result.data["updateAmbassadorNote"]["message"].lower(
-        )
-        assert result.data["updateAmbassadorNote"]["ambassadorNote"]["note"] == "Updated note text"
-
-        # Verify in DB
-        @sync_to_async
-        def get_note():
-            return AmbassadorNote.objects.select_related('updated_by').get(pk=self.note.id)
-        note = await get_note()
-        assert note.note == "Updated note text"
-        assert note.updated_by == self.client_user
+        assert result.errors
+        assert "Only Ignite admins" in str(result.errors[0].message)
+        await self.note.arefresh_from_db()
+        assert "pdated note" not in self.note.note
 
     @pytest.mark.asyncio
     async def test_update_ambassador_note_success_by_spark_admin(self):
@@ -357,8 +332,8 @@ class TestUpdateAmbassadorNote(AmbassadorsGraphQLTestCase):
         assert note.updated_by == self.spark_admin_user
 
     @pytest.mark.asyncio
-    async def test_update_ambassador_note_success_by_ambassador(self):
-        """Test successful note update by ambassador."""
+    async def test_update_ambassador_note_refused_for_ambassador(self):
+        """Ignite staff only."""
         variables = {
             "input": {
                 "noteId": str(self.note.id),
@@ -371,16 +346,10 @@ class TestUpdateAmbassadorNote(AmbassadorsGraphQLTestCase):
             self.mutation, variables, self.ambassador_user, self.endpoint_path
         )
 
-        assert result.data is not None
-        assert result.data["updateAmbassadorNote"]["success"] is True
-
-        # Verify in DB
-        @sync_to_async
-        def get_note():
-            return AmbassadorNote.objects.select_related('updated_by').get(pk=self.note.id)
-        note = await get_note()
-        assert note.note == "Ambassador updated note"
-        assert note.updated_by == self.ambassador_user
+        assert result.errors
+        assert "Only Ignite admins" in str(result.errors[0].message)
+        await self.note.arefresh_from_db()
+        assert "pdated note" not in self.note.note
 
     @pytest.mark.asyncio
     async def test_update_ambassador_note_no_changes(self):
@@ -394,7 +363,7 @@ class TestUpdateAmbassadorNote(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_mutation_authenticated(
-            self.mutation, variables, self.client_user, self.endpoint_path
+            self.mutation, variables, self.spark_admin_user, self.endpoint_path
         )
 
         assert result.data is not None
@@ -419,7 +388,7 @@ class TestUpdateAmbassadorNote(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_mutation_authenticated(
-            self.mutation, variables, self.client_user, self.endpoint_path
+            self.mutation, variables, self.spark_admin_user, self.endpoint_path
         )
 
         assert result.data is not None
@@ -510,8 +479,8 @@ class TestDeleteAmbassadorNote(AmbassadorsGraphQLTestCase):
         """
 
     @pytest.mark.asyncio
-    async def test_delete_ambassador_note_success_by_client(self):
-        """Test successful note deletion by client."""
+    async def test_delete_ambassador_note_refused_for_client(self):
+        """Ignite staff only."""
         variables = {
             "input": {
                 "noteId": str(self.note.id),
@@ -523,17 +492,9 @@ class TestDeleteAmbassadorNote(AmbassadorsGraphQLTestCase):
             self.mutation, variables, self.client_user, self.endpoint_path
         )
 
-        assert result.errors is None
-        assert result.data is not None
-        assert result.data["deleteAmbassadorNote"]["success"] is True
-        assert "deleted successfully" in result.data["deleteAmbassadorNote"]["message"].lower(
-        )
-
-        # Verify note was deleted
-        note_exists = await sync_to_async(
-            AmbassadorNote.objects.filter(pk=self.note.id).exists
-        )()
-        assert note_exists is False
+        assert result.errors
+        assert "Only Ignite admins" in str(result.errors[0].message)
+        assert await AmbassadorNote.objects.filter(pk=self.note.id).aexists()
 
     @pytest.mark.asyncio
     async def test_delete_ambassador_note_success_by_spark_admin(self):
@@ -568,8 +529,8 @@ class TestDeleteAmbassadorNote(AmbassadorsGraphQLTestCase):
         assert note_exists is False
 
     @pytest.mark.asyncio
-    async def test_delete_ambassador_note_success_by_ambassador(self):
-        """Test successful note deletion by ambassador."""
+    async def test_delete_ambassador_note_refused_for_ambassador(self):
+        """Ignite staff only."""
         # Create another note for deletion
         note2 = await sync_to_async(AmbassadorNote.objects.create)(
             ambassador=self.ambassador,
@@ -590,14 +551,9 @@ class TestDeleteAmbassadorNote(AmbassadorsGraphQLTestCase):
             self.mutation, variables, self.ambassador_user, self.endpoint_path
         )
 
-        assert result.data is not None
-        assert result.data["deleteAmbassadorNote"]["success"] is True
-
-        # Verify note was deleted
-        note_exists = await sync_to_async(
-            AmbassadorNote.objects.filter(pk=note2.id).exists
-        )()
-        assert note_exists is False
+        assert result.errors
+        assert "Only Ignite admins" in str(result.errors[0].message)
+        assert await AmbassadorNote.objects.filter(pk=note2.id).aexists()
 
     @pytest.mark.asyncio
     async def test_delete_ambassador_note_not_found(self):
@@ -610,7 +566,7 @@ class TestDeleteAmbassadorNote(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_mutation_authenticated(
-            self.mutation, variables, self.client_user, self.endpoint_path
+            self.mutation, variables, self.spark_admin_user, self.endpoint_path
         )
 
         assert result.data is not None
@@ -778,7 +734,7 @@ class TestAmbassadorNoteQueries(AmbassadorsGraphQLTestCase):
         variables = {"first": 10}
 
         result = await self._execute_query_authenticated(
-            self.list_query, variables, self.client_user, self.endpoint_path_client
+            self.list_query, variables, self.spark_admin_user, self.endpoint_path_client
         )
 
         assert result.errors is None
@@ -807,7 +763,7 @@ class TestAmbassadorNoteQueries(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_query_authenticated(
-            self.list_query, variables, self.client_user, self.endpoint_path_client
+            self.list_query, variables, self.spark_admin_user, self.endpoint_path_client
         )
 
         assert result.errors is None
@@ -829,7 +785,7 @@ class TestAmbassadorNoteQueries(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_query_authenticated(
-            self.list_query, variables, self.client_user, self.endpoint_path_client
+            self.list_query, variables, self.spark_admin_user, self.endpoint_path_client
         )
 
         assert result.errors is None
@@ -850,7 +806,7 @@ class TestAmbassadorNoteQueries(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_query_authenticated(
-            self.list_query, variables, self.client_user, self.endpoint_path_client
+            self.list_query, variables, self.spark_admin_user, self.endpoint_path_client
         )
 
         assert result.errors is None
@@ -886,7 +842,7 @@ class TestAmbassadorNoteQueries(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_query_authenticated(
-            self.list_query, variables, self.client_user, self.endpoint_path_client
+            self.list_query, variables, self.spark_admin_user, self.endpoint_path_client
         )
 
         assert result.errors is None
@@ -896,7 +852,7 @@ class TestAmbassadorNoteQueries(AmbassadorsGraphQLTestCase):
 
     @pytest.mark.asyncio
     async def test_ambassador_notes_tenant_scoping_for_client(self):
-        """Test that client users only see notes from their tenant."""
+        """Internal notes: a brand user sees none, not even on their own brand."""
         # Create another tenant with a note
         @sync_to_async
         def create_other_tenant_and_note():
@@ -930,10 +886,7 @@ class TestAmbassadorNoteQueries(AmbassadorsGraphQLTestCase):
         assert result.errors is None
         assert result.data is not None
 
-        # Should only see notes from client's tenant
-        edges = result.data["ambassadorNotes"]["edges"]
-        for edge in edges:
-            assert edge["node"]["tenantId"] == str(self.tenant.id)
+        assert result.data["ambassadorNotes"]["edges"] == []
 
     @pytest.mark.asyncio
     async def test_ambassador_note_single_success(self):
@@ -941,7 +894,7 @@ class TestAmbassadorNoteQueries(AmbassadorsGraphQLTestCase):
         variables = {"noteId": str(self.note1.id)}
 
         result = await self._execute_query_authenticated(
-            self.single_query, variables, self.client_user, self.endpoint_path_client
+            self.single_query, variables, self.spark_admin_user, self.endpoint_path_client
         )
 
         assert result.errors is None
@@ -958,7 +911,7 @@ class TestAmbassadorNoteQueries(AmbassadorsGraphQLTestCase):
         variables = {"noteId": "99999"}
 
         result = await self._execute_query_authenticated(
-            self.single_query, variables, self.client_user, self.endpoint_path_client
+            self.single_query, variables, self.spark_admin_user, self.endpoint_path_client
         )
 
         assert result.errors is None
@@ -1022,7 +975,7 @@ class TestAmbassadorNoteQueries(AmbassadorsGraphQLTestCase):
         variables = {"first": 2}
 
         result = await self._execute_query_authenticated(
-            self.list_query, variables, self.client_user, self.endpoint_path_client
+            self.list_query, variables, self.spark_admin_user, self.endpoint_path_client
         )
 
         assert result.errors is None

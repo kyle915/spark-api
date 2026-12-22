@@ -36,6 +36,7 @@ def _resolve_recipients(thread_id: int, sender_is_ambassador: bool) -> list[int]
     When the BA sent the message → all active admin users in the
     thread's tenant. When an admin sent → the BA's User.
     """
+    from events.distributor_scope import hears_about_brand
     from tenants.models import TenantedUser
 
     thread = (
@@ -48,7 +49,8 @@ def _resolve_recipients(thread_id: int, sender_is_ambassador: bool) -> list[int]
 
     if sender_is_ambassador:
         # Notify admin-side: every active TenantedUser on this tenant.
-        # Excludes the BA themselves if (somehow) listed.
+        # Excludes the BA themselves if (somehow) listed, and the brand's
+        # distributor logins, who cannot open the thread.
         ba_user_id = (
             thread.ambassador.user_id
             if thread.ambassador and thread.ambassador.user_id
@@ -56,6 +58,7 @@ def _resolve_recipients(thread_id: int, sender_is_ambassador: bool) -> list[int]
         )
         return list(
             TenantedUser.objects.filter(tenant_id=thread.tenant_id, is_active=True)
+            .filter(hears_about_brand())
             .exclude(user_id=ba_user_id)
             .values_list("user_id", flat=True)
             .distinct()
@@ -91,14 +94,17 @@ async def notify_chat_recipient(
     if not recipient_ids:
         return 0
 
-    # Resolve thread uuid once so the data payload can deep-link the
+    # Resolve thread uuid and brand once so the data payload can deep-link the
     # tap into the right conversation without re-querying per recipient.
     @sync_to_async
-    def _thread_uuid():
-        t = models.ChatThread.objects.only("uuid").filter(id=thread_id).first()
-        return str(t.uuid) if t else ""
+    def _thread_ids():
+        return (
+            models.ChatThread.objects.filter(id=thread_id)
+            .values_list("uuid", "tenant_id")
+            .first()
+        )
 
-    thread_uuid = await _thread_uuid()
+    thread_uuid, tenant_id = map(str, await _thread_ids() or ("", ""))
 
     title = "New message from your BA" if sender_is_ambassador else "New message"
     body_short = _truncate(body)
@@ -119,6 +125,7 @@ async def notify_chat_recipient(
                     "kind": "chat",
                     "screen": "chat",
                     "threadUuid": thread_uuid,
+                    "tenantId": tenant_id,
                     "messageUuid": msg_uuid,
                 },
             )

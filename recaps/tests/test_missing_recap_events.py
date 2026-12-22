@@ -136,9 +136,9 @@ class TestMissingRecapEvents(AmbassadorsGraphQLTestCase):
         assert ba_rows[0]["isApproved"] is True
 
     @pytest.mark.asyncio
-    async def test_a_brand_user_only_ever_sees_their_own_brands_events(self):
-        """Being logged in is not enough. With no tenant id a brand user gets
-        their own brands, never every brand; another brand's id is refused."""
+    async def test_a_brand_user_never_sees_the_overdue_list(self):
+        """Who still owes a recap is an Ignite staff queue. A brand user gets an
+        empty list, their own brand included; another brand's id is refused."""
         scoped_query = """
         query Missing($tenantId: ID) {
           missingRecapEvents(lookbackDays: 30, tenantId: $tenantId) {
@@ -176,12 +176,12 @@ class TestMissingRecapEvents(AmbassadorsGraphQLTestCase):
         )
         assert {r["eventName"] for r in staff.data["missingRecapEvents"]} == {"Mine", "Theirs"}
 
-        # The brand user sees only their own, with or without an id.
+        # The brand user sees nothing.
         own = await self._execute_mutation(
             scoped_query, {"tenantId": None}, self.endpoint_path, user=client
         )
         assert own.errors is None, own.errors
-        assert [r["eventName"] for r in own.data["missingRecapEvents"]] == ["Mine"]
+        assert own.data["missingRecapEvents"] == []
 
         refused = await self._execute_mutation(
             scoped_query, {"tenantId": str(other.id)}, self.endpoint_path, user=client

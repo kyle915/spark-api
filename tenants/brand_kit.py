@@ -73,6 +73,7 @@ def _notify_brand_kit_proposal_submitted(
     from django.db.models import Q
 
     from ambassadors.models import PushNotification
+    from events.distributor_scope import hears_about_brand
     from pilot.models import WorkspaceMembership
     from tenants.models import User
 
@@ -105,6 +106,7 @@ def _notify_brand_kit_proposal_submitted(
 
         ws_ids = (
             WorkspaceMembership.objects.filter(
+                hears_about_brand(),
                 tenant_id=tenant.id,
                 status=WorkspaceMembership.STATUS_ACTIVE,
                 provider__isnull=True,
@@ -179,6 +181,7 @@ def _notify_brand_kit_proposal_reviewed(
 ) -> int:
     """Fail-open PushNotification to the proposal author when reviewed."""
     from ambassadors.models import PushNotification
+    from events.distributor_scope import hears_about_brand
     from tenants.models import User
 
     author_id = getattr(proposal, "created_by_id", None)
@@ -187,6 +190,7 @@ def _notify_brand_kit_proposal_reviewed(
     try:
         active_author = (
             User.objects.filter(pk=author_id, is_active=True)
+            .filter(hears_about_brand(proposal, user="pk"))
             .exclude(email__in=_SYNTHETIC_SYSTEM_EMAILS)
             .exists()
         )

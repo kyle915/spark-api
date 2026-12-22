@@ -84,11 +84,13 @@ def _send_low_stock_alert(item: StorageStockItem) -> bool:
     ]
     brand_recipients: list[str] = []
     try:
+        from events.distributor_scope import hears_about_brand
         from pilot.models import WorkspaceMembership
         from tenants.models import parse_recipient_emails
 
         for email in (
             WorkspaceMembership.objects.filter(
+                hears_about_brand(),
                 tenant_id=item.tenant_id,
                 status=WorkspaceMembership.STATUS_ACTIVE,
                 workspace_role=WorkspaceMembership.ROLE_BRAND_ADMIN,

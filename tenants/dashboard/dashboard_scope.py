@@ -98,12 +98,20 @@ class DashboardScope(SparkGraphQLMixin):
         aggregate is never served from (or written to) the admin/global
         ``:0:`` cache slot — and two non-admin callers in different tenants
         never collide. ``"all"`` for admins (global view), else a short,
-        deterministic hash of the caller's accessible tenant ids.
+        deterministic hash of the caller's accessible tenant ids, and of the
+        distributors a distributor login is held to.
         """
         import hashlib
+
+        from events.distributor_scope import user_distributor_ids
 
         allowed = await self.accessible_tenant_ids(info)
         if allowed is None:
             return "all"
         joined = ",".join(str(t) for t in sorted(allowed))
+        held_to = await sync_to_async(user_distributor_ids)(
+            info.context.request.user, is_admin=False
+        )
+        if held_to:
+            joined += "|" + ",".join(str(d) for d in held_to)
         return "t" + hashlib.md5(joined.encode()).hexdigest()[:12]

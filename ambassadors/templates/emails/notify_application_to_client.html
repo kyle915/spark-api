@@ -17,19 +17,11 @@
         <tr>
           <td style="padding: 20px;">
             <table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%">
-              <tr>
-                <td style="padding: 5px 0;">
-                  <strong>Ambassador:</strong> 
-                  {% if application.ambassador.user.first_name %}
-                    {{ application.ambassador.user.first_name }}
-                    {% if application.ambassador.user.last_name %}
-                      {{ application.ambassador.user.last_name }}
-                    {% endif %}
-                  {% else %}
-                    {{ application.ambassador.user.email }}
-                  {% endif %}
-                </td>
-              </tr>
+              {% if ambassador_name %}
+                <tr>
+                  <td style="padding: 5px 0;"><strong>Ambassador:</strong> {{ ambassador_name }}</td>
+                </tr>
+              {% endif %}
 
               <tr>
                 <td style="padding: 5px 0;"><strong>Event:</strong> {{ application.event.name }}</td>

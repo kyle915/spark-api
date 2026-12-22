@@ -11,7 +11,10 @@ onto each brand). Those copies are the same family and are not flagged.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from datetime import datetime
+
+from django.db.models import QuerySet
 
 from recaps import models as rmodels
 
@@ -84,9 +87,20 @@ def _matches_for(
     own_custom_ids: set[int],
     own_legacy_id: int | None,
     own_day: str,
+    open_recaps: Callable[[bool], QuerySet] | None,
 ) -> list[dict]:
     found: list[dict] = []
     seen: set[tuple[str, int]] = set()
+
+    custom_files = rmodels.CustomRecapFile.objects.exclude(
+        custom_recap_id__in=own_custom_ids or {0}
+    ).select_related("custom_recap__event")
+    legacy_files = rmodels.RecapFile.objects.select_related("recap__event")
+    if own_legacy_id is not None:
+        legacy_files = legacy_files.exclude(recap_id=own_legacy_id)
+    if open_recaps is not None:
+        custom_files = custom_files.filter(custom_recap__in=open_recaps(True))
+        legacy_files = legacy_files.filter(recap__in=open_recaps(False))
 
     def add(kind: str, recap_id: int, day: str, file_url: str) -> None:
         key = (kind, recap_id)
@@ -102,12 +116,7 @@ def _matches_for(
         )
 
     if digest:
-        custom_hash = (
-            rmodels.CustomRecapFile.objects.filter(content_sha256=digest)
-            .exclude(custom_recap_id__in=own_custom_ids or {0})
-            .select_related("custom_recap__event")
-        )
-        for row in custom_hash:
+        for row in custom_files.filter(content_sha256=digest):
             if row.custom_recap_id is None:
                 continue
             add(
@@ -116,23 +125,13 @@ def _matches_for(
                 _event_day(row.custom_recap.event),
                 _stored_path(row.url),
             )
-        legacy_hash = rmodels.RecapFile.objects.filter(content_sha256=digest).select_related(
-            "recap__event"
-        )
-        if own_legacy_id is not None:
-            legacy_hash = legacy_hash.exclude(recap_id=own_legacy_id)
-        for row in legacy_hash:
+        for row in legacy_files.filter(content_sha256=digest):
             if row.recap_id is None:
                 continue
             add("legacy", row.recap_id, _event_day(row.recap.event), _stored_path(row.file))
 
     if path:
-        custom_url = (
-            rmodels.CustomRecapFile.objects.filter(url=path)
-            .exclude(custom_recap_id__in=own_custom_ids or {0})
-            .select_related("custom_recap__event")
-        )
-        for row in custom_url:
+        for row in custom_files.filter(url=path):
             if row.custom_recap_id is None:
                 continue
             add(
@@ -141,10 +140,7 @@ def _matches_for(
                 _event_day(row.custom_recap.event),
                 _stored_path(row.url),
             )
-        legacy_url = rmodels.RecapFile.objects.filter(file=path).select_related("recap__event")
-        if own_legacy_id is not None:
-            legacy_url = legacy_url.exclude(recap_id=own_legacy_id)
-        for row in legacy_url:
+        for row in legacy_files.filter(file=path):
             if row.recap_id is None:
                 continue
             add("legacy", row.recap_id, _event_day(row.recap.event), _stored_path(row.file))
@@ -154,8 +150,17 @@ def _matches_for(
     return found
 
 
-def photo_reuse_checks(recap_id: int, *, is_custom: bool) -> dict:
-    """One check per photo on this recap. Read-only. No score."""
+def photo_reuse_checks(
+    recap_id: int,
+    *,
+    is_custom: bool,
+    open_recaps: Callable[[bool], QuerySet] | None = None,
+) -> dict:
+    """One check per photo on this recap. Read-only. No score.
+
+    ``open_recaps`` (a function of ``is_custom``) limits the matches to the
+    recaps the caller can open; without it every recap counts.
+    """
     items: list[dict] = []
     if is_custom:
         recap = (
@@ -177,6 +182,7 @@ def photo_reuse_checks(recap_id: int, *, is_custom: bool) -> dict:
                 own_custom_ids=family,
                 own_legacy_id=None,
                 own_day=own_day,
+                open_recaps=open_recaps,
             )
             day = matches[0]["eventDate"] if matches else ""
             items.append(
@@ -206,6 +212,7 @@ def photo_reuse_checks(recap_id: int, *, is_custom: bool) -> dict:
             own_custom_ids=set(),
             own_legacy_id=recap.id,
             own_day=own_day,
+            open_recaps=open_recaps,
         )
         day = matches[0]["eventDate"] if matches else ""
         items.append(

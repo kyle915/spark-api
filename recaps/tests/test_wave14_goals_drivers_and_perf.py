@@ -1010,6 +1010,7 @@ class TestBaLeaderboardUpgrades:
 
         with (
             patch("recaps.tenant_ba_leaderboard._shifts_worked", return_value={10: 4, 20: 1}),
+            patch("recaps.tenant_ba_leaderboard._shown_ambassadors", side_effect=lambda _t, ids, _d: ids),
             patch("recaps.tenant_ba_leaderboard._ratings", return_value={10: (4.8, 2), 20: (4.0, 1)}),
             patch("recaps.tenant_ba_leaderboard._samples_distributed", return_value={10: 250, 20: 100}),
             patch("recaps.tenant_ba_leaderboard._names_for", return_value={10: "Alice Ace", 20: "Bob Bee"}),

@@ -45,7 +45,8 @@ class TestInsightsGraphQL(BaseGraphQLTestCase):
             tenant=self.tenant,
             from_date=from_date,
             to_date=to_date,
-            total_feedback_count=10,
+            # A brand sees a run only if it can open every comment it read.
+            total_feedback_count=0,
             created_by=user,
         )
 
@@ -118,7 +119,7 @@ class TestInsightsGraphQL(BaseGraphQLTestCase):
         latest = result.data["latestInsights"]
         assert latest is not None
         assert latest["id"] == str(insights2.id)  # Should be the latest
-        assert latest["totalFeedbackCount"] == 10
+        assert latest["totalFeedbackCount"] == 0
         assert len(latest["reports"]) == 3
 
     @pytest.mark.asyncio
@@ -264,7 +265,7 @@ class TestInsightsGraphQL(BaseGraphQLTestCase):
         assert latest["tenantId"] == str(self.tenant.id)
         assert latest["fromDate"] is not None
         assert latest["toDate"] is not None
-        assert latest["totalFeedbackCount"] == 10
+        assert latest["totalFeedbackCount"] == 0
         assert latest["createdAt"] is not None
 
         report = latest["reports"][0]

@@ -972,6 +972,202 @@ class TestSummaryAndThemes(AmbassadorsGraphQLTestCase):
         )["tenantWeeklySummaries"]
         assert len(client_archive) == 1 and client_archive[0]["isDraft"] is False
 
+    NOTED = (
+        "Three events ran.\n\nShoppers said please check the price before sharing it. "
+        "Please verify the Omaha count before sending. Jordan Rivera ran the last stop. "
+        "Call 555-123-4567 with questions.\n\nInternal note: Omaha looks high. Fix it."
+    )
+    FOR_THE_BRAND = (
+        "Three events ran.\n\nShoppers said please check the price before sharing it."
+    )
+
+    async def _store(self, text, *, weeks_ago=0, tenant=None, **fields):
+        from tenants.models import TenantWeeklySummary
+
+        back = timedelta(days=7 * weeks_ago)
+        return await sync_to_async(TenantWeeklySummary.objects.create)(
+            tenant=tenant or self.tenant,
+            week_start=self.week_start - back,
+            week_end=self.week_end - back,
+            body=text,
+            status=TenantWeeklySummary.STATUS_REVIEWED,
+            generated_at=timezone.now(),
+            **fields,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("edited", [False, True])
+    async def test_a_brand_never_reads_a_note_to_staff(self, edited):
+        row = await (
+            self._store("Old text.", edited_body=self.NOTED)
+            if edited
+            else self._store(self.NOTED)
+        )
+        archive_q = (
+            "query A($tenantId: ID!) { tenantWeeklySummaries(tenantId: $tenantId) "
+            "{ text } }"
+        )
+        scope = {"tenantId": str(self.tenant.id)}
+
+        card = await self._run(CARD, scope, self.client_user)
+        archive = await self._run(archive_q, scope, self.client_user)
+        assert card["tenantWeeklySummary"]["text"] == self.FOR_THE_BRAND
+        assert archive["tenantWeeklySummaries"] == [{"text": self.FOR_THE_BRAND}]
+
+        # Staff read, and can still edit, exactly what is stored.
+        card = await self._run(CARD, scope, self.admin)
+        archive = await self._run(archive_q, scope, self.admin)
+        assert card["tenantWeeklySummary"]["text"] == self.NOTED
+        assert archive["tenantWeeklySummaries"] == [{"text": self.NOTED}]
+        await sync_to_async(row.refresh_from_db)()
+        assert (row.edited_body or row.body) == self.NOTED
+
+    @pytest.mark.asyncio
+    async def test_a_week_that_is_only_a_note_gives_way_to_the_one_before(self):
+        await self._store("Internal note: nothing to say yet.")
+        await self._store("Two events ran.", weeks_ago=1)
+        scope = {"tenantId": str(self.tenant.id)}
+
+        card = await self._run(CARD, scope, self.client_user)
+        assert card["tenantWeeklySummary"]["text"] == "Two events ran."
+        staff = await self._run(CARD, scope, self.admin)
+        assert staff["tenantWeeklySummary"]["text"] == "Internal note: nothing to say yet."
+
+    @pytest.mark.asyncio
+    async def test_the_email_leaves_a_note_to_staff_out(self):
+        row = await self._store(self.NOTED)
+        to = {"id": str(row.id), "recipients": ["buyer@alpha.test"]}
+        sent = (await self._run(SEND, to, self.admin))["sendWeeklyClientSummary"]
+        assert sent["ok"] is True, sent
+        (email,) = mail.outbox
+        alternatives = getattr(email, "alternatives", None) or []
+        for body in [email.body, *(html for html, _type in alternatives)]:
+            assert "Three events ran." in body
+            assert "please check the price before sharing it" in body
+            for private in ("Omaha", "Internal note", "Rivera", "555-123-4567"):
+                assert private not in body, private
+
+        # Nothing left for the brand: nothing is sent.
+        note = await self._store("Internal note: hold this week.", weeks_ago=1)
+        to = {"id": str(note.id), "recipients": ["buyer@alpha.test"]}
+        sent = (await self._run(SEND, to, self.admin))["sendWeeklyClientSummary"]
+        assert sent["ok"] is False
+        assert len(mail.outbox) == 1
+
+    @pytest.mark.asyncio
+    async def test_an_all_note_summary_says_why_it_was_not_sent(self):
+        note = await self._store("Internal note: hold this week.")
+        to = {"id": str(note.id), "recipients": ["buyer@alpha.test"]}
+        query = """
+        mutation S($id: ID!, $recipients: [String!]!) {
+          sendWeeklyClientSummary(id: $id, recipients: $recipients) {
+            ok reason brandText heldBack summary { brandText heldBack }
+          }
+        }"""
+        sent = (await self._run(query, to, self.admin))["sendWeeklyClientSummary"]
+        assert sent["ok"] is False
+        assert "note to staff" in sent["reason"]
+        assert sent["heldBack"] == ["Internal note: hold this week."]
+        assert mail.outbox == []
+
+        blank = await self._store(" ", weeks_ago=1)
+        to = {"id": str(blank.id), "recipients": ["buyer@alpha.test"]}
+        sent = (await self._run(query, to, self.admin))["sendWeeklyClientSummary"]
+        assert sent["reason"] == "Write or save the summary before sending."
+
+        noted = await self._store(self.NOTED, weeks_ago=2)
+        to = {"id": str(noted.id), "recipients": ["buyer@alpha.test"]}
+        sent = (await self._run(query, to, self.admin))["sendWeeklyClientSummary"]
+        assert sent["ok"] is True
+        assert sent["brandText"] == self.FOR_THE_BRAND
+        assert sent["summary"]["brandText"] == self.FOR_THE_BRAND
+        assert "Internal note: Omaha looks high." in sent["heldBack"]
+
+    @pytest.mark.asyncio
+    async def test_staff_see_what_the_brand_will_get(self):
+        await self._store(self.NOTED)
+        query = """
+        query W($weekStart: String) {
+          weeklyClientSummaries(weekStart: $weekStart) {
+            rows { tenantName summary { text brandText heldBack } }
+          }
+        }"""
+        scope = {"weekStart": self.start}
+        staff = await self._run(query, scope, self.admin)
+        (row,) = [
+            r["summary"]
+            for r in staff["weeklyClientSummaries"]["rows"]
+            if r["tenantName"] == "Alpha Brand"
+        ]
+        assert row["text"] == self.NOTED
+        assert row["brandText"] == self.FOR_THE_BRAND
+        assert row["heldBack"] == [
+            "Please verify the Omaha count before sending.",
+            "Jordan Rivera ran the last stop.",
+            "Call 555-123-4567 with questions.",
+            "Internal note: Omaha looks high.",
+            "Fix it.",
+        ]
+        for outsider in (self.client_user, self.credited_ba.user):
+            data = await self._run(query, scope, outsider)
+            assert data["weeklyClientSummaries"] is None
+
+    @pytest.mark.asyncio
+    async def test_whole_brand_text_is_not_for_distributors_or_ambassadors(self):
+        await self._store("Three events ran in Omaha and Dallas.")
+        broker = await sync_to_async(self._distributor_user)()
+        await sync_to_async(self.create_tenanted_user)(self.credited_ba.user, self.tenant)
+        archive_q = (
+            "query A($tenantId: ID!) { tenantWeeklySummaries(tenantId: $tenantId) "
+            "{ text } }"
+        )
+        scope = {"tenantId": str(self.tenant.id)}
+        for reader, sees in (
+            (self.client_user, True),
+            (self.admin, True),
+            (broker, False),
+            (self.credited_ba.user, False),
+        ):
+            card = (await self._run(CARD, scope, reader))["tenantWeeklySummary"]
+            archive = (await self._run(archive_q, scope, reader))["tenantWeeklySummaries"]
+            assert (card is not None) is sees
+            assert bool(archive) is sees
+
+    def _distributor_user(self):
+        broker = self.create_user(
+            username="themes-broker",
+            email="themes-broker@test.com",
+            role=self.roles["client"],
+        )
+        self.create_tenanted_user(broker, self.tenant)
+        distributor = event_models.Distributor.objects.create(
+            name="North Broker", tenant=self.tenant, created_by=self.system_user
+        )
+        event_models.UserDistributor.objects.create(
+            name="themes-broker",
+            user=broker,
+            distributor=distributor,
+            created_by=self.system_user,
+        )
+        return broker
+
+    @pytest.mark.asyncio
+    async def test_the_buyer_digest_uses_published_text_without_the_note(self):
+        from pilot.buyer_digest import _approved_weekly_summary_excerpt
+
+        async def excerpt():
+            return await sync_to_async(_approved_weekly_summary_excerpt)(
+                self.tenant, self.week_start, self.week_end
+            )
+
+        row = await self._store(self.NOTED, sent_at=timezone.now())
+        assert await excerpt() == " ".join(self.FOR_THE_BRAND.split())
+
+        # Taken back to draft after it was emailed: no longer used.
+        row.status = "draft"
+        await sync_to_async(row.save)()
+        assert await excerpt() == ""
+
     # ── monthly client email draft ────────────────────────────────────
 
     @pytest.mark.asyncio

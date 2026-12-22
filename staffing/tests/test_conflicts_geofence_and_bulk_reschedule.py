@@ -574,6 +574,10 @@ def test_invite_ambassador_to_shift_blocks_overlap_unless_force_overlap():
             AsyncMock(return_value=True),
         ),
         patch(
+            "ambassadors.mutations._caller_can_pick_ambassador",
+            AsyncMock(return_value=True),
+        ),
+        patch(
             "staffing.conflicts.find_ba_shift_conflicts",
             return_value={11: conflict},
         ) as mock_conflicts,
@@ -665,12 +669,14 @@ def test_jobboard_conflicting_booking_checks_cross_tenant_ambassador_events_and_
     # Verify ICS URL signing interoperates cleanly with tenants.calendar.ical
     ics_url = event_ics_download_url(gig.event)
     assert ics_url.endswith(".ics")
-    signed_token = Signer(salt="spark.ical.event.v1").sign(str(gig.event.id))
-    assert signed_token in ics_url
     from tenants.calendar.ical import verify_event_ics_token
 
     extracted_token = ics_url.rsplit("/", 1)[-1].removesuffix(".ics")
     assert verify_event_ics_token(extracted_token) == gig.event.id
+    # The link carries its date; one without a date does not open.
+    undated = Signer(salt="spark.ical.event.v1").sign(str(gig.event.id))
+    assert undated not in ics_url
+    assert verify_event_ics_token(undated) is None
 
     rf = RequestFactory()
     req = rf.post(

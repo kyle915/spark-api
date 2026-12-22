@@ -36,6 +36,7 @@ from recaps.report_service import (
     _ba_display_name,
     _confirmed_metrics_for,
 )
+from utils.graphql.ba_privacy import short_ba_name
 from utils.sheets_mirror import _service, extract_sheet_id
 
 logger = logging.getLogger(__name__)
@@ -666,7 +667,7 @@ def build_summary_grid(
         layout["sections"].append(add(["PERFORMANCE BY BRAND AMBASSADOR"]))
         layout["table_headers"].append(add(["Brand Ambassador", "Demos", "Consumers"]))
         for ba, b in sorted(bd_ba.items(), key=lambda kv: (-kv[1]["events"], kv[0]))[:50]:
-            add([ba, b["events"], b["consumers"]])
+            add([short_ba_name(ba) or "Unknown", b["events"], b["consumers"]])
 
         return rows, layout
 
@@ -728,7 +729,7 @@ def build_summary_grid(
     layout["sections"].append(add(["PERFORMANCE BY BRAND AMBASSADOR"]))
     layout["table_headers"].append(add(["Brand Ambassador", "Demos Done"]))
     for ba, demos in sorted(summary.by_ba.items(), key=lambda kv: (-kv[1], kv[0])):
-        add([ba, demos])
+        add([short_ba_name(ba) or "Unknown", demos])
 
     return rows, layout
 

@@ -19,10 +19,10 @@ from recaps.pdf import (
     _client_safe_free_name,
     _sku_names_only,
     client_safe_ba_name,
-    is_ba_name_field,
     is_internal_ops_field,
 )
 from recaps.products_sampled import is_products_sampled_field
+from recaps.shared_answers import is_left_out_label, shared_answer
 from recaps.signoff import signature_data_url
 
 INVALID_SHEET_CHARS = set(r'[]:*?/\\')
@@ -119,13 +119,13 @@ def _format_field_value(
     (e.g. '["Detroit", "Lansing"]'); render them as a readable comma list
     instead of raw JSON. Drop-off Locations become one line per stop.
     """
+    if client_safe:
+        value = shared_answer(field_name, value)
     if value is None:
         return ""
     raw = value
     if field_name and is_products_sampled_field(field_name):
         raw = _sku_names_only(raw)
-    elif client_safe and field_name and is_ba_name_field(field_name):
-        return _client_safe_free_name(str(raw))
 
     if isinstance(raw, str):
         if signature_data_url(raw):
@@ -439,6 +439,7 @@ def build_recaps_xlsx(
             field_name = getattr(custom_field, "name", None) or ""
             if client_safe and (
                 is_internal_ops_field(field_name)
+                or is_left_out_label(field_name)
                 or _INTERNAL_SPEND_FIELD_RE.search(field_name)
             ):
                 continue

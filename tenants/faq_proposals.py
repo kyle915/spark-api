@@ -112,10 +112,12 @@ def group_unanswered_ba_questions(
 
 def _brand_owner_user_ids(tenant_id: int) -> list[int]:
     """Return active brand-admin user IDs (WorkspaceMembership brand_admin, else client users)."""
+    from events.distributor_scope import hears_about_brand
     from pilot.models import WorkspaceMembership
 
     owner_ids = list(
         WorkspaceMembership.objects.filter(
+            hears_about_brand(),
             tenant_id=tenant_id,
             workspace_role=WorkspaceMembership.ROLE_BRAND_ADMIN,
             status=WorkspaceMembership.STATUS_ACTIVE,
@@ -129,6 +131,7 @@ def _brand_owner_user_ids(tenant_id: int) -> list[int]:
 
     client_ids = list(
         TenantedUser.objects.filter(
+            hears_about_brand(),
             tenant_id=tenant_id,
             is_active=True,
             user__is_active=True,

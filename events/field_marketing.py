@@ -27,6 +27,7 @@ from ambassadors.models import Attendance
 from events import models
 from events.activity_log import _safe_log
 from events.demo_cancel import request_display_code
+from events.distributor_scope import caller_distributor_ids
 from events.field_marketing_mail import notify_plan_deleted, notify_plan_submitted
 from events.request_soft_delete import soft_delete_request
 from events.plan_actuals import counted_recaps, result_counts, sum_metrics
@@ -1836,6 +1837,9 @@ class FieldMarketingQueries:
         user = await SparkGraphQLMixin().get_user(info)
         tenant = await sync_to_async(_active_tenant_for_user)(user, tenant_id)
         if tenant is None or not is_torch_tenant(tenant):
+            return _board_type(empty_board(month=month))
+        # A plan is for the whole brand, not one distributor's stores.
+        if await caller_distributor_ids(info, tenant.id):
             return _board_type(empty_board(month=month))
         admin = _user_can_pick_any_tenant(user)
         try:

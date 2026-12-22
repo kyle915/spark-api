@@ -503,9 +503,11 @@ def _scoped_recap_ids(
     *,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> tuple[list[int] | None, list[int] | None]:
-    """Return ``(legacy_ids, custom_ids)`` narrowed to ``states``/``chains``,
-    or ``(None, None)`` when no territory scope is active."""
+    """Return ``(legacy_ids, custom_ids)`` narrowed to ``states``/``chains``
+    and ``distributor_ids``, or ``(None, None)`` when none of them is set."""
+    from events.distributor_scope import recap_distributor_q
     from utils.graphql.territory import (
         normalize_chains,
         normalize_states,
@@ -515,7 +517,7 @@ def _scoped_recap_ids(
 
     norm_states = normalize_states(states)
     norm_chains = normalize_chains(chains)
-    if not norm_states and not norm_chains:
+    if not norm_states and not norm_chains and not distributor_ids:
         return None, None
 
     window = _inclusive_dates_to_window(start, end)
@@ -541,6 +543,10 @@ def _scoped_recap_ids(
             legacy_qs = legacy_qs.filter(legacy_ch)
         if custom_ch is not None:
             custom_qs = custom_qs.filter(custom_ch)
+    if distributor_ids:
+        own = recap_distributor_q(distributor_ids)
+        legacy_qs = legacy_qs.filter(own)
+        custom_qs = custom_qs.filter(own)
 
     return (
         list(legacy_qs.values_list("id", flat=True)),
@@ -555,6 +561,7 @@ def get_competitor_mentions(
     *,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict:
     """Other brands named in a tenant's approved comments for a window.
 
@@ -564,7 +571,12 @@ def get_competitor_mentions(
     ``unavailable`` (the model could not be reached: nothing is stored).
     """
     legacy_ids, custom_ids = _scoped_recap_ids(
-        tenant_id, start, end, states=states, chains=chains
+        tenant_id,
+        start,
+        end,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
     )
     comments, truncated = gather_comments(
         tenant_id,
@@ -1010,6 +1022,7 @@ def get_product_regions(
     *,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict:
     """Which product leads in which state, three ways side by side: units
     sold, samples handed out, and what people said.
@@ -1021,7 +1034,12 @@ def get_product_regions(
     could not be reached; the number columns are still returned).
     """
     legacy_ids, custom_ids = _scoped_recap_ids(
-        tenant_id, start, end, states=states, chains=chains
+        tenant_id,
+        start,
+        end,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
     )
     places = recap_places(
         tenant_id, start, end, legacy_ids=legacy_ids, custom_ids=custom_ids
@@ -1211,23 +1229,28 @@ async def _resolve(
 ):
     """Scope the caller to a tenant, run ``build`` and shape the result.
     Never raises: anything that goes wrong is ``status: "unavailable"``."""
+    from events.distributor_scope import caller_distributor_ids
     from recaps.report_types import _CampaignReportService
 
-    def _run(target: int):
+    def _run(target: int, distributor_ids: list[int] | None):
         from tenants.models import Tenant
 
         if not Tenant.objects.filter(id=target).exists():
             return None
+        scope: dict = {}
         if states or chains:
-            return build(target, start, end, states=states, chains=chains)
-        return build(target, start, end)
+            scope.update(states=states, chains=chains)
+        if distributor_ids:
+            scope["distributor_ids"] = distributor_ids
+        return build(target, start, end, **scope)
 
     try:
         # A brand user is pinned to their own tenant whatever id they pass.
         target = await _CampaignReportService().resolve_target_tenant_id(info, tenant_id)
         if target is None:
             return to_type(None, start, end)
-        data = await _run_offthread(_run, target)
+        distributor_ids = await caller_distributor_ids(info, target)
+        data = await _run_offthread(_run, target, distributor_ids)
     except Exception:  # noqa: BLE001
         logger.exception("%s failed", name)
         return to_type(None, start, end)

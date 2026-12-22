@@ -669,9 +669,127 @@ class TestRecapDeck(AmbassadorsGraphQLTestCase):
         if quotes_before:
             assert quotes_before[0] not in ready_res["deck"]["quotes"]
 
+        # A note to staff saved in the deck's own summary stays with staff.
+        noted = "Strong month. Internal note: check the Omaha count."
+        await sync_to_async(
+            recap_models.ClientRecapDraft.objects.filter(uuid=uuid).update
+        )(summary=noted)
+        noted_res = await self._query(deck_payload_q, {"uuid": uuid}, self.client_user)
+        assert noted_res["clientRecapDeckPayload"]["deck"]["summary"] == "Strong month."
+        staff_res = await self._query(READ, {"uuid": uuid}, self.admin)
+        assert staff_res["clientRecapDraft"]["draft"]["summary"] == noted
+
         # Foreign brand user and ambassador remain refused even when ready.
         for outsider in (self.other_client, self.ba_user):
             out_res = (await self._query(deck_payload_q, {"uuid": uuid}, outsider))[
                 "clientRecapDeckPayload"
             ]
             assert out_res["ok"] is False and out_res["deck"] is None
+
+    # ── what a brand may read of staff's own words ────────────────────
+
+    WORDS_Q = """
+    query DeckPayload($uuid: String!) {
+      clientRecapDeckPayload(uuid: $uuid) {
+        ok
+        deck { title summary takeaways nextSteps }
+      }
+    }
+    """
+
+    async def _ready_deck_with_private_words(self):
+        payload, _ = await self._create()
+        uuid = payload["draft"]["uuid"]
+
+        def _edit():
+            recap_models.ClientRecapDraft.objects.filter(uuid=uuid).update(
+                title="Jordan Rivera holiday recap",
+                summary="Strong month. Jordan Rivera led Omaha. Call her at 402-555-0134.",
+                takeaways=[
+                    "Internal note: Omaha was padded, hold billing.",
+                    "Costco had 160 consumers sampled. Rivera, Jordan ran it.",
+                    "UPC 0123456789 was out of stock.",
+                ],
+            )
+            ClientRecapDeck.objects.filter(draft__uuid=uuid).update(
+                next_steps=["Go back to Costco.", "[Kyle to confirm the Omaha numbers]"]
+            )
+
+        await sync_to_async(_edit)()
+        await self._run(STATUS, {"uuid": uuid, "status": "ready"}, self.admin)
+        return uuid
+
+    @pytest.mark.asyncio
+    async def test_every_word_of_a_deck_is_checked_before_a_brand_reads_it(self):
+        uuid = await self._ready_deck_with_private_words()
+        # Staff download the same file the brand does.
+        for reader in (self.client_user, self.admin):
+            data = await self._query(self.WORDS_Q, {"uuid": uuid}, reader)
+            assert data["clientRecapDeckPayload"]["deck"] == {
+                "title": "Deck Two recap",
+                "summary": "Strong month.",
+                "takeaways": [
+                    "Costco had 160 consumers sampled.",
+                    "UPC 0123456789 was out of stock.",
+                ],
+                "nextSteps": ["Go back to Costco."],
+            }
+        listed = await self._query(DECKS, {"tenantId": str(self.tenant.id)}, self.client_user)
+        assert [d["title"] for d in listed["clientRecapDecks"]] == ["Deck Two recap"]
+
+        def _html():
+            draft = recap_models.ClientRecapDraft.objects.get(uuid=uuid)
+            return drafts.build_draft_html(draft, [])
+
+        html = await sync_to_async(_html)()
+        assert "Strong month." in html and "Go back to Costco." in html
+        for private in ("Rivera", "402-555", "Internal", "padded", "Kyle"):
+            assert private not in html, private
+
+        # The staff editor still holds what they typed.
+        draft = (await self._query(READ, {"uuid": uuid}, self.admin))["clientRecapDraft"]["draft"]
+        assert draft["title"] == "Jordan Rivera holiday recap"
+        assert "[Kyle to confirm the Omaha numbers]" in draft["nextSteps"]
+
+    @pytest.mark.asyncio
+    async def test_the_deck_ready_notice_does_not_name_an_ambassador(self):
+        from recap_decks.schema import _notify_brand_recap_deck_ready
+
+        uuid = await self._ready_deck_with_private_words()
+        mail.outbox.clear()
+
+        def _notify():
+            _notify_brand_recap_deck_ready(
+                recap_models.ClientRecapDraft.objects.select_related("tenant").get(uuid=uuid)
+            )
+
+        await sync_to_async(_notify)()
+        (email,) = mail.outbox
+        bodies = [email.subject, email.body, *(h for h, _t in getattr(email, "alternatives", []))]
+        assert any("Deck Two recap" in body for body in bodies)
+        assert not any("Rivera" in body for body in bodies)
+
+    @pytest.mark.asyncio
+    async def test_a_distributor_login_gets_no_whole_brand_deck(self):
+        uuid = await self._ready_deck_with_private_words()
+
+        def _broker():
+            broker = self.create_user(
+                username="deck2-broker", email="deck2-broker@test.com", role=self.roles["client"]
+            )
+            self.create_tenanted_user(broker, self.tenant)
+            north = event_models.Distributor.objects.create(
+                name="North Broker", tenant=self.tenant, created_by=self.sys
+            )
+            event_models.UserDistributor.objects.create(
+                name="deck2-broker", user=broker, distributor=north, created_by=self.sys
+            )
+            return broker
+
+        broker = await sync_to_async(_broker)()
+        listed = await self._query(DECKS, {"tenantId": str(self.tenant.id)}, broker)
+        assert listed["clientRecapDecks"] == []
+        data = await self._query(self.WORDS_Q, {"uuid": uuid}, broker)
+        assert data["clientRecapDeckPayload"] == {"ok": False, "deck": None}
+        pdf = (await self._query(DECK_PDF, {"uuid": uuid}, broker))["clientRecapDeckPdf"]
+        assert pdf["ok"] is False and pdf["pdfBase64"] == ""

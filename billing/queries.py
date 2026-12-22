@@ -23,6 +23,7 @@ from django.db.models import Model, QuerySet
 
 from billing import models, types
 from billing.inputs import InvoiceFiltersInput
+from events.distributor_scope import caller_distributor_ids
 from utils.db import run_offthread
 from utils.graphql.mixins import SparkGraphQLMixin, resolve_id_to_int
 from utils.graphql.permissions import (
@@ -174,6 +175,9 @@ class BillingQueries:
         )
         if not is_admin and status and status.strip().lower() == models.Invoice.STATUS_DRAFT:
             return []
+        # An invoice bills the whole brand, not one distributor's demos.
+        if not is_admin and await caller_distributor_ids(info, tenant_id):
+            return []
 
         eff_limit = (
             INVOICES_DEFAULT_LIMIT
@@ -213,6 +217,8 @@ class BillingQueries:
         # Client-role users are pinned to their own tenant; admins (None) see
         # any tenant's invoice.
         scope_tenant_id = await _enforce_client_tenant(service, info, None)
+        if not is_admin and await caller_distributor_ids(info, scope_tenant_id):
+            return None
 
         def _load() -> models.Invoice | None:
             qs = service.get_queryset()

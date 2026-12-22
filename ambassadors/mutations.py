@@ -27,6 +27,7 @@ from utils.graphql.permissions import (
 )
 from utils.graphql.mixins import (
     BaseMutationService,
+    SparkGraphQLMixin,
     resolve_id_to_int,
 )
 
@@ -238,6 +239,19 @@ async def _caller_can_manage_tenant(user, tenant_id: int | None) -> bool:
     ).aexists()
 
 
+async def _caller_can_pick_ambassador(user, ambassador_id: int, tenant_id: int) -> bool:
+    """Ignite staff may pick anyone; a brand, the ambassadors it deals with."""
+    from events.queries import brand_ambassadors
+    from utils.graphql.permissions import (
+        _is_admin_access,
+        resolve_request_user_access,
+    )
+
+    if _is_admin_access(*await resolve_request_user_access(user)):
+        return True
+    return await brand_ambassadors([tenant_id]).filter(pk=ambassador_id).aexists()
+
+
 @strawberry.type
 class AmbassadorMutations:
     @relay.mutation(permission_classes=[StrictIsAuthenticated])
@@ -281,9 +295,17 @@ class AmbassadorMutations:
         # Manual check removed as StrictIsAuthenticated handles it
 
         if ambassador_id:
+            # Only staff may apply for somebody else.
+            mine_only = (
+                {}
+                if await SparkGraphQLMixin().is_admin_request(info, user=user)
+                else {"user": user}
+            )
             try:
                 resolved_ambassador_id = resolve_id_to_int(ambassador_id)
-                ambassador = await Ambassador.objects.aget(id=resolved_ambassador_id)
+                ambassador = await Ambassador.objects.aget(
+                    id=resolved_ambassador_id, **mine_only
+                )
             except (Ambassador.DoesNotExist, ValueError, TypeError, GraphQLError):
                 return ApplyAmbassadorEventResponse(
                     success=False, message="Ambassador profile not found"
@@ -382,6 +404,13 @@ class AmbassadorMutations:
                 client_mutation_id=input.client_mutation_id,
             )
 
+        if not await _caller_can_pick_ambassador(user, ambassador.id, event.tenant.id):
+            return InviteAmbassadorToShiftResponse(
+                success=False,
+                message="Ambassador not found.",
+                client_mutation_id=input.client_mutation_id,
+            )
+
         if not getattr(input, "approved", False) and not mobile_app_enabled():
             # An offer could only be accepted in the phone app.
             return InviteAmbassadorToShiftResponse(
@@ -416,10 +445,16 @@ class AmbassadorMutations:
             )
             conflict = conflicts.get(int(ambassador.id))
             if conflict is not None and conflict.has_time_conflict:
+                # The summary names the other event, which may be another brand's.
+                summary = (
+                    conflict.conflict_summary
+                    if await SparkGraphQLMixin().is_admin_request(info, user=user)
+                    else "already booked at that time"
+                )
                 return InviteAmbassadorToShiftResponse(
                     success=False,
                     message=(
-                        f"Double-booking conflict: {conflict.conflict_summary}. "
+                        f"Double-booking conflict: {summary}. "
                         "Pass forceOverlap to assign anyway."
                     ),
                     client_mutation_id=input.client_mutation_id,
@@ -691,6 +726,7 @@ class AmbassadorMutations:
         assigned = 0
         failed = 0
         denied = 0
+        can_pick: dict[int, bool] = {}  # per brand
         for eid in event_ids:
             try:
                 event = await Event.objects.select_related("tenant").aget(id=eid)
@@ -699,6 +735,14 @@ class AmbassadorMutations:
                 continue
             if not await _caller_can_manage_tenant(user, event.tenant_id):
                 denied += 1
+                failed += 1
+                continue
+            brand_id = event.tenant.id
+            if brand_id not in can_pick:
+                can_pick[brand_id] = await _caller_can_pick_ambassador(
+                    user, ambassador.id, brand_id
+                )
+            if not can_pick[brand_id]:
                 failed += 1
                 continue
             try:
@@ -711,6 +755,15 @@ class AmbassadorMutations:
                 assigned += 1
             except Exception:  # noqa: BLE001 — one bad shift shouldn't sink the batch
                 failed += 1
+
+        if assigned == 0 and can_pick and not any(can_pick.values()):
+            return BulkAssignAmbassadorResponse(
+                success=False,
+                message="Ambassador not found.",
+                client_mutation_id=input.client_mutation_id,
+                assigned_count=0,
+                failed_count=failed,
+            )
 
         if assigned == 0 and denied > 0:
             return BulkAssignAmbassadorResponse(
@@ -1252,6 +1305,13 @@ class AmbassadorMutations:
                 client_mutation_id=input.client_mutation_id,
             )
 
+        if not await _caller_can_pick_ambassador(user, ambassador.id, tenant.id):
+            return RateAmbassadorResponse(
+                success=False,
+                message="Ambassador not found.",
+                client_mutation_id=input.client_mutation_id,
+            )
+
         # --- role → by_client flag (server-trusted) -------------------------
         # Shared, email-aware resolver: Ignite admins (staff/superuser/
         # spark-admin/@igniteproductions.co) are never "client"; a rating is
@@ -1525,7 +1585,7 @@ class AmbassadorMutations:
     ) -> DeleteAmbassadorReviewResponse:
         return await DeleteAmbassadorReviewService.delete(input, info)
 
-    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    @relay.mutation(permission_classes=[IsSparkAdminAccess])  # Ignite staff only — internal notes
     async def create_ambassador_note(
         self,
         info: strawberry.Info,
@@ -1533,7 +1593,7 @@ class AmbassadorMutations:
     ) -> CreateAmbassadorNoteResponse:
         return await CreateAmbassadorNoteService.create(input, info)
 
-    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    @relay.mutation(permission_classes=[IsSparkAdminAccess])  # Ignite staff only — internal notes
     async def update_ambassador_note(
         self,
         info: strawberry.Info,
@@ -1541,7 +1601,7 @@ class AmbassadorMutations:
     ) -> UpdateAmbassadorNoteResponse:
         return await UpdateAmbassadorNoteService.update(input, info)
 
-    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    @relay.mutation(permission_classes=[IsSparkAdminAccess])  # Ignite staff only — internal notes
     async def delete_ambassador_note(
         self,
         info: strawberry.Info,
@@ -1549,7 +1609,7 @@ class AmbassadorMutations:
     ) -> DeleteAmbassadorNoteResponse:
         return await DeleteAmbassadorNoteService.delete(input, info)
 
-    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    @relay.mutation(permission_classes=[IsSparkAdminAccess])  # Ignite staff only — shared by every brand
     async def create_skill(
         self,
         info: strawberry.Info,
@@ -1557,7 +1617,7 @@ class AmbassadorMutations:
     ) -> CreateSkillResponse:
         return await CreateSkillService.create(input, info)
 
-    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    @relay.mutation(permission_classes=[IsSparkAdminAccess])  # Ignite staff only — shared by every brand
     async def update_skill(
         self,
         info: strawberry.Info,
@@ -1565,7 +1625,7 @@ class AmbassadorMutations:
     ) -> UpdateSkillResponse:
         return await UpdateSkillService.update(input, info)
 
-    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    @relay.mutation(permission_classes=[IsSparkAdminAccess])  # Ignite staff only — shared by every brand
     async def delete_skill(
         self,
         info: strawberry.Info,
@@ -3043,7 +3103,7 @@ async def _do_attendance(info, input, *, kind: str) -> "ShiftAttendanceResponse"
 
 @strawberry.type
 class GroupTypeMutations:
-    @relay.mutation(permission_classes=[IsClientOrSparkAdmin])
+    @relay.mutation(permission_classes=[IsSparkAdminAccess])  # Ignite staff only — shared by every brand
     async def create_group_type(
         self,
         info: strawberry.Info,
@@ -3051,7 +3111,7 @@ class GroupTypeMutations:
     ) -> GroupTypeResponse:
         return await GroupTypeMutationService.create(input, info)
 
-    @relay.mutation(permission_classes=[IsClientOrSparkAdmin])
+    @relay.mutation(permission_classes=[IsSparkAdminAccess])  # Ignite staff only — shared by every brand
     async def update_group_type(
         self,
         info: strawberry.Info,
@@ -3059,7 +3119,7 @@ class GroupTypeMutations:
     ) -> GroupTypeResponse:
         return await GroupTypeMutationService.update(input, info)
 
-    @relay.mutation(permission_classes=[IsClientOrSparkAdmin])
+    @relay.mutation(permission_classes=[IsSparkAdminAccess])  # Ignite staff only — shared by every brand
     async def delete_group_type(
         self,
         info: strawberry.Info,
@@ -3070,7 +3130,7 @@ class GroupTypeMutations:
 
 @strawberry.type
 class AmbassadorGroupMutations:
-    @relay.mutation(permission_classes=[IsClientOrSparkAdmin])
+    @relay.mutation(permission_classes=[IsSparkAdminAccess])  # Ignite staff only — lists BAs
     async def create_ambassador_group(
         self,
         info: strawberry.Info,
@@ -3078,7 +3138,7 @@ class AmbassadorGroupMutations:
     ) -> AmbassadorGroupResponse:
         return await AmbassadorGroupMutationService.create(input, info)
 
-    @relay.mutation(permission_classes=[IsClientOrSparkAdmin])
+    @relay.mutation(permission_classes=[IsSparkAdminAccess])  # Ignite staff only — lists BAs
     async def update_ambassador_group(
         self,
         info: strawberry.Info,
@@ -3086,7 +3146,7 @@ class AmbassadorGroupMutations:
     ) -> AmbassadorGroupResponse:
         return await AmbassadorGroupMutationService.update(input, info)
 
-    @relay.mutation(permission_classes=[IsClientOrSparkAdmin])
+    @relay.mutation(permission_classes=[IsSparkAdminAccess])  # Ignite staff only — lists BAs
     async def delete_ambassador_group(
         self,
         info: strawberry.Info,
@@ -3094,7 +3154,7 @@ class AmbassadorGroupMutations:
     ) -> AmbassadorGroupResponse:
         return await AmbassadorGroupMutationService.delete(input, info)
 
-    @relay.mutation(permission_classes=[IsClientOrSparkAdmin])
+    @relay.mutation(permission_classes=[IsSparkAdminAccess])  # Ignite staff only — lists BAs
     async def add_ambassadors_to_group(
         self,
         info: strawberry.Info,
@@ -3104,7 +3164,7 @@ class AmbassadorGroupMutations:
             input, info, response_class=AddAmbassadorsToGroupResponse
         )
 
-    @relay.mutation(permission_classes=[IsClientOrSparkAdmin])
+    @relay.mutation(permission_classes=[IsSparkAdminAccess])  # Ignite staff only — lists BAs
     async def remove_ambassadors_from_group(
         self,
         info: strawberry.Info,
@@ -3114,7 +3174,7 @@ class AmbassadorGroupMutations:
             input, info, response_class=AmbassadorGroupResponse
         )
 
-    @relay.mutation(permission_classes=[IsClientOrSparkAdmin])
+    @relay.mutation(permission_classes=[IsSparkAdminAccess])  # Ignite staff only — lists BAs
     async def assign_group_to_job(
         self,
         info: strawberry.Info,
@@ -3298,7 +3358,7 @@ class AttendanceMutationService(TenantOptionalMutationService):
 
 @strawberry.type
 class AttendanceMutations:
-    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    @relay.mutation(permission_classes=[IsSparkAdminAccess])  # Ignite staff only — shared by every brand
     async def create_attendance_type(
         self,
         info: strawberry.Info,
@@ -3306,7 +3366,7 @@ class AttendanceMutations:
     ) -> AttendanceTypeDetailResponse:
         return await AttendanceTypeMutationService.create(input, info)
 
-    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    @relay.mutation(permission_classes=[IsSparkAdminAccess])  # Ignite staff only — shared by every brand
     async def update_attendance_type(
         self,
         info: strawberry.Info,
@@ -3314,7 +3374,7 @@ class AttendanceMutations:
     ) -> AttendanceTypeDetailResponse:
         return await AttendanceTypeMutationService.update(input, info)
 
-    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    @relay.mutation(permission_classes=[IsSparkAdminAccess])  # Ignite staff only — shared by every brand
     async def create_attendance_status(
         self,
         info: strawberry.Info,
@@ -3322,7 +3382,7 @@ class AttendanceMutations:
     ) -> AttendanceStatusDetailResponse:
         return await AttendanceStatusMutationService.create(input, info)
 
-    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    @relay.mutation(permission_classes=[IsSparkAdminAccess])  # Ignite staff only — shared by every brand
     async def update_attendance_status(
         self,
         info: strawberry.Info,
@@ -3330,7 +3390,7 @@ class AttendanceMutations:
     ) -> AttendanceStatusDetailResponse:
         return await AttendanceStatusMutationService.update(input, info)
 
-    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    @relay.mutation(permission_classes=[IsSparkAdminAccess])  # Ignite staff only — shared by every brand
     async def create_source(
         self,
         info: strawberry.Info,
@@ -3338,7 +3398,7 @@ class AttendanceMutations:
     ) -> SourceDetailResponse:
         return await SourceMutationService.create(input, info)
 
-    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    @relay.mutation(permission_classes=[IsSparkAdminAccess])  # Ignite staff only — shared by every brand
     async def update_source(
         self,
         info: strawberry.Info,

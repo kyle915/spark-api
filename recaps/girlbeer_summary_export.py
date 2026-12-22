@@ -39,6 +39,7 @@ from recaps.recap_sheet_export import (
     _tenant_recaps,
     _values_by_field_name,
 )
+from utils.graphql.ba_privacy import short_ba_name
 from utils.sheets_mirror import _service, extract_sheet_id
 
 logger = logging.getLogger(__name__)
@@ -252,7 +253,9 @@ def compute_girlbeer_summary(tenant) -> GBSummary:
 
         # By ambassador
         ba_name = meta.get("ba") or "Unknown"
-        d = bucket(amb, _name_key(ba_name), _name_display(ba_name))
+        # Counted per person, shown as "First L.": the brand reads this tab.
+        shown = short_ba_name(_name_display(ba_name)) or "Unknown"
+        d = bucket(amb, _name_key(ba_name), shown)
         d["demos"] += 1
         d["samples"] += samples
         d["engaged"] += engaged

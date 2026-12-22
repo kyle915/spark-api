@@ -665,8 +665,7 @@ def link_receipt_evidence_to_cost_line(
 
     if recap_file_id is not None:
         recap_file = CustomRecapFile.objects.filter(
-            id=recap_file_id,
-            custom_recap__tenant=access.tenant,
+            id=recap_file_id, **access.recap_filter("custom_recap__")
         ).first()
         if recap_file is None:
             raise ValueError("Receipt file not found in this brand workspace.")
@@ -679,7 +678,7 @@ def link_receipt_evidence_to_cost_line(
             )
             .filter(
                 id=receipt_reading_id,
-                custom_recap_file__custom_recap__tenant=access.tenant,
+                **access.recap_filter("custom_recap_file__custom_recap__"),
             )
             .first()
         )

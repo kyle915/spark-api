@@ -201,14 +201,12 @@ class ConsumerReceiptType(Node):
     # Fraud / duplicate flag + OCR auto-read. Declared nullable to match the
     # SDL contract even though the underlying columns are non-null-with-default.
     is_flagged: bool
-    flag_reason: str | None
     ocr_store: str | None
     ocr_date: str | None
     ocr_text: str | None
     ocr_ran_at: str | None
 
     # Review audit.
-    review_note: str | None
     reviewed_at: str | None
 
     # Typed relations — the optimizer select_relateds these when queried, so
@@ -235,6 +233,19 @@ class ConsumerReceiptType(Node):
         if not await _viewer_is_staff_for_receipts(info):
             return None
         return _read_receipt_str(self, "consumer_phone")
+
+    # Why Ignite flagged or turned down a receipt: staff notes, not the brand's.
+    @strawberry_django.field(only=["flag_reason"])
+    async def flag_reason(self, info: strawberry.Info) -> str | None:
+        if not await _viewer_is_staff_for_receipts(info):
+            return None
+        return _read_receipt_str(self, "flag_reason")
+
+    @strawberry_django.field(only=["review_note"])
+    async def review_note(self, info: strawberry.Info) -> str | None:
+        if not await _viewer_is_staff_for_receipts(info):
+            return None
+        return _read_receipt_str(self, "review_note")
 
     @strawberry.field
     async def payout_method(self, info: strawberry.Info) -> str | None:
@@ -453,9 +464,15 @@ class ConsumerReceiptType(Node):
         return (await self._get_precheck()).status
 
     @strawberry.field
-    async def precheck_summary(self) -> str:
+    async def precheck_summary(self, info: strawberry.Info) -> str:
         """One-line human-readable pre-check explanation for the review queue."""
-        return (await self._get_precheck()).summary
+        verdict = await self._get_precheck()
+        # A flagged receipt's line is its flag_reason.
+        if verdict.status == "duplicate" and not await _viewer_is_staff_for_receipts(
+            info
+        ):
+            return "Possible duplicate submission."
+        return verdict.summary
 
     @strawberry.field
     async def matched_product(self) -> str | None:

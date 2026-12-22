@@ -282,13 +282,14 @@ def test_open_shifts_memoized_and_skip_thread_hop_when_prefetched():
     with patch("events.types.sync_to_async") as mock_sta:
         open_cnt = asyncio.run(cast(Any, RequestGql.open_shifts_open)(req_obj))
         total_cnt = asyncio.run(cast(Any, RequestGql.open_shifts_total)(req_obj))
-        tooltip = asyncio.run(cast(Any, RequestGql.open_shifts_tooltip)(req_obj))
-        rows = asyncio.run(cast(Any, RequestGql.open_shifts)(req_obj))
+        tooltip = asyncio.run(cast(Any, RequestGql.open_shifts_tooltip)(req_obj, None))
+        rows = asyncio.run(cast(Any, RequestGql.open_shifts)(req_obj, None))
         mock_sta.assert_not_called()
 
     assert open_cnt == 1
     assert total_cnt == 1
-    assert "Alex R dropped" in tooltip
+    # No request behind the call, so not staff: the short name.
+    assert "Alex R. dropped" in tooltip
     assert len(rows) == 1
     assert hasattr(req_obj, "_cached_open_shift_rows")
 

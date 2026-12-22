@@ -23,6 +23,7 @@ from typing import Iterable, Optional
 from asgiref.sync import sync_to_async
 from django.db import transaction
 from django.utils import timezone
+from graphql import GraphQLError
 
 from chats import models
 from utils.gcs import extract_blob_name_from_url
@@ -133,6 +134,14 @@ async def resolve_caller_context(info):
 
     ambassador = await _amb() if is_ambassador else None
     return user, ambassador, is_ambassador, is_admin, email
+
+
+def require_chat_side(*, is_ambassador: bool, is_admin: bool) -> None:
+    """A chat has two sides, the ambassador and Ignite staff. A brand login is
+    neither, and the thread it would get back holds the ambassador's name and
+    their messages."""
+    if not (is_ambassador or is_admin):
+        raise GraphQLError("Chat is for Ignite staff and ambassadors.")
 
 
 @sync_to_async
@@ -485,3 +494,19 @@ def fan_out_broadcast(
                 "broadcast fan-out failed for ambassador %s: %s", amb_id, e
             )
     return results
+
+
+def ambassador_is_on_job(ambassador_id: int, job) -> bool:
+    """True when the ambassador was invited to, applied to or is booked on
+    ``job``."""
+    from ambassadors.models import AmbassadorEvent
+    from jobs.models import AmbassadorJob, JobApplication
+
+    on_job = {"ambassador_id": ambassador_id, "job_id": job.id}
+    return (
+        AmbassadorJob.objects.filter(**on_job).exists()
+        or JobApplication.objects.filter(**on_job).exists()
+        or AmbassadorEvent.objects.filter(
+            ambassador_id=ambassador_id, event_id=job.event_id, event__isnull=False
+        ).exists()
+    )

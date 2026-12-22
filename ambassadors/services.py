@@ -12,7 +12,7 @@ from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Q, QuerySet
 from django.utils import timezone
 from graphql import GraphQLError
 
@@ -28,10 +28,12 @@ from utils.graphql.mixins import (
     BaseMutationService,
     resolve_id_to_int,
 )
+from utils.graphql.permissions import IGNITE_EMAIL_REGEX
 from utils.graphql.relay import CountableConnection
 
 from .models import (
     Ambassador,
+    AmbassadorEvent,
     AmbassadorInvitation,
     AmbassadorReview,
     AmbassadorNote,
@@ -1580,6 +1582,47 @@ class UpsertAmbassadorProfileService(BaseAmbassadorService):
         )
 
 
+async def _staff_or_member(info: strawberry.Info, tenant_id: int | None) -> bool:
+    """Ignite staff, or an active member of the row's own brand."""
+    user = info.context.request.user
+    if await SparkGraphQLMixin().is_admin_request(info, user=user):
+        return True
+    return await TenantedUser.objects.filter(
+        user=user, tenant_id=tenant_id, is_active=True
+    ).aexists()
+
+
+def brand_reviews(user: Any) -> QuerySet:
+    """The reviews a brand login may read or change: those written by its own
+    people. A review by Ignite staff is for Ignite, and a distributor login
+    has none on the brand it distributes for."""
+    from events.models import UserDistributor
+
+    return (
+        AmbassadorReview.objects.filter(
+            tenant_id__in=TenantedUser.objects.filter(
+                user=user, is_active=True
+            ).values("tenant_id"),
+            created_by__role__slug=Role.CLIENT_SLUG,
+            created_by__is_staff=False,
+            created_by__is_superuser=False,
+        )
+        .exclude(created_by__email__iregex=IGNITE_EMAIL_REGEX)
+        .exclude(
+            tenant_id__in=UserDistributor.objects.filter(
+                user=user, distributor__tenant__isnull=False
+            ).values("distributor__tenant_id")
+        )
+    )
+
+
+async def _may_change_review(info: strawberry.Info, review: AmbassadorReview) -> bool:
+    user = info.context.request.user
+    if await SparkGraphQLMixin().is_admin_request(info, user=user):
+        return True
+    return await brand_reviews(user).filter(pk=review.pk).aexists()
+
+
 class DeleteInvitationService(BaseAmbassadorService):
     """Service for deleting invitations."""
 
@@ -1599,6 +1642,13 @@ class DeleteInvitationService(BaseAmbassadorService):
             invitation_id = resolve_id_to_int(input.invitation_id)
             invitation = await AmbassadorInvitation.objects._by_id(invitation_id)
         except (AmbassadorInvitation.DoesNotExist, ValueError, TypeError, GraphQLError):
+            return build_mutation_response(
+                DeleteInvitationResponse,
+                success=False,
+                message="Invitation not found.",
+                input_obj=input,
+            )
+        if not await _staff_or_member(info, invitation.tenant_id):
             return build_mutation_response(
                 DeleteInvitationResponse,
                 success=False,
@@ -2143,6 +2193,24 @@ class CreateAmbassadorReviewService(BaseAmbassadorService):
             user=user,
         )
 
+        # A brand user may only review a BA booked on their own brand, for their
+        # own client record: the response names both.
+        if not await service_instance.is_admin_request(info, user=user):
+            missing = None
+            if client and client.tenant_id != tenant.id:
+                missing = "Client not found."
+            elif not await AmbassadorEvent.objects.filter(
+                ambassador=ambassador, tenant=tenant
+            ).aexists():
+                missing = "Ambassador not found."
+            if missing:
+                return build_mutation_response(
+                    CreateAmbassadorReviewResponse,
+                    success=False,
+                    message=missing,
+                    input_obj=input,
+                )
+
         # Check for duplicate review (same client + ambassador)
         if client:
             if await AmbassadorReview.objects._exists_by_ambassador_and_client(
@@ -2201,6 +2269,13 @@ class UpdateAmbassadorReviewService(BaseAmbassadorService):
             review_id = resolve_id_to_int(input.review_id)
             review = await AmbassadorReview.objects._by_id(review_id)
         except (AmbassadorReview.DoesNotExist, ValueError, TypeError, GraphQLError):
+            return build_mutation_response(
+                UpdateAmbassadorReviewResponse,
+                success=False,
+                message="Review not found.",
+                input_obj=input,
+            )
+        if not await _may_change_review(info, review):
             return build_mutation_response(
                 UpdateAmbassadorReviewResponse,
                 success=False,
@@ -2266,6 +2341,13 @@ class DeleteAmbassadorReviewService(BaseAmbassadorService):
                 message="Review not found.",
                 input_obj=input,
             )
+        if not await _may_change_review(info, review):
+            return build_mutation_response(
+                DeleteAmbassadorReviewResponse,
+                success=False,
+                message="Review not found.",
+                input_obj=input,
+            )
 
         try:
             await review._delete()
@@ -2296,8 +2378,13 @@ class AmbassadorReviewQueriesService(SparkGraphQLMixin):
         last: int | None = None,
         before: str | None = None,
         filters: inputs.AmbassadorReviewFiltersInput | None = None,
+        about_user: Any | None = None,
+        brand_user: Any | None = None,
     ) -> CountableConnection:
-        """Get ambassador reviews with filters (authenticated users only)."""
+        """Get ambassador reviews with filters (authenticated users only).
+
+        ``about_user`` narrows to reviews of that ambassador's own work, and
+        ``brand_user`` to those that brand login may read."""
         user = await self.get_user(info)
         is_spark_request = await self.is_admin_request(info, user=user)
 
@@ -2321,6 +2408,10 @@ class AmbassadorReviewQueriesService(SparkGraphQLMixin):
             tenant_id = tenant.id
 
         queryset = await self._get_filtered_reviews_queryset(tenant_id, filters)
+        if about_user is not None:
+            queryset = queryset.filter(ambassador__user=about_user)
+        if brand_user is not None:
+            queryset = queryset.filter(pk__in=brand_reviews(brand_user).values("pk"))
 
         from utils.graphql.relay import connection_from_queryset_async
         from ambassadors.types import AmbassadorReviewType
@@ -2576,6 +2667,9 @@ class AmbassadorNoteQueriesService(SparkGraphQLMixin):
             tenant_id = tenant.id
 
         queryset = await self._get_filtered_notes_queryset(tenant_id, filters)
+        if not is_spark_request:
+            # Internal notes: an ambassador sees their own, a brand user none.
+            queryset = queryset.filter(ambassador__user=user)
 
         from utils.graphql.relay import connection_from_queryset_async
         from ambassadors.types import AmbassadorNoteType
@@ -3029,6 +3123,8 @@ class AmbassadorSkillQueriesService(SparkGraphQLMixin):
         queryset = await self._get_filtered_ambassador_skills_queryset(
             tenant_id, filters
         )
+        if not is_spark_request:
+            queryset = queryset.filter(ambassador__user=user)
 
         from utils.graphql.relay import connection_from_queryset_async
         from ambassadors.types import AmbassadorSkillType
@@ -4055,7 +4151,12 @@ class LocationPingService(BaseAmbassadorService):
                 )()
         except Exception:
             event = None
-        if not event:
+        from events.queries import booked_event_ids
+
+        if (
+            not event
+            or not await booked_event_ids(user.pk).filter(event_id=event.id).aexists()
+        ):
             return build_mutation_response(
                 LocationPingResponse,
                 success=False,
@@ -4222,6 +4323,21 @@ class ShiftOfferService(BaseAmbassadorService):
                 input_obj=input,
             )
 
+        if (
+            input.accepted
+            and not ae.is_approved
+            and ae.created_by_id == user.pk
+            and ae.source != AE.SOURCE_WALKUP
+        ):
+            # Their own application, not an offer: a person at the brand or
+            # Ignite approves it.
+            return build_mutation_response(
+                RespondToShiftOfferResponse,
+                success=False,
+                message="Your application is still waiting for approval.",
+                input_obj=input,
+            )
+
         if input.accepted:
             @sync_to_async
             def accept():
@@ -4384,7 +4500,7 @@ class MileageService:
     @classmethod
     async def start(cls, input, info):
         from .types import MileageSessionResponse
-        from .models import MileageSession
+        from .models import AmbassadorEvent, MileageSession
 
         user = info.context.request.user
 
@@ -4396,7 +4512,15 @@ class MileageService:
                     message="No ambassador profile.", input_obj=input,
                 )
             event = cls._resolve_event(input.event_uuid)
-            if not event:
+            # Booked, or walked up and clocked in: an open offer is not enough.
+            if (
+                not event
+                or not AmbassadorEvent.objects.filter(
+                    ambassador=ambassador, event=event
+                )
+                .filter(Q(is_approved=True) | Q(source=AmbassadorEvent.SOURCE_WALKUP))
+                .exists()
+            ):
                 return build_mutation_response(
                     MileageSessionResponse, success=False,
                     message="Gig not found.", input_obj=input,

@@ -80,7 +80,10 @@ class InsightsService:
             QuerySet of ConsumerFeedback records
         """
         queryset = ConsumerFeedback.objects.filter(
-            recap__event__tenant_id=self.tenant.id
+            recap__event__tenant_id=self.tenant.id,
+            # Clients read the result, so drafts and archived recaps stay out.
+            recap__approved=True,
+            recap__archived_at__isnull=True,
         ).select_related("recap", "recap__event")
 
         if from_date:

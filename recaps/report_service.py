@@ -39,6 +39,7 @@ import uuid
 from dataclasses import dataclass, field
 
 from events.models import Request
+from recaps.shared_answers import is_private_label
 from recaps.types import (
     _consumers_sampled_from_fields,
     _is_image_url,
@@ -405,7 +406,7 @@ def _ba_display_name(ambassador) -> str:
 
 
 def _collect_ambassadors(
-    legacy_recaps, custom_recaps
+    legacy_recaps, custom_recaps, *, short_names: bool = False
 ) -> list[CampaignReportBa]:
     """Roster of BAs credited on this campaign's recaps.
 
@@ -413,14 +414,22 @@ def _collect_ambassadors(
     back to the free-text ``external_ba_name`` (flagged ``isExternal``) —
     same display rule the recap PDF uses. ``eventCount`` is the number of
     distinct events the BA filed a recap for under this request.
+
+    ``short_names`` is for reports a brand reads: "First L.", never an email.
     """
+    from utils.graphql.ba_privacy import short_ba_name, short_ba_user_name
+
     # key -> {"name", "is_external", "event_ids": set}
     roster: dict[str, dict] = {}
 
     def _credit(ambassador, external_name, event_id):
         if ambassador is not None:
             key = f"ba:{ambassador.id}"
-            name = _ba_display_name(ambassador)
+            name = (
+                short_ba_user_name(getattr(ambassador, "user", None))
+                if short_names
+                else _ba_display_name(ambassador)
+            )
             is_external = False
         else:
             name = (external_name or "").strip()
@@ -428,6 +437,9 @@ def _collect_ambassadors(
                 return
             key = f"ext:{name.lower()}"
             is_external = True
+            if short_names:
+                name = short_ba_name(name)
+        name = name or "(ambassador)"
         entry = roster.setdefault(
             key, {"name": name, "is_external": is_external, "event_ids": set()}
         )
@@ -517,7 +529,7 @@ def _collect_highlights(legacy_recaps, custom_recaps) -> list[CampaignReportQuot
         source = getattr(ev, "name", None)
         # Quotes only: no metric is read here, so no mapping is loaded.
         for name, value in _custom_field_pairs(custom_recap, {}):
-            if name and quote_name_re.search(name):
+            if name and quote_name_re.search(name) and not is_private_label(name):
                 _add(value, source)
 
     return out
@@ -642,6 +654,7 @@ def build_campaign_report(
     ``approved_only`` drops every recap that is not approved or is archived
     before anything is counted or quoted. The AI summary and Q&A pass it for
     brand users, so a needs-review recap never reaches the model for them.
+    It is the client view, so ambassadors are listed as "First L." too.
     """
     events = sorted(
         _all(request_obj, "event_set"),
@@ -749,7 +762,9 @@ def build_campaign_report(
         kpis=kpis,
         events=event_rows,
         photos=_collect_photos(legacy_recaps, custom_recaps),
-        ambassadors=_collect_ambassadors(legacy_recaps, custom_recaps),
+        ambassadors=_collect_ambassadors(
+            legacy_recaps, custom_recaps, short_names=approved_only
+        ),
         highlights=_collect_highlights(legacy_recaps, custom_recaps),
         rebates=rebates_summary,
         brand=brand_payload,

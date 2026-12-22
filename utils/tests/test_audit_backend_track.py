@@ -303,6 +303,7 @@ def test_sql_compiles_exists_without_distinct_and_mcp_usage_and_finance_queue():
 @pytest.mark.asyncio
 async def test_canonical_visits_and_finance_queue_do_not_write_on_read():
     fake_access = SimpleNamespace(
+        is_ignite_admin=True,
         tenant=SimpleNamespace(id=1, name="Brand"),
         can_view_brand_consolidated=True,
         provider=None,

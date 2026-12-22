@@ -6,10 +6,11 @@ with email and phone. Now:
 
 - Ignite staff (``_is_admin_access``) see every job's applicants, with
   contact details.
-- Brand/client users keep the applicant list on their OWN tenant's jobs
-  (the Job detail page renders it and is not admin-only) but email and
-  phone come back empty; another brand's job returns ``[]``.
-- A BA (no tenant membership) gets ``[]``.
+- Brand/client users see who was ACCEPTED on their OWN tenant's jobs (the
+  Job detail page renders it and is not admin-only), by short name, with
+  email and phone empty; another brand's job returns ``[]``.
+- A BA with no tenant membership gets ``[]``; one who is a member of the
+  brand gets only their own application.
 """
 import uuid
 
@@ -105,13 +106,18 @@ class TestJobApplicationsAccess(JobsGraphQLTestCase):
             assert rows[0]["ambassadorPhone"] == "+15551230000"
 
     @pytest.mark.asyncio
-    async def test_brand_user_own_job_names_kept_contact_stripped(self):
+    async def test_brand_user_own_job_accepted_only_short_name(self):
+        # Applied, not accepted: Ignite's business only.
+        assert await self._rows(self.own_job, self.client_user) == []
+
+        await models.JobApplication.objects.filter(job=self.own_job).aupdate(
+            status=models.JobApplication.STATUS_ACCEPTED
+        )
         rows = await self._rows(self.own_job, self.client_user)
         assert len(rows) == 1
         row = rows[0]
-        # Names (what brand users already see) are unchanged.
         assert row["ambassadorFirstName"] == "Jordan"
-        assert row["ambassadorLastName"] == "Rivera"
+        assert row["ambassadorLastName"] == "R."
         assert row["ambassadorUuid"] == str(self.ambassador.uuid)
         # Contact details are Ignite-staff only.
         assert row["ambassadorEmail"] == ""

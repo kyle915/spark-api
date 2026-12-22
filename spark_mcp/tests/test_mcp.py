@@ -527,8 +527,49 @@ def test_no_tool_output_contains_ambassador_personal_data(world):
         low = text.lower()
         for needle in forbidden:
             assert needle.lower() not in low, (key, needle)
+    # The sentence that names her is left out, as on the brand's own pages.
     summary = json.loads(outputs[next(k for k in outputs if k.startswith("get_weekly_summary"))])
-    assert "a brand ambassador" in summary["structuredContent"]["summary"]
+    assert summary["structuredContent"]["summary"] == "Strong week."
+
+
+def _weekly(world, weeks_ago: int, body: str):
+    week = timezone.localdate()
+    week -= timedelta(days=week.weekday() + 7 * weeks_ago)
+    return TenantWeeklySummary.objects.create(
+        tenant=world.tenant, week_start=week, week_end=week + timedelta(days=6),
+        body=body, status=TenantWeeklySummary.STATUS_REVIEWED,
+        generated_at=timezone.now(), reviewed_at=timezone.now(),
+    )
+
+
+def test_the_weekly_summary_leaves_out_notes_to_staff(world):
+    TenantWeeklySummary.objects.filter(tenant=world.tenant).delete()
+    note = _weekly(world, 1, "Internal note: Omaha looks padded.")
+    good = _weekly(world, 2, "Two events ran.\n\nInternal: hold the Omaha invoice.")
+    c = Client()
+    tok = connect(c, "maya@alphabrew.test", "pw-alpha-123", world.tenant)
+
+    latest = call(c, tok["access_token"], "get_weekly_summary")["structuredContent"]
+    assert latest["summary"] == "Two events ran."
+    assert latest["week_start"] == good.week_start.isoformat()
+    assert latest["published_weeks"] == [good.week_start.isoformat()]
+
+    asked = call(
+        c, tok["access_token"], "get_weekly_summary",
+        {"week_start": note.week_start.isoformat()},
+    )["structuredContent"]
+    assert asked["summary"] is None
+
+
+def test_a_distributor_login_gets_no_whole_brand_summary(world):
+    from spark_mcp.tools import ToolContext, get_weekly_summary
+
+    ctx = ToolContext(
+        tenant_id=world.tenant.id, tenant_name=world.tenant.name, user_id=0,
+        connection=None, distributor_ids=[1],
+    )
+    data, rows = get_weekly_summary(ctx, {})
+    assert (data["summary"], data["published_weeks"], rows) == (None, [], 0)
 
 
 # ─── Quotas and logging ────────────────────────────────────────────

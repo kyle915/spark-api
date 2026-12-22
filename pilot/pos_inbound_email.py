@@ -557,12 +557,14 @@ def _count_unmatched_for_import(sales_import_id: int) -> tuple[int, int]:
 
 
 def _brand_admin_user_ids(cfg: PosFeedConfig) -> list[int]:
+    from events.distributor_scope import hears_about_brand
     from pilot.models import WorkspaceMembership
     from tenants.models import TenantedUser, User
 
     recipient_ids: set[int] = set()
     ws_ids = list(
         WorkspaceMembership.objects.filter(
+            hears_about_brand(),
             tenant_id=cfg.tenant_id,
             status=WorkspaceMembership.STATUS_ACTIVE,
             provider__isnull=True,
@@ -577,6 +579,7 @@ def _brand_admin_user_ids(cfg: PosFeedConfig) -> list[int]:
     if not recipient_ids:
         tu_ids = list(
             TenantedUser.objects.filter(
+                hears_about_brand(),
                 tenant_id=cfg.tenant_id,
                 is_active=True,
                 user__is_active=True,
@@ -589,6 +592,7 @@ def _brand_admin_user_ids(cfg: PosFeedConfig) -> list[int]:
     if cfg.created_by_id:
         is_valid_creator = (
             User.objects.filter(pk=cfg.created_by_id, is_active=True)
+            .filter(hears_about_brand(cfg, user="pk"))
             .exclude(email__in=_SYNTHETIC_SYSTEM_EMAILS)
             .exists()
         )
@@ -699,6 +703,7 @@ def _run_post_ingest_alias_handoff(
                 notif_data = {
                     "screen": "pos",
                     "tab": "aliases",
+                    "tenantId": str(getattr(cfg, "tenant_id", "")),
                     "dropUuid": str(drop.uuid),
                     "salesImportUuid": str(drop.sales_import.uuid),
                     "retailerBanner": cfg.retailer_banner,

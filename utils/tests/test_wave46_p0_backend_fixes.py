@@ -171,47 +171,42 @@ def test_admin_ops_queue_totals_reads_event_tenant_id():
 
 
 # ---------------------------------------------------------------------------
-# 4. events.account_map_intel._build_first_party_store_brief kwargs + dict rows
+# 4. events.account_map_intel._build_first_party_store_brief store signals
 # ---------------------------------------------------------------------------
 
 
-def test_account_map_store_brief_passes_lookback_days_and_reads_dict_rows():
-    captured_kwargs: list[dict] = []
-
-    def _fake_signals(**kwargs):
-        captured_kwargs.append(dict(kwargs))
-        return [
-            {
-                "store_key": "place:abc123",
-                "stockout_risk": "Low on core SKU",
-                "reorder_opportunity": "Buyer wants 4 cases",
-                "competitor_promo": "",
-            },
-            {
-                "store_key": "place:other",
-                "stockout_risk": "Should be ignored",
-            },
-        ]
-
-    fake_idx = SimpleNamespace(visits={})
+def test_account_map_store_note_dates_a_stockout_without_quoting_the_recap():
+    profile = SimpleNamespace(
+        name="Kroger 12",
+        totals=SimpleNamespace(
+            approved_recaps=2,
+            visits=2,
+            average_consumers=48.5,
+            average_units_sold=None,
+            last_visit="2026-12-05",
+        ),
+        field_signals=SimpleNamespace(
+            stockout_date="2026-12-05",
+            stockout_detail="Pat in receiving said core SKU is low",
+            reorder_date="2026-11-20",
+        ),
+    )
     with patch(
-        "events.account_stores.build_store_index",
-        return_value=fake_idx,
-    ), patch(
-        "recaps.store_signals.list_account_map_store_signals",
-        side_effect=_fake_signals,
-    ), patch(
-        "events.account_map_intel.generate_summary",
-        side_effect=RuntimeError("skip llm"),
+        "recaps.store_profile.build_store_profile", return_value=profile
+    ) as build, patch(
+        "recaps.client_text.person_check", return_value=lambda _text: False
     ):
-        brief = account_map_intel._build_first_party_store_brief(
-            tenant_id=42,
-            store_key="place:abc123",
-            store_name="Total Wine #101",
+        note = account_map_intel._build_first_party_store_brief(
+            tenant_id=42, store_key="s101"
         )
 
-    assert captured_kwargs == [{"tenant_id": 42, "lookback_days": 90, "limit": 60}]
-    assert "Low on core SKU" in brief
+    build.assert_called_once_with(
+        42, "s101", staff=False, distributor_ids=None, note_only=True
+    )
+    assert note == (
+        "2 approved recaps, averaging 48.5 people sampled. Last demo Dec 5, 2026. "
+        "Out of stock was reported on Dec 5, 2026."
+    )
 
 
 # ---------------------------------------------------------------------------

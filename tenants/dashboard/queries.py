@@ -12,6 +12,7 @@ All queries are optimized for performance using database-level aggregations.
 import hashlib
 import json
 import logging
+from collections.abc import Callable
 from datetime import date
 
 import strawberry
@@ -33,10 +34,17 @@ from django.db.models.functions import (
 from django.utils import timezone
 
 from events import models as event_models
+from events.distributor_scope import caller_distributor_ids
 from recaps.aggregates import client_counted_q, exclude_non_aggregate_recaps
 from recaps.models import ConsumerEngagements, CustomFieldValue
 from tenants import models as tenant_models
 from utils.db import run_offthread
+from utils.graphql.ba_privacy import (
+    BaViewer,
+    ba_user_hidden,
+    resolve_ba_viewer,
+    short_ba_name_parts,
+)
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import StrictIsAuthenticated
 from utils.graphql.validation import clamp_percentage
@@ -85,6 +93,26 @@ async def _enforce_distributor_dashboard_scope(info, filters, input_cls, allowed
     return scoped
 
 
+def _own_filter_rows(rows, user, event_prefix: str = "", tenant_field: str = "tenant_id"):
+    """What the filter lists of a brand login are built from: its rows, and the
+    ones of these whose distributor it may be shown. A distributor login gets
+    its own events, and only its own name."""
+    from events.distributor_scope import distributor_rows_q, recap_distributor_q
+
+    events = distributor_rows_q(
+        user, lambda ids: recap_distributor_q(ids, event_prefix), tenant_field
+    )
+    if events is None:
+        return rows, rows
+    names = distributor_rows_q(
+        user,
+        lambda ids: Q(**{f"{event_prefix}request__distributor_id__in": ids}),
+        tenant_field,
+    )
+    rows = rows.filter(events)
+    return rows, rows.filter(names)
+
+
 def _narrowed(filters) -> bool:
     """True when the dashboard is filtered below "one brand, one window"
     (RMM, distributor, state or retailer) — the shared per-tenant consumer
@@ -101,8 +129,31 @@ def _narrowed(filters) -> bool:
     )
 
 
-def _insights_model_to_graphql_sync(insights_model) -> types.Insights:
-    """Synchronous builder for GraphQL Insights type from an ORM Insights instance."""
+def _insights_safe_for_client(insights_model, user) -> bool:
+    """False when the text may quote a comment this caller cannot open: a run
+    that read recaps which are not approved (or are archived), or any run for
+    a distributor login, whose events are only part of it."""
+    from events.distributor_scope import is_distributor_scoped_user
+    from recaps.models import ConsumerFeedback
+
+    if is_distributor_scoped_user(user, insights_model.tenant_id):
+        return False
+    visible = ConsumerFeedback.objects.filter(
+        recap__event__tenant_id=insights_model.tenant_id,
+        recap__approved=True,
+        recap__archived_at__isnull=True,
+        created_at__date__gte=insights_model.from_date,
+        created_at__date__lte=insights_model.to_date,
+        created_at__lte=insights_model.created_at,
+    ).count()
+    return insights_model.total_feedback_count <= visible
+
+
+def _insights_model_to_graphql_sync(
+    insights_model, clean: Callable[[str], str] = str
+) -> types.Insights:
+    """Synchronous builder for GraphQL Insights type from an ORM Insights instance.
+    ``clean`` is applied to the written text."""
     priority_order = Case(
         When(priority="high", then=3),
         When(priority="medium", then=2),
@@ -119,8 +170,8 @@ def _insights_model_to_graphql_sync(insights_model) -> types.Insights:
         types.InsightReport(
             id=strawberry.ID(str(r.id)),
             uuid=str(r.uuid),
-            title=r.title,
-            content=r.content,
+            title=clean(r.title),
+            content=clean(r.content),
             priority=r.priority,
             createdAt=r.created_at.isoformat(),
         )
@@ -359,18 +410,29 @@ async def _resolve_goals_progress(
     return await run_offthread(_load_progress)
 
 
-def _goal_model_to_graphql(goal_model, current: dict | None = None) -> types.Goal:
-    """Build Goal GraphQL type from ORM Goal and optional current values dict."""
+def _goal_model_to_graphql(
+    goal_model, viewer: BaViewer, current: dict | None = None
+) -> types.Goal:
+    """Build Goal GraphQL type from ORM Goal and optional current values dict.
+
+    An ambassador's goal shows ``viewer`` a short name and no email, unless
+    the viewer is Ignite staff or that ambassador."""
+    goal_user = goal_model.user
+    first_name, last_name = goal_user.first_name, goal_user.last_name
+    email = goal_user.email
+    if not viewer.sees_all and ba_user_hidden.hides(viewer, goal_user):
+        first_name, last_name = short_ba_name_parts(first_name, last_name)
+        email = ""
     return types.Goal(
         id=strawberry.ID(str(goal_model.id)),
         uuid=str(goal_model.uuid),
         tenant_id=strawberry.ID(str(goal_model.tenant_id)),
         user=types.GoalUser(
-            id=strawberry.ID(str(goal_model.user.id)),
-            uuid=str(goal_model.user.uuid),
-            email=goal_model.user.email,
-            first_name=goal_model.user.first_name,
-            last_name=goal_model.user.last_name,
+            id=strawberry.ID(str(goal_user.id)),
+            uuid=str(goal_user.uuid),
+            email=email,
+            first_name=first_name,
+            last_name=last_name,
         ),
         user_id=strawberry.ID(str(goal_model.user_id)),
         year=goal_model.year,
@@ -613,14 +675,15 @@ class DashboardQueries:
                     recap_models.Recap.objects.filter(event_id=OuterRef("pk"))
                 )
             )
+            named = events_with_recaps
             if allowed_tenant_ids is not None:
-                events_with_recaps = events_with_recaps.filter(
-                    tenant_id__in=allowed_tenant_ids
+                events_with_recaps, named = _own_filter_rows(
+                    events_with_recaps.filter(tenant_id__in=allowed_tenant_ids), user
                 )
 
             # Get unique distributors from events with recaps
             distributors_data = list(
-                events_with_recaps.select_related('request__distributor')
+                named.select_related('request__distributor')
                 .filter(request__distributor__isnull=False)
                 .values('request__distributor_id', 'request__distributor__name')
                 .distinct()
@@ -917,7 +980,15 @@ class DashboardQueries:
                 # sampled from the SAME rows as the weekly chart under it and
                 # Program KPIs (recaps.consumer_breakdown.consumers_sampled_total).
                 single_tenant_id = service._resolve_filter_tenant_id(filters)
-                if client_only and single_tenant_id and not _narrowed(filters):
+                if (
+                    client_only
+                    and single_tenant_id
+                    and (
+                        allowed_tenant_ids is None
+                        or single_tenant_id in allowed_tenant_ids
+                    )
+                    and not _narrowed(filters)
+                ):
                     from recaps.consumer_breakdown import consumers_sampled_total
 
                     consumers_sampled = consumers_sampled_total(
@@ -1496,12 +1567,18 @@ class DashboardQueries:
             # Get recaps. Admins -> all tenants; a non-admin is constrained to
             # their own tenant(s).
             recaps = recap_models.Recap.objects.all()
+            named = recaps
             if allowed_tenant_ids is not None:
-                recaps = recaps.filter(event__tenant_id__in=allowed_tenant_ids)
+                recaps, named = _own_filter_rows(
+                    recaps.filter(event__tenant_id__in=allowed_tenant_ids),
+                    user,
+                    "event__",
+                    "event__tenant_id",
+                )
 
             # Get unique distributors from recaps
             distributors_data = list(
-                recaps.select_related('event__request__distributor')
+                named.select_related('event__request__distributor')
                 .filter(event__request__distributor__isnull=False)
                 .values('event__request__distributor_id', 'event__request__distributor__name')
                 .distinct()
@@ -2398,6 +2475,9 @@ class DashboardQueries:
         if not resolved_tenant_id:
             return None
 
+        is_admin = await DashboardScope().is_admin_request(info)
+        user = info.context.request.user
+
         def _load_latest() -> types.Insights | None:
             latest = (
                 tenant_models.Insights.objects.filter(
@@ -2409,7 +2489,15 @@ class DashboardQueries:
             )
             if not latest:
                 return None
-            return _insights_model_to_graphql_sync(latest)
+            if is_admin:
+                return _insights_model_to_graphql_sync(latest)
+            if not _insights_safe_for_client(latest, user):
+                return None
+            from spark_mcp.privacy import Scrubber
+
+            return _insights_model_to_graphql_sync(
+                latest, Scrubber(latest.tenant.id).text
+            )
 
         return await run_offthread(_load_latest)
 
@@ -2457,6 +2545,8 @@ class DashboardQueries:
         if end_d is None and end_date is not None:
             end_d = parse_iso_date_optional(end_date, "endDate")
 
+        viewer = await resolve_ba_viewer(info)
+
         def _load_goals() -> types.Goal | None:
             has_access = tenant_models.TenantedUser.objects.filter(
                 user=user,
@@ -2475,7 +2565,7 @@ class DashboardQueries:
                 current = get_current_values_for_user(
                     resolved_tenant_id, target_user_id, start_d, end_d
                 )
-            return _goal_model_to_graphql(goal_model, current)
+            return _goal_model_to_graphql(goal_model, viewer, current)
 
         return await run_offthread(_load_goals)
 
@@ -2496,7 +2586,8 @@ class DashboardQueries:
         Tenant-scoped: a client/non-admin only sees goals for a tenant they
         actually belong to (a supplied ``tenantId`` for another brand is
         rejected -> ``[]``), so a client can't read another tenant's users'
-        goals + names. Admins -> any tenant. Never raises past the auth gate.
+        goals + names. A distributor login sees its own goals only. Admins ->
+        any tenant. Never raises past the auth gate.
         """
         from .dashboard_scope import DashboardScope
 
@@ -2508,6 +2599,7 @@ class DashboardQueries:
             return []
         if not resolved_tenant_id:
             return []
+        distributor_ids = await caller_distributor_ids(info, resolved_tenant_id)
 
         target_user_id: int | None = None
         if user_id is not None:
@@ -2516,17 +2608,21 @@ class DashboardQueries:
             except (TypeError, ValueError):
                 return []
 
+        viewer = await resolve_ba_viewer(info)
+
         def _load_goals_list() -> list[types.Goal]:
             queryset = tenant_models.Goal.objects.filter(
                 tenant_id=resolved_tenant_id
             ).select_related("user")
+            if distributor_ids:
+                queryset = queryset.filter(user_id=info.context.request.user.id)
             if year is not None:
                 queryset = queryset.filter(year=year)
             if target_user_id is not None:
                 queryset = queryset.filter(user_id=target_user_id)
             goal_models = list(queryset.order_by("-year", "user_id"))
             return [
-                _goal_model_to_graphql(goal_model, current=None)
+                _goal_model_to_graphql(goal_model, viewer)
                 for goal_model in goal_models
             ]
 

@@ -30,13 +30,14 @@ from recaps.ld_summary_export import (
 )
 from recaps.pdf import _event_date, _event_retailer, _event_state
 from recaps.recap_sheet_export import (
-    _ba_name,
     _event_name,
     _fmt_mdy,
     _is_image_field,
     _name_of,
     _normalize,
     _ordered_fields,
+    _shown_answer,
+    _shown_ba_name,
     _store_location,
     _tab_titles,
     _values_by_field_name,
@@ -107,14 +108,14 @@ def build_ld_recaps_grid(tenant, *, year: int | None = None) -> tuple[list[list]
         by_name = _values_by_field_name(recap)
         meta = [
             _fmt_mdy(_event_date(recap)),
-            _ba_name(recap),
+            _shown_ba_name(recap),
             _name_of(_event_retailer(recap)),
             _store_location(recap),
             _name_of(_event_state(recap)),
             "Approved" if getattr(recap, "approved", False) else "Submitted",
             _event_name(recap),
         ]
-        rows.append(meta + [by_name.get(nf, "") for nf in norm_fields])
+        rows.append(meta + [_shown_answer(nf, by_name.get(nf, "")) for nf in norm_fields])
 
     return rows, layout, ncols
 

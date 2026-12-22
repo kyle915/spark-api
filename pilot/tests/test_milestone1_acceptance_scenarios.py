@@ -622,14 +622,22 @@ class Milestone1AcceptanceScenariosTests(TestCase):
             explanation="Clocked in for 18 minutes.",
         )
         evaluate_finance_exceptions(self.brand_a)
+        # The recap is not approved, so what comes from it is for Ignite only.
+        staff_access = resolve_workspace_access(self.staff, tenant=self.brand_a)
         open_excs = [
             e
-            for e in list_finance_exceptions(self.access_finance_a)
+            for e in list_finance_exceptions(staff_access)
             if e.status == FinanceException.STATUS_OPEN
         ]
         self.assertEqual(len(open_excs), 0)
+        self.assertEqual(
+            list_operational_field_notices(
+                self.access_finance_a, visit_uuid=str(visit_a.uuid)
+            ),
+            [],
+        )
         notices = list_operational_field_notices(
-            self.access_finance_a, visit_uuid=str(visit_a.uuid)
+            staff_access, visit_uuid=str(visit_a.uuid)
         )
         self.assertEqual(len(notices), 1)
         self.assertEqual(notices[0]["kind"], RecapFlag.KIND_SHORT_CLOCK)

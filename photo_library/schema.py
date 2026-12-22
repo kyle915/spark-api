@@ -13,6 +13,7 @@ import logging
 
 import strawberry
 
+from events.distributor_scope import caller_distributor_ids
 from utils.graphql.permissions import (
     StrictIsAuthenticated,
     _is_admin_access,
@@ -203,17 +204,27 @@ class PhotoLibraryQueries:
     ) -> PhotoLibraryPage:
         """Search a brand's recap photos. Structured filters plus free text
         over each photo's caption, tags, products, store, city and state.
-        Never a receipt; brand users see their own approved recaps only.
+        Never a receipt; brand users see their own approved recaps only, and a
+        distributor login the ones of its own events.
         Sorted by relevance (with text) or quality. At most 120 a page."""
         target, is_staff = await _scope(info, tenant_id)
         if target is None:
             return _empty_page()
+        brand_id = int(target)
+        distributor_ids = await caller_distributor_ids(info, brand_id)
 
         def _build():
             from photo_library.search import clean_filters, option_lists, search_photos
 
             cleaned = clean_filters(_raw(filters), is_staff=is_staff)
-            data = search_photos(target, cleaned, is_staff=is_staff, first=first, offset=offset)
+            data = search_photos(
+                brand_id,
+                cleaned,
+                is_staff=is_staff,
+                first=first,
+                offset=offset,
+                distributor_ids=distributor_ids,
+            )
             return data, option_lists()
 
         from utils.db import run_offthread

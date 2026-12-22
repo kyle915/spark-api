@@ -7,7 +7,7 @@ import asyncio
 import datetime as dt
 import uuid as uuid_lib
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from django.db.models import Prefetch, Sum
 
@@ -355,6 +355,8 @@ def test_bulk_approve_clean_recaps_uses_batched_triage_max_batch_100():
         approved_legacy.append(str(self_svc.input.id))
 
     with patch.object(
+        RecapMutationService, "_caller_is_admin", new=AsyncMock(return_value=True)
+    ), patch.object(
         RecapMutationService,
         "_assert_caller_authorized_for_recap_tenant",
         side_effect=_ok_auth,

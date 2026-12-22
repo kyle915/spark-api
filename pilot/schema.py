@@ -10,6 +10,7 @@ import strawberry
 from asgiref.sync import sync_to_async
 
 from django.conf import settings
+from django.db.models import Prefetch
 from utils.db import run_offthread
 from events.models import Event, EventType, Product, Retailer
 from pilot.actions import (
@@ -46,6 +47,8 @@ from pilot.finance import (
     list_operational_field_notices,
     request_finance_clarification,
     resolve_finance_exception,
+    visible_cost_evidence,
+    visible_finance_exceptions,
 )
 from pilot.finance_explain import finance_dispute_pack
 from pilot.buyer_digest import set_buyer_weekly_digest
@@ -64,7 +67,6 @@ from pilot.ingest import (
 )
 from pilot.models import (
     CanonicalVisit,
-    FinanceException,
     ProviderAgreement,
     ProviderAssignment,
     ProviderImportJob,
@@ -1613,7 +1615,7 @@ class PilotQueries:
             need_cost_lines = want_cost_lines or want_cost_summary
 
             access = _access_for_info(info)
-            prefetches: list[str] = []
+            prefetches: list[str | Prefetch] = []
             if want_submissions:
                 prefetches.extend(["submissions", "submissions__provider"])
             if need_cost_lines and access.can_view_brand_consolidated:
@@ -1621,8 +1623,10 @@ class PilotQueries:
                     [
                         "cost_lines",
                         "cost_lines__provider",
-                        "cost_lines__evidence_links",
-                        "cost_lines__evidence_links__recap_file",
+                        Prefetch(
+                            "cost_lines__evidence_links",
+                            queryset=visible_cost_evidence(access),
+                        ),
                     ]
                 )
 
@@ -1930,7 +1934,9 @@ class PilotQueries:
             exception_items: list[FinanceExceptionItem] = []
             for e in excs:
                 # Rules-only on the list path — never OpenAI per row (Codex P1).
-                pack = finance_dispute_pack(e, allow_model=False)
+                pack = finance_dispute_pack(
+                    e, allow_model=False, brand_view=not access.is_ignite_admin
+                )
                 exception_items.append(
                     FinanceExceptionItem(
                         uuid=str(e.uuid),
@@ -2033,7 +2039,8 @@ class PilotQueries:
                 required_plan="pro",
             )
             exc = (
-                FinanceException.objects.select_related(
+                visible_finance_exceptions(access)
+                .select_related(
                     "canonical_visit",
                     "cost_line",
                     "recap_file",
@@ -2042,12 +2049,16 @@ class PilotQueries:
                     "cost_line__evidence_links",
                     "cost_line__evidence_links__receipt_reading",
                 )
-                .filter(tenant=access.tenant, uuid=(exception_uuid or "").strip())
+                .filter(uuid=(exception_uuid or "").strip())
                 .first()
             )
             if exc is None:
                 return None
-            pack = finance_dispute_pack(exc, allow_model=bool(polish))
+            pack = finance_dispute_pack(
+                exc,
+                allow_model=bool(polish),
+                brand_view=not access.is_ignite_admin,
+            )
             return FinanceDisputePack(
                 summary=pack["summary"],
                 source=pack["source"],

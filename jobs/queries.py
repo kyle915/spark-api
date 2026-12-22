@@ -1,5 +1,6 @@
 import strawberry
 from enum import Enum
+from typing import Any
 from graphql import GraphQLError
 from django.db.models import Prefetch
 from asgiref.sync import sync_to_async
@@ -21,6 +22,15 @@ from django.db.models.functions import ACos, Cos, Radians, Sin
 from jobs import types
 from jobs.inputs import JobFiltersInput, RateTypeFiltersInput
 from ambassadors import models as ambassador_models
+from ambassadors.queries import _own_or_staff
+from events.distributor_scope import (
+    caller_distributor_ids,
+    distributor_has_event,
+    distributor_rows_q,
+    own_event_rows,
+    recap_distributor_q,
+    user_distributor_ids,
+)
 from events.inputs import CoordinatesFilterInput, DistanceUnit
 
 
@@ -103,8 +113,47 @@ def _apply_available_job_filters(queryset: QuerySet, filters: JobFiltersInput) -
     return queryset
 
 
+async def _own_or_staff_rows(info: strawberry.Info, service, tenant_id, q):
+    """The service's list, held to staff or the ambassador each row is about."""
+    queryset = await _own_or_staff(info, service.get_ordered_queryset(q=q))
+    return queryset.filter(tenant_id=tenant_id) if tenant_id else queryset
+
+
+async def _own_or_staff_record(info: strawberry.Info, record: Model | None):
+    """``record`` for Ignite staff or the ambassador it is about, else None."""
+    if record is None:
+        return None
+    visible = await _own_or_staff(info, type(record).objects.filter(pk=record.pk))
+    return record if await visible.aexists() else None
+
+
 class JobsBaseQueriesService(BaseQueriesService):
     """Jobs-specific base service to adjust tenant error handling."""
+
+    # From a row to its event, for the services whose rows belong to one job:
+    # a distributor login reads only the jobs on its own events.
+    event_path = ""
+
+    async def own_rows(
+        self,
+        info: strawberry.Info,
+        tenant_id: Any = None,
+        q: str | None = None,
+        ordering: tuple[str, ...] | None = None,
+    ) -> QuerySet:
+        return await own_event_rows(
+            info,
+            self.get_ordered_queryset(tenant_id=tenant_id, q=q, ordering=ordering),
+            self.event_path,
+        )
+
+    async def get_single_record(self, info: strawberry.Info, **kwargs) -> Model | None:
+        record: Any = await super().get_single_record(info, **kwargs)
+        if record is None or not self.event_path:
+            return record
+        rows = type(record).objects.filter(pk=record.pk)
+        visible = await own_event_rows(info, rows, self.event_path)
+        return record if visible is rows or await visible.aexists() else None
 
     async def resolve_query_tenant_id(
         self,
@@ -622,6 +671,8 @@ class RateQueries:
 class JobQueriesService(JobsBaseQueriesService):
     """Service for job queries."""
 
+    event_path = "event__"
+
     def get_model(self) -> Model:
         """Get the model for the service."""
         return models.Job
@@ -713,10 +764,7 @@ class JobQueries:
         """Get all jobs."""
         service = JobQueriesService()
         tenant_id = await service.resolve_query_tenant_id(info, filters=filters)
-        queryset = service.get_ordered_queryset(
-            tenant_id=tenant_id,
-            q=q,
-        )
+        queryset = await service.own_rows(info, tenant_id, q)
 
         if filters:
             if filters.event_id:
@@ -760,17 +808,27 @@ class JobQueries:
         id: strawberry.ID | None = None,
         uuid: strawberry.ID | None = None,
     ) -> types.Job | None:
-        """Get a single job."""
+        """Get a single job. An ambassador may open jobs of brands they work for."""
+        from events.queries import user_on_tenant
+
         try:
             service = JobQueriesService()
             user = await service.get_user(info)
-            role_slug = service.get_role_slug(user)
-            return await service.get_single_record(
+            is_ambassador = service.get_role_slug(user) == "ambassador"
+            record: Any = await service.get_single_record(
                 info,
                 id=id,
                 uuid=str(uuid) if uuid else None,
-                enforce_tenant=role_slug != "ambassador",
+                enforce_tenant=not is_ambassador,
             )
+            if (
+                is_ambassador
+                and record is not None
+                and not await service.is_admin_request(info, user=user)
+                and not await sync_to_async(user_on_tenant)(user.pk, record.tenant_id)
+            ):
+                return None
+            return record
         except GraphQLError:
             return None
 
@@ -881,6 +939,8 @@ class JobRequirementTypeQueries:
 class JobRequirementQueriesService(JobsBaseQueriesService):
     """Service for job requirement queries."""
 
+    event_path = "job__event__"
+
     def get_model(self) -> Model:
         """Get the model for the service."""
         return models.JobRequirement
@@ -908,6 +968,7 @@ class JobRequirementQueries:
             after=after,
             last=last,
             before=before,
+            queryset=await service.own_rows(info, tenant_id, q),
         )
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
@@ -1150,9 +1211,7 @@ class AmbassadorJobQueries:
         )
         user = await service.get_user(info)
         role_slug = service.get_role_slug(user)
-        queryset = service.get_ordered_queryset(
-            tenant_id=tenant_id, q=q, ordering=("start_date",)
-        )
+        queryset = await service.own_rows(info, tenant_id, q, ("start_date",))
         queryset = queryset.filter(
             ongoing=True, closed=False, public=True
         ).prefetch_related("job_requirements")
@@ -1211,7 +1270,9 @@ class AmbassadorJobQueries:
         user = await service.get_user(info)
         role_slug, is_staff, is_super, email = await resolve_request_user_access(user)
         is_admin = _is_admin_access(role_slug, is_staff, is_super, email)
-        if not is_admin and role_slug != "client":
+        if not is_admin:
+            # An application carries the BA and their pay rate, and may not be
+            # approved: an ambassador sees their own, a brand user none.
             tenant_id = await service.resolve_query_tenant_id(
                 info, filters=filters, allow_ambassador_cross_tenant=True
             )
@@ -1311,7 +1372,7 @@ class AmbassadorJobQueries:
             )
             if record is None:
                 return None
-            if not is_admin and role_slug != "client":
+            if not is_admin:
                 record_user_id = await sync_to_async(
                     lambda: getattr(getattr(record, "ambassador", None), "user_id", None)
                 )()
@@ -1389,12 +1450,13 @@ class ClientSparkAmbassadorJobQueries:
         before: str | None = None,
         q: str | None = None,
     ) -> CountableConnection[types.AmbassadorJob]:
-        """Get all ambassadors for a specific job."""
+        """Get all ambassadors for a specific job (Ignite staff; an ambassador
+        gets their own application, a brand user none)."""
         service = AmbassadorJobQueriesService()
         tenant_id = await service.resolve_query_tenant_id(info)
 
         # Get base queryset filtered by tenant
-        queryset = service.get_queryset()
+        queryset = await _own_or_staff(info, service.get_queryset())
         if tenant_id:
             queryset = queryset.filter(tenant_id=tenant_id)
 
@@ -1445,6 +1507,7 @@ class CompanyToAmbassadorReviewQueries:
         return await service.get_connection(
             tenant_id=tenant_id,
             q=q,
+            queryset=await _own_or_staff_rows(info, service, tenant_id, q),
             first=first,
             after=after,
             last=last,
@@ -1461,8 +1524,11 @@ class CompanyToAmbassadorReviewQueries:
         """Get a single company to ambassador review."""
         try:
             service = CompanyToAmbassadorReviewQueriesService()
-            return await service.get_single_record(
-                info, id=id, uuid=str(uuid) if uuid else None
+            return await _own_or_staff_record(
+                info,
+                await service.get_single_record(
+                    info, id=id, uuid=str(uuid) if uuid else None
+                ),
             )
         except GraphQLError:
             return None
@@ -1495,6 +1561,7 @@ class AmbassadorToAmbassadorReviewQueries:
         return await service.get_connection(
             tenant_id=tenant_id,
             q=q,
+            queryset=await _own_or_staff_rows(info, service, tenant_id, q),
             first=first,
             after=after,
             last=last,
@@ -1511,8 +1578,11 @@ class AmbassadorToAmbassadorReviewQueries:
         """Get a single ambassador to ambassador review."""
         try:
             service = AmbassadorToAmbassadorReviewQueriesService()
-            return await service.get_single_record(
-                info, id=id, uuid=str(uuid) if uuid else None
+            return await _own_or_staff_record(
+                info,
+                await service.get_single_record(
+                    info, id=id, uuid=str(uuid) if uuid else None
+                ),
             )
         except GraphQLError:
             return None
@@ -1572,6 +1642,8 @@ class QuestionTypeQueries:
 class JobRequirementQuestionQueriesService(JobsBaseQueriesService):
     """Service for job requirement question queries."""
 
+    event_path = "job_requirement__job__event__"
+
     def get_model(self) -> Model:
         """Get the model for the service."""
         return models.JobRequirementQuestion
@@ -1599,6 +1671,7 @@ class JobRequirementQuestionQueries:
             after=after,
             last=last,
             before=before,
+            queryset=await service.own_rows(info, tenant_id, q),
         )
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
@@ -1621,6 +1694,8 @@ class JobRequirementQuestionQueries:
 # QuestionOption Queries
 class QuestionOptionQueriesService(JobsBaseQueriesService):
     """Service for question option queries."""
+
+    event_path = "job_requirement_question__job_requirement__job__event__"
 
     def get_model(self) -> Model:
         """Get the model for the service."""
@@ -1649,6 +1724,7 @@ class QuestionOptionQueries:
             after=after,
             last=last,
             before=before,
+            queryset=await service.own_rows(info, tenant_id, q),
         )
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
@@ -1695,6 +1771,7 @@ class JobRequirementAnswerQueries:
         return await service.get_connection(
             tenant_id=tenant_id,
             q=q,
+            queryset=await _own_or_staff_rows(info, service, tenant_id, q),
             first=first,
             after=after,
             last=last,
@@ -1711,8 +1788,11 @@ class JobRequirementAnswerQueries:
         """Get a single job requirement answer."""
         try:
             service = JobRequirementAnswerQueriesService()
-            return await service.get_single_record(
-                info, id=id, uuid=str(uuid) if uuid else None
+            return await _own_or_staff_record(
+                info,
+                await service.get_single_record(
+                    info, id=id, uuid=str(uuid) if uuid else None
+                ),
             )
         except GraphQLError:
             return None
@@ -1782,7 +1862,8 @@ class FavoriteAmbassadorQueries:
         Tenant-scoped: clients see only their OWN tenant's roster (the
         ``tenantId`` argument is overridden to their tenant); admins see
         the requested tenant's roster. Never raises past the auth gate —
-        returns ``[]`` for an out-of-scope/garbage request or on error.
+        returns ``[]`` for an out-of-scope/garbage request or on error. The
+        roster is the brand's, so a distributor login gets ``[]``.
         """
         try:
             resolved = await _FavoriteAmbassadorScope().resolve_target_tenant_id(
@@ -1790,7 +1871,7 @@ class FavoriteAmbassadorQueries:
             )
         except Exception:
             return []
-        if not resolved:
+        if not resolved or await caller_distributor_ids(info, resolved):
             return []
 
         def _list():
@@ -1817,7 +1898,10 @@ class JobApplicationQueries:
         """The contractor agreement a BA accepts when applying — the
         tenant's active override if set, else the global Ignite default.
         Null when none is configured (apply isn't gated). The BA passes
-        the job's tenant id so brand-specific terms surface."""
+        the job's tenant id so brand-specific terms surface; anybody the
+        brand has nothing to do with gets the default."""
+        from ambassadors.queries import _ba_data_access
+        from events.queries import user_on_tenant
         from jobs.models import ContractorAgreement
 
         tid = None
@@ -1827,8 +1911,23 @@ class JobApplicationQueries:
             except Exception:  # noqa: BLE001
                 tid = None
 
+        is_admin, is_ambassador, user = await _ba_data_access(info)
+
+        def _reads_brand_terms(tid: int) -> bool:
+            """People who deal with the brand, and any ambassador while it has
+            a posted job: they read the terms before they apply."""
+            return user_on_tenant(user.pk, tid) or (
+                is_ambassador
+                and models.Job.objects.filter(
+                    tenant_id=tid, lifecycle_status=models.Job.STATUS_POSTED
+                ).exists()
+            )
+
         def _load():
-            ag = ContractorAgreement.active_for_tenant(tid)
+            brand = tid
+            if brand is not None and not is_admin and not _reads_brand_terms(brand):
+                brand = None
+            ag = ContractorAgreement.active_for_tenant(brand)
             if not ag:
                 return None
             return types.ContractorAgreementType(
@@ -1993,14 +2092,17 @@ class JobApplicationQueries:
 
         Access: Ignite staff (``_is_admin_access``) see every job's
         applicants with contact details. Anyone else (brand/client users —
-        the Job detail page is not admin-only) sees only applications on
-        their OWN tenants' jobs, with the applicant's email and phone
-        stripped (empty strings). A caller with no tenant membership (e.g.
-        a BA) gets ``[]``."""
+        the Job detail page is not admin-only) sees only who was accepted, on
+        their OWN tenants' jobs (a distributor login: their own events), with
+        a short name and no contact details, photo, note or rate; the type
+        hides those. A BA sees only their own application, and a caller with
+        no tenant membership gets ``[]``."""
         from jobs.job_scope import JobScope
+        from utils.graphql.ba_privacy import resolve_ba_viewer
 
         allowed_tenant_ids = await JobScope().accessible_tenant_ids(info)
-        is_staff_caller = allowed_tenant_ids is None
+        viewer = await resolve_ba_viewer(info)
+        user = info.context.request.user
 
         def _list():
             from utils.graphql.mixins import resolve_id_to_int
@@ -2014,16 +2116,17 @@ class JobApplicationQueries:
                 .filter(job_id=job_pk)
                 .order_by("-applied_at")
             )
-            if not is_staff_caller:
-                if not allowed_tenant_ids:
-                    return []
+            if allowed_tenant_ids is not None:
                 qs = qs.filter(tenant_id__in=allowed_tenant_ids)
-            rows = list(qs)
-            if not is_staff_caller:
-                for row in rows:
-                    # Read by JobApplication.ambassador_email/_phone.
-                    row._redact_applicant_contact = True
-            return rows
+                if viewer.is_ambassador:
+                    return list(qs.filter(ambassador_id__in=viewer.ambassador_ids))
+                qs = qs.filter(status=models.JobApplication.STATUS_ACCEPTED)
+                own = distributor_rows_q(
+                    user, lambda ids: recap_distributor_q(ids, "job__event__")
+                )
+                if own is not None:
+                    qs = qs.filter(own)
+            return list(qs)
         return await sync_to_async(_list)()
 
 
@@ -2200,9 +2303,11 @@ class JobBriefingQueries:
         Tenant-scoped: returns ``null`` when the job doesn't exist or its
         tenant is outside the caller's scope (a client can't read another
         brand's briefing by holding/guessing its job id). Admins -> any
-        tenant. Never raises.
+        tenant; a distributor login -> only its own events. Never raises.
         """
         from jobs.job_scope import JobScope
+
+        user = info.context.request.user
 
         try:
             allowed = await JobScope().accessible_tenant_ids(info)
@@ -2216,7 +2321,7 @@ class JobBriefingQueries:
             except Exception:
                 return None
             try:
-                job = (
+                job: Any = (
                     models.Job.objects
                     .prefetch_related("briefing_attachments")
                     .select_related("briefing_template")
@@ -2224,7 +2329,13 @@ class JobBriefingQueries:
                 )
             except models.Job.DoesNotExist:
                 return None
-            if allowed is not None and job.tenant_id not in allowed:
+            if allowed is not None and (
+                job.tenant_id not in allowed
+                or not distributor_has_event(
+                    user_distributor_ids(user, job.tenant_id, is_admin=False),
+                    job.event_id,
+                )
+            ):
                 return None
             from store_logistics.service import enrich_job_briefing
 

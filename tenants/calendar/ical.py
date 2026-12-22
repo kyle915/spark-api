@@ -24,7 +24,7 @@ import logging
 from urllib.parse import quote
 
 from django.conf import settings
-from django.core.signing import BadSignature, Signer
+from django.core.signing import BadSignature, Signer, TimestampSigner
 from django.db.models import Q
 from django.db.models.functions import Coalesce
 from django.http import HttpRequest, HttpResponse
@@ -50,6 +50,9 @@ VALID_SCOPES = frozenset({SCOPE_TENANT, SCOPE_BA})
 
 ICAL_TOKEN_VERSION_KEY = "ical_token_version"
 FEED_PAST_DAYS = 30
+# A single-event link is made when a page loads or the button is pressed, then
+# used at once. It names a brand, a store and a time, so it must not open for ever.
+EVENT_LINK_MAX_AGE = timedelta(days=7)
 FEED_FUTURE_DAYS = 180
 MAX_FEED_EVENTS = 500
 DEFAULT_EVENT_DURATION_HOURS = 3
@@ -60,8 +63,8 @@ def _feed_signer() -> Signer:
     return Signer(salt=FEED_TOKEN_SALT)
 
 
-def _event_signer() -> Signer:
-    return Signer(salt=EVENT_TOKEN_SALT)
+def _event_signer() -> TimestampSigner:
+    return TimestampSigner(salt=EVENT_TOKEN_SALT)
 
 
 def get_user_ical_token_version(user_id: int) -> int:
@@ -155,7 +158,7 @@ def verify_calendar_feed_token(token: str) -> dict[str, int | str | None] | None
 
 
 def make_event_ics_token(event_id: int) -> str:
-    """Mint a stateless HMAC-signed token for a single-event ``.ics`` download."""
+    """Mint a dated, signed token for a single-event ``.ics`` download."""
     eid = int(event_id)
     if eid <= 0:
         raise ValueError("event_id must be a positive integer.")
@@ -163,11 +166,11 @@ def make_event_ics_token(event_id: int) -> str:
 
 
 def verify_event_ics_token(token: str) -> int | None:
-    """Verify a single-event ``.ics`` token and return the event PK or None."""
+    """Return the event PK, or None when the token is bad, undated or too old."""
     if not token or not isinstance(token, str):
         return None
     try:
-        eid = int(_event_signer().unsign(token.strip()))
+        eid = int(_event_signer().unsign(token.strip(), max_age=EVENT_LINK_MAX_AGE))
     except (BadSignature, ValueError, TypeError):
         return None
     return eid if eid > 0 else None

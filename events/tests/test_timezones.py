@@ -29,6 +29,9 @@ class TestTimeZoneQueries(EventsGraphQLTestCase):
         self.user_role = self.create_role("Client", 3)
         self.user = self.create_user("client", "client@spark.local", self.user_role)
         self.tenanted_user = self.create_tenanted_user(self.user, self.tenant)
+        self.staff = self.create_user(
+            "staff", "staff@spark.local", self.user_role, is_staff=True
+        )
 
     @pytest.mark.asyncio
     async def test_timezones_query(self):
@@ -121,7 +124,7 @@ class TestTimeZoneQueries(EventsGraphQLTestCase):
             }
         }
         
-        result = await self._execute_mutation(mutation, variables, user=self.user)
+        result = await self._execute_mutation(mutation, variables, user=self.staff)
         assert result.errors is None
         assert result.data["createTimezone"]["success"] is True
         assert result.data["createTimezone"]["timezone"]["name"] == "Asia/Tokyo"
@@ -155,7 +158,7 @@ class TestTimeZoneQueries(EventsGraphQLTestCase):
             }
         }
         
-        result = await self._execute_mutation(mutation, variables, user=self.user)
+        result = await self._execute_mutation(mutation, variables, user=self.staff)
         assert result.errors is None
         assert result.data["updateTimezone"]["success"] is True
         assert result.data["updateTimezone"]["timezone"]["name"] == "Americas/Mexico_City_Updated"

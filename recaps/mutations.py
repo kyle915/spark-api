@@ -5,6 +5,7 @@ from asgiref.sync import sync_to_async
 from decimal import Decimal
 import logging
 import re
+from typing import Any
 
 from django.contrib.auth import get_user_model
 from django.db.models import Prefetch, Q
@@ -29,6 +30,7 @@ from recaps.envelopes import (
 from recaps.queries import RecapQueriesService
 from ambassadors.models import FileType, Ambassador, Attendance
 from events.models import Event, Retailer, Location, State, TimeZone, EventType
+from events.distributor_scope import refuse_distributor_write
 from events.plan_results import auto_attach_quietly
 from jobs.models import Job, AmbassadorJob
 from tenants.models import Role, TenantedUser, Tenant
@@ -110,6 +112,40 @@ from recaps.mutation_helpers import (  # noqa: F401, E402
     _stamp_recap_approval,
     _stamp_recap_archive,
 )
+
+
+def _opens_recap(user, tenant_id: int, recap, *, own_only: bool) -> bool:
+    """Whether a login outside Ignite can open this recap, or filed it itself.
+    ``own_only`` is an ambassador's login."""
+    from recaps.report_types import _recaps_open_to
+
+    own = Q(created_by_id=user.pk) | Q(ambassador__user_id=user.pk)
+    if type(recap).objects.filter(own, pk=recap.pk).exists():
+        return True
+    if own_only:
+        return False
+    rows = _recaps_open_to(
+        user,
+        tenant_id,
+        is_custom=isinstance(recap, models.CustomRecap),
+        own_only=False,
+    )
+    return rows.filter(pk=recap.pk).exists()
+
+
+def _is_on_event(user_id: int, event) -> bool:
+    """An active member of the event's brand, or an ambassador booked on that
+    event (walk-ups included; applying for it is not enough)."""
+    from events.queries import booked_event_ids
+
+    return (
+        TenantedUser.objects.filter(
+            user_id=user_id, tenant_id=event.tenant_id, is_active=True
+        ).exists()
+        or Event.objects.filter(
+            id=event.id, id__in=booked_event_ids(user_id)
+        ).exists()
+    )
 
 
 class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
@@ -583,6 +619,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
 
         # Validate event exists (mobile sends the event uuid; web relay id)
         event = await sync_to_async(_get_event_by_flexible_id)(self.input.event_id)
+        await self._assert_may_file_for(event)
 
         job = None
         if self.input.job_id:
@@ -662,6 +699,10 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 raise GraphQLError("State not found.")
         else:
             state = event_state
+
+        await self._assert_links_are_the_events_own(
+            event, job=job, retailer=retailer, ambassador=ambassador
+        )
 
         if not self.input.files or len(self.input.files) == 0:
             raise GraphQLError("At least one file is required.")
@@ -894,10 +935,15 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         await self._assert_caller_authorized_for_recap_tenant(
             recap.event.tenant_id if recap.event_id else None,
             action="update",
+            recap=recap,
         )
         staff_edit = await self._caller_is_admin()
-        if not staff_edit and await self._caller_editing_ambassador() is None:
-            raise GraphQLError("Only Ignite staff can edit recap values.")
+        if not staff_edit:
+            editing_ambassador = await self._caller_editing_ambassador()
+            if editing_ambassador is None:
+                raise GraphQLError("Only Ignite staff can edit recap values.")
+            if recap.ambassador_id != editing_ambassador.id:
+                raise GraphQLError("Recap not found.")
         if staff_edit:
             engagements = self.input.consumer_engagements
             for label, value in (
@@ -917,6 +963,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
 
         # Validate event exists
         event = await sync_to_async(_get_event_by_flexible_id)(self.input.event_id)
+        await self._assert_may_file_for(event)
 
         job = None
         if self.input.job_id:
@@ -969,6 +1016,10 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 state = await sync_to_async(State.objects.get)(id=state_id)
             except (State.DoesNotExist, TypeError, ValueError, GraphQLError):
                 raise GraphQLError("State not found.")
+
+        await self._assert_links_are_the_events_own(
+            event, job=job, retailer=retailer, ambassador=ambassador
+        )
 
         if not self.input.files or len(self.input.files) == 0:
             raise GraphQLError("At least one file is required.")
@@ -1394,6 +1445,9 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                     "retailer__location__state",
                 ),
             )
+        await self._assert_may_file_for(
+            event, record_label="Job" if is_mobile_input else "Event"
+        )
 
         try:
             template_id = resolve_id_to_int(self.input.custom_recap_template_id)
@@ -1487,6 +1541,10 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 state = await sync_to_async(State.objects.get)(id=state_id)
             except (State.DoesNotExist, TypeError, ValueError, GraphQLError):
                 raise GraphQLError("State not found.")
+
+        await self._assert_links_are_the_events_own(
+            event, job=job, retailer=retailer, ambassador=ambassador
+        )
 
         # Attribute BA-filed recaps to the BA. The mobile app files custom
         # recaps via the WEB createCustomRecap (it carries event_id, which
@@ -1814,6 +1872,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             custom_recap.tenant_id,
             action="update",
             record_label="Custom recap",
+            recap=custom_recap,
         )
 
         # BA edit guard rails — caller-based, so they hold on BOTH the
@@ -1849,6 +1908,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             event = await sync_to_async(_get_event_by_flexible_id)(
                 self.input.event_id
             )
+            await self._assert_may_file_for(event)
 
         if is_mobile_input:
             custom_recap_template = custom_recap.custom_recap_template
@@ -1949,6 +2009,10 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 state = await sync_to_async(State.objects.get)(id=state_id)
             except (State.DoesNotExist, TypeError, ValueError, GraphQLError):
                 raise GraphQLError("State not found.")
+
+        await self._assert_links_are_the_events_own(
+            event, job=job, retailer=retailer, ambassador=ambassador
+        )
 
         # Approval is NEVER set on create/update submit — use
         # approveCustomRecap. Ignore any `approved` input on this path.
@@ -3112,8 +3176,12 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         action: str = "modify",
         block_ambassadors: bool = False,
         record_label: str = "Recap",
+        recap: Any = None,
     ) -> None:
         """Authorize the current user to act on a recap owned by `tenant_id`.
+
+        With `recap`, a login outside Ignite acts only on a recap it can open
+        or filed itself, by the same rule as the recap pages.
 
         This is the cross-tenant write gate for the recap mutation cluster.
         The READ resolvers (recaps/customRecaps queries) are already tenant
@@ -3183,6 +3251,53 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             await sync_to_async(user.get_tenant)(tenant_id=tenant_id)
         except Exception:
             raise GraphQLError(f"{record_label} not found.")
+
+        if recap is not None:
+            own_only = (
+                role_slug == Role.AMBASSADOR_SLUG
+                or getattr(user, "role_id", None) == ROLE_ID.Ambassadors
+            )
+            if not await sync_to_async(_opens_recap)(
+                user, tenant_id, recap, own_only=own_only
+            ):
+                raise GraphQLError(f"{record_label} not found.")
+            # By the brand of the recap, whatever brand the call names.
+            await refuse_distributor_write(user, tenant_id, action)
+
+    async def _assert_may_file_for(self, event, *, record_label: str = "Event"):
+        """A recap is filed by Ignite staff, by an active member of the event's
+        brand, or by an ambassador booked on that event (walk-ups included)."""
+        if await self._caller_is_admin():
+            return
+        user_id = getattr(self.user, "pk", None)
+        if user_id is None or not await sync_to_async(_is_on_event)(user_id, event):
+            raise GraphQLError(f"{record_label} not found.")
+
+    async def _assert_links_are_the_events_own(
+        self, event, *, job=None, retailer=None, ambassador=None
+    ) -> None:
+        """Outside Ignite, a recap names only its own brand's job, store and
+        people: the reply reads every linked record back."""
+        if await self._caller_is_admin():
+            return
+        from events.queries import user_on_tenant
+
+        if job is not None and job.tenant_id != event.tenant_id:
+            raise GraphQLError("Job not found.")
+        if (
+            retailer is not None
+            and retailer.tenant_id != event.tenant_id
+            and retailer.id != event.retailer_id
+        ):
+            raise GraphQLError("Retailer not found.")
+        if (
+            ambassador is not None
+            and ambassador.user_id != self.user.pk
+            and not await sync_to_async(user_on_tenant)(
+                ambassador.user_id, event.tenant_id
+            )
+        ):
+            raise GraphQLError("Ambassador not found.")
 
     async def _caller_is_admin(self) -> bool:
         """True for Ignite staff (spark-admin / is_staff / @igniteproductions.co)."""
@@ -3259,7 +3374,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         return await sync_to_async(Ambassador.objects.filter(user=user).first)()
 
     async def _assert_can_delete_recap(
-        self, tenant_id: int, *, record_label: str = "Recap"
+        self, tenant_id: int, recap: Any, *, record_label: str = "Recap"
     ) -> None:
         """Authorize the current user to delete a recap in `tenant_id`.
 
@@ -3277,6 +3392,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             action="delete",
             block_ambassadors=True,
             record_label=record_label,
+            recap=recap,
         )
 
     async def delete_recap(self) -> models.Recap:
@@ -3308,7 +3424,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
 
         # `event` is select_related above so reading event.tenant_id here
         # doesn't trigger a synchronous DB fetch in the async context.
-        await self._assert_can_delete_recap(recap.event.tenant_id)
+        await self._assert_can_delete_recap(recap.event.tenant_id, recap)
 
         @sync_to_async
         def delete_recap_with_files():
@@ -3357,7 +3473,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         # CustomRecap carries its own tenant_id column (denormalized at
         # create time), so scope off that directly.
         await self._assert_can_delete_recap(
-            recap.tenant_id, record_label="Custom recap"
+            recap.tenant_id, recap, record_label="Custom recap"
         )
 
         @sync_to_async
@@ -3407,6 +3523,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         await self._assert_caller_authorized_for_recap_tenant(
             recap.event.tenant_id if recap.event_id else None,
             action="attach files to",
+            recap=recap,
         )
 
         blob_name = extract_blob_name_from_url(self.input.file)
@@ -3511,6 +3628,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             custom_recap.tenant_id,
             action="attach files to",
             record_label="Custom recap",
+            recap=custom_recap,
         )
 
         blob_name = extract_blob_name_from_url(self.input.file)
@@ -3605,6 +3723,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             if recap_file.recap and recap_file.recap.event_id
             else None,
             action="remove files from",
+            recap=recap_file.recap,
         )
 
         @sync_to_async
@@ -3662,7 +3781,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             raise GraphQLError("This file isn't attached to a custom recap.")
 
         # CustomRecap carries its own denormalized tenant_id — scope off it.
-        await self._assert_can_delete_recap(custom_recap.tenant_id)
+        await self._assert_can_delete_recap(custom_recap.tenant_id, custom_recap)
 
         @sync_to_async
         def remove():
@@ -3709,6 +3828,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             action="recategorize files on",
             block_ambassadors=True,
             record_label="Custom recap",
+            recap=custom_recap,
         )
         if not await self._caller_is_admin():
             raise GraphQLError("Only Ignite staff can recategorize recap files.")
@@ -3825,6 +3945,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             custom_recap.tenant_id,
             action="recategorize files on",
             record_label="Custom recap",
+            recap=custom_recap,
         )
 
         @sync_to_async
@@ -3851,6 +3972,11 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 id=recap_file_id
             )
         except (models.RecapFile.DoesNotExist, TypeError, ValueError, GraphQLError):
+            raise GraphQLError("Recap file not found.")
+
+        if recap_file.created_by_id != self.user.pk and not (
+            await self._caller_is_admin()
+        ):
             raise GraphQLError("Recap file not found.")
 
         @sync_to_async
@@ -4329,6 +4455,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             recap.event.tenant_id if recap.event_id else None,
             action="archive",
             block_ambassadors=True,
+            recap=recap,
         )
 
         @sync_to_async
@@ -4370,6 +4497,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             recap.event.tenant_id if recap.event_id else None,
             action="unarchive",
             block_ambassadors=True,
+            recap=recap,
         )
 
         @sync_to_async
@@ -4407,9 +4535,18 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             action="archive",
             block_ambassadors=True,
             record_label="Custom recap",
+            recap=custom_recap,
         )
 
         siblings = await sync_to_async(co_activation.activation_recaps)(custom_recap)
+        for sibling in siblings:
+            await self._assert_caller_authorized_for_recap_tenant(
+                sibling.tenant_id,
+                action="archive",
+                block_ambassadors=True,
+                record_label="Custom recap",
+                recap=sibling,
+            )
 
         @sync_to_async
         def archive_custom_recap_transaction():
@@ -4452,9 +4589,18 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             action="unarchive",
             block_ambassadors=True,
             record_label="Custom recap",
+            recap=custom_recap,
         )
 
         siblings = await sync_to_async(co_activation.activation_recaps)(custom_recap)
+        for sibling in siblings:
+            await self._assert_caller_authorized_for_recap_tenant(
+                sibling.tenant_id,
+                action="unarchive",
+                block_ambassadors=True,
+                record_label="Custom recap",
+                recap=sibling,
+            )
 
         @sync_to_async
         def unarchive_custom_recap_transaction():
@@ -4492,6 +4638,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             action="update",
             block_ambassadors=True,
             record_label="Custom recap",
+            recap=custom_recap,
         )
 
         from events.models import Retailer
@@ -4562,6 +4709,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             action="update",
             block_ambassadors=True,
             record_label="Custom recap",
+            recap=custom_recap,
         )
 
         if not custom_recap.is_third_party:
@@ -4589,6 +4737,8 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         failed come back so the caller can say exactly how many moved."""
         if not isinstance(self.input, inputs.BulkApproveRecapsInput):
             raise GraphQLError("Invalid input type.")
+        if not await self._caller_is_admin():
+            raise GraphQLError("You are not authorized to approve recaps.")
         approved = bool(self.input.approved)
         only_clean = bool(getattr(self.input, "only_clean", False))
         count = 0
@@ -4633,6 +4783,8 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         (zero open RecapFlags, zero review checks, zero quality/photo/shelf flags)."""
         if not isinstance(self.input, inputs.BulkApproveCleanRecapsInput):
             raise GraphQLError("Invalid input type.")
+        if not await self._caller_is_admin():
+            raise GraphQLError("You are not authorized to approve recaps.")
 
         tenant_id = resolve_id_to_int(self.input.tenant_id)
         await self._assert_caller_authorized_for_recap_tenant(
@@ -4746,6 +4898,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 recap.event.tenant_id if recap.event_id else None,
                 action="share",
                 block_ambassadors=True,
+                recap=recap,
             )
         for rid in custom_ids:
             try:
@@ -4758,6 +4911,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 action="share",
                 block_ambassadors=True,
                 record_label="Custom recap",
+                recap=recap,
             )
 
         @sync_to_async
@@ -4852,6 +5006,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             action="share",
             block_ambassadors=True,
             record_label=record_label,
+            recap=recap,
         )
 
         # Client-only callers never share unapproved recaps — same posture
@@ -4980,6 +5135,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 recap.event.tenant_id if recap.event_id else None,
                 action="share",
                 block_ambassadors=True,
+                recap=recap,
             )
             if not recap.approved and not caller_is_admin:
                 raise GraphQLError("Recap not found.")
@@ -5004,6 +5160,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 action="share",
                 block_ambassadors=True,
                 record_label="Custom recap",
+                recap=custom_recap,
             )
             if not custom_recap.approved and not caller_is_admin:
                 raise GraphQLError("Custom recap not found.")
@@ -5078,6 +5235,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 recap.event.tenant_id if recap.event_id else None,
                 action="sign off",
                 block_ambassadors=True,
+                recap=recap,
             )
             try:
                 recap = await sync_to_async(apply_signoff)(
@@ -5107,6 +5265,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 action="sign off",
                 block_ambassadors=True,
                 record_label="Custom recap",
+                recap=recap,
             )
             try:
                 recap = await sync_to_async(apply_signoff)(
@@ -5197,6 +5356,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             action="decline",
             block_ambassadors=True,
             record_label="Custom recap",
+            recap=custom_recap,
         )
 
         siblings = await sync_to_async(co_activation.activation_recaps)(custom_recap)
@@ -5207,6 +5367,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                     action="decline",
                     block_ambassadors=True,
                     record_label="Custom recap",
+                    recap=sibling,
                 )
 
         @sync_to_async
@@ -5410,6 +5571,9 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         # async-safe. Deny => GraphQLError => the field returns success=False.
         await self._assert_caller_authorized_for_recap_tenant(
             recap.event.tenant_id, action="export"
+        )
+        await self._assert_recap_pdf_access(
+            recap, tenant_id=recap.event.tenant_id, record_label="Recap"
         )
 
         # Reuse only when the stored Spark PDF already reflects the
@@ -5747,6 +5911,15 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 if self._recap_within_tenants(obj, member_tenant_ids)
                 and self._client_visible_recap(obj)
             ]
+            own_events = await self._own_distributor_event_ids(
+                [getattr(obj, "event_id", None) for _k, obj in ordered]
+            )
+            if own_events is not None:
+                ordered = [
+                    (k, obj)
+                    for (k, obj) in ordered
+                    if getattr(obj, "event_id", None) in own_events
+                ]
         elif scope != EXPORT_SCOPE_ADMIN:
             ordered = []
 
@@ -6148,6 +6321,11 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         await self._assert_caller_authorized_for_recap_tenant(
             custom_recap.tenant_id,
             action="export",
+            record_label="Custom recap",
+        )
+        await self._assert_recap_pdf_access(
+            custom_recap,
+            tenant_id=custom_recap.tenant_id,
             record_label="Custom recap",
         )
 
@@ -8066,17 +8244,15 @@ class RecapMutations:
             # event WITHIN that tenant by guessing its id. Scope off the
             # recap's current event tenant. BAs aren't blocked (this can be a
             # same-tenant fix-up); only foreign-tenant access is denied.
-            recap_tenant_id = await sync_to_async(
-                lambda: models.Recap.objects.select_related("event")
-                .filter(pk=recap_pk)
-                .values_list("event__tenant_id", flat=True)
-                .first()
+            current = await sync_to_async(
+                models.Recap.objects.select_related("event").filter(pk=recap_pk).first
             )()
-            if recap_tenant_id is None:
+            if current is None or current.event is None:
                 raise GraphQLError("Recap not found.")
             await service._assert_caller_authorized_for_recap_tenant(
-                recap_tenant_id,
+                current.event.tenant_id,
                 action="reassign",
+                recap=current,
             )
 
             @sync_to_async
@@ -8785,9 +8961,8 @@ class RecapMutations:
             RECEIPT_UNREADABLE,
             read_checkin_receipt,
         )
-        from ambassadors.models import Ambassador, AmbassadorEvent
+        from ambassadors.models import Ambassador
         from events.models import Event
-        from tenants.models import TenantedUser
         from utils.abuse.limiter import ahit
 
         user = info.context.request.user
@@ -8855,13 +9030,7 @@ class RecapMutations:
                     )
                     if is_admin:
                         return ev, amb
-                    if ev.tenant_id and user_id and TenantedUser.objects.filter(
-                        user_id=user_id, tenant_id=ev.tenant_id
-                    ).exists():
-                        return ev, amb
-                    if amb is not None and AmbassadorEvent.objects.filter(
-                        event_id=ev.id, ambassador_id=amb.id
-                    ).exists():
+                    if user_id and _is_on_event(user_id, ev):
                         return ev, amb
                     # Unauthorized event_id: silently drop event context so we
                     # never leak cross-tenant store metadata.

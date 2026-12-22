@@ -41,6 +41,8 @@ from recaps.pdf import (
     _event_state,
     _format_field_value,
 )
+from recaps.shared_answers import shared_answer
+from utils.graphql.ba_privacy import short_ba_name, short_ba_user_name
 from utils.sheets_mirror import _col_letter, _service, extract_sheet_id
 
 logger = logging.getLogger(__name__)
@@ -160,6 +162,20 @@ def _ba_name(recap) -> str:
         if name:
             return str(name)
     return (getattr(recap, "external_ba_name", None) or "").strip()
+
+
+def _shown_ba_name(recap) -> str:
+    """The ambassador as "First L.": brands read these sheets."""
+    user = getattr(getattr(recap, "ambassador", None), "user", None)
+    return short_ba_user_name(user) or short_ba_name(
+        getattr(recap, "external_ba_name", None)
+    )
+
+
+def _shown_answer(field_name: str, value):
+    """A form answer as brands may read it; a blank cell when it is left out."""
+    shown = shared_answer(field_name, value)
+    return "" if shown is None else shown
 
 
 def _event_name(recap) -> str:
@@ -292,14 +308,14 @@ def rows_for_header(tenant, header: list[str]) -> list[list]:
     infer_retailer = _retailer_inferrer(tenant)
     rows: list[list] = []
     for recap in recaps:
-        meta = _recap_meta(recap, infer_retailer)
+        meta = _recap_meta(recap, infer_retailer) | {"ba": _shown_ba_name(recap)}
         by_name = _values_by_field_name(recap)
         row = []
         for nh in norm_header:
             if nh in _META_ALIASES:
                 row.append(meta.get(_META_ALIASES[nh], ""))
             else:
-                row.append(by_name.get(nh, ""))
+                row.append(_shown_answer(nh, by_name.get(nh, "")))
         rows.append(row)
     return rows
 
@@ -334,13 +350,15 @@ def build_export_grid(tenant) -> tuple[list[str], list[list]]:
             cf = getattr(cfv, "custom_field", None)
             if cf is None:
                 continue
-            values_by_field[cf.id] = _format_field_value(cfv.value)
+            values_by_field[cf.id] = _shown_answer(
+                cf.name, _format_field_value(cfv.value)
+            )
         meta = [
             str(recap.uuid),
             "Approved" if getattr(recap, "approved", False) else "Submitted",
             _fmt_dt(getattr(recap, "submitted_at", None)),
             _fmt_date(_event_date(recap)),
-            _ba_name(recap),
+            _shown_ba_name(recap),
             _retailer_for_row(recap, infer_retailer),
             _name_of(_event_state(recap)),
             _event_name(recap),

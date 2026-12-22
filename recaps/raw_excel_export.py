@@ -56,12 +56,12 @@ from recaps.heic_conversion import display_blob_name, is_heic_blob
 from recaps.models import CustomRecap, Recap
 from recaps.pdf import (
     _sku_names_only,
-    is_ba_name_field,
     is_internal_ops_field,
 )
 from recaps.products_sampled import is_products_sampled_field
 from recaps.recap_sheet_export import _is_image_field
 from recaps.recap_tokens import make_recap_token
+from recaps.shared_answers import is_private_label
 from recaps.tenant_overview import (
     _approved_only,
     _event_date_expr,
@@ -138,7 +138,7 @@ def _is_hidden_client_field(field_name: str | None, section_name: str | None = N
         return True
     return bool(
         is_internal_ops_field(name)
-        or is_ba_name_field(name)
+        or is_private_label(name)
         or _INTERNAL_SPEND_FIELD_RE.search(name)
         or _CLIENT_HIDDEN_CUSTOM_FIELD_RE.search(name)
     )

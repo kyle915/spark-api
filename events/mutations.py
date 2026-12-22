@@ -20,14 +20,20 @@ from events import models
 from events import inputs
 from events.ba_count import BaCountError, normalize_ba_count
 from events.distributor_scope import (
+    _is_ignite_admin,
+    hears_about_brand,
     is_distributor_scoped_user,
     refuse_distributor_write,
 )
 from pilot.entitlements import PlanEntitlementError, require_new_visit_capacity
 from utils.graphql.inputs import SparkGraphQLInput
-from utils.graphql.permissions import StrictIsAuthenticated
+from utils.graphql.permissions import IsSparkAdminAccess, StrictIsAuthenticated
 from utils.graphql.relay import ensure_relay_mutation
-from utils.graphql.mixins import SparkGraphQLMixin, resolve_id_to_int
+from utils.graphql.mixins import (
+    SparkGraphQLMixin,
+    foreign_parent,
+    resolve_id_to_int,
+)
 from utils.utils import ROLE_ID, build_mutation_response
 from .envelopes import (
     ClientRequestCreatedNotificationMailer,
@@ -324,6 +330,53 @@ class BaseMutationService(SparkGraphQLMixin):
 
         return tenant_pk
 
+    def _refuse_other_brands_rows(self, model: Model, params: dict[str, Any]) -> None:
+        """A non-admin links rows of brands they are on. A link the saved row,
+        or the request a new event is made from, already has may stay."""
+        user = self.user
+        if (
+            self.is_spark_schema
+            or self.is_public
+            or not user
+            or isinstance(user, AnonymousUser)
+        ):
+            return
+        saved = [model]
+        if request_id := params.get("request_id"):
+            saved += models.Request.objects.filter(pk=request_id)
+        links = {
+            key: value
+            for key, value in params.items()
+            if key.endswith("_id")
+            and all(getattr(row, key, None) != value for row in saved)
+        }
+        name = foreign_parent(type(model), links, user)
+        mine = user.tenanted_users.filter(is_active=True).values("tenant_id")
+
+        person_id = links.get("rmm_asigned_id")
+        if not name and person_id and person_id != user.pk:
+            person = User.objects.filter(pk=person_id).first()
+            if not person or not (
+                person.tenanted_users.filter(tenant_id__in=mine).exists()
+                or _is_ignite_admin(person)
+            ):
+                name = "User"
+
+        picked = {
+            resolve_id_to_int(item.product_id)
+            for item in getattr(self.input, "products", None) or []
+        }
+        if not name and picked:
+            strangers = models.Product.objects.filter(pk__in=picked).exclude(
+                tenant_id__in=mine
+            )
+            if model.pk:
+                strangers = strangers.exclude(request_product__request_id=model.pk)
+            if strangers.exists():
+                name = "Product"
+        if name and not _is_ignite_admin(user):
+            raise GraphQLError(f"{name} not found.")
+
     async def save(self) -> Model:
         """Save the model."""
         # validate the input
@@ -346,6 +399,7 @@ class BaseMutationService(SparkGraphQLMixin):
         # set the parameters
         params: dict[str, Any] = self.input.to_dict(["tenant_id", "id"])
         params = self._normalize_id_fields(params)
+        await sync_to_async(self._refuse_other_brands_rows)(model, params)
         for key, value in params.items():
             if not hasattr(model, key):
                 continue
@@ -524,6 +578,7 @@ class EventMutationService(DistributorReadOnlyMixin, BaseMutationService):
 
         params: dict[str, Any] = self.input.to_dict(["tenant_id", "id"])
         params = self._normalize_id_fields(params)
+        self._refuse_other_brands_rows(model, params)
         for key, value in params.items():
             if not hasattr(model, key):
                 continue
@@ -610,6 +665,7 @@ async def _notify_notification_group_users_for_event(
 
     to_emails = await sync_to_async(list)(
         models.NotificationGroupUser.objects.filter(
+            hears_about_brand(event),
             notification_group_id__in=group_ids,
             user__is_active=True,
             user__tenanted_users__tenant_id=event.tenant_id,
@@ -1939,7 +1995,7 @@ class LocationMutationService(BaseMutationService):
 
 @strawberry.type
 class LocationMutations:
-    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    @relay.mutation(permission_classes=[IsSparkAdminAccess])  # Ignite staff only — shared by every brand
     async def create_location(
         self,
         info: strawberry.Info,
@@ -1967,7 +2023,7 @@ class LocationMutations:
                 input_obj=input,
             )
 
-    @relay.mutation(permission_classes=[StrictIsAuthenticated])
+    @relay.mutation(permission_classes=[IsSparkAdminAccess])  # Ignite staff only — shared by every brand
     async def update_location(
         self,
         info: strawberry.Info,
@@ -2901,6 +2957,7 @@ class RequestMutationService(DistributorReadOnlyMixin, BaseMutationService):
             ["tenant_id", "id", "store_manager_id", "co_brands"]
         )
         params = self._normalize_id_fields(params)
+        self._refuse_other_brands_rows(model, params)
         for key, value in params.items():
             if not hasattr(model, key):
                 continue
@@ -3412,6 +3469,7 @@ class RequestWithDependenciesMutationService(DistributorReadOnlyMixin, BaseMutat
                 params["ba_count"] = normalized
         with transaction.atomic():
             store_manager_id = params.pop("store_manager_id", None)
+            self._refuse_other_brands_rows(models.Request(), params)
             # Create the request
             request = models.Request(**params)
             if self.user:
@@ -3586,6 +3644,7 @@ async def _notify_notification_group_users_for_request(
 
     to_emails = await sync_to_async(list)(
         models.NotificationGroupUser.objects.filter(
+            hears_about_brand(request),
             notification_group_id__in=group_ids,
             user__is_active=True,
             user__tenanted_users__tenant_id=request.tenant_id,
@@ -3596,9 +3655,10 @@ async def _notify_notification_group_users_for_request(
         .values_list("user__email", flat=True)
         .distinct()
     )
+    tenant = await sync_to_async(lambda: request.tenant)()
     to_emails = apply_outbound_policy(
         list(to_emails),
-        tenant=request.tenant,
+        tenant=tenant,
         kind="generic",
         merge_internal=False,
     )
@@ -3630,6 +3690,7 @@ async def _notify_notification_group_users_for_request_created(
 
     recipients = await sync_to_async(list)(
         models.NotificationGroupUser.objects.filter(
+            hears_about_brand(request),
             notification_group_id__in=group_ids,
             user__is_active=True,
             user__tenanted_users__tenant_id=request.tenant_id,
@@ -3643,13 +3704,14 @@ async def _notify_notification_group_users_for_request_created(
     if not recipients:
         return
 
+    tenant = await sync_to_async(lambda: request.tenant)()
     for recipient in recipients:
         recipient_email = (recipient.get("user__email") or "").strip()
         if not recipient_email:
             continue
         kept = apply_outbound_policy(
             [recipient_email],
-            tenant=request.tenant,
+            tenant=tenant,
             kind="generic",
             merge_internal=False,
         )
@@ -6035,7 +6097,7 @@ class RequestStoreManagerMutations:
 
 @strawberry.type
 class TimeZoneMutations:
-    @strawberry.mutation(permission_classes=[StrictIsAuthenticated])
+    @strawberry.mutation(permission_classes=[IsSparkAdminAccess])  # Ignite staff only — shared by every brand
     async def create_timezone(
         self, info: strawberry.Info, input: inputs.CreateTimeZoneInput
     ) -> types.TimeZoneResponse:
@@ -6061,7 +6123,7 @@ class TimeZoneMutations:
                 message=f"Error creating timezone: {str(e)}",
             )
 
-    @strawberry.mutation(permission_classes=[StrictIsAuthenticated])
+    @strawberry.mutation(permission_classes=[IsSparkAdminAccess])  # Ignite staff only — shared by every brand
     async def update_timezone(
         self, info: strawberry.Info, input: inputs.UpdateTimeZoneInput
     ) -> types.TimeZoneResponse:

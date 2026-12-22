@@ -98,9 +98,13 @@ def resolve_invoice_recipient_emails(tenant) -> list[str]:
          contact distribution list).
       3. Fallback (only when both above are empty): active client-role
          ``TenantedUser`` accounts and ``events.Client`` contacts for the tenant.
+
+    A distributor login is never picked from the accounts in 1 or 3.
     """
     if tenant is None:
         return []
+
+    from events.distributor_scope import hears_about_brand
 
     collected: list[str] = []
 
@@ -110,6 +114,7 @@ def resolve_invoice_recipient_emails(tenant) -> list[str]:
         memberships = list(
             WorkspaceMembership.objects.select_related("user")
             .filter(
+                hears_about_brand(),
                 tenant_id=tenant.id,
                 status=WorkspaceMembership.STATUS_ACTIVE,
                 user__is_active=True,
@@ -162,6 +167,7 @@ def resolve_invoice_recipient_emails(tenant) -> list[str]:
 
         for email in (
             TenantedUser.objects.filter(
+                hears_about_brand(),
                 tenant_id=tenant.id,
                 is_active=True,
                 user__is_active=True,

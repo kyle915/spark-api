@@ -23,6 +23,8 @@ from typing import Any, Iterable, Sequence
 from django.db.models import Exists, OuterRef, Q, Sum
 from django.db.models.functions import Coalesce
 
+from recaps.shared_answers import is_private_label
+
 logger = logging.getLogger(__name__)
 
 _MAX_CANDIDATE_EVENTS = 200
@@ -318,7 +320,11 @@ def extract_playbook_tips(
             continue
         if _NUM_ONLY_RE.match(val_raw):
             continue
-        if fname and (_BA_NAME_FIELD_RE.search(fname) or _SKIP_FIELD_RE.search(fname)):
+        if fname and (
+            _BA_NAME_FIELD_RE.search(fname)
+            or _SKIP_FIELD_RE.search(fname)
+            or is_private_label(fname)
+        ):
             continue
 
         is_placement_field = bool(fname and _PLACEMENT_FIELD_RE.search(fname))

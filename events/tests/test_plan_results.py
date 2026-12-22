@@ -864,6 +864,33 @@ class TestPlanResults(EventsGraphQLTestCase):
         )
         assert theirs.errors
 
+    @pytest.mark.asyncio
+    async def test_graphql_ambassador_name_is_short_for_the_brand(self):
+        def seed():
+            plan = self._plan()
+            recap = self._event_recap(self._event(request=plan.request))
+            self._push(plan, recap, [pm.EMAILS_COLLECTED])
+            return plan
+
+        plan = await sync_to_async(seed)()
+        results = RESULTS.replace("recaps { uuid", "recaps { baName uuid")
+        # Staff first: a cached staff answer must not reach the brand.
+        for viewer, shown in ((self.admin, "Jamie Cruz"), (self.marketer, "Jamie C.")):
+            attached = await self._execute_mutation(
+                results, {"planId": str(plan.uuid)}, user=viewer
+            )
+            assert attached.errors is None, attached.errors
+            rows = attached.data["fieldMarketingPlanResults"]["recaps"]
+            assert [r["baName"] for r in rows] == [shown]
+
+            listed = await self._execute_mutation(
+                EVENT_RECAPS, {"tenantId": str(self.tenant.id), "month": "2026-09"},
+                user=viewer,
+            )
+            assert listed.errors is None, listed.errors
+            rows = listed.data["fieldMarketingEventRecaps"]["rows"]
+            assert {r["baName"] for r in rows} == {shown}
+
     def test_unknown_kind_and_missing_plan(self):
         with pytest.raises(PlanResultsError):
             push_recap(kind="nope", recap_id=1, plan_id="x", metric_keys=[],

@@ -2,8 +2,8 @@
 Tests for group type mutations and queries.
 
 This module tests:
-- create_group_type mutation (client/spark-admin only)
-- update_group_type mutation (client/spark-admin only)
+- create_group_type mutation (Ignite staff only)
+- update_group_type mutation (Ignite staff only)
 - group_types query (authenticated users)
 - group_type query (authenticated users)
 """
@@ -73,8 +73,8 @@ class TestCreateGroupType(AmbassadorsGraphQLTestCase):
         """
 
     @pytest.mark.asyncio
-    async def test_create_group_type_success_by_client(self):
-        """Test successful group type creation by client."""
+    async def test_create_group_type_saves_who_did_it(self):
+        """Test that the new row records its author."""
         variables = {
             "input": {
                 "name": "Marketing Team",
@@ -83,7 +83,7 @@ class TestCreateGroupType(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_mutation_authenticated(
-            self.mutation, variables, self.client_user, self.endpoint_path
+            self.mutation, variables, self.spark_admin_user, self.endpoint_path
         )
 
         assert result.errors is None
@@ -99,7 +99,7 @@ class TestCreateGroupType(AmbassadorsGraphQLTestCase):
         def get_group_type():
             return GroupType.objects.select_related('created_by').get(name="Marketing Team")
         group_type = await get_group_type()
-        assert group_type.created_by == self.client_user
+        assert group_type.created_by == self.spark_admin_user
 
     @pytest.mark.asyncio
     async def test_create_group_type_success_by_spark_admin(self):
@@ -138,8 +138,7 @@ class TestCreateGroupType(AmbassadorsGraphQLTestCase):
         assert result.data is None
         assert result.errors is not None
         assert len(result.errors) > 0
-        assert "You do not have permission to perform this action. Client or Spark Admin access required." in result.errors[
-            0].message
+        assert "Only Ignite admins have access to this." in result.errors[0].message
 
     @pytest.mark.asyncio
     async def test_create_group_type_unauthorized_anonymous(self):
@@ -219,8 +218,8 @@ class TestUpdateGroupType(AmbassadorsGraphQLTestCase):
         """
 
     @pytest.mark.asyncio
-    async def test_update_group_type_success_by_client(self):
-        """Test successful group type update by client."""
+    async def test_update_group_type_saves_who_did_it(self):
+        """Test that the changed row records its editor."""
         variables = {
             "input": {
                 "id": str(self.group_type.id),
@@ -230,7 +229,7 @@ class TestUpdateGroupType(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_mutation_authenticated(
-            self.mutation, variables, self.client_user, self.endpoint_path
+            self.mutation, variables, self.spark_admin_user, self.endpoint_path
         )
 
         assert result.errors is None
@@ -246,7 +245,7 @@ class TestUpdateGroupType(AmbassadorsGraphQLTestCase):
             return GroupType.objects.select_related('updated_by').get(pk=self.group_type.id)
         group_type = await get_group_type()
         assert group_type.name == "New Group Type Name"
-        assert group_type.updated_by == self.client_user
+        assert group_type.updated_by == self.spark_admin_user
 
     @pytest.mark.asyncio
     async def test_update_group_type_success_by_spark_admin(self):
@@ -279,7 +278,7 @@ class TestUpdateGroupType(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_mutation_authenticated(
-            self.mutation, variables, self.client_user, self.endpoint_path
+            self.mutation, variables, self.spark_admin_user, self.endpoint_path
         )
 
         # Was an unhandled DoesNotExist; now a clean refusal whose message

@@ -314,6 +314,7 @@ def client_digest_recipients(tenant) -> list[str]:
     exclusion in ``recaps.mutation_parts.notify``; the digest is opt-in only
     (``client_weekly_digest_enabled``), so no tenant is added here silently.
     """
+    from events.distributor_scope import hears_about_brand
     from tenants.models import Role, TenantedUser
 
     out: list[str] = []
@@ -329,6 +330,7 @@ def client_digest_recipients(tenant) -> list[str]:
         _push(e)
     rows = (
         TenantedUser.objects.filter(
+            hears_about_brand(),
             tenant_id=tenant.id, is_active=True, user__role__slug=Role.CLIENT_SLUG
         )
         .exclude(user__email__in=["system@spark.local", "admin@spark.local"])

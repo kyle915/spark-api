@@ -142,7 +142,7 @@ class TestIgniteStaffingSchema(AmbassadorsGraphQLTestCase):
         result = await self._execute_mutation(
             SMART_MATCH_QUERY,
             {"eventId": "00000000-0000-0000-0000-000000000000"},
-            user=self.client_user,
+            user=self.spark_admin,
         )
         assert result.errors is None, result.errors
         assert result.data["smartBaMatches"] == []

@@ -616,7 +616,7 @@ def test_compute_account_map_coverage_sql_compilation_and_dedupe():
         assert 42 in params
 
     # Same event_id present in BOTH legacy Recap and CustomRecap counts as 1 visit!
-    def _fake_pairs(model, _filed_q, _tid):
+    def _fake_pairs(model, _filed_q, _tid, _distributor_ids=None):
         if model is rm.Recap:
             return [
                 {"_resolved_retailer_id": 10, "event_id": 100},

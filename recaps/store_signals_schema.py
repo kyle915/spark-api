@@ -6,6 +6,7 @@ import logging
 import strawberry
 from graphql import GraphQLError
 
+from events.distributor_scope import caller_distributor_ids
 from events.staffing_board import _accessible_tenants
 from recaps.store_signals import (
     compute_client_signal_counts,
@@ -92,6 +93,7 @@ class StoreSignalQueries:
         if not resolved_tenant_id:
             return []
 
+        distributor_ids = await caller_distributor_ids(info, resolved_tenant_id)
         fetch_limit = max(40, min(int(limit), 100)) if (limit and limit > 40) else 40
         try:
             rows = await run_offthread(
@@ -99,6 +101,7 @@ class StoreSignalQueries:
                 resolved_tenant_id,
                 include_unapproved=bool(is_admin),
                 limit=fetch_limit,
+                distributor_ids=distributor_ids,
             )
         except Exception:  # noqa: BLE001
             logger.exception("account_map_store_signals failed tenant=%s", resolved_tenant_id)
@@ -140,6 +143,7 @@ class StoreSignalQueries:
                 end_date=end_date,
                 states=states,
                 chains=chains,
+                distributor_ids=await caller_distributor_ids(info, resolved_tenant_id),
             )
         except Exception:  # noqa: BLE001
             logger.exception("client_signal_counts failed tenant=%s", resolved_tenant_id)
