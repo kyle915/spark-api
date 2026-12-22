@@ -3661,6 +3661,8 @@ type ConsumerBreakdown {
   byState: [ConsumerBreakdownRow!]!
   storeCount: Int!
   stateCount: Int!
+  byRetailer: [ConsumerBreakdownRow!]!
+  retailerCount: Int!
 }
 
 type ConsumerBreakdownRow {
@@ -3668,6 +3670,7 @@ type ConsumerBreakdownRow {
   kind: String!
   consumers: Int!
   recaps: Int!
+  storeKey: String
 }
 
 """
@@ -8697,6 +8700,7 @@ type Mutation {
   setInvoiceStatus(input: SetInvoiceStatusInput!): InvoiceResponse!
   deleteInvoice(input: DeleteInvoiceInput!): InvoiceResponse!
   generateDraftInvoiceFromEvents(input: GenerateDraftInvoiceInput!): InvoiceResponse!
+  saveIgniteRateCard(tenantId: ID!, demoFee: String!, includedHours: String = null, extraHourRate: String = null, mileageRate: String = null, adminFeePercent: String = null, adminFeeBases: [String!] = null): IgniteRateCardResult!
   enableJobBoard(input: EnableJobBoardInput!): EnableJobBoardResponse!
   postJobBoardPlan(input: PostJobBoardPlanInput!): JobBoardPostPlanResponse!
   setJobBoardGig(input: SetJobBoardGigInput!): JobBoardGigResponse!
@@ -10114,6 +10118,7 @@ type Query {
   eventAttendance(eventUuid: ID!): [EventAttendanceRow!]!
   recentLocationPings(withinMinutes: Int! = 30, tenantId: ID = null): [LocationPingType!]!
   staffingBoard(startDate: String!, endDate: String!, tenantId: ID = null): [StaffingBoardShift!]!
+  fieldReliability(tenantId: ID = null, days: Int! = 30): FieldReliability
   calendarStaffingWeek(startDate: String!, endDate: String!, tenantId: ID = null): CalendarStaffingWeekPayload!
   staffingSearch(question: String = null, filter: StaffingSearchFilterInput = null): StaffingSearchResult
   clientLiveToken(tenantId: ID!): String!
@@ -10490,6 +10495,7 @@ type Query {
   receiptCampaignAnalytics(tenantId: ID = null, campaignId: ID = null, startDate: String = null, endDate: String = null): ReceiptCampaignAnalytics!
   invoices(filters: InvoiceFiltersInput = null, limit: Int = null, offset: Int = null): [Invoice!]!
   invoice(id: ID!): Invoice
+  igniteRateCard(tenantId: ID!): IgniteRateCard
   unbilledRevenueRollup(startDate: String!, endDate: String!): UnbilledRevenueRollup!
   jobBoard(tenantId: ID = null): JobBoard!
   jobBoardWaitlist(tenantId: ID!, gigId: ID = null): [JobBoardWaitlistEntry!]!
@@ -13492,6 +13498,32 @@ type StaffingBoardBA {
   certStatus: String!
 }
 
+type FieldReliability {
+  days: Int!
+  scheduledShifts: Int!
+  checkedInShifts: Int!
+  onTimeCheckIns: Int!
+  demosDueRecap: Int!
+  recapsWithinDay: Int!
+  recapsMissing: Int!
+}
+
+type IgniteRateCard {
+  demoFee: String
+  includedHours: String!
+  extraHourRate: String
+  mileageRate: String
+  adminFeePercent: String!
+  adminFeeBases: [String!]!
+  updatedAt: String!
+}
+
+type IgniteRateCardResult {
+  ok: Boolean!
+  error: String
+  rateCard: IgniteRateCard
+}
+
 type StaffingBoardShift {
   eventUuid: String!
   eventId: String!
@@ -13743,6 +13775,7 @@ type StoreActionMatrixResult {
   restockCount: Int!
   fixPlacementCount: Int!
   deprioritizeCount: Int!
+  needsDataCount: Int!
   rows: [StoreActionMatrixRow!]!
 }
 
@@ -13755,6 +13788,7 @@ type StoreActionMatrixRow {
   auditedVisits: Int!
   consumersSampled: Int!
   unitsSold: Int!
+  conversionBase: Int!
   conversionPct: Float
   inStockPct: Float
   avgFacings: Float

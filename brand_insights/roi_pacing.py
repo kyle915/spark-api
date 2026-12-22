@@ -815,6 +815,17 @@ def compute_roi_leaderboard(
     if not visits:
         return []
 
+    # Units sold live on the approved recap; a visit made from a receipt has none.
+    from pilot.recap_outcomes import (
+        fill_visit_outcomes,
+        recap_outcomes_by_event,
+        recap_window,
+    )
+
+    fill_visit_outcomes(
+        visits, recap_outcomes_by_event(access.tenant.id, *recap_window(start, end))
+    )
+
     if preloaded_lines_by_visit is not None:
         lines_by_visit = preloaded_lines_by_visit
     else:
@@ -910,6 +921,10 @@ def compute_roi_leaderboard(
         if visit.rep_observed_units is not None:
             b["units"] += int(visit.rep_observed_units)
             b["has_units"] = True
+            if cost > ZERO:
+                b["costed_units"] = b.get("costed_units", 0) + int(
+                    visit.rep_observed_units
+                )
         if visit.store_key:
             b["store_keys"].add(visit.store_key)
 
@@ -1164,9 +1179,12 @@ def compute_roi_leaderboard(
             else None
         )
         demo = quantize_money(data["cost"])
+        # Only demos with a recorded cost go in the rate: units from a demo
+        # nobody costed would make every dollar look better than it was.
+        rate_units = units if has_pos_units else data.get("costed_units")
         upd = (
-            quantize_money(Decimal(units) / demo)
-            if units is not None and demo > ZERO
+            quantize_money(Decimal(rate_units) / demo)
+            if rate_units is not None and demo > ZERO
             else None
         )
         rpd = (

@@ -5799,6 +5799,9 @@ class ConsumerBreakdownRow:
     kind: str
     consumers: int
     recaps: int
+    # The Account Map store this row is, when it can be placed (store split
+    # only): opens /store/<key>.
+    store_key: str | None = None
 
 
 @strawberry.type
@@ -5811,10 +5814,14 @@ class ConsumerBreakdown:
     # Distinct events those recaps were filed on.
     events: int
     by_week: list[ConsumerWeek]
+    # Physical stores ("Total Wine & More — Omaha, NE"); ``store_count`` is
+    # how many. ``by_retailer`` is the same recaps by chain or account name.
     by_store: list[ConsumerBreakdownRow]
     by_state: list[ConsumerBreakdownRow]
     store_count: int
     state_count: int
+    by_retailer: list[ConsumerBreakdownRow] = strawberry.field(default_factory=list)
+    retailer_count: int = 0
 
 
 @strawberry.type
@@ -6099,6 +6106,8 @@ class ReportSubscriptionQueries:
             events=data.get("events", 0),
             by_week=[ConsumerWeek(**w) for w in data["by_week"]],
             by_store=[ConsumerBreakdownRow(**r) for r in data["by_store"]],
+            by_retailer=[ConsumerBreakdownRow(**r) for r in data["by_retailer"]],
+            retailer_count=data["retailer_count"],
             by_state=[ConsumerBreakdownRow(**r) for r in data["by_state"]],
             store_count=data["store_count"],
             state_count=data["state_count"],

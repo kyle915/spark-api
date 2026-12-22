@@ -1052,6 +1052,12 @@ def build_weekly_buyer_store_report(
         )
 
     from events.routing import extract_state_code
+    from pilot.recap_outcomes import (
+        fill_visit_outcomes,
+        recap_outcomes_by_event,
+        recap_window,
+        visits_from_recaps,
+    )
     from utils.graphql.territory import normalize_chains, normalize_states
 
     norm_states = normalize_states(states)
@@ -1068,6 +1074,14 @@ def build_weekly_buyer_store_report(
     )
     if provider_uuid:
         visits_qs = visits_qs.filter(primary_provider__uuid=provider_uuid)
+    # Approved recaps count as visits even when no receipt or import made a row.
+    outcomes = recap_outcomes_by_event(
+        access.tenant.id, *recap_window(eff_start, eff_end)
+    )
+    visits_qs = list(visits_qs)
+    if not provider_uuid:
+        visits_qs += visits_from_recaps(access.tenant, eff_start, eff_end, outcomes)
+    fill_visit_outcomes(visits_qs, outcomes)
     if market_filter:
         mf = market_filter.strip().lower()
         visits_qs = [
@@ -1167,7 +1181,9 @@ def build_weekly_buyer_store_report(
 
     store_buckets: dict[str, dict[str, Any]] = {}
     for v in visits_qs:
-        sk = v.store_key or f"visit:{v.id}"
+        sk = v.store_key or (
+            f"visit:{v.id}" if v.pk else f"event:{getattr(v, 'event_id', '')}"
+        )
         sb = store_buckets.setdefault(
             sk,
             {
@@ -1186,7 +1202,9 @@ def build_weekly_buyer_store_report(
             },
         )
         sb["visit_count"] += 1
-        csum = compute_visit_cost_summary(v, list(v.cost_lines.all()))
+        csum = compute_visit_cost_summary(
+            v, list(getattr(v, "cost_lines").all()) if v.pk else []
+        )
         sb["supported_brand_cost"] += csum.supported_cost
         if csum.is_incomplete or csum.total_cost is None:
             sb["has_incomplete_cost"] = True

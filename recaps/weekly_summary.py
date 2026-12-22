@@ -274,7 +274,7 @@ def week_facts(
     except Exception:  # noqa: BLE001
         pass
 
-    stores = [r for r in breakdown["by_store"] if r["kind"] in LABELED_KINDS][:MAX_STORES]
+    stores = [r for r in breakdown["by_retailer"] if r["kind"] in LABELED_KINDS][:MAX_STORES]
     if stores:
         facts["stores"] = [
             {

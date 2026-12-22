@@ -259,6 +259,8 @@ class TestRoiPacingBulkAndCacheIsolation:
                 "brand_insights.roi_pacing._load_ntb_maps_for_window",
                 return_value=({}, {}),
             ) as spy_ntb,
+            # Units come from approved recaps, read separately from the visits.
+            patch("pilot.recap_outcomes.recap_outcomes_by_event", return_value={}),
             patch(
                 "brand_insights.roi_pacing._visits_qs",
                 side_effect=AssertionError("leaderboard must reuse preloaded visits"),

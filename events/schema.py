@@ -23,6 +23,7 @@ from events.event_confirmation_schema import (
     EventConfirmationMutations,
     EventConfirmationQueries,
 )
+from ambassadors.ops_reliability import FieldReliabilityQueries
 from events.staffing_board import StaffingBoardQueries
 from events.calendar_staffing import CalendarStaffingQueries
 from events.account_list import AccountListMutations, AccountListQueries
@@ -60,6 +61,7 @@ class EventQueryAmbassadors(
 class EventQueryClient(
     queries.EventQueries,
     StaffingBoardQueries,
+    FieldReliabilityQueries,
     CalendarStaffingQueries,
     StaffingSearchQueries,
     LiveBoardQueries,

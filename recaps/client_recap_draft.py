@@ -294,7 +294,7 @@ def build_facts(
             }
             for w in breakdown.get("by_week") or []
         ],
-        "top_stores": _named(breakdown.get("by_store") or [], MAX_STORES),
+        "top_stores": _named(breakdown.get("by_retailer") or [], MAX_STORES),
         "states": _named(breakdown.get("by_state") or [], MAX_STATES),
         "store_count": store_count,
         "state_count": state_count,

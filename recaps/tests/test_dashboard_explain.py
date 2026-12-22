@@ -699,7 +699,9 @@ class TestDashboardExplain(AmbassadorsGraphQLTestCase):
         assert generate.call_count == 1, "the same question is read from the cache"
         prompt = generate.call_args[0][1]
         assert "- Costco: rank 1, 1,000" in prompt
-        assert "- Kroger: rank 2, 400" in prompt
+        # Four Krogers in four cities are four stores, 100 each.
+        assert prompt.count("- Kroger — ") == 4
+        assert "- Kroger — Houston, TX: rank 5, 100" in prompt
         assert "QUESTION: Which store is biggest?" in prompt
         for hidden in ("7,777", "9,999", "6,666", "Rivera"):
             assert hidden not in prompt, hidden
@@ -715,8 +717,8 @@ class TestDashboardExplain(AmbassadorsGraphQLTestCase):
         out = data["chartAnswer"]
         assert out["ok"] is True and out["answered"] is False
         assert out["answer"] == (
-            "This chart shows 1,400 consumers sampled across 2 stores. "
-            "The highest is Costco with 1,000; the lowest is Kroger with 400."
+            "This chart shows 1,400 consumers sampled across 5 stores. "
+            "The highest is Costco with 1,000; the lowest is Kroger — Houston, TX with 100."
         )
 
     @pytest.mark.asyncio

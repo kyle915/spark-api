@@ -46,7 +46,9 @@ READ-ONLY. No ambassador names leave this module.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from datetime import date, timedelta
+from difflib import SequenceMatcher
 from types import SimpleNamespace
 
 from recaps.models import ConsumerEngagements, CustomFieldValue, CustomRecap
@@ -163,6 +165,54 @@ def _ranked(groups: dict[str, dict], limit: int | None) -> tuple[list[dict], int
     return rows, len(named)
 
 
+def _same_store_name(a: str, b: str) -> bool:
+    """Two spellings of one store ("Total Wine" / "Total Vine"), as opposed to
+    two shops that share a mall's street address."""
+    a, b = a.casefold(), b.casefold()
+    return a == b or SequenceMatcher(None, a, b).ratio() >= 0.7
+
+
+def locate_rows(tenant_id: int, rows: list[dict]) -> list[dict]:
+    """``rows`` with the physical store each recap happened at.
+
+    Adds ``door`` (an identity key, "" when the recap names no store) and
+    ``where`` ("Omaha, NE" when the address gives a city). Store identity is
+    the Account Map's (:mod:`recaps.store_places`), so "doors hit", the store
+    ranking and the map agree. An event the map cannot place falls back to
+    its store name + city + state, so two branches of a chain in different
+    cities still count as two doors.
+    """
+    from events.market import parse_address_geo
+    from recaps.store_places import tenant_places
+
+    event_ids = {int(r["event"]) for r in rows if r.get("event")}
+    placed = tenant_places(tenant_id).for_event_ids(event_ids) if event_ids else {}
+    names_at: dict[str, list[str]] = {}
+    out: list[dict] = []
+    for r in rows:
+        geo = parse_address_geo(r.get("address") or "")
+        city = (geo.city or "").strip()
+        if city.isupper() or city.islower():
+            city = city.title()
+        state = (r.get("state") or geo.state_code or "").strip().upper()
+        where = f"{city}, {state}" if city and state else city
+        name = (r.get("store") or "").strip()
+        key = placed.get(int(r["event"])) if r.get("event") else None
+        if key and name:
+            seen = names_at.setdefault(key, [])
+            known = next((n for n in seen if _same_store_name(n, name)), None)
+            if known is None:
+                seen.append(name)
+                known = name
+            door = f"place:{key}|{known.casefold()}"
+        elif name:
+            door = f"name:{name.casefold()}|{city.casefold()}|{state}"
+        else:
+            door = ""
+        out.append({**r, "door": door, "where": where, "place_key": key or ""})
+    return out
+
+
 def summarize_consumers(
     rows: list[dict],
     start: date | None = None,
@@ -181,7 +231,10 @@ def summarize_consumers(
     total = 0
     weeks: dict[date, dict] = {}
     stores: dict[str, dict] = {}
+    retailers: dict[str, dict] = {}
     states: dict[str, dict] = {}
+    door_names: dict[str, Counter] = {}
+    door_where: dict[str, str] = {}
 
     def add(
         groups: dict[str, dict], raw: str | None, consumers: int, kind: str | None = None
@@ -204,7 +257,27 @@ def summarize_consumers(
         week = weeks.setdefault(monday, {"consumers": 0, "recaps": 0})
         week["consumers"] += consumers
         week["recaps"] += 1
-        add(stores, r.get("store"), consumers, r.get("store_kind"))
+        add(retailers, r.get("store"), consumers, r.get("store_kind"))
+        door = r.get("door")
+        name = (r.get("store") or "").strip()
+        if door and name and r.get("store_kind") != KIND_VENUE:
+            # One physical store, whatever each recap called it.
+            bucket = stores.setdefault(
+                door,
+                {
+                    "label": name,
+                    "consumers": 0,
+                    "recaps": 0,
+                    "store_key": r.get("place_key") or "",
+                },
+            )
+            bucket["consumers"] += consumers
+            bucket["recaps"] += 1
+            door_names.setdefault(door, Counter())[name] += 1
+            if r.get("where") and not door_where.get(door):
+                door_where[door] = r["where"]
+        else:
+            add(stores, r.get("store"), consumers, r.get("store_kind"))
         add(states, (r.get("state") or "").upper(), consumers)
 
     mondays = list(weeks)
@@ -220,7 +293,13 @@ def summarize_consumers(
             by_week.append({"week_start": cursor.isoformat(), **week})
             cursor += timedelta(days=7)
 
+    for door, names in door_names.items():
+        label = names.most_common(1)[0][0]
+        where = door_where.get(door)
+        stores[door]["label"] = f"{label} — {where}" if where else label
+
     by_store, store_count = _ranked(stores, top_stores)
+    by_retailer, retailer_count = _ranked(retailers, top_stores)
     by_state, state_count = _ranked(states, None)
     return {
         "total": total,
@@ -229,6 +308,9 @@ def summarize_consumers(
         "events": len({r["event"] for r in rows if r.get("event") is not None}),
         "by_week": by_week,
         "by_store": by_store,
+        # The same recaps grouped by the name on the door (chain or account).
+        "by_retailer": by_retailer,
+        "retailer_count": retailer_count,
         "by_state": by_state,
         "store_count": store_count,
         "state_count": state_count,
@@ -422,6 +504,7 @@ def consumer_rows(
             **where_info,
             # The event's state, then the recap's own, then the address.
             "state": state or recap_state or extract_state_code(address) or "",
+            "address": address or "",
         }
 
     # …and how many consumers it sampled, via a single zero-JOIN B-tree index
@@ -544,6 +627,7 @@ def consumer_rows(
                 # wins, its own state fills in for the event's.
                 **where_info,
                 "state": state or recap_state or extract_state_code(address) or "",
+                "address": address or "",
                 "consumers": 0,
             },
         )
@@ -595,18 +679,22 @@ def tenant_consumer_breakdown(
     if norm_channel != CHANNEL_ALL:
         params["channel"] = norm_channel
     return cached_tenant_report(
-        "tenant_consumer_breakdown",
+        # v2: stores are physical locations; adds by_retailer.
+        "tenant_consumer_breakdown_v2",
         tenant_id,
         params,
         lambda: summarize_consumers(
-            consumer_rows(
+            locate_rows(
                 tenant_id,
-                start,
-                end,
-                states=norm_states,
-                chains=norm_chains,
-                distributor_ids=norm_dist or None,
-                channel=norm_channel,
+                consumer_rows(
+                    tenant_id,
+                    start,
+                    end,
+                    states=norm_states,
+                    chains=norm_chains,
+                    distributor_ids=norm_dist or None,
+                    channel=norm_channel,
+                ),
             ),
             start,
             end,

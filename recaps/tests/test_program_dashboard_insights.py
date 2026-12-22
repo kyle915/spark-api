@@ -166,6 +166,31 @@ def test_build_store_action_matrix_buckets_shelf_readiness_and_conversion():
     }
 
 
+def _matrix_store(key, base, conv, visits=2):
+    return {
+        "store_key": key, "store_name": key, "chain": "", "state": "TX",
+        "visits_count": visits, "audited_visits": 0, "consumers_sampled": base,
+        "units_sold": 1, "conv_base": base, "conversion_pct": conv,
+    }
+
+
+def test_store_with_few_samples_is_never_told_to_rebook_or_stop():
+    res = build_store_action_matrix([
+        _matrix_store("lucky", 4, 100.0, visits=1),
+        _matrix_store("blank", 0, None),
+        _matrix_store("strong", 100, 30.0, visits=1),
+        _matrix_store("weak", 100, 10.0),
+    ])
+    by_key = {r["store_key"]: r for r in res["rows"]}
+    assert by_key["lucky"]["bucket"] == by_key["blank"]["bucket"] == "needs_data"
+    assert res["needs_data_count"] == 2
+    # The lucky store's 100% does not drag the median up.
+    assert res["median_conversion_pct"] == 20.0
+    assert by_key["strong"]["bucket"] == "scale_rebook"
+    assert "second" in by_key["strong"]["reason"]
+    assert by_key["weak"]["bucket"] == "fix_placement_price"
+
+
 def test_build_shelf_before_after_computes_facings_delta_and_photos():
     out = build_shelf_before_after(
         [
