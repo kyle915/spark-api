@@ -40,11 +40,12 @@ logger = logging.getLogger(__name__)
 # Readable uppercase alphabet (no O/0/I/1/L confusion over SMS).
 _CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 
+# Spark does not collect government IDs or driver's licenses (Kyle,
+# 2026-12-21). Leaving them out here refuses the upload and drops them from
+# what a brand can require.
 ALLOWED_CREDENTIAL_TYPES: tuple[str, ...] = (
     DocumentType.ALCOHOL_CERT,
     DocumentType.FOOD_HANDLER,
-    DocumentType.GOVERNMENT_ID,
-    DocumentType.DRIVERS_LICENSE,
     DocumentType.CERTIFICATION,
     DocumentType.OTHER,
 )
