@@ -34,6 +34,9 @@ logger = logging.getLogger(__name__)
 
 MAX_PRICE_SANITY = 500.0
 MAX_MATRIX_ROWS = 48
+# A store's conversion is only ranked once at least this many samples are
+# behind it; below that a handful of sales swings the rate by whole points.
+MIN_STORE_CONVERSION_BASE = 30
 MAX_BEFORE_AFTER_STORES = 18
 MAX_QUADRANT_SKUS = 24
 
@@ -340,7 +343,10 @@ def load_ntb_by_recap(
 
 
 def build_store_action_matrix(store_buckets: list[dict[str, Any]]) -> dict[str, Any]:
-    """Bucket stores by Shelf Readiness x Demo Conversion into 4 action cohorts."""
+    """Bucket stores by Shelf Readiness x Demo Conversion into 4 action cohorts,
+    plus ``needs_data`` for stores whose conversion rests on fewer than
+    :data:`MIN_STORE_CONVERSION_BASE` samples. Those stores never set the
+    median and are never told to rebook or stop."""
     eligible = [b for b in store_buckets if int(b.get("visits_count") or 0) > 0]
     if not eligible:
         return {
@@ -350,17 +356,24 @@ def build_store_action_matrix(store_buckets: list[dict[str, Any]]) -> dict[str, 
             "restock_count": 0,
             "fix_placement_count": 0,
             "deprioritize_count": 0,
+            "needs_data_count": 0,
             "rows": [],
         }
+
+    def _base(b: dict[str, Any]) -> int:
+        raw = b.get("conv_base")
+        return int((b.get("consumers_sampled") if raw is None else raw) or 0)
 
     convs = [
         float(b["conversion_pct"])
         for b in eligible
         if b.get("conversion_pct") is not None
+        and _base(b) >= MIN_STORE_CONVERSION_BASE
     ]
     med_conv = _round1(median(convs)) if convs else None
 
     counts = {
+        "needs_data": 0,
         "scale_rebook": 0,
         "restock_first": 0,
         "fix_placement_price": 0,
@@ -376,8 +389,19 @@ def build_store_action_matrix(store_buckets: list[dict[str, Any]]) -> dict[str, 
         high_conv = (
             conv is not None and med_conv is not None and conv >= med_conv
         )
+        visits = int(b.get("visits_count") or 0)
+        base = _base(b)
 
-        if audited > 0:
+        if conv is None:
+            bucket = "needs_data"
+            reason = "No samples and sales recorded together yet, so there is no conversion to rank."
+        elif base < MIN_STORE_CONVERSION_BASE:
+            bucket = "needs_data"
+            reason = (
+                f"Only {base} sample{'' if base == 1 else 's'} behind this rate. "
+                f"Run another demo before deciding."
+            )
+        elif audited > 0:
             shelf_ready = in_stock is not None and in_stock >= 80.0 and oos == 0
             if high_conv and shelf_ready:
                 bucket = "scale_rebook"
@@ -403,12 +427,12 @@ def build_store_action_matrix(store_buckets: list[dict[str, Any]]) -> dict[str, 
             if high_conv:
                 bucket = "scale_rebook"
                 reason = "Above-median conversion; capture a shelf photo on the next visit."
-            elif conv is not None:
-                bucket = "fix_placement_price"
-                reason = "Below-median conversion; audit shelf placement and price tag next visit."
             else:
                 bucket = "fix_placement_price"
-                reason = "Needs conversion and shelf-audit data to rank for rebooking."
+                reason = "Below-median conversion; audit shelf placement and price tag next visit."
+
+        if bucket == "scale_rebook" and visits == 1:
+            reason = "Strong first demo. Book a second to confirm it."
 
         counts[bucket] += 1
         rows.append(
@@ -417,7 +441,8 @@ def build_store_action_matrix(store_buckets: list[dict[str, Any]]) -> dict[str, 
                 "store_name": str(b.get("store_name") or "").strip(),
                 "chain": str(b.get("chain") or "").strip(),
                 "state": str(b.get("state") or "").strip().upper(),
-                "visits_count": int(b.get("visits_count") or 0),
+                "visits_count": visits,
+                "conversion_base": base,
                 "audited_visits": audited,
                 "consumers_sampled": int(b.get("consumers_sampled") or 0),
                 "units_sold": int(b.get("units_sold") or 0),
@@ -436,6 +461,7 @@ def build_store_action_matrix(store_buckets: list[dict[str, Any]]) -> dict[str, 
         "restock_first": 1,
         "fix_placement_price": 2,
         "deprioritize": 3,
+        "needs_data": 4,
     }
     rows.sort(
         key=lambda r: (
@@ -452,6 +478,7 @@ def build_store_action_matrix(store_buckets: list[dict[str, Any]]) -> dict[str, 
         "restock_count": counts["restock_first"],
         "fix_placement_count": counts["fix_placement_price"],
         "deprioritize_count": counts["deprioritize"],
+        "needs_data_count": counts["needs_data"],
         "rows": rows[:MAX_MATRIX_ROWS],
     }
 
@@ -1564,6 +1591,7 @@ def compute_program_dashboard_insights(
                 "audited_visits": sb["audited_visits"],
                 "consumers_sampled": sb["consumers_sampled"],
                 "units_sold": sb["units_sold"],
+                "conv_base": sb["conv_base"],
                 "conversion_pct": conv,
                 "in_stock_pct": in_stock,
                 "avg_facings": avg_facings,
@@ -1726,6 +1754,7 @@ class StoreActionMatrixRow:
     audited_visits: int = 0
     consumers_sampled: int = 0
     units_sold: int = 0
+    conversion_base: int = 0
     conversion_pct: float | None = None
     in_stock_pct: float | None = None
     avg_facings: float | None = None
@@ -1743,6 +1772,7 @@ class StoreActionMatrixResult:
     restock_count: int = 0
     fix_placement_count: int = 0
     deprioritize_count: int = 0
+    needs_data_count: int = 0
     rows: list[StoreActionMatrixRow] = strawberry.field(default_factory=list)
 
 
@@ -2004,6 +2034,7 @@ def _hydrate_result(data: dict[str, Any]) -> ProgramDashboardInsightsResult:
             restock_count=mat["restock_count"],
             fix_placement_count=mat["fix_placement_count"],
             deprioritize_count=mat["deprioritize_count"],
+            needs_data_count=mat["needs_data_count"],
             rows=[StoreActionMatrixRow(**r) for r in mat["rows"]],
         ),
         shelf_before_after=[

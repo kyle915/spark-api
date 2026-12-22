@@ -14,6 +14,7 @@ from billing.mutations import (
     _EXCLUDED_EVENT_STATUS_SLUGS,
     _match_provider_agreement,
 )
+from billing.rate_cards import RateCardMutations, RateCardQueries
 from utils.db import run_offthread
 from utils.graphql.permissions import IsSparkAdminAccess
 
@@ -231,6 +232,7 @@ def compute_unbilled_revenue_rollup(
 @strawberry.type
 class BillingQueryClient(
     queries.BillingQueries,
+    RateCardQueries,
 ):
     @strawberry.field(permission_classes=[IsSparkAdminAccess])
     async def unbilled_revenue_rollup(
@@ -266,5 +268,6 @@ class BillingQueryClient(
 @strawberry.type
 class BillingMutationsClient(
     BillingMutations,
+    RateCardMutations,
 ):
     pass
