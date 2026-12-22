@@ -2781,6 +2781,19 @@ type ChartAnswer {
   reason: String
 }
 
+type ChartNoteItem {
+  id: ID!
+  date: String!
+  kind: String!
+  text: String!
+}
+
+type ChartNoteResult {
+  success: Boolean!
+  message: String!
+  note: ChartNoteItem
+}
+
 type ChatAiDraftReply {
   ok: Boolean!
   reason: String
@@ -8462,6 +8475,8 @@ type Mutation {
   setBrandInsightStatus(id: ID!, status: String!): BrandInsightResult!
   publishBrandInsights(tenantId: ID!, ids: [ID!] = null): BrandInsightBatchResult!
   generateBrandInsights(tenantId: ID!): BrandInsightBatchResult!
+  addChartNote(tenantId: ID!, date: String!, kind: String!, text: String!): ChartNoteResult!
+  removeChartNote(id: ID!): ChartNoteResult!
   upsertDemoBudgetTarget(targetAmount: String!, month: String = null, scopeType: String! = "workspace", scopeKey: String! = "", scopeLabel: String! = "", notes: String! = "", tenantId: ID = null): DemoBudgetTargetResult!
   deleteDemoBudgetTarget(uuid: String!, tenantId: ID = null): DemoBudgetTargetResult!
   discardTodayAttentionItems(items: [TodayAttentionDiscardItemInput!]!, tenantId: ID = null): TodayAttentionDiscardResult!
@@ -10346,6 +10361,7 @@ type Query {
   programBrief(tenantId: ID!, startDate: String!, endDate: String!): ProgramBriefView
   tenantStoreInsights(tenantId: ID!): TenantStoreInsights
   brandInsightReview: [BrandInsightReviewBrand!]
+  chartNotes(tenantId: ID!, startDate: String!, endDate: String!): [ChartNoteItem!]!
   demoBudgetPacingAndLeaderboard(month: String = null, groupBy: String! = "retailer", sortBy: String! = "units_per_dollar", tenantId: ID = null, states: [String!] = null, chains: [String!] = null): DemoBudgetPacingAndLeaderboard
   todayAttentionQueue(tenantId: ID = null): TodayAttentionQueue
   photoWall(tenantId: ID = null, startDate: String = null, endDate: String = null, retailer: String = null, market: String = null, sku: String = null, category: String = null, search: String = null, pinnedOnly: Boolean! = false, first: Int! = 60, offset: Int! = 0): PhotoWallResult!
@@ -16139,13 +16155,13 @@ type UserType {
   isActive: Boolean!
   dateJoined: DateTime!
   status: UserStatusType!
+  email: String!
+  firstName: String
 
   """Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only."""
   username: String!
-  firstName: String
   id: ID!
   lastName: String
-  email: String!
   archived: Boolean!
   verified: Boolean!
 }

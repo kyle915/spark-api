@@ -17,6 +17,7 @@ from consumer_mentions.trends import MentionTrendQueries
 from photo_library.schema import PhotoLibraryQueries
 from recaps.weekly_summary import WeeklySummaryMutations, WeeklySummaryQueries
 from recaps.program_brief import ProgramBriefMutations, ProgramBriefQueries
+from brand_insights.chart_notes import ChartNoteMutations, ChartNoteQueries
 from brand_insights.schema import (
     BrandInsightMutations,
     BrandInsightPacingMutations,
@@ -134,6 +135,7 @@ QueryClients = merge_types(
         WeeklySummaryQueries,
         ProgramBriefQueries,
         BrandInsightQueries,
+        ChartNoteQueries,
         BrandInsightPacingQueries,
         PitchDeckQueries,
         BrandChatQueries,
@@ -177,6 +179,7 @@ MutationClients = merge_types(
         WeeklySummaryMutations,
         ProgramBriefMutations,
         BrandInsightMutations,
+        ChartNoteMutations,
         BrandInsightPacingMutations,
         PitchDeckMutations,
         BrandChatMutations,

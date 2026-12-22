@@ -331,3 +331,43 @@ class AttentionDismissal(models.Model):
 
     def __str__(self) -> str:  # pragma: no cover - admin/debug only
         return f"AttentionDismissal {self.fingerprint} ({self.tenant_id})"
+
+
+class ChartNote(models.Model):
+    """A dated note on one brand's weekly chart, written by Ignite staff and
+    shown to the brand (:mod:`brand_insights.chart_notes`)."""
+
+    KIND_LAUNCH = "launch"
+    KIND_PRICE_CHANGE = "price_change"
+    KIND_OTHER = "other"
+    KIND_CHOICES = [
+        (KIND_LAUNCH, "Launch"),
+        (KIND_PRICE_CHANGE, "Price change"),
+        (KIND_OTHER, "Other"),
+    ]
+
+    id = models.BigAutoField(primary_key=True)
+    tenant = models.ForeignKey(
+        "tenants.Tenant", on_delete=models.CASCADE, related_name="chart_notes"
+    )
+    date = models.DateField()
+    kind = models.CharField(max_length=16, choices=KIND_CHOICES)
+    text = models.CharField(max_length=80)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="chart_notes_written",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, editable=False)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tenant", "date", "kind", "text"], name="chart_note_uniq"
+            )
+        ]
+
+    def __str__(self) -> str:
+        return f"ChartNote {self.date} {self.kind}"
