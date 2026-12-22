@@ -53,4 +53,6 @@ def _legal_gate_off_by_default(settings):
         settings.ABUSE_USAGE_FLUSH_INTERVAL_SECONDS = 0.0
     if os.environ.get("ABUSE_HTTP_RATE_LIMIT_ENABLED", "").lower() != "true":
         settings.ABUSE_HTTP_RATE_LIMIT_ENABLED = False
+    # Tests read what a job answers; utils/tests/test_job_answers.py turns it on.
+    settings.JOB_ANSWERS_PRIVATE = False
     yield
