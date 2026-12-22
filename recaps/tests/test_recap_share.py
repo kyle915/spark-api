@@ -138,3 +138,69 @@ def test_recap_to_public_dict_legacy_shape_omits_share_token():
     labels = {k["label"] for k in out["kpis"]}
     assert "Samples" in labels
     assert "Products sold" in labels
+
+
+def test_recap_to_public_dict_masks_ambassador_name_and_ba_field():
+    event = _Obj(
+        name="Store Demo",
+        date=None,
+        address="1 Main St",
+        retailer=None,
+        location=None,
+        state=_Obj(name="CA", code="CA"),
+        request=None,
+    )
+    linked_recap = _Obj(
+        name="Linked",
+        approved=True,
+        total_engagements=20,
+        external_ba_name=None,
+        ambassador=_Obj(user=_Obj(first_name="Nicole", last_name="Curtis")),
+        retailer=_Obj(name="Cardenas Markets"),
+        event=event,
+        location=None,
+        state=None,
+        custom_recap_files=_Mgr([]),
+        custom_recap_product_sample=_Mgr([]),
+        custom_field_value=_Mgr(
+            [_Obj(custom_field_id=10, value="Nicole Curtis")]
+        ),
+        custom_recap_template=_Obj(
+            name="MAB Retail",
+            custom_field=_Mgr(
+                [
+                    _Obj(
+                        id=10,
+                        name="BA Full Name",
+                        custom_field_type=_Obj(name="text"),
+                        recap_section=_Obj(name="Details"),
+                    )
+                ]
+            ),
+        ),
+        event_date=None,
+        created_at=None,
+    )
+    out = recap_to_public_dict("custom", linked_recap)
+    assert out["ambassadorName"] == "Nicole C."
+    assert out["fields"][0]["value"] == "Nicole C."
+
+    ext_recap = _Obj(
+        name="External",
+        approved=True,
+        total_engagements=5,
+        external_ba_name="Jordan Rivera",
+        ambassador=None,
+        retailer=_Obj(name="Total Wine"),
+        event=event,
+        location=None,
+        state=None,
+        custom_recap_files=_Mgr([]),
+        custom_recap_product_sample=_Mgr([]),
+        custom_field_value=_Mgr([]),
+        custom_recap_template=None,
+        event_date=None,
+        created_at=None,
+    )
+    ext_out = recap_to_public_dict("custom", ext_recap)
+    assert ext_out["ambassadorName"] == "Jordan R."
