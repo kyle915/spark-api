@@ -155,10 +155,7 @@ class TestDeleteCustomRecapFile(AmbassadorsGraphQLTestCase):
             self.ba_user,
             self.endpoint_path,
         )
-        assert result.errors is None, f"errored: {result.errors}"
-        payload = result.data["deleteCustomRecapFile"]
-        assert payload["success"] is False
-        assert "authorized" in payload["message"].lower()
+        assert "Ambassador accounts can't" in str(result.errors)
         still = await sync_to_async(
             recap_models.CustomRecapFile.objects.filter(id=rec_file.id).exists
         )()

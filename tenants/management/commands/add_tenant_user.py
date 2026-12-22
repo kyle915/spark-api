@@ -193,7 +193,7 @@ class Command(BaseCommand):
 
     def _create_or_get(self, email, first_name, last_name, role_id, tenant):
         """Create the user (or reuse an existing one) and ensure the link."""
-        from tenants.mutations import _ensure_verified
+        from tenants.mutations import _ensure_brand_client, _ensure_verified
 
         with transaction.atomic():
             user = User.objects.filter(email__iexact=email).first()
@@ -247,6 +247,8 @@ class Command(BaseCommand):
                 if not was_created and not link.is_active:
                     link.is_active = True
                     link.save(update_fields=["is_active"])
+                if role_id == ROLE_MAP["client"]:
+                    _ensure_brand_client(user, t)
             return user, created
 
     def _send_invite(self, user, *, tenant=None) -> None:

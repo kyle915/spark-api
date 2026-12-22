@@ -155,7 +155,7 @@ class TestCreateAmbassadorNote(AmbassadorsGraphQLTestCase):
         )
 
         assert result.errors
-        assert "Only Ignite admins" in str(result.errors[0].message)
+        assert "Ambassador accounts can't" in str(result.errors[0].message)
         assert not await AmbassadorNote.objects.aexists()
 
     @pytest.mark.asyncio
@@ -347,7 +347,7 @@ class TestUpdateAmbassadorNote(AmbassadorsGraphQLTestCase):
         )
 
         assert result.errors
-        assert "Only Ignite admins" in str(result.errors[0].message)
+        assert "Ambassador accounts can't" in str(result.errors[0].message)
         await self.note.arefresh_from_db()
         assert "pdated note" not in self.note.note
 
@@ -552,7 +552,7 @@ class TestDeleteAmbassadorNote(AmbassadorsGraphQLTestCase):
         )
 
         assert result.errors
-        assert "Only Ignite admins" in str(result.errors[0].message)
+        assert "Ambassador accounts can't" in str(result.errors[0].message)
         assert await AmbassadorNote.objects.filter(pk=note2.id).aexists()
 
     @pytest.mark.asyncio

@@ -971,8 +971,12 @@ class DataPortabilityQueries:
             return None
         from utils.db import run_offthread
 
-        if not is_staff and await run_offthread(
-            is_provider_agency_only_user, _request_user(info), target
+        from events.distributor_scope import works_shifts_only
+
+        user = _request_user(info)
+        if not is_staff and (
+            await run_offthread(is_provider_agency_only_user, user, target)
+            or await run_offthread(works_shifts_only, getattr(user, "pk", 0), target)
         ):
             return None
 

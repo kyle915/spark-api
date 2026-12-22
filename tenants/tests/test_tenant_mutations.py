@@ -147,9 +147,7 @@ class TestTenantMutations(BaseGraphQLTestCase):
         result = await self._execute_mutation(
             mutation, variables, self.endpoint_path, user=user)
 
-        assert result.data is not None
-        assert result.data["createTenant"]["success"] is False
-        assert "permission" in result.data["createTenant"]["message"].lower()
+        assert "Ambassador accounts can't" in str(result.errors)
 
     async def create_user_async(self, **kwargs):
         return await sync_to_async(self.create_user)(**kwargs)
@@ -221,8 +219,5 @@ class TestCreateTenantOnClientsSchema(BaseGraphQLTestCase):
             self.endpoint_path,
             user=user,
         )
-        # Field exists on the clients schema, but the resolver's own
-        # spark-admin self-gate still denies non-admins.
-        assert result.errors is None, f"errored: {result.errors}"
-        assert result.data["createTenant"]["success"] is False
-        assert "permission" in result.data["createTenant"]["message"].lower()
+        # Field exists on the clients schema, but an ambassador login is refused.
+        assert "Ambassador accounts can't" in str(result.errors)

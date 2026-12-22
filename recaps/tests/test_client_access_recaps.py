@@ -288,7 +288,7 @@ class TestRecapAccess(ClientAccessCase):
                 self.endpoint_path, user=user,
             )
             assert result.errors or result.data[name]["success"] is False
-            assert "read-only" in str(result.errors or result.data[name]["message"])
+            assert "not found" in str(result.errors or result.data[name]["message"])
         recap = await models.CustomRecap.objects.aget(pk=recap.pk)
         assert recap.archived_at is None
 
@@ -316,6 +316,7 @@ class TestRecapAccess(ClientAccessCase):
 
     @pytest.mark.asyncio
     async def test_a_left_over_file_is_deleted_by_staff_or_its_uploader(self):
+        """An ambassador login takes files off its recaps with removeRecapFile."""
         query = """mutation D($input: DeleteRecapFileInput!) {
           deleteRecapFile(input: $input) { success message }
         }"""
@@ -325,12 +326,16 @@ class TestRecapAccess(ClientAccessCase):
                 name="a.jpg", file="a.jpg", file_type=self.pdf, created_by=owner
             )
             with patch("recaps.mutations.delete_blob"):
-                data = await self.ask(user, query, input={"id": str(left.id)})
-            return data["deleteRecapFile"]["success"]
+                user = await type(user).objects.aget(pk=user.pk)
+                result = await self._execute_mutation(
+                    query, {"input": {"id": str(left.id)}},
+                    self.endpoint_path, user=user,
+                )
+            return bool(result.data and result.data["deleteRecapFile"]["success"])
 
         assert not await _delete(self.client_b, self.staff)
-        assert not await _delete(self.other_ba_user, self.ba_user)
-        assert await _delete(self.ba_user, self.ba_user)
+        assert not await _delete(self.ba_user, self.ba_user)
+        assert await _delete(self.client_a, self.client_a)
         assert await _delete(self.staff, self.ba_user)
 
     @pytest.mark.asyncio

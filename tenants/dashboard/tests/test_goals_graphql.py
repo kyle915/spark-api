@@ -242,12 +242,13 @@ class TestGoalsQuery(DashboardGraphQLTestCase):
             {
                 "input": {
                     "tenantId": str(self.tenant.id),
+                    "userId": str(ambassador_user.id),
                     "year": 2026,
                     "eventTargetGoal": 30,
                 }
             },
             self.endpoint_path,
-            user=ambassador_user,
+            user=self.client_user,
         )
         await self._execute_mutation(
             mutation,

@@ -5716,7 +5716,13 @@ async def _program_share_state(info, requested_tenant_id) -> ProgramShareLink | 
     if tenant_id is None:
         return None
     # The link opens the whole brand's results.
+    from events.distributor_scope import works_shifts_only
+
     if await run_offthread(_caller_distributor_ids, info, tenant_id):
+        return None
+    if not await service.is_staff_caller(info) and await run_offthread(
+        works_shifts_only, info.context.request.user.pk, tenant_id
+    ):
         return None
 
     def _read():

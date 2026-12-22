@@ -311,16 +311,21 @@ class TestRecapDismissals(AmbassadorsGraphQLTestCase):
         live = await self._dismiss(rosters=[roster2], reason="did_not_work")
 
         for outsider in (self.brand_user, self.ba_user):
-            refused = await self._dismiss(
-                rosters=[roster], reason="did_not_work", user=outsider
+            tries = (
+                self._dismiss(rosters=[roster], reason="did_not_work", user=outsider),
+                self._restore(live["dismissalUuids"], user=outsider),
             )
-            assert refused["success"] is False
-            assert "staff" in refused["message"].lower()
-            assert refused["dismissalUuids"] == []
-
-            unrestored = await self._restore(live["dismissalUuids"], user=outsider)
-            assert unrestored["success"] is False
-            assert unrestored["restoredCount"] == 0
+            if outsider is self.ba_user:
+                for attempt in tries:
+                    with pytest.raises(AssertionError, match="Ambassador accounts can't"):
+                        await attempt
+            else:
+                refused, unrestored = [await attempt for attempt in tries]
+                assert refused["success"] is False
+                assert "staff" in refused["message"].lower()
+                assert refused["dismissalUuids"] == []
+                assert unrestored["success"] is False
+                assert unrestored["restoredCount"] == 0
 
             looked = await self._gql(
                 fe.DISMISSED_Q,

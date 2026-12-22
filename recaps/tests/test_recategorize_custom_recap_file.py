@@ -402,6 +402,7 @@ def test_unit_ambassador_and_brand_clients_and_cross_tenant_are_rejected():
             new=AsyncMock(return_value=("client", False, False, "client@brand.com")),
         ),
         patch("recaps.mutations._opens_recap", return_value=True),
+        patch("events.distributor_scope.works_shifts_only", return_value=False),
         patch("recaps.mutations.refuse_distributor_write", new=AsyncMock()),
         patch(
             "recaps.mutations._find_custom_recap_file_by_flexible_id",
@@ -734,8 +735,7 @@ if not _IS_SQLITE:
                 self.ba_user,
                 self.endpoint_path,
             )
-            assert res_ba.errors is None
-            assert res_ba.data["recategorizeCustomRecapFile"]["success"] is False
+            assert "Ambassador accounts can't" in str(res_ba.errors)
 
             # Same-tenant client rejected
             res_client = await self._execute_mutation_authenticated(

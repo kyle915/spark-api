@@ -16,6 +16,7 @@ import pytest
 from asgiref.sync import sync_to_async
 from strawberry.relay import to_base64
 
+from ambassadors.models import AmbassadorEvent
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
 from recaps import models as recap_models
 
@@ -84,6 +85,10 @@ class TestCustomRecapReceiptGate(AmbassadorsGraphQLTestCase):
             start_time=now,
             end_time=now + timedelta(hours=4),
             event_type=etype,
+        )
+        AmbassadorEvent.objects.create(
+            ambassador=self.ba, event=self.event, tenant=self.tenant,
+            is_approved=True, created_by=system,
         )
         self.template = recap_models.CustomRecapTemplate.objects.create(
             name="Sipli", event_type=etype, tenant=self.tenant, created_by=system
