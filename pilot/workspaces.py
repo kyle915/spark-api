@@ -741,7 +741,10 @@ def list_user_workspace_contexts(
     # Non-staff: strictly restricted to the caller's own active TenantedUser
     # brand memberships that haven't been revoked (and aren't archived unless active).
     legacy_tus = (
-        TenantedUser.objects.select_related("tenant")
+        # The default manager joins ``user`` too; clear that first, or ``.only()``
+        # below defers a field it is still traversing and Django raises.
+        TenantedUser.objects.select_related(None)
+        .select_related("tenant")
         .filter(user=user, is_active=True)
         .exclude(tenant_id__in=seen_brand_tenants | revoked_tenant_ids)
         .only(
