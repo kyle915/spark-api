@@ -275,6 +275,38 @@ class RoiPacingTests(TransactionTestCase):
         assert pacing.committed_amount == Decimal("200.00")
         assert pacing.projected_amount == Decimal("500.00")
 
+    def test_cost_rates_are_withheld_without_demo_fees(self):
+        """Receipts alone are not the cost of a demo, so nothing divides by them."""
+        def pacing():
+            return compute_budget_pacing(
+                self._access(), month=self.month, today=self.today
+            )
+
+        def rows():
+            return compute_roi_leaderboard(
+                self._access(), month=self.month, today=self.today
+            )
+
+        BrandCostLine.objects.filter(tenant=self.brand).update(
+            category=BrandCostLine.CAT_DEMO_FEE
+        )
+        spent = pacing().spent_amount
+        assert pacing().labor_missing_visits == 0
+        assert any(r.units_per_dollar is not None for r in rows())
+
+        BrandCostLine.objects.filter(tenant=self.brand).update(
+            category=BrandCostLine.CAT_PRODUCT
+        )
+        held = pacing()
+        assert held.labor_missing_visits > 0
+        assert held.spent_amount == spent
+        assert held.cost_per_ntb_trier is None
+        assert all(
+            r.units_per_dollar is None and r.revenue_per_dollar is None
+            and r.cost_per_ntb_trier is None and "demo fee" in r.note
+            for r in rows()
+        )
+
     def test_leaderboard_ranks_by_units_per_dollar(self):
         rows = compute_roi_leaderboard(
             self._access(),

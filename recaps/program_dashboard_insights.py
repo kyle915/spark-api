@@ -1081,7 +1081,9 @@ def compute_program_dashboard_insights(
 ) -> dict[str, Any]:
     """Compute all 4 Program Dashboard Insights panels for a tenant & filter window."""
     from events.retailer_aliases import accepted_alias_map
-    from pilot.models import CanonicalVisit, RetailerSalesRow
+    from django.db.models import Exists, OuterRef
+
+    from pilot.models import BrandCostLine, CanonicalVisit, RetailerSalesRow
     from recaps.cohort_analytics import _banner_for_fact, _matches_territory
     from recaps.explain_facts import recap_facts
     from recaps.models import CustomRecapFile, ReceiptReading
@@ -1445,6 +1447,8 @@ def compute_program_dashboard_insights(
     # Suppressed for distributor-scoped and outside field-agency users.
     brand_spend_total = 0.0
     has_brand_spend = False
+    # Spend with no demo fee is receipts only: show it, but divide nothing by it.
+    labor_missing = False
     suppress_spend = bool(hide_spend or distributor_ids)
     if not suppress_spend and tot_visits > 0:
         cv_qs = CanonicalVisit.objects.filter(
@@ -1457,15 +1461,23 @@ def compute_program_dashboard_insights(
             cv_qs = cv_qs.filter(visit_date__lte=end)
         if clean_states:
             cv_qs = cv_qs.filter(state_code__in=clean_states)
-        for cost, chain_lbl, store_lbl in cv_qs.values_list(
-            "cached_supported_cost", "chain_label", "store_label"
-        ):
-            if cost is None or float(cost) <= 0:
-                continue
+        has_fee = Exists(
+            BrandCostLine.objects.filter(
+                canonical_visit_id=OuterRef("pk"),
+                category=BrandCostLine.CAT_DEMO_FEE,
+                amount__isnull=False,
+            )
+        )
+        for cost, chain_lbl, store_lbl, fee in cv_qs.annotate(
+            _has_fee=has_fee
+        ).values_list("cached_supported_cost", "chain_label", "store_label", "_has_fee"):
             if chains_low:
                 hay = f"{chain_lbl or ''} {store_lbl or ''}".casefold()
                 if not any(ch in hay for ch in chains_low):
                     continue
+            labor_missing = labor_missing or not fee
+            if cost is None or float(cost) <= 0:
+                continue
             brand_spend_total += float(cost)
             has_brand_spend = True
 
@@ -1543,12 +1555,12 @@ def compute_program_dashboard_insights(
     spend_out = _round2(brand_spend_total) if has_brand_spend and brand_spend_total > 0 else None
     cost_per_trial = (
         _round2(spend_out / tot_consumers)
-        if spend_out is not None and tot_consumers > 0
+        if spend_out is not None and tot_consumers > 0 and not labor_missing
         else None
     )
     cost_per_unit = (
         _round2(spend_out / tot_units)
-        if spend_out is not None and tot_units > 0
+        if spend_out is not None and tot_units > 0 and not labor_missing
         else None
     )
     ntb_share_pct = (
@@ -1558,7 +1570,7 @@ def compute_program_dashboard_insights(
     )
     cost_per_ntb_trier = (
         _round2(spend_out / tot_ft_num)
-        if spend_out is not None and tot_ft_num > 0
+        if spend_out is not None and tot_ft_num > 0 and not labor_missing
         else None
     )
     top_ntb_retailers = build_top_ntb_retailers(retailer_ntb_buckets)
@@ -2198,7 +2210,7 @@ class ProgramDashboardInsightsQueries:
             if hide_spend:
                 extra_kw["hide_spend"] = True
             data = cached_tenant_report(
-                "tenant_program_dashboard_insights_v2",
+                "tenant_program_dashboard_insights_v3",
                 target,
                 cache_params,
                 lambda: compute_program_dashboard_insights(

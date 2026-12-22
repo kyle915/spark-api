@@ -101,9 +101,9 @@ def _pass(code: str, label: str, detail: str = "") -> dict:
 def _all_na() -> list[dict]:
     return [
         _na("engagements_rate", "Engagements vs shift hours"),
-        _na("gps_distance", "Clock-in distance"),
-        _na("clock_out_distance", "Clock-out distance"),
-        _na("shift_overrun", "Time on the clock"),
+        _na("gps_distance", "Check-in distance"),
+        _na("clock_out_distance", "Check-out distance"),
+        _na("shift_overrun", "Time on shift"),
         _na("clock_punches", "Clock punches"),
         _na("photo_buckets", "Photo buckets"),
         _na("duplicate_photos", "Duplicate photos"),
@@ -1006,7 +1006,7 @@ def _check_engagements_rate(facts: _Facts, attendance: list) -> dict:
 
 
 def _check_gps(facts: _Facts, attendance: list) -> dict:
-    label = "Clock-in distance"
+    label = "Check-in distance"
     venue = _valid_coords(getattr(facts.event, "coordinates", None))
     clock = None
     for row in attendance:
@@ -1017,15 +1017,15 @@ def _check_gps(facts: _Facts, attendance: list) -> dict:
         return _na("gps_distance", label)
     miles = _haversine_miles(clock, venue)
     shown = f"{miles:.1f} mi" if miles >= 0.1 else "<0.1 mi"
-    detail = f"Clock-in GPS is {shown} from the venue address (check flags over {GPS_FLAG_MILES:.0f} mi)"
+    detail = f"Check-in GPS is {shown} from the venue address (check flags over {GPS_FLAG_MILES:.0f} mi)"
     if miles > GPS_FLAG_MILES:
         return _check(
             "gps_distance",
-            f"Clock-in {shown} from the venue — worth a look",
+            f"Check-in {shown} from the venue — worth a look",
             "flag",
             detail,
         )
-    return _check("gps_distance", f"Clock-in {shown} from venue", "pass", detail)
+    return _check("gps_distance", f"Check-in {shown} from venue", "pass", detail)
 
 
 def _source_name(row) -> str:
@@ -1036,7 +1036,7 @@ def _source_name(row) -> str:
 
 
 def _check_clock_out_gps(facts: _Facts, attendance: list) -> dict:
-    label = "Clock-out distance"
+    label = "Check-out distance"
     venue = _valid_coords(getattr(facts.event, "coordinates", None))
     clock = None
     for row in reversed(attendance):
@@ -1049,18 +1049,18 @@ def _check_clock_out_gps(facts: _Facts, attendance: list) -> dict:
     miles = _haversine_miles(clock, venue)
     shown = f"{miles:.1f} mi" if miles >= 0.1 else "<0.1 mi"
     detail = (
-        f"Clock-out GPS is {shown} from the venue address "
+        f"Check-out GPS is {shown} from the venue address "
         f"(check flags over {GPS_FLAG_MILES:.0f} mi)"
     )
     if miles > GPS_FLAG_MILES:
         return _check(
             "clock_out_distance",
-            f"Clocked out {shown} from the venue — worth a look",
+            f"Checked out {shown} from the venue — worth a look",
             "flag",
             detail,
         )
     return _check(
-        "clock_out_distance", f"Clock-out {shown} from venue", "pass", detail
+        "clock_out_distance", f"Check-out {shown} from venue", "pass", detail
     )
 
 
@@ -1082,7 +1082,7 @@ def _scheduled_hours(event) -> float | None:
 
 
 def _check_shift_overrun(facts: _Facts, attendance: list) -> dict:
-    label = "Time on the clock"
+    label = "Time on shift"
     ins = [r.clock_time for r in attendance if _source_name(r) == "clock_in" and r.clock_time]
     outs = [r.clock_time for r in attendance if _source_name(r) == "clock_out" and r.clock_time]
     scheduled = _scheduled_hours(facts.event)
@@ -1092,18 +1092,18 @@ def _check_shift_overrun(facts: _Facts, attendance: list) -> dict:
     if worked <= 0:
         return _na("shift_overrun", label)
     detail = (
-        f"On the clock {_fmt_hours(worked)} for a {_fmt_hours(scheduled)} shift "
+        f"Checked in {_fmt_hours(worked)} for a {_fmt_hours(scheduled)} shift "
         f"(check flags more than {OVERRUN_FLAG_HOURS:.0f}h over)"
     )
     if worked - scheduled > OVERRUN_FLAG_HOURS:
         return _check(
             "shift_overrun",
-            f"On the clock {_fmt_hours(worked)} for a {_fmt_hours(scheduled)} shift "
-            "— check for a late clock-out",
+            f"Checked in {_fmt_hours(worked)} for a {_fmt_hours(scheduled)} shift "
+            "— check for a late check-out",
             "flag",
             detail,
         )
-    return _check("shift_overrun", "Time on the clock fits the shift", "pass", detail)
+    return _check("shift_overrun", "Hours fit the shift", "pass", detail)
 
 
 def _check_clock_punches(facts: _Facts, attendance: list) -> dict:
@@ -1155,7 +1155,7 @@ def _check_clock_punches(facts: _Facts, attendance: list) -> dict:
         if _source_name(r) == "clock_out" and getattr(r, "clock_time", None)
     ]
     if not ins:
-        detail = "No clock-in/out punches recorded (0h on timesheet)"
+        detail = "No check-in or check-out recorded (0h on timesheet)"
         if reported_start or reported_end:
             span = (
                 f"{reported_start}–{reported_end}"
@@ -1172,9 +1172,9 @@ def _check_clock_punches(facts: _Facts, attendance: list) -> dict:
         return _flag(
             "clock_punches",
             label,
-            "Clocked in with no clock-out punch recorded yet",
+            "Checked in with no check-out recorded yet",
         )
-    return _pass("clock_punches", label, "Clock-in and clock-out recorded")
+    return _pass("clock_punches", label, "Check-in and check-out recorded")
 
 
 def _bucket_specs(facts: _Facts) -> list[dict]:

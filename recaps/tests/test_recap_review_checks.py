@@ -148,7 +148,7 @@ class TestRecapReviewChecks(AmbassadorsGraphQLTestCase):
         self._punch(recap, "clock_out", None, t0 + timedelta(hours=7, minutes=9))
         checks = _by_code(recap_review_checks(recap.id, is_custom=True))
         assert checks["shift_overrun"]["status"] == "flag"  # 7h for a 2h shift
-        assert "late clock-out" in checks["shift_overrun"]["label"]
+        assert "late check-out" in checks["shift_overrun"]["label"]
 
     def test_shift_a_little_over_passes(self):
         recap = self._recap()
