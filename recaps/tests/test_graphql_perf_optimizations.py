@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
+from asgiref.sync import async_to_sync
 from django.contrib.auth import get_user_model
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
@@ -684,10 +685,10 @@ def test_co_activation_batch_loader_single_query():
     )
 
     with CaptureQueriesContext(connection) as ctx:
-        results = asyncio.run(
-            _batch_load_co_activations(
-                [(str(k1), r_h1.id, True), (str(k2), r_h2.id, True)]
-            )
+        # async_to_sync keeps thread-sensitive work on this thread, so the query
+        # runs on the connection being captured (asyncio.run uses another one).
+        results = async_to_sync(_batch_load_co_activations)(
+            [(str(k1), r_h1.id, True), (str(k2), r_h2.id, True)]
         )
     assert len(ctx) == 1
     assert cast(Any, results[0]).brand_names == ["Sib A"]
