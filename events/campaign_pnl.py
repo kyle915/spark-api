@@ -114,6 +114,9 @@ def _compute_tenant_cost_row(
     hours = sum(r["hours"] for r in ev_rows)
     shifts = sum(r["ba_count"] for r in ev_rows)
     missing = sum(1 for r in ev_rows if r.get("missing_rates"))
+    # Spend without labor reads as a cheap program. Every event needs somebody
+    # booked and every booked person a pay rate before a cost rate is shown.
+    labor_known = all(r["ba_count"] and not r.get("missing_rates") for r in ev_rows)
 
     billable_vals = [
         float(r["billable_revenue"])
@@ -161,9 +164,9 @@ def _compute_tenant_cost_row(
             samples=produced["samples"],
             engagements=produced["engagements"],
             units_sold=produced["units_sold"],
-            cost_per_sample=_per(total, produced["samples"]),
-            cost_per_engagement=_per(total, produced["engagements"]),
-            cost_per_unit_sold=_per(total, produced["units_sold"]),
+            cost_per_sample=_per(total, produced["samples"]) if labor_known else None,
+            cost_per_engagement=_per(total, produced["engagements"]) if labor_known else None,
+            cost_per_unit_sold=_per(total, produced["units_sold"]) if labor_known else None,
             tenant_id=to_base64("TenantType", tid),
             tenant_name=tenant_name or "(unnamed)",
             events=len(ev_rows),
@@ -250,7 +253,7 @@ class CampaignPnlQueries:
                     entry = cached_tenant_report(
                         "campaignCostTenantRow",
                         tid,
-                        {"s": start_iso, "e": end_iso, "adm": True},
+                        {"s": start_iso, "e": end_iso, "adm": True, "v": 2},
                         lambda _tid=tid, _name=tname: _compute_tenant_cost_row(
                             _tid, _name, start, end
                         ),
@@ -304,7 +307,7 @@ class CampaignPnlQueries:
                 return cached_tenant_report(
                     "campaignCost",
                     resolved_tid,
-                    {"s": start.isoformat(), "e": end.isoformat(), "adm": True},
+                    {"s": start.isoformat(), "e": end.isoformat(), "adm": True, "v": 2},
                     lambda: _compute_for_tenants(
                         {
                             t
