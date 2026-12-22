@@ -15,8 +15,7 @@ name: Daily retail roll-up
 # sends, 1 PM is the backup. The per-day stamp keeps it to one email.
 #
 # Manual runs default to DRY RUN. preview_to sends ONE copy to an
-# @igniteproductions.co address even while the tenant is off; include_html
-# uploads the rendered email as an artifact.
+# @igniteproductions.co address even while the tenant is off.
 #
 # GitHub only fires `schedule:` from the default branch (main); the endpoint
 # deploys from develop. This file must live on BOTH branches.
@@ -46,12 +45,6 @@ on:
         description: "Send one [Preview] copy to this @igniteproductions.co address (requires tenant, dry_run=false)"
         required: false
         default: ""
-      include_html:
-        description: "Upload the rendered email HTML as an artifact (requires tenant)"
-        required: false
-        default: "false"
-        type: choice
-        options: ["false", "true"]
 
 permissions: {}
 
@@ -68,7 +61,6 @@ jobs:
           REPORT_DATE: ${{ github.event.inputs.date || '' }}
           DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
           PREVIEW_TO: ${{ github.event.inputs.preview_to || '' }}
-          INCLUDE_HTML: ${{ github.event.inputs.include_html || 'false' }}
         run: |
           set -euo pipefail
           if [ -z "$CRON_SECRET" ]; then
@@ -87,18 +79,14 @@ jobs:
             --data-urlencode "tenant=$TENANT" \
             --data-urlencode "date=$REPORT_DATE" \
             --data-urlencode "preview_to=$PREVIEW_TO" \
-            --data-urlencode "include_html=$INCLUDE_HTML" \
             --data-urlencode "not_before=$NOT_BEFORE" \
             --data-urlencode "not_after=$NOT_AFTER" \
             -H "X-Cron-Secret: $CRON_SECRET")
           echo "HTTP $STATUS"
-          mkdir -p /tmp/rollup
           python3 - <<'PY'
           import json
           body = json.load(open("/tmp/cron-response.json"))
-          html = body.pop("html", "")
-          if html:
-              open("/tmp/rollup/daily-retail-rollup.html", "w").write(html)
+          body.pop("html", None)
           print(body.get("log") or "")
           print(json.dumps({k: v for k, v in body.items() if k != "log"}))
           PY
@@ -106,11 +94,3 @@ jobs:
             echo "::error::Cron endpoint returned $STATUS — see body above."
             exit 1
           fi
-
-      - name: Upload rendered email
-        if: ${{ github.event.inputs.include_html == 'true' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: daily-retail-rollup-html
-          path: /tmp/rollup/
-          if-no-files-found: ignore

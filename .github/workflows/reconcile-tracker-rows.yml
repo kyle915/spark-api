@@ -75,11 +75,3 @@ jobs:
           cat /tmp/cron-response.json
           echo ""
           [ "$STATUS" != "200" ] && exit 1 || exit 0
-
-      - name: Upload full report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: tracker-reconcile
-          path: /tmp/cron-response.json
-          retention-days: 3
