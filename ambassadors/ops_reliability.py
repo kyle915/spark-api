@@ -120,6 +120,7 @@ def field_reliability(tenant_id: int | None, days: int = 30, *, now=None) -> dic
       confirmed yet. A demo whose recap never arrived counts as missed.
     """
     from ambassadors.models import AmbassadorEvent, Attendance
+    from recaps.filed import events_missing_filed_recap
 
     now = now or timezone.now()
     cutoff = now - timedelta(days=max(1, min(int(days or 30), 180)))
@@ -165,7 +166,8 @@ def field_reliability(tenant_id: int | None, days: int = 30, *, now=None) -> dic
             on_time += at <= start + grace
 
     window = timedelta(hours=RECAP_ON_TIME_HOURS)
-    ends = dict(_wrapped_events(tenant_id, cutoff, now).values_list("id", "ended"))
+    events = _wrapped_events(tenant_id, cutoff, now)
+    ends = dict(events.values_list("id", "ended"))
     due = {
         eid: ends[eid]
         for eid in _checked_in(list(ends))
@@ -175,6 +177,10 @@ def field_reliability(tenant_id: int | None, days: int = 30, *, now=None) -> dic
     for event_id, at, _approved, _approved_at in _filed_recaps(list(due)):
         if event_id not in filed or at < filed[event_id]:
             filed[event_id] = at
+    # Same rule as demo_completion: when a request holds two copies of one
+    # demo and the recap is on the other copy, this one owes nothing.
+    unfiled = set(events_missing_filed_recap(events).values_list("id", flat=True))
+    due = {eid: end for eid, end in due.items() if eid in filed or eid in unfiled}
     recaps_on_time = sum(
         1 for eid, end in due.items() if eid in filed and filed[eid] <= end + window
     )

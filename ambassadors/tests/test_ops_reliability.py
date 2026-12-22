@@ -10,6 +10,7 @@ from ambassadors.models import AmbassadorEvent, Attendance, Source
 from ambassadors.ops_reliability import demo_completion, field_reliability
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
 from config.schema_client import schema_clients
+from events.models import Request, RequestStatus, RequestType
 from recaps.models import Recap
 
 QUERY = """query($t: ID, $d: Int!) { fieldReliability(tenantId: $t, days: $d) {
@@ -130,6 +131,29 @@ class TestFieldReliability(AmbassadorsGraphQLTestCase):
         out = demo_completion(self.tenant.id, 30, now=self.now)
         missing = missing_recap_events_queryset(now=self.now, tenant_id=self.tenant.id)
         assert out["booked"] - out["filed"] == missing.count() == 2
+
+    def test_second_copy_of_a_demo_owes_no_recap(self):
+        """Two events on one request, recap on one: both cards must agree."""
+        filed = self._shift(hours_ago=72, late=0, recap_after=2)
+        twin = self._shift(hours_ago=72, late=0)
+        self._shift(hours_ago=60, late=0)             # this one is owed
+        request = Request.objects.create(
+            name="R", tenant=self.tenant, date=filed.date, address="1 St",
+            start_time=filed.start_time, end_time=filed.end_time, created_by=self.sys,
+            request_type=RequestType.objects.create(
+                name="Demo", tenant=self.tenant, created_by=self.sys
+            ),
+            status=RequestStatus.objects.create(
+                name="Approved", slug="approved", tenant=self.tenant, created_by=self.sys
+            ),
+        )
+        type(filed).objects.filter(pk__in=[filed.pk, twin.pk]).update(request=request)
+
+        rel = field_reliability(self.tenant.id, 30, now=self.now)
+        done = demo_completion(self.tenant.id, 30, now=self.now)
+        assert rel["demos_due_recap"] == 2
+        assert rel["recaps_within_day"] == 1
+        assert rel["recaps_missing"] == 1 == done["booked"] - done["filed"]
 
     def test_nothing_measured(self):
         assert field_reliability(self.tenant.id, 30)["scheduled_shifts"] == 0
