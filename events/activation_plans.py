@@ -369,6 +369,8 @@ class ActivationPlanPipeline:
     staffed: int
     executed: int
     verified: int
+    # Stops that wrapped with no recap filed, by the /recaps/missing rule.
+    recaps_due: int = 0
 
 
 @strawberry.type
@@ -766,7 +768,12 @@ def _pipelines_by_plan_ids(
     if not plan_ids:
         return {}
     from recaps import models as rm
-    from recaps.filed import custom_filed_q, legacy_filed_q
+    from recaps.filed import (
+        MISSING_RECAPS_MAX_LOOKBACK_DAYS,
+        custom_filed_q,
+        legacy_filed_q,
+        missing_recap_events_queryset,
+    )
 
     drop_only_q = (
         Q(request_type__name__icontains="seed")
@@ -855,6 +862,17 @@ def _pipelines_by_plan_ids(
         )
     )
 
+    due = dict(
+        missing_recap_events_queryset(lookback_days=MISSING_RECAPS_MAX_LOOKBACK_DAYS)
+        .filter(request__in=models.Request.objects.filter(
+            activation_plan_id__in=plan_ids, deleted_at__isnull=True
+        ).exclude(drop_only_q))
+        .order_by()
+        .values("request__activation_plan_id")
+        .annotate(n=Count("request_id", distinct=True))
+        .values_list("request__activation_plan_id", "n")
+    )
+
     out: dict[int, ActivationPlanPipeline] = {
         int(pid): _empty_pipeline() for pid in plan_ids
     }
@@ -868,6 +886,7 @@ def _pipelines_by_plan_ids(
             staffed=int(row["staffed"] or 0),
             executed=int(row["executed"] or 0),
             verified=int(row["verified"] or 0),
+            recaps_due=int(due.get(pid, 0)),
         )
     return out
 

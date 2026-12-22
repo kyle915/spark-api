@@ -1,9 +1,12 @@
 """Activation Plan GraphQL + attach/filter tests."""
 
+from datetime import timedelta
+
 import pytest
 from django.utils import timezone
 
 from events import models as em
+from events.activation_plans import _pipeline_for_plan
 from events.tests.base import EventsGraphQLTestCase
 
 CREATE_PLAN = """
@@ -43,7 +46,7 @@ query Plans($tenantId: ID) {
     id
     name
     requestCount
-    pipeline { planned approved staffed executed verified }
+    pipeline { planned approved staffed executed verified recapsDue }
   }
 }
 """
@@ -83,6 +86,9 @@ class TestActivationPlans(EventsGraphQLTestCase):
         )
         self.approved = self.create_request_status(
             name="Approved", tenant=self.tenant, slug="approved"
+        )
+        self.scheduled = self.create_request_status(
+            name="Scheduled", tenant=self.tenant, slug="scheduled"
         )
         today = timezone.now().replace(hour=12, minute=0, second=0, microsecond=0)
         self.req_a = em.Request.objects.create(
@@ -168,6 +174,50 @@ class TestActivationPlans(EventsGraphQLTestCase):
         )
         assert filtered.errors is None, filtered.errors
         assert filtered.data["requests"]["totalCount"] == 2
+
+    def test_recaps_due_counts_only_stops_that_wrapped_without_one(self):
+        """A plan that is staffed but has not run yet owes no recaps."""
+        now = timezone.now()
+        plan = em.ActivationPlan.objects.create(
+            name="Due", tenant=self.tenant, created_by=self.sys
+        )
+
+        def stop(name, end, request_type=self.rt, **extra):
+            request = em.Request.objects.create(
+                name=name,
+                date=end,
+                address="1 Main",
+                coordinates=[0.0, 0.0],
+                request_type=request_type,
+                status=self.scheduled,
+                tenant=self.tenant,
+                activation_plan=plan,
+                created_by=self.sys,
+                **extra,
+            )
+            return em.Event.objects.create(
+                name=name,
+                request=request,
+                tenant=self.tenant,
+                date=end,
+                start_time=end - timedelta(hours=4),
+                end_time=end,
+                address="1 Main",
+                coordinates=[0.0, 0.0],
+                created_by=self.sys,
+            )
+
+        drop_type = em.RequestType.objects.create(
+            name="Case Drop", tenant=self.tenant, created_by=self.sys
+        )
+        stop("next week", now + timedelta(days=7))
+        stop("case drop", now - timedelta(days=2), request_type=drop_type)
+        assert _pipeline_for_plan(plan.pk).recaps_due == 0
+
+        stop("ran, no recap", now - timedelta(days=2))
+        stop("deleted", now - timedelta(days=2))
+        em.Request.objects.filter(name="deleted").update(deleted_at=now)
+        assert _pipeline_for_plan(plan.pk).recaps_due == 1
 
     @pytest.mark.asyncio
     async def test_multichannel_plan_add_case_drop_approve_and_results(self):
