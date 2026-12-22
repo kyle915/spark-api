@@ -25,7 +25,6 @@ from events.distributor_scope import (
     recap_distributor_q,
 )
 from events.models import Event
-from recaps.shared_answers import is_private_label
 from utils.db import run_offthread
 from utils.graphql.permissions import IsClientOrSparkAdmin
 from utils.graphql.mixins import resolve_id_to_int
@@ -478,20 +477,23 @@ def compute_upcoming_low_stock_shifts(
     chains: list[str] | None = None,
     include_unapproved: bool = False,
     own_events: Q | None = None,
+    staff_view: bool = False,
 ) -> list[UpcomingLowStockShift]:
-    """Cross-check shifts in the next ``hours`` against each store's latest shelf reading & signals."""
+    """Cross-check shifts in the next ``hours`` against each store's latest shelf reading & signals.
+
+    A brand is warned from the recaps in its program report. With ``staff_view``,
+    from every approved recap; with ``include_unapproved``, from those in review
+    too."""
     from django.db.models import Q
     from django.db.models.functions import Coalesce
     from django.utils import timezone
 
     from events.venue_day import venue_local_date
-    from recaps.models import CustomFieldValue, CustomRecap, CustomRecapFile
+    from recaps.feedback_themes import _client_visible
+    from recaps.models import CustomRecap, CustomRecapFile
     from recaps.shelf_check import SHELF_CATEGORY_IREGEX, _image_q, effective_answers
     from recaps.store_places import store_headers_bulk, tenant_places
-    from recaps.store_signals import (
-        heuristic_extract_store_signals,
-        normalize_store_signals,
-    )
+    from recaps.saved_text import read_signals
     from recaps.tenant_overview import _approved_only
 
     ref_now = now or timezone.now()
@@ -569,6 +571,8 @@ def compute_upcoming_low_stock_shifts(
                 Q(id__in=direct_ev_ids)
                 | (Q(request_id__in=req_ids) if req_ids else Q(pk__in=[]))
             )
+            if own_events is not None:
+                hist_ev_qs = hist_ev_qs.filter(own_events)
             hist_ev_to_skey: dict[int, str] = {}
             for epk, rpk in hist_ev_qs.values_list("id", "request_id"):
                 sk = (
@@ -588,7 +592,11 @@ def compute_upcoming_low_stock_shifts(
                 created_at__gte=lookback_cutoff,
             )
             if not include_unapproved:
-                recap_qs = _approved_only(recap_qs, "")
+                recap_qs = (
+                    _approved_only(recap_qs, "")
+                    if staff_view
+                    else _client_visible(recap_qs, "event__", "", None)
+                )
             recent_recaps = list(
                 recap_qs.select_related("event")
                 .order_by("-event__date", "-created_at", "-id")[:400]
@@ -597,21 +605,18 @@ def compute_upcoming_low_stock_shifts(
                 continue
 
             recap_ids = [r.id for r in recent_recaps]
-            missing_sig_ids = [r.id for r in recent_recaps if r.store_signals is None]
-            text_by_rid: dict[int, list[str]] = {}
-            if missing_sig_ids:
-                for rid, fname, val in CustomFieldValue.objects.filter(
-                    custom_recap_id__in=missing_sig_ids
-                ).values_list("custom_recap_id", "custom_field__name", "value"):
-                    v = (val or "").strip()
-                    if (
-                        len(v) >= 8
-                        and not v.startswith("data:image/")
-                        and not is_private_label(fname)
-                    ):
-                        text_by_rid.setdefault(int(rid), []).append(
-                            f"{fname}: {v}" if fname else v
-                        )
+            # Only the newest recap of a store is asked for its signals.
+            newest_by_store: dict[str, CustomRecap] = {}
+            for recap in recent_recaps:
+                sk = hist_ev_to_skey.get(int(recap.event_id or 0))
+                if sk:
+                    newest_by_store.setdefault(sk, recap)
+            signals = read_signals(
+                {r.id: r.store_signals for r in newest_by_store.values()},
+                tenant_id=tid,
+                staff=include_unapproved or staff_view,
+                kinds=("stockout_risk",),
+            )
 
             shelf_by_rid: dict[int, list[dict]] = {}
             for rf in (
@@ -631,7 +636,6 @@ def compute_upcoming_low_stock_shifts(
 
             latest_shelf_by_store: dict[str, tuple[list[dict], str]] = {}
             latest_signal_by_store: dict[str, tuple[str, str]] = {}
-            inspected_signal_store: set[str] = set()
 
             for recap in recent_recaps:
                 sk = hist_ev_to_skey.get(int(recap.event_id or 0))
@@ -652,15 +656,8 @@ def compute_upcoming_low_stock_shifts(
                 if sk not in latest_shelf_by_store and recap.id in shelf_by_rid:
                     latest_shelf_by_store[sk] = (shelf_by_rid[recap.id], day_iso)
 
-                if sk not in inspected_signal_store:
-                    inspected_signal_store.add(sk)
-                    sig = (
-                        normalize_store_signals(recap.store_signals)
-                        if isinstance(recap.store_signals, dict)
-                        else heuristic_extract_store_signals(
-                            "\n".join(text_by_rid.get(recap.id, []))
-                        )
-                    )
+                if recap is newest_by_store[sk]:
+                    sig = signals[recap.id]
                     stock_b = sig.get("stockout_risk") or {}
                     if stock_b.get("flagged") and stock_b.get("detail"):
                         latest_signal_by_store[sk] = (
@@ -1411,6 +1408,7 @@ class LiveBoardQueries:
                 chains=chains,
                 include_unapproved=False,
                 own_events=own_events,
+                staff_view=bool(is_admin),
             )
 
             return ClientLiveSummary(

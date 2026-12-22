@@ -39,6 +39,7 @@ from spark_mcp.tools import (
     ToolInputError,
     get_recommended_next_actions,
 )
+from utils.tests.recap_answers import add_signal_answer
 
 
 def _ctx(**kwargs) -> ToolContext:
@@ -987,6 +988,9 @@ def test_recommended_next_actions_db_end_to_end_and_isolation():
         },
         created_by=sys_user,
     )
+
+    for recap in recap_models.CustomRecap.objects.filter(store_signals__isnull=False):
+        add_signal_answer(recap)
 
     # Engaged shared buyer deck
     BuyerPitchDeck.objects.create(

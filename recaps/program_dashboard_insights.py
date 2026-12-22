@@ -1078,12 +1078,14 @@ def compute_program_dashboard_insights(
     chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
     hide_spend: bool = False,
+    every_recap: bool = False,
 ) -> dict[str, Any]:
     """Compute all 4 Program Dashboard Insights panels for a tenant & filter window."""
     from events.retailer_aliases import accepted_alias_map
     from django.db.models import Exists, OuterRef
 
     from pilot.models import BrandCostLine, CanonicalVisit, RetailerSalesRow
+    from pilot.visible_rows import supported_cost_counted, visits_counted
     from recaps.cohort_analytics import _banner_for_fact, _matches_territory
     from recaps.explain_facts import recap_facts
     from recaps.models import CustomRecapFile, ReceiptReading
@@ -1451,10 +1453,13 @@ def compute_program_dashboard_insights(
     labor_missing = False
     suppress_spend = bool(hide_spend or distributor_ids)
     if not suppress_spend and tot_visits > 0:
-        cv_qs = CanonicalVisit.objects.filter(
-            tenant_id=tenant_id,
-            exclude_from_aggregates=False,
-        ).exclude(status=CanonicalVisit.STATUS_CANCELLED)
+        cv_qs = visits_counted(
+            CanonicalVisit.objects.filter(
+                tenant_id=tenant_id,
+                exclude_from_aggregates=False,
+            ).exclude(status=CanonicalVisit.STATUS_CANCELLED),
+            every_recap=every_recap,
+        )
         if start is not None:
             cv_qs = cv_qs.filter(visit_date__gte=start)
         if end is not None:
@@ -1469,8 +1474,9 @@ def compute_program_dashboard_insights(
             )
         )
         for cost, chain_lbl, store_lbl, fee in cv_qs.annotate(
-            _has_fee=has_fee
-        ).values_list("cached_supported_cost", "chain_label", "store_label", "_has_fee"):
+            _has_fee=has_fee,
+            _cost=supported_cost_counted(every_recap=every_recap),
+        ).values_list("_cost", "chain_label", "store_label", "_has_fee"):
             if chains_low:
                 hay = f"{chain_lbl or ''} {store_lbl or ''}".casefold()
                 if not any(ch in hay for ch in chains_low):
@@ -2199,6 +2205,7 @@ class ProgramDashboardInsightsQueries:
                 "end": end_d.isoformat() if end_d else None,
                 "states": clean_states,
                 "chains": clean_chains,
+                "every_recap": bool(staff),
             }
             if dids:
                 cache_params["dist"] = sorted({int(d) for d in dids})
@@ -2219,6 +2226,7 @@ class ProgramDashboardInsightsQueries:
                     end_d,
                     states=states,
                     chains=chains,
+                    every_recap=bool(staff),
                     **extra_kw,
                 ),
                 deepcopy_result=False,

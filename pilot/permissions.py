@@ -49,6 +49,24 @@ class ResolvedWorkspaceAccess:
     can_approve_recaps: bool
     can_approve_finance: bool
     can_approve_spend: bool
+    # A report sent to the brand's own people, whoever's access builds it.
+    for_brand_readers: bool = False
+
+    @property
+    def sees_every_recap(self) -> bool:
+        """Ignite staff. For everyone else a report counts only what comes from
+        recaps the brand may open (see ``pilot.visible_rows``)."""
+        return self.is_ignite_admin and not self.for_brand_readers
+
+    @property
+    def list_scope(self) -> dict[str, bool]:
+        """What the lists somebody works from keep (``pilot.visible_rows``). A
+        partner agency keeps all of its own visits, and a brand that approves
+        its own recaps keeps the visits that wait for this."""
+        return {
+            "every_recap": self.sees_every_recap or self.is_provider_scoped,
+            "waiting": not (self.is_ignite_admin or self.is_legacy_managed_member),
+        }
 
     def recap_filter(self, prefix: str = "") -> dict[str, Any]:
         """The recaps of this brand that the caller works with, as filter

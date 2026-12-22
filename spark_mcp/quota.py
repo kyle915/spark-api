@@ -55,12 +55,17 @@ def _ops_day_start(now: datetime) -> datetime:
     return datetime.combine(local.date(), time.min, tzinfo=OPS_TZ)
 
 
-def used_today(tenant_id: int, now: datetime | None = None) -> int:
+def used_today(
+    tenant_id: int,
+    now: datetime | None = None,
+    *,
+    statuses: tuple[str, ...] = COUNTED,
+) -> int:
     now = now or timezone.now()
     return McpToolCall.objects.filter(
         tenant_id=tenant_id,
         created_at__gte=_ops_day_start(now),
-        status__in=COUNTED,
+        status__in=statuses,
     ).count()
 
 
@@ -82,7 +87,12 @@ def check(connection, now: datetime | None = None) -> Verdict:
             retry_after_seconds=60,
         )
     daily = conf.daily_calls_per_tenant()
-    if used_today(connection.tenant_id, now) >= daily:
+    # Calls refused for their arguments have the same limit, counted apart.
+    if (
+        used_today(connection.tenant_id, now) >= daily
+        or used_today(connection.tenant_id, now, statuses=(McpToolCall.STATUS_DENIED,))
+        >= daily
+    ):
         tomorrow = _ops_day_start(now) + timedelta(days=1)
         return Verdict(
             False,

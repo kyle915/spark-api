@@ -896,6 +896,8 @@ def visit_answer(photo_answers: list[dict]) -> dict:
 
     On shelf: yes when any photo shows the product; no only when every photo
     says no; otherwise unclear. Price tag: yes when any photo shows one.
+    Gap on the shelf: yes when any photo shows one; no only when every photo
+    says no; otherwise unclear.
     """
     on_shelf = [a["product_on_shelf"] for a in photo_answers]
     if YES in on_shelf:
@@ -904,11 +906,19 @@ def visit_answer(photo_answers: list[dict]) -> dict:
         product = NO
     else:
         product = UNCLEAR
+    gaps = [a.get("out_of_stock_gap") for a in photo_answers]
+    if YES in gaps:
+        gap = YES
+    elif gaps and all(g == NO for g in gaps):
+        gap = NO
+    else:
+        gap = UNCLEAR
     return {
         "product_on_shelf": product,
         "price_tag_visible": YES
         if any(a["price_tag_visible"] == YES for a in photo_answers)
         else UNCLEAR,
+        "out_of_stock_gap": gap,
     }
 
 

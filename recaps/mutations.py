@@ -13,6 +13,7 @@ from django.db import transaction
 from django.utils import timezone as django_timezone
 
 from recaps.recap_ai import kick_recap_feedback_extract
+from recaps.saved_text import refresh_saved_text
 from recaps import co_activation
 from recaps import types
 from recaps import models
@@ -1396,6 +1397,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 delete_blob(blob_name)
         if edit_changes:
             await sync_to_async(metric_edits.refresh_after_edit)(recap)
+        await sync_to_async(refresh_saved_text)(recap)
 
         if recap.filling_for_ambassador or recap.late or recap.incomplete:
             await self._apply_time_based_recap_payment_rule(
@@ -2607,6 +2609,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 delete_blob(blob_name)
         if edit_changes:
             await sync_to_async(metric_edits.refresh_after_edit)(custom_recap)
+        await sync_to_async(refresh_saved_text)(custom_recap)
         try:
             from events.recap_store_geocoder import schedule_event_store_resolution
 
@@ -4166,6 +4169,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 return recap
 
         recap = await approve_recap_transaction()
+        await sync_to_async(refresh_saved_text)(recap)
 
         # After the approval save (which writes the whole in-memory row) and
         # before the notify below re-reads it, so the client's email names
@@ -4326,6 +4330,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 return next(r for r in siblings if r.id == custom_recap.id)
 
         custom_recap = await approve_custom_recap_transaction()
+        await sync_to_async(refresh_saved_text)(*siblings)
 
         # After the approval save (which writes the whole in-memory row) and
         # before the notify below re-reads it, so the client's email names

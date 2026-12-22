@@ -15,6 +15,11 @@ from datetime import timedelta
 from django.utils import timezone
 
 from recaps.shelf_check import NO, UNCLEAR, effective_answers, visit_answer
+from recaps.store_playbook import (
+    Viewer,
+    build_store_playbook_for_event,
+    recaps_for_viewer,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +58,9 @@ def _resources(event) -> list[dict]:
     return build_checkin_resources(tenant)
 
 
-def _last_shelf_visit(event) -> dict | None:
+def _last_shelf_visit(
+    event, viewer: Viewer = "ambassador", distributor_ids: list[int] | None = None
+) -> dict | None:
     """Most recent approved retail shelf visit at the same address."""
     from recaps.models import CustomRecap, CustomRecapFile
     from recaps.shelf_check import SHELF_CATEGORY_IREGEX, _image_q, retail_recap_q
@@ -66,9 +73,11 @@ def _last_shelf_visit(event) -> dict | None:
     since = timezone.now().date() - timedelta(days=_LAST_SHELF_LOOKBACK_DAYS)
     event_id = getattr(event, "id", None)
     qs = (
-        CustomRecap.objects.filter(tenant_id=tenant_id)
-        .filter(retail_recap_q())
-        .filter(approved=True, archived_at__isnull=True)
+        recaps_for_viewer(
+            CustomRecap.objects.filter(tenant_id=tenant_id).filter(retail_recap_q()),
+            viewer,
+            distributor_ids,
+        )
         .filter(event__date__gte=since)
         .exclude(event_id=event_id)
         .select_related("event", "event__request", "event__retailer")
@@ -145,7 +154,12 @@ def _stock_risk(event, last_shelf: dict | None) -> dict | None:
     }
 
 
-def build_store_prep_kit(event) -> dict:
+def build_store_prep_kit(
+    event,
+    *,
+    viewer: Viewer = "ambassador",
+    distributor_ids: list[int] | None = None,
+) -> dict:
     """Public prep-kit DTO for check-in context / GraphQL / job-board shifts."""
     empty = {
         "logisticsNotes": "",
@@ -173,7 +187,7 @@ def build_store_prep_kit(event) -> dict:
 
     last_shelf = None
     try:
-        last_shelf = _last_shelf_visit(event)
+        last_shelf = _last_shelf_visit(event, viewer, distributor_ids)
     except Exception:  # noqa: BLE001
         logger.exception("store prep kit last shelf failed event=%s", getattr(event, "id", None))
 
@@ -204,10 +218,11 @@ def build_store_prep_kit(event) -> dict:
 
     store_playbook = None
     try:
-        from recaps.store_playbook import build_store_playbook_for_event
-
         store_playbook = build_store_playbook_for_event(
-            event, logistics_notes=logistics
+            event,
+            logistics_notes=logistics,
+            viewer=viewer,
+            distributor_ids=distributor_ids,
         )
     except Exception:  # noqa: BLE001 — playbook is optional chrome
         logger.exception(

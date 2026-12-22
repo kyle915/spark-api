@@ -7,6 +7,9 @@ dashboard and the report offer, for every brand with recent approved recaps.
 A range whose comments have not changed since the last build costs nothing:
 ``get_feedback_themes`` finds the stored row and returns.
 
+Before that it makes the feedback tags of recaps whose comments were corrected
+after they were filed (``recaps.saved_text``).
+
 Cron (a few times a day) → ``/internal/cron/prebuild-feedback-themes``.
 Sends nothing to anyone.
 """
@@ -28,6 +31,8 @@ RANGE_DAYS = (7, 30, 90, 182)
 # only "past the deadline" let the last range start with seconds to spare and
 # run the request into a 504.
 RANGE_HEADROOM_SECONDS = 60
+# The tags of corrected recaps come first and may take this much of the budget.
+TAGS_SECONDS = 45
 
 
 def ranges_for(today: date) -> list[tuple[date, date]]:
@@ -61,11 +66,24 @@ class Command(BaseCommand):
             source_hash,
         )
         from recaps.models import CustomRecap, Recap
+        from recaps.saved_text import make_waiting_tags, waiting_tags
         from tenants.models import TenantFeedbackThemes
 
         today = _ops_today()
         since = today - timedelta(days=opts["days"])
-        deadline = time.monotonic() + max(10, opts["max_seconds"])
+        budget = max(10, opts["max_seconds"])
+        started = time.monotonic()
+        deadline = started + budget
+
+        waiting = waiting_tags(opts["tenant"]).count()
+        if waiting:
+            made = 0
+            if not opts["dry_run"]:
+                made = make_waiting_tags(
+                    tenant_id=opts["tenant"],
+                    until=started + min(TAGS_SECONDS, budget - RANGE_HEADROOM_SECONDS),
+                )
+            self.stdout.write(f"feedback tags: {waiting} waiting, {made} made")
 
         if opts["tenant"]:
             tenant_ids = [opts["tenant"]]

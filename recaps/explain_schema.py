@@ -437,9 +437,14 @@ class DashboardExplainQueries:
             items = compute_sample_next(
                 target,
                 _today(),
+                client_view=not staff,
                 **sample_kw,
             )
-            scope_key = _scoped_window_key("all", norm_states, norm_chains, dids)
+            # A brand's list can differ from the staff one, so the written
+            # reasons of each are kept apart.
+            scope_key = _scoped_window_key(
+                "all" if staff else "client", norm_states, norm_chains, dids
+            )
             written = {
                 w.key: w.text
                 for w in explain_text.write(

@@ -67,7 +67,7 @@ def test_portfolio_prior_window_deltas(monkeypatch):
         lambda user, requested_tenant_ids=None: (fake_tenants, True),
     )
     monkeypatch.setattr(portfolio, "_bulk_budget_targets", lambda tids, m: {101: Decimal("1000"), 102: Decimal("1000")})
-    monkeypatch.setattr(portfolio, "_bulk_spend_by_tenant", lambda tids, s, e: {101: Decimal("500"), 102: Decimal("500")})
+    monkeypatch.setattr(portfolio, "_bulk_spend_by_tenant", lambda tids, s, e, **_kw: {101: Decimal("500"), 102: Decimal("500")})
     monkeypatch.setattr(portfolio, "_bulk_upcoming_shifts", lambda tids, s, e: {101: 3, 102: 2})
     monkeypatch.setattr(portfolio, "_bulk_pending_recaps", lambda tids: {101: 1, 102: 0})
     monkeypatch.setattr(portfolio, "_bulk_pos_active_imports", lambda tids: {101: 1, 102: 0})

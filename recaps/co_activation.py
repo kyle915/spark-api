@@ -28,6 +28,7 @@ import uuid
 from events.models import Event, EventStatus, EventType, Product, RequestCoBrand
 from recaps import models as rmodels
 from recaps.photo_reuse import normalize_content_sha256
+from recaps.saved_text import clear_saved_text
 from recaps.mutation_parts.file_categories import (
     _resolve_explicit_file_recap_category,
     _resolve_file_recap_category,
@@ -380,6 +381,7 @@ def _write_slice(
         slice_recap.updated_by = actor
         slice_recap.save()
         rmodels.CustomFieldValue.objects.filter(custom_recap=slice_recap).delete()
+        clear_saved_text(slice_recap)
         rmodels.CustomRecapProductSample.objects.filter(
             custom_recap=slice_recap
         ).delete()

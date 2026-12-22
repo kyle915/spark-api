@@ -762,6 +762,8 @@ def _empty_pipeline() -> ActivationPlanPipeline:
 
 def _pipelines_by_plan_ids(
     plan_ids: list[int],
+    *,
+    client_view: bool = False,
 ) -> dict[int, ActivationPlanPipeline]:
     """Aggregate pipeline counts for live (non-deleted) requests across plans in ONE SQL query.
 
@@ -769,6 +771,9 @@ def _pipelines_by_plan_ids(
     staffing or field recaps: once approved they count as ready/staffed, and
     once marked delivered (status__slug='done') they count as executed &
     verified.
+
+    With ``client_view``, a recap on an event kept off the dashboard does not
+    make a stop verified: its results do not count toward the plan either.
     """
     if not plan_ids:
         return {}
@@ -809,6 +814,13 @@ def _pipelines_by_plan_ids(
         approved=True,
         archived_at__isnull=True,
     )
+    if client_view:
+        from recaps.feedback_themes import _client_visible
+
+        verified_legacy, verified_custom = (
+            _client_visible(rows, "event__", "", None, include_non_aggregate=True)
+            for rows in (verified_legacy, verified_custom)
+        )
 
     rows = (
         models.Request.objects.filter(
@@ -896,18 +908,29 @@ def _pipelines_by_plan_ids(
     return out
 
 
-def _pipeline_for_plan(plan_id: int) -> ActivationPlanPipeline:
+def _pipeline_for_plan(
+    plan_id: int, *, client_view: bool = False
+) -> ActivationPlanPipeline:
     """Aggregate pipeline counts for live (non-deleted) requests on one plan."""
-    return _pipelines_by_plan_ids([plan_id]).get(plan_id, _empty_pipeline())
+    return _pipelines_by_plan_ids([plan_id], client_view=client_view).get(
+        plan_id, _empty_pipeline()
+    )
 
 
-def _request_recaps_for_reporting(req, *, approved_only: bool) -> tuple[list, list]:
-    """Return (legacy_recaps, custom_recaps) for one prefetched Request."""
+def _request_recaps_for_reporting(
+    req, *, approved_only: bool, client_view: bool = False
+) -> tuple[list, list]:
+    """Return (legacy_recaps, custom_recaps) for one prefetched Request.
+
+    ``client_view`` leaves out events kept off the dashboard, as the brand's
+    program report does."""
     from recaps.report_service import _all, _client_visible
 
     legacy: list = []
     custom: list = []
     for ev in _all(req, "event_set"):
+        if client_view and ev.exclude_from_dashboard:
+            continue
         for r in _all(ev, "recaps"):
             if getattr(r, "archived_at", None) is not None:
                 continue
@@ -928,6 +951,7 @@ def _outcomes_by_plan_ids(
     *,
     approved_only: bool,
     include_internal_labor: bool = False,
+    client_view: bool = False,
 ) -> dict[int, ActivationPlanOutcomeSummary]:
     """Bulk-compute live outcomes + channel counts for a batch of plan IDs."""
     if not plan_ids:
@@ -988,7 +1012,7 @@ def _outcomes_by_plan_ids(
         b["spend"] += _parse_money_float(getattr(req, "account_spend_amount", None))
 
         legacy, custom = _request_recaps_for_reporting(
-            req, approved_only=approved_only
+            req, approved_only=approved_only, client_view=client_view
         )
         tid = getattr(req, "tenant_id", None)
         if tid not in confirmed_by_tenant:
@@ -1045,13 +1069,14 @@ def _serialize_plan(
     *,
     approved_only: bool = False,
     include_internal_labor: bool = False,
+    client_view: bool = False,
     outcomes_override: ActivationPlanOutcomeSummary | None = None,
     pipeline_override: ActivationPlanPipeline | None = None,
 ) -> ActivationPlanType:
     pipe = (
         pipeline_override
         if pipeline_override is not None
-        else _pipeline_for_plan(plan.id)
+        else _pipeline_for_plan(plan.id, client_view=client_view)
     )
     outcomes = (
         outcomes_override
@@ -1060,6 +1085,7 @@ def _serialize_plan(
             [plan.id],
             approved_only=approved_only,
             include_internal_labor=include_internal_labor,
+            client_view=client_view,
         ).get(plan.id, _empty_outcomes())
     )
     owner = getattr(plan, "owner", None)
@@ -1114,6 +1140,7 @@ def _build_plan_results(
     *,
     approved_only: bool,
     include_internal_labor: bool = False,
+    client_view: bool = False,
 ) -> ActivationPlanResultsType:
     """Aggregate complete plan-scoped campaign outcomes, channels, photos & quotes (cached)."""
     cache_params = {
@@ -1121,6 +1148,7 @@ def _build_plan_results(
         "updated_at": str(getattr(plan, "updated_at", "") or ""),
         "approved_only": bool(approved_only),
         "include_internal_labor": bool(include_internal_labor),
+        "client_view": bool(client_view),
     }
     return cached_tenant_report(
         "activation_plan_results",
@@ -1130,6 +1158,7 @@ def _build_plan_results(
             plan,
             approved_only=approved_only,
             include_internal_labor=include_internal_labor,
+            client_view=client_view,
         ),
         ttl=300,
         domain="all",
@@ -1141,6 +1170,7 @@ def _build_plan_results_uncached(
     *,
     approved_only: bool,
     include_internal_labor: bool = False,
+    client_view: bool = False,
 ) -> ActivationPlanResultsType:
     """Uncached aggregation of plan-scoped campaign outcomes, channels, photos & quotes."""
     from recaps.report_service import (
@@ -1156,7 +1186,7 @@ def _build_plan_results_uncached(
         report_request_queryset,
     )
 
-    pipe = _pipeline_for_plan(plan.id)
+    pipe = _pipeline_for_plan(plan.id, client_view=client_view)
     requests = list(
         report_request_queryset()
         .filter(activation_plan_id=plan.id, deleted_at__isnull=True)
@@ -1227,7 +1257,7 @@ def _build_plan_results_uncached(
         week_key = _week_monday_iso(effective_dt)
 
         legacy, custom = _request_recaps_for_reporting(
-            req, approved_only=approved_only
+            req, approved_only=approved_only, client_view=client_view
         )
         all_legacy.extend(legacy)
         all_custom.extend(custom)
@@ -1699,17 +1729,21 @@ class ActivationPlanQueries:
                 ]
             )
             plan_ids = [p.id for p in rows]
-            pipelines_map = _pipelines_by_plan_ids(plan_ids)
+            pipelines_map = _pipelines_by_plan_ids(
+                plan_ids, client_view=not is_admin
+            )
             outcomes_map = _outcomes_by_plan_ids(
                 plan_ids,
                 approved_only=not is_admin,
                 include_internal_labor=is_admin,
+                client_view=not is_admin,
             )
             return [
                 _serialize_plan(
                     p,
                     approved_only=not is_admin,
                     include_internal_labor=is_admin,
+                    client_view=not is_admin,
                     outcomes_override=outcomes_map.get(p.id, _empty_outcomes()),
                     pipeline_override=pipelines_map.get(p.id, _empty_pipeline()),
                 )
@@ -1753,6 +1787,7 @@ class ActivationPlanQueries:
                 plan,
                 approved_only=not is_admin,
                 include_internal_labor=is_admin,
+                client_view=not is_admin,
             )
 
         return await run_offthread(_get)
@@ -1792,6 +1827,7 @@ class ActivationPlanQueries:
                 plan,
                 approved_only=not is_admin,
                 include_internal_labor=is_admin,
+                client_view=not is_admin,
             )
 
         return await run_offthread(_get)
@@ -1853,6 +1889,7 @@ class ActivationPlanQueries:
                 plan,
                 approved_only=not is_admin,
                 include_internal_labor=is_admin,
+                client_view=not is_admin,
             )
             kpis = results.kpis
             target_events = plan.target_count
@@ -3206,6 +3243,7 @@ class ActivationPlanMutations:
                     plan,
                     approved_only=not is_admin,
                     include_internal_labor=is_admin,
+                    client_view=not is_admin,
                 )
                 if plan is not None
                 else None

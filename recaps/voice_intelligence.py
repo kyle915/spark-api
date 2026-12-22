@@ -484,8 +484,12 @@ def build_voice_intelligence(
     states: list[str] | None = None,
     chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
+    staff: bool = False,
 ) -> dict[str, Any]:
-    """Query approved recaps + ``RecapAiReview.feedback_extract`` for ``tenant_id``."""
+    """Query approved recaps + ``RecapAiReview.feedback_extract`` for ``tenant_id``.
+
+    ``staff`` reads the saved tags as they are. Everybody else gets the tags the
+    comments still bear out (:func:`recaps.recap_ai.client_extracts`)."""
     from recaps.report_cache import cached_tenant_report
     from utils.graphql.territory import normalize_chains, normalize_states
 
@@ -502,6 +506,8 @@ def build_voice_intelligence(
         cache_params["chains"] = norm_chains
     if norm_dist is not None:
         cache_params["dist"] = norm_dist
+    if staff:
+        cache_params["staff"] = True
 
     return cached_tenant_report(
         "tenant_voice_intelligence",
@@ -514,6 +520,7 @@ def build_voice_intelligence(
             states=norm_states or None,
             chains=norm_chains or None,
             distributor_ids=norm_dist,
+            staff=staff,
         ),
         deepcopy_result=False,
         domain="core_recaps",
@@ -528,6 +535,7 @@ def _build_voice_intelligence_uncached(
     states: list[str] | None = None,
     chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
+    staff: bool = False,
 ) -> dict[str, Any]:
     """Uncached aggregation of approved recaps + ``RecapAiReview.feedback_extract``."""
     from recaps.models import (
@@ -538,6 +546,7 @@ def _build_voice_intelligence_uncached(
         RecapAiReview,
     )
     from recaps.feedback_themes import _client_visible
+    from recaps.recap_ai import client_extracts
     from recaps.tenant_overview import _inclusive_dates_to_window
     from utils.graphql.territory import recap_chains_q, recap_states_q
     from spark_mcp.privacy import Scrubber
@@ -598,21 +607,22 @@ def _build_voice_intelligence_uncached(
     custom_ids = [r["id"] for r in custom_meta]
     legacy_ids = [r["id"] for r in legacy_meta]
 
-    reviews_custom: dict[int, dict[str, Any]] = {}
-    if custom_ids:
-        for rid, ext in RecapAiReview.objects.filter(
-            is_custom=True, recap_id__in=custom_ids, feedback_extract__isnull=False
-        ).values_list("recap_id", "feedback_extract"):
-            if isinstance(ext, dict):
-                reviews_custom[int(rid)] = ext
+    def _extracts(ids: list[int], is_custom: bool) -> dict[int, dict[str, Any]]:
+        if not ids:
+            return {}
+        saved = {
+            int(rid): (ext, digest)
+            for rid, ext, digest in RecapAiReview.objects.filter(
+                is_custom=is_custom, recap_id__in=ids, feedback_extract__isnull=False
+            ).values_list("recap_id", "feedback_extract", "feedback_source_hash")
+            if isinstance(ext, dict)
+        }
+        if staff:
+            return {rid: ext for rid, (ext, _digest) in saved.items()}
+        return client_extracts(saved, is_custom) if saved else {}
 
-    reviews_legacy: dict[int, dict[str, Any]] = {}
-    if legacy_ids:
-        for rid, ext in RecapAiReview.objects.filter(
-            is_custom=False, recap_id__in=legacy_ids, feedback_extract__isnull=False
-        ).values_list("recap_id", "feedback_extract"):
-            if isinstance(ext, dict):
-                reviews_legacy[int(rid)] = ext
+    reviews_custom = _extracts(custom_ids, True)
+    reviews_legacy = _extracts(legacy_ids, False)
 
     custom_skus: dict[int, list[str]] = defaultdict(list)
     if reviews_custom:
@@ -746,7 +756,7 @@ class VoiceIntelligenceQueries:
         states: list[str] | None = None,
         chains: list[str] | None = None,
     ) -> TenantVoiceIntelligence:
-        from brand_chat.service import resolve_tenant
+        from brand_chat.service import is_admin, resolve_tenant
         from events.distributor_scope import user_distributor_ids
 
         user = info.context.request.user
@@ -765,6 +775,7 @@ class VoiceIntelligenceQueries:
                 states=states,
                 chains=chains,
                 distributor_ids=dids,
+                staff=is_admin(user),
             )
             return _to_gql(tenant_id, payload)
 

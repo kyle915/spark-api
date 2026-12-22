@@ -26,6 +26,11 @@ from pilot.models import (
     StoreRecommendationAction,
 )
 from pilot.permissions import ResolvedWorkspaceAccess
+from pilot.visible_rows import (
+    cost_lines_by_visit,
+    drop_hidden_numbers,
+    visits_counted,
+)
 
 GroupBy = Literal["retailer", "market", "sku"]
 PaceStatus = Literal["on_track", "under_booked", "over_booked", "no_target"]
@@ -298,6 +303,7 @@ def _visits_qs(
         .exclude(status=CanonicalVisit.STATUS_CANCELLED)
         .select_related("retailer")
     )
+    qs = visits_counted(qs, every_recap=access.sees_every_recap)
     if states:
         clean_st = [s.strip().upper() for s in states if s and s.strip()]
         if clean_st:
@@ -319,6 +325,7 @@ def _spent_for_visits(
     today: date,
     visit_ids: list[int] | None = None,
     lines_by_visit: dict[int, list[BrandCostLine]] | None = None,
+    every_recap: bool = False,
 ) -> tuple[Decimal, int]:
     """Return (spent, incomplete_visit_count) for the given visit queryset or list.
 
@@ -335,10 +342,11 @@ def _spent_for_visits(
         return ZERO, 0
 
     if lines_by_visit is None:
-        lines = BrandCostLine.objects.filter(canonical_visit_id__in=resolved_ids)
-        by_visit: dict[int, list[BrandCostLine]] = {}
-        for line in lines:
-            by_visit.setdefault(line.canonical_visit_id, []).append(line)
+        by_visit = cost_lines_by_visit(
+            visits_seq,
+            BrandCostLine.objects.filter(canonical_visit_id__in=resolved_ids),
+            every_recap=every_recap,
+        )
     else:
         by_visit = lines_by_visit
 
@@ -455,11 +463,14 @@ def _committed_amount(
     future_ids = [v.id for v in future]
     lines_by_visit: dict[int, list[BrandCostLine]] = {}
     if future_ids:
-        for line in BrandCostLine.objects.filter(
-            canonical_visit_id__in=future_ids,
-            amount__isnull=False,
-        ):
-            lines_by_visit.setdefault(line.canonical_visit_id, []).append(line)
+        lines_by_visit = cost_lines_by_visit(
+            future,
+            BrandCostLine.objects.filter(
+                canonical_visit_id__in=future_ids,
+                amount__isnull=False,
+            ),
+            every_recap=access.sees_every_recap,
+        )
     return _committed_from_preloaded(
         visits=future,
         lines_by_visit=lines_by_visit,
@@ -567,10 +578,13 @@ def _load_bulk_pacing_bundle(
 
     lines_by_visit: dict[int, list[BrandCostLine]] = {}
     if all_visits:
-        for line in BrandCostLine.objects.filter(
-            canonical_visit_id__in=[v.id for v in all_visits]
-        ):
-            lines_by_visit.setdefault(line.canonical_visit_id, []).append(line)
+        lines_by_visit = cost_lines_by_visit(
+            all_visits,
+            BrandCostLine.objects.filter(
+                canonical_visit_id__in=[v.id for v in all_visits]
+            ),
+            every_recap=access.sees_every_recap,
+        )
 
     open_rebooks = _load_open_rebooks(access)
     targets_by_month = _load_targets_for_months(access.tenant.id, month_starts)
@@ -863,6 +877,7 @@ def compute_roi_leaderboard(
         recap_window,
     )
 
+    drop_hidden_numbers(visits)
     fill_visit_outcomes(
         visits, recap_outcomes_by_event(access.tenant.id, *recap_window(start, end))
     )
@@ -871,10 +886,11 @@ def compute_roi_leaderboard(
         lines_by_visit = preloaded_lines_by_visit
     else:
         visit_ids = [v.id for v in visits]
-        lines = list(BrandCostLine.objects.filter(canonical_visit_id__in=visit_ids))
-        lines_by_visit = {}
-        for line in lines:
-            lines_by_visit.setdefault(line.canonical_visit_id, []).append(line)
+        lines_by_visit = cost_lines_by_visit(
+            visits,
+            BrandCostLine.objects.filter(canonical_visit_id__in=visit_ids),
+            every_recap=access.sees_every_recap,
+        )
 
     finish = (
         _withhold_cost_rates

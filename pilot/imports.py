@@ -990,12 +990,16 @@ def sync_existing_events_to_canonical_visits(tenant: Tenant) -> int:
     return synced
 
 
-def brand_included_visits_queryset(tenant: Tenant):
+def brand_included_visits_queryset(tenant: Tenant, *, every_recap: bool = False):
     """Canonical completed visits counted in combined brand reporting:
     - excludes cancelled/archived/draft visits
     - excludes visits with `exclude_from_aggregates=True` (legacy 3rd-party exclusion)
     - excludes visits whose ONLY submissions come from excluded providers or
-      excluded submission rows."""
+      excluded submission rows
+    - excludes visits with recaps when the brand may open none of them, unless
+      ``every_recap`` (a report for Ignite staff)"""
+    from pilot.visible_rows import visits_counted
+
     excluded_provider_ids = set(
         ProviderSourceInclusionRule.objects.filter(
             tenant=tenant, include_in_combined_reporting=False
@@ -1034,7 +1038,7 @@ def brand_included_visits_queryset(tenant: Tenant):
         qs = qs.exclude(
             Q(pk__in=has_any_sub) & ~Q(pk__in=has_included_sub)
         )
-    return qs
+    return visits_counted(qs, every_recap=every_recap)
 
 
 def _parse_csv_rows(csv_text: str) -> tuple[list[str], list[dict[str, str]]]:

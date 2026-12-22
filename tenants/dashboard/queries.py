@@ -129,23 +129,42 @@ def _narrowed(filters) -> bool:
     )
 
 
+def _counted_events(events, client_only: bool):
+    """The events a dashboard counts. Agency-only events (every recap
+    exclude_from_aggregates) don't count as activations or feed any KPI. What a
+    brand is shown also leaves out events kept off the dashboard, like the
+    program report does."""
+    if client_only:
+        from recaps.tenant_overview import _filter_event_window
+
+        return _filter_event_window(events, "", None)
+    return exclude_non_aggregate_recaps(events, "")
+
+
+def _client_recaps(recaps):
+    """The ``Recap`` / ``CustomRecap`` rows a brand login counts."""
+    from recaps.feedback_themes import _client_visible
+
+    return _client_visible(recaps, "event__", "", None)
+
+
 def _insights_safe_for_client(insights_model, user) -> bool:
     """False when the text may quote a comment this caller cannot open: a run
     that read recaps which are not approved (or are archived), or any run for
     a distributor login, whose events are only part of it."""
     from events.distributor_scope import is_distributor_scoped_user
+    from recaps.feedback_themes import _client_visible
     from recaps.models import ConsumerFeedback
 
     if is_distributor_scoped_user(user, insights_model.tenant_id):
         return False
-    visible = ConsumerFeedback.objects.filter(
+    comments = ConsumerFeedback.objects.filter(
         recap__event__tenant_id=insights_model.tenant_id,
-        recap__approved=True,
-        recap__archived_at__isnull=True,
         created_at__date__gte=insights_model.from_date,
         created_at__date__lte=insights_model.to_date,
         created_at__lte=insights_model.created_at,
-    ).count()
+    )
+    visible = _client_visible(comments, "recap__event__", "recap__", None).count()
     return insights_model.total_feedback_count <= visible
 
 
@@ -670,10 +689,11 @@ class DashboardQueries:
 
             # Get events that have recaps. Admins -> all tenants; a non-admin
             # is constrained to their own tenant(s).
+            event_recaps = recap_models.Recap.objects.filter(event_id=OuterRef("pk"))
+            if allowed_tenant_ids is not None:
+                event_recaps = _client_recaps(event_recaps)
             events_with_recaps = event_models.Event.objects.filter(
-                Exists(
-                    recap_models.Recap.objects.filter(event_id=OuterRef("pk"))
-                )
+                Exists(event_recaps)
             )
             named = events_with_recaps
             if allowed_tenant_ids is not None:
@@ -845,9 +865,6 @@ class DashboardQueries:
                 | date_range_q("start_time", start=start_date, end=end_date)
                 | date_range_q("request__date", start=start_date, end=end_date)
             )
-            # Agency-only events (every recap exclude_from_aggregates) don't
-            # count as activations or feed any KPI below.
-            base_queryset = exclude_non_aggregate_recaps(base_queryset, "")
 
             # A brand user is counted only approved recaps — the bar the
             # Program-KPIs sections below the hero already use, so
@@ -856,6 +873,7 @@ class DashboardQueries:
             client_only = allowed_tenant_ids is not None or bool(
                 getattr(filters, "client_view", None)
             )
+            base_queryset = _counted_events(base_queryset, client_only)
 
             def _visible(prefix: str) -> Q:
                 return client_counted_q(prefix) if client_only else Q()
@@ -1055,7 +1073,7 @@ class DashboardQueries:
                         | date_range_q("start_time", start=prev_start, end=prev_end)
                         | date_range_q("request__date", start=prev_start, end=prev_end)
                     )
-                    prev_events_qs = exclude_non_aggregate_recaps(prev_events_qs, "")
+                    prev_events_qs = _counted_events(prev_events_qs, client_only)
                     prev_events_count_cached = (
                         prev_events_qs.filter(has_recap).count()
                     )
@@ -1570,7 +1588,9 @@ class DashboardQueries:
             named = recaps
             if allowed_tenant_ids is not None:
                 recaps, named = _own_filter_rows(
-                    recaps.filter(event__tenant_id__in=allowed_tenant_ids),
+                    _client_recaps(
+                        recaps.filter(event__tenant_id__in=allowed_tenant_ids)
+                    ),
                     user,
                     "event__",
                     "event__tenant_id",
@@ -1714,10 +1734,8 @@ class DashboardQueries:
             # dashboard); a non-admin is constrained to their own tenant(s).
             base_queryset = recap_models.Recap.objects.all()
             if allowed_tenant_ids is not None:
-                base_queryset = base_queryset.filter(
-                    event__tenant_id__in=allowed_tenant_ids,
-                    approved=True,
-                    archived_at__isnull=True,
+                base_queryset = _client_recaps(
+                    base_queryset.filter(event__tenant_id__in=allowed_tenant_ids)
                 )
             # Only further-filter by tenant if explicitly provided in filters
             base_queryset = service._apply_recap_dashboard_filters(
@@ -1789,9 +1807,7 @@ class DashboardQueries:
 
                     prev_recaps = recap_models.Recap.objects.all()
                     if allowed_tenant_ids is not None:
-                        prev_recaps = prev_recaps.filter(
-                            approved=True, archived_at__isnull=True
-                        )
+                        prev_recaps = _client_recaps(prev_recaps)
                     prev_recaps = service._apply_recap_dashboard_filters(
                         prev_recaps,
                         filters,
@@ -2135,6 +2151,10 @@ class DashboardQueries:
                 archived_at__isnull=True,
                 exclude_from_aggregates=False,
             )
+            if allowed_tenant_ids is not None:
+                approved_custom_recaps_queryset = _client_recaps(
+                    approved_custom_recaps_queryset
+                )
             approved_custom_recaps_queryset = service._apply_recap_dashboard_filters(
                 approved_custom_recaps_queryset,
                 filters,

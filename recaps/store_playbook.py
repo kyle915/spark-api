@@ -18,14 +18,20 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Literal, Sequence
 
 from django.db.models import Exists, OuterRef, Q, Sum
 from django.db.models.functions import Coalesce
 
+from recaps.saved_text import client_signals
 from recaps.shared_answers import is_private_label
+from recaps.store_signals import normalize_store_signals
 
 logger = logging.getLogger(__name__)
+
+# Who reads a store's prep kit: an ambassador at check-in, or on the website
+# Ignite staff or a login of the brand.
+Viewer = Literal["ambassador", "staff", "client"]
 
 _MAX_CANDIDATE_EVENTS = 200
 _MAX_CUSTOM_RECAPS = 40
@@ -39,10 +45,6 @@ _TRAILING_COUNTRY_RE = re.compile(
 )
 _TRAILING_ZIP_RE = re.compile(r"\s+\d{5}(?:-\d{4})?\s*$")
 
-_EMAIL_RE = re.compile(r"[\w.+\-]+@[\w\-]+(?:\.[\w\-]+)+")
-_PHONE_RE = re.compile(
-    r"(?<!\d)(?:\+?1[\s.\-]?)?\(?\d{3}\)?[\s.\-]\d{3}[\s.\-]\d{4}(?!\d)"
-)
 _URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
 _NUM_ONLY_RE = re.compile(r"^[\d.,$\s%#\-/:]+$")
 
@@ -198,8 +200,9 @@ def _event_address_of(event) -> str:
 
 
 def _scrub_pii(text: str, known_ba_names: Iterable[str] = ()) -> str:
-    cleaned = _EMAIL_RE.sub("", text or "")
-    cleaned = _PHONE_RE.sub("", cleaned)
+    from spark_mcp.privacy import remove_contact_details
+
+    cleaned = remove_contact_details(text or "", email="", phone="", number="")
     cleaned = _URL_RE.sub("", cleaned)
     for name in known_ba_names or ():
         nm = " ".join((name or "").split()).strip()
@@ -500,8 +503,24 @@ def _top_skus_summary(top_skus: list[dict[str, Any]]) -> str:
     return ""
 
 
+def recaps_for_viewer(queryset, viewer: Viewer, distributor_ids: list[int] | None = None):
+    """The approved recaps of ``queryset`` this reader gets. A brand's login gets
+    those in the brand's program report, a distributor's only its own events."""
+    if viewer != "client":
+        return queryset.filter(approved=True, archived_at__isnull=True)
+    from events.distributor_scope import recap_distributor_q
+    from recaps.feedback_themes import _client_visible
+
+    rows = _client_visible(queryset, "event__", "", None)
+    return rows.filter(recap_distributor_q(distributor_ids)) if distributor_ids else rows
+
+
 def build_store_playbook_for_event(
-    event, *, logistics_notes: str = ""
+    event,
+    *,
+    logistics_notes: str = "",
+    viewer: Viewer = "ambassador",
+    distributor_ids: list[int] | None = None,
 ) -> dict[str, Any] | None:
     """Build a compact Store Playbook Cheat Sheet from prior recaps at this store."""
     if event is None or not getattr(event, "tenant_id", None):
@@ -530,21 +549,23 @@ def build_store_playbook_for_event(
 
     tenant_id = int(event.tenant_id)
     custom_recaps = list(
-        CustomRecap.objects.filter(
-            tenant_id=tenant_id,
-            event_id__in=matched_event_ids,
-            approved=True,
-            archived_at__isnull=True,
+        recaps_for_viewer(
+            CustomRecap.objects.filter(
+                tenant_id=tenant_id, event_id__in=matched_event_ids
+            ),
+            viewer,
+            distributor_ids,
         )
         .select_related("event", "ambassador__user")
         .order_by("-event__date", "-id")[:_MAX_CUSTOM_RECAPS]
     )
     legacy_recaps = list(
-        Recap.objects.filter(
-            event__tenant_id=tenant_id,
-            event_id__in=matched_event_ids,
-            approved=True,
-            archived_at__isnull=True,
+        recaps_for_viewer(
+            Recap.objects.filter(
+                event__tenant_id=tenant_id, event_id__in=matched_event_ids
+            ),
+            viewer,
+            distributor_ids,
         )
         .select_related("event", "ambassador__user")
         .order_by("-event__date", "-id")[:_MAX_LEGACY_RECAPS]
@@ -738,14 +759,29 @@ def build_store_playbook_for_event(
             if any(skip in ftype for skip in ("photo", "image", "file", "signature")):
                 continue
             tip_entries.append((fname, val, idx))
-        sig = getattr(r, "store_signals", None)
-        if idx < 3 and isinstance(sig, dict):
-            mgr = sig.get("manager_contact")
-            if isinstance(mgr, dict) and mgr.get("flagged") and mgr.get("detail"):
-                tip_entries.append(("store contact", str(mgr["detail"]), idx))
-            reord = sig.get("reorder_opportunity")
-            if isinstance(reord, dict) and reord.get("flagged") and reord.get("detail"):
-                tip_entries.append(("store notes", str(reord["detail"]), idx))
+        saved = getattr(r, "store_signals", None)
+        if idx < 3 and isinstance(saved, dict):
+            # Ambassadors are held to the same answers as a brand.
+            sig = (
+                normalize_store_signals(saved)
+                if viewer == "staff"
+                else client_signals(
+                    saved,
+                    [
+                        (fname, val)
+                        for fname, _ftype, val in cfv_by_recap.get(int(r.id), ())
+                        if val
+                        and not val.startswith("data:image/")
+                        and not is_private_label(fname)
+                    ],
+                )
+            )
+            for label, key in (
+                ("store contact", "manager_contact"),
+                ("store notes", "reorder_opportunity"),
+            ):
+                if sig[key]["flagged"] and sig[key]["detail"]:
+                    tip_entries.append((label, sig[key]["detail"], idx))
 
     if legacy_ids:
         fb_by_recap: dict[int, list[tuple[str, str]]] = {}

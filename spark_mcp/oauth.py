@@ -46,6 +46,7 @@ from django.views.decorators.http import require_GET, require_http_methods, requ
 
 from . import conf, throttle
 from .access import eligible_tenants, is_verified
+from .json_body import read_json
 from .models import (
     McpAuthorizationCode,
     McpClient,
@@ -245,7 +246,7 @@ def register_view(request: HttpRequest) -> JsonResponse:
     if _throttled(f"register:{_client_ip(request)}", 30, 3600):
         return _oauth_error("slow_down", "Too many registrations. Try again later.", 429)
     try:
-        body = json.loads(request.body or b"{}")
+        body = read_json(request.body or b"{}")
         assert isinstance(body, dict)
     except Exception:  # noqa: BLE001
         return _oauth_error("invalid_client_metadata", "Body must be a JSON object.")
@@ -266,10 +267,9 @@ def register_view(request: HttpRequest) -> JsonResponse:
             + ". Spark accepts approved AI apps only; contact Ignite to add one.",
         )
     grant_types = body.get("grant_types") or ["authorization_code", "refresh_token"]
-    if not isinstance(grant_types, list) or not set(grant_types) <= {
-        "authorization_code",
-        "refresh_token",
-    }:
+    if not isinstance(grant_types, list) or not all(
+        g in ("authorization_code", "refresh_token") for g in grant_types
+    ):
         return _oauth_error(
             "invalid_client_metadata", "Only authorization_code and refresh_token are supported."
         )

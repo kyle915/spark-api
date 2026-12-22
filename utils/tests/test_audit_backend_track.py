@@ -307,12 +307,13 @@ async def test_canonical_visits_and_finance_queue_do_not_write_on_read():
         tenant=SimpleNamespace(id=1, name="Brand"),
         can_view_brand_consolidated=True,
         provider=None,
-        allowed_canonical_visits_q=lambda: Q(tenant_id=1),
+        list_scope={"every_recap": True, "waiting": False},
     )
     info = SimpleNamespace(selected_fields=[])
 
     empty_qs = mock.MagicMock()
     empty_qs.filter.return_value = empty_qs
+    empty_qs.select_related.return_value = empty_qs
     empty_qs.prefetch_related.return_value = empty_qs
     empty_qs.order_by.return_value = []
 
@@ -322,11 +323,7 @@ async def test_canonical_visits_and_finance_queue_do_not_write_on_read():
             pilot_schema, "sync_existing_events_to_canonical_visits"
         ) as mock_sync,
         mock.patch.object(pilot_schema, "evaluate_finance_exceptions") as mock_eval,
-        mock.patch.object(
-            pilot_schema.CanonicalVisit.objects,
-            "select_related",
-            return_value=empty_qs,
-        ),
+        mock.patch.object(pilot_schema, "visits_listed", return_value=empty_qs),
         mock.patch.object(
             pilot_schema, "list_finance_exceptions", return_value=[]
         ) as mock_list,

@@ -287,9 +287,19 @@ def _neighbours(target: dict, rated: list[dict]) -> tuple[str, list[dict]]:
     return "", []
 
 
-def _recent_oos_store_keys(tenant_id: int, index, today: date) -> set[str]:
+def _recent_oos_store_keys(
+    tenant_id: int,
+    index,
+    today: date,
+    *,
+    distributor_ids: list[int] | None = None,
+    client_view: bool = False,
+) -> set[str]:
     """Store keys whose latest approved shelf reading within 45 days showed
-    product not found or an active out-of-stock gap."""
+    product not found or an active out-of-stock gap. ``client_view`` reads only
+    the recaps a brand may open, and a distributor's are those of its events."""
+    from events.distributor_scope import recap_distributor_q
+    from recaps.feedback_themes import _client_visible
     from recaps.models import CustomRecap, CustomRecapFile
     from recaps.shelf_check import (
         NO,
@@ -301,14 +311,18 @@ def _recent_oos_store_keys(tenant_id: int, index, today: date) -> set[str]:
     )
 
     since = today - timedelta(days=45)
+    rows = CustomRecap.objects.filter(
+        tenant_id=tenant_id,
+        approved=True,
+        archived_at__isnull=True,
+        event__date__gte=since,
+    )
+    if client_view:
+        rows = _client_visible(rows, "event__", "", None, include_non_aggregate=True)
+    if distributor_ids:
+        rows = rows.filter(recap_distributor_q(distributor_ids))
     recaps = list(
-        CustomRecap.objects.filter(
-            tenant_id=tenant_id,
-            approved=True,
-            archived_at__isnull=True,
-            event__date__gte=since,
-        )
-        .select_related("event")
+        rows.select_related("event")
         .order_by("-event__date", "-id")
         .values_list(
             "id",
@@ -408,6 +422,7 @@ def compute_sample_next(
     states: list[str] | None = None,
     chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
+    client_view: bool = False,
 ) -> list[dict]:
     """The ranked list. Each item: ``key``, ``kind``, ``name``, ``address``,
     ``market``, ``lat`` / ``lng`` (None when unknown), ``template`` (the
@@ -437,7 +452,13 @@ def compute_sample_next(
         if distributor_ids
         else _visited_stores(tenant_id, index, today)
     )
-    oos_keys = _recent_oos_store_keys(tenant_id, index, today)
+    oos_keys = _recent_oos_store_keys(
+        tenant_id,
+        index,
+        today,
+        distributor_ids=distributor_ids,
+        client_view=client_view,
+    )
     pos_lift_by_store = (
         {}
         if distributor_ids

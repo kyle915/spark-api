@@ -59,6 +59,14 @@ UNTRUSTED_NOTE = (
 )
 
 
+_LINK_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
+
+
+def _place(text: str | None) -> str | None:
+    """A store name or address typed on a request form, without links."""
+    return _LINK_RE.sub("", text or "").strip() or None
+
+
 class ToolInputError(ValueError):
     """The arguments were invalid. The message is shown to the AI app."""
 
@@ -880,7 +888,7 @@ def list_upcoming_events(ctx: ToolContext, args: dict) -> tuple[dict, int]:
                 "store": (ev.retailer.name if ev.retailer_id else None)
                 or (ev.request.retailer.name if ev.request_id and ev.request.retailer_id else None)
                 or None,
-                "address": ev.address or None,
+                "address": _place(ev.address),
                 "state": (ev.state.code if ev.state_id else None) or extract_state_code(ev.address) or None,
                 "activation_type": ev.event_type.name if ev.event_type_id else None,
                 "status": ev.status.name if ev.status_id else "Scheduled",
@@ -926,8 +934,9 @@ def list_upcoming_events(ctx: ToolContext, args: dict) -> tuple[dict, int]:
                 "date": day.isoformat(),
                 "start_time": _hhmm(req.start_time, zone),
                 "end_time": _hhmm(req.end_time, zone),
-                "store": (req.retailer.name if req.retailer_id else None) or req.retailer_name or None,
-                "address": req.address or None,
+                "store": (req.retailer.name if req.retailer_id else None)
+                or _place(req.retailer_name),
+                "address": _place(req.address),
                 "state": (req.state.code if req.state_id else None) or extract_state_code(req.address) or None,
                 "activation_type": req.request_type.name if req.request_type_id else None,
                 "status": req.status.name if req.status_id else "Pending",
@@ -974,6 +983,20 @@ def _is_staff_caller(ctx: ToolContext) -> bool:
         .filter(pk=ctx.user_id, is_active=True)
         .first()
     )
+
+
+def _is_staff_view(ctx: ToolContext, dist_ids: list[int] | None) -> bool:
+    """Whether a report counts every recap (Ignite staff) or only those in the
+    brand's program report. ``dist_ids`` are the caller's distributors, already
+    looked up by the tool, so this reads the caller once and no more."""
+    if dist_ids:
+        return False
+    try:
+        return _is_staff_caller(ctx)
+    except RuntimeError as exc:
+        if "Database access not allowed" in str(exc):
+            return False
+        raise
 
 
 def list_pending_approvals(ctx: ToolContext, args: dict) -> tuple[dict, int]:
@@ -1290,7 +1313,7 @@ def _dec(raw):
 
 def _scrub_payload(tenant_id: int, payload):
     """Scrub BA names, emails, and phone numbers from a tool payload."""
-    from .privacy import REDACTED_EMAIL, REDACTED_PHONE, Scrubber, _EMAIL_RE, _PHONE_RE
+    from .privacy import Scrubber, remove_contact_details
 
     try:
         return Scrubber(tenant_id).deep(payload)
@@ -1300,7 +1323,7 @@ def _scrub_payload(tenant_id: int, payload):
 
         def _basic(val):
             if isinstance(val, str):
-                return _PHONE_RE.sub(REDACTED_PHONE, _EMAIL_RE.sub(REDACTED_EMAIL, val))
+                return remove_contact_details(val)
             if isinstance(val, list):
                 return [_basic(v) for v in val]
             if isinstance(val, dict):
@@ -2198,8 +2221,12 @@ def _cached_sku_themes_by_pid(
     *,
     start: date | None = None,
     end: date | None = None,
+    themes_keys: set[str] | None = None,
 ) -> dict[str, list[dict]]:
-    """Read already-cached AI SKU themes from ``TenantCommentInsight`` (never calls LLM)."""
+    """Read already-cached AI SKU themes from ``TenantCommentInsight`` (never calls LLM).
+
+    With ``themes_keys`` (``SkuScorecardItem.themes_key``), only themes made from
+    exactly the comments the scorecard counts now. Without it, the newest ones."""
     clean_pids = {str(p).strip() for p in product_ids if str(p or "").strip()}
     if not clean_pids:
         return {}
@@ -2217,7 +2244,11 @@ def _cached_sku_themes_by_pid(
                 tenant_id=tenant_id,
                 kind=KIND_SKU_THEMES,
             )
-            .filter(prefixes)
+            .filter(
+                prefixes
+                if themes_keys is None
+                else Q(source_hash__in=sorted(k for k in themes_keys if k))
+            )
             .order_by("-generated_at", "-id")
             .values_list("source_hash", "start_date", "end_date", "payload")
         )
@@ -2313,6 +2344,11 @@ def get_sku_scorecard(ctx: ToolContext, args: dict) -> tuple[dict, int]:
             [str(getattr(it, "product_id", "") or "") for it in items],
             start=start,
             end=end,
+            themes_keys=(
+                None
+                if _is_staff_view(ctx, dist_ids)
+                else {str(getattr(it, "themes_key", "") or "") for it in items}
+            ),
         )
     )
     rows = []
@@ -2627,6 +2663,7 @@ def get_voice_intelligence(ctx: ToolContext, args: dict) -> tuple[dict, int]:
         states=states,
         chains=chains,
         distributor_ids=dist_ids,
+        staff=_is_staff_view(ctx, dist_ids),
     )
     top_objections = list(payload.get("top_objections") or [])[:limit]
     top_competitors = list(payload.get("top_competitors") or [])[:limit]
@@ -2687,6 +2724,7 @@ def get_activation_plan_pacing(ctx: ToolContext, args: dict) -> tuple[dict, int]
     gets its own totals only, as on the website."""
     from events.activation_plans import _outcomes_by_plan_ids, _pipeline_for_plan
     from events.models import ActivationPlan, Request
+    from events.plan_actuals import client_view_link_q
     from recaps.models import PlanRecapLink
     from recaps.report_types import _build_tenant_goals
     from utils.graphql.territory import request_chains_q, request_states_q
@@ -2701,6 +2739,8 @@ def get_activation_plan_pacing(ctx: ToolContext, args: dict) -> tuple[dict, int]
     year = _int_arg(args, "year", today.year, 2020, 2100)
     raw_month = _clean_text_arg(args.get("month"), "month")
     fm_month = raw_month or "all"
+    if fm_month.lower() != "all" and not re.fullmatch(r"\d{4}-(0?[1-9]|1[0-2])", fm_month):
+        raise ToolInputError("Pick a month like 2026-09.")
     yr_elapsed = _year_elapsed_pct(year, today)
 
     state_arg = _clean_state_arg(args.get("state"))
@@ -2712,11 +2752,12 @@ def get_activation_plan_pacing(ctx: ToolContext, args: dict) -> tuple[dict, int]
     # Agency & distributor isolation: consolidated brand-wide budget/spend is
     # hidden from distributor-scoped callers and outside field agencies.
     can_view_consolidated_spend = True
+    client_view = True
     if dist_ids:
         can_view_consolidated_spend = False
     else:
         try:
-            _brand_workspace_access(ctx)
+            client_view = not _brand_workspace_access(ctx).sees_every_recap
         except ToolInputError:
             can_view_consolidated_spend = False
         except RuntimeError as exc:
@@ -2777,7 +2818,9 @@ def get_activation_plan_pacing(ctx: ToolContext, args: dict) -> tuple[dict, int]
     plan_ids = [p.id for p in plans]
 
     outcomes_map = (
-        _outcomes_by_plan_ids(plan_ids, approved_only=True) if plan_ids else {}
+        _outcomes_by_plan_ids(plan_ids, approved_only=True, client_view=client_view)
+        if plan_ids
+        else {}
     )
 
     # Count approved, non-archived PlanRecapLink rows tied to this tenant's field plans
@@ -2790,6 +2833,8 @@ def get_activation_plan_pacing(ctx: ToolContext, args: dict) -> tuple[dict, int]
         recap__approved=True,
         recap__archived_at__isnull=True,
     )
+    if client_view:
+        approved_link_q &= client_view_link_q()
     link_scope_q = Q()
     if dist_ids:
         link_scope_q &= Q(plan__request__distributor_id__in=dist_ids)
@@ -2831,7 +2876,7 @@ def get_activation_plan_pacing(ctx: ToolContext, args: dict) -> tuple[dict, int]
 
     plan_rows: list[dict] = []
     for p in plans:
-        pipe = _pipeline_for_plan(p.id)
+        pipe = _pipeline_for_plan(p.id, client_view=client_view)
         out = outcomes_map.get(p.id)
         elapsed_pct = _plan_time_elapsed_pct(p.start_date, p.end_date, today)
         samples_actual = int(getattr(out, "samples_distributed", 0) or 0)
@@ -2963,7 +3008,9 @@ def get_activation_plan_pacing(ctx: ToolContext, args: dict) -> tuple[dict, int]
                 ).exists()
             ):
                 try:
-                    board = build_board(tenant_obj, month=fm_month)
+                    board = build_board(
+                        tenant_obj, month=fm_month, client_view=client_view
+                    )
                 except FieldMarketingError as exc:
                     raise ToolInputError(str(exc)) from exc
                 board_events = list(board.get("events") or [])
@@ -3458,9 +3505,10 @@ def get_store_signals(ctx: ToolContext, args: dict) -> tuple[dict, int]:
     if _is_impossible_scope(states, chains):
         return empty_payload, 0
 
+    staff_view = _is_staff_view(ctx, dist_ids)
     if lookback_days == 90:
         raw_items = list_account_map_store_signals(
-            ctx.tenant_id, include_unapproved=False
+            ctx.tenant_id, include_unapproved=False, staff_view=staff_view
         )
     else:
         raw_items = list_account_map_store_signals(
@@ -3468,6 +3516,7 @@ def get_store_signals(ctx: ToolContext, args: dict) -> tuple[dict, int]:
             include_unapproved=False,
             lookback_days=lookback_days,
             limit=max(40, limit * 2),
+            staff_view=staff_view,
         )
     items = list(raw_items or [])
 
@@ -4000,6 +4049,8 @@ def get_buyer_report_and_merchandising_lift(
         "end": end.isoformat(),
         "states": clean_states,
         "chains": clean_chains,
+        # The spend in it is not returned here, so one view fits every caller.
+        "every_recap": False,
     }
     if dist_ids:
         cache_params["dist"] = sorted({int(d) for d in dist_ids})
@@ -4236,7 +4287,11 @@ def get_store_dossier_and_coverage(
         if resolved_key:
             # Always staff=False so zero BA PII, staff flags, or in-review recaps leak.
             profile = build_store_profile(
-                ctx.tenant_id, resolved_key, staff=False, distributor_ids=dist_ids
+                ctx.tenant_id,
+                resolved_key,
+                staff=False,
+                distributor_ids=dist_ids,
+                staff_text=_is_staff_view(ctx, dist_ids),
             )
             if profile is not None:
                 can_view_consolidated, _acc, _msg = _can_view_consolidated_brand_data(ctx)
@@ -4367,7 +4422,7 @@ def get_store_dossier_and_coverage(
 
 def _make_text_scrubber(tenant_id: int):
     """Return a ``(scrub_text, scrub_deep)`` pair for BA PII redaction."""
-    from .privacy import REDACTED_EMAIL, REDACTED_PHONE, Scrubber, _EMAIL_RE, _PHONE_RE
+    from .privacy import Scrubber, remove_contact_details
 
     try:
         scrubber = Scrubber(tenant_id)
@@ -4377,9 +4432,7 @@ def _make_text_scrubber(tenant_id: int):
             raise
 
         def _basic_text(val: str) -> str:
-            return _PHONE_RE.sub(
-                REDACTED_PHONE, _EMAIL_RE.sub(REDACTED_EMAIL, val or "")
-            )
+            return remove_contact_details(val or "")
 
         def _basic_deep(val):
             if isinstance(val, str):
@@ -4620,6 +4673,8 @@ def get_recommended_next_actions(ctx: ToolContext, args: dict) -> tuple[dict, in
             if formatted is not None:
                 alert_items.append(formatted)
 
+    staff_view = focus != "rebook" and _is_staff_view(ctx, dist_ids)
+
     # (b) Restock / OOS & Buyer Reorder Leads from approved store signals
     if focus in ("all", "restock", "buyer_leads"):
         from recaps.store_signals import list_account_map_store_signals
@@ -4628,7 +4683,7 @@ def get_recommended_next_actions(ctx: ToolContext, args: dict) -> tuple[dict, in
         try:
             raw_signals = list(
                 list_account_map_store_signals(
-                    ctx.tenant_id, include_unapproved=False
+                    ctx.tenant_id, include_unapproved=False, staff_view=staff_view
                 )
                 or []
             )
@@ -4777,6 +4832,7 @@ def get_recommended_next_actions(ctx: ToolContext, args: dict) -> tuple[dict, in
                     include_unapproved=False,
                     states=states,
                     chains=chains,
+                    staff_view=staff_view,
                     **({"distributor_ids": dist_ids} if dist_ids else {}),
                 )
                 or {}

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta
 from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
 from asgiref.sync import sync_to_async
@@ -896,6 +897,85 @@ class TestDashboardExplain(AmbassadorsGraphQLTestCase):
         with patch(GENERATE, side_effect=AiUnavailable("off")):
             data = await self._run(SAMPLE_NEXT_Q, variables, self.client_user)
         assert len(data["tenantSampleNext"]["items"]) == 2
+
+    def _empty_shelf(self, *, off_dashboard=False, distributor=None):
+        """A visit 44 days ago to the HEB that is due, with an empty shelf."""
+        request = event_models.Request.objects.get(address__startswith="10 Old Rd")
+        if distributor:
+            request.pk, request.uuid = None, uuid4()
+            request.distributor = distributor
+            request.save()
+        recap = self._recap(
+            44, 0, retailer=event_models.Retailer.objects.get(name="HEB"),
+            state=self.tx, address="10 Old Rd, Houston, TX 77002", request=request,
+        )
+        event_models.Event.objects.filter(pk=recap.event.pk).update(
+            exclude_from_dashboard=off_dashboard, distributor=distributor
+        )
+        photo = recap_models.CustomRecapFile.objects.create(
+            name="shelf", url="recap_files/shelf.jpg", custom_recap=recap,
+            file_type=self.create_file_type("Image", extension=".jpg"),
+            file_recap_category=recap_models.FileRecapCategory.objects.create(
+                name="Shelf photo", tenant=self.tenant, created_by=self.sys
+            ),
+            created_by=self.sys,
+        )
+        recap_models.ShelfReading.objects.create(
+            custom_recap_file=photo, status="read", product_on_shelf="no",
+            out_of_stock_gap="yes",
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("off_dashboard", [False, True])
+    async def test_an_empty_shelf_counts_for_who_may_open_the_recap(
+        self, off_dashboard
+    ):
+        await sync_to_async(self._seed_sample_next)()
+        await sync_to_async(self._empty_shelf)(off_dashboard=off_dashboard)
+        variables = {"tenantId": str(self.tenant.id)}
+        for user, due in ((self.admin, False), (self.client_user, off_dashboard)):
+            with patch(GENERATE, side_effect=AiUnavailable("off")):
+                data = await self._run(SAMPLE_NEXT_Q, variables, user)
+            names = {i["name"] for i in data["tenantSampleNext"]["items"]}
+            assert ("HEB" in names) is due, user.email
+            assert "Fiesta Mart" in names
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("own", [False, True])
+    async def test_a_distributor_reads_the_shelf_of_its_own_events(self, own):
+        def _seed():
+            self._seed_sample_next()
+            location = self.create_location("Houston", "TX", "77002", self.tenant)
+            mine, other = (
+                self.create_distributor(name, "d@test.com", location, self.tenant)
+                for name in ("Mine", "Other")
+            )
+            for model in (event_models.Request, event_models.Event):
+                model.objects.filter(tenant=self.tenant).update(distributor=mine)
+            event_models.UserDistributor.objects.create(
+                name="Rep", distributor=mine, user=self.client_user, created_by=self.sys
+            )
+            self._empty_shelf(distributor=mine if own else other)
+
+        await sync_to_async(_seed)()
+        with patch(GENERATE, side_effect=AiUnavailable("off")):
+            data = await self._run(
+                SAMPLE_NEXT_Q, {"tenantId": str(self.tenant.id)}, self.client_user
+            )
+        names = {i["name"] for i in data["tenantSampleNext"]["items"]}
+        assert ("HEB" in names) is not own
+
+    @pytest.mark.asyncio
+    async def test_the_reasons_of_a_brand_and_of_staff_are_kept_apart(self):
+        """Lists that differ do not write over each other's kept text."""
+        await sync_to_async(self._seed_sample_next)()
+        await sync_to_async(self._empty_shelf)(off_dashboard=True)
+        variables = {"tenantId": str(self.tenant.id)}
+        with patch(GENERATE, side_effect=_reworded()) as generate:
+            for _ in range(2):
+                for user in (self.admin, self.client_user):
+                    await self._run(SAMPLE_NEXT_Q, variables, user)
+        assert generate.call_count == 2
 
     @pytest.mark.asyncio
     async def test_sample_next_with_request_placed_via_event_map_point(self):

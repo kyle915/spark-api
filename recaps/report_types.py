@@ -3899,6 +3899,7 @@ class CampaignReportQueries:
         s_date = _parse_iso(start_date)
         e_date = _parse_iso(end_date)
         user = info.context.request.user
+        is_staff = await service.is_admin_request(info)
 
         def _build() -> ReportAiBrief:
             dids = user_distributor_ids(user, target_tenant_id)
@@ -3910,6 +3911,7 @@ class CampaignReportQueries:
                 end_date=e_date,
                 deck_type=deck_type,
                 distributor_ids=dids,
+                every_recap=is_staff,
             )
             return ReportAiBrief(
                 ok=bool(data.get("ok")),

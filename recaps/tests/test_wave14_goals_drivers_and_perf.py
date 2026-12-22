@@ -79,6 +79,7 @@ def _make_access(
         user=SimpleNamespace(id=1, email="user@brand.test"),
         is_brand_admin=is_brand_admin,
         is_ignite_admin=False,
+        sees_every_recap=False,
         can_edit_brand_ops=can_edit_brand_ops,
         can_edit_finance=can_edit_finance,
         can_view_brand_consolidated=can_view_brand_consolidated,

@@ -223,6 +223,7 @@ class TestVoiceIntelligenceUncachedDb:
         )
         from recaps.voice_intelligence import build_voice_intelligence
         from spark_mcp.tools import ToolContext, get_voice_intelligence
+        from utils.tests.recap_answers import add_answer
 
         tz, _ = TimeZone.objects.get_or_create(
             code="MST",
@@ -303,6 +304,12 @@ class TestVoiceIntelligenceUncachedDb:
             product=product,
             quantity=24,
             created_by=self.owner,
+        )
+        add_answer(
+            recap,
+            "Clean bags, would buy again. Jamie Chandler helped quickly. Freezer full of "
+            "Reddy Ice. Jamie Chandler gave great samples; email shopper@example.com for cases",
+            question="Consumer comments",
         )
         RecapAiReview.objects.create(
             is_custom=True,

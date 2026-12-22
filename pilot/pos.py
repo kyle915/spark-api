@@ -46,12 +46,19 @@ from pilot.pos_presets import (
     POS_PRESET_DEFAULT_BANNERS,
     resolve_pos_column_map,
 )
+from pilot.recap_outcomes import count_open_recaps
+from pilot.visible_rows import cost_lines_prefetch, crew_purchases_counted
 
 RETAILER_UNAVAILABLE_MESSAGE = "Retailer sales unavailable"
 
 
-def system_workspace_access(tenant, *, actor=None) -> ResolvedWorkspaceAccess:
+def system_workspace_access(
+    tenant, *, actor=None, for_brand_readers: bool = False
+) -> ResolvedWorkspaceAccess:
     """Elevated brand access for automated POS ingest / cron jobs.
+
+    ``for_brand_readers``: the brand's own people read the result, so it counts
+    only what comes from recaps they may open.
 
     Prefers an explicit actor, then an active brand_admin membership, then any
     active staff user. Raises if no actor can be resolved.
@@ -94,6 +101,7 @@ def system_workspace_access(tenant, *, actor=None) -> ResolvedWorkspaceAccess:
         can_approve_recaps=True,
         can_approve_finance=True,
         can_approve_spend=True,
+        for_brand_readers=for_brand_readers,
     )
 
 _POS_SYNONYMS: dict[str, tuple[str, ...]] = {
@@ -972,9 +980,10 @@ def build_retailer_pos_measurement(
             )
 
     # Gather included CanonicalVisits in the window.
-    visits_qs = brand_included_visits_queryset(access.tenant).prefetch_related(
-        "submissions", "cost_lines"
-    )
+    every_recap = access.sees_every_recap
+    visits_qs = brand_included_visits_queryset(
+        access.tenant, every_recap=every_recap
+    ).prefetch_related("submissions", cost_lines_prefetch(every_recap=every_recap))
     if period_start:
         visits_qs = visits_qs.filter(visit_date__gte=period_start)
     if period_end:
@@ -982,6 +991,7 @@ def build_retailer_pos_measurement(
     if store_key:
         visits_qs = visits_qs.filter(store_key=store_key)
     visits = list(visits_qs)
+    count_open_recaps(visits, access.tenant.id)
     if has_territory:
         scoped_v: list[CanonicalVisit] = []
         for v in visits:
@@ -1000,9 +1010,9 @@ def build_retailer_pos_measurement(
 
     # Map demo store-weeks -> list of CanonicalVisits (for store-week deduplication!).
     visits_by_store_week: dict[tuple[str, date], list[CanonicalVisit]] = {}
-    demo_weeks_qs = brand_included_visits_queryset(access.tenant).only(
-        "store_key", "visit_date"
-    )
+    demo_weeks_qs = brand_included_visits_queryset(
+        access.tenant, every_recap=every_recap
+    ).only("store_key", "visit_date")
     if store_key:
         demo_weeks_qs = demo_weeks_qs.filter(store_key=store_key)
     demo_store_weeks_all: set[tuple[str, date]] = set(
@@ -1067,7 +1077,10 @@ def build_retailer_pos_measurement(
     # Index CrewPurchaseAdjustments by (store_key, product_id, week_start) —
     # ONLY counting adjustments whose purchase_date falls within [week_start, week_start + 6d]!
     crew_map: dict[tuple[str, int, date], int] = {}
-    crew_qs = CrewPurchaseAdjustment.objects.filter(tenant=access.tenant)
+    crew_qs = crew_purchases_counted(
+        CrewPurchaseAdjustment.objects.filter(tenant=access.tenant),
+        every_recap=every_recap,
+    )
     if store_key:
         crew_qs = crew_qs.filter(store_key=store_key)
     for adj in crew_qs:

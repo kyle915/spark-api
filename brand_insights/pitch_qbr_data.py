@@ -25,6 +25,7 @@ from typing import Any
 from pilot.imports import brand_included_visits_queryset
 from pilot.models import CanonicalVisit, RetailerSalesImport, RetailerSalesRow
 from pilot.pos import monday_of_week
+from pilot.recap_outcomes import count_open_recaps
 
 logger = logging.getLogger(__name__)
 
@@ -128,15 +129,17 @@ def scoped_canonical_visits(
     retailer_filter: str = "",
     market_filter: str = "",
     provider_uuid: str | None = None,
+    every_recap: bool = False,
 ) -> list[CanonicalVisit]:
     """Return included CanonicalVisits matching the exact buyer-report scope."""
-    qs = brand_included_visits_queryset(tenant).filter(
+    qs = brand_included_visits_queryset(tenant, every_recap=every_recap).filter(
         visit_date__gte=period_start,
         visit_date__lte=period_end,
     )
     if provider_uuid:
         qs = qs.filter(primary_provider__uuid=provider_uuid)
     visits = list(qs)
+    count_open_recaps(visits, tenant.id)
     if market_filter:
         mf = market_filter.strip().lower()
         visits = [
