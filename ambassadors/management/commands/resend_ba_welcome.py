@@ -1,15 +1,9 @@
 """Re-send the "Welcome to Spark by Ignite" email to an EXISTING user.
 
-The admin Add-a-BA flow only emails brand-new accounts — a BA whose user
-already existed (created long ago, another program, etc.) gets booked but
-never receives credentials or the app-download buttons. This resets them
-onto the same rails as a fresh admin-created BA: new generated temp
-password (requires_password_change on first sign-in), verified + active
-user, active Ambassador profile, and the same welcome email.
-
-DESTRUCTIVE to the existing password — the dry-run prints last_login and
-whether a usable password exists so the operator can spot an actively
-used account before overwriting it.
+The admin Add-a-BA flow only emails brand-new accounts. This sends the same
+email (how to check in on the web) to someone who already had one, and makes
+sure the user is verified and active with an active Ambassador profile. It
+does not touch their password.
 
 Dry-run by default; --apply writes + sends. Prod: ResendBaWelcomeView
 (/internal/cron/resend-ba-welcome) + the resend-ba-welcome workflow.
@@ -25,7 +19,7 @@ User = get_user_model()
 
 class Command(BaseCommand):
     help = (
-        "Reset an existing user onto admin-created-BA rails (temp password, "
+        "Make sure an existing user is active and verified (password untouched, "
         "verified, active BA profile) and re-send the welcome/app email. "
         "Dry-run by default."
     )
@@ -35,7 +29,7 @@ class Command(BaseCommand):
         parser.add_argument(
             "--apply",
             action="store_true",
-            help="Actually reset the password + send. Dry-run without it.",
+            help="Actually send. Dry-run without it.",
         )
 
     def handle(self, *args, **opts):

@@ -4,6 +4,8 @@ import logging
 import httpx
 from django.conf import settings
 
+from utils.mobile_app import mobile_app_enabled
+
 logger = logging.getLogger(__name__)
 
 # OneSignal treats "this alias has no subscribed player" as an error payload
@@ -75,6 +77,10 @@ class OneSignalClient:
         url: str | None = None,
         data: dict | None = None,
     ) -> dict:
+        if not mobile_app_enabled():
+            # The phone apps are retired; same answer as "no phone signed up".
+            return {"recipients": 0}
+
         if not settings.ONESIGNAL_APP_ID or not settings.ONESIGNAL_REST_API_KEY:
             raise OneSignalError(
                 "OneSignal is not configured. Set ONESIGNAL_APP_ID and ONESIGNAL_REST_API_KEY."

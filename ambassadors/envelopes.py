@@ -1,6 +1,4 @@
-import mimetypes
 import datetime
-from pathlib import Path
 
 from django.conf import settings
 
@@ -114,7 +112,7 @@ class SendInvitationMailToAmbassadorMailer(Mailer):
         return format_venue_local(value, fmt, tz_row, empty="-")
 
     def _build_job_invite_context(self) -> dict[str, str | bool]:
-        from jobs.models import AmbassadorJob
+        from jobs.envelopes import _checkin_deep_link
 
         invitation = self.invitation
         job = invitation.job
@@ -150,12 +148,6 @@ class SendInvitationMailToAmbassadorMailer(Mailer):
         else:
             location_name = retailer_location_name or event_address
 
-        ambassador_job_id = (
-            AmbassadorJob.objects.filter(ambassador=ambassador, job=job)
-            .values_list("id", flat=True)
-            .first()
-        )
-
         return {
             "recipient_first_name": (
                 (getattr(ambassador_user, "first_name", None) or "").strip() or "there"
@@ -171,7 +163,7 @@ class SendInvitationMailToAmbassadorMailer(Mailer):
             "start_time": self._format_dt_no_tz(start_dt, "%I:%M %p", event_timezone),
             "end_time": self._format_dt_no_tz(end_dt, "%I:%M %p", event_timezone),
             "event_notes": getattr(event, "notes", None) or job.description or "-",
-            "deep_link": f"spark://my-gigs/{ambassador_job_id or ''}",
+            "deep_link": _checkin_deep_link(tenant=tenant, event=event),
         }
 
     def envelope(self) -> Envelope:
@@ -184,59 +176,19 @@ class SendInvitationMailToAmbassadorMailer(Mailer):
 
 
 class AmbassadorGeneratedPasswordMailer(Mailer):
-    PLAY_STORE_BUTTON_CID = "spark-play-store-button"
-    APP_STORE_BUTTON_CID = "spark-app-store-button"
+    """Welcome to Spark: how an ambassador checks in, on the web.
 
-    def __init__(self, user: User, password: str):
+    Ambassadors need no account for that, so the email only holds a password
+    when staff asked for a new one."""
+
+    def __init__(self, user: User, password: str | None = None):
         self.user = user
         self.password = password
 
-    def _build_inline_attachment(
-        self,
-        path: Path,
-        content_id: str,
-    ) -> dict | None:
-        if not path.exists():
-            return None
-
-        try:
-            raw = path.read_bytes()
-        except OSError:
-            return None
-
-        return {
-            "filename": path.name,
-            "content": list(raw),
-            "content_type": mimetypes.guess_type(path.name)[0] or "image/png",
-            "content_id": content_id,
-        }
-
     def envelope(self) -> Envelope:
-        static_root = Path(settings.BASE_DIR) / "ambassadors" / "static"
-        attachments = [
-            attachment
-            for attachment in [
-                self._build_inline_attachment(
-                    static_root / "play-store-button.png",
-                    self.PLAY_STORE_BUTTON_CID,
-                ),
-                self._build_inline_attachment(
-                    static_root / "app-store-button.png",
-                    self.APP_STORE_BUTTON_CID,
-                ),
-            ]
-            if attachment
-        ]
-
         return Envelope(
             subject="Welcome to Spark by Ignite",
             template="ambassadors.templates.emails.generated_password",
             to_emails=[self.user.email],
-            context={
-                "user": self.user,
-                "password": self.password,
-                "PLAY_STORE_BUTTON_CID": self.PLAY_STORE_BUTTON_CID,
-                "APP_STORE_BUTTON_CID": self.APP_STORE_BUTTON_CID,
-            },
-            attachments=attachments,
+            context={"user": self.user, "password": self.password},
         )

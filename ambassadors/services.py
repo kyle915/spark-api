@@ -472,7 +472,7 @@ class PublicAmbassadorCreationService(BaseAmbassadorService):
 
             if password_was_generated:
                 generated_password_email = AmbassadorGeneratedPasswordMailer(
-                    user, password
+                    user
                 )
                 await generated_password_email.send_async()
 
@@ -4562,10 +4562,10 @@ class MileageService:
 
 
 def reset_ba_welcome_and_email(email: str) -> str:
-    """Put an EXISTING user onto admin-created-BA rails and re-send the
-    welcome email: new temp password (change forced on first sign-in),
-    verified + active user, active Ambassador profile, and the
-    "Welcome to Spark by Ignite" email with the app-store buttons.
+    """Re-send the "Welcome to Spark by Ignite" email to an EXISTING user, and
+    make sure the user is verified and active with an active Ambassador
+    profile. The password is left alone: checking in needs none, and the same
+    person may use theirs to sign in as staff or for a brand.
 
     Shared by the resend_ba_welcome command (ops/cron path) and the
     resendBaWelcome mutation (admin dashboard button). Raises ValueError
@@ -4577,11 +4577,8 @@ def reset_ba_welcome_and_email(email: str) -> str:
     if user is None:
         raise ValueError(f"User not found: {email}")
 
-    password = generate_random_password()
-    user.set_password(password)
     user.is_active = True
-    user.requires_password_change = True
-    user.save(update_fields=["password", "is_active", "requires_password_change"])
+    user.save(update_fields=["is_active"])
     UserStatus.objects.update_or_create(
         user=user, defaults={"verified": True, "archived": False}
     )
@@ -4594,8 +4591,8 @@ def reset_ba_welcome_and_email(email: str) -> str:
         amb.is_active = True
         amb.save(update_fields=["is_active"])
 
-    AmbassadorGeneratedPasswordMailer(user, password).send()
-    return f"Welcome email sent to {user.email} (temp password, change forced)."
+    AmbassadorGeneratedPasswordMailer(user).send()
+    return f"Welcome email sent to {user.email}."
 
 
 _LAST_WORKED_FIELDS = frozenset({"lastWorkedMarket", "lastWorkedTenant"})

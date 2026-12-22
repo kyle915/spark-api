@@ -46,6 +46,9 @@ def _legal_gate_off_by_default(settings):
     to check which suites the gate touches (BA check-in, MCP, cron: none)."""
     if os.environ.get("LEGAL_ACCEPTANCE_ENFORCED", "").lower() != "true":
         settings.LEGAL_ACCEPTANCE_ENFORCED = False
+    # The retired apps' endpoints and pushes still have tests, so they are on
+    # for the suite. utils/tests/test_mobile_app_retired.py covers "off".
+    settings.MOBILE_APP_ENABLED = True
     if "ABUSE_USAGE_FLUSH_INTERVAL_SECONDS" not in os.environ:
         settings.ABUSE_USAGE_FLUSH_INTERVAL_SECONDS = 0.0
     if os.environ.get("ABUSE_HTTP_RATE_LIMIT_ENABLED", "").lower() != "true":

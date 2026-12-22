@@ -680,6 +680,10 @@ ONESIGNAL_TARGET_CHANNEL = env("ONESIGNAL_TARGET_CHANNEL", default="push")
 ONESIGNAL_TIMEOUT_SECONDS = env.float("ONESIGNAL_TIMEOUT_SECONDS", default=10.0)
 
 # Expo Push relay (used by spark-mobile via expo-notifications).
+# The iPhone and Android apps are retired; ambassadors use the web check-in.
+# Off: the mobile GraphQL URLs answer with a message only, no push reaches a
+# phone, and nobody is emailed to sign in to the app. See utils/mobile_app.py.
+MOBILE_APP_ENABLED = env.bool("MOBILE_APP_ENABLED", default=False)
 # EXPO_PUSH_ACCESS_TOKEN is optional — recommended in production so
 # Expo can throttle/identify the sender. Without it, requests still
 # succeed but are subject to anonymous rate limits.
