@@ -63,14 +63,23 @@ def parse_brand_insight_id(raw_id: str | int | None) -> int | None:
     return int(val)
 
 
-def build_known_stores_map(tenant: Tenant) -> dict[str, dict[str, Any]]:
-    """Preload canonical store metadata once for a tenant workspace."""
+def _compute_known_stores_map(tenant_id: int) -> dict[str, dict[str, Any]]:
+    """Preload canonical store metadata once for a tenant workspace using scalar rows."""
     known_stores: dict[str, dict[str, Any]] = {}
 
-    for v in (
-        CanonicalVisit.objects.filter(tenant=tenant)
+    for (
+        store_key,
+        store_label,
+        chain_key,
+        retailer_id,
+        address,
+        market,
+        city,
+        state_code,
+    ) in (
+        CanonicalVisit.objects.filter(tenant_id=tenant_id)
         .exclude(store_key="")
-        .only(
+        .values_list(
             "store_key",
             "store_label",
             "chain_key",
@@ -80,46 +89,59 @@ def build_known_stores_map(tenant: Tenant) -> dict[str, dict[str, Any]]:
             "city",
             "state_code",
         )
+        .iterator(chunk_size=2000)
     ):
         known_stores.setdefault(
-            v.store_key,
+            store_key,
             {
-                "store_key": v.store_key,
-                "store_label": v.store_label or v.address or v.store_key,
-                "chain_key": v.chain_key or make_chain_key(v.store_label),
-                "retailer_id": v.retailer_id,
-                "address": v.address or "",
-                "market": v.market or v.city or v.state_code or "",
+                "store_key": store_key,
+                "store_label": store_label or address or store_key,
+                "chain_key": chain_key or make_chain_key(store_label),
+                "retailer_id": retailer_id,
+                "address": address or "",
+                "market": market or city or state_code or "",
             },
         )
 
-    for r in Retailer.objects.select_related("location", "location__state").filter(
-        tenant=tenant
+    for r_id, r_name, r_address, loc_name, state_code in (
+        Retailer.objects.filter(tenant_id=tenant_id)
+        .values_list("id", "name", "address", "location__name", "location__state__code")
+        .iterator(chunk_size=2000)
     ):
-        loc = r.location if getattr(r, "location_id", None) else None
-        rcity = loc.name if loc else ""
-        rstate = (
-            loc.state.code
-            if loc and getattr(loc, "state_id", None) and loc.state
-            else ""
-        )
+        rcity = loc_name or ""
+        rstate = state_code or ""
         s_key, s_label, c_key, _ = store_identity(
-            r.name, r.address or "", rcity, rstate
+            r_name, r_address or "", rcity, rstate
         )
         if s_key:
             known_stores.setdefault(
                 s_key,
                 {
                     "store_key": s_key,
-                    "store_label": s_label or r.name,
-                    "chain_key": c_key or make_chain_key(r.name),
-                    "retailer_id": r.id,
-                    "address": r.address or "",
+                    "store_label": s_label or r_name,
+                    "chain_key": c_key or make_chain_key(r_name),
+                    "retailer_id": r_id,
+                    "address": r_address or "",
                     "market": rcity or rstate or "",
                 },
             )
 
     return known_stores
+
+
+def build_known_stores_map(tenant: Tenant) -> dict[str, dict[str, Any]]:
+    """Preload canonical store metadata once for a tenant workspace (stamp-cached)."""
+    from recaps.report_cache import cached_tenant_report
+
+    return cached_tenant_report(
+        "known_stores_map",
+        int(tenant.id),
+        {},
+        lambda: _compute_known_stores_map(int(tenant.id)),
+        ttl=300,
+        deepcopy_result=False,
+        domain="pilot_pos",
+    )
 
 
 def eligible_stores_for_insight(

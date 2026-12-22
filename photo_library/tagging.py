@@ -32,7 +32,6 @@ from dataclasses import dataclass, field
 
 from django.contrib.postgres.search import SearchVector
 from django.db.models import Exists, F, OuterRef, Q
-from django.db.models.functions import Lower
 from django.utils import timezone
 
 from photo_library.vision import (
@@ -217,7 +216,7 @@ def pending_files(*, tenant_id: int | None = None):
     fresh = RecapPhotoTag.objects.filter(
         custom_recap_file_id=OuterRef("pk"),
         source_path=OuterRef("url"),
-        source_sha=OuterRef("content_sha256_lower"),
+        source_sha=OuterRef("content_sha256"),
     )
     qs = (
         CustomRecapFile.objects.filter(
@@ -226,7 +225,6 @@ def pending_files(*, tenant_id: int | None = None):
         )
         .filter(_live_request_q("custom_recap__event__"))
         .filter(_image_q())
-        .annotate(content_sha256_lower=Lower("content_sha256"))
         .filter(~Exists(fresh))
     )
     if tenant_id:

@@ -1,17 +1,16 @@
 #!/usr/bin/env bash
 # Cloud Run / container entrypoint.
 #
-# Migrations and the Girl Beer recap-template repair run on deploy
-# (Cloud Run Job `spark-api-migrate`, see deploy-cloud-run.yml) — not
-# on every container boot. Scale-from-zero / min-instance replacement
-# used to block on `migrate` + `repair_girl_beer_template` before
-# hypercorn bound the port; that was the morning first-click stall.
+# Migrations run on deploy (Cloud Run Job `spark-api-migrate`, see
+# deploy-cloud-run.yml) — not on every container boot. Scale-from-zero /
+# min-instance replacement used to block on `migrate` before hypercorn
+# bound the port; that was the morning first-click stall.
 #
 # Opt back into boot-time migrate with RUN_MIGRATIONS_ON_BOOT=1
 # (destructive rename you'd rather run by hand: leave at 0).
 #
-# `migrate-only` is the deploy job command: apply schema + Girl Beer
-# repair, then exit. It is not a request-serving path.
+# `migrate-only` is the deploy job command: apply schema migrations, then
+# exit. It is not a request-serving path.
 
 set -euo pipefail
 
@@ -25,31 +24,6 @@ if [ "${1:-}" = "migrate-only" ]; then
   echo ">>> entrypoint: migrate-only (deploy job)"
   python manage.py migrate --noinput
   echo ">>> entrypoint: migrations complete"
-  echo ">>> entrypoint: repairing Girl Beer recap template (idempotent)"
-  python manage.py repair_girl_beer_template --tenant-slug girl-beer || true
-  echo ">>> entrypoint: Girl Beer template repair done"
-  echo ">>> entrypoint: pivot retail row 2 confirmation repair (no email)"
-  python manage.py repair_pivot_retail_row || true
-  echo ">>> entrypoint: pivot retail row 2 repair done"
-  echo ">>> entrypoint: ensuring Strength of Nature tenant & Event recap (idempotent)"
-  python manage.py setup_strength_of_nature_checkin --apply || true
-  echo ">>> entrypoint: Strength of Nature setup done"
-  echo ">>> entrypoint: taking down retired Anvara/Kalshi public walk-up link(s) (idempotent)"
-  python manage.py takedown_tenant_checkin \
-    --revoke-code KA-FE8ZXR \
-    --target kalshi \
-    --target anvara \
-    --before 2026-12-15T18:00:00Z \
-    --apply || true
-  echo ">>> entrypoint: Anvara/Kalshi walk-up takedown done"
-  echo ">>> entrypoint: syncing American Ice schedule from EVENT CALENDAR (idempotent)"
-  python manage.py sync_event_calendar_schedule \
-    --tenant-slug american-ice \
-    --sheet-id 1eNIuGiOqkLIwgF7al5LkGvwYtmNHrKoct4qu1UnYHMc \
-    --tab-gid 907412432 \
-    --before 2026-12-17T00:00:00Z \
-    --apply || true
-  echo ">>> entrypoint: American Ice schedule sync done"
   exit 0
 fi
 

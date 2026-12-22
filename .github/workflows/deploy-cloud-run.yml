@@ -340,6 +340,7 @@ jobs:
               --memory 2Gi \
               --min-instances 1 \
               --max-instances 10 \
+              --concurrency 30 \
               --timeout=900 \
               --cpu-boost \
               --set-cloudsql-instances="spark-479222:us-central1:spark-db-new" \
