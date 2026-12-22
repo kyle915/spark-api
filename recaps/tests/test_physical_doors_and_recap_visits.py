@@ -155,9 +155,9 @@ class TestDoorsAndVisits(AmbassadorsGraphQLTestCase):
         )
         assert sum(r["visit_count"] for r in report["rows"]) == 2
 
-    def test_roi_uses_recap_units_and_rates_only_costed_demos(self):
+    def test_roi_uses_recap_units_and_waits_for_every_demo_fee(self):
         from brand_insights.roi_pacing import compute_roi_leaderboard
-        from pilot.models import CanonicalVisit
+        from pilot.models import BrandCostLine, CanonicalVisit
         from pilot.workspaces import ensure_canonical_visit_for_event
 
         costed = ensure_canonical_visit_for_event(self.omaha)
@@ -168,10 +168,27 @@ class TestDoorsAndVisits(AmbassadorsGraphQLTestCase):
             pk=self.omaha.pk
         ):
             ensure_canonical_visit_for_event(ev)
-        rows = compute_roi_leaderboard(
-            self._access(), month=date(2026, 12, 1), today=date(2026, 12, 21)
-        )
-        assert len(rows) == 1
-        assert rows[0].units == 21
-        # 10 units on the one demo with a cost, over its $50.
-        assert rows[0].units_per_dollar == Decimal("0.20")
+        access = self._access()
+
+        def rows():
+            return compute_roi_leaderboard(
+                access, month=date(2026, 12, 1), today=date(2026, 12, 21)
+            )
+
+        # No demo fees on file yet: units still count, the rate is held back.
+        held = rows()
+        assert len(held) == 1
+        assert held[0].units == 21
+        assert held[0].units_per_dollar is None
+
+        for visit in CanonicalVisit.objects.filter(tenant=self.tenant):
+            BrandCostLine.objects.create(
+                tenant=self.tenant, canonical_visit=visit,
+                category=BrandCostLine.CAT_DEMO_FEE, amount=Decimal("50.00"),
+                settlement_status=BrandCostLine.SETTLEMENT_INVOICED,
+                evidence_status=BrandCostLine.EVIDENCE_SUPPORTED,
+            )
+        shown = rows()
+        assert shown[0].units == 21
+        # Every demo now has its $50 fee: 21 units over $150.
+        assert shown[0].units_per_dollar == Decimal("0.14")
