@@ -1,7 +1,7 @@
 import datetime
 import logging
 from datetime import timedelta
-from typing import Annotated, List, TYPE_CHECKING
+from typing import Annotated, Any, List, TYPE_CHECKING
 
 import strawberry
 from utils.date_bounds import date_range_q, exact_date_q
@@ -32,6 +32,12 @@ from django.db.models.functions import Cast, Coalesce
 from events import types
 from events import models
 from events import admin_payloads
+from events.distributor_scope import (
+    caller_distributor_ids,
+    own_rows,
+    own_side_q,
+    recap_distributor_q,
+)
 from tenants.models import Tenant, TenantedUser, Role
 
 if TYPE_CHECKING:
@@ -93,14 +99,62 @@ def _resolve_filter_id(value: strawberry.ID | None, label: str) -> int | None:
         raise GraphQLError(f"Invalid {label} ID.") from exc
 
 
+def booked_event_ids(user_id: int) -> QuerySet:
+    """Ids of the events this ambassador is booked on or invited to.
+
+    A booking the ambassador made for themselves by applying does not count
+    until someone approves it: anyone can apply to any brand's event."""
+    from ambassadors.models import AmbassadorEvent
+
+    return (
+        AmbassadorEvent.objects.filter(ambassador__user_id=user_id)
+        .exclude(
+            ~Q(source=AmbassadorEvent.SOURCE_WALKUP),
+            is_approved=False,
+            created_by_id=user_id,
+        )
+        .values("event_id")
+    )
+
+
+def user_on_tenant(user_id: int, tenant_id: int) -> bool:
+    """True for an active member of the brand, or an ambassador booked on one
+    of its events."""
+    return (
+        TenantedUser.objects.filter(
+            user_id=user_id, tenant_id=tenant_id, is_active=True
+        ).exists()
+        or models.Event.objects.filter(
+            tenant_id=tenant_id, id__in=booked_event_ids(user_id)
+        ).exists()
+    )
+
+
+def brand_ambassadors(tenant_ids) -> QuerySet:
+    """Ambassadors these brands deal with: their members, and anybody who
+    applied for, was offered or was booked on one of their shifts or jobs."""
+    from ambassadors.models import Ambassador, AmbassadorEvent
+    from jobs.models import AmbassadorJob, JobApplication
+
+    def _linked(rows: QuerySet) -> Q:
+        return Q(Exists(rows.filter(tenant_id__in=tenant_ids)))
+
+    return Ambassador.objects.filter(
+        _linked(TenantedUser.objects.filter(user_id=OuterRef("user_id"), is_active=True))
+        | _linked(AmbassadorEvent.objects.filter(ambassador_id=OuterRef("pk")))
+        | _linked(JobApplication.objects.filter(ambassador_id=OuterRef("pk")))
+        | _linked(AmbassadorJob.objects.filter(ambassador_id=OuterRef("pk")))
+    )
+
+
 async def _ambassador_event_scope(info: strawberry.Info):
     """For a non-admin ambassador: a Q limiting events to the brands they're
     an active member of plus the shifts they're booked on. None for anyone
     else (their tenant scoping is already done by resolve_tenant_id).
 
-    Ambassadors are "unrestricted" in resolve_tenant_id so the BA apps can
-    open any shift they're on across brands; without this the `events`
-    list handed a BA every brand's events. Role read from the DB
+    resolve_tenant_id returns no tenant for an ambassador who names none, so
+    the BA apps can open any shift they're on across brands; without this the
+    `events` list handed a BA every brand's events. Role read from the DB
     (resolve_request_user_access), not the JWT user."""
     from utils.graphql.permissions import (
         _is_admin_access,
@@ -113,20 +167,30 @@ async def _ambassador_event_scope(info: strawberry.Info):
     access = await resolve_request_user_access(user, request=info.context.request)
     if _is_admin_access(*access) or (access[0] or "") != "ambassador":
         return None
+    user_id = user.pk
 
     def _scope():
-        from ambassadors.models import AmbassadorEvent
-
         member = list(
-            TenantedUser.objects.filter(user_id=user.pk, is_active=True)
+            TenantedUser.objects.filter(user_id=user_id, is_active=True)
             .values_list("tenant_id", flat=True)
         )
-        booked = AmbassadorEvent.objects.filter(
-            ambassador__user_id=user.pk
-        ).values("event_id")
-        return Q(tenant_id__in=member) | Q(id__in=booked)
+        return Q(tenant_id__in=member) | Q(id__in=booked_event_ids(user_id))
 
     return await run_offthread(_scope)
+
+
+async def caller_event_scope(info: strawberry.Info, tenant_id: int | None = None):
+    """A Q for the events this caller may see inside the brand scope: an
+    ambassador's own, a distributor login's own distributor. None for anyone
+    who sees the whole brand."""
+    from events.distributor_scope import event_distributor_q, user_distributor_ids
+
+    scope = await _ambassador_event_scope(info)
+    if scope is not None:
+        return scope
+    user = getattr(getattr(info.context, "request", None), "user", None)
+    distributor_ids = await run_offthread(user_distributor_ids, user, tenant_id)
+    return event_distributor_q(distributor_ids) if distributor_ids else None
 
 
 class _StaffOnlyCrossTenantMixin:
@@ -194,6 +258,7 @@ class _StaffOrBookedAmbassadorTenantMixin(_StaffOnlyCrossTenantMixin):
                     AmbassadorEvent.objects.filter(
                         ambassador__user_id=user.pk,
                         tenant_id=target_tenant.id,
+                        event_id__in=booked_event_ids(user.pk),
                     )
                     .filter(Q(is_approved=True) | Q(event__date__gte=cutoff))
                     .exists()
@@ -347,6 +412,10 @@ class BaseEventQueriesService(SparkGraphQLMixin):
                 tenant_uuid=tenant_uuid,
                 request=getattr(getattr(info, "context", None), "request", None),
             )
+            if not await self.is_admin_request(
+                info, user=user
+            ) and not await run_offthread(user_on_tenant, user.pk, tenant.id):
+                raise GraphQLError("Tenant access denied.")
             return tenant.id
 
         try:
@@ -380,8 +449,8 @@ class BaseEventQueriesService(SparkGraphQLMixin):
         then switches to that brand. Anyone else still gets "not found".
         """
         try:
-            tenant_id = await self.resolve_tenant_id(info)
-            return await self.get_record(id=id, uuid=uuid, tenant_id=tenant_id)
+            tenant_id: Any = await self.resolve_tenant_id(info)
+            record = await self.get_record(id=id, uuid=uuid, tenant_id=tenant_id)
         except GraphQLError as scoped_error:
             user = await self.get_user(info)
             try:
@@ -397,13 +466,26 @@ class BaseEventQueriesService(SparkGraphQLMixin):
                     user=user, tenant_id=record_tenant_id, is_active=True
                 ).exists()
 
-            if await run_offthread(_is_member):
-                return record
-            raise scoped_error
+            if not await run_offthread(_is_member):
+                raise scoped_error
+        scope = await self.caller_scope(info, getattr(record, "tenant_id", None))
+        if scope is not None:
+            pk = getattr(record, "pk", None)
+            visible = self.get_model().objects.filter(scope, pk=pk)
+            if not await run_offthread(visible.exists):
+                raise GraphQLError("Record not found.")
+        return record
+
+    async def caller_scope(self, info: strawberry.Info, tenant_id: int | None):
+        """A Q narrowing the brand's records for this caller, or None."""
+        return None
 
 
 class EventQueriesService(BaseEventQueriesService):
     """Service for event queries."""
+
+    async def caller_scope(self, info: strawberry.Info, tenant_id: int | None):
+        return await caller_event_scope(info, tenant_id)
 
     def get_model(self) -> Model:
         """Get the model for the service."""
@@ -766,18 +848,9 @@ class EventQueries:
         )
 
         queryset = service.get_ordered_queryset(tenant_id=resolved_tenant_id, q=q)
-        ba_scope = await _ambassador_event_scope(info)
-        if ba_scope is not None:
-            queryset = queryset.filter(ba_scope)
-        from events.distributor_scope import event_distributor_q, user_distributor_ids
-
-        dist_scope = await run_offthread(
-            user_distributor_ids,
-            getattr(getattr(info.context, "request", None), "user", None),
-            resolved_tenant_id,
-        )
-        if dist_scope:
-            queryset = queryset.filter(event_distributor_q(dist_scope))
+        scope = await caller_event_scope(info, resolved_tenant_id)
+        if scope is not None:
+            queryset = queryset.filter(scope)
 
         if filters:
             if filters.rmm_asigned:
@@ -889,9 +962,8 @@ class EventQueries:
         id: strawberry.ID | None = None,
         uuid: strawberry.ID | None = None,
     ) -> types.Event | None:
-        """Get a single event by id or UUID.
-        Spark admins and ambassadors can view any tenant; other roles are limited to their tenant.
-        """
+        """Get a single event by id or UUID, limited to the events the caller
+        would see in the list. Only Ignite staff can view any tenant."""
         try:
             service = EventQueriesService()
             return await service.get_detail_record(
@@ -922,6 +994,9 @@ class EventQueries:
         )
 
         queryset = service.get_filtered_queryset(resolved_tenant_id, q)
+        scope = await caller_event_scope(info, resolved_tenant_id)
+        if scope is not None:
+            queryset = queryset.filter(scope)
 
         if filters:
             if filters.rmm_asigned:
@@ -1036,6 +1111,9 @@ class EventQueries:
         )
 
         queryset = service.get_filtered_queryset(resolved_tenant_id, q)
+        scope = await caller_event_scope(info, resolved_tenant_id)
+        if scope is not None:
+            queryset = queryset.filter(scope)
 
         if filters:
             if filters.rmm_asigned:
@@ -1521,6 +1599,9 @@ class EventStatusQueries:
             return None
 
 
+_FILED_COLUMNS = ("id", "event_id", "ambassador_id", "approved", "archived_at")
+
+
 class RequestQueriesService(_StaffOnlyCrossTenantMixin, BaseEventQueriesService):
     """Service for request queries."""
 
@@ -1532,6 +1613,15 @@ class RequestQueriesService(_StaffOnlyCrossTenantMixin, BaseEventQueriesService)
     # keeps the full recap prefetch it renders from. Set per-call on the
     # service instance — a fresh RequestQueriesService() is built per resolver.
     list_mode: bool = False
+
+    async def caller_scope(self, info: strawberry.Info, tenant_id: int | None):
+        from events.distributor_scope import user_distributor_ids
+
+        user = getattr(getattr(info.context, "request", None), "user", None)
+        ids = await run_offthread(user_distributor_ids, user, tenant_id)
+        if not ids:
+            return None
+        return Q(distributor_id__in=ids) | Q(event__distributor_id__in=ids)
 
     # Cheap FK joins both the list + detail paths want (market / venue /
     # address columns). select_related, so one query, no N+1.
@@ -1656,19 +1746,17 @@ class RequestQueriesService(_StaffOnlyCrossTenantMixin, BaseEventQueriesService)
                 queryset=models.Event.objects.select_related("timezone"),
             ),
             # Count-only filed rows: id + event_id is all recapsFiledCount /
-            # recapEventUuid need. Empty clock-out stubs are excluded here
-            # so the in-memory count matches "filed = submitted content".
+            # recapEventUuid need; the rest says whose recap is approved, for
+            # the booked count a brand is shown. Empty clock-out stubs are
+            # excluded here so the in-memory count matches "filed = submitted
+            # content".
             Prefetch(
                 "event_set__recaps",
-                queryset=Recap.objects.filter(legacy_filed_q()).only(
-                    "id", "event_id"
-                ),
+                queryset=Recap.objects.filter(legacy_filed_q()).only(*_FILED_COLUMNS),
             ),
             Prefetch(
                 "event_set__custom_recap",
-                queryset=CustomRecap.objects.filter(custom_filed_q()).only(
-                    "id", "event_id"
-                ),
+                queryset=CustomRecap.objects.filter(custom_filed_q()).only(*_FILED_COLUMNS),
             ),
             "event_set__ambassadors_events",
             # Dismissals in force (id + keys only) for recapDismissed: one
@@ -1700,7 +1788,9 @@ async def _scoped_requests(
     info: strawberry.Info,
     tenant_id: strawberry.ID | None,
 ):
-    """Tenant-scoped, soft-delete-aware Request queryset for skinny payloads.
+    """(Request queryset, tenant id, distributor ids) for skinny payloads:
+    tenant-scoped, soft-delete-aware, and only their own distributor's requests
+    for a distributor login.
 
     Module-level because Strawberry passes root=None as `self` on query
     resolvers — a `self._scoped_requests(...)` helper would crash.
@@ -1710,7 +1800,12 @@ async def _scoped_requests(
         info,
         tenant_id=tenant_id,
     )
-    return admin_payloads.scoped_requests(resolved_tenant_id)
+    distributor_ids = await caller_distributor_ids(info, resolved_tenant_id)
+    return (
+        admin_payloads.scoped_requests(resolved_tenant_id, distributor_ids),
+        resolved_tenant_id,
+        distributor_ids,
+    )
 
 
 def _apply_request_list_filters(
@@ -2092,6 +2187,7 @@ class RequestQueries:
                     resolved_tenant_id,
                     (q or "").strip(),
                     filter_key,
+                    tuple(dist_scope or ()),
                 ),
                 _compute,
             )
@@ -2107,11 +2203,9 @@ class RequestQueries:
         """Tracker / approvals / recaps-due badges without downloading requests."""
         # Resolved once and used for both the Request-based badges and the
         # event-based "Recaps due" count, so they share one tenant scope.
-        resolved_tenant_id = await RequestQueriesService().resolve_tenant_id(
-            info,
-            tenant_id=tenant_id,
+        qs, resolved_tenant_id, distributor_ids = await _scoped_requests(
+            info, tenant_id
         )
-        qs = admin_payloads.scoped_requests(resolved_tenant_id)
 
         def _go():
             from events.missing_recaps_gate import (
@@ -2139,6 +2233,7 @@ class RequestQueries:
                     qs,
                     tenant_id=resolved_tenant_id,
                     skip_missing_recaps=recaps_disabled,
+                    distributor_ids=distributor_ids,
                 )
                 recaps_due = 0 if recaps_disabled else data.recaps_due
                 return types.SidebarRequestCounts(
@@ -2151,7 +2246,11 @@ class RequestQueries:
                 )
 
             return cached_sidebar_value(
-                ("sidebar_request_counts", resolved_tenant_id),
+                (
+                    "sidebar_request_counts",
+                    resolved_tenant_id,
+                    tuple(distributor_ids or ()),
+                ),
                 _compute,
             )
 
@@ -2167,13 +2266,15 @@ class RequestQueries:
 
         Cheap EXISTS checks so the admin Recaps list can skip empty tabs
         without downloading rows. Legacy scopes through ``event__tenant``;
-        CustomRecap uses its direct ``tenant_id`` FK.
+        CustomRecap uses its direct ``tenant_id`` FK. A distributor login
+        counts only the recaps on its own events.
         """
         service = RequestQueriesService()
         resolved_tenant_id = await service.resolve_tenant_id(
             info,
             tenant_id=tenant_id,
         )
+        distributor_ids = await caller_distributor_ids(info, resolved_tenant_id)
 
         def _go():
             from recaps import models as recap_models
@@ -2183,6 +2284,10 @@ class RequestQueries:
             if resolved_tenant_id is not None:
                 legacy_qs = legacy_qs.filter(event__tenant_id=resolved_tenant_id)
                 custom_qs = custom_qs.filter(tenant_id=resolved_tenant_id)
+            if distributor_ids:
+                own = recap_distributor_q(distributor_ids)
+                legacy_qs = legacy_qs.filter(own)
+                custom_qs = custom_qs.filter(own)
             return types.RecapListKinds(
                 has_legacy=legacy_qs.exists(),
                 has_custom=custom_qs.exists(),
@@ -2197,17 +2302,19 @@ class RequestQueries:
         tenant_id: strawberry.ID | None = None,
     ) -> List[types.SidebarAlertCandidate]:
         """Last-48h pending/approved/declined rows for the unread-alerts chip."""
-        resolved_tenant_id = await RequestQueriesService().resolve_tenant_id(
-            info,
-            tenant_id=tenant_id,
+        qs, resolved_tenant_id, distributor_ids = await _scoped_requests(
+            info, tenant_id
         )
-        qs = admin_payloads.scoped_requests(resolved_tenant_id)
 
         def _go():
             from utils.sidebar_counts_cache import cached_sidebar_value
 
             return cached_sidebar_value(
-                ("sidebar_alert_candidates", resolved_tenant_id),
+                (
+                    "sidebar_alert_candidates",
+                    resolved_tenant_id,
+                    tuple(distributor_ids or ()),
+                ),
                 lambda: [
                     types.SidebarAlertCandidate(
                         id=row.id,
@@ -2235,10 +2342,9 @@ class RequestQueries:
         ``accountMapPinTotal`` is the full count so the map can say
         "Showing 2,000 of N" instead of looking finished.
         """
-        qs = await _scoped_requests(info, tenant_id)
-        # Same resolution _scoped_requests just did; None = staff, all brands.
-        resolved_tenant_id = await RequestQueriesService().resolve_tenant_id(
-            info, tenant_id=tenant_id
+        # A None tenant id = staff, all brands.
+        qs, resolved_tenant_id, distributor_ids = await _scoped_requests(
+            info, tenant_id
         )
         limit = admin_payloads.ACCOUNT_MAP_CAP
         if first is not None:
@@ -2271,7 +2377,11 @@ class RequestQueries:
                     channel=pin.channel,
                 )
                 for pin in admin_payloads.list_account_map_pins(
-                    qs, limit=limit, offset=start, tenant_id=resolved_tenant_id
+                    qs,
+                    limit=limit,
+                    offset=start,
+                    tenant_id=resolved_tenant_id,
+                    distributor_ids=distributor_ids,
                 )
             ]
 
@@ -2284,14 +2394,14 @@ class RequestQueries:
         tenant_id: strawberry.ID | None = None,
     ) -> int:
         """Plottable-candidate pin rows for this tenant, before the page cap."""
-        qs = await _scoped_requests(info, tenant_id)
-        resolved_tenant_id = await RequestQueriesService().resolve_tenant_id(
-            info, tenant_id=tenant_id
+        qs, resolved_tenant_id, distributor_ids = await _scoped_requests(
+            info, tenant_id
         )
         return await run_offthread(
             admin_payloads.count_account_map_pins,
             qs,
             tenant_id=resolved_tenant_id,
+            distributor_ids=distributor_ids,
         )
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
@@ -2300,12 +2410,12 @@ class RequestQueries:
     ) -> types.AccountMapCoverage:
         """Roster coverage counts for the selected tenant. Skinny aggregates only."""
         # Reuse request scoping for tenant/permission resolution, then count roster.
-        await _scoped_requests(info, tenant_id)
-        service = RequestQueriesService()
-        resolved = await service.resolve_tenant_id(info, tenant_id=tenant_id)
+        _, resolved, distributor_ids = await _scoped_requests(info, tenant_id)
 
         def _go():
-            data = admin_payloads.compute_account_map_coverage(resolved)
+            data = admin_payloads.compute_account_map_coverage(
+                resolved, distributor_ids
+            )
             return types.AccountMapCoverage(
                 roster_total=data.roster_total,
                 sampled=data.sampled,
@@ -2330,7 +2440,7 @@ class RequestQueries:
                 info, id=id, uuid=str(uuid) if uuid else None
             )
         except GraphQLError:
-            raise GraphQLError
+            return None
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def activity_logs(
@@ -2349,44 +2459,33 @@ class RequestQueries:
 
         `kind`, when set, filters to a single KIND_* value (e.g.
         'status_changed', 'recap_filed') for narrowing.
+
+        A brand user gets their own brand's request history without the
+        ambassador entries (see ``events.activity_log.visible_activity``).
         """
+        from events.activity_log import activity_entry_fields, visible_activity
         from events.models import RequestActivityLog
 
+        visible, is_staff = await visible_activity(
+            info, RequestActivityLog.objects.all()
+        )
         service = RequestQueriesService()
         tenant_id = await service.resolve_tenant_id(info)
+        if not is_staff and not tenant_id:
+            return []
         first_capped = max(1, min(first or 50, 200))
 
         def fetch():
-            qs = (
-                RequestActivityLog.objects.select_related(
-                    "actor_user", "request"
-                )
-                .order_by("-created_at")
-            )
+            qs = visible.select_related("actor_user").order_by("-created_at")
             if tenant_id:
                 qs = qs.filter(tenant_id=tenant_id)
             if kind:
                 qs = qs.filter(kind=kind)
-            rows = list(qs[:first_capped])
             return [
                 types.RequestActivityLogEntry(
-                    uuid=str(row.uuid),
-                    kind=row.kind,
-                    summary=row.summary or "",
-                    metadata_json=__import__("json").dumps(row.metadata or {}),
-                    actor_email=getattr(row.actor_user, "email", None),
-                    actor_name=(
-                        " ".join(
-                            filter(None, [
-                                getattr(row.actor_user, "first_name", None),
-                                getattr(row.actor_user, "last_name", None),
-                            ])
-                        )
-                        or None
-                    ) if row.actor_user else None,
-                    created_at=row.created_at.isoformat(),
+                    **activity_entry_fields(row, is_staff=is_staff)
                 )
-                for row in rows
+                for row in qs[:first_capped]
             ]
 
         return await run_offthread(fetch)
@@ -2416,6 +2515,9 @@ class RequestStoreManagerQueries:
         )
 
         queryset = service.get_ordered_queryset(tenant_id=resolved_tenant_id, q=q)
+        distributor_ids = await caller_distributor_ids(info, resolved_tenant_id)
+        if distributor_ids:
+            queryset = queryset.filter(request__distributor_id__in=distributor_ids)
 
         return await service.get_connection(
             tenant_id=resolved_tenant_id,
@@ -2439,9 +2541,16 @@ class RequestStoreManagerQueries:
             service = RequestStoreManagerQueriesService()
             tenant_id = await service.resolve_tenant_id(info)
 
-            manager = await service.get_record(
+            manager: Any = await service.get_record(
                 id=id, uuid=str(uuid) if uuid else None, tenant_id=tenant_id
             )
+            distributor_ids = await caller_distributor_ids(info, manager.tenant_id)
+            if distributor_ids:
+                own = models.RequestStoreManager.objects.filter(
+                    pk=manager.pk, request__distributor_id__in=distributor_ids
+                )
+                if not await run_offthread(own.exists):
+                    return None
             return manager
         except GraphQLError:
             return None
@@ -2536,8 +2645,15 @@ class ClientQueries:
         tenant_uuid: strawberry.ID | None = None,
         q: str | None = None,
     ) -> List[types.SparkUserType]:
-        """Get active client users for RMM filter selects."""
+        """Get active client users for RMM filter selects. A distributor login
+        gets no login of another distributor."""
+        from utils.graphql.permissions import (
+            _is_admin_access,
+            resolve_request_user_access,
+        )
+
         service = ClientQueriesService()
+        user = await service.get_user(info)
         resolved_tenant_id = await service.resolve_tenant_id(
             info,
             tenant_id=tenant_id,
@@ -2571,6 +2687,11 @@ class ClientQueries:
                     | Q(user__email__icontains=query)
                     | Q(user__username__icontains=query)
                 )
+
+        if not _is_admin_access(*await resolve_request_user_access(user)):
+            same_side = await run_offthread(own_side_q, user)
+            if same_side is not None:
+                queryset = queryset.filter(same_side)
 
         rows = await run_offthread(list, queryset)
         users_by_id: dict[int, object] = {}
@@ -2800,6 +2921,10 @@ class DistributorQueriesService(_StaffOnlyCrossTenantMixin, BaseEventQueriesServ
         return self.get_model().objects.select_related("location", "state")
 
 
+def _is_one_of(distributor_ids: list[int]) -> Q:
+    return Q(pk__in=distributor_ids)
+
+
 @strawberry.type
 class DistributorQueries:
     @strawberry.field
@@ -2864,7 +2989,7 @@ class DistributorQueries:
         q: str | None = None,
         filters: DistributorFiltersInput | None = None,
     ) -> CountableConnection[types.Distributor]:
-        """Get all distributors."""
+        """Get all distributors. A distributor login gets its own."""
         service = DistributorQueriesService()
         tenant_id: strawberry.ID | None = filters.tenant_id if filters else None
         tenant_uuid: strawberry.ID | None = filters.tenant_uuid if filters else None
@@ -2882,6 +3007,7 @@ class DistributorQueries:
             state_id = _resolve_filter_id(filters.state_id, "state")
             queryset = queryset.filter(state_id=state_id)
 
+        queryset = await own_rows(info, queryset, _is_one_of)
         return await service.get_connection(
             tenant_id=resolved_tenant_id,
             q=q,
@@ -2899,14 +3025,19 @@ class DistributorQueries:
         id: strawberry.ID | None = None,
         uuid: strawberry.ID | None = None,
     ) -> types.Distributor | None:
-        """Get a single distributor."""
+        """Get a single distributor. A distributor login opens its own."""
         try:
             service = DistributorQueriesService()
             tenant_id = await service.resolve_tenant_id(info)
             distributor = await service.get_record(
                 id=id, uuid=str(uuid) if uuid else None, tenant_id=tenant_id
             )
-            return distributor
+            if distributor is None:
+                return None
+            shown = await own_rows(
+                info, models.Distributor.objects.filter(pk=distributor.pk), _is_one_of
+            )
+            return distributor if await shown.aexists() else None
         except GraphQLError:
             return None
 

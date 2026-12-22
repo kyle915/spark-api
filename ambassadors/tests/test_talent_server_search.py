@@ -140,18 +140,19 @@ class TestTalentServerSearch(AmbassadorsGraphQLTestCase):
         assert [e["node"]["uuid"] for e in hit["edges"]] == [str(ba.uuid)]
 
     @pytest.mark.asyncio
-    async def test_brand_user_searches_only_their_own_bas(self):
+    async def test_brand_user_finds_no_bas(self):
+        """The roster is Ignite staff only, a brand's own ambassadors included."""
         def seed():
             client = self.create_user(
                 username="roster-client@test.com", email="roster-client@test.com",
                 role=self.roles["client"],
             )
             self.create_tenanted_user(client, self.tenant)
-            mine = self._ba(first="Shared", last="Name")
+            self._ba(first="Shared", last="Name")
             self._ba(first="Shared", last="Name", tenant=self.other)
-            return client, mine
+            return client
 
-        client, mine = await sync_to_async(seed)()
+        client = await sync_to_async(seed)()
 
         async def ask(tenant):
             return await self._execute_mutation(
@@ -162,10 +163,10 @@ class TestTalentServerSearch(AmbassadorsGraphQLTestCase):
 
         own = await ask(self.tenant)
         assert own.errors is None, own.errors
-        assert {e["node"]["uuid"] for e in own.data["ambassadors"]["edges"]} == {str(mine.uuid)}
-        # Naming the other brand is refused outright.
+        assert own.data["ambassadors"]["edges"] == []
         foreign = await ask(self.other)
-        assert foreign.errors and foreign.data is None
+        assert foreign.errors is None, foreign.errors
+        assert foreign.data["ambassadors"]["edges"] == []
 
     @pytest.mark.asyncio
     async def test_search_adds_no_per_row_queries(self):

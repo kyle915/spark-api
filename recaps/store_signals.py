@@ -16,7 +16,9 @@ from __future__ import annotations
 from datetime import date, timedelta
 import logging
 import re
+from typing import Any
 
+from recaps.shared_answers import is_private_label
 from utils.ai_text import AiUnavailable, generate_json
 
 logger = logging.getLogger(__name__)
@@ -281,6 +283,8 @@ def _gather_recap_free_text(recap) -> str:
         if re.fullmatch(r"[\d.,$\s%-]+", val):
             continue
         fname = (getattr(fv.custom_field, "name", "") or "").strip()
+        if is_private_label(fname):
+            continue
         chunks.append(f"{fname}: {val}" if fname else val)
     return "\n".join(chunks)
 
@@ -349,8 +353,10 @@ def list_account_map_store_signals(
     include_unapproved: bool = False,
     lookback_days: int = 90,
     limit: int = 40,
+    distributor_ids: list[int] | None = None,
 ) -> list[dict]:
-    """Aggregate recent Store Signals mapped to Account Map ``storeKey``s (cached)."""
+    """Aggregate recent Store Signals mapped to Account Map ``storeKey``s (cached).
+    ``distributor_ids`` keeps them to those distributors' own events."""
     from recaps.report_cache import cached_tenant_report
 
     return cached_tenant_report(
@@ -360,12 +366,14 @@ def list_account_map_store_signals(
             "unapproved": bool(include_unapproved),
             "days": int(lookback_days),
             "limit": int(limit),
+            "distributors": distributor_ids or [],
         },
         lambda: _list_account_map_store_signals_uncached(
             int(tenant_id),
             include_unapproved=include_unapproved,
             lookback_days=lookback_days,
             limit=limit,
+            distributor_ids=distributor_ids,
         ),
         deepcopy_result=False,
         domain="core_recaps",
@@ -378,10 +386,12 @@ def _list_account_map_store_signals_uncached(
     include_unapproved: bool = False,
     lookback_days: int = 90,
     limit: int = 40,
+    distributor_ids: list[int] | None = None,
 ) -> list[dict]:
     """Uncached aggregation of recent Store Signals mapped to Account Map ``storeKey``s."""
     from django.utils import timezone
 
+    from events.distributor_scope import recap_distributor_q
     from events.market import parse_address_geo
     from events.retailer_aliases import accepted_alias_map, resolve_store_name
     from recaps.cohort_analytics import _banner_for_fact
@@ -408,6 +418,8 @@ def _list_account_map_store_signals_uncached(
     )
     if not include_unapproved:
         qs = qs.filter(approved=True)
+    if distributor_ids:
+        qs = qs.filter(recap_distributor_q(distributor_ids))
 
     recaps = list(qs.order_by("-created_at", "-id")[:250])
     if not recaps:
@@ -422,7 +434,7 @@ def _list_account_map_store_signals_uncached(
             .iterator()
         ):
             v = (val or "").strip()
-            if len(v) >= 8 and not v.startswith("data:image/"):
+            if len(v) >= 8 and not v.startswith("data:image/") and not is_private_label(fname):
                 text_by_recap.setdefault(int(recap_id), []).append(
                     f"{fname}: {v}" if fname else v
                 )
@@ -615,11 +627,13 @@ def _count_shelf_oos_stores(
     end: date | None,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> int:
     """Lightweight shelf OOS/low-stock store count matching ShelfOosRadarCard semantics."""
     from django.db.models import Q
     from django.utils import timezone
 
+    from events.distributor_scope import recap_distributor_q
     from events.retailer_aliases import accepted_alias_map, resolve_store_name
     from recaps.models import CustomRecap, CustomRecapFile
     from recaps.shelf_check import (
@@ -656,6 +670,8 @@ def _count_shelf_oos_stores(
         base_qs = base_qs.filter(st_q)
     if ch_q is not None:
         base_qs = base_qs.filter(ch_q)
+    if distributor_ids:
+        base_qs = base_qs.filter(recap_distributor_q(distributor_ids))
 
     recap_rows = list(
         base_qs.values(
@@ -876,11 +892,19 @@ def compute_client_signal_counts(
     end_date: str | None = None,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict[str, int]:
-    """Return lightweight tab badge counts for Client Home's Field Signals ledger."""
+    """Return lightweight tab badge counts for Client Home's Field Signals ledger.
+
+    ``distributor_ids`` counts those distributors' own events, and no deck
+    activity: a deck is about the whole brand."""
+    own: dict[str, Any] = (
+        {"distributor_ids": distributor_ids} if distributor_ids else {}
+    )
     rows = list_account_map_store_signals(
         int(tenant_id),
         include_unapproved=include_unapproved,
+        **own,
     )
     filtered_leads = filter_store_signals(
         rows,
@@ -898,6 +922,7 @@ def compute_client_signal_counts(
             end=_parse_iso_date(end_date),
             states=states,
             chains=chains,
+            **own,
         )
     except Exception:  # noqa: BLE001
         logger.warning(
@@ -910,7 +935,9 @@ def compute_client_signal_counts(
         )
 
     try:
-        deck_activity_count = _count_deck_activity(int(tenant_id))
+        deck_activity_count = (
+            0 if distributor_ids else _count_deck_activity(int(tenant_id))
+        )
     except Exception:  # noqa: BLE001
         logger.warning(
             "client_signal_counts deck activity lookup failed tenant=%s",

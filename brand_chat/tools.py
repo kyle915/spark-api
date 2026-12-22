@@ -62,6 +62,11 @@ get_recommended_next_actions = mcp.get_recommended_next_actions
 def get_store_recommendations(ctx: mcp.ToolContext, args: dict) -> tuple[dict, int]:
     from brand_insights.service import brand_view
 
+    if mcp._effective_distributor_ids(ctx):
+        raise mcp.ToolInputError(
+            "Store recommendations are written about the whole brand, so they are "
+            "restricted to full brand workspace members."
+        )
     # Published findings only, whoever is asking: chat is the brand's view.
     view = brand_view(ctx.tenant_id, include_drafts=False)
 

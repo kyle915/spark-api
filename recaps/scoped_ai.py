@@ -21,8 +21,10 @@ from dataclasses import dataclass
 
 from django.db.models import Q
 
+from events.distributor_scope import distributor_has_event
 from events.models import Event
 from recaps.models import CustomRecap, Recap
+from recaps.shared_answers import is_private_label
 
 MAX_VALUE_CHARS = 400
 MAX_FIELDS = 80
@@ -40,14 +42,19 @@ class ScopeBlock:
 
 
 def build_recap_scope(
-    tenant_id: int, raw_id: str, *, client_safe: bool = False
+    tenant_id: int,
+    raw_id: str,
+    *,
+    client_safe: bool = False,
+    distributor_ids: list[int] | None = None,
 ) -> ScopeBlock | None:
     """One recap that belongs to ``tenant_id``, or None when it does not.
 
-    With ``client_safe`` a recap the client may not see is None as well.
+    With ``client_safe`` a recap the client may not see is None as well, and
+    with ``distributor_ids`` so is a recap of another distributor's event.
     """
     recap = _load_recap(tenant_id, raw_id, client_safe=client_safe)
-    if recap is None:
+    if recap is None or not distributor_has_event(distributor_ids, recap.event_id):
         return None
     if isinstance(recap, CustomRecap):
         block = _custom_block(recap, client_safe=client_safe)
@@ -59,11 +66,15 @@ def build_recap_scope(
 
 
 def build_event_scope(
-    tenant_id: int, raw_id: str, *, client_safe: bool = False
+    tenant_id: int,
+    raw_id: str,
+    *,
+    client_safe: bool = False,
+    distributor_ids: list[int] | None = None,
 ) -> ScopeBlock | None:
     """One event plus the recaps filed on it, or None when out of scope."""
     event = _load_event(tenant_id, raw_id, client_safe=client_safe)
-    if event is None:
+    if event is None or not distributor_has_event(distributor_ids, event.id):
         return None
     return _event_block(event, client_safe=client_safe)
 
@@ -400,7 +411,7 @@ def _custom_block(recap: CustomRecap, *, client_safe: bool = False) -> ScopeBloc
     field_lines = []
     for row in values[:MAX_FIELDS]:
         label = getattr(row.custom_field, "name", None) or "field"
-        if client_safe and _BA_NAME_FIELD_RE.search(label):
+        if client_safe and (_BA_NAME_FIELD_RE.search(label) or is_private_label(label)):
             continue
         text = _clip(row.value)
         if text:

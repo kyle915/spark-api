@@ -164,8 +164,8 @@ class TestAddAmbassadorsToGroup(AmbassadorsGraphQLTestCase):
         """
 
     @pytest.mark.asyncio
-    async def test_add_ambassadors_to_group_success_by_client(self):
-        """Test successful addition of ambassadors to group by client."""
+    async def test_add_ambassadors_to_group_refused_for_client(self):
+        """Ignite staff only."""
         variables = {
             "input": {
                 "tenantId": str(self.tenant.id),
@@ -178,29 +178,8 @@ class TestAddAmbassadorsToGroup(AmbassadorsGraphQLTestCase):
         result = await self._execute_mutation_authenticated(
             self.mutation, variables, self.client_user, self.endpoint_path)
 
-        assert result.errors is None
-        assert result.data is not None
-        assert result.data["addAmbassadorsToGroup"]["success"] is True
-        assert "added" in result.data["addAmbassadorsToGroup"]["message"].lower(
-        )
-        assert result.data["addAmbassadorsToGroup"]["clientMutationId"] == "add-1"
-
-        members = result.data["addAmbassadorsToGroup"]["members"]
-        assert len(members) == 2
-
-        # Verify in database
-        @sync_to_async
-        def check_user_groups():
-            return list(UserGroup.objects.filter(
-                group=self.existing_group,
-                ambassador__in=[self.ambassador1, self.ambassador2]
-            ).select_related('user', 'ambassador'))
-
-        db_user_groups = await check_user_groups()
-        assert len(db_user_groups) == 2
-        ambassador_ids = {ug.ambassador.id for ug in db_user_groups}
-        assert self.ambassador1.id in ambassador_ids
-        assert self.ambassador2.id in ambassador_ids
+        assert result.errors
+        assert "Only Ignite admins" in str(result.errors[0].message)
 
     @pytest.mark.asyncio
     async def test_add_ambassadors_to_group_with_job(self):
@@ -219,7 +198,7 @@ class TestAddAmbassadorsToGroup(AmbassadorsGraphQLTestCase):
             new=AsyncMock(return_value={"id": "push-123"}),
         ) as mock_push:
             result = await self._execute_mutation_authenticated(
-                self.mutation, variables, self.client_user, self.endpoint_path
+                self.mutation, variables, self.spark_admin_user, self.endpoint_path
             )
 
         assert result.errors is None
@@ -292,7 +271,7 @@ class TestAddAmbassadorsToGroup(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_mutation_authenticated(
-            self.mutation, variables, self.client_user, self.endpoint_path)
+            self.mutation, variables, self.spark_admin_user, self.endpoint_path)
 
         assert result.errors is None
         assert result.data is not None
@@ -312,7 +291,7 @@ class TestAddAmbassadorsToGroup(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_mutation_authenticated(
-            self.mutation, variables, self.client_user, self.endpoint_path)
+            self.mutation, variables, self.spark_admin_user, self.endpoint_path)
 
         assert result.errors is None
         assert result.data is not None
@@ -333,7 +312,7 @@ class TestAddAmbassadorsToGroup(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_mutation_authenticated(
-            self.mutation, variables, self.client_user, self.endpoint_path)
+            self.mutation, variables, self.spark_admin_user, self.endpoint_path)
 
         assert result.errors is None
         assert result.data is not None
@@ -353,7 +332,7 @@ class TestAddAmbassadorsToGroup(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_mutation_authenticated(
-            self.mutation, variables, self.client_user, self.endpoint_path)
+            self.mutation, variables, self.spark_admin_user, self.endpoint_path)
 
         assert result.errors is None
         assert result.data is not None
@@ -389,7 +368,7 @@ class TestAddAmbassadorsToGroup(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_mutation_authenticated(
-            self.mutation, variables, self.client_user, self.endpoint_path)
+            self.mutation, variables, self.spark_admin_user, self.endpoint_path)
 
         assert result.errors is None
         assert result.data is not None
@@ -498,8 +477,8 @@ class TestRemoveAmbassadorsFromGroup(AmbassadorsGraphQLTestCase):
         """
 
     @pytest.mark.asyncio
-    async def test_remove_ambassadors_from_group_success_by_client(self):
-        """Test successful removal of ambassadors from group by client."""
+    async def test_remove_ambassadors_from_group_refused_for_client(self):
+        """Ignite staff only."""
         variables = {
             "input": {
                 "tenantId": str(self.tenant.id),
@@ -512,28 +491,8 @@ class TestRemoveAmbassadorsFromGroup(AmbassadorsGraphQLTestCase):
         result = await self._execute_mutation_authenticated(
             self.mutation, variables, self.client_user, self.endpoint_path)
 
-        assert result.errors is None
-        assert result.data is not None
-        assert result.data["removeAmbassadorsFromGroup"]["success"] is True
-        assert "removed" in result.data["removeAmbassadorsFromGroup"]["message"].lower(
-        )
-        assert result.data["removeAmbassadorsFromGroup"]["clientMutationId"] == "remove-1"
-
-        # Verify UserGroup was deleted
-        @sync_to_async
-        def check_user_group():
-            return UserGroup.objects.filter(id=self.user_group1.id).exists()
-
-        user_group_exists = await check_user_group()
-        assert user_group_exists is False
-
-        # Verify other UserGroup still exists
-        @sync_to_async
-        def check_other_user_group():
-            return UserGroup.objects.filter(id=self.user_group2.id).exists()
-
-        other_user_group_exists = await check_other_user_group()
-        assert other_user_group_exists is True
+        assert result.errors
+        assert "Only Ignite admins" in str(result.errors[0].message)
 
     @pytest.mark.asyncio
     async def test_remove_multiple_ambassadors_from_group(self):
@@ -547,7 +506,7 @@ class TestRemoveAmbassadorsFromGroup(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_mutation_authenticated(
-            self.mutation, variables, self.client_user, self.endpoint_path)
+            self.mutation, variables, self.spark_admin_user, self.endpoint_path)
 
         assert result.errors is None
         assert result.data is not None
@@ -604,7 +563,7 @@ class TestRemoveAmbassadorsFromGroup(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_mutation_authenticated(
-            self.mutation, variables, self.client_user, self.endpoint_path)
+            self.mutation, variables, self.spark_admin_user, self.endpoint_path)
 
         assert result.errors is None
         assert result.data is not None
@@ -624,7 +583,7 @@ class TestRemoveAmbassadorsFromGroup(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_mutation_authenticated(
-            self.mutation, variables, self.client_user, self.endpoint_path)
+            self.mutation, variables, self.spark_admin_user, self.endpoint_path)
 
         assert result.errors is None
         assert result.data is not None
@@ -644,7 +603,7 @@ class TestRemoveAmbassadorsFromGroup(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_mutation_authenticated(
-            self.mutation, variables, self.client_user, self.endpoint_path)
+            self.mutation, variables, self.spark_admin_user, self.endpoint_path)
 
         assert result.errors is None
         assert result.data is not None
@@ -704,7 +663,7 @@ class TestRemoveAmbassadorsFromGroup(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_mutation_authenticated(
-            self.mutation, variables, self.client_user, self.endpoint_path)
+            self.mutation, variables, self.spark_admin_user, self.endpoint_path)
 
         assert result.errors is None
         assert result.data is not None

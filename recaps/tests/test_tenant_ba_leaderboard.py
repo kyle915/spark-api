@@ -355,6 +355,8 @@ class TestTenantBaLeaderboard(AmbassadorsGraphQLTestCase):
 
     @pytest.mark.asyncio
     async def test_client_pinned_to_own_tenant(self):
+        # A client's board ranks the BAs with an approved booking or recap.
+        await amb_models.AmbassadorEvent.objects.aupdate(is_approved=True)
         # Client passes the OTHER tenant's id but is pinned to their own.
         result = await self._execute_query_authenticated(
             LEADERBOARD_QUERY,

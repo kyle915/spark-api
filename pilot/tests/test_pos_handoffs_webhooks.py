@@ -840,7 +840,7 @@ def test_staffing_brand_kit_and_buyer_notification_helpers_unit():
     staff_row.requested_by_id = 21
     upd_pushes: list[PushNotification] = []
     fake_req_user_qs = MagicMock()
-    fake_req_user_qs.filter.return_value.exclude.return_value.values_list.return_value.first.return_value = (
+    fake_req_user_qs.filter.return_value.filter.return_value.exclude.return_value.values_list.return_value.first.return_value = (
         21,
         "maya@handoff.co",
     )
@@ -911,7 +911,7 @@ def test_staffing_brand_kit_and_buyer_notification_helpers_unit():
 
     # Brand Kit proposal reviewed -> notifies proposal author
     fake_author_qs = MagicMock()
-    fake_author_qs.filter.return_value.exclude.return_value.exists.return_value = True
+    fake_author_qs.filter.return_value.filter.return_value.exclude.return_value.exists.return_value = True
     with (
         patch("tenants.models.User.objects", fake_author_qs),
         patch("ambassadors.models.PushNotification.objects.create") as mock_rev_push,

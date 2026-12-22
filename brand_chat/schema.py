@@ -18,6 +18,7 @@ false`` and a plain ``reason``.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 
 import strawberry
 from asgiref.sync import sync_to_async
@@ -250,20 +251,21 @@ def _gap_type(gap) -> SparkHelpGapType:
     )
 
 
-def _turn_type(row) -> BrandChatTurnType:
+def _turn_type(row, clean: Callable[[str], str] = str) -> BrandChatTurnType:
+    """``clean`` is applied to the saved answer and the labels under it."""
     from utils.ai_text import repair_utf8_mojibake
 
     return BrandChatTurnType(
         id=strawberry.ID(str(row.uuid)),
         conversation_id=strawberry.ID(str(row.conversation)),
         question=repair_utf8_mojibake(row.question or ""),
-        answer=repair_utf8_mojibake(row.answer or ""),
+        answer=clean(repair_utf8_mojibake(row.answer or "")),
         status=row.status,
         sources=[
             BrandChatSource(
                 tool=str(s.get("tool") or ""),
-                label=str(s.get("label") or ""),
-                detail=str(s.get("detail") or ""),
+                label=clean(str(s.get("label") or "")),
+                detail=clean(str(s.get("detail") or "")),
                 link=str(s.get("link") or ""),
                 link_label=str(s.get("link_label") or ""),
             )
@@ -271,7 +273,9 @@ def _turn_type(row) -> BrandChatTurnType:
             if isinstance(s, dict)
         ],
         links=[
-            BrandChatLink(label=str(link.get("label") or ""), url=str(link.get("url") or ""))
+            BrandChatLink(
+                label=clean(str(link.get("label") or "")), url=str(link.get("url") or "")
+            )
             for link in (row.links or [])
             if isinstance(link, dict)
         ],
@@ -305,6 +309,7 @@ class BrandChatQueries:
             from .admin_ops_tools import is_client_portal_request
             from .help_knowledge import is_ignite_admin_user
             from .service import list_sessions, resolve_tenant, suggestions, visible_turns
+            from spark_mcp.privacy import Scrubber
 
             req = getattr(info.context, "request", None)
             ops_mode = bool(
@@ -318,6 +323,7 @@ class BrandChatQueries:
                     sessions=[],
                 )
             convo, rows = visible_turns(user.pk, tenant.id, conversation_id)
+            clean = str if is_ignite_admin_user(user) else Scrubber(tenant.id).text
             try:
                 ideas = suggestions(tenant.id)
             except Exception:  # noqa: BLE001
@@ -341,7 +347,7 @@ class BrandChatQueries:
                 reason=None if conf.enabled() else "Brand chat is turned off right now.",
                 brand_name=tenant.name,
                 conversation_id=strawberry.ID(str(convo)) if convo else None,
-                turns=[_turn_type(r) for r in rows],
+                turns=[_turn_type(r, clean) for r in rows],
                 suggestions=ideas,
                 questions_per_hour=conf.questions_per_hour_per_user(),
                 questions_left_this_hour=_left(user.pk, tenant.id),

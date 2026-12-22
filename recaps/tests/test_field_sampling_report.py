@@ -625,3 +625,112 @@ class TestFieldSamplingReportSchema(FieldSamplingReportTestBase):
             i["total"] for i in week["items"]
         ) == 42
         assert report["samplesPerHour"]["basis"] == "units"
+
+    @pytest.mark.asyncio
+    async def test_only_staff_read_who_wrote_a_note_and_how_to_reach_them(self):
+        from unittest import mock
+
+        from asgiref.sync import sync_to_async
+
+        from config.schema_client import schema_clients
+
+        self.schema = schema_clients
+        summary_q = """
+        mutation S($tenantId: ID!, $startDate: String!, $endDate: String!) {
+          generateFieldSamplingCalloutSummary(
+            tenantId: $tenantId, startDate: $startDate, endDate: $endDate
+          ) { summary }
+        }"""
+        note = "Dana Reyes here, text me at 402-555-0134 or dana@ba.test. Mango sold out."
+
+        def _seed():
+            event = self._event("Miami — Wynwood · 6/10")
+            ambassador = self._staff(event)
+            ambassador.user.first_name, ambassador.user.last_name = "Dana", "Reyes"
+            ambassador.user.save()
+            recap = self._custom_recap(event, self._template("Named Tmpl"))
+            type(recap).objects.filter(id=recap.id).update(
+                approved=True, ambassador=ambassador
+            )
+            self._field_value(recap, "Field Notes", note)
+            users = {"staff": self.admin}
+            other = self.create_tenant(name="Another Brand")
+            for name, tenant, role in (
+                ("brand", self.tenant, "client"),
+                ("broker", self.tenant, "client"),
+                ("other", other, "client"),
+                ("ambassador", self.tenant, "ambassador"),
+            ):
+                users[name] = self.create_user(
+                    username=f"fsr-{name}", email=f"fsr-{name}@test.com",
+                    role=self.roles[role],
+                )
+                self.create_tenanted_user(users[name], tenant)
+            north = event_models.Distributor.objects.create(
+                name="North", tenant=self.tenant, created_by=self.system_user
+            )
+            event_models.UserDistributor.objects.create(
+                name="fsr", user=users["broker"], distributor=north, created_by=self.system_user
+            )
+            return users
+
+        users = await sync_to_async(_seed)()
+        scope = {
+            "tenantId": str(self.tenant.id),
+            "startDate": "2026-06-08",
+            "endDate": "2026-06-14",
+        }
+
+        async def read(query, user):
+            res = await self._execute_mutation(
+                query, scope, "/api/v1/graphql/clients", user=user
+            )
+            assert res.errors is None, res.errors
+            return res.data
+
+        async def notes(user):
+            data = await read(REPORT_Q, user)
+            return [c["text"] for c in data["tenantFieldSamplingReport"]["callouts"]]
+
+        assert await notes(users["staff"]) == [note]
+        (shown,) = await notes(users["brand"])
+        assert "Mango sold out." in shown
+        assert not any(bit in shown for bit in ("Dana", "Reyes", "402-555", "@"))
+        assert await notes(users["broker"]) == []
+        assert await notes(users["other"]) == []
+        assert await notes(users["ambassador"]) == []
+
+        # The model never gets them for a brand, and its answer is checked too.
+        with mock.patch(
+            "recaps.field_sampling_report.generate_summary",
+            return_value="- Mango sold out, says Dana Reyes.",
+        ) as model:
+            for name, answer in (
+                ("staff", "- Mango sold out, says Dana Reyes."),
+                ("brand", "- Mango sold out, says a brand ambassador."),
+                ("broker", None),
+                ("other", None),
+                ("ambassador", None),
+            ):
+                model.reset_mock()
+                data = await read(summary_q, users[name])
+                assert data["generateFieldSamplingCalloutSummary"]["summary"] == answer
+                assert model.called is (answer is not None)
+                if name == "brand":
+                    assert "Reyes" not in model.call_args.args[1]
+                    assert "402-555" not in model.call_args.args[1]
+
+            # A distributor login gets the summary of its own events, no others.
+            def _own_event():
+                north = event_models.Distributor.objects.get(name="North")
+                event = self._event("Miami — Brickell · 6/11", distributor=north)
+                recap = self._custom_recap(event, self._template("North Tmpl"))
+                type(recap).objects.filter(id=recap.id).update(approved=True)
+                self._field_value(recap, "Field Notes", "Peach sold out.")
+
+            await sync_to_async(_own_event)()
+            model.reset_mock()
+            data = await read(summary_q, users["broker"])
+            assert data["generateFieldSamplingCalloutSummary"]["summary"]
+            assert "Peach sold out." in model.call_args.args[1]
+            assert "Mango" not in model.call_args.args[1]

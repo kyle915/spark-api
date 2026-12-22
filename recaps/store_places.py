@@ -372,12 +372,16 @@ def store_header(tenant_id: int, places: Places, key: str) -> dict:
     )
 
 
-def named_store_links(tenant_id: int) -> list[dict]:
+def named_store_links(
+    tenant_id: int, distributor_ids: list[int] | None = None
+) -> list[dict]:
     """Retailer names that are exactly one store: ``[{name, store_key}]``.
 
     A banner with several locations under one name ("Total Wine") is left
     out: a chart row for the name is all of them, not one store.
+    ``distributor_ids`` keeps it to stores those distributors have events at.
     """
+    from events.distributor_scope import event_distributor_q
     from events.map_points import _stored_point
     from events.models import Event, Request
     from events.retailer_aliases import accepted_alias_map, resolve_store_name
@@ -385,9 +389,10 @@ def named_store_links(tenant_id: int) -> list[dict]:
     places = tenant_places(tenant_id)
     aliases = accepted_alias_map(tenant_id)
     by_name: dict[str, dict] = {}
-    rows = Request.objects.filter(
-        tenant_id=tenant_id, deleted_at__isnull=True
-    ).values_list("pk", "retailer__name", "retailer_name")
+    requests = Request.objects.filter(tenant_id=tenant_id, deleted_at__isnull=True)
+    if distributor_ids:
+        requests = requests.filter(distributor_id__in=distributor_ids)
+    rows = requests.values_list("pk", "retailer__name", "retailer_name")
     for pk, retailer, typed in rows.iterator():
         label = next((s.strip() for s in (retailer, typed) if s and s.strip()), "")
         if not label:
@@ -401,6 +406,8 @@ def named_store_links(tenant_id: int) -> list[dict]:
             Event.objects.filter(tenant_id=tenant_id, pk__in=list(places.index.by_event))
             .select_related("retailer", "map_point")
         )
+        if distributor_ids:
+            ev_rows = ev_rows.filter(event_distributor_q(distributor_ids))
         for ev in ev_rows:
             skey = places.index.by_event.get(int(ev.pk))
             if not skey:

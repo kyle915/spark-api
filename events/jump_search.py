@@ -21,6 +21,11 @@ from django.db.models.functions import Coalesce, Concat
 
 from ambassadors.models import Ambassador
 from events.account_stores import _group_requests
+from events.distributor_scope import (
+    caller_distributor_ids,
+    event_distributor_q,
+    recap_distributor_q,
+)
 from events.market import parse_address_geo
 from events.models import Client, Event, Request, Retailer, RetailerAlias
 from events.queries import RequestQueriesService
@@ -253,10 +258,13 @@ def _search_requests(
     term: str,
     tenant_id: int | None,
     limit: int,
+    distributor_ids: list[int] | None = None,
 ) -> list[JumpRequestHit]:
     qs = Request.objects.filter(deleted_at__isnull=True)
     if tenant_id is not None:
         qs = qs.filter(tenant_id=tenant_id)
+    if distributor_ids:
+        qs = qs.filter(distributor_id__in=distributor_ids)
     qs = qs.filter(
         Q(name__icontains=term)
         | Q(retailer__name__icontains=term)
@@ -286,12 +294,15 @@ def _search_events(
     term: str,
     tenant_id: int | None,
     limit: int,
+    distributor_ids: list[int] | None = None,
 ) -> list[JumpEventHit]:
     qs = Event.objects.filter(
         Q(request__isnull=True) | Q(request__deleted_at__isnull=True)
     )
     if tenant_id is not None:
         qs = qs.filter(tenant_id=tenant_id)
+    if distributor_ids:
+        qs = qs.filter(event_distributor_q(distributor_ids))
     qs = qs.filter(
         Q(name__icontains=term)
         | Q(retailer__name__icontains=term)
@@ -345,8 +356,14 @@ def _tenant_store_watermark(tenant_id: int) -> tuple[object, ...]:
     )
 
 
-def _build_tenant_store_directory(tenant_id: int) -> tuple[_CachedTenantStore, ...]:
-    """Build one tenant's Account Map store directory in a single DB pass."""
+def _build_tenant_store_directory(
+    tenant_id: int, distributor_ids: list[int] | None = None
+) -> tuple[_CachedTenantStore, ...]:
+    """Build one tenant's Account Map store directory in a single DB pass.
+
+    ``distributor_ids`` keeps it to the stores of those distributors' requests.
+    A store has the same key either way.
+    """
     rows = list(
         Request.objects.filter(tenant_id=tenant_id, deleted_at__isnull=True)
         .order_by("pk")
@@ -361,6 +378,7 @@ def _build_tenant_store_directory(tenant_id: int) -> tuple[_CachedTenantStore, .
             "name",
             "state__code",
             "date",
+            "distributor_id",
         )
     )
     if not rows:
@@ -370,6 +388,8 @@ def _build_tenant_store_directory(tenant_id: int) -> tuple[_CachedTenantStore, .
         (pk, t_id, r_id, addr, coords)
         for pk, t_id, r_id, addr, coords, *_rest in rows
     )
+    if distributor_ids:
+        rows = [row for row in rows if row[-1] in distributor_ids]
     aliases = accepted_alias_map(tenant_id)
 
     per_store_names: dict[str, Counter[str]] = {}
@@ -390,6 +410,7 @@ def _build_tenant_store_directory(tenant_id: int) -> tuple[_CachedTenantStore, .
         req_name,
         state_code,
         req_date,
+        _distributor_id,
     ) in rows:
         pk_int = int(pk)
         s_key = index.store_for_request(pk_int)
@@ -453,7 +474,9 @@ def _build_tenant_store_directory(tenant_id: int) -> tuple[_CachedTenantStore, .
     return tuple(entry for _sort_key, entry in ranked_entries)
 
 
-def _get_tenant_store_directory(tenant_id: int) -> tuple[_CachedTenantStore, ...]:
+def _get_tenant_store_directory(
+    tenant_id: int, distributor_ids: list[int] | None = None
+) -> tuple[_CachedTenantStore, ...]:
     from django.core.cache import cache
 
     watermark = _tenant_store_watermark(tenant_id)
@@ -462,6 +485,8 @@ def _get_tenant_store_directory(tenant_id: int) -> tuple[_CachedTenantStore, ...
 
     local_gen, shared_gen = _store_cache_gen()
     cache_key = f"jump_store_dir:v1:{tenant_id}:{local_gen}:{shared_gen}"
+    if distributor_ids:
+        cache_key += ":d" + "-".join(map(str, sorted(distributor_ids)))
     try:
         cached = cache.get(cache_key)
     except Exception:  # noqa: BLE001
@@ -473,7 +498,7 @@ def _get_tenant_store_directory(tenant_id: int) -> tuple[_CachedTenantStore, ...
     ):
         return cached[1]
 
-    directory = _build_tenant_store_directory(tenant_id)
+    directory = _build_tenant_store_directory(tenant_id, distributor_ids)
     try:
         cache.set(cache_key, (watermark, directory), timeout=int(_STORE_CACHE_TTL_SECONDS))
     except Exception:  # noqa: BLE001
@@ -485,13 +510,14 @@ def _search_stores(
     term: str,
     tenant_id: int | None,
     limit: int,
+    distributor_ids: list[int] | None = None,
 ) -> list[JumpStoreHit]:
     hits: list[JumpStoreHit] = []
     seen_signatures: set[tuple[str, str]] = set()
     needle = term.casefold()
 
     if tenant_id is not None:
-        for store in _get_tenant_store_directory(tenant_id):
+        for store in _get_tenant_store_directory(tenant_id, distributor_ids):
             if needle not in store.search_blob:
                 continue
             sig = (store.name.casefold(), (store.address or "").casefold())
@@ -509,7 +535,8 @@ def _search_stores(
             if len(hits) >= limit:
                 return hits
 
-    if len(hits) < limit:
+    # The brand's retailer list does not say which distributor serves a store.
+    if len(hits) < limit and not distributor_ids:
         ret_qs = Retailer.objects.all()
         if tenant_id is not None:
             ret_qs = ret_qs.filter(tenant_id=tenant_id)
@@ -557,6 +584,7 @@ def _search_recaps(
     *,
     is_admin: bool,
     limit: int,
+    distributor_ids: list[int] | None = None,
 ) -> list[JumpRecapHit]:
     place_q = (
         Q(event__name__icontains=term)
@@ -583,6 +611,8 @@ def _search_recaps(
         )
         if tenant_id is not None:
             qs = qs.filter(**{tenant_field: tenant_id})
+        if distributor_ids:
+            qs = qs.filter(recap_distributor_q(distributor_ids))
         if not is_admin:
             qs = qs.filter(approved=True, archived_at__isnull=True)
         else:
@@ -735,15 +765,22 @@ def execute_jump_search(
     tenant_id: int | None,
     is_admin: bool,
     limit: int,
+    distributor_ids: list[int] | None = None,
 ) -> JumpSearchResult:
     if not is_admin and tenant_id is None:
         return _empty_result()
 
     return JumpSearchResult(
-        requests=_search_requests(term, tenant_id, limit),
-        events=_search_events(term, tenant_id, limit),
-        stores=_search_stores(term, tenant_id, limit),
-        recaps=_search_recaps(term, tenant_id, is_admin=is_admin, limit=limit),
+        requests=_search_requests(term, tenant_id, limit, distributor_ids),
+        events=_search_events(term, tenant_id, limit, distributor_ids),
+        stores=_search_stores(term, tenant_id, limit, distributor_ids),
+        recaps=_search_recaps(
+            term,
+            tenant_id,
+            is_admin=is_admin,
+            limit=limit,
+            distributor_ids=distributor_ids,
+        ),
         ambassadors=_search_ambassadors(term, limit) if is_admin else [],
         clients=_search_clients(term, tenant_id, limit) if is_admin else [],
     )
@@ -775,4 +812,5 @@ class JumpSearchQueries:
             tenant_id=target_tenant_id,
             is_admin=is_admin,
             limit=limit,
+            distributor_ids=await caller_distributor_ids(info, target_tenant_id),
         )

@@ -436,7 +436,7 @@ class TestRecapMutationTenantIsolation(AmbassadorsGraphQLTestCase):
 
     @pytest.mark.asyncio
     async def test_same_tenant_client_can_add_recap_file(self):
-        recap = await sync_to_async(self._make_recap)(self.event)
+        recap = await sync_to_async(self._make_recap)(self.event, approved=True)
 
         result = await self._execute_mutation_authenticated(
             ADD_RECAP_FILE_MUTATION,
@@ -539,7 +539,7 @@ class TestRecapMutationTenantIsolation(AmbassadorsGraphQLTestCase):
         # Recap value edits are Ignite-staff corrections; brand users only
         # sign off. The tenant gate passes, the staff gate refuses.
         recap = await sync_to_async(self._make_custom_recap)(
-            self.event, self.tenant, self.template
+            self.event, self.tenant, self.template, approved=True
         )
 
         result = await self._execute_mutation_authenticated(

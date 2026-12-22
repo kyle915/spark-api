@@ -7,6 +7,13 @@ from . import models
 from tenants.types import SparkUserType
 from events.types import Event, Location
 from utils.gcs import public_url
+from utils.graphql.ba_privacy import BaPrivate, MarksBaUser
+
+# Contact details, home location and files: staff and the ambassador
+# themselves only (see utils/graphql/ba_privacy.py). A new field here that
+# holds personal data needs the same guard; test_ba_privacy lists them all.
+_ba_private = BaPrivate()
+_ba_private_text = BaPrivate("")
 
 
 @strawberry_django.type(models.FileType)
@@ -22,17 +29,19 @@ class FileType(Node):
 class Ambassador(Node):
     uuid: str
     rating: int
-    address: str | None
-    phone: str | None
-    about_me: str | None
-    bio: str
-    college: str
-    in_college: bool
-    coordinates: list[float]
+    address: str | None = strawberry_django.field(extensions=[_ba_private])
+    phone: str | None = strawberry_django.field(extensions=[_ba_private])
+    about_me: str | None = strawberry_django.field(extensions=[_ba_private])
+    bio: str = strawberry_django.field(extensions=[_ba_private_text])
+    college: str = strawberry_django.field(extensions=[_ba_private_text])
+    in_college: bool = strawberry_django.field(extensions=[BaPrivate(False)])
+    coordinates: list[float] = strawberry_django.field(
+        extensions=[BaPrivate(lambda _: [])]
+    )
     is_active: bool
-    location: Location | None
-    t_shirt_size: str | None
-    user: SparkUserType
+    location: Location | None = strawberry_django.field(extensions=[_ba_private])
+    t_shirt_size: str | None = strawberry_django.field(extensions=[_ba_private])
+    user: SparkUserType = strawberry_django.field(extensions=[MarksBaUser()])
     created_at: str
     updated_at: str
 
@@ -62,7 +71,7 @@ class Ambassador(Node):
         name = self.__dict__.get("_lw_tenant")
         return (name or "").strip() or None
 
-    @strawberry.field
+    @strawberry.field(extensions=[_ba_private])
     def headshot_url(self) -> str | None:
         """Public (non-signed) URL for the BA headshot blob, or None."""
         blob = self.__dict__.get("headshot")
@@ -73,7 +82,7 @@ class Ambassador(Node):
                 return None
         return public_url(blob) if blob else None
 
-    @strawberry.field
+    @strawberry.field(extensions=[_ba_private])
     def resume_url(self) -> str | None:
         """Public (non-signed) URL for the BA résumé blob, or None."""
         blob = self.__dict__.get("resume")
@@ -906,7 +915,10 @@ class SourceDetailResponse:
 class Attendance(Node):
     uuid: str
     clock_time: str
-    coordinates: list[float] | None
+    coordinates: list[float] | None = strawberry_django.field(
+        only=["coordinates", "ambassador_id"],
+        extensions=[BaPrivate(owner="ambassador_id")],
+    )
     ambassador_id: strawberry.ID | None
     job_id: strawberry.ID | None
     event_id: strawberry.ID | None
@@ -924,7 +936,7 @@ class Attendance(Node):
         """Return the ambassador who submitted the attendance."""
         return await sync_to_async(lambda obj: obj.ambassador)(self)
 
-    @strawberry.field
+    @strawberry.field(extensions=[BaPrivate(owner="ambassador_id")])
     async def geofence_mismatch_miles(self) -> float | None:
         """Miles beyond the venue geofence threshold when clocked in out of bounds."""
         def _calc(obj):
@@ -963,7 +975,7 @@ class GroupTypeResponse:
 @strawberry_django.type(models.UserGroup)
 class UserGroup(Node):
     uuid: str
-    user: SparkUserType
+    user: SparkUserType = strawberry_django.field(extensions=[MarksBaUser()])
     ambassador: Ambassador | None
 
 

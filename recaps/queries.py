@@ -1,6 +1,7 @@
-from typing import List
+from typing import Any, List
 
 import strawberry
+from asgiref.sync import sync_to_async
 from graphql import GraphQLError
 
 from django.db.models import (
@@ -20,6 +21,11 @@ from django.db.models.functions import Coalesce, Concat
 from recaps import types
 from recaps import models
 from events import types as event_types
+from events.distributor_scope import (
+    caller_distributor_ids,
+    distributor_has_event,
+    user_distributor_ids,
+)
 from events.models import EventType
 from ambassadors import models as ambassador_models
 from recaps.recap_types import (
@@ -37,6 +43,7 @@ from recaps.inputs import (
     TypeOfGoodFiltersInput,
 )
 from utils.db import run_offthread
+from utils.graphql.ba_privacy import fits_short_ba_name, resolve_ba_viewer
 from utils.graphql.permissions import (
     StrictIsAuthenticated,
     resolve_request_user_access,
@@ -80,6 +87,39 @@ _CFV_DEPENDENT_FIELDS = frozenset(
         "ba_display_name",
     }
 )
+
+
+async def _callers_brands_only(info: strawberry.Info, queryset: QuerySet) -> QuerySet:
+    """``queryset`` for Ignite staff; for anyone else its rows of the brands
+    they are an active member of or, for an ambassador, are booked with."""
+    from ambassadors.queries import _ba_data_access
+    from events.models import Event
+    from events.queries import booked_event_ids
+    from tenants.models import TenantedUser
+
+    is_admin, _is_ambassador, user = await _ba_data_access(info)
+    if is_admin:
+        return queryset
+    if user is None:
+        return queryset.none()
+    return queryset.filter(
+        Q(
+            tenant_id__in=TenantedUser.objects.filter(
+                user_id=user.pk, is_active=True
+            ).values("tenant_id")
+        )
+        | Q(
+            tenant_id__in=Event.objects.filter(
+                id__in=booked_event_ids(user.pk)
+            ).values("tenant_id")
+        )
+    )
+
+
+async def _if_callers_brand(info: strawberry.Info, record: Any) -> Any:
+    """``record``, or None when it belongs to a brand that is not the caller's."""
+    rows = await _callers_brands_only(info, type(record).objects.filter(pk=record.pk))
+    return record if await rows.aexists() else None
 
 
 def _selection_requests_custom_field_values(info: strawberry.Info | None) -> bool:
@@ -261,6 +301,37 @@ def _apply_name_code_filters(
             | Q(external_ba_name__icontains=ba)
         )
     return queryset
+
+
+async def _apply_ba_name_filter(
+    queryset: QuerySet, info: strawberry.Info, ambassador_name: str | None
+) -> QuerySet:
+    """BA-name filter for this caller: staff search the full name, everyone
+    else the "First L." their list shows."""
+    name = (ambassador_name or "").strip()
+    if not name:
+        return queryset
+    if (await resolve_ba_viewer(info)).sees_all:
+        return _apply_name_code_filters(queryset, ambassador_name=name)
+
+    def _by_shown_name() -> QuerySet:
+        linked, typed_in = set(), set()
+        people = queryset.order_by().values_list(
+            "ambassador_id",
+            "ambassador__user__first_name",
+            "ambassador__user__last_name",
+            "external_ba_name",
+        )
+        for ba_id, first, last, external in people.distinct():
+            if ba_id and fits_short_ba_name(name, first, last):
+                linked.add(ba_id)
+            if external and fits_short_ba_name(name, external):
+                typed_in.add(external)
+        return queryset.filter(
+            Q(ambassador_id__in=linked) | Q(external_ba_name__in=typed_in)
+        )
+
+    return await run_offthread(_by_shown_name)
 
 
 class BaseRecapQueriesService(SparkGraphQLMixin):
@@ -1451,8 +1522,11 @@ async def _assert_caller_authorized_to_read_recap_tenant(
     user,
     tenant_id: int | None,
     *,
+    event_id: int | None = None,
     request=None,
 ) -> None:
+    """Raise unless the caller may open a recap of this tenant. A distributor
+    login also has to have the recap's event."""
     if user is None:
         raise GraphQLError("Authentication required.")
 
@@ -1468,6 +1542,13 @@ async def _assert_caller_authorized_to_read_recap_tenant(
     try:
         await run_offthread(user.get_tenant, tenant_id=tenant_id)
     except Exception:
+        raise GraphQLError("Recap not found.")
+
+    def _own_event() -> bool:
+        distributor_ids = user_distributor_ids(user, tenant_id, is_admin=False)
+        return distributor_has_event(distributor_ids, event_id)
+
+    if not await run_offthread(_own_event):
         raise GraphQLError("Recap not found.")
 
 
@@ -1557,7 +1638,9 @@ async def _legacy_recaps_list_queryset(
         queryset,
         retailer_name=filters.retailer_name if filters else None,
         state_code=filters.state_code if filters else None,
-        ambassador_name=filters.ambassador_name if filters else None,
+    )
+    queryset = await _apply_ba_name_filter(
+        queryset, info, filters.ambassador_name if filters else None
     )
     if filters:
         from utils.graphql.territory import recap_chains_q, recap_states_q
@@ -1630,7 +1713,9 @@ async def _custom_recaps_list_queryset(
         queryset,
         retailer_name=filters.retailer_name if filters else None,
         state_code=filters.state_code if filters else None,
-        ambassador_name=filters.ambassador_name if filters else None,
+    )
+    queryset = await _apply_ba_name_filter(
+        queryset, info, filters.ambassador_name if filters else None
     )
     if filters:
         from utils.graphql.territory import recap_chains_q, recap_states_q
@@ -1864,6 +1949,7 @@ class RecapQueries:
         )
 
         client_only = await _is_client_only_user(info)
+        distributor_ids = await caller_distributor_ids(info, tenant_id)
         is_sidebar_badge_query = (
             not q
             and filters is not None
@@ -1921,7 +2007,12 @@ class RecapQueries:
 
             if is_sidebar_badge_query:
                 return cached_sidebar_value(
-                    ("recaps_needs_review", tenant_id, "client" if client_only else "admin"),
+                    (
+                        "recaps_needs_review",
+                        tenant_id,
+                        "client" if client_only else "admin",
+                        tuple(distributor_ids or ()),
+                    ),
                     _compute,
                 )
             return _compute()
@@ -1957,6 +2048,7 @@ class RecapQueries:
             await _assert_caller_authorized_to_read_recap_tenant(
                 user,
                 getattr(recap_event, "tenant_id", None),
+                event_id=getattr(recap, "event_id", None),
                 request=getattr(getattr(info, "context", None), "request", None),
             )
             # Client-only users never see unapproved drafts. Return None
@@ -2173,6 +2265,7 @@ class RecapQueries:
             await _assert_caller_authorized_to_read_recap_tenant(
                 user,
                 getattr(record, "tenant_id", None),
+                event_id=getattr(record, "event_id", None),
                 request=getattr(getattr(info, "context", None), "request", None),
             )
             # Hide unapproved drafts from client-only users — same
@@ -2206,7 +2299,9 @@ class RecapQueries:
             if filters and filters.tenant_id not in (None, "")
             else None
         )
-        queryset = service.get_ordered_queryset(q=q, tenant_id=resolved_tenant_id)
+        queryset = await _callers_brands_only(
+            info, service.get_ordered_queryset(q=q, tenant_id=resolved_tenant_id)
+        )
 
         return await service.get_connection(
             q=q,
@@ -2232,7 +2327,7 @@ class RecapQueries:
                 id=int(id) if id not in (None, "") else None,
                 uuid=str(uuid) if uuid not in (None, "") else None,
             )
-            return record
+            return await _if_callers_brand(info, record)
         except GraphQLError:
             return None
 
@@ -2255,7 +2350,9 @@ class RecapQueries:
             if filters and filters.tenant_id
             else None
         )
-        queryset = service.get_ordered_queryset(q=q, tenant_id=tenant_id)
+        queryset = await _callers_brands_only(
+            info, service.get_ordered_queryset(q=q, tenant_id=tenant_id)
+        )
 
         return await service.get_connection(
             q=q,
@@ -2282,7 +2379,7 @@ class RecapQueries:
                 id=int(id) if id not in (None, "") else None,
                 uuid=str(uuid) if uuid not in (None, "") else None,
             )
-            return record
+            return await _if_callers_brand(info, record)
         except GraphQLError:
             return None
 
@@ -2306,7 +2403,7 @@ class RecapQueries:
         not-found" posture as the single `recap`/`customRecap` resolvers,
         so we never leak the existence of another tenant's template.
         """
-        from events.queries import EventQueriesService
+        from events.queries import EventQueriesService, user_on_tenant
 
         try:
             service = CustomRecapTemplateQueriesService()
@@ -2331,7 +2428,7 @@ class RecapQueries:
             except GraphQLError:
                 resolved_tenant_id = None
 
-            record = await service.get_record(
+            record: Any = await service.get_record(
                 id=resolve_id_to_int(id) if id not in (None, "") else None,
                 uuid=str(uuid) if uuid not in (None, "") else None,
                 tenant_id=resolved_tenant_id,
@@ -2341,13 +2438,16 @@ class RecapQueries:
                 return None
             # Defence in depth: when a tenant is in scope, a record from a
             # different tenant (e.g. fetched by raw id/uuid) is treated as
-            # not found. When no tenant is in scope (unrestricted role,
-            # no selection) we don't widen access here — get_record still
-            # required some lookup key — but we refuse to hand back a
-            # record we can't tie to the active tenant.
-            if resolved_tenant_id and record.tenant_id != resolved_tenant_id:
-                return None
-            return record
+            # not found. With no tenant in scope only Ignite staff may read
+            # any brand's; everyone else needs a tie to the template's brand.
+            if resolved_tenant_id:
+                return record if record.tenant_id == resolved_tenant_id else None
+            user = await service.get_user(info)
+            if await service.is_admin_request(info, user=user) or (
+                await sync_to_async(user_on_tenant)(user.pk, record.tenant_id)
+            ):
+                return record
+            return None
         except GraphQLError:
             return None
 
@@ -2506,6 +2606,8 @@ class RecapQueries:
             recap = await run_offthread(
                 lambda: models.CustomRecap.objects.filter(id=recap_id).first()
             )
+        if recap is not None and await _if_callers_brand(info, recap) is None:
+            return None
         return types.ConnecteamImportJob(
             job_id=job_id,
             status=str(payload.get("status") or "pending"),
@@ -2533,7 +2635,9 @@ class RecapQueries:
         resolved_tenant_id = (
             resolve_id_to_int(tenant_id) if tenant_id not in (None, "") else None
         )
-        queryset = service.get_ordered_queryset(q=q, tenant_id=resolved_tenant_id)
+        queryset = await _callers_brands_only(
+            info, service.get_ordered_queryset(q=q, tenant_id=resolved_tenant_id)
+        )
 
         return await service.get_connection(
             q=q,
@@ -2560,7 +2664,7 @@ class RecapQueries:
                 id=int(id) if id not in (None, "") else None,
                 uuid=str(uuid) if uuid not in (None, "") else None,
             )
-            return record
+            return await _if_callers_brand(info, record)
         except GraphQLError:
             return None
 
@@ -2572,6 +2676,10 @@ class RecapQueries:
         window_days: int = 7,
     ) -> types.ExecutiveSummaryType | None:
         """Top-line tenant rollup for the dashboard "Pace" widget.
+
+        Ignite staff get every filed recap. Anyone else gets approved recaps
+        that count toward totals, by event date, and no ambassador list; a
+        distributor login only its own events, and an ambassador nothing.
 
         Same aggregator the weekly executive-summary email uses
         (`digest.exec_services.build_executive_summary`). Live query
@@ -2601,6 +2709,12 @@ class RecapQueries:
         if not is_admin and resolved_id not in (allowed or set()):
             raise GraphQLError("Not allowed for this tenant.")
 
+        from events.distributor_scope import user_distributor_ids
+        from recaps.report_types import _CampaignReportService
+
+        if not is_admin and await _CampaignReportService().is_ambassador_caller(info):
+            return None
+        user = info.context.request.user
         days = max(1, min(int(window_days or 7), 365))
 
         def _build() -> types.ExecutiveSummaryType | None:
@@ -2608,7 +2722,12 @@ class RecapQueries:
                 tenant = Tenant.objects.get(pk=resolved_id)
             except Tenant.DoesNotExist:
                 return None
-            summary = build_executive_summary(tenant, window_days=days)
+            summary = build_executive_summary(
+                tenant,
+                window_days=days,
+                approved_only=not is_admin,
+                distributor_ids=user_distributor_ids(user, resolved_id, is_admin=is_admin),
+            )
             return types.ExecutiveSummaryType(
                 tenant_id=strawberry.ID(str(summary.tenant_id)),
                 tenant_name=summary.tenant_name,
@@ -2636,6 +2755,7 @@ class RecapQueries:
                 consumer_reach_delta=summary.consumer_reach_delta,
                 recap_count_delta_chip=summary.delta_chip("recaps"),
                 consumer_reach_delta_chip=summary.delta_chip("reach"),
+                note=summary.note,
             )
 
         return await run_offthread(_build)
@@ -2687,6 +2807,9 @@ class RecapQueries:
             and resolved_tenant_id not in allowed_ids
         ):
             raise GraphQLError("Not allowed for this tenant.")
+        if not is_admin:
+            # Which ambassadors still owe a recap is an internal queue.
+            return []
 
         def _fetch() -> List[types.MissingRecapEventType]:
             from events.missing_recaps_gate import (
@@ -2718,8 +2841,6 @@ class RecapQueries:
             )
             if resolved_tenant_id is not None:
                 qs = qs.filter(tenant_id=resolved_tenant_id)
-            elif allowed_ids is not None:
-                qs = qs.filter(tenant_id__in=allowed_ids)
 
             # Prefetch ambassador assignments so the per-event loop
             # below doesn't do N+1. Event → AmbassadorEvent reverse
@@ -3046,7 +3167,7 @@ class RecapQueries:
           - if NO tenant can be resolved we return an EMPTY page rather
             than every tenant's events.
         """
-        from events.queries import EventQueriesService
+        from events.queries import EventQueriesService, caller_event_scope
 
         service = EventQueriesService()
         resolved_tenant_id: int | None = None
@@ -3077,6 +3198,9 @@ class RecapQueries:
         queryset = service.get_ordered_queryset(
             tenant_id=resolved_tenant_id, q=q
         ).order_by("-date").distinct()
+        scope = await caller_event_scope(info, resolved_tenant_id)
+        if scope is not None:
+            queryset = queryset.filter(scope)
 
         return await service.get_connection(
             tenant_id=resolved_tenant_id,
@@ -3368,7 +3492,9 @@ class RecapMobileQueries:
             if filters and filters.tenant_id not in (None, "")
             else None
         )
-        queryset = service.get_ordered_queryset(q=q, tenant_id=resolved_tenant_id)
+        queryset = await _callers_brands_only(
+            info, service.get_ordered_queryset(q=q, tenant_id=resolved_tenant_id)
+        )
 
         return await service.get_connection(
             q=q,
@@ -3394,7 +3520,7 @@ class RecapMobileQueries:
                 id=int(id) if id not in (None, "") else None,
                 uuid=str(uuid) if uuid not in (None, "") else None,
             )
-            return record
+            return await _if_callers_brand(info, record)
         except GraphQLError:
             return None
 
@@ -3417,7 +3543,9 @@ class RecapMobileQueries:
             if filters and filters.tenant_id
             else None
         )
-        queryset = service.get_ordered_queryset(q=q, tenant_id=tenant_id)
+        queryset = await _callers_brands_only(
+            info, service.get_ordered_queryset(q=q, tenant_id=tenant_id)
+        )
 
         return await service.get_connection(
             q=q,
@@ -3444,7 +3572,7 @@ class RecapMobileQueries:
                 id=int(id) if id not in (None, "") else None,
                 uuid=str(uuid) if uuid not in (None, "") else None,
             )
-            return record
+            return await _if_callers_brand(info, record)
         except GraphQLError:
             return None
 
@@ -3508,7 +3636,9 @@ class RecapMobileQueries:
         resolved_tenant_id = (
             resolve_id_to_int(tenant_id) if tenant_id not in (None, "") else None
         )
-        queryset = service.get_ordered_queryset(q=q, tenant_id=resolved_tenant_id)
+        queryset = await _callers_brands_only(
+            info, service.get_ordered_queryset(q=q, tenant_id=resolved_tenant_id)
+        )
 
         return await service.get_connection(
             q=q,
@@ -3535,6 +3665,6 @@ class RecapMobileQueries:
                 id=int(id) if id not in (None, "") else None,
                 uuid=str(uuid) if uuid not in (None, "") else None,
             )
-            return record
+            return await _if_callers_brand(info, record)
         except GraphQLError:
             return None

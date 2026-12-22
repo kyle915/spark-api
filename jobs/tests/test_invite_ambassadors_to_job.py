@@ -181,7 +181,8 @@ class TestClientInviteAmbassadorsToJob(JobsGraphQLTestCase):
         for aj in ambassador_jobs:
             assert aj["job"]["id"] is not None  # Job ID (Relay global ID)
             assert aj["status"]["slug"] == "invited"
-            assert aj["rate"]["amount"] == 50.0
+            # Pay is staff and ambassador only; the stored rate is checked below.
+            assert aj["rate"]["amount"] == 0.0
             assert aj["appearAsRfp"] is True
 
         # Verify in database

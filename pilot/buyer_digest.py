@@ -13,9 +13,9 @@ from html import escape
 from typing import Any
 
 from django.conf import settings
-from django.db.models import Q
 from django.utils import timezone
 
+from events.distributor_scope import hears_about_brand
 from pilot.actions import (
     build_weekly_buyer_store_report,
     export_weekly_buyer_report_csv,
@@ -41,6 +41,7 @@ def buyer_digest_recipients(profile: WorkspaceProfile) -> list[str]:
     for mem in (
         WorkspaceMembership.objects.select_related("user")
         .filter(
+            hears_about_brand(),
             tenant=profile.tenant,
             status=WorkspaceMembership.STATUS_ACTIVE,
             workspace_role__in={
@@ -110,11 +111,15 @@ def _approved_weekly_summary_excerpt(
     *,
     max_chars: int = 360,
 ) -> str:
-    """Return a concise excerpt of an approved/sent weekly summary for the brand.
+    """Return a concise excerpt of a published weekly summary for the brand.
+
+    A summary staff took back to draft is not used, even one emailed before.
+    A note to staff in the text is left out.
 
     Strictly fail-open: returns ``""`` when none exists or the DB is unavailable.
     """
     try:
+        from recaps.client_text import usable_summaries
         from tenants.models import TenantWeeklySummary
 
         start_d = _coerce_date(period_start)
@@ -122,21 +127,17 @@ def _approved_weekly_summary_excerpt(
         qs = TenantWeeklySummary.objects.filter(
             tenant=tenant,
             period=TenantWeeklySummary.PERIOD_WEEK,
-        ).filter(
-            Q(status=TenantWeeklySummary.STATUS_REVIEWED) | Q(sent_at__isnull=False)
-        )
-        row = None
+            status=TenantWeeklySummary.STATUS_REVIEWED,
+        ).order_by("-sent_at", "-week_end", "-id")
+        shown: list = []
         if start_d is not None and end_d is not None:
-            row = (
-                qs.filter(week_start__lte=end_d, week_end__gte=start_d)
-                .order_by("-sent_at", "-week_end", "-id")
-                .first()
-            )
-        if row is None:
-            row = qs.order_by("-sent_at", "-week_end", "-id").first()
-        if row is None:
+            in_window = qs.filter(week_start__lte=end_d, week_end__gte=start_d)
+            shown = usable_summaries(tenant.id, in_window[:9], 1)
+        if not shown:
+            shown = usable_summaries(tenant.id, qs[:9], 1)
+        if not shown:
             return ""
-        raw = (row.edited_body or row.body or "").strip()
+        _row, raw = shown[0]
     except Exception:  # noqa: BLE001 — fail open if summary missing/unavailable
         return ""
 

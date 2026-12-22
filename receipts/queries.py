@@ -18,6 +18,11 @@ from graphql import GraphQLError
 from django.conf import settings
 from django.db.models import Count, Model, Prefetch, Q, QuerySet, Sum
 
+from events.distributor_scope import (
+    caller_distributor_ids,
+    distributor_has_event,
+    recap_distributor_q,
+)
 from events.models import Event, Product
 from receipts import models, types
 from receipts.inputs import (
@@ -202,6 +207,9 @@ class ReceiptQueries:
             status=status,
             paid=paid,
         )
+        distributor_ids = await caller_distributor_ids(info, tenant_id)
+        if distributor_ids:
+            queryset = queryset.filter(recap_distributor_q(distributor_ids))
         return await connection_from_queryset_async(
             queryset,
             first=first,
@@ -222,7 +230,9 @@ class ReceiptQueries:
         Counts (receipts / pending / validated-awaiting-payout / paid) are
         annotated in a single query so the dashboard cards render with no
         N+1. Same tenant scoping as `receipts`: clients pinned to their own
-        tenant; an unrestricted role with no tenant in scope gets [].
+        tenant; an unrestricted role with no tenant in scope gets []. A
+        distributor login gets the campaigns with receipts from its own
+        events, counted over those, and no brand budget.
         """
         await _require_admin_or_client(info)
         service = ConsumerReceiptQueriesService()
@@ -240,6 +250,12 @@ class ReceiptQueries:
             return []
 
         is_active = filters.is_active if filters else None
+        distributor_ids = await caller_distributor_ids(info, tenant_id)
+        own = (
+            recap_distributor_q(distributor_ids, "receipts__event__")
+            if distributor_ids
+            else Q()
+        )
 
         def _load() -> list[models.ReceiptCampaign]:
             # Soft-deleted (archived) campaigns are hidden from the dashboard.
@@ -249,15 +265,16 @@ class ReceiptQueries:
             if is_active is not None:
                 qs = qs.filter(is_active=is_active)
             qs = qs.annotate(
-                receipts_count=Count("receipts", distinct=True),
+                receipts_count=Count("receipts", filter=own, distinct=True),
                 pending_count=Count(
                     "receipts",
-                    filter=Q(receipts__status="pending"),
+                    filter=Q(own, receipts__status="pending"),
                     distinct=True,
                 ),
                 validated_count=Count(
                     "receipts",
                     filter=Q(
+                        own,
                         receipts__status="validated",
                         receipts__paid_at__isnull=True,
                     ),
@@ -265,24 +282,30 @@ class ReceiptQueries:
                 ),
                 paid_count=Count(
                     "receipts",
-                    filter=Q(receipts__paid_at__isnull=False),
+                    filter=Q(own, receipts__paid_at__isnull=False),
                     distinct=True,
                 ),
                 # Payout totals for the budget-cap display (NULL rewards are
                 # ignored by Sum; a single join to `receipts` keeps this exact).
                 total_paid=Sum(
                     "receipts__reward_amount",
-                    filter=Q(receipts__paid_at__isnull=False),
+                    filter=Q(own, receipts__paid_at__isnull=False),
                 ),
                 total_committed=Sum(
                     "receipts__reward_amount",
                     filter=Q(
+                        own,
                         receipts__status="validated",
                         receipts__paid_at__isnull=True,
                     ),
                 ),
             ).order_by("-created_at")
-            return list(qs)
+            if not distributor_ids:
+                return list(qs)
+            campaigns = list(qs.filter(receipts_count__gt=0))
+            for campaign in campaigns:
+                setattr(campaign, "budget_cap", None)
+            return campaigns
 
         return await run_offthread(_load)
 
@@ -323,6 +346,11 @@ class ReceiptQueries:
         if await run_offthread(service.get_role_slug, user) == "client":
             user_tenant = await service.get_user_tenant(info)
             if event.tenant_id != user_tenant.id:
+                raise GraphQLError("Event not found.")
+            distributor_ids = await caller_distributor_ids(info, user_tenant.id)
+            if not await run_offthread(
+                distributor_has_event, distributor_ids, event.id
+            ):
                 raise GraphQLError("Event not found.")
 
         token = make_event_receipt_token(event.id)
@@ -396,6 +424,13 @@ class ReceiptQueries:
         except ValueError:
             start_d, end_d = None, None
 
+        distributor_ids = await caller_distributor_ids(info, resolved_tid)
+        own = (
+            recap_distributor_q(distributor_ids, "receipts__event__")
+            if distributor_ids
+            else Q()
+        )
+
         def _build() -> types.ReceiptCampaignAnalytics:
             from recaps.explain_facts import recap_facts
             from recaps.report_cache import cached_tenant_report
@@ -408,6 +443,8 @@ class ReceiptQueries:
                     qs = qs.filter(submitted_at__date__gte=start_d)
                 if end_d is not None:
                     qs = qs.filter(submitted_at__date__lte=end_d)
+                if distributor_ids:
+                    qs = qs.filter(recap_distributor_q(distributor_ids))
 
                 agg = qs.aggregate(
                     submitted=Count("id"),
@@ -453,7 +490,7 @@ class ReceiptQueries:
                 # Sampled consumers in the same window for funnel rate
                 sampled_consumers = sum(
                     int(f["consumers"] or 0)
-                    for f in recap_facts(resolved_tid, start_d, end_d)
+                    for f in recap_facts(resolved_tid, start_d, end_d, distributor_ids=distributor_ids)
                     if f.get("consumers") is not None
                 )
 
@@ -606,29 +643,30 @@ class ReceiptQueries:
                         tenant_id=resolved_tid, deleted_at__isnull=True
                     )
                     .annotate(
-                        c_submitted=Count("receipts", distinct=True),
+                        c_submitted=Count("receipts", filter=own, distinct=True),
                         c_validated=Count(
                             "receipts",
-                            filter=Q(receipts__status=models.ConsumerReceipt.STATUS_VALIDATED),
+                            filter=Q(own, receipts__status=models.ConsumerReceipt.STATUS_VALIDATED),
                             distinct=True,
                         ),
                         c_paid=Count(
                             "receipts",
-                            filter=Q(receipts__paid_at__isnull=False),
+                            filter=Q(own, receipts__paid_at__isnull=False),
                             distinct=True,
                         ),
                         c_rejected=Count(
                             "receipts",
-                            filter=Q(receipts__status=models.ConsumerReceipt.STATUS_REJECTED),
+                            filter=Q(own, receipts__status=models.ConsumerReceipt.STATUS_REJECTED),
                             distinct=True,
                         ),
                         c_total_paid=Sum(
                             "receipts__reward_amount",
-                            filter=Q(receipts__paid_at__isnull=False),
+                            filter=Q(own, receipts__paid_at__isnull=False),
                         ),
                         c_total_committed=Sum(
                             "receipts__reward_amount",
                             filter=Q(
+                                own,
                                 receipts__status=models.ConsumerReceipt.STATUS_VALIDATED,
                                 receipts__paid_at__isnull=True,
                             ),
@@ -636,11 +674,18 @@ class ReceiptQueries:
                     )
                     .order_by("-is_active", "-created_at")
                 )
+                if distributor_ids:
+                    camp_qs = camp_qs.filter(c_submitted__gt=0)
                 campaigns_out: list[types.RebateCampaignSummary] = []
                 for c in camp_qs:
                     c_paid_amt = round(float(getattr(c, "c_total_paid", 0) or 0.0), 2)
                     c_comm_amt = round(float(getattr(c, "c_total_committed", 0) or 0.0), 2)
-                    cap_f = float(c.budget_cap) if c.budget_cap is not None else None
+                    # The budget is the brand's, over every distributor.
+                    cap_f = (
+                        float(c.budget_cap)
+                        if c.budget_cap is not None and not distributor_ids
+                        else None
+                    )
                     rem_f = round(max(0.0, cap_f - c_paid_amt), 2) if cap_f is not None else None
                     campaigns_out.append(
                         types.RebateCampaignSummary(
@@ -691,6 +736,7 @@ class ReceiptQueries:
                     "campaign_id": resolved_cid,
                     "start_date": start_d.isoformat() if start_d else None,
                     "end_date": end_d.isoformat() if end_d else None,
+                    "distributors": distributor_ids or [],
                 },
                 _compute,
                 ttl=300,

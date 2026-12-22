@@ -23,6 +23,7 @@ from asgiref.sync import sync_to_async
 from graphql import GraphQLError
 
 from events import geocoding
+from events.distributor_scope import caller_distributor_ids
 from events.map_points import address_hash, is_lookup_worthy, normalise_address
 from events.staffing_board import _accessible_tenants
 from utils.graphql.mixins import resolve_id_to_int
@@ -305,8 +306,11 @@ class AccountListQueries:
     async def account_list_entries(
         self, info: strawberry.Info, tenant_id: strawberry.ID
     ) -> list[AccountListEntryType]:
-        """The uploaded account list of one brand."""
+        """The uploaded account list of one brand. It does not say which
+        distributor serves a store, so a distributor login gets none of it."""
         resolved = await _resolve_tenant(info, tenant_id)
+        if await caller_distributor_ids(info, resolved):
+            return []
         rows = await sync_to_async(list_entries)(resolved)
         return [_to_type(row) for row in rows]
 

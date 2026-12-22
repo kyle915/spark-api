@@ -430,8 +430,12 @@ def test_buyer_digest_bridge_excerpt_and_deep_link():
         edited_body="Great momentum <script>alert(1)</script> " + ("word " * 120),
         body="",
     )
-    with patch("tenants.models.TenantWeeklySummary.objects") as mock_qs:
-        mock_qs.filter.return_value.filter.return_value.filter.return_value.order_by.return_value.first.return_value = fake_row
+    with (
+        patch("tenants.models.TenantWeeklySummary.objects") as mock_qs,
+        patch("recaps.client_text.person_check", return_value=lambda text: False),
+    ):
+        in_window = mock_qs.filter.return_value.order_by.return_value.filter.return_value
+        in_window.__getitem__.return_value = [fake_row]
         excerpt = buyer_digest._approved_weekly_summary_excerpt(
             SimpleNamespace(id=1), date(2026, 11, 1), date(2026, 11, 7), max_chars=80
         )

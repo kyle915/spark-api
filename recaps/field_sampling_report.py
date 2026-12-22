@@ -31,7 +31,9 @@ from django.utils import timezone
 
 from events.models import Event
 from recaps.models import CustomFieldValue, CustomRecap, CustomRecapProductSample
+from recaps.shared_answers import shared_answer
 from recaps.tenant_overview import _filter_event_window
+from spark_mcp.privacy import Scrubber
 from utils.ai_text import generate_summary
 from utils.text_clip import clip_words
 
@@ -534,6 +536,9 @@ def field_callouts(
     Hard-capped at :data:`MAX_CALLOUTS`, most-recent-first, deduped on
     cleaned text (mirrors :func:`recaps.tenant_sentiment.
     gather_consumer_feedback`'s dedup posture).
+
+    ``approved_only`` is every reader but Ignite staff, so those notes also
+    lose ambassador names, emails and phone numbers, and internal notes.
     """
     base = CustomRecap.objects.filter(
         tenant_id=tenant_id,
@@ -569,6 +574,7 @@ def field_callouts(
     if not placement:
         return []
 
+    scrub = Scrubber(tenant_id).text if approved_only else None
     seen_text: set[str] = set()
     items: list[dict] = []
     rows = (
@@ -577,10 +583,14 @@ def field_callouts(
             custom_field__name__iregex=_FEEDBACK_NAME_RE_IREGEX,
         )
         .exclude(value="")
-        .values_list("custom_recap_id", "value")
+        .values_list("custom_recap_id", "custom_field__name", "value")
     )
-    for recap_id, value in rows:
+    for recap_id, label, value in rows:
+        if approved_only:
+            value = shared_answer(label, value)
         text = re.sub(r"\s+", " ", (value or "")).strip()
+        if scrub is not None:
+            text = scrub(text)  # before the clip, which could halve a name
         if not text:
             continue
         key = text.lower()

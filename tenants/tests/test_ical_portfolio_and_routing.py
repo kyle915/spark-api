@@ -493,6 +493,28 @@ def test_event_ics_view_returns_attachment_and_404_on_invalid():
         assert "Kroger Sampling" in resp.content.decode("utf-8")
 
 
+def test_event_ics_link_stops_working_after_a_week():
+    """The link is a bare signed event id, so a leaked one must not open for ever."""
+    from django.core.signing import Signer
+
+    from tenants.calendar.ical import EVENT_TOKEN_SALT
+
+    def _made(days_ago: float) -> str:
+        with patch(
+            "django.core.signing.time.time",
+            return_value=(datetime.now(dt_tz.utc) - timedelta(days=days_ago)).timestamp(),
+        ):
+            return make_event_ics_token(77)
+
+    assert verify_event_ics_token(_made(6)) == 77
+    assert verify_event_ics_token(_made(8)) is None
+    # Links from before they carried a date.
+    undated = Signer(salt=EVENT_TOKEN_SALT).sign("77")
+    assert verify_event_ics_token(undated) is None
+    for token in (_made(8), undated):
+        assert event_ics_view(RequestFactory().get("/"), token).status_code == 404
+
+
 @pytest.mark.asyncio
 async def test_calendar_feed_graphql_queries_and_rotate():
     schema = _test_schema()

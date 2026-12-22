@@ -82,19 +82,30 @@ class NotifyApplicationToClientMailer(Mailer):
         self.application = application
 
     def envelope(self) -> Envelope:
+        from recaps.pdf import _client_safe_user_name
+        from events.distributor_scope import hears_about_brand
         from tenants.models import TenantedUser, Role
         users = TenantedUser.objects.filter(
+            hears_about_brand(self.application.event),
             tenant=self.application.tenant,
-            user__role__slug=Role.CLIENT_SLUG
+            is_active=True,
+            user__is_active=True,
+            user__role__slug=Role.CLIENT_SLUG,
         ).select_related("user", "user__role")
         to_emails = [user.user.email for user in users]
+
+        # A brand meets an ambassador once they are approved, by a short name.
+        ambassador_name = ""
+        if self.application.is_approved:
+            ambassador_name = _client_safe_user_name(self.application.ambassador.user)
 
         return Envelope(
             subject="New application has been received",
             template="ambassadors.templates.emails.notify_application_to_client",
             to_emails=to_emails,
             context={
-                "application": self.application
+                "application": self.application,
+                "ambassador_name": ambassador_name,
             }
         )
 

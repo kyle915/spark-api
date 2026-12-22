@@ -18,6 +18,7 @@ from announcements.schema import AnnouncementQuerySpark, AnnouncementMutationsSp
 from utils.utils import BlockIntrospectionForAnonymous
 from legal.graphql_extension import LegalAcceptanceGate
 from legal.schema import LegalMutations, LegalQueries
+from events.distributor_scope import DistributorReadOnly
 from utils.abuse.graphql_extension import SparkGuardrails, guardrail_extensions
 from utils.abuse.persisted_queries import PersistedQueryExtension
 from utils.graphql.gcs_schema import GCSQuery
@@ -35,6 +36,7 @@ schema_spark = JwtSchema(
         PersistedQueryExtension,
         DjangoOptimizerExtension,
         BlockIntrospectionForAnonymous,
+        DistributorReadOnly,
         LegalAcceptanceGate,
         *guardrail_extensions(SparkGuardrails),
     ],

@@ -1,6 +1,6 @@
 import logging
 import asyncio
-from typing import Annotated, List
+from typing import Annotated, Any, List
 import strawberry
 from enum import Enum
 from asgiref.sync import sync_to_async
@@ -14,17 +14,17 @@ from jobs import models as job_models
 from utils.graphql.permissions import (
     StrictIsAuthenticated,
     IsClientOrSparkAdmin,
-    email_grants_ignite_admin,
     _is_admin_access,
     resolve_request_user_access,
 )
 from utils.gcs import public_url, extract_blob_name_from_url
 from events import models as event_models
 from events import types as event_types
+from events.distributor_scope import own_notices
 from utils.graphql.mixins import SparkGraphQLMixin, resolve_id_to_int
 
 
-async def _ba_data_access(info) -> tuple[bool, bool, object]:
+async def _ba_data_access(info) -> tuple[bool, bool, Any]:
     """(is_admin, is_ambassador, user) for BA-data reads, DB-backed.
 
     BA operational data (bookings, profile, files, notes) is for Ignite
@@ -35,9 +35,38 @@ async def _ba_data_access(info) -> tuple[bool, bool, object]:
     user = getattr(request, "user", None)
     if not user or not getattr(user, "is_authenticated", False):
         return False, False, None
-    role_slug, is_staff, is_super, email = await resolve_request_user_access(user)
+    role_slug, is_staff, is_super, email = await resolve_request_user_access(
+        user, request=request
+    )
     is_admin = _is_admin_access(role_slug, is_staff, is_super, email)
     return is_admin, (not is_admin and role_slug == "ambassador"), user
+
+
+async def _own_or_staff(info, queryset: QuerySet) -> QuerySet:
+    """``queryset`` for Ignite staff, an ambassador's own rows for an
+    ambassador, and nothing for anyone else.
+
+    Nothing is an empty result, not an error: Relay drops the whole page
+    when one field errors, and client pages may still ask for these."""
+    is_admin, is_ambassador, user = await _ba_data_access(info)
+    if is_admin:
+        return queryset
+    if is_ambassador:
+        return queryset.filter(ambassador__user=user)
+    return queryset.none()
+
+
+async def _is_staff(info) -> bool:
+    """Ignite staff, decided from the database once per request."""
+    is_admin, _is_ambassador, _user = await _ba_data_access(info)
+    return is_admin
+
+
+async def _empty_page(model):
+    """What a staff-only list gives everyone else (see ``_own_or_staff``)."""
+    return await connection_from_queryset_async(model.objects.none())
+
+
 from utils.graphql.queries import BaseQueriesService
 from utils.graphql.inputs import SparkGraphQLInput
 from utils.graphql.relay import (
@@ -899,15 +928,20 @@ class AmbassadorEventQueries:
         RequestProduct -> Product -> image). Admins keep editing brand +
         products in the existing request flows; this only surfaces them.
 
-        Scoping mirrors jobBriefingForEvent: any authenticated BA can read
-        context for an event by UUID (BAs receive shift offers keyed by
-        event UUID and don't see internal IDs). We don't widen visibility
-        beyond what the existing event-by-uuid mobile reads already allow.
+        Scoping matches `event(uuid)`: Ignite staff any event, an ambassador
+        the events they are booked on or whose brand they belong to, a brand
+        user their own brand's. Anyone else gets None, the same as an event
+        that does not exist.
 
         Returns a populated ShiftContext with null fields + an empty
         products list when the event has no request attached, and None
         only when the event UUID doesn't resolve at all.
         """
+        from events.queries import booked_event_ids, caller_event_scope
+        from tenants.models import TenantedUser
+
+        is_admin, is_ambassador, user = await _ba_data_access(info)
+        scope = None if is_admin else await caller_event_scope(info)
 
         def _fetch() -> "types.ShiftContext | None":
             try:
@@ -915,23 +949,35 @@ class AmbassadorEventQueries:
             except Exception:
                 return None
 
-            event = (
-                event_models.Event.objects.select_related(
-                    "request",
-                    "request__client",
+            events = event_models.Event.objects.select_related(
+                "request",
+                "request__client",
+            ).filter(uuid=event_uuid_str)
+            if not is_admin and not is_ambassador:
+                events = events.filter(
+                    tenant_id__in=TenantedUser.objects.filter(
+                        user=user, is_active=True
+                    ).values("tenant_id")
                 )
-                .filter(uuid=event_uuid_str)
-                .first()
-            )
+            if scope is not None:
+                events = events.filter(scope)
+            event = events.first()
             if event is None:
                 return None
 
+            # Mileage pay is between Ignite and the ambassador doing the shift.
+            paid_here = (
+                is_admin
+                or booked_event_ids(user.pk).filter(event_id=event.id).exists()
+            )
             _mileage_rate = (
                 float(event.mileage_rate)
-                if getattr(event, "mileage_rate", None) is not None
+                if paid_here and getattr(event, "mileage_rate", None) is not None
                 else None
             )
-            _track_mileage = bool(getattr(event, "track_mileage", False))
+            _track_mileage = paid_here and bool(
+                getattr(event, "track_mileage", False)
+            )
 
             request = getattr(event, "request", None)
             if request is None:
@@ -1040,31 +1086,32 @@ class AmbassadorEventQueries:
         event_id: strawberry.ID,
     ) -> types.EventMileageSummary | None:
         """Admin viewer: every BA's mileage trips for a gig + total miles and
-        reimbursement. Ignite admins see all trips; anyone else sees only
-        their own (mileage/reimbursement is an internal payout concern)."""
-        from .services import MileageService
-        from .models import MileageSession, Ambassador as _Amb
+        reimbursement. Ignite admins see all trips, an ambassador booked on
+        the gig their own, and everybody else gets null
+        (mileage/reimbursement is an internal payout concern)."""
+        from events.queries import booked_event_ids
 
-        user = info.context.request.user
+        from .services import MileageService
+        from .models import MileageSession
+
+        is_admin, _is_ambassador, user = await _ba_data_access(info)
 
         def _fetch():
             event = MileageService._resolve_event(event_id)
             if not event:
+                return None
+            if (
+                not is_admin
+                and not booked_event_ids(user.pk).filter(event_id=event.id).exists()
+            ):
                 return None
             qs = (
                 MileageSession.objects.filter(event=event)
                 .select_related("ambassador__user", "event")
                 .order_by("-started_at")
             )
-            email = (getattr(user, "email", "") or "").lower()
-            is_admin = bool(
-                getattr(user, "is_staff", False)
-                or getattr(user, "is_superuser", False)
-                or email_grants_ignite_admin(email)
-            )
             if not is_admin:
-                amb = _Amb.objects.filter(user=user).first()
-                qs = qs.filter(ambassador=amb) if amb else qs.none()
+                qs = qs.filter(ambassador__user=user)
             sessions = list(qs)
             total_miles = round(
                 sum(float(s.total_miles or 0) for s in sessions), 2
@@ -1896,7 +1943,8 @@ class AmbassadorEventQueries:
 
 @strawberry.type
 class AmbassadorManagementQueries:
-    """Queries for managing ambassadors and invitations (client/spark-admin only)."""
+    """Rosters and invitations. Ignite staff only: a brand user gets an empty
+    list, never an ambassador's name, email or phone."""
 
     @strawberry.field(permission_classes=[IsClientOrSparkAdmin])
     async def sent_invitations(
@@ -1908,7 +1956,10 @@ class AmbassadorManagementQueries:
         before: str | None = None,
         filters: inputs.AmbassadorInvitationFiltersInput | None = None,
     ) -> CountableConnection[types.AmbassadorInvitationType]:
-        """Get sent invitations for a tenant (client/spark-admin only)."""
+        """Get sent invitations for a tenant (Ignite staff; others get none)."""
+        if not await _is_staff(info):
+            return await _empty_page(models.AmbassadorInvitation)
+
         from .services import AmbassadorInvitationQueriesService
 
         service = AmbassadorInvitationQueriesService()
@@ -1931,7 +1982,10 @@ class AmbassadorManagementQueries:
         before: str | None = None,
         filters: inputs.AmbassadorFiltersInput | None = None,
     ) -> CountableConnection[types.Ambassador]:
-        """Get available ambassadors for a tenant (client/spark-admin only)."""
+        """Get available ambassadors for a tenant (Ignite staff; others get none)."""
+        if not await _is_staff(info):
+            return await _empty_page(models.Ambassador)
+
         from .services import AmbassadorQueriesService
 
         service = AmbassadorQueriesService()
@@ -1957,6 +2011,9 @@ class AmbassadorManagementQueries:
         also active (i.e. signed up but not yet approved). Admin
         front-end uses this to render the Pending queue on /people.
         """
+        if not await _is_staff(info):
+            return await _empty_page(models.Ambassador)
+
         from utils.graphql.relay import connection_from_queryset_async
         from ambassadors.models import Ambassador as AmbassadorModel
 
@@ -1982,7 +2039,11 @@ class AmbassadorManagementQueries:
         last: int | None = None,
         before: str | None = None,
     ) -> CountableConnection[types.AmbassadorGroup]:
-        """Get groups that include ambassadors invited to a given job."""
+        """Get groups that include ambassadors invited to a given job (Ignite
+        staff; others get none)."""
+        if not await _is_staff(info):
+            return await _empty_page(models.AmbassadorGroup)
+
         from .services import AmbassadorInvitationQueriesService
 
         service = AmbassadorInvitationQueriesService()
@@ -2006,7 +2067,10 @@ class AmbassadorManagementQueries:
         q: str | None = None,
         filters: inputs.ActiveAmbassadorFiltersInput | None = None,
     ) -> CountableConnection[types.Ambassador]:
-        """Get all active ambassadors (client/spark-admin only)."""
+        """Get all active ambassadors (Ignite staff; others get none)."""
+        if not await _is_staff(info):
+            return await _empty_page(models.Ambassador)
+
         from .services import AmbassadorQueriesService
 
         service = AmbassadorQueriesService()
@@ -2031,7 +2095,11 @@ class AmbassadorManagementQueries:
         q: str | None = None,
         filters: inputs.AmbassadorFiltersInput | None = None,
     ) -> CountableConnection[types.Ambassador]:
-        """List ambassadors with filters for status, rating, name, email, address and about_me."""
+        """List ambassadors with filters for status, rating, name, email,
+        address and about_me (Ignite staff; others get none)."""
+        if not await _is_staff(info):
+            return await _empty_page(models.Ambassador)
+
         from .services import AmbassadorQueriesService
 
         service = AmbassadorQueriesService()
@@ -2052,7 +2120,10 @@ class AmbassadorManagementQueries:
         id: strawberry.ID | None = None,
         uuid: strawberry.ID | None = None,
     ) -> types.Ambassador | None:
-        """Get a single ambassador by id or uuid (client/spark-admin only)."""
+        """Get a single ambassador by id or uuid (Ignite staff; others get null)."""
+        if not await _is_staff(info):
+            return None
+
         from .services import AmbassadorQueriesService
 
         if not id and not uuid:
@@ -2357,8 +2428,11 @@ class AmbassadorGigHistoryQueries:
 
         Tenant-scoped exactly like recapEventOptions: resolve the active
         tenant, return an EMPTY list when none is in scope, never
-        all-tenants. Clients resolve to their own tenant.
+        all-tenants. Ignite staff only; anyone else gets an empty list.
         """
+        if not await _is_staff(info):
+            return []
+
         from events.queries import EventQueriesService
 
         service = EventQueriesService()
@@ -2408,7 +2482,13 @@ class TalentProfileDetailQueries:
         Tenant-scoped like recapEventOptions — resolve the active tenant,
         return None when none is in scope, and only surface a BA reachable
         in that tenant (worked/assigned a gig there).
+
+        Ignite staff only: it carries the BA's email, phone and history, so
+        anyone else gets null.
         """
+        if not await _is_staff(info):
+            return None
+
         from events.queries import EventQueriesService
         from utils.graphql.permissions import (
             _is_admin_access,
@@ -2577,9 +2657,14 @@ class AmbassadorReviewQueries:
         """Get ambassador reviews with filters (authenticated users only)."""
         from .services import AmbassadorReviewQueriesService
 
+        # A brand reads what its own people wrote; an ambassador only the
+        # reviews about them.
+        is_admin, is_ambassador, user = await _ba_data_access(info)
         service = AmbassadorReviewQueriesService()
         return await service.get_ambassador_reviews(
             info=info,
+            about_user=user if is_ambassador else None,
+            brand_user=None if is_admin or is_ambassador else user,
             first=first,
             after=after,
             last=last,
@@ -2593,16 +2678,26 @@ class AmbassadorReviewQueries:
         info: strawberry.Info,
         review_id: strawberry.ID,
     ) -> types.AmbassadorReviewType | None:
-        """Get a single ambassador review by ID (authenticated users only)."""
+        """Get a single ambassador review by ID: any for staff, one written
+        by their own brand for a member, one about them for an ambassador,
+        else null."""
         from .models import AmbassadorReview
+        from .services import brand_reviews
+
+        is_admin, is_ambassador, user = await _ba_data_access(info)
+        queryset = AmbassadorReview.objects.select_related(
+            "ambassador", "client", "tenant"
+        )
+        if is_ambassador:
+            queryset = queryset.filter(ambassador__user=user)
+        elif not is_admin:
+            queryset = queryset.filter(pk__in=brand_reviews(user).values("pk"))
 
         try:
 
             @sync_to_async
             def get_review():
-                return AmbassadorReview.objects.select_related(
-                    "ambassador", "client", "tenant"
-                ).get(pk=int(review_id))
+                return queryset.get(pk=int(review_id))
 
             return await get_review()
         except (AmbassadorReview.DoesNotExist, ValueError, TypeError):
@@ -2688,16 +2783,22 @@ class AmbassadorNoteQueries:
         info: strawberry.Info,
         note_id: strawberry.ID,
     ) -> types.AmbassadorNoteType | None:
-        """Get a single ambassador note by ID (authenticated users only)."""
+        """Get a single ambassador note by ID: any for staff, their own for an
+        ambassador, else null."""
         from .models import AmbassadorNote
+
+        queryset = await _own_or_staff(
+            info,
+            AmbassadorNote.objects.select_related(
+                "ambassador", "tenant", "created_by", "updated_by"
+            ),
+        )
 
         try:
 
             @sync_to_async
             def get_note():
-                return AmbassadorNote.objects.select_related(
-                    "ambassador", "tenant", "created_by", "updated_by"
-                ).get(pk=int(note_id))
+                return queryset.get(pk=int(note_id))
 
             return await get_note()
         except (AmbassadorNote.DoesNotExist, ValueError, TypeError):
@@ -2792,12 +2893,13 @@ class AmbassadorSkillQueries:
         info: strawberry.Info,
         ambassador_skill_id: strawberry.ID,
     ) -> types.AmbassadorSkillType | None:
-        """Get a single ambassador skill by ID (authenticated users only)."""
+        """Get a single ambassador skill by ID: any for staff, their own for an
+        ambassador, else null."""
         from .models import AmbassadorSkill
 
+        queryset = await _own_or_staff(info, AmbassadorSkill.objects.all())
         try:
-            ambassador_skill = await AmbassadorSkill.objects._by_id(ambassador_skill_id)
-            return ambassador_skill
+            return await queryset.aget(pk=int(ambassador_skill_id))
         except (AmbassadorSkill.DoesNotExist, ValueError, TypeError):
             return None
 
@@ -3048,9 +3150,11 @@ class AttendanceQueries:
         before: str | None = None,
         filters: inputs.AttendanceFiltersInput | None = None,
     ) -> CountableConnection[types.Attendance]:
+        """Punches carry a full name, GPS and photos: all of them for staff,
+        their own for an ambassador, none for a brand user."""
         service = AttendanceQueriesService()
         await service.get_user(info)
-        queryset = service.get_queryset()
+        queryset = await _own_or_staff(info, service.get_queryset())
         queryset = service.apply_filters(queryset, filters)
         queryset = queryset.order_by(*service.ordering)
 
@@ -3069,7 +3173,8 @@ class AttendanceQueries:
         try:
             service = AttendanceQueriesService()
             await service.get_user(info)
-            return await service.get_record(id)
+            queryset = await _own_or_staff(info, service.get_queryset())
+            return await queryset.filter(id=id).afirst()
         except GraphQLError:
             return None
 
@@ -3131,7 +3236,11 @@ class AmbassadorGroupQueries:
         before: str | None = None,
         filters: inputs.AmbassadorGroupFiltersInput | None = None,
     ) -> CountableConnection[types.AmbassadorGroup]:
-        """Get ambassador groups with filters (client/spark-admin only)."""
+        """Get ambassador groups with filters (Ignite staff; others get none).
+        A group lists its members, so it is a roster."""
+        if not await _is_staff(info):
+            return await _empty_page(models.AmbassadorGroup)
+
         service = AmbassadorGroupQueriesService()
         tenant_id = await service.resolve_query_tenant_id(info, filters=filters)
         await service.get_user(info)
@@ -3156,7 +3265,10 @@ class AmbassadorGroupQueries:
         info: strawberry.Info,
         group_id: strawberry.ID,
     ) -> types.AmbassadorGroup | None:
-        """Get a single ambassador group by ID (client/spark-admin only)."""
+        """Get a single ambassador group by ID (Ignite staff; others get null)."""
+        if not await _is_staff(info):
+            return None
+
         try:
             service = AmbassadorGroupQueriesService()
             tenant_id = await service.resolve_query_tenant_id(info)
@@ -3330,9 +3442,9 @@ class NotificationQueries:
 
         def _fetch() -> list:
             rows = list(
-                models.PushNotification.objects.filter(user=user).order_by(
-                    "-created_at"
-                )[:capped]
+                own_notices(
+                    models.PushNotification.objects.filter(user=user), user
+                ).order_by("-created_at")[:capped]
             )
             out: list = []
             for n in rows:
@@ -3359,8 +3471,11 @@ class NotificationQueries:
         if not getattr(user, "is_authenticated", False):
             return 0
         return await sync_to_async(
-            lambda: models.PushNotification.objects.filter(
-                user=user, read_at__isnull=True
+            lambda: own_notices(
+                models.PushNotification.objects.filter(
+                    user=user, read_at__isnull=True
+                ),
+                user,
             ).count()
         )()
 

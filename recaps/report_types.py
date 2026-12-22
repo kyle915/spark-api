@@ -25,6 +25,7 @@ import logging
 import math
 import re
 import uuid
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from typing import Any, Literal, assert_never
 from urllib.parse import quote, urlencode, urlsplit
@@ -32,6 +33,7 @@ from urllib.parse import quote, urlencode, urlsplit
 import strawberry
 from asgiref.sync import sync_to_async
 from django.db import connection, transaction
+from django.db.models import QuerySet
 from django.utils import timezone
 
 from recaps import report_service
@@ -143,7 +145,7 @@ def _normalize_scope_filters(
 
 def _caller_distributor_ids(
     info: strawberry.Info,
-    tenant_id: int,
+    tenant_id: int | None,
     *,
     is_admin: bool | None = None,
 ) -> list[int] | None:
@@ -157,6 +159,28 @@ def _caller_distributor_ids(
     from events.distributor_scope import user_distributor_ids
 
     return user_distributor_ids(user, tenant_id, is_admin=is_admin)
+
+
+def _recaps_open_to(
+    user: Any, tenant_id: int, *, is_custom: bool, own_only: bool
+) -> QuerySet:
+    """The recaps of one brand that a login outside Ignite can open: approved
+    and not archived, a distributor login's own events only. ``own_only`` is
+    an ambassador's login, which opens the recaps it filed in any state."""
+    from events.distributor_scope import recap_distributor_q, user_distributor_ids
+    from recaps.models import CustomRecap, Recap
+
+    rows: QuerySet = (
+        CustomRecap.objects.filter(tenant_id=tenant_id)
+        if is_custom
+        else Recap.objects.filter(event__tenant_id=tenant_id)
+    )
+    if own_only:
+        return rows.filter(ambassador__user_id=user.pk)
+    rows = rows.filter(approved=True, archived_at__isnull=True)
+    distributor_ids = user_distributor_ids(user, tenant_id, is_admin=False)
+    return rows.filter(recap_distributor_q(distributor_ids)) if distributor_ids else rows
+
 
 # System prompt for the executive-summary generator. Pins the persona +
 # the hard constraint that the model must only use the numbers we hand it
@@ -1283,13 +1307,18 @@ def _empty_activation_breakdown(
 
 
 def _build_activation_breakdown(
-    tenant_id: int, start: date | None, end: date | None
+    tenant_id: int,
+    start: date | None,
+    end: date | None,
+    distributor_ids: list[int] | None = None,
 ) -> TenantActivationBreakdown:
     """Map :func:`tenant_activation_breakdown` dicts onto GraphQL types."""
     from recaps.report_cache import cached_tenant_report
 
     def _compute() -> TenantActivationBreakdown:
-        data = tenant_activation_breakdown(tenant_id, start=start, end=end)
+        data = tenant_activation_breakdown(
+            tenant_id, start=start, end=end, distributor_ids=distributor_ids
+        )
         return TenantActivationBreakdown(
             buckets=[
                 TenantActivationBucket(
@@ -1315,6 +1344,7 @@ def _build_activation_breakdown(
         {
             "s": start.isoformat() if start else None,
             "e": end.isoformat() if end else None,
+            "distributors": distributor_ids or [],
         },
         _compute,
         deepcopy_result=False,
@@ -1381,12 +1411,17 @@ def _empty_program_health(
 
 
 def _build_program_health(
-    tenant_id: int, start: date | None, end: date | None
+    tenant_id: int,
+    start: date | None,
+    end: date | None,
+    distributor_ids: list[int] | None = None,
 ) -> TenantProgramHealth:
     from recaps.report_cache import cached_tenant_report
 
     def _compute() -> TenantProgramHealth:
-        data = tenant_program_health(tenant_id, start=start, end=end)
+        data = tenant_program_health(
+            tenant_id, start=start, end=end, distributor_ids=distributor_ids
+        )
         return TenantProgramHealth(
             scheduled=int(data["scheduled"]),
             filed=int(data["filed"]),
@@ -1402,6 +1437,7 @@ def _build_program_health(
         {
             "s": start.isoformat() if start else None,
             "e": end.isoformat() if end else None,
+            "distributors": distributor_ids or [],
         },
         _compute,
         deepcopy_result=False,
@@ -2002,12 +2038,15 @@ def _build_metro_breakdown(
     start: datetime,
     end: datetime,
     event_type_id: int | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> TenantMetroBreakdown:
     """Map :func:`tenant_metro_breakdown`'s dict shape to GraphQL rows."""
     from recaps.report_cache import cached_tenant_report
 
     def _compute() -> TenantMetroBreakdown:
-        data = tenant_metro_breakdown(tenant_id, start, end, event_type_id)
+        data = tenant_metro_breakdown(
+            tenant_id, start, end, event_type_id, distributor_ids=distributor_ids
+        )
         weeks = [
             MetroWeek(
                 iso_year=w["iso_year"],
@@ -2029,6 +2068,7 @@ def _build_metro_breakdown(
             "s": start.isoformat(),
             "e": end.isoformat(),
             "et": event_type_id,
+            "distributors": distributor_ids or [],
         },
         _compute,
         deepcopy_result=False,
@@ -2099,7 +2139,9 @@ def _build_ba_leaderboard(
         "start": start.isoformat() if start else None,
         "end": end.isoformat() if end else None,
         "approved": bool(approved_only),
-        "mask": bool(mask_email),
+        # "short", not True: rows cached before names were shortened must not
+        # be served after the release.
+        "mask": "short" if mask_email else False,
     }
     if norm_states:
         cache_params["states"] = norm_states
@@ -2299,7 +2341,8 @@ def _build_tenant_goals(
     today: date | None = None,
 ) -> TenantGoals:
     """Assemble :class:`TenantGoals` with annual forecasting, hit-date ETA,
-    and required demo run-rate for one tenant + calendar year."""
+    and required demo run-rate for one tenant + calendar year. The target is the
+    whole brand's, so one distributor's totals come without it."""
     from recaps.report_cache import cached_tenant_report
     from tenants.models import TenantGoal
 
@@ -2309,7 +2352,11 @@ def _build_tenant_goals(
     )
 
     def _compute() -> TenantGoals:
-        goal = TenantGoal.objects.filter(tenant_id=tenant_id, year=year).first()
+        goal = (
+            None
+            if norm_dist
+            else TenantGoal.objects.filter(tenant_id=tenant_id, year=year).first()
+        )
         year_window = _year_bounds(year)
         if norm_states or norm_chains:
             totals = _tenant_kpi_totals_window(tenant_id, year_window, **scope_kw)
@@ -3055,6 +3102,33 @@ class _CampaignReportService(SparkGraphQLMixin):
         is_admin, _allowed = await _accessible_tenants(user)
         return bool(is_admin)
 
+    async def recaps_open_to_caller(
+        self, info: strawberry.Info
+    ) -> Callable[[bool], QuerySet] | None:
+        """None for Ignite staff, who open every recap. For anyone else, a
+        function of ``is_custom`` that returns the recaps they can open."""
+        tenant_id = await self.resolve_scope_tenant_id(info)
+        if tenant_id is None:
+            return None
+        user = await self.get_user(info)
+        own_only = await self.is_ambassador_caller(info)
+        return lambda is_custom: _recaps_open_to(
+            user, tenant_id, is_custom=is_custom, own_only=own_only
+        )
+
+    async def is_ambassador_caller(self, info: strawberry.Info) -> bool:
+        """True for an ambassador's login. Many are members of the brands they
+        work for, but what is written for the brand is not theirs to read."""
+        from tenants.models import Role
+
+        user = await self.get_user(info)
+        role_slug, is_staff, is_super, email = await resolve_request_user_access(
+            user, request=getattr(info.context, "request", None)
+        )
+        return role_slug == Role.AMBASSADOR_SLUG and not _is_admin_access(
+            role_slug, is_staff, is_super, email
+        )
+
     async def resolve_target_tenant_id(
         self, info: strawberry.Info, requested_tenant_id
     ) -> int | None:
@@ -3299,6 +3373,12 @@ def _build_field_sampling_report_type(
     )
 
 
+def _request_open_to_caller(info: strawberry.Info, request_obj) -> bool:
+    """False for a distributor login asking about another distributor's request."""
+    distributor_ids = _caller_distributor_ids(info, request_obj.tenant_id)
+    return not distributor_ids or request_obj.distributor_id in distributor_ids
+
+
 @strawberry.type
 class CampaignReportQueries:
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
@@ -3325,7 +3405,7 @@ class CampaignReportQueries:
             request_obj = report_service.get_report_request(
                 identifier, tenant_id=scope_tenant_id
             )
-            if request_obj is None:
+            if request_obj is None or not _request_open_to_caller(info, request_obj):
                 return None
             # A brand user's report counts approved, unarchived recaps only
             # (the same bar as its share link and PDF). scope_tenant_id is
@@ -3371,7 +3451,7 @@ class CampaignReportQueries:
             request_obj = report_service.get_report_request(
                 identifier, tenant_id=scope_tenant_id
             )
-            if request_obj is None:
+            if request_obj is None or not _request_open_to_caller(info, request_obj):
                 return None
             # A brand user's AI text is written from approved recaps only.
             # scope_tenant_id is None only for Ignite staff.
@@ -3465,7 +3545,7 @@ class CampaignReportQueries:
             request_obj = report_service.get_report_request(
                 identifier, tenant_id=scope_tenant_id
             )
-            if request_obj is None:
+            if request_obj is None or not _request_open_to_caller(info, request_obj):
                 return None
             # A brand user's AI text is written from approved recaps only.
             # scope_tenant_id is None only for Ignite staff.
@@ -3571,9 +3651,13 @@ class CampaignReportQueries:
         client_safe = not await service.is_staff_caller(info)
 
         def _build():
+            distributor_ids = _caller_distributor_ids(info, target_tenant_id)
             if recap_token:
                 block = build_recap_scope(
-                    target_tenant_id, recap_token, client_safe=client_safe
+                    target_tenant_id,
+                    recap_token,
+                    client_safe=client_safe,
+                    distributor_ids=distributor_ids,
                 )
                 if block is None:
                     return "missing-recap", None, []
@@ -3591,7 +3675,10 @@ class CampaignReportQueries:
                 return "recap", block, sources
             if event_token:
                 block = build_event_scope(
-                    target_tenant_id, event_token, client_safe=client_safe
+                    target_tenant_id,
+                    event_token,
+                    client_safe=client_safe,
+                    distributor_ids=distributor_ids,
                 )
                 if block is None:
                     return "missing-event", None, []
@@ -3608,7 +3695,9 @@ class CampaignReportQueries:
                 )
                 return "event", block, sources
             overview = build_tenant_overview(
-                target_tenant_id, client_safe=client_safe
+                target_tenant_id,
+                client_safe=client_safe,
+                distributor_ids=distributor_ids,
             )
             sources = _build_tenant_ai_sources(
                 "tenant",
@@ -3858,7 +3947,8 @@ class CampaignReportQueries:
 
         Same tenant scoping as ``tenantKpis``. ``metric`` is the snake_case
         tile key (``products_sold``, ``consumers_reached``, …). Null for an
-        unknown metric, an out-of-scope tenant, or any error.
+        unknown metric, an out-of-scope tenant, a distributor login, or any
+        error.
         """
         from recaps import kpi_explain
         from recaps.metric_mapping_schema import _is_staff
@@ -3873,6 +3963,9 @@ class CampaignReportQueries:
             from tenants.models import Tenant
 
             if not Tenant.objects.filter(id=target_tenant_id).exists():
+                return None
+            # Added up over the whole brand, so not for a distributor login.
+            if _caller_distributor_ids(info, target_tenant_id):
                 return None
             return kpi_explain.explain_tenant_kpi(target_tenant_id, metric, year)
 
@@ -3898,7 +3991,8 @@ class CampaignReportQueries:
         """Untracked metrics and recaps waiting for approval, per tile.
 
         Fetched separately from ``tenantKpis`` so it never slows the tiles.
-        Same tenant scoping; never raises (an empty status on any error).
+        Same tenant scoping; never raises (an empty status on any error, and
+        for a distributor login).
         """
         from recaps import kpi_explain
 
@@ -3912,6 +4006,8 @@ class CampaignReportQueries:
             from tenants.models import Tenant
 
             if not Tenant.objects.filter(id=target_tenant_id).exists():
+                return None
+            if _caller_distributor_ids(info, target_tenant_id):
                 return None
             return kpi_explain.tenant_kpi_status(target_tenant_id, year)
 
@@ -4022,7 +4118,12 @@ class CampaignReportQueries:
 
             if not Tenant.objects.filter(id=target_tenant_id).exists():
                 return None
-            return _build_activation_breakdown(target_tenant_id, start_d, end_d)
+            return _build_activation_breakdown(
+                target_tenant_id,
+                start_d,
+                end_d,
+                _caller_distributor_ids(info, target_tenant_id),
+            )
 
         try:
             data = await _run_report_offthread(_build)
@@ -4074,7 +4175,12 @@ class CampaignReportQueries:
 
             if not Tenant.objects.filter(id=target_tenant_id).exists():
                 return None
-            return _build_program_health(target_tenant_id, start_d, end_d)
+            return _build_program_health(
+                target_tenant_id,
+                start_d,
+                end_d,
+                _caller_distributor_ids(info, target_tenant_id),
+            )
 
         try:
             data = await _run_report_offthread(_build)
@@ -4470,7 +4576,13 @@ class CampaignReportQueries:
             end_dt = anchor.replace(
                 year=end_d.year, month=end_d.month, day=end_d.day
             ) + timedelta(days=1)
-            return _build_metro_breakdown(target_tenant_id, start_dt, end_dt, et_id)
+            return _build_metro_breakdown(
+                target_tenant_id,
+                start_dt,
+                end_dt,
+                et_id,
+                _caller_distributor_ids(info, target_tenant_id),
+            )
 
         try:
             data = await _run_report_offthread(_build)
@@ -4499,7 +4611,7 @@ class CampaignReportQueries:
         upcoming shifts, and the deterministic call-outs feed."""
         service = _CampaignReportService()
         target_tenant_id = await service.resolve_target_tenant_id(info, tenant_id)
-        if target_tenant_id is None:
+        if target_tenant_id is None or await service.is_ambassador_caller(info):
             return _empty_field_sampling_report()
         is_staff = await service.is_staff_caller(info)
 
@@ -4737,14 +4849,17 @@ class CampaignReportQueries:
         info: strawberry.Info,
         tenant_id: strawberry.ID,
     ) -> TenantWeeklyNarration | None:
-        """Latest stored weekly narration. No model call. Never emails.
+        """Latest stored weekly narration, for Ignite staff only. No model
+        call. Never emails.
 
-        Client-role users read only their own tenant (the requested id is
-        overridden). Admins may target any tenant. A tenant with no stored
-        row returns null.
+        The paragraph is written for Ignite ops and counts recaps nobody has
+        approved yet, so anyone who is not staff gets null. A tenant with no
+        stored row returns null.
         """
         service = _CampaignReportService()
         try:
+            if not await service.is_staff_caller(info):
+                return None
             target_tenant_id = await service.resolve_target_tenant_id(info, tenant_id)
         except Exception:
             return None
@@ -4817,11 +4932,12 @@ class CampaignReportQueries:
         target_tenant_id = await service.resolve_target_tenant_id(info, tenant_id)
         if target_tenant_id is None:
             return None
+        is_staff = await service.is_staff_caller(info)
 
         def _build():
             # Guard the tenant's existence so an admin passing an unknown id
             # degrades to null rather than summarizing over no tenant.
-            from recaps.tenant_sentiment import gather_consumer_feedback
+            from recaps.tenant_sentiment import client_sentiment, gather_consumer_feedback
             from tenants.models import Tenant, TenantSentimentSnapshot
 
             if not Tenant.objects.filter(id=target_tenant_id).exists():
@@ -4831,6 +4947,9 @@ class CampaignReportQueries:
             if dids:
                 payload, generated_at = get_or_refresh_tenant_sentiment(
                     target_tenant_id, year=year, distributor_ids=dids
+                )
+                payload = client_sentiment(
+                    target_tenant_id, payload, generated_at, year
                 )
                 if payload is None:
                     return None
@@ -4860,8 +4979,13 @@ class CampaignReportQueries:
             )
             if snapshot is None:
                 return None
+            payload = snapshot.payload
+            if not is_staff:
+                payload = client_sentiment(
+                    target_tenant_id, payload, snapshot.generated_at, year
+                )
             return _build_tenant_sentiment_type(
-                snapshot.payload, snapshot.sample_size, snapshot.generated_at
+                payload, snapshot.sample_size, snapshot.generated_at
             )
 
         try:
@@ -4890,12 +5014,10 @@ class CampaignReportQueries:
         OpenAI pass may add a "thin feedback" flag (see
         :func:`recaps.recap_quality.recap_quality_flags`).
 
-        Tenant scoping matches :meth:`tenant_sentiment`
-        (:meth:`_CampaignReportService.resolve_target_tenant_id`): a client-role
-        user may ONLY read a recap belonging to their OWN tenant; admins
-        (spark-admin / staff / superuser / ``@igniteproductions.co``) may read
-        any. A legacy recap's tenant is reached through its event
-        (``recap.event.tenant_id``); a custom recap's is its direct tenant FK.
+        Answers for a recap the caller can open
+        (:meth:`_CampaignReportService.recaps_open_to_caller`): Ignite staff
+        any; a brand its own approved recaps, not archived ones; an ambassador
+        the recaps they filed.
 
         Degrades to a clean, neutral ``{score: 100, flags: []}`` (NOT an error)
         when the recap is missing, out-of-scope for the caller, or on any
@@ -4903,7 +5025,7 @@ class CampaignReportQueries:
         Never raises.
         """
         service = _CampaignReportService()
-        scope_tenant_id = await service.resolve_scope_tenant_id(info)
+        open_recaps = await service.recaps_open_to_caller(info)
 
         try:
             rid = resolve_id_to_int(str(recap_id).strip())
@@ -4911,30 +5033,7 @@ class CampaignReportQueries:
             return RecapQualityResult(score=100, flags=[])
 
         def _build() -> RecapQualityResult:
-            from recaps.models import CustomRecap, Recap
-
-            # Resolve the recap's tenant from its own shape, then enforce the
-            # caller's scope: a client may only read their own tenant's recap;
-            # an admin (scope_tenant_id is None) passes through. An
-            # out-of-scope or missing recap degrades to the neutral result.
-            if is_custom:
-                row_tenant_id = (
-                    CustomRecap.objects.filter(id=rid)
-                    .values_list("tenant_id", flat=True)
-                    .first()
-                )
-            else:
-                row_tenant_id = (
-                    Recap.objects.filter(id=rid)
-                    .values_list("event__tenant_id", flat=True)
-                    .first()
-                )
-
-            if row_tenant_id is None:
-                return RecapQualityResult(score=100, flags=[])
-            if scope_tenant_id is not None and row_tenant_id != scope_tenant_id:
-                # Client asking about another tenant's recap — treat as
-                # not-found rather than leaking its existence.
+            if open_recaps and not open_recaps(is_custom).filter(id=rid).exists():
                 return RecapQualityResult(score=100, flags=[])
 
             result = recap_quality_flags(rid, is_custom=is_custom)
@@ -4958,11 +5057,13 @@ class CampaignReportQueries:
         """Flag photos whose stored hash or path also sits on another recap.
 
         A check, not a score. Does not call a model. Does not approve, reject,
-        or edit the recap. Tenant scoping matches :meth:`recap_quality_flags`.
-        A missing or out-of-scope recap returns an empty item list.
+        or edit the recap. Answers for the same recaps as
+        :meth:`recap_quality_flags`, and names a match only on a recap the
+        caller can open too. A missing or out-of-scope recap returns an empty
+        item list.
         """
         service = _CampaignReportService()
-        scope_tenant_id = await service.resolve_scope_tenant_id(info)
+        open_recaps = await service.recaps_open_to_caller(info)
 
         try:
             rid = resolve_id_to_int(str(recap_id).strip())
@@ -4970,26 +5071,10 @@ class CampaignReportQueries:
             return RecapPhotoReuseResult(items=[])
 
         def _build() -> RecapPhotoReuseResult:
-            from recaps.models import CustomRecap, Recap
-
-            if is_custom:
-                row_tenant_id = (
-                    CustomRecap.objects.filter(id=rid)
-                    .values_list("tenant_id", flat=True)
-                    .first()
-                )
-            else:
-                row_tenant_id = (
-                    Recap.objects.filter(id=rid)
-                    .values_list("event__tenant_id", flat=True)
-                    .first()
-                )
-            if row_tenant_id is None:
-                return RecapPhotoReuseResult(items=[])
-            if scope_tenant_id is not None and row_tenant_id != scope_tenant_id:
+            if open_recaps and not open_recaps(is_custom).filter(id=rid).exists():
                 return RecapPhotoReuseResult(items=[])
             return _build_recap_photo_reuse(
-                photo_reuse_checks(rid, is_custom=is_custom)
+                photo_reuse_checks(rid, is_custom=is_custom, open_recaps=open_recaps)
             )
 
         try:
@@ -5015,7 +5100,7 @@ class CampaignReportQueries:
         Advisory only — no score, no AI, never approves or rejects.
         """
         service = _CampaignReportService()
-        scope_tenant_id = await service.resolve_scope_tenant_id(info)
+        open_recaps = await service.recaps_open_to_caller(info)
         staff = await _viewer_is_ignite_staff(info)
         try:
             rid = resolve_id_to_int(str(recap_id).strip())
@@ -5023,23 +5108,7 @@ class CampaignReportQueries:
             return _build_recap_review_checks(recap_review_checks(0))
 
         def _build() -> list[RecapReviewCheck]:
-            from recaps.models import CustomRecap, Recap
-
-            if is_custom:
-                row_tenant_id = (
-                    CustomRecap.objects.filter(id=rid)
-                    .values_list("tenant_id", flat=True)
-                    .first()
-                )
-            else:
-                row_tenant_id = (
-                    Recap.objects.filter(id=rid)
-                    .values_list("event__tenant_id", flat=True)
-                    .first()
-                )
-            if row_tenant_id is None:
-                return _build_recap_review_checks(recap_review_checks(0))
-            if scope_tenant_id is not None and row_tenant_id != scope_tenant_id:
+            if open_recaps and not open_recaps(is_custom).filter(id=rid).exists():
                 return _build_recap_review_checks(recap_review_checks(0))
             return _build_recap_review_checks(
                 recap_review_checks(
@@ -5071,7 +5140,7 @@ class CampaignReportQueries:
         The BA's submit-time findings (``ba_check_*``) are Ignite staff only.
         """
         service = _CampaignReportService()
-        scope_tenant_id = await service.resolve_scope_tenant_id(info)
+        open_recaps = await service.recaps_open_to_caller(info)
         staff = await _viewer_is_ignite_staff(info)
 
         parsed: list[tuple[str, int]] = []
@@ -5088,32 +5157,13 @@ class CampaignReportQueries:
             return []
 
         def _build() -> list[RecapReviewFlagsForRecap]:
-            from recaps.models import CustomRecap, Recap
-
-            ids = [rid for _, rid in parsed]
-            if is_custom:
-                scoped = {
-                    row["id"]: row["tenant_id"]
-                    for row in CustomRecap.objects.filter(id__in=ids).values(
-                        "id", "tenant_id"
-                    )
-                }
-            else:
-                scoped = {
-                    row["id"]: row["event__tenant_id"]
-                    for row in Recap.objects.filter(id__in=ids).values(
-                        "id", "event__tenant_id"
-                    )
-                }
-
-            allowed: list[int] = []
-            for _, rid in parsed:
-                row_tenant_id = scoped.get(rid)
-                if row_tenant_id is None:
-                    continue
-                if scope_tenant_id is not None and row_tenant_id != scope_tenant_id:
-                    continue
-                allowed.append(rid)
+            allowed = [rid for _, rid in parsed]
+            if open_recaps:
+                allowed = list(
+                    open_recaps(is_custom)
+                    .filter(id__in=allowed)
+                    .values_list("id", flat=True)
+                )
 
             by_id = flagged_review_checks_for_ids(
                 allowed, is_custom=is_custom, include_staff_only=staff
@@ -5522,8 +5572,9 @@ class FieldSamplingReportMutations:
         empty = FieldSamplingCalloutSummary(summary=None)
         service = _CampaignReportService()
         target_tenant_id = await service.resolve_target_tenant_id(info, tenant_id)
-        if target_tenant_id is None:
+        if target_tenant_id is None or await service.is_ambassador_caller(info):
             return empty
+        is_staff = await service.is_staff_caller(info)
 
         try:
             start_d = datetime.fromisoformat(start_date).date()
@@ -5543,6 +5594,7 @@ class FieldSamplingReportMutations:
         def _build() -> str | None:
             from tenants.models import Tenant
             from recaps.field_sampling_report import field_callouts, samples_per_hour
+            from spark_mcp.privacy import Scrubber
 
             tenant = Tenant.objects.filter(id=target_tenant_id).first()
             if tenant is None:
@@ -5556,15 +5608,36 @@ class FieldSamplingReportMutations:
             end_dt = anchor.replace(
                 year=end_d.year, month=end_d.month, day=end_d.day
             ) + timedelta(days=1)
+            # The same recaps the report itself shows this caller: a brand user
+            # gets approved recaps only, a distributor user only their own.
+            approved_only = not is_staff
+            distributor_ids = _caller_distributor_ids(
+                info, tenant.id, is_admin=is_staff
+            )
             callouts = field_callouts(
-                target_tenant_id, start_dt, end_dt, et_id, market
+                tenant.id,
+                start_dt,
+                end_dt,
+                et_id,
+                market,
+                approved_only=approved_only,
+                distributor_ids=distributor_ids,
             )
             if not callouts:
                 return None
             context = samples_per_hour(
-                target_tenant_id, start_dt, end_dt, et_id, market
+                tenant.id,
+                start_dt,
+                end_dt,
+                et_id,
+                market,
+                approved_only=approved_only,
+                distributor_ids=distributor_ids,
             )
-            return generate_ai_callout_summary(tenant.name, callouts, context)
+            summary = generate_ai_callout_summary(tenant.name, callouts, context)
+            if summary and not is_staff:
+                summary = Scrubber(tenant.id).text(summary)
+            return summary
 
         try:
             summary = await run_offthread(_build)
@@ -5641,6 +5714,9 @@ async def _program_share_state(info, requested_tenant_id) -> ProgramShareLink | 
     except Exception:  # noqa: BLE001
         return None
     if tenant_id is None:
+        return None
+    # The link opens the whole brand's results.
+    if await run_offthread(_caller_distributor_ids, info, tenant_id):
         return None
 
     def _read():
@@ -6497,7 +6573,8 @@ class ScheduledReportMutations:
         """Subscribe / unsubscribe the signed-in person to a brand's monthly
         report. Affects ONLY the caller's own subscription — never the
         brand-wide recipient list. Tenant scoping matches the other report
-        resolvers (client → own brand; admins → any). Never raises."""
+        resolvers (client → own brand; admins → any). A distributor login can
+        only unsubscribe. Never raises."""
 
         def _fail(message: str) -> MyReportSubscriptionResponse:
             return MyReportSubscriptionResponse(
@@ -6521,6 +6598,7 @@ class ScheduledReportMutations:
         desired = bool(input.subscribed)
 
         def _write():
+            from events.distributor_scope import is_distributor_scoped_user
             from tenants.models import ClientReportSubscription, Tenant
 
             if not Tenant.objects.filter(id=target_tenant_id).exists():
@@ -6528,6 +6606,10 @@ class ScheduledReportMutations:
             email = (getattr(user, "email", "") or "").strip()
             if desired and not email:
                 return "no_email"
+            # The report covers the whole brand. A distributor login can turn
+            # an old subscription off, not on.
+            if desired and is_distributor_scoped_user(user, target_tenant_id):
+                return "distributor"
             sub, _created = ClientReportSubscription.objects.get_or_create(
                 user_id=user.pk,
                 tenant_id=target_tenant_id,
@@ -6551,6 +6633,8 @@ class ScheduledReportMutations:
             return _fail("Brand not found.")
         if state == "no_email":
             return _fail("Your account has no email address to send the report to.")
+        if state == "distributor":
+            return _fail("Distributor accounts do not get the monthly report.")
 
         return MyReportSubscriptionResponse(
             success=True,
@@ -6761,7 +6845,8 @@ class ScheduledReportMutations:
             )
         except Exception:  # noqa: BLE001
             target_tenant_id = None
-        if target_tenant_id is None:
+        # Receipts name the ambassador and what they spent: Ignite staff only.
+        if target_tenant_id is None or not await service.is_admin_request(info):
             return fail("You do not have access to this brand.")
 
         try:

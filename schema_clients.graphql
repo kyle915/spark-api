@@ -6172,6 +6172,7 @@ type ExecutiveSummaryType {
   consumerReachDelta: Int
   recapCountDeltaChip: String
   consumerReachDeltaChip: String
+  note: String
 }
 
 "\n     Errors messages and codes mapped to\n    fields or non fields errors.\n    Example:\n    {\n        field_name: [\n            {\n                \"message\": \"error message\",\n                \"code\": \"error_code\"\n            }\n        ],\n        other_field: [\n            {\n                \"message\": \"error message\",\n                \"code\": \"error_code\"\n            }\n        ],\n        nonFieldErrors: [\n            {\n                \"message\": \"error message\",\n                \"code\": \"error_code\"\n            }\n        ]\n    }\n    "
@@ -16478,6 +16479,8 @@ type WeeklyClientSummary {
   sentAt: String
   sentByName: String
   sentTo: [String!]!
+  brandText: String
+  heldBack: [String!]!
 }
 
 type WeeklyClientSummaryResult {
@@ -16485,6 +16488,8 @@ type WeeklyClientSummaryResult {
   reason: String
   summary: WeeklyClientSummary
   sentCount: Int
+  brandText: String
+  heldBack: [String!]!
 }
 
 type WeeklyClientSummaryRow {

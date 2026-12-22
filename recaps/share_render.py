@@ -15,13 +15,13 @@ from django.db.models import Prefetch
 
 from recaps import models
 from recaps.heic_conversion import display_blob_name
+from recaps.shared_answers import is_left_out_label, shared_answer
 from recaps.signoff import is_signature_type_name, signature_data_url
 from recaps.pdf import (
     IMAGE_EXTENSIONS,
     _client_safe_free_name,
     build_recap_pdf,
     client_safe_ba_name,
-    is_ba_name_field,
     is_image_bytes,
     should_embed_recap_file,
 )
@@ -332,6 +332,8 @@ def recap_to_public_dict(kind: str, recap) -> dict[str, Any]:
             list(template.custom_field.all()) if template else []
         )
         for cf in template_fields:
+            if is_left_out_label(cf.name):
+                continue
             cfv = value_by_id.get(cf.id)
             raw = cfv.value if cfv else None
             type_name = getattr(
@@ -344,9 +346,6 @@ def recap_to_public_dict(kind: str, recap) -> dict[str, Any]:
             signature = (
                 signature_data_url(raw) if is_signature_type_name(type_name) else None
             )
-            display_value = raw
-            if not is_image and not signature and raw and is_ba_name_field(cf.name):
-                display_value = _client_safe_free_name(str(raw)) or None
             fields.append(
                 {
                     "section": getattr(
@@ -354,7 +353,9 @@ def recap_to_public_dict(kind: str, recap) -> dict[str, Any]:
                     )
                     or "Details",
                     "name": cf.name,
-                    "value": None if is_image or signature else display_value,
+                    "value": (
+                        None if is_image or signature else shared_answer(cf.name, raw)
+                    ),
                     "imageUrl": signature
                     or (_file_public_url(raw) if is_image and raw else None),
                 }

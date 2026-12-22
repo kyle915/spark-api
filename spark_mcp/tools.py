@@ -952,15 +952,28 @@ def list_upcoming_events(ctx: ToolContext, args: dict) -> tuple[dict, int]:
     )
 
 
-# Not exposed on the external AI connector: it lists recaps that are not
-# approved yet, and the connector returns approved recaps only. The in-app
-# brand chat (brand_chat.tools), where the signed-in brand already sees its
-# approvals, still uses it.
+# Not exposed on the external AI connector: for Ignite staff it lists recaps
+# that are not approved yet, and the connector returns approved recaps only.
+# The in-app brand chat (brand_chat.tools) uses it for a brand's own requests.
 PENDING_APPROVALS_DESCRIPTION = (
-    "What is waiting on the connected brand in Spark: event requests pending "
-    "approval and recaps awaiting approval, with totals and links (up to 50 of "
-    "each). Read only — approving or declining happens in Spark."
+    "Event requests of the connected brand that are pending approval in Spark, "
+    "with the total and links (up to 50). Recaps awaiting approval are counted "
+    "and listed for Ignite staff only. Read only — approving or declining "
+    "happens in Spark."
 )
+
+
+def _is_staff_caller(ctx: ToolContext) -> bool:
+    from django.contrib.auth import get_user_model
+
+    from pilot.permissions import is_ignite_staff_user
+
+    return is_ignite_staff_user(
+        get_user_model()
+        .objects.select_related("role")
+        .filter(pk=ctx.user_id, is_active=True)
+        .first()
+    )
 
 
 def list_pending_approvals(ctx: ToolContext, args: dict) -> tuple[dict, int]:
@@ -981,18 +994,17 @@ def list_pending_approvals(ctx: ToolContext, args: dict) -> tuple[dict, int]:
     states = _effective_states(ctx, arg_state=state_arg, arg_states=args.get("states"))
     chains = _effective_chains(ctx, arg_chain=chain_arg, arg_chains=args.get("chains"))
     dist_ids = _effective_distributor_ids(ctx)
+    staff = _is_staff_caller(ctx)
     if _is_impossible_scope(states, chains):
-        return (
-            {
-                "brand": ctx.tenant_name,
-                "note": "Read only: approve or decline these in Spark (links included).",
-                "pending_requests_total": 0,
-                "pending_requests": [],
-                "recaps_awaiting_approval_total": 0,
-                "recaps_awaiting_approval": [],
-            },
-            0,
-        )
+        nothing: dict = {
+            "brand": ctx.tenant_name,
+            "note": "Read only: approve or decline these in Spark (links included).",
+            "pending_requests_total": 0,
+            "pending_requests": [],
+        }
+        if staff:
+            nothing |= {"recaps_awaiting_approval_total": 0, "recaps_awaiting_approval": []}
+        return nothing, 0
 
     base = conf.frontend_url()
     reqs = (
@@ -1021,6 +1033,15 @@ def list_pending_approvals(ctx: ToolContext, args: dict) -> tuple[dict, int]:
         }
         for r in reqs[:MAX_PENDING_ROWS]
     ]
+
+    payload: dict = {
+        "brand": ctx.tenant_name,
+        "note": "Read only: approve or decline these in Spark (links included).",
+        "pending_requests_total": request_total,
+        "pending_requests": request_rows,
+    }
+    if not staff:
+        return payload, len(request_rows)
 
     recap_rows: list[dict] = []
     recap_total = 0
@@ -1056,39 +1077,39 @@ def list_pending_approvals(ctx: ToolContext, args: dict) -> tuple[dict, int]:
             )
     recap_rows.sort(key=lambda r: r["event_date"] or "", reverse=True)
     recap_rows = recap_rows[:MAX_PENDING_ROWS]
-    return (
-        {
-            "brand": ctx.tenant_name,
-            "note": "Read only: approve or decline these in Spark (links included).",
-            "pending_requests_total": request_total,
-            "pending_requests": request_rows,
-            "recaps_awaiting_approval_total": recap_total,
-            "recaps_awaiting_approval": recap_rows,
-        },
-        len(request_rows) + len(recap_rows),
-    )
+    payload |= {
+        "recaps_awaiting_approval_total": recap_total,
+        "recaps_awaiting_approval": recap_rows,
+    }
+    return payload, len(request_rows) + len(recap_rows)
 
 
 def get_weekly_summary(ctx: ToolContext, args: dict) -> tuple[dict, int]:
+    from recaps.client_text import usable_summaries
     from recaps.weekly_summary import PERIOD_WEEK
     from tenants.models import TenantWeeklySummary as Row
 
     week = _parse_day(args.get("week_start"), "week_start")
-    rows = Row.objects.filter(
-        tenant_id=ctx.tenant_id, period=PERIOD_WEEK, status=Row.STATUS_REVIEWED
-    )
-    if week is not None:
-        rows = rows.filter(week_start=week)
-    row = rows.order_by("-week_start").first()
-    available = [
-        d.isoformat()
-        for d in Row.objects.filter(
-            tenant_id=ctx.tenant_id, period=PERIOD_WEEK, status=Row.STATUS_REVIEWED
+    if _effective_distributor_ids(ctx):
+        # Written about the whole brand, and its sentences cannot be narrowed.
+        return (
+            {
+                "brand": ctx.tenant_name,
+                "summary": None,
+                "message": "The weekly summary covers the whole brand, so it is not "
+                "available to a distributor login.",
+                "published_weeks": [],
+            },
+            0,
         )
-        .order_by("-week_start")
-        .values_list("week_start", flat=True)[:8]
-    ]
-    if row is None:
+    published = Row.objects.filter(
+        tenant_id=ctx.tenant_id, period=PERIOD_WEEK, status=Row.STATUS_REVIEWED
+    ).order_by("-week_start")
+    shown = usable_summaries(ctx.tenant_id, published[:8], 8)
+    available = [row.week_start.isoformat() for row, _text in shown]
+    if week is not None:
+        shown = usable_summaries(ctx.tenant_id, published.filter(week_start=week), 1)
+    if not shown:
         return (
             {
                 "brand": ctx.tenant_name,
@@ -1098,13 +1119,14 @@ def get_weekly_summary(ctx: ToolContext, args: dict) -> tuple[dict, int]:
             },
             0,
         )
+    row, text = shown[0]
     return (
         {
             "brand": ctx.tenant_name,
             "week_start": row.week_start.isoformat(),
             "week_end": row.week_end.isoformat(),
             "published_at": row.reviewed_at.isoformat() if row.reviewed_at else None,
-            "summary": (row.edited_body or "").strip() or row.body,
+            "summary": text,
             "published_weeks": available,
         },
         1,
@@ -2282,11 +2304,16 @@ def get_sku_scorecard(ctx: ToolContext, args: dict) -> tuple[dict, int]:
         sc_kwargs["distributor_ids"] = dist_ids
     sc = _compute_scorecard_sync(**sc_kwargs)
     items = list(sc.items or [])
-    cached_themes = _cached_sku_themes_by_pid(
-        ctx.tenant_id,
-        [str(getattr(it, "product_id", "") or "") for it in items],
-        start=start,
-        end=end,
+    # The cached themes are read from the comments of the whole brand.
+    cached_themes = (
+        {}
+        if dist_ids
+        else _cached_sku_themes_by_pid(
+            ctx.tenant_id,
+            [str(getattr(it, "product_id", "") or "") for it in items],
+            start=start,
+            end=end,
+        )
     )
     rows = []
     for it in items:
@@ -2447,6 +2474,11 @@ def get_sample_stock_runway(ctx: ToolContext, args: dict) -> tuple[dict, int]:
     from inventory.service import compute_stock_runway
     from tenants.models import Tenant
 
+    if _effective_distributor_ids(ctx):
+        # A stock row names no distributor, so there is no part of it to show.
+        raise ToolInputError(
+            "Sample stock is restricted to full brand workspace members."
+        )
     tenant = Tenant.objects.filter(id=ctx.tenant_id).first()
     if tenant is None:
         return {"brand": ctx.tenant_name, "items": []}, 0
@@ -2650,7 +2682,9 @@ def _year_elapsed_pct(year: int, today: date) -> float:
 
 
 def get_activation_plan_pacing(ctx: ToolContext, args: dict) -> tuple[dict, int]:
-    """Active ActivationPlan progress, PlanRecapLink counts, and annual TenantGoal pacing."""
+    """Active ActivationPlan progress, PlanRecapLink counts, and annual TenantGoal
+    pacing. A plan and its targets are for the whole brand: a distributor login
+    gets its own totals only, as on the website."""
     from events.activation_plans import _outcomes_by_plan_ids, _pipeline_for_plan
     from events.models import ActivationPlan, Request
     from recaps.models import PlanRecapLink
@@ -2727,8 +2761,6 @@ def get_activation_plan_pacing(ctx: ToolContext, args: dict) -> tuple[dict, int]
             activation_plan_id=OuterRef("pk"),
             deleted_at__isnull=True,
         )
-        if dist_ids:
-            req_scope = req_scope.filter(distributor_id__in=dist_ids)
         if states:
             st_q = request_states_q(states)
             if st_q is not None:
@@ -2739,7 +2771,9 @@ def get_activation_plan_pacing(ctx: ToolContext, args: dict) -> tuple[dict, int]
                 req_scope = req_scope.filter(ch_q)
         plan_qs = plan_qs.filter(Exists(req_scope))
 
-    plans = list(plan_qs.order_by("-start_date", "-created_at")[:20])
+    plans = (
+        [] if dist_ids else list(plan_qs.order_by("-start_date", "-created_at")[:20])
+    )
     plan_ids = [p.id for p in plans]
 
     outcomes_map = (
@@ -4170,7 +4204,7 @@ def get_store_dossier_and_coverage(
     chains = _effective_chains(ctx, arg_chains=args.get("chains"))
     dist_ids = _effective_distributor_ids(ctx)
 
-    cov = compute_account_map_coverage(ctx.tenant_id)
+    cov = compute_account_map_coverage(ctx.tenant_id, dist_ids)
     roster_total = int(getattr(cov, "roster_total", 0) or 0)
     sampled = int(getattr(cov, "sampled", 0) or 0)
     repeat = int(getattr(cov, "repeat", 0) or 0)
@@ -4201,7 +4235,9 @@ def get_store_dossier_and_coverage(
         )
         if resolved_key:
             # Always staff=False so zero BA PII, staff flags, or in-review recaps leak.
-            profile = build_store_profile(ctx.tenant_id, resolved_key, staff=False)
+            profile = build_store_profile(
+                ctx.tenant_id, resolved_key, staff=False, distributor_ids=dist_ids
+            )
             if profile is not None:
                 can_view_consolidated, _acc, _msg = _can_view_consolidated_brand_data(ctx)
                 totals = profile.totals
@@ -4741,6 +4777,7 @@ def get_recommended_next_actions(ctx: ToolContext, args: dict) -> tuple[dict, in
                     include_unapproved=False,
                     states=states,
                     chains=chains,
+                    **({"distributor_ids": dist_ids} if dist_ids else {}),
                 )
                 or {}
             )

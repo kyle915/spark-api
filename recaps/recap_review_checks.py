@@ -78,8 +78,9 @@ CHECK_CODES = (
     "sales_exceed_sampled",
 )
 
-# Internal ops checks that must never leak to brand/client callers.
-STAFF_ONLY_CODES = frozenset({"clock_punches"})
+# Ops checks for Ignite staff only: how far from the store an ambassador
+# checked in or out, and their missing punches.
+STAFF_ONLY_CODES = frozenset({"gps_distance", "clock_out_distance", "clock_punches"})
 
 
 def _check(code: str, label: str, status: str, detail: str = "") -> dict:

@@ -6,8 +6,8 @@ Powers six Account Map capabilities on ``/graphql/clients``:
      ``RequestMapPoint``, never touches ``Request.coordinates``).
   2. ``accountMapPlaceIntel`` — storefront Street View availability + compass
      heading (free Metadata API), Google Places API (New) live hours / rating /
-     closed-store status, and a 2-sentence AI store brief synthesized strictly
-     from Spark's own filed recaps & store signals.
+     closed-store status, and a short store note built from approved recaps
+     only (brand users read it, so a recap in review is never counted).
   3. ``accountMapOptimizeRoute`` — multi-stop wave / market-blitz route planner
      using Google Routes API (``computeRoutes`` with ``optimizeWaypointOrder``)
      and encoded polyline decoding (with OSRM fallback when keyless).
@@ -57,7 +57,6 @@ from utils.ai_text import (
     AiUnavailable,
     _auth_headers,
     generate_json,
-    generate_summary,
 )
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import IsClientOrSparkAdmin
@@ -78,7 +77,7 @@ _REPAIR_BUDGET_SECONDS = 7.5
 # Shared Django cache (Redis when configured, LocMemCache fallback locally/tests)
 # with a 20-minute TTL so clicking back and forth across pins or toggling prospects
 # costs zero repeat API calls across workers.
-_CACHE_PREFIX = "account_map_intel:v1:"
+_CACHE_PREFIX = "account_map_intel:v2:"
 _CACHE_GEN_KEY = f"{_CACHE_PREFIX}gen"
 _CACHE_GEN_LOCAL = 0
 _CACHE_GEN_LOCK = threading.Lock()
@@ -620,144 +619,85 @@ def _today_hours_line(weekday_descriptions: list[str]) -> str:
     return str(weekday_descriptions[0]).strip()
 
 
+def _day_label(iso: str | None) -> str:
+    """``2026-12-03`` as ``Dec 3, 2026``; blank when it is not a date."""
+    try:
+        day = datetime.strptime(str(iso or "")[:10], "%Y-%m-%d")
+    except ValueError:
+        return ""
+    return f"{day:%b} {day.day}, {day.year}"
+
+
 def _build_first_party_store_brief(
-    tenant_id: int | None, store_key: str, store_name: str
-) -> str:
-    """Build a crisp 2-sentence store brief strictly from Spark's own recap &
-    store-signal records (zero Google Maps data enters OpenAI)."""
+    tenant_id: int | None, store_key: str, distributor_ids: list[int] | None = None
+) -> str | None:
+    """The store note on the Account Map card, from approved recaps only.
+
+    Brand users read this note, so it is built from the same client-safe store
+    page the rest of the card uses (:func:`recaps.store_profile.
+    build_store_profile` with ``staff=False``). The figures therefore match the
+    card, and a recap still in review never reaches a client. The result is
+    cached per store with no role in the key, which is safe only because staff
+    get the same approved-only note; a distributor's note covers its own visits
+    and has its own key. Plain wording, no model call.
+
+    None means it could not be read, so the blank is not kept. A store with no
+    name, or typed as an ambassador's name, gets no note."""
     if not store_key or store_key.startswith("list:"):
         return "Roster account with no filed demos yet — prime candidate for an introductory sampling visit."
+    if tenant_id is None:
+        return ""
 
-    from events.account_stores import build_store_index
-    from recaps.models import CustomRecap, Recap
-    from recaps.store_signals import list_account_map_store_signals
+    from recaps.client_text import person_check
+    from recaps.store_profile import build_store_profile
 
     try:
-        idx = build_store_index(tenant_id)
-        event_ids = sorted(idx.visits.get(store_key) or ())
-    except Exception:  # noqa: BLE001
-        event_ids = []
-
-    signals_here = []
-    if tenant_id is not None:
-        try:
-            for sig in list_account_map_store_signals(
-                tenant_id=tenant_id, lookback_days=90, limit=60
-            ):
-                sig_store_key = (
-                    sig.get("store_key", "")
-                    if isinstance(sig, dict)
-                    else getattr(sig, "store_key", "")
-                )
-                if sig_store_key == store_key:
-                    signals_here.append(sig)
-        except Exception:  # noqa: BLE001
-            signals_here = []
-
-    if not event_ids and not signals_here:
-        return "No filed visits yet — schedule a first activation to baseline shopper velocity and buyer appetite."
-
-    total_units = 0
-    total_engagements = 0
-    notes_snippets: list[str] = []
-    latest_date = ""
-
-    if event_ids:
-        for r in Recap.objects.filter(event_id__in=event_ids, archived_at__isnull=True).select_related("event")[:10]:
-            units = (
-                int(r.products_sold or 0)
-                + int(getattr(r, "total_cans_sold", 0) or 0)
-                + int(getattr(r, "total_packs_sold", 0) or 0)
-            )
-            total_units += units
-            total_engagements += int(r.total_engagements or 0)
-            if r.event and r.event.date:
-                d_str = r.event.date.strftime("%b %d, %Y")
-                if not latest_date or r.event.date.isoformat() > latest_date:
-                    latest_date = d_str
-            txt = " ".join(str(getattr(r, "comments", "") or getattr(r, "notes", "") or "").split())
-            if txt:
-                notes_snippets.append(txt[:160])
-
-        for cr in CustomRecap.objects.filter(event_id__in=event_ids, archived_at__isnull=True).select_related("event")[:10]:
-            units = (
-                int(getattr(cr, "products_sold", 0) or 0)
-                + int(getattr(cr, "total_cans_sold", 0) or 0)
-                + int(getattr(cr, "total_packs_sold", 0) or 0)
-            )
-            total_units += units
-            total_engagements += int(cr.total_engagements or 0)
-            if cr.event and cr.event.date:
-                d_str = cr.event.date.strftime("%b %d, %Y")
-                if not latest_date:
-                    latest_date = d_str
-
-    sig_bits: list[str] = []
-    for sig in signals_here[:3]:
-        def _sig_get(field: str, _sig=sig) -> str:
-            return str(
-                (_sig.get(field, "") if isinstance(_sig, dict) else getattr(_sig, field, ""))
-                or ""
-            )
-
-        stockout_risk = _sig_get("stockout_risk")
-        reorder_opportunity = _sig_get("reorder_opportunity")
-        competitor_promo = _sig_get("competitor_promo")
-        if stockout_risk:
-            sig_bits.append(f"OOS risk: {stockout_risk}")
-        if reorder_opportunity:
-            sig_bits.append(f"Reorder lead: {reorder_opportunity}")
-        if competitor_promo:
-            sig_bits.append(f"Competitor promo: {competitor_promo}")
-
-    visit_n = len(event_ids)
-    avg_units = round(total_units / visit_n, 1) if visit_n > 0 and total_units > 0 else 0
-    avg_eng = round(total_engagements / visit_n) if visit_n > 0 and total_engagements > 0 else 0
-
-    fallback_parts = []
-    if visit_n > 0:
-        stat = f"{visit_n} filed {'visit' if visit_n == 1 else 'visits'}"
-        if avg_units > 0:
-            stat += f" averaging {avg_units:g} units sold"
-        if avg_eng > 0:
-            stat += f" and {avg_eng} shopper engagements"
-        if latest_date:
-            stat += f" (last demo {latest_date})"
-        fallback_parts.append(stat + ".")
-    if sig_bits:
-        fallback_parts.append(sig_bits[0] + ".")
-    elif visit_n >= 2 and avg_units >= 15:
-        fallback_parts.append("Strong repeat velocity — keep on regular rotation.")
-    elif visit_n == 1:
-        fallback_parts.append("Book a second visit to convert initial trial into repeat velocity.")
-    deterministic = " ".join(fallback_parts).strip()
-
-    if not notes_snippets and not sig_bits:
-        return deterministic
-
-    facts = (
-        f"Store: {store_name}\n"
-        f"Filed visits: {visit_n}\n"
-        f"Avg units sold per visit: {avg_units}\n"
-        f"Avg shopper engagements per visit: {avg_eng}\n"
-        f"Latest demo: {latest_date or 'unknown'}\n"
-        f"Field signals: {'; '.join(sig_bits) or 'none'}\n"
-        f"Recap notes: {' | '.join(notes_snippets[:3]) or 'none'}"
-    )
-    try:
-        summary = generate_summary(
-            system=(
-                "Write a crisp, factual 2-sentence field marketing store brief for a brand manager "
-                "using ONLY the provided Spark recap facts. Sentence 1: velocity/visit performance. "
-                "Sentence 2: actionable takeaway (OOS/reorder/rebook timing). Max 38 words, plain text, no bullets."
-            ),
-            user=facts,
-            max_tokens=160,
-            small=True,
+        profile = build_store_profile(
+            tenant_id,
+            store_key,
+            staff=False,
+            distributor_ids=distributor_ids,
+            note_only=True,
         )
-        return summary.strip() or deterministic
+        if profile is None or not profile.name or person_check(tenant_id)(profile.name):
+            return ""
     except Exception:  # noqa: BLE001
-        return deterministic
+        logger.exception("account map store note failed tenant=%s", tenant_id)
+        return None
+
+    totals = profile.totals
+    if not totals.approved_recaps:
+        return (
+            "No approved results from this store yet."
+            if totals.visits
+            else "No demos at this store yet."
+        )
+
+    count = totals.approved_recaps
+    line = f"{count} approved {'recap' if count == 1 else 'recaps'}"
+    averages = []
+    if totals.average_consumers:
+        averages.append(f"{totals.average_consumers:g} people sampled")
+    if totals.average_units_sold:
+        averages.append(f"{totals.average_units_sold:g} units sold")
+    if averages:
+        line += f", averaging {' and '.join(averages)}"
+    last_demo = _day_label(totals.last_visit)
+    if last_demo:
+        line += f". Last demo {last_demo}"
+    parts = [f"{line}."]
+
+    signals = profile.field_signals
+    if signals is not None:
+        for day, text in (
+            (signals.stockout_date, "Out of stock was reported"),
+            (signals.reorder_date, "The store asked about ordering more"),
+        ):
+            label = _day_label(day)
+            if label:
+                parts.append(f"{text} on {label}.")
+                break
+    return " ".join(parts)
 
 
 def fetch_account_map_place_intel_sync(
@@ -767,8 +707,10 @@ def fetch_account_map_place_intel_sync(
     address: str,
     lat: float,
     lng: float,
+    distributor_ids: list[int] | None = None,
 ) -> AccountMapPlaceIntelType:
-    cache_key = f"intel|{tenant_id}|{store_key}|{normalise_address(name)}|{normalise_address(address)}|{lat:.4f}|{lng:.4f}"
+    scope = ",".join(map(str, distributor_ids or []))
+    cache_key = f"intel|{tenant_id}|d:{scope}|{store_key}|{normalise_address(name)}|{normalise_address(address)}|{lat:.4f}|{lng:.4f}"
     cached = _cache_get(cache_key)
     if isinstance(cached, AccountMapPlaceIntelType):
         return cached
@@ -776,7 +718,7 @@ def fetch_account_map_place_intel_sync(
     maps_key = _google_maps_api_key()
     place = _fetch_google_place_details(name, address, lat, lng, maps_key)
     has_sv, pano_id, heading = _fetch_street_view_meta(lat, lng, maps_key)
-    ai_brief = _build_first_party_store_brief(tenant_id, store_key, name)
+    note = _build_first_party_store_brief(tenant_id, store_key, distributor_ids)
 
     reg_hours = (place.get("regularOpeningHours") or {}).get("weekdayDescriptions") or []
     weekday_hours = [str(h) for h in reg_hours if h]
@@ -798,9 +740,10 @@ def fetch_account_map_place_intel_sync(
         has_street_view=has_sv,
         street_view_pano_id=pano_id,
         street_view_heading=heading,
-        ai_brief=ai_brief,
+        ai_brief=note or "",
     )
-    _cache_set(cache_key, result)
+    if note is not None:
+        _cache_set(cache_key, result)
     return result
 
 
@@ -1710,9 +1653,14 @@ class AccountMapIntelQueries:
         lng: float,
         tenant_id: strawberry.ID | None = None,
     ) -> AccountMapPlaceIntelType:
+        from events.distributor_scope import user_distributor_ids
+
         resolved = await _resolve_optional_tenant(info, tenant_id)
+        distributor_ids = await sync_to_async(user_distributor_ids)(
+            info.context.request.user, resolved
+        )
         return await sync_to_async(fetch_account_map_place_intel_sync)(
-            resolved, store_key, name, address, lat, lng
+            resolved, store_key, name, address, lat, lng, distributor_ids
         )
 
     @strawberry.field(permission_classes=[IsClientOrSparkAdmin])

@@ -754,15 +754,12 @@ def test_mcp_activation_plan_pacing_wave14_forecasts_and_distributor_agency_secu
         42, 2026, states=None, chains=None, distributor_ids=None
     )
 
-    # 2) Distributor-scoped caller: consolidated brand spend omitted + scoped goals.
+    # 2) Distributor-scoped caller: no brand plans or spend + scoped goals.
     dist_payload, _, dist_goals_mock, dist_board_mock = _run_with_ctx(
         _ctx(states=["TX"], chains=["H-E-B"], distributor_ids=[7])
     )
     assert dist_payload["consolidated_spend_hidden"] is True
-    d_plan = dist_payload["plans"][0]
-    assert "budget_dollars" not in d_plan["targets"]
-    assert "actual_spend_usd" not in d_plan["actuals"]
-    assert "budget_utilization_pct" not in d_plan["completion_pct"]
+    assert dist_payload["plans"] == [] and dist_payload["plan_count"] == 0
     dist_goals_mock.assert_called_once_with(
         42, 2026, states=["TX"], chains=["H-E-B"], distributor_ids=[7]
     )

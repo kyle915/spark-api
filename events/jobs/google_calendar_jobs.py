@@ -1,6 +1,7 @@
 import logging
 
 from ambassadors.models import AmbassadorEvent
+from events.distributor_scope import hears_about_brand
 from events.models import Event, NotificationGroupUser
 from tenants.models import Tenant, User, TenantedUser, Role
 from utils.queues import Queues
@@ -95,6 +96,7 @@ class EventGoogleCalendarJob:
 
     def get_tenanted_users(self, role: Role):
         return TenantedUser.objects.filter(
+            hears_about_brand(self.event),
             tenant_id=self.tenant.id,
             is_active=True,
             user__role_id=role.id

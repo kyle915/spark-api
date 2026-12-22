@@ -28,6 +28,7 @@ from jobs.envelopes import (
 )
 from jobs.notification_rules import should_send_ambassador_event_email
 from ambassadors.models import AmbassadorEvent
+from events.distributor_scope import hears_about_brand
 from tenants.models import Role, TenantedUser
 from utils.deep_links import with_tenant
 from utils.onesignal import OneSignalError, one_signal_client
@@ -114,6 +115,7 @@ async def _notify_approval_to_rmm_or_clients(
     else:
         rows = await sync_to_async(list)(
             TenantedUser.objects.filter(
+                hears_about_brand(event),
                 tenant_id=ambassador_job.tenant_id,
                 is_active=True,
                 user__role__slug=Role.CLIENT_SLUG,
@@ -197,6 +199,12 @@ def _ensure_approved_booking(
         booking.save(
             update_fields=["is_approved", "updated_by", "updated_at"]
         )
+        # Applying on their own did not put this BA on the brand's roster
+        # (jobs.signals); being approved does.
+        member = {"user": booking.ambassador.user, "tenant": booking.tenant}
+        # Some people have the same membership twice, so no get_or_create.
+        if not TenantedUser.objects.filter(**member).exists():
+            TenantedUser.objects.create(**member)
         return "approved"
     return "already-approved"
 
@@ -1652,7 +1660,7 @@ class ManageAmbassadorJobMutationService(SparkGraphQLMixin):
         info: strawberry.Info,
     ) -> types.DeleteAmbassadorJobResponse:
         service = cls()
-        await service.get_user(info)
+        user = await service.get_user(info)
 
         try:
             ambassador_job_id = resolve_id_to_int(input.ambassador_job_id)
@@ -1664,10 +1672,16 @@ class ManageAmbassadorJobMutationService(SparkGraphQLMixin):
                 input_obj=input,
             )
 
-        try:
-            ambassador_job = await sync_to_async(models.AmbassadorJob.objects.get)(
-                id=ambassador_job_id,
+        # Ignite staff any brand's assignment; a brand user only their own.
+        rows = models.AmbassadorJob.objects.all()
+        if not await service.is_admin_request(info, user=user):
+            rows = rows.filter(
+                tenant_id__in=TenantedUser.objects.filter(
+                    user=user, is_active=True
+                ).values("tenant_id")
             )
+        try:
+            ambassador_job = await sync_to_async(rows.get)(id=ambassador_job_id)
         except models.AmbassadorJob.DoesNotExist:
             return build_mutation_response(
                 types.DeleteAmbassadorJobResponse,
@@ -1955,9 +1969,12 @@ class ApproveAmbassadorJobMutationService(SparkGraphQLMixin):
             tenant_id=input.tenant_id,
             user=user,
         )
+        is_admin = await service.is_admin_request(info, user=user)
 
         @sync_to_async
         def invite_ambassadors_to_job():
+            from events.queries import brand_ambassadors
+
             try:
                 job_id = resolve_id_to_int(input.job_id)
             except (TypeError, ValueError, GraphQLError) as exc:
@@ -1980,10 +1997,12 @@ class ApproveAmbassadorJobMutationService(SparkGraphQLMixin):
                 except (TypeError, ValueError, GraphQLError) as exc:
                     raise GraphQLError("One of the selected ambassadors is not valid.") from exc
 
-            # Filter ambassadors by tenant via TenantedUser relationship
-            ambassadors = models.Ambassador.objects.filter(
-                id__in=resolved_ids
-            ).distinct()
+            # A brand invites the ambassadors it deals with; staff anyone.
+            people = (
+                models.Ambassador.objects if is_admin
+                else brand_ambassadors([tenant.id])
+            )
+            ambassadors = people.filter(id__in=resolved_ids).distinct()
             if not ambassadors:
                 return []
 
@@ -2693,12 +2712,18 @@ class JobLifecycleMutations:
             )
 
         def _assign():
+            from events.queries import brand_ambassadors
+            from recaps.pdf import _client_safe_user_name
+
             try:
                 job = models.Job.objects.get(pk=job_pk)
                 amb = _Ambassador.objects.get(pk=ba_pk)
             except (models.Job.DoesNotExist, _Ambassador.DoesNotExist):
                 return None, "Job or ambassador not found.", []
-            if allowed is not None and job.tenant_id not in allowed:
+            if allowed is not None and (
+                job.tenant_id not in allowed
+                or not brand_ambassadors([job.tenant_id]).filter(pk=amb.pk).exists()
+            ):
                 return None, "Job or ambassador not found.", []
             if job.lifecycle_status not in (
                 models.Job.STATUS_PENDING, models.Job.STATUS_POSTED
@@ -2796,9 +2821,14 @@ class JobLifecycleMutations:
                         job.id, amb.id, event.id,
                     )
 
+                # Ignite staff read the full name, a brand the short one.
+                if allowed is None:
+                    ba_name = amb.user.get_full_name() if amb.user else ""
+                else:
+                    ba_name = _client_safe_user_name(amb.user)
                 return (
                     job,
-                    f"{amb.user.get_full_name() if amb.user else 'BA'} assigned to the job.",
+                    f"{ba_name or 'BA'} assigned to the job.",
                     declined_user_ids,
                 )
 
@@ -3135,10 +3165,14 @@ class FavoriteAmbassadorMutations:
             tenant_id = await _FavoriteAmbassadorScope().resolve_target_tenant_id(
                 info, input.tenant_id
             )
+            is_admin = await JobScope().accessible_tenant_ids(info) is None
         except Exception:
             tenant_id = None
+            is_admin = False
 
         def _add():
+            from events.queries import brand_ambassadors
+
             if not tenant_id:
                 return False, "No tenant in scope."
             try:
@@ -3146,8 +3180,11 @@ class FavoriteAmbassadorMutations:
             except (TypeError, ValueError, GraphQLError):
                 return False, "Invalid ambassador id."
 
+            people = (
+                _Ambassador.objects if is_admin else brand_ambassadors([tenant_id])
+            )
             try:
-                amb = _Ambassador.objects.get(pk=ba_pk)
+                amb = people.get(pk=ba_pk)
             except _Ambassador.DoesNotExist:
                 return False, "Ambassador not found."
 

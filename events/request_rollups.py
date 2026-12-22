@@ -15,6 +15,7 @@ from asgiref.sync import sync_to_async
 from django.db.models import Count, Value
 from django.db.models.functions import Coalesce, NullIf, Trim, TruncDate
 
+from events.distributor_scope import caller_distributor_ids
 from events.models import Request
 from events.queries import RequestQueriesService
 from tenants.models import Tenant
@@ -81,6 +82,7 @@ def _compute_tenant_requests_rollup_uncached(
     col: str = DATE_FIELD_SCHEDULED,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> TenantRequestsRollup:
     qs = Request.objects.filter(
         tenant_id=tenant_id,
@@ -97,6 +99,8 @@ def _compute_tenant_requests_rollup_uncached(
     ch_q = request_chains_q(chains)
     if ch_q is not None:
         qs = qs.filter(ch_q)
+    if distributor_ids:
+        qs = qs.filter(distributor_id__in=distributor_ids)
 
     day_rows = list(
         qs.annotate(_day=TruncDate(col, tzinfo=dt_timezone.utc))
@@ -168,6 +172,7 @@ def compute_tenant_requests_rollup(
     date_field: str = DATE_FIELD_SCHEDULED,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> TenantRequestsRollup:
     """Aggregate live requests for one tenant in SQL without hydrating rows."""
     use_created = (date_field or "").strip().lower() in {
@@ -189,6 +194,7 @@ def compute_tenant_requests_rollup(
             "df": col,
             "st": norm_states,
             "ch": norm_chains,
+            "distributors": distributor_ids or [],
         },
         lambda: _compute_tenant_requests_rollup_uncached(
             tenant_id=int(tenant_id),
@@ -197,6 +203,7 @@ def compute_tenant_requests_rollup(
             col=col,
             states=states,
             chains=chains,
+            distributor_ids=distributor_ids,
         ),
         deepcopy_result=False,
         domain="events_requests",
@@ -229,6 +236,7 @@ class RequestRollupQueries:
             resolved_tenant_id = await sync_to_async(_resolve_header_tenant_id)(info)
         if resolved_tenant_id is None:
             return _empty_rollup()
+        distributor_ids = await caller_distributor_ids(info, resolved_tenant_id)
 
         return await sync_to_async(
             lambda: compute_tenant_requests_rollup(
@@ -238,6 +246,7 @@ class RequestRollupQueries:
                 date_field=date_field,
                 states=states,
                 chains=chains,
+                distributor_ids=distributor_ids,
             ),
             thread_sensitive=True,
         )()

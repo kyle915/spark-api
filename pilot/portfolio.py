@@ -20,7 +20,7 @@ from django.utils import timezone
 
 from brand_insights.models import DemoBudgetTarget
 from events.cancelled import active_event_q
-from events.models import Event
+from events.models import Event, UserDistributor
 from pilot.models import (
     BrandCostLine,
     CanonicalVisit,
@@ -150,6 +150,14 @@ def accessible_portfolio_tenants(
         ).values_list("id", flat=True):
             if tid and int(tid) not in excluded_ids:
                 allowed_ids.add(int(tid))
+
+    # The rollup is of whole brands: spend, budget and every event. A brand
+    # where this login stands for a distributor is not one of them.
+    allowed_ids -= set(
+        UserDistributor.objects.filter(user=user).values_list(
+            "distributor__tenant_id", flat=True
+        )
+    )
 
     if requested_tenant_ids:
         allowed_ids &= set(int(x) for x in requested_tenant_ids)

@@ -51,6 +51,7 @@ from academy.readiness import (
     send_training_nudge,
 )
 from academy.training_views import embed_url
+from events.distributor_scope import caller_distributor_ids, recap_distributor_q
 from tenants.brand_kit import (
     _authorize_tenant_member_or_admin,
     _sync_brand_kit_knowledge,
@@ -64,6 +65,7 @@ from tenants.models import (
     Tenant,
     normalize_shopper_faqs,
 )
+from utils.graphql.ba_privacy import short_ba_user_name
 from utils.graphql.inputs import SparkGraphQLInput
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import (
@@ -286,7 +288,9 @@ class NudgeUncertifiedBaInput(SparkGraphQLInput):
     channel: str = "auto"
 
 
-def _build_studio_sync(tenant: Tenant, *, is_admin: bool) -> BrandTrainingStudioDto:
+def _build_studio_sync(
+    tenant: Tenant, *, is_admin: bool, with_questions: bool = True
+) -> BrandTrainingStudioDto:
     hub = (
         TrainingHub.objects.filter(tenant_id=tenant.id)
         .order_by("-is_active", "id")
@@ -300,6 +304,7 @@ def _build_studio_sync(tenant: Tenant, *, is_admin: bool) -> BrandTrainingStudio
         BaProductQuestion.objects.filter(tenant_id=tenant.id)
         .order_by("-created_at", "-id")[:35]
     )
+    # A question names no distributor, so a distributor login gets none of them.
     recent_questions = [
         RecentBrandQuestionDto(
             question=r.question or "",
@@ -308,7 +313,7 @@ def _build_studio_sync(tenant: Tenant, *, is_admin: bool) -> BrandTrainingStudio
             asked_at=r.created_at.isoformat() if r.created_at else "",
             source=r.source or "",
         )
-        for r in recent_qs
+        for r in (recent_qs if with_questions else ())
     ]
 
     if hub is None:
@@ -389,7 +394,11 @@ def _build_studio_sync(tenant: Tenant, *, is_admin: bool) -> BrandTrainingStudio
 
 
 def _build_readiness_roster_sync(
-    tenant: Tenant, *, days_ahead: int, include_contact: bool
+    tenant: Tenant,
+    *,
+    days_ahead: int,
+    include_contact: bool,
+    distributor_ids: list[int] | None = None,
 ) -> BrandReadinessRosterDto:
     from ambassadors.models import AmbassadorEvent
     from ambassadors.shift_sms import normalize_us_phone, sms_configured
@@ -414,17 +423,17 @@ def _build_readiness_roster_sync(
         getattr(hub, "required_credentials", []) if hub is not None else []
     )
 
-    assignments = (
-        AmbassadorEvent.objects.filter(
-            event__tenant_id=tenant.id,
-            is_approved=True,
-            event__date__date__gte=start_day,
-            event__date__date__lte=end_day,
-        )
-        .filter(live_event_q(prefix="event__"))
-        .select_related("ambassador", "ambassador__user", "event")
-        .order_by("event__date", "event__start_time", "id")[:400]
-    )
+    booked = AmbassadorEvent.objects.filter(
+        event__tenant_id=tenant.id,
+        is_approved=True,
+        event__date__date__gte=start_day,
+        event__date__date__lte=end_day,
+    ).filter(live_event_q(prefix="event__"))
+    if distributor_ids:
+        booked = booked.filter(recap_distributor_q(distributor_ids))
+    assignments = booked.select_related(
+        "ambassador", "ambassador__user", "event"
+    ).order_by("event__date", "event__start_time", "id")[:400]
 
     by_amb: dict[int, dict] = {}
     for ae in assignments:
@@ -454,9 +463,12 @@ def _build_readiness_roster_sync(
     for amb_id, info in by_amb.items():
         amb = info["amb"]
         user = getattr(amb, "user", None)
-        full_name = (
-            f"{getattr(user, 'first_name', '') or ''} {getattr(user, 'last_name', '') or ''}"
-        ).strip() or (getattr(user, "email", "") or f"BA #{amb_id}")
+        if include_contact:
+            full_name = (
+                f"{getattr(user, 'first_name', '') or ''} {getattr(user, 'last_name', '') or ''}"
+            ).strip() or (getattr(user, "email", "") or f"BA #{amb_id}")
+        else:
+            full_name = short_ba_user_name(user) or f"BA #{amb_id}"
         email = (getattr(user, "email", "") or "").strip()
         phone = (getattr(amb, "phone", "") or "").strip()
 
@@ -541,12 +553,15 @@ class BrandTrainingStudioQueries:
     async def brand_training_studio(
         self, info: strawberry.Info, tenant_id: strawberry.ID
     ) -> BrandTrainingStudioDto:
-        """Read the brand's Training Hub, resources, quiz questions, and recent BA Q&A."""
+        """Read the brand's Training Hub, resources, quiz questions, and recent
+        BA Q&A. The Q&A is for the whole brand: empty for a distributor login."""
         _user, tenant, is_admin = await _authorize_tenant_member_or_admin(
             info, tenant_id
         )
         return await sync_to_async(_build_studio_sync, thread_sensitive=True)(
-            tenant, is_admin=is_admin
+            tenant,
+            is_admin=is_admin,
+            with_questions=not await caller_distributor_ids(info, tenant.id),
         )
 
     @strawberry.field(permission_classes=[IsClientOrSparkAdmin])
@@ -556,12 +571,16 @@ class BrandTrainingStudioQueries:
         tenant_id: strawberry.ID,
         days_ahead: int = 30,
     ) -> BrandReadinessRosterDto:
-        """Upcoming booked BAs on this brand with certification + credential readiness."""
+        """Upcoming booked BAs on this brand with certification + credential
+        readiness. A distributor login gets the ones booked on its events."""
         _user, tenant, is_admin = await _authorize_tenant_member_or_admin(
             info, tenant_id
         )
         return await sync_to_async(_build_readiness_roster_sync, thread_sensitive=True)(
-            tenant, days_ahead=days_ahead, include_contact=is_admin
+            tenant,
+            days_ahead=days_ahead,
+            include_contact=is_admin,
+            distributor_ids=await caller_distributor_ids(info, tenant.id),
         )
 
 

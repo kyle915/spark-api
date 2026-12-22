@@ -149,7 +149,10 @@ class TestGigTemplatesGraphQL(JobsGraphQLTestCase):
         tpl = payload["gigTemplate"]
         # Pinned to the caller's own tenant, NOT the supplied (other) one.
         assert tpl["tenantId"] == str(self.tenant.id)
-        assert tpl["hourlyRate"] == 25.5
+        # Pay is stored but not read back to a brand.
+        assert tpl["hourlyRate"] is None
+        stored = await sync_to_async(models.GigTemplate.objects.get)(uuid=tpl["uuid"])
+        assert float(stored.hourly_rate) == 25.5
         assert tpl["uniformNotes"] == "Black tee"
         assert tpl["defaultOpenToAll"] is True
         # total_hours left blank -> null.

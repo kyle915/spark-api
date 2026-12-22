@@ -602,8 +602,14 @@ def build_store_identity_index(tenant_id: int | None = None) -> StoreIndex:
     return cached.clone_identity()
 
 
-def _compute_store_index(tenant_id: int | None = None, *, now=None) -> StoreIndex:
+def _compute_store_index(
+    tenant_id: int | None = None,
+    *,
+    now=None,
+    distributor_ids: list[int] | None = None,
+) -> StoreIndex:
     from events.admin_payloads import _status_q
+    from events.distributor_scope import event_distributor_q, recap_distributor_q
     from events.models import Event, Request
     from recaps.filed import custom_filed_q, legacy_filed_q
     from recaps.models import CustomRecap, Recap
@@ -613,6 +619,8 @@ def _compute_store_index(tenant_id: int | None = None, *, now=None) -> StoreInde
     requests = Request.objects.filter(deleted_at__isnull=True)
     if tenant_id is not None:
         requests = requests.filter(tenant_id=tenant_id)
+    if distributor_ids:
+        requests = requests.filter(distributor_id__in=distributor_ids)
 
     event_fields = (
         "event_id",
@@ -634,6 +642,8 @@ def _compute_store_index(tenant_id: int | None = None, *, now=None) -> StoreInde
         )
         if tenant_id is not None:
             qs = qs.filter(event__tenant_id=tenant_id)
+        if distributor_ids:
+            qs = qs.filter(recap_distributor_q(distributor_ids))
         for (
             event_id,
             ev_tenant,
@@ -668,6 +678,8 @@ def _compute_store_index(tenant_id: int | None = None, *, now=None) -> StoreInde
     )
     if tenant_id is not None:
         future_events = future_events.filter(tenant_id=tenant_id)
+    if distributor_ids:
+        future_events = future_events.filter(event_distributor_q(distributor_ids))
     for ev_id, ev_tenant, request_id, event_retailer, request_retailer, address, coordinates in (
         future_events.values_list(
             "pk",
@@ -698,11 +710,17 @@ def _compute_store_index(tenant_id: int | None = None, *, now=None) -> StoreInde
     return index
 
 
-def build_store_index(tenant_id: int | None = None, *, now=None) -> StoreIndex:
+def build_store_index(
+    tenant_id: int | None = None,
+    *,
+    now=None,
+    distributor_ids: list[int] | None = None,
+) -> StoreIndex:
     """Store identity and per-store tallies for one tenant (all when None).
 
     Soft-deleted requests are not stores, and neither their filed recaps nor
-    their future events count towards any store.
+    their future events count towards any store. With ``distributor_ids`` the
+    tallies count only those distributors' events; a store keeps its key.
     """
     if tenant_id is None:
         return _compute_store_index(None, now=now)
@@ -717,8 +735,10 @@ def build_store_index(tenant_id: int | None = None, *, now=None) -> StoreIndex:
     return cached_tenant_report(
         "buildStoreIndex",
         int(tenant_id),
-        {"now": now_key},
-        lambda: _compute_store_index(int(tenant_id), now=eff_now),
+        {"now": now_key, "distributors": distributor_ids or []},
+        lambda: _compute_store_index(
+            int(tenant_id), now=eff_now, distributor_ids=distributor_ids
+        ),
         deepcopy_result=False,
         domain="core_recaps",
     )

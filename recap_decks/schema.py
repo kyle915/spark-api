@@ -76,8 +76,9 @@ class ClientRecapDeckPayloadResult:
 
 
 async def _brand_tenant_id(info: strawberry.Info, requested) -> int | None:
-    """The brand a non-staff user may read, or None. Ambassadors get
-    nothing."""
+    """The brand a non-staff user may read, or None. Ambassadors and
+    distributor logins get nothing."""
+    from events.distributor_scope import is_distributor_scoped_user
     from recaps.report_types import _CampaignReportService
     from utils.graphql.permissions import resolve_request_user_access
 
@@ -87,7 +88,11 @@ async def _brand_tenant_id(info: strawberry.Info, requested) -> int | None:
         role_slug, _is_staff, _is_super, _email = await resolve_request_user_access(user)
         if (role_slug or "").lower() == "ambassador":
             return None
-        return await service.resolve_target_tenant_id(info, requested)
+        target = await service.resolve_target_tenant_id(info, requested)
+        # A deck covers the whole brand, not one distributor's stores.
+        if target is not None and await sync_to_async(is_distributor_scoped_user)(user, target):
+            return None
+        return target
     except Exception:  # noqa: BLE001
         return None
 
@@ -114,23 +119,25 @@ class ClientRecapDeckQueries:
         if target is None:
             return []
 
-        def _build():
+        def _build(brand_id: int):
             from recap_decks.builder import ready_decks
-            from recaps.client_recap_draft import period_label
+            from recaps.client_recap_draft import client_deck_title, period_label
+            from recaps.client_text import person_check
 
+            check = person_check(brand_id)
             return [
                 ClientRecapDeckSummary(
                     uuid=str(deck.draft.uuid),
                     tenant_name=deck.draft.tenant.name or "",
-                    title=deck.draft.title,
+                    title=client_deck_title(deck.draft, check),
                     period=period_label(deck.draft.start_date, deck.draft.end_date),
                     ready_at=deck.ready_at.isoformat() if deck.ready_at else "",
                 )
-                for deck in ready_decks(target, first)
+                for deck in ready_decks(brand_id, first)
             ]
 
         try:
-            return await sync_to_async(_build, thread_sensitive=True)()
+            return await sync_to_async(_build, thread_sensitive=True)(target)
         except Exception as exc:  # noqa: BLE001
             logger.exception("clientRecapDecks failed: %s", exc)
             return []
@@ -218,7 +225,11 @@ class ClientRecapDeckQueries:
                 return denied
 
         def _serialize() -> ClientRecapDeckPayloadResult:
+            from recap_decks.builder import deck_for
+            from recaps.client_recap_draft import client_deck_words
+
             full = _draft_type(draft)
+            words = client_deck_words(draft, deck_for(draft))
             return ClientRecapDeckPayloadResult(
                 ok=True,
                 reason="",
@@ -226,9 +237,9 @@ class ClientRecapDeckQueries:
                     uuid=full.uuid,
                     tenant_name=full.tenant_name,
                     period=full.period,
-                    title=full.title,
-                    summary=full.summary,
-                    takeaways=full.takeaways,
+                    title=words["title"],
+                    summary=words["summary"],
+                    takeaways=words["takeaways"],
                     deck_numbers=full.deck_numbers,
                     no_product_note=full.no_product_note,
                     weeks=full.weeks,
@@ -236,7 +247,7 @@ class ClientRecapDeckQueries:
                     states=full.states,
                     quotes=full.quotes,
                     photos=full.photos,
-                    next_steps=full.next_steps,
+                    next_steps=words["next_steps"],
                 ),
             )
 
@@ -255,9 +266,10 @@ _SYNTHETIC_SYSTEM_EMAILS = frozenset({"system@spark.local", "admin@spark.local"}
 def _notify_brand_recap_deck_ready(draft) -> dict[str, int]:
     """Fail-open PushNotification + email to brand client users when a recap deck is marked ready."""
     from ambassadors.models import PushNotification
+    from events.distributor_scope import hears_about_brand
     from events.event_confirmations import public_page_base
     from pilot.models import WorkspaceMembership
-    from recaps.client_recap_draft import period_label
+    from recaps.client_recap_draft import client_deck_title, period_label
     from tenants.models import TenantedUser, parse_recipient_emails
     from utils.mailer import Envelope, Mailer, valid_recipient_emails
 
@@ -267,7 +279,11 @@ def _notify_brand_recap_deck_ready(draft) -> dict[str, int]:
         return {"push_count": 0, "email_count": 0}
 
     brand_name = (getattr(tenant, "name", None) or "your brand").strip()
-    deck_title = (getattr(draft, "title", None) or f"{brand_name} recap").strip()
+    try:
+        deck_title = client_deck_title(draft)
+    except Exception:  # noqa: BLE001 - an unchecked title is not sent
+        logger.warning("recap deck title check failed draft=%s", draft.uuid, exc_info=True)
+        deck_title = f"{brand_name} recap"
     period = period_label(draft.start_date, draft.end_date)
     reports_url = f"{public_page_base().rstrip('/')}/reports"
 
@@ -277,6 +293,7 @@ def _notify_brand_recap_deck_ready(draft) -> dict[str, int]:
     try:
         tu_rows = (
             TenantedUser.objects.filter(
+                hears_about_brand(),
                 tenant_id=tenant_id,
                 is_active=True,
                 user__is_active=True,
@@ -295,6 +312,7 @@ def _notify_brand_recap_deck_ready(draft) -> dict[str, int]:
 
         ws_rows = (
             WorkspaceMembership.objects.filter(
+                hears_about_brand(),
                 tenant_id=tenant_id,
                 status=WorkspaceMembership.STATUS_ACTIVE,
                 provider__isnull=True,

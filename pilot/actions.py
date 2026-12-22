@@ -910,7 +910,7 @@ def verify_restock_action(
     if verification_method == StoreRecommendationAction.VERIFY_PHOTO:
         if recap_file_id is not None:
             photo_file = CustomRecapFile.objects.filter(
-                id=recap_file_id, custom_recap__tenant=access.tenant
+                id=recap_file_id, **access.recap_filter("custom_recap__")
             ).first()
         if photo_file is None and not clean_note:
             raise ValueError(

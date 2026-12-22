@@ -40,6 +40,10 @@ def normalize_email(email) -> str:
     return email
 
 
+# The same test as ``is_ignite_domain_email``, for a database filter.
+IGNITE_EMAIL_REGEX = r"@([a-z0-9-]+\.)*igniteproductions\.co\.?$"
+
+
 def is_ignite_domain_email(email) -> bool:
     """True for any address on Ignite's domain or a subdomain of it, however
     it is cased, padded or dotted (``Eve@IgniteProductions.CO.``,
@@ -138,7 +142,7 @@ def trusted_ignite_domain_users():
             status__verified=True,
             role__slug__in=sorted(_DOMAIN_GRANT_ROLES),
         )
-        .filter(email__iregex=r"@([a-z0-9-]+\.)*igniteproductions\.co\.?$")
+        .filter(email__iregex=IGNITE_EMAIL_REGEX)
         .exclude(email__in=sorted(IGNITE_ADMIN_EXCLUDE))
     )
 

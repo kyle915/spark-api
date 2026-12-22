@@ -95,8 +95,10 @@ def suggested_next_step(exception_type: str) -> str:
     )
 
 
-def gather_dispute_facts(exc) -> list[dict[str, Any]]:
-    """Structured facts for one exception. Codes + numbers only where possible."""
+def gather_dispute_facts(exc, *, brand_view: bool = False) -> list[dict[str, Any]]:
+    """Structured facts for one exception. Codes + numbers only where possible.
+
+    ``brand_view`` reads receipts only from recaps the brand can open."""
     from recaps.models import ReceiptReading
 
     facts: list[dict[str, Any]] = [
@@ -119,15 +121,19 @@ def gather_dispute_facts(exc) -> list[dict[str, Any]]:
                 )
 
     # OCR receipt facts when the exception points at a recap file reading.
+    readings = ReceiptReading.objects.all()
+    if brand_view:
+        readings = readings.filter(
+            custom_recap_file__custom_recap__approved=True,
+            custom_recap_file__custom_recap__archived_at__isnull=True,
+        )
     reading = None
     if exc.recap_file_id:
-        reading = ReceiptReading.objects.filter(
-            custom_recap_file_id=exc.recap_file_id
-        ).first()
+        reading = readings.filter(custom_recap_file_id=exc.recap_file_id).first()
     if reading is None and getattr(exc, "cost_line", None) is not None:
         link = (
             exc.cost_line.evidence_links.select_related("receipt_reading")
-            .filter(receipt_reading__isnull=False)
+            .filter(receipt_reading__in=readings)
             .first()
         )
         if link is not None:
@@ -282,17 +288,20 @@ def _model_summary(exc, facts: list[dict[str, Any]]) -> str | None:
     return why
 
 
-def finance_dispute_pack(exc, *, allow_model: bool = False) -> dict[str, Any]:
+def finance_dispute_pack(
+    exc, *, allow_model: bool = False, brand_view: bool = False
+) -> dict[str, Any]:
     """``{summary, source, facts, suggested_next_step}`` for one exception.
 
     Never raises. ``summary`` is always a non-empty rules or model line.
 
     ``allow_model=False`` (default) is for the finance queue request path —
     rules only, no OpenAI. Pass ``allow_model=True`` from a lazy/on-demand
-    query so polish runs outside the list resolver.
+    query so polish runs outside the list resolver. ``brand_view``: see
+    :func:`gather_dispute_facts`.
     """
     try:
-        facts = gather_dispute_facts(exc)
+        facts = gather_dispute_facts(exc, brand_view=brand_view)
         rules = rules_summary(exc, facts)
         source = "rules"
         summary = rules

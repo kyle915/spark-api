@@ -1083,6 +1083,7 @@ def _notify_pitch_deck_opened(deck: BuyerPitchDeck, *, new_view_count: int) -> i
     from django.db.models import Q
 
     from ambassadors.models import PushNotification
+    from events.distributor_scope import hears_about_brand
     from pilot.models import WorkspaceMembership
     from tenants.models import TenantedUser, User
 
@@ -1092,6 +1093,7 @@ def _notify_pitch_deck_opened(deck: BuyerPitchDeck, *, new_view_count: int) -> i
 
     if deck.tenant_id:
         ws_ids = WorkspaceMembership.objects.filter(
+            hears_about_brand(),
             tenant_id=deck.tenant_id,
             status=WorkspaceMembership.STATUS_ACTIVE,
             provider__isnull=True,
@@ -1124,6 +1126,7 @@ def _notify_pitch_deck_opened(deck: BuyerPitchDeck, *, new_view_count: int) -> i
         blocked_ws_ids = provider_ws_ids | revoked_ws_ids
 
         member_ids = TenantedUser.objects.filter(
+            hears_about_brand(),
             tenant_id=deck.tenant_id,
             is_active=True,
             user__is_active=True,
@@ -1140,6 +1143,7 @@ def _notify_pitch_deck_opened(deck: BuyerPitchDeck, *, new_view_count: int) -> i
         if (
             User.objects.filter(pk=deck.created_by_id, is_active=True)
             .filter(
+                hears_about_brand(deck, user="pk"),
                 Q(role__slug__in=("client", "spark-admin"))
                 | Q(is_staff=True)
                 | Q(is_superuser=True)
@@ -1165,6 +1169,7 @@ def _notify_pitch_deck_opened(deck: BuyerPitchDeck, *, new_view_count: int) -> i
         "screen": "reports",
         "deckUuid": str(deck.uuid),
         "retailer": (deck.retailer_filter or "").strip(),
+        "tenantId": str(getattr(deck, "tenant_id", "")),
     }
     rows = [
         PushNotification(
@@ -1535,6 +1540,7 @@ def record_public_buyer_inquiry(
     from django.db.models import Q
 
     from ambassadors.models import PushNotification
+    from events.distributor_scope import hears_about_brand
     from pilot.models import WorkspaceAuditLog, WorkspaceMembership
     from tenants.models import TenantedUser, User
 
@@ -1640,6 +1646,7 @@ def record_public_buyer_inquiry(
         recipient_ids: set[int] = set()
 
         ws_ids = WorkspaceMembership.objects.filter(
+            hears_about_brand(),
             tenant_id=tenant.id,
             status=WorkspaceMembership.STATUS_ACTIVE,
             provider__isnull=True,
@@ -1675,6 +1682,7 @@ def record_public_buyer_inquiry(
             if (
                 User.objects.filter(pk=deck.created_by_id, is_active=True)
                 .filter(
+                    hears_about_brand(deck, user="pk"),
                     Q(role__slug__in=("client", "spark-admin"))
                     | Q(is_staff=True)
                     | Q(is_superuser=True)
@@ -1685,6 +1693,7 @@ def record_public_buyer_inquiry(
                 recipient_ids.add(int(deck.created_by_id))
 
         member_ids = TenantedUser.objects.filter(
+            hears_about_brand(),
             tenant_id=tenant.id,
             is_active=True,
             user__is_active=True,
@@ -1719,6 +1728,7 @@ def record_public_buyer_inquiry(
             body = f"{metadata['buyerName']}{co_bit} · {metadata['buyerEmail']}{doors_bit}{note_bit}"
             notif_data = {
                 "screen": "client-dashboard",
+                "tenantId": str(tenant.pk),
                 "inquiryUuid": str(audit_row.uuid),
                 "sourceKind": metadata["sourceKind"],
                 "deckUuid": deck_uuid,

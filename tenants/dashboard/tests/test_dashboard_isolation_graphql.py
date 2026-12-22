@@ -190,7 +190,8 @@ class TestDashboardTenantIsolationGraphQL(DashboardGraphQLTestCase):
         tenant_models.Insights.objects.create(
             tenant=self.tenant,
             from_date=date(2026, 1, 1), to_date=date(2026, 12, 31),
-            total_feedback_count=3, created_by=self.get_system_user(),
+            # Read no comments, so nothing in it the brand cannot open.
+            total_feedback_count=0, created_by=self.get_system_user(),
         )
         cache.clear()
 

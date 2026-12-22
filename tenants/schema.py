@@ -1,4 +1,5 @@
 import uuid as uuid_lib
+from typing import Any
 
 # Import strawberry_django first to ensure strawberry.django is available
 import strawberry_django
@@ -13,8 +14,19 @@ from gqlauth.models import RefreshToken as GqlRefreshToken
 from gqlauth.user import relay as mutations
 from gqlauth.user.resolvers import RefreshTokenMixin
 from django.core.exceptions import PermissionDenied
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 from utils.gcs import extract_blob_name_from_url, public_url
+from utils.graphql.ba_privacy import (
+    BA_USER_COLUMNS,
+    BaUserPrivate,
+    ba_user_first_name,
+    ba_user_hidden,
+    ba_user_hidden_text,
+    ba_user_last_name,
+    fits_short_ba_name,
+    resolve_ba_viewer,
+    shown_brand_work,
+)
 from utils.graphql.permissions import (
     IsSparkAdminAccess,
     StrictIsAuthenticated,
@@ -23,6 +35,8 @@ from utils.graphql.permissions import (
     resolve_request_user_access,
 )
 from strawberry.relay import Node
+
+from events.models import EventType
 
 from .models import Role, Tenant, TenantTheme, TenantedUser
 from .types import RoleType, TenantType, TenantThemeType
@@ -54,15 +68,46 @@ from utils.graphql.mixins import resolve_id_to_int
 
 User = get_user_model()
 
+# All a visitor who is not signed in may learn about a brand.
+_PUBLIC_TENANT_COLUMNS = (
+    "id", "uuid", "name", "slug", "image", "request_url_name",
+    "auto_approve_requests", "brand_group",
+)
+
+
+def _public_brand(request_url_name: str) -> Tenant | None:
+    """The brand behind a public form, as an unsaved copy that holds only the
+    columns above, so a column added later starts out private."""
+    row = Tenant.objects.filter(request_url_name=request_url_name).first()
+    if row is None:
+        return None
+    brand = Tenant(**{name: getattr(row, name) for name in _PUBLIC_TENANT_COLUMNS})
+    setattr(
+        brand, "_prefetched_objects_cache",
+        {"checkin_event_types": EventType.objects.none()},
+    )
+    return brand
+
+
 
 # @strawberry.django.type(model=get_user_model(), name="CustomUserType")
 @strawberry_django.type(User)
 class CustomUserType(Node):
     uuid: strawberry.auto
-    username: strawberry.auto
-    email: strawberry.auto
-    first_name: strawberry.auto
-    last_name: strawberry.auto
+    # A brand user can list the people on their brand, ambassadors included:
+    # those rows get the short name and no contact details.
+    username: strawberry.auto = strawberry_django.field(
+        only=["username", *BA_USER_COLUMNS], extensions=[ba_user_hidden_text]
+    )
+    email: strawberry.auto = strawberry_django.field(
+        only=["email", *BA_USER_COLUMNS], extensions=[ba_user_hidden_text]
+    )
+    first_name: strawberry.auto = strawberry_django.field(
+        only=BA_USER_COLUMNS, extensions=[ba_user_first_name]
+    )
+    last_name: strawberry.auto = strawberry_django.field(
+        only=BA_USER_COLUMNS, extensions=[ba_user_last_name]
+    )
     role: RoleType
     # True iff requires_password_change is set on the User row —
     # admin-created BA whose temp password must be replaced before
@@ -108,7 +153,7 @@ class CustomUserType(Node):
             return None
         return None
 
-    @strawberry.field(name="image")
+    @strawberry.field(name="image", extensions=[ba_user_hidden])
     def image_url(self) -> str | None:
         """Return the public URL for the user image if any. Aliased
         via name= so the resolver doesn't shadow self.image.
@@ -132,11 +177,13 @@ class CustomUserType(Node):
         blob_name = extract_blob_name_from_url(blob)
         return public_url(blob_name)
 
-    @strawberry.field
+    @strawberry.field(extensions=[BaUserPrivate(everyone=True)])
     async def ambassador(self) -> BaSelfProfileType | None:
         """The authenticated user's own BA TALENT profile, if they have
         one. Backs the mobile `me { ambassador { ... } }` query. Returns
-        None for non-BA users (admins/clients have no Ambassador row).
+        None for non-BA users (admins/clients have no Ambassador row), and
+        for anybody else's row unless the caller is Ignite staff: the profile
+        holds the phone, home address, coordinates and files.
         """
         from ambassadors.models import Ambassador as AmbassadorModel
         from ambassadors.models import AmbassadorPhoto
@@ -169,19 +216,19 @@ class TenantThemingQuery:
         This is intentionally unauthenticated so that login and public pages
         can render tenant-specific branding.
         """
-        try:
-            tenant = await sync_to_async(Tenant.objects.get)(
-                request_url_name=request_url_name
-            )
-        except Tenant.DoesNotExist:
-            return None
 
-        theme = await sync_to_async(
-            lambda: TenantTheme.objects.filter(
-                tenant=tenant, color_scheme=color_scheme.value
+        def _theme():
+            brand = _public_brand(request_url_name)
+            if brand is None:
+                return None
+            theme = TenantTheme.objects.filter(
+                tenant_id=brand.pk, color_scheme=color_scheme.value
             ).first()
-        )()
-        return theme
+            if theme is not None:
+                theme.tenant = brand
+            return theme
+
+        return await sync_to_async(_theme)()
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def tenant_theme(
@@ -862,6 +909,81 @@ async def _scoped_tenants_queryset(
     return queryset
 
 
+@sync_to_async
+def _users_shown_to(user, queryset, tenant_ids):
+    """The rows of ``queryset`` a brand login may list on these brands: its own
+    team, and the ambassadors with an approved booking or recap there. For a
+    distributor login: on its own events, and no other distributor's logins."""
+    from events.distributor_scope import (
+        distributor_rows_q,
+        own_side_q,
+        recap_distributor_q,
+    )
+
+    team = ~Q(role__slug=Role.AMBASSADOR_SLUG)
+    same_side = own_side_q(user)
+    if same_side is not None:
+        seats = TenantedUser.objects.filter(
+            user_id=OuterRef("pk"), is_active=True, tenant_id__in=tenant_ids
+        )
+        team &= Q(Exists(seats.filter(same_side)))
+    shown: Any = team | Q(pk=user.pk)
+    for rows in shown_brand_work(
+        tenant_ids, lambda field: distributor_rows_q(user, recap_distributor_q, field)
+    ):
+        shown |= Exists(rows.filter(ambassador__user_id=OuterRef("pk")))
+    return queryset.filter(shown)
+
+
+async def _filter_users_by_text(queryset, filters, info):
+    """The name, email and search filters of ``users``. Whoever is shown an
+    ambassador as "First L." finds them by that, and not by email."""
+    name = filters.name
+    email = filters.email
+    search = (getattr(filters, "search", None) or "").strip()
+    if not (name or email or search):
+        return queryset
+
+    name_q = Q(first_name__icontains=name) | Q(last_name__icontains=name)
+    email_q = Q(email__icontains=email)
+    search_q = (
+        Q(first_name__icontains=search)
+        | Q(last_name__icontains=search)
+        | Q(email__icontains=search)
+    )
+    viewer = await resolve_ba_viewer(info)
+    if not viewer.sees_all:
+        in_full = ~Q(role_id__in=viewer.ba_role_ids) | Q(pk=viewer.user_id)
+
+        def _ambassadors():
+            if not (name or search):
+                return []
+            found = queryset.exclude(in_full)
+            return list(found.values_list("pk", "first_name", "last_name"))
+
+        ambassadors = await sync_to_async(_ambassadors)()
+
+        def _shown_as(typed):
+            return Q(
+                pk__in=[
+                    pk
+                    for pk, first, last in ambassadors
+                    if fits_short_ba_name(typed, first, last)
+                ]
+            )
+
+        name_q = (in_full & name_q) | _shown_as(name)
+        email_q &= in_full
+        search_q = (in_full & search_q) | _shown_as(search)
+    if name:
+        queryset = queryset.filter(name_q)
+    if email:
+        queryset = queryset.filter(email_q)
+    if search:
+        queryset = queryset.filter(search_q)
+    return queryset
+
+
 async def _scoped_single_tenant_queryset(user, *, request=None):
     role_slug, is_staff, is_super, email = await resolve_request_user_access(
         user, request=request
@@ -933,15 +1055,18 @@ class QuerySpark(
             raise GraphQLError("Invalid user ID.") from exc
 
         if is_client and not is_spark_admin:
-            has_shared_tenant = await sync_to_async(
+            shared = await sync_to_async(list)(
                 TenantedUser.objects.filter(
                     user=target_user,
                     is_active=True,
                     tenant__tenanted_users__user=requester,
                     tenant__tenanted_users__is_active=True,
-                ).exists
-            )()
-            if not has_shared_tenant:
+                ).values_list("tenant_id", flat=True)
+            )
+            shown = await _users_shown_to(
+                requester, User.objects.filter(pk=target_user.pk), shared
+            )
+            if not (shared and await shown.aexists()):
                 raise GraphQLError("You do not have permission to view this user.")
 
         return target_user
@@ -1021,6 +1146,7 @@ class QuerySpark(
                 tenanted_users__is_active=True,
                 tenanted_users__tenant_id__in=requester_tenant_ids,
             )
+        brands = requester_tenant_ids
 
         if filters:
             if filters.tenant_id:
@@ -1032,28 +1158,17 @@ class QuerySpark(
                     raise GraphQLError(
                         "You do not have permission to view users for this tenant."
                     )
+                brands = [tenant_id]
                 queryset = queryset.filter(
                     tenanted_users__is_active=True,
                     tenanted_users__tenant_id=tenant_id,
                 )
-            if filters.name:
-                queryset = queryset.filter(
-                    Q(first_name__icontains=filters.name)
-                    | Q(last_name__icontains=filters.name)
-                )
-            if filters.email:
-                queryset = queryset.filter(email__icontains=filters.email)
-            if getattr(filters, "search", None):
-                q = (filters.search or "").strip()
-                if q:
-                    queryset = queryset.filter(
-                        Q(first_name__icontains=q)
-                        | Q(last_name__icontains=q)
-                        | Q(email__icontains=q)
-                    )
+            queryset = await _filter_users_by_text(queryset, filters, info)
             if filters.role:
                 queryset = queryset.filter(role__slug=filters.role.value)
 
+        if not see_all:
+            queryset = await _users_shown_to(user, queryset, brands)
         queryset = queryset.distinct()
 
         try:
@@ -1224,12 +1339,10 @@ class QueryClients(
         info: strawberry.Info,
         request_url_name: str,
     ) -> TenantType | None:
-        try:
-            return await sync_to_async(Tenant.objects.get)(
-                request_url_name=request_url_name
-            )
-        except Tenant.DoesNotExist:
-            return None
+        """The brand behind a public booking form. No sign-in, so it answers
+        only what that form shows; every other field comes back empty."""
+
+        return await sync_to_async(_public_brand)(request_url_name)
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     def me(self, info: strawberry.Info) -> CustomUserType:
@@ -1268,15 +1381,18 @@ class QueryClients(
             raise GraphQLError("User not found.") from exc
 
         if is_client and not is_spark_admin:
-            has_shared_tenant = await sync_to_async(
+            shared = await sync_to_async(list)(
                 TenantedUser.objects.filter(
                     user=target_user,
                     is_active=True,
                     tenant__tenanted_users__user=requester,
                     tenant__tenanted_users__is_active=True,
-                ).exists
-            )()
-            if not has_shared_tenant:
+                ).values_list("tenant_id", flat=True)
+            )
+            shown = await _users_shown_to(
+                requester, User.objects.filter(pk=target_user.pk), shared
+            )
+            if not (shared and await shown.aexists()):
                 raise GraphQLError("You do not have permission to view this user.")
 
         return target_user
@@ -1358,6 +1474,7 @@ class QueryClients(
                 tenanted_users__is_active=True,
                 tenanted_users__tenant_id__in=requester_tenant_ids,
             )
+        brands = requester_tenant_ids
 
         if filters:
             if filters.tenant_id:
@@ -1369,28 +1486,17 @@ class QueryClients(
                     raise GraphQLError(
                         "You do not have permission to view users for this tenant."
                     )
+                brands = [tenant_id]
                 queryset = queryset.filter(
                     tenanted_users__is_active=True,
                     tenanted_users__tenant_id=tenant_id,
                 )
-            if filters.name:
-                queryset = queryset.filter(
-                    Q(first_name__icontains=filters.name)
-                    | Q(last_name__icontains=filters.name)
-                )
-            if filters.email:
-                queryset = queryset.filter(email__icontains=filters.email)
-            if getattr(filters, "search", None):
-                q = (filters.search or "").strip()
-                if q:
-                    queryset = queryset.filter(
-                        Q(first_name__icontains=q)
-                        | Q(last_name__icontains=q)
-                        | Q(email__icontains=q)
-                    )
+            queryset = await _filter_users_by_text(queryset, filters, info)
             if filters.role:
                 queryset = queryset.filter(role__slug=filters.role.value)
 
+        if not see_all:
+            queryset = await _users_shown_to(user, queryset, brands)
         queryset = queryset.distinct()
 
         try:

@@ -442,9 +442,13 @@ def build_client_monthly_report_pdf(
         # Lazy import keeps this module importable without the AI client and
         # mirrors the degrade posture: any failure leaves sentiment None.
         try:
-            from recaps.tenant_sentiment import get_or_refresh_tenant_sentiment
+            from recaps.tenant_sentiment import (
+                client_sentiment,
+                get_or_refresh_tenant_sentiment,
+            )
 
-            sentiment, _generated_at = get_or_refresh_tenant_sentiment(tenant_id)
+            sentiment, generated_at = get_or_refresh_tenant_sentiment(tenant_id)
+            sentiment = client_sentiment(tenant_id, sentiment, generated_at)
         except Exception:
             sentiment = None
 

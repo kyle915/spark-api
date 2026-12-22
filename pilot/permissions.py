@@ -50,6 +50,18 @@ class ResolvedWorkspaceAccess:
     can_approve_finance: bool
     can_approve_spend: bool
 
+    def recap_filter(self, prefix: str = "") -> dict[str, Any]:
+        """The recaps of this brand that the caller works with, as filter
+        arguments: approved ones for a client of a brand that Ignite runs."""
+        rows: dict[str, Any] = {f"{prefix}tenant": self.tenant}
+        if not self.is_legacy_managed_member:
+            return rows
+        return {
+            **rows,
+            f"{prefix}approved": True,
+            f"{prefix}archived_at__isnull": True,
+        }
+
     @property
     def is_brand_member(self) -> bool:
         if self.is_ignite_admin or self.is_legacy_managed_member:

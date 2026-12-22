@@ -46,8 +46,10 @@ class TestCrossBrandDetailLinks(AmbassadorsGraphQLTestCase):
 
     @pytest.mark.asyncio
     async def test_record_in_another_brand_they_belong_to_opens(self):
+        request = SimpleNamespace(user=self.client_user)
+        info = SimpleNamespace(context=SimpleNamespace(request=request))
         got = await _Service(self.client_user, self.social).get_detail_record(
-            None, uuid="abc"
+            info, uuid="abc"
         )
         assert got.tenant_id == self.social.id
 

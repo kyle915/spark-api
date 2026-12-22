@@ -798,8 +798,14 @@ class ProgramBriefResult:
     brief: ProgramBrief | None
 
 
-def _brief_type(row, approved: int) -> ProgramBrief:
+def _brief_type(row, approved: int, *, staff: bool = True) -> ProgramBrief:
     paragraph, bullets, quote = _shown(row)
+    if not staff:
+        from recaps.client_text import person_check, split_client_text
+
+        check = person_check(row.tenant_id)
+        paragraph, quote = (split_client_text(t, check)[0] for t in (paragraph, quote))
+        bullets = _str_list([split_client_text(line, check)[0] for line in bullets])
     reviewed = row.status == row.STATUS_REVIEWED
     return ProgramBrief(
         id=strawberry.ID(f"{_ID_PREFIX}{row.id}"),
@@ -836,10 +842,13 @@ def load_view(tenant_id: int, start: date, end: date, *, staff: bool) -> Program
     if row is not None and not staff:
         if row.status != row.STATUS_REVIEWED or _is_stale(row, approved):
             row = None
+    brief = _brief_type(row, approved, staff=staff) if row is not None else None
+    if brief is not None and not brief.paragraph:
+        brief = None  # nothing in it was for the brand
     return ProgramBriefView(
         enough=approved > 0,
         approved_recaps=approved,
-        brief=_brief_type(row, approved) if row is not None else None,
+        brief=brief,
     )
 
 
@@ -879,14 +888,16 @@ class ProgramBriefQueries:
         """The stored brief for these dates, or null when the dates are not
         usable. A brand user gets their own tenant, and only a brief staff
         have marked reviewed (or that passed the 30/90 number check) whose
-        approved-recap count still matches. Reads a stored row. Never calls
-        the model.
+        approved-recap count still matches. It covers the whole brand, so a
+        distributor login gets null. Reads a stored row. Never calls the model.
         """
+        from events.distributor_scope import caller_distributor_ids
+
         window = parse_window(start_date, end_date)
         if window is None:
             return None
         target = await _target_tenant(info, tenant_id)
-        if target is None:
+        if target is None or await caller_distributor_ids(info, target):
             return None
         staff = await _staff_user(info) is not None
         start, end = window

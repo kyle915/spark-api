@@ -73,6 +73,7 @@ class TestGenerateInsightsMutation(BaseGraphQLTestCase):
         recap = Recap.objects.create(
             name="Test Recap",
             event=event,
+            approved=True,
             created_by=system_user,
         )
         ConsumerFeedback.objects.create(
@@ -90,7 +91,7 @@ class TestGenerateInsightsMutation(BaseGraphQLTestCase):
         self, mock_post
     ):
         """Authenticated user calls generateInsights without enqueue; new Insights created."""
-        user = await self._create_client_user()
+        user = await self._create_spark_admin_user()
         await sync_to_async(self.create_tenanted_user)(
             user=user, tenant=self.tenant, is_active=True
         )
@@ -151,7 +152,7 @@ class TestGenerateInsightsMutation(BaseGraphQLTestCase):
     @patch("tenants.dashboard.mutations.Queues")
     async def test_generate_insights_enqueue(self, mock_queues_class):
         """Call with enqueue: true; job enqueued, response enqueued true, no insights."""
-        user = await self._create_client_user()
+        user = await self._create_spark_admin_user()
         await sync_to_async(self.create_tenanted_user)(
             user=user, tenant=self.tenant, is_active=True
         )
@@ -190,7 +191,7 @@ class TestGenerateInsightsMutation(BaseGraphQLTestCase):
     @override_settings(OPENAI_API_KEY="test-key")
     async def test_generate_insights_no_feedback(self):
         """Tenant has no feedback in date range; graceful error."""
-        user = await self._create_client_user()
+        user = await self._create_spark_admin_user()
         await sync_to_async(self.create_tenanted_user)(
             user=user, tenant=self.tenant, is_active=True
         )
@@ -237,7 +238,7 @@ class TestGenerateInsightsMutation(BaseGraphQLTestCase):
     @pytest.mark.asyncio
     async def test_generate_insights_tenant_resolution_uses_user_tenant(self):
         """With no tenantId, use current user's tenant."""
-        user = await self._create_client_user()
+        user = await self._create_spark_admin_user()
         await sync_to_async(self.create_tenanted_user)(
             user=user, tenant=self.tenant, is_active=True
         )
@@ -264,8 +265,8 @@ class TestGenerateInsightsMutation(BaseGraphQLTestCase):
         assert mock_queue.add.call_args[0][1] == self.tenant.id
 
     @pytest.mark.asyncio
-    async def test_generate_insights_tenant_member_cannot_generate_for_other_tenant(self):
-        """Tenant member can only generate for their own tenant."""
+    async def test_generate_insights_refused_for_a_brand_user(self):
+        """Each run is a paid call over raw comments, so only staff start one."""
         user = await self._create_client_user()
         await sync_to_async(self.create_tenanted_user)(
             user=user, tenant=self.tenant, is_active=True
@@ -273,25 +274,26 @@ class TestGenerateInsightsMutation(BaseGraphQLTestCase):
         other_tenant = await sync_to_async(self.create_tenant)(name="Other Tenant")
 
         mutation = """
-        mutation GenerateInsightsOtherTenant($tenantId: ID!) {
+        mutation GenerateInsightsAsBrand($tenantId: ID!) {
             generateInsights(tenantId: $tenantId, enqueue: true) {
                 success
                 enqueued
             }
         }
         """
-        result = await self._execute_mutation(
-            mutation,
-            {"tenantId": str(other_tenant.id)},
-            self.endpoint_path,
-            user=user,
-        )
-
-        assert result.errors is not None
-        assert any(
-            "permission" in str(e).lower() or "tenant" in str(e).lower()
-            for e in result.errors
-        )
+        with patch("tenants.dashboard.mutations.Queues") as mock_queues_class:
+            for tenant in (self.tenant, other_tenant):
+                result = await self._execute_mutation(
+                    mutation,
+                    {"tenantId": str(tenant.id)},
+                    self.endpoint_path,
+                    user=user,
+                )
+                assert result.errors is None, result.errors
+                assert result.data["generateInsights"] == {
+                    "success": False, "enqueued": False,
+                }
+        mock_queues_class.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_generate_insights_spark_admin_can_generate_for_any_tenant(self):

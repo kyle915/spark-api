@@ -24,6 +24,13 @@ from .heic_conversion import display_blob_name, is_heic_blob
 from .recap_types import recap_type_key
 from . import metric_mapping
 from .numbers import is_clean_count, parse_count
+from .shared_answers import shared_answer as _shared_answer
+from utils.graphql.ba_privacy import (
+    BaPrivate,
+    BaViewer,
+    resolve_ba_viewer,
+    short_ba_name,
+)
 from utils.graphql.permissions import _is_admin_access, resolve_request_user_access
 
 logger = logging.getLogger(__name__)
@@ -211,6 +218,27 @@ _BA_NAME_FIELD_RE = re.compile(
     r"rep\s*name|promoter\s*name|field\s*rep",
     re.IGNORECASE,
 )
+
+# external_ba_name for a viewer who is neither staff nor the recap's own BA.
+_ba_typed_name = BaPrivate(
+    lambda recap: short_ba_name(recap.external_ba_name) or None,
+    owner="ambassador_id",
+    columns=("external_ba_name",),
+)
+
+
+async def _reads_ba_names(recap, viewer: BaViewer) -> bool:
+    """True when the viewer may read this recap's BA name as typed."""
+    if viewer.sees_all:
+        return True
+    if not viewer.ambassador_ids:
+        return False
+    if "ambassador_id" not in getattr(recap, "__dict__", {}):
+        return viewer.is_own(
+            await sync_to_async(lambda: getattr(recap, "ambassador_id", None))()
+        )
+    return viewer.is_own(recap.ambassador_id)
+
 
 # A resolved public URL is treated as a renderable hero image only when it
 # ends in one of these extensions (optionally followed by a query string).
@@ -1458,6 +1486,8 @@ class ExecutiveSummaryType:
     consumer_reach_delta: int | None = None
     recap_count_delta_chip: str | None = None
     consumer_reach_delta_chip: str | None = None
+    # A line for a brand while its latest demos are still being approved.
+    note: str | None = None
 
 
 @strawberry_django.type(models.ConsumerEngagements)
@@ -1546,7 +1576,9 @@ class Recap(Node):
     event: event_types.Event
     event_id: strawberry.ID
     ambassador: ambassador_types.Ambassador | None
-    external_ba_name: str | None
+    external_ba_name: str | None = strawberry_django.field(
+        only=["external_ba_name", "ambassador_id"], extensions=[_ba_typed_name]
+    )
     job_id: strawberry.ID | None
     job: job_types.Job | None
     retailer_id: strawberry.ID | None
@@ -1980,14 +2012,19 @@ class CustomRecap(Node):
     used_corpo_card: bool
     # Non-empty when the submit-time guard flagged implausible parsed KPIs
     # (conversion >100%, absurd counts). Surfaced so admins see a warning.
-    data_quality_flags: str
+    data_quality_flags: str = strawberry_django.field(
+        only=["data_quality_flags", "ambassador_id"],
+        extensions=[BaPrivate("", owner="ambassador_id")],
+    )
     timezone_id: strawberry.ID | None
 
     event_id: strawberry.ID
     event: event_types.Event
     ambassador_id: strawberry.ID | None
     ambassador: ambassador_types.Ambassador | None
-    external_ba_name: str | None
+    external_ba_name: str | None = strawberry_django.field(
+        only=["external_ba_name", "ambassador_id"], extensions=[_ba_typed_name]
+    )
     is_third_party: bool
     exclude_from_aggregates: bool
     source_label: str
@@ -2035,7 +2072,7 @@ class CustomRecap(Node):
         return (res or {}).get("by") or ""
 
     @strawberry.field
-    async def custom_field(self) -> List["CustomField"]:
+    async def custom_field(self, info: strawberry.Info) -> List["CustomField"]:
         """
         Return template fields enriched with the value submitted in this custom recap.
         Value source: CustomFieldValue table.
@@ -2045,6 +2082,8 @@ class CustomRecap(Node):
         copies each ``CustomField`` before attaching per-recap values so
         sibling recaps sharing a prefetched template never overwrite each other.
         """
+        as_typed = await _reads_ba_names(self, await resolve_ba_viewer(info))
+
         def _enrich(values, template_fields) -> list["CustomField"]:
             value_by_field_id = {
                 item.custom_field_id: item for item in values
@@ -2057,11 +2096,10 @@ class CustomRecap(Node):
                     else raw_field
                 )
                 custom_field_value = value_by_field_id.get(custom_field.id)
-                setattr(
-                    custom_field,
-                    "_custom_recap_value",
-                    custom_field_value.value if custom_field_value else None,
-                )
+                answer = custom_field_value.value if custom_field_value else None
+                if not as_typed:
+                    answer = _shared_answer(custom_field.name, answer)
+                setattr(custom_field, "_custom_recap_value", answer)
                 setattr(
                     custom_field,
                     "_custom_field_value_id",
@@ -2267,24 +2305,29 @@ class CustomRecap(Node):
         )()
 
     @strawberry.field
-    async def ba_display_name(self) -> str | None:
+    async def ba_display_name(self, info: strawberry.Info) -> str | None:
         """BA name for the export when no Spark ambassador is linked. The
         linked ambassador (when present) is preferred client-side via the
         `ambassador` edge; this scalar covers external / imported recaps:
         the typed external_ba_name first, else a custom field that names the
         BA. None when nothing identifies the BA. Reads only the loaded
         column + the already-prefetched field values — no per-row I/O, so no
-        ambassador N+1."""
+        ambassador N+1. "First L." for anyone but staff and the BA."""
+        as_typed = await _reads_ba_names(self, await resolve_ba_viewer(info))
+
+        def _shown(name: str | None) -> str | None:
+            return name if as_typed else (short_ba_name(name) or None)
+
         external = (self.external_ba_name or "").strip()
         if external:
-            return external
+            return _shown(external)
 
         def _compute(values):
             pairs = [
                 (getattr(v.custom_field, "name", None), v.value)
                 for v in values
             ]
-            return _ba_name_from_fields(pairs)
+            return _shown(_ba_name_from_fields(pairs))
 
         cached = _prefetched(self, "custom_field_value")
         if cached is not None:
@@ -2627,7 +2670,7 @@ class CustomRecap(Node):
             return _get()
         return await sync_to_async(_get)()
 
-    @strawberry.field
+    @strawberry.field(extensions=[BaPrivate(owner="ambassador_id")])
     async def payable_miles(self) -> float | None:
         """Feel Free storage→stops payable miles for this BA + event.
 

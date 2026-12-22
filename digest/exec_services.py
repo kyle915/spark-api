@@ -28,6 +28,14 @@ was skipped as empty.
     no such question adds its recaps to the count and nothing to reach.
   - Samples = legacy product samples + custom recap product samples.
 
+Anyone who is not Ignite staff gets the ``approved_only`` build instead: the
+recaps the brand's dashboard counts (approved, live, not kept out of totals),
+placed by the date of the EVENT, over whole days, with no ambassador list.
+Photos and field leads follow the same recaps and dates, and conversion is the
+dashboard's own figure for those dates. While recaps from either week are still
+in review it carries a note and no change against the prior week.
+``distributor_ids`` narrows that build to one distributor's events.
+
 The aggregation runs sync (Django ORM) — cheap for typical tenant
 sizes (<10k recaps/week). If a tenant grows past that we can move
 to background prefetch.
@@ -35,12 +43,14 @@ to background prefetch.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone as _tz
 from typing import Iterable
+from zoneinfo import ZoneInfo
 
 from django.db.models import Count, Sum
 
+from recaps.client_text import person_check
 from recaps.filed import custom_filed_q, legacy_filed_q
 from recaps.models import (
     CustomFieldValue,
@@ -48,7 +58,14 @@ from recaps.models import (
     CustomRecapProductSample,
     Recap,
 )
+from recaps.shared_answers import is_private_label
 from tenants.models import Tenant
+
+
+UNKNOWN_STORE = "(unknown store)"
+IN_REVIEW_NOTE = (
+    "Recent demos may still be in review, so the change from the week before is not shown yet."
+)
 
 
 @dataclass
@@ -104,6 +121,13 @@ class ExecutiveSummary:
     samples_distributed_delta: int | None = None
     units_sold_delta: int | None = None
     conversion_pct_delta: float | None = None
+    # True for the build a brand gets: approved recaps only, by event date.
+    approved_only: bool = False
+    # What ``conversion_pct`` was made from. Only the approved build sets it:
+    # conversion leaves out field events, so it is not units over consumers.
+    conversion_basis: str | None = None
+    # Said to a brand when its latest demos are not all approved yet.
+    note: str | None = None
 
     @property
     def is_empty(self) -> bool:
@@ -170,6 +194,16 @@ def _window(now: datetime, days: int = 7) -> tuple[datetime, datetime]:
     return (now - timedelta(days=days), now)
 
 
+def _event_days(now: datetime, days: int) -> tuple[datetime, datetime]:
+    """The last ``days`` whole days, ending yesterday where the program is run
+    from. Monday's email covers the Monday to Sunday before it."""
+    from events.live_board import OPS_TZ
+
+    today = now.astimezone(ZoneInfo(OPS_TZ)).date()
+    end = datetime(today.year, today.month, today.day, tzinfo=_tz.utc)
+    return (end - timedelta(days=days), end)
+
+
 def _format_period(start: datetime, end: datetime) -> str:
     # "Week of May 13 – May 19, 2026"
     return f"Week of {start.strftime('%b %d')} – {(end - timedelta(seconds=1)).strftime('%b %d, %Y')}"
@@ -192,8 +226,79 @@ def _ranked(
     ]
 
 
-def _legacy_recaps(tenant: Tenant, start: datetime, end: datetime):
+def _top_stores(stores: dict[str, list[int]]) -> list[TopRow]:
+    """The three stores with the most consumers reached."""
+    return _ranked(
+        (name, reach, f"{samplings} sampling{'s' if samplings != 1 else ''}")
+        for name, (reach, samplings) in stores.items()
+    )
+
+
+def _counted(
+    queryset,
+    recap_prefix: str,
+    start: datetime,
+    end: datetime,
+    distributor_ids: list[int] | None = None,
+    *,
+    in_review: bool = False,
+):
+    """The recaps a brand's dashboard counts, by EVENT date in [start, end),
+    or with ``in_review`` the ones that wait for approval instead."""
+    # Local import: recaps.tenant_overview pulls in the GraphQL layer.
+    from recaps.tenant_overview import (
+        SCOPE_COUNTED,
+        SCOPE_PENDING,
+        _apply_recap_territory_and_distributor,
+        _scoped_rows,
+    )
+
+    event_prefix = f"{recap_prefix}event__"
+    return _apply_recap_territory_and_distributor(
+        _scoped_rows(
+            queryset,
+            event_prefix,
+            (start, end),
+            recap_prefix,
+            SCOPE_PENDING if in_review else SCOPE_COUNTED,
+        ),
+        is_custom=True,  # only read for chains, which are not used here
+        recap_prefix=recap_prefix,
+        event_prefix=event_prefix,
+        distributor_ids=distributor_ids,
+    )
+
+
+def _any_in_review(
+    tenant_id: int, start: datetime, end: datetime, distributor_ids: list[int] | None
+) -> bool:
+    """True while a filed recap for an event in [start, end) waits for approval."""
+    window = (start, end, distributor_ids)
+    return (
+        _counted(CustomRecap.objects.filter(tenant_id=tenant_id), "", *window, in_review=True)
+        .filter(custom_filed_q())
+        .exists()
+        or _counted(
+            Recap.objects.filter(event__tenant_id=tenant_id), "", *window, in_review=True
+        )
+        .filter(legacy_filed_q())
+        .exists()
+    )
+
+
+def _legacy_recaps(
+    tenant: Tenant,
+    start: datetime,
+    end: datetime,
+    *,
+    approved_only: bool = False,
+    distributor_ids: list[int] | None = None,
+):
     """Filed, live legacy recaps created in [start, end)."""
+    if approved_only:
+        return _counted(
+            Recap.objects.filter(event__tenant=tenant), "", start, end, distributor_ids
+        )
     return (
         Recap.objects.filter(
             event__tenant=tenant,
@@ -206,8 +311,19 @@ def _legacy_recaps(tenant: Tenant, start: datetime, end: datetime):
     )
 
 
-def _custom_recaps(tenant: Tenant, start: datetime, end: datetime):
+def _custom_recaps(
+    tenant: Tenant,
+    start: datetime,
+    end: datetime,
+    *,
+    approved_only: bool = False,
+    distributor_ids: list[int] | None = None,
+):
     """Filed, live, aggregate-eligible custom recaps created in [start, end)."""
+    if approved_only:
+        return _counted(
+            CustomRecap.objects.filter(tenant=tenant), "", start, end, distributor_ids
+        )
     return (
         CustomRecap.objects.filter(
             event__tenant=tenant,
@@ -286,7 +402,13 @@ def _durable_email_photo_url(recap_file) -> str | None:
 
 
 def _weekly_photo_thumbnails(
-    tenant: Tenant, start: datetime, end: datetime, *, limit: int = 3
+    tenant: Tenant,
+    start: datetime,
+    end: datetime,
+    *,
+    limit: int = 3,
+    approved_only: bool = False,
+    distributor_ids: list[int] | None = None,
 ) -> list[ExecutivePhotoThumbnail]:
     """Up to ``limit`` approved, non-paperwork field photos from the window."""
     try:
@@ -296,14 +418,23 @@ def _weekly_photo_thumbnails(
         from recaps.tenant_overview import _approved_only
         from recaps.types import _PAPERWORK_CATEGORY_RE
 
-        qs = CustomRecapFile.objects.filter(
-            custom_recap__event__tenant=tenant,
-            custom_recap__created_at__gte=start,
-            custom_recap__created_at__lt=end,
-            custom_recap__archived_at__isnull=True,
-            custom_recap__exclude_from_aggregates=False,
-        ).exclude(custom_recap__event__request__deleted_at__isnull=False)
-        qs = _approved_only(qs, "custom_recap__")
+        if approved_only:
+            qs = _counted(
+                CustomRecapFile.objects.filter(custom_recap__tenant=tenant),
+                "custom_recap__",
+                start,
+                end,
+                distributor_ids,
+            )
+        else:
+            qs = CustomRecapFile.objects.filter(
+                custom_recap__event__tenant=tenant,
+                custom_recap__created_at__gte=start,
+                custom_recap__created_at__lt=end,
+                custom_recap__archived_at__isnull=True,
+                custom_recap__exclude_from_aggregates=False,
+            ).exclude(custom_recap__event__request__deleted_at__isnull=False)
+            qs = _approved_only(qs, "custom_recap__")
         img_q = Q()
         for suffix in _IMAGE_SUFFIXES:
             img_q |= Q(url__iendswith=suffix)
@@ -350,7 +481,13 @@ def _weekly_photo_thumbnails(
 
 
 def _weekly_field_leads(
-    tenant: Tenant, start: datetime, end: datetime, *, limit: int = 5
+    tenant: Tenant,
+    start: datetime,
+    end: datetime,
+    *,
+    limit: int = 5,
+    approved_only: bool = False,
+    distributor_ids: list[int] | None = None,
 ) -> list[ExecutiveFieldLead]:
     """Approved Reorder / Low-stock store signals captured during the window."""
     try:
@@ -360,7 +497,16 @@ def _weekly_field_leads(
         )
         from recaps.tenant_overview import _approved_only
 
-        qs = _approved_only(_custom_recaps(tenant, start, end), "").select_related(
+        qs = _approved_only(
+            _custom_recaps(
+                tenant,
+                start,
+                end,
+                approved_only=approved_only,
+                distributor_ids=distributor_ids,
+            ),
+            "",
+        ).select_related(
             "event",
             "event__retailer",
             "retailer",
@@ -376,7 +522,11 @@ def _weekly_field_leads(
                 custom_recap_id__in=missing_ids
             ).values_list("custom_recap_id", "custom_field__name", "value"):
                 v = (val or "").strip()
-                if len(v) >= 10 and not v.startswith("data:image/"):
+                if (
+                    len(v) >= 10
+                    and not v.startswith("data:image/")
+                    and not is_private_label(fname)
+                ):
                     text_by_id.setdefault(int(rid), []).append(
                         f"{fname}: {v}" if fname else v
                     )
@@ -431,11 +581,18 @@ class _WindowStats:
     bas: dict[int | None, list] = field(default_factory=dict)
 
 
-def _window_stats(tenant: Tenant, start: datetime, end: datetime) -> _WindowStats:
+def _window_stats(
+    tenant: Tenant,
+    start: datetime,
+    end: datetime,
+    *,
+    approved_only: bool = False,
+    distributor_ids: list[int] | None = None,
+) -> _WindowStats:
     stats = _WindowStats()
 
     def add_store(name: str | None, reach: int, samplings: int) -> None:
-        row = stats.stores.setdefault(name or "(unknown store)", [0, 0])
+        row = stats.stores.setdefault(name or UNKNOWN_STORE, [0, 0])
         row[0] += int(reach or 0)
         row[1] += int(samplings or 0)
 
@@ -444,7 +601,9 @@ def _window_stats(tenant: Tenant, start: datetime, end: datetime) -> _WindowStat
         row[1] += int(filed or 0)
 
     # ---- legacy recaps -------------------------------------------------
-    legacy = _legacy_recaps(tenant, start, end)
+    legacy = _legacy_recaps(
+        tenant, start, end, approved_only=approved_only, distributor_ids=distributor_ids
+    )
     stats.recap_count += legacy.count()
     # Reach: sum total_consumer across consumer_engagements rows. The join
     # would double-count a recap with several rows; in practice recaps
@@ -480,7 +639,9 @@ def _window_stats(tenant: Tenant, start: datetime, end: datetime) -> _WindowStat
 
     # ---- custom recaps -------------------------------------------------
     custom_rows = list(
-        _custom_recaps(tenant, start, end).values_list(
+        _custom_recaps(
+            tenant, start, end, approved_only=approved_only, distributor_ids=distributor_ids
+        ).values_list(
             "id",
             "event__retailer__name",
             "retailer__name",
@@ -514,31 +675,32 @@ def build_executive_summary(
     *,
     now: datetime | None = None,
     window_days: int = 7,
+    approved_only: bool = False,
+    distributor_ids: list[int] | None = None,
 ) -> ExecutiveSummary:
     """Build one tenant's weekly executive summary.
 
     `now` defaults to wall-clock UTC; pass it explicitly in tests to
     pin the window deterministically.
+
+    ``approved_only`` is the build for anyone who is not Ignite staff: see
+    the module docstring. ``distributor_ids`` is only read with it.
     """
     now = now or datetime.now(_tz.utc)
-    start, end = _window(now, days=window_days)
+    start, end = (_event_days if approved_only else _window)(now, days=window_days)
     prev_start, prev_end = (start - timedelta(days=window_days), start)
 
-    stats = _window_stats(tenant, start, end)
-    prev = _window_stats(tenant, prev_start, prev_end)
-
-    # Top stores by consumer reach.
-    top_stores = _ranked(
-        (
-            (
-                name,
-                reach,
-                f"{samplings} sampling{'s' if samplings != 1 else ''}",
-            )
-            for name, (reach, samplings) in stats.stores.items()
-        ),
-        top_n=3,
+    stats = _window_stats(
+        tenant, start, end, approved_only=approved_only, distributor_ids=distributor_ids
     )
+    prev = _window_stats(
+        tenant,
+        prev_start,
+        prev_end,
+        approved_only=approved_only,
+        distributor_ids=distributor_ids,
+    )
+
     # Top BAs by recaps filed.
     top_bas = _ranked(
         ((label, filed, None) for label, filed in stats.bas.values()),
@@ -556,12 +718,26 @@ def build_executive_summary(
         else None
     )
 
-    photo_thumbnails = _weekly_photo_thumbnails(tenant, start, end, limit=3)
-    field_leads = _weekly_field_leads(tenant, start, end, limit=5)
+    photo_thumbnails = _weekly_photo_thumbnails(
+        tenant,
+        start,
+        end,
+        limit=3,
+        approved_only=approved_only,
+        distributor_ids=distributor_ids,
+    )
+    field_leads = _weekly_field_leads(
+        tenant,
+        start,
+        end,
+        limit=5,
+        approved_only=approved_only,
+        distributor_ids=distributor_ids,
+    )
 
     # Week-over-week deltas. Skip if the prior window is empty —
     # "↑ ∞%" is not a useful chip.
-    return ExecutiveSummary(
+    summary = ExecutiveSummary(
         tenant_id=tenant.id,
         tenant_name=tenant.name,
         period_label=_format_period(start, end),
@@ -570,7 +746,7 @@ def build_executive_summary(
         samples_distributed=stats.samples_distributed,
         units_sold=stats.units_sold,
         conversion_pct=conv_cur,
-        top_stores=top_stores,
+        top_stores=_top_stores(stats.stores),
         top_bas=top_bas,
         photo_thumbnails=photo_thumbnails,
         field_leads=field_leads,
@@ -595,4 +771,81 @@ def build_executive_summary(
             if conv_cur is not None and conv_prev is not None
             else None
         ),
+    )
+    if not approved_only:
+        return summary
+    return _for_brand(summary, start, end, stats, prev, distributor_ids)
+
+
+def _for_brand(
+    summary: ExecutiveSummary,
+    start: datetime,
+    end: datetime,
+    stats: _WindowStats,
+    prev: _WindowStats,
+    distributor_ids: list[int] | None,
+) -> ExecutiveSummary:
+    """The parts of the approved-only build that differ from the staff one."""
+    from recaps.tenant_overview import (
+        _conversion_pct,
+        conversion_window_totals,
+        thin_period,
+    )
+
+    def conversion(first: datetime, after: datetime) -> tuple[float | None, dict]:
+        totals = conversion_window_totals(
+            summary.tenant_id,
+            first.date(),
+            (after - timedelta(days=1)).date(),
+            distributor_ids=distributor_ids,
+        )
+        return _conversion_pct(totals["sold"], totals["base"]), totals
+
+    pct, totals = conversion(start, end)
+    prev_start = start - (end - start)
+    prev_pct, prev_totals = conversion(prev_start, start)
+    # A week that is still being approved reads as a drop, or the one before
+    # it as a rise.
+    in_review = _any_in_review(summary.tenant_id, prev_start, end, distributor_ids)
+    names_someone = person_check(summary.tenant_id)
+    # Under ten recaps on either side, one busy store reads as a trend.
+    thin = in_review or (
+        thin_period(("now", stats.recap_count), ("before", prev.recap_count)) is not None
+    )
+    thin_conversion = in_review or (
+        thin_period(("now", totals["n"]), ("before", prev_totals["n"])) is not None
+    )
+    return replace(
+        summary,
+        approved_only=True,
+        note=IN_REVIEW_NOTE if in_review else None,
+        top_stores=_top_stores(
+            {
+                name: row
+                for name, row in stats.stores.items()
+                if name != UNKNOWN_STORE and not names_someone(name)
+            }
+        ),
+        top_bas=[],
+        photo_thumbnails=[p for p in summary.photo_thumbnails if not names_someone(p.store)],
+        field_leads=[
+            lead
+            for lead in summary.field_leads
+            if not names_someone(f"{lead.store} {lead.detail}")
+        ],
+        conversion_pct=pct,
+        conversion_pct_delta=(
+            round(pct - prev_pct, 1)
+            if pct is not None and prev_pct is not None and not thin_conversion
+            else None
+        ),
+        conversion_basis=(
+            f"{totals['sold']:,} sold of {totals['base']:,} counted for conversion"
+            if pct is not None
+            else None
+        ),
+        recap_count_delta=None if thin else summary.recap_count_delta,
+        consumer_reach_delta=None if thin else summary.consumer_reach_delta,
+        samples_distributed_delta=None if thin else summary.samples_distributed_delta,
+        units_sold_delta=None if thin else summary.units_sold_delta,
     )

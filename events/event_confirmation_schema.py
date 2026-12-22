@@ -28,6 +28,7 @@ from asgiref.sync import sync_to_async
 from strawberry import relay
 
 from events.staffing_board import _accessible_tenants, _iso
+from utils.graphql.ba_privacy import BaPrivate, short_ba_name
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import IsClientOrSparkAdmin
 
@@ -40,6 +41,11 @@ CONFIRMATION_HISTORY_LIMIT = 200
 # ---------------------------------------------------------------------------
 # Types
 # ---------------------------------------------------------------------------
+
+# Anyone but Ignite staff reads "First L." and no email (see ba_privacy).
+_short_name = BaPrivate(lambda row: short_ba_name(row.ba_name))
+_staff_text = BaPrivate("")
+
 
 @strawberry.type
 class ConfirmationTimezoneOption:
@@ -101,8 +107,8 @@ class ConfirmationShiftOption:
     timezone_id: strawberry.ID | None
     timezone_name: str
     products: list[str]
-    ba_name: str
-    ba_email: str
+    ba_name: str = strawberry.field(extensions=[_short_name])
+    ba_email: str = strawberry.field(extensions=[_staff_text])
     ambassador_event_uuid: strawberry.ID | None
 
 
@@ -111,14 +117,15 @@ class EventConfirmationStageStatus:
     stage: str
     sent_at: str | None
     attempts: int
-    last_error: str
+    # A mail server's error can repeat the address.
+    last_error: str = strawberry.field(extensions=[_staff_text])
 
 
 @strawberry.type
 class EventConfirmationRow:
     uuid: strawberry.ID
-    ba_name: str
-    ba_email: str
+    ba_name: str = strawberry.field(extensions=[_short_name])
+    ba_email: str = strawberry.field(extensions=[_staff_text])
     store_name: str
     address: str
     event_type_label: str
@@ -423,6 +430,8 @@ class EventConfirmationQueries:
                 raise ValueError("Invalid tenant id.")
             if not is_admin and tid not in (allowed or set()):
                 raise ValueError("Not allowed for this tenant.")
+            if not is_admin:
+                return []  # BA full names and emails: Ignite staff only
 
             now = dj_tz.now()
             events = list(
@@ -513,6 +522,8 @@ class EventConfirmationQueries:
                 raise ValueError("Invalid tenant id.")
             if not is_admin and tid not in (allowed or set()):
                 raise ValueError("Not allowed for this tenant.")
+            if not is_admin:
+                return []  # BA full names and emails: Ignite staff only
 
             rows = (
                 EventConfirmation.objects.filter(tenant_id=tid)
@@ -544,7 +555,7 @@ class EventConfirmationMutations:
         this row's own ``starts_at`` instead.
         """
         user = info.context.request.user
-        is_admin, allowed = await _accessible_tenants(user)
+        is_admin, _allowed = await _accessible_tenants(user)
 
         def _go():
             from ambassadors.models import AmbassadorEvent
@@ -555,7 +566,7 @@ class EventConfirmationMutations:
                 tid = resolve_id_to_int(input.tenant_id)
             except Exception:  # noqa: BLE001
                 return False, "Invalid tenant id.", None
-            if not is_admin and tid not in (allowed or set()):
+            if not is_admin:
                 return False, "Not allowed for this tenant.", None
 
             ba_name = (input.ba_name or "").strip()
@@ -674,7 +685,7 @@ class EventConfirmationMutations:
         already emailed to the BA survives.
         """
         user = info.context.request.user
-        is_admin, allowed = await _accessible_tenants(user)
+        is_admin, _allowed = await _accessible_tenants(user)
 
         def _go():
             from django.utils import timezone as dj_tz
@@ -689,7 +700,7 @@ class EventConfirmationMutations:
             )
             if confirmation is None:
                 return False, "Confirmation not found.", None
-            if not is_admin and confirmation.tenant_id not in (allowed or set()):
+            if not is_admin:
                 return False, "Not allowed for this tenant.", None
 
             if confirmation.cancelled_at is None:

@@ -334,7 +334,8 @@ class TestStaffingSuggestions(AmbassadorsGraphQLTestCase):
         assert int(rows[0]["baId"]) == self.high.id
 
     @pytest.mark.asyncio
-    async def test_graphql_client_can_see_own_tenant_event(self):
+    async def test_graphql_client_sees_no_shortlist(self):
+        # Names, contact details and ratings: Ignite staff only.
         result = await self._execute_query_authenticated(
             SUGGESTIONS_QUERY,
             {"eventId": str(self.event.uuid), "limit": 20},
@@ -342,9 +343,7 @@ class TestStaffingSuggestions(AmbassadorsGraphQLTestCase):
             self.endpoint_path,
         )
         assert result.errors is None, f"errored: {result.errors}"
-        rows = result.data["staffingSuggestions"]
-        ids = {int(r["baId"]) for r in rows}
-        assert ids == {self.high.id, self.low.id}
+        assert result.data["staffingSuggestions"] == []
 
     @pytest.mark.asyncio
     async def test_graphql_client_denied_other_tenant_event_empty(self):

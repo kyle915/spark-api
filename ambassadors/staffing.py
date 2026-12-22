@@ -207,6 +207,9 @@ class StaffingQueries:
             return None
 
         service = _StaffingService()
+        # The shortlist is a roster (name, email, phone, distance): staff only.
+        if not await service.is_admin_request(info):
+            return None
         scope_tenant_id = await service.resolve_scope_tenant_id(info)
 
         # Clamp limit to a sane window (the panel shows a shortlist).
@@ -402,6 +405,8 @@ class StaffingSuggestionQueries:
             return []
 
         service = _StaffingService()
+        if not await service.is_admin_request(info):
+            return []
         scope_tenant_id = await service.resolve_scope_tenant_id(info)
 
         try:

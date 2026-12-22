@@ -15,6 +15,7 @@ from datetime import date as _date
 import strawberry
 from strawberry.relay import to_base64
 
+from events.distributor_scope import distributor_rows_q, event_distributor_q
 from events.models import Event
 from utils.db import run_offthread
 from utils.graphql.permissions import (
@@ -66,7 +67,10 @@ class StaffingBoardShift:
 
 
 async def _accessible_tenants(user):
-    """(is_admin_access, allowed_tenant_ids_or_None). None = all tenants."""
+    """(is_admin_access, allowed_tenant_ids_or_None). None = all tenants.
+
+    Only an active membership counts: a person switched off for a brand must
+    lose it everywhere this is used."""
     rs, st, su, em = await resolve_request_user_access(user)
     if _is_admin_access(rs, st, su, em):
         return True, None
@@ -74,7 +78,7 @@ async def _accessible_tenants(user):
 
     tids = await run_offthread(
         lambda: set(
-            TenantedUser.objects.filter(user=user).values_list(
+            TenantedUser.objects.filter(user=user, is_active=True).values_list(
                 "tenant_id", flat=True
             )
         )
@@ -114,7 +118,10 @@ class StaffingBoardQueries:
         tenant_id: strawberry.ID | None = None,
     ) -> list[StaffingBoardShift]:
         """Shifts in [start_date, end_date] (inclusive, by event date) with
-        their assigned BAs. Tenant-scoped; capped at 600 shifts."""
+        their assigned BAs. Tenant-scoped; capped at 600 shifts.
+
+        A brand user gets approved bookings only, names as "First L.", and a
+        distributor user only their own distributor's events."""
         user = info.context.request.user
         is_admin, allowed = await _accessible_tenants(user)
         resolved_tid = None
@@ -143,11 +150,15 @@ class StaffingBoardQueries:
             )
             if not is_admin:
                 qs = qs.filter(tenant_id__in=(allowed or set()))
+                own = distributor_rows_q(user, event_distributor_q)
+                if own is not None:
+                    qs = qs.filter(own)
             elif resolved_tid is not None:
                 qs = qs.filter(tenant_id=resolved_tid)
 
             from academy.readiness import certified_ambassador_ids_for_tenant
             from events.map_points import event_map_points
+            from recaps.pdf import client_safe_ba_name
 
             events = list(qs[:600])
             points = event_map_points(events)  # one query for the board
@@ -175,10 +186,14 @@ class StaffingBoardQueries:
                 assigned: list[StaffingBoardBA] = []
                 approved_count = 0
                 for ae in ev.ambassadors_events.all():
+                    if not is_admin and not ae.is_approved:
+                        continue
                     amb = ae.ambassador
                     user_ = getattr(amb, "user", None)
                     nm = ""
-                    if user_:
+                    if user_ and not is_admin:
+                        nm = client_safe_ba_name(user_.first_name, user_.last_name)
+                    elif user_:
                         nm = (
                             f"{user_.first_name or ''} {user_.last_name or ''}".strip()
                             or (user_.email or "")

@@ -72,11 +72,15 @@ class ChatMutations:
         for a per-job thread; omit it for the general thread.
 
         Ambassador caller: ambassador_uuid is ignored (we use the
-        caller's own Ambassador row). job_uuid optional.
+        caller's own Ambassador row). job_uuid optional, and only for a job
+        they were invited to, applied to or are booked on.
+
+        Anyone else (a brand or distributor login) is refused.
         """
         user, amb, is_ba, is_admin, _ = await services.resolve_caller_context(info)
         if user is None:
             raise GraphQLError("Authentication required.")
+        services.require_chat_side(is_ambassador=is_ba, is_admin=is_admin)
 
         @sync_to_async
         def _resolve_ids():
@@ -87,6 +91,9 @@ class ChatMutations:
                 if amb is None:
                     raise GraphQLError("No Ambassador row for caller.")
                 target_amb = amb
+            elif not is_admin:
+                # A brand login is neither side of a chat, on any brand's job.
+                raise GraphQLError("Chat is for Ignite staff and ambassadors.")
             else:
                 if not input.ambassador_uuid:
                     raise GraphQLError("ambassador_uuid is required for admin callers.")
@@ -100,9 +107,13 @@ class ChatMutations:
             job_obj = None
             if input.job_uuid:
                 job_obj = Job.objects.filter(uuid=str(input.job_uuid)).only(
-                    "id", "tenant_id"
+                    "id", "tenant_id", "event_id"
                 ).first()
-                if job_obj is None:
+                # An ambassador may only name a job they are on. Any other job
+                # gets the same answer as one that does not exist.
+                if job_obj is None or (
+                    is_ba and not services.ambassador_is_on_job(target_amb.id, job_obj)
+                ):
                     raise GraphQLError("Job not found.")
                 job_id = job_obj.id
 
@@ -167,6 +178,7 @@ class ChatMutations:
         user, amb, is_ba, is_admin, _ = await services.resolve_caller_context(info)
         if user is None:
             raise GraphQLError("Authentication required.")
+        services.require_chat_side(is_ambassador=is_ba, is_admin=is_admin)
 
         @sync_to_async
         def _load_thread():
@@ -411,6 +423,7 @@ class ChatMutations:
         user, amb, is_ba, is_admin, _ = await services.resolve_caller_context(info)
         if user is None:
             raise GraphQLError("Authentication required.")
+        services.require_chat_side(is_ambassador=is_ba, is_admin=is_admin)
 
         @sync_to_async
         def _resolve_thread():

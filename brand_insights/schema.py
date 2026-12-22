@@ -16,6 +16,7 @@ Staff is decided from the database, as for weekly summaries
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 
 import strawberry
 from asgiref.sync import sync_to_async
@@ -127,6 +128,7 @@ def _brand_item(
     latest_actions=None,
     known_stores=None,
     evidence_by_id=None,
+    clean: Callable[[str], str] = str,
 ) -> StoreInsight:
     from pilot.actions import (
         build_store_evidence_for_insight,
@@ -166,8 +168,8 @@ def _brand_item(
         id=strawberry.ID(f"{_ID_PREFIX}{row.id}"),
         kind=row.kind,
         code=row.code,
-        subject=row.subject,
-        text=row.body,
+        subject=clean(row.subject),
+        text=clean(row.body),
         period_start=row.period_start.isoformat(),
         period_end=row.period_end.isoformat(),
         is_draft=row.status != "published",
@@ -237,6 +239,7 @@ class BrandInsightQueries:
             from brand_insights.service import brand_view
             from pilot.models import StoreRecommendationAction
             from pilot.permissions import resolve_workspace_access
+            from spark_mcp.privacy import Scrubber
             from tenants.models import Tenant
 
             tenant_obj = Tenant.objects.filter(id=target).first()
@@ -279,6 +282,7 @@ class BrandInsightQueries:
                 build_store_evidence_batch,
             )
 
+            clean = str if staff else Scrubber(tenant_obj.id).text
             view = brand_view(target, include_drafts=staff)
             all_rows = list(view["recommendations"]) + list(view["alerts"])
             known_stores = (
@@ -297,6 +301,7 @@ class BrandInsightQueries:
                         latest_actions=latest_actions,
                         known_stores=known_stores,
                         evidence_by_id=evidence_by_id,
+                        clean=clean,
                     )
                     for r in view["recommendations"]
                 ],
@@ -307,6 +312,7 @@ class BrandInsightQueries:
                         latest_actions=latest_actions,
                         known_stores=known_stores,
                         evidence_by_id=evidence_by_id,
+                        clean=clean,
                     )
                     for r in view["alerts"]
                 ],

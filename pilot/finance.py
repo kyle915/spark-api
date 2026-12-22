@@ -11,6 +11,7 @@ from decimal import Decimal
 from typing import Any
 
 from django.db import IntegrityError, transaction
+from django.db.models import Q, QuerySet
 from django.utils import timezone
 
 from billing.models import InvoiceLineItem
@@ -951,6 +952,42 @@ FINANCE_QUEUE_DEFAULT_LIMIT = 200
 FINANCE_QUEUE_MAX_LIMIT = 500
 
 
+def visible_finance_exceptions(
+    access: ResolvedWorkspaceAccess,
+) -> QuerySet[FinanceException]:
+    """The brand's exceptions. One raised from a receipt is for Ignite staff
+    until the brand can open that receipt's recap: approved, not archived."""
+    qs = FinanceException.objects.filter(tenant=access.tenant)
+    if access.is_ignite_admin:
+        return qs
+    return qs.filter(
+        Q(recap_file__custom_recap__isnull=True)
+        | Q(
+            recap_file__custom_recap__approved=True,
+            recap_file__custom_recap__archived_at__isnull=True,
+        )
+    )
+
+
+def visible_cost_evidence(
+    access: ResolvedWorkspaceAccess,
+) -> QuerySet[CostEvidenceLink]:
+    """The proof behind a cost line, by the same rule: a receipt photo is for
+    Ignite staff until the brand can open its recap."""
+    qs = CostEvidenceLink.objects.select_related("recap_file")
+    if access.is_ignite_admin:
+        return qs
+    for recap in (
+        "recap_file__custom_recap",
+        "receipt_reading__custom_recap_file__custom_recap",
+    ):
+        qs = qs.filter(
+            Q(**{f"{recap}__isnull": True})
+            | Q(**{f"{recap}__approved": True, f"{recap}__archived_at__isnull": True})
+        )
+    return qs
+
+
 def list_finance_exceptions(
     access: ResolvedWorkspaceAccess,
     *,
@@ -973,7 +1010,7 @@ def list_finance_exceptions(
         feature_label="Finance review queue",
         required_plan="pro",
     )
-    qs = FinanceException.objects.select_related(
+    qs = visible_finance_exceptions(access).select_related(
         "canonical_visit",
         "cost_line",
         "provider",
@@ -985,7 +1022,7 @@ def list_finance_exceptions(
         "audits__actor",
         "cost_line__evidence_links",
         "cost_line__evidence_links__receipt_reading",
-    ).filter(tenant=access.tenant)
+    )
     if exception_type:
         qs = qs.filter(exception_type=exception_type)
     if status:
@@ -1022,7 +1059,9 @@ def list_operational_field_notices(
         kind__in=OPERATIONAL_ADVISORY_FLAG_KINDS,
     )
     if not access.is_ignite_admin:
-        flags_qs = flags_qs.exclude(kind=RecapFlag.KIND_LATE_STAFF_FILING)
+        flags_qs = flags_qs.exclude(kind=RecapFlag.KIND_LATE_STAFF_FILING).filter(
+            custom_recap__approved=True, custom_recap__archived_at__isnull=True
+        )
     if visit_uuid:
         visit = CanonicalVisit.objects.filter(
             tenant=access.tenant, uuid=visit_uuid

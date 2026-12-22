@@ -736,7 +736,7 @@ def test_recap_deck_ready_notification_sends_push_and_email_and_fails_open():
         "pilot.models.WorkspaceMembership.objects.filter", return_value=ws_qs
     ), patch("ambassadors.models.PushNotification.objects.bulk_create") as mock_push, patch.object(
         Mailer, "send", autospec=True, side_effect=_capture_send
-    ):
+    ), patch("recaps.client_recap_draft.person_check", return_value=lambda _text: False):
         stats = _notify_brand_recap_deck_ready(draft)
 
     assert stats["push_count"] == 2

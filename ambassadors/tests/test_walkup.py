@@ -27,12 +27,12 @@ class TestWalkupFlow(AmbassadorsGraphQLTestCase):
         uid = str(uuid.uuid4())[:8]
 
         # Admin/client user for the tenant (drives generate/confirm/list).
-        self.client_user = self.create_user(
+        self.staff_user = self.create_user(
             username=f"walkup_client_{uid}@test.com",
             email=f"walkup_client_{uid}@test.com",
-            role=self.roles["client"],
+            role=self.roles["spark_admin"],
         )
-        self.create_tenanted_user(self.client_user, self.tenant)
+        self.create_tenanted_user(self.staff_user, self.tenant)
 
         # A brand-new (inactive) BA — the "pending review" path.
         self.new_user = self.create_user(
@@ -75,7 +75,7 @@ class TestWalkupFlow(AmbassadorsGraphQLTestCase):
         res = await self._execute_mutation_authenticated(
             mutation,
             {"input": {"eventUuid": str(self.event.uuid)}},
-            self.client_user,
+            self.staff_user,
             self.endpoint_clients,
         )
         assert res.errors is None, res.errors
@@ -155,7 +155,7 @@ class TestWalkupFlow(AmbassadorsGraphQLTestCase):
             }
         """
         res = await self._execute_query_authenticated(
-            list_q, {"status": "confirmed"}, self.client_user, self.endpoint_clients
+            list_q, {"status": "confirmed"}, self.staff_user, self.endpoint_clients
         )
         assert res.errors is None, res.errors
         assert res.data["pendingWalkupCount"] == 0
@@ -177,7 +177,7 @@ class TestWalkupFlow(AmbassadorsGraphQLTestCase):
         res = await self._execute_mutation_authenticated(
             confirm_m,
             {"input": {"ambassadorEventUuid": ae_uuid}},
-            self.client_user,
+            self.staff_user,
             self.endpoint_clients,
         )
         assert res.errors is None, res.errors
@@ -197,7 +197,7 @@ class TestWalkupFlow(AmbassadorsGraphQLTestCase):
         res = await self._execute_mutation_authenticated(
             reject_m,
             {"input": {"ambassadorEventUuid": ae_uuid}},
-            self.client_user,
+            self.staff_user,
             self.endpoint_clients,
         )
         assert res.errors is None, res.errors

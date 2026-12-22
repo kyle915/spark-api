@@ -23,6 +23,7 @@ from __future__ import annotations
 from unittest.mock import patch
 
 import pytest
+from asgiref.sync import sync_to_async
 
 from ambassadors.models import FileType
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
@@ -736,6 +737,8 @@ class TestRecapQualityResolver(AmbassadorsGraphQLTestCase):
 
     @pytest.mark.asyncio
     async def test_client_reads_own_recap(self):
+        self.recap.approved = True
+        await sync_to_async(self.recap.save)(update_fields=["approved"])
         result = await self._execute_query_authenticated(
             QUALITY_QUERY,
             {"recapId": str(self.recap.id), "isCustom": False},

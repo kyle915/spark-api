@@ -524,16 +524,19 @@ def test_notify_pitch_deck_opened_throttles_duplicate_alerts(monkeypatch):
         def values_list(self, *_a, **_k):
             return list(self._values)
 
+    monkeypatch.setattr(
+        "events.distributor_scope.hears_about_brand", lambda *_a, **_kw: None
+    )
     monkeypatch.setattr(User.objects, "filter", lambda **_kw: _ExistsQS())
     monkeypatch.setattr(
         TenantedUser.objects,
         "filter",
-        lambda **_kw: _FakeQS([201]),
+        lambda *_a, **_kw: _FakeQS([201]),
     )
     monkeypatch.setattr(
         WorkspaceMembership.objects,
         "filter",
-        lambda **kw: _FakeQS([201, 202] if kw.get("status") == WorkspaceMembership.STATUS_ACTIVE else []),
+        lambda *_a, **kw: _FakeQS([201, 202] if kw.get("status") == WorkspaceMembership.STATUS_ACTIVE else []),
     )
     monkeypatch.setattr(
         PushNotification.objects,
@@ -559,6 +562,7 @@ def test_notify_pitch_deck_opened_throttles_duplicate_alerts(monkeypatch):
         "screen": "reports",
         "deckUuid": "deck-uuid-8841",
         "retailer": "H-E-B",
+        "tenantId": "55",
     }
 
     # Immediate repeat within 4h is throttled via cache.add

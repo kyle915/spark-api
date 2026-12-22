@@ -25,6 +25,7 @@ from graphql import GraphQLError
 from strawberry import relay
 
 from events import models
+from events.distributor_scope import user_distributor_ids
 from events.plan_actuals import (
     RECAP_RELATED,
     Total,
@@ -58,6 +59,7 @@ from recaps import plan_metrics as pm
 from recaps.models import CustomRecap, PlanRecapLink, Recap
 from tenants.models import TenantedUser
 from utils.db import run_offthread
+from utils.graphql.ba_privacy import short_ba_name
 from utils.graphql.inputs import SparkGraphQLInput
 from utils.graphql.mixins import SparkGraphQLMixin, resolve_id_to_int
 from utils.graphql.permissions import (
@@ -806,7 +808,7 @@ def build_recap_suggestions(plan_id: str) -> list[PlanRecapSuggestionType]:
     return out
 
 
-def _results_type(payload: dict) -> PlanResultsType:
+def _results_type(payload: dict, *, is_admin: bool) -> PlanResultsType:
     return PlanResultsType(
         plan_id=payload["plan_id"],
         plan_name=payload["plan_name"],
@@ -832,7 +834,7 @@ def _results_type(payload: dict) -> PlanResultsType:
                 uuid=r["uuid"],
                 name=r["name"],
                 date=r["date"],
-                ba_name=r["ba_name"],
+                ba_name=r["ba_name"] if is_admin else short_ba_name(r["ba_name"]),
                 status=r["status"],
                 auto=r["auto"],
                 href=r["href"],
@@ -845,9 +847,18 @@ def _results_type(payload: dict) -> PlanResultsType:
 
 def _results_for(user, plan_id: str, is_admin: bool) -> PlanResultsType:
     plan = _FM.objects.filter(uuid=plan_id).first() if plan_id else None
-    if plan is None or (not is_admin and not _can_view_plan(user, plan)):
+    # The results are the whole brand's, so a distributor login has none here.
+    if plan is None or (
+        not is_admin
+        and (
+            not _can_view_plan(user, plan)
+            or user_distributor_ids(user, getattr(plan, "tenant_id", None), is_admin=False)
+        )
+    ):
         raise PlanResultsError("That plan isn't available.")
-    return _results_type(build_plan_results(plan, is_admin=is_admin))
+    return _results_type(
+        build_plan_results(plan, is_admin=is_admin), is_admin=is_admin
+    )
 
 
 @strawberry.type

@@ -21,6 +21,7 @@ from django.utils import timezone
 from graphql import GraphQLError
 
 from events.demo_cancel import request_display_code
+from events.distributor_scope import caller_distributor_ids, recap_distributor_q
 from events.field_marketing import (
     MARKETS,
     FieldMarketingError,
@@ -42,6 +43,7 @@ from events.torch_retail_routing import (
 from recaps import plan_metrics as pm
 from recaps.models import CustomRecap, Recap
 from recaps.recap_types import with_recap_type
+from utils.graphql.ba_privacy import short_ba_name
 from utils.graphql.mixins import SparkGraphQLMixin
 from utils.graphql.permissions import StrictIsAuthenticated
 
@@ -116,7 +118,13 @@ def _int(metric) -> int | None:
     return None if metric is None or metric.value is None else int(round(metric.value))
 
 
-def _recaps(tenant, lo: date, hi: date, types: set[str]):
+def _recaps(
+    tenant,
+    lo: date,
+    hi: date,
+    types: set[str],
+    distributor_ids: list[int] | None = None,
+):
     start = timezone.make_aware(datetime.combine(lo - timedelta(days=1), datetime.min.time()))
     end = timezone.make_aware(datetime.combine(hi + timedelta(days=2), datetime.min.time()))
     common = {"approved": True, "archived_at__isnull": True}
@@ -132,6 +140,8 @@ def _recaps(tenant, lo: date, hi: date, types: set[str]):
         *RECAP_RELATED, "plan_link__plan"
     )
     for kind, qs in ((pm.KIND_CUSTOM, custom), (pm.KIND_LEGACY, legacy)):
+        if distributor_ids:
+            qs = qs.filter(recap_distributor_q(distributor_ids))
         qs = (
             with_recap_type(qs)
             .filter(_recap_type__in=sorted(types))
@@ -199,6 +209,7 @@ def list_event_recaps(
     markets: list[str] | None = None,
     types: list[str] | None = None,
     attached: str | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> dict:
     lo, hi = _window(month, start, end)
     market_map = _markets(tenant)
@@ -209,7 +220,7 @@ def list_event_recaps(
         raise FieldMarketingError("Pick attached or not attached.")
 
     rows: list[EventRecapRow] = []
-    for kind, recap in _recaps(tenant, lo, hi, picked_types):
+    for kind, recap in _recaps(tenant, lo, hi, picked_types, distributor_ids):
         if not lo <= recap_day(recap) <= hi:
             continue
         row = _row(kind, recap, market_map, tenant=tenant)
@@ -292,13 +303,19 @@ class FieldMarketingRecapQueries:
                 markets=markets,
                 types=types,
                 attached=attached,
+                distributor_ids=await caller_distributor_ids(info, tenant.id),
             )
         except FieldMarketingError as exc:
             raise GraphQLError(str(exc)) from exc
+        is_admin = await _is_admin(user)
+        rows = [FieldMarketingEventRecapType(**vars(row)) for row in payload["rows"]]
+        if not is_admin:
+            for row in rows:
+                row.ba_name = short_ba_name(row.ba_name)
         return FieldMarketingEventRecapsType(
             start=payload["start"],
             end=payload["end"],
-            can_attach=await _is_admin(user),
+            can_attach=is_admin,
             truncated=payload["truncated"],
-            rows=[FieldMarketingEventRecapType(**vars(row)) for row in payload["rows"]],
+            rows=rows,
         )

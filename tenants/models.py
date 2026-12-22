@@ -742,12 +742,14 @@ class ClientReportSubscription(models.Model):
 def monthly_report_subscriber_emails(tenant) -> list[str]:
     """Emails of people who subscribed THEMSELVES to ``tenant``'s monthly
     report and can still see that brand: an active user who is either an
-    active member of the tenant or Ignite staff. Deduped, lower-cased order
-    of first appearance."""
+    active member of the tenant (not a distributor login) or Ignite staff.
+    Deduped, lower-cased order of first appearance."""
+    from events.distributor_scope import hears_about_brand  # lazy: avoid cycles
     from utils.graphql.permissions import user_grants_ignite_admin  # lazy: avoid cycles
 
     subs = (
         ClientReportSubscription.objects.filter(
+            hears_about_brand(),
             tenant=tenant, monthly_report=True, user__is_active=True
         )
         .select_related("user", "user__role")

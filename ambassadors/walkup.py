@@ -410,7 +410,11 @@ class BulkWalkupActionResponse:
 
 
 async def _admin_scope(user):
-    """(is_admin_access, allowed_tenant_ids_or_None). None = all tenants."""
+    """(is_admin_access, allowed_tenant_ids_or_None). None = all tenants.
+
+    Walk-ups are an Ignite staff queue: unapproved people, with their full
+    name, email, phone and where they stood. Nobody else has any scope here,
+    not even over their own brand."""
     from utils.graphql.permissions import (
         _is_admin_access,
         resolve_request_user_access,
@@ -419,16 +423,7 @@ async def _admin_scope(user):
     rs, st, su, em = await resolve_request_user_access(user)
     if _is_admin_access(rs, st, su, em):
         return True, None
-    from tenants.models import TenantedUser
-
-    tids = await sync_to_async(
-        lambda: list(
-            TenantedUser.objects.filter(user=user).values_list(
-                "tenant_id", flat=True
-            )
-        )
-    )()
-    return False, set(tids)
+    return False, set()
 
 
 def _preload_walkup_rows(amb_events: list) -> dict:

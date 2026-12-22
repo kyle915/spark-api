@@ -278,7 +278,7 @@ def _public_report_sync(token: str) -> HttpResponse:
         report_dict = cached_tenant_report(
             "public_campaign_report",
             int(tenant_id),
-            {"rid": int(request_id), "u": updated_str, "v": 2},
+            {"rid": int(request_id), "u": updated_str, "v": 3},
             _compute_dict,
             ttl=180,
             deepcopy_result=False,

@@ -611,10 +611,14 @@ def _figures(consumers, units, base) -> dict:
     }
 
 
-def _facts(tenant_id: int, flt: dict) -> list[dict]:
+def _facts(
+    tenant_id: int, flt: dict, distributor_ids: list[int] | None = None
+) -> list[dict]:
     from recaps.explain_facts import recap_facts
 
-    return recap_facts(tenant_id, flt["date_from"], flt["date_to"])
+    return recap_facts(
+        tenant_id, flt["date_from"], flt["date_to"], distributor_ids=distributor_ids
+    )
 
 
 def _geo(address, state_code, location_name) -> tuple[str, str]:
@@ -633,13 +637,20 @@ def _first(*names) -> str:
     return ""
 
 
-def run_recaps(tenant_id: int, flt: dict, *, staff: bool) -> tuple[list[ListSearchRow], int]:
+def run_recaps(
+    tenant_id: int,
+    flt: dict,
+    *,
+    staff: bool,
+    distributor_ids: list[int] | None = None,
+) -> tuple[list[ListSearchRow], int]:
     """Recaps of one tenant that match ``flt``, newest event first."""
+    from events.distributor_scope import recap_distributor_q
     from recaps.models import CustomRecap, Recap
     from recaps.recap_types import with_recap_type
 
     status = flt["status"] if staff else STATUS_APPROVED
-    by_key = {(r["kind"], r["id"]): r for r in _facts(tenant_id, flt)}
+    by_key = {(r["kind"], r["id"]): r for r in _facts(tenant_id, flt, distributor_ids)}
     found: list[tuple] = []
     for kind, model, tenant_filter, samples in (
         ("custom", CustomRecap, {"tenant_id": tenant_id}, "custom_recap_product_sample"),
@@ -654,6 +665,8 @@ def run_recaps(tenant_id: int, flt: dict, *, staff: bool) -> tuple[list[ListSear
             qs = qs.filter(approved=False, archived_at__isnull=True)
         elif status == STATUS_ARCHIVED:
             qs = qs.filter(archived_at__isnull=False)
+        if distributor_ids:
+            qs = qs.filter(recap_distributor_q(distributor_ids))
         qs = _in_window(qs.filter(_place_q(flt, "event__")), "event__", flt)
         if flt["product"]:
             qs = qs.filter(**{f"{samples}__product__name__icontains": flt["product"]})
@@ -733,15 +746,18 @@ def run_recaps(tenant_id: int, flt: dict, *, staff: bool) -> tuple[list[ListSear
     return [row for _day, _id, row in out[:MAX_ROWS]], len(out)
 
 
-def run_events(tenant_id: int, flt: dict) -> tuple[list[ListSearchRow], int]:
+def run_events(
+    tenant_id: int, flt: dict, *, distributor_ids: list[int] | None = None
+) -> tuple[list[ListSearchRow], int]:
     """Events of one tenant that match ``flt``, newest first. An event's
     figures are the sum of its approved recaps'."""
+    from events.distributor_scope import event_distributor_q
     from events.models import Event
     from recaps.models import CustomRecapProductSample, ProductSamples
     from recaps.recap_types import RECAP_TYPE_RETAIL, recap_type_for_name
 
     totals: dict[int, dict] = {}
-    for fact in _facts(tenant_id, flt):
+    for fact in _facts(tenant_id, flt, distributor_ids):
         held = totals.setdefault(
             fact["event_id"], {"recaps": 0, "consumers": None, "units": None, "base": None}
         )
@@ -753,6 +769,8 @@ def run_events(tenant_id: int, flt: dict) -> tuple[list[ListSearchRow], int]:
     qs = Event.objects.filter(tenant_id=tenant_id).filter(
         Q(request__isnull=True) | Q(request__deleted_at__isnull=True)
     )
+    if distributor_ids:
+        qs = qs.filter(event_distributor_q(distributor_ids))
     qs = _in_window(qs.filter(_place_q(flt, "")), "", flt)
     if flt["product"]:
         term = flt["product"]
@@ -866,6 +884,7 @@ def search(
     filter_raw: dict | None,
     staff: bool,
     user_id: int | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> ListSearchResult:
     interpreted = False
     model_available = True
@@ -905,9 +924,11 @@ def search(
         )
     try:
         if list_name == LIST_EVENTS:
-            rows, total = run_events(tenant_id, flt)
+            rows, total = run_events(tenant_id, flt, distributor_ids=distributor_ids)
         else:
-            rows, total = run_recaps(tenant_id, flt, staff=staff)
+            rows, total = run_recaps(
+                tenant_id, flt, staff=staff, distributor_ids=distributor_ids
+            )
     except Exception:  # noqa: BLE001
         logger.exception("list search failed tenant=%s list=%s", tenant_id, list_name)
         rows, total, reason = [], 0, "The search could not be run."
@@ -956,8 +977,9 @@ class ListSearchQueries:
         Send ``filter`` to search by hand or to correct a reading: the
         sentence is then ignored and no model is called. Send ``question``
         alone to have it read into a filter first. Null when the caller has
-        no brand to search.
+        no brand to search. A distributor login searches its own events.
         """
+        from events.distributor_scope import caller_distributor_ids
         from recaps.explain_schema import _scope
 
         list_name = (list or "").strip().lower()
@@ -968,6 +990,7 @@ class ListSearchQueries:
             return None
         user_id = getattr(info.context.request.user, "id", None)
         raw = _input_to_raw(filter) if filter is not None else None
+        distributor_ids = await caller_distributor_ids(info, target)
 
         def _go() -> ListSearchResult:
             return search(
@@ -977,6 +1000,7 @@ class ListSearchQueries:
                 filter_raw=raw,
                 staff=staff,
                 user_id=user_id,
+                distributor_ids=distributor_ids,
             )
 
         try:

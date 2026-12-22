@@ -27,6 +27,7 @@ import logging
 import strawberry
 from asgiref.sync import sync_to_async
 
+from events.distributor_scope import caller_distributor_ids
 from utils.graphql.inputs import SparkGraphQLInput
 from utils.graphql.mixins import SparkGraphQLMixin, resolve_id_to_int
 from utils.graphql.permissions import (
@@ -172,8 +173,9 @@ class SupportTicketQueries:
 
         Tenant-scoped: clients see only their own tenant's tickets (the
         ``tenantId`` argument is overridden to their tenant); admins see the
-        requested tenant's tickets. Never raises — returns ``[]`` for an
-        out-of-scope request or on error.
+        requested tenant's tickets, and a distributor login the ones it sent
+        itself. Never raises — returns ``[]`` for an out-of-scope request or
+        on error.
         """
         scope = _SupportTicketScope()
         try:
@@ -182,14 +184,13 @@ class SupportTicketQueries:
             return []
         if resolved is None:
             return []
+        rows = SupportTicket.objects.filter(tenant_id=resolved)
+        if await caller_distributor_ids(info, resolved):
+            rows = rows.filter(created_by_id=info.context.request.user.id)
 
         @sync_to_async
         def _load() -> list[SupportTicket]:
-            return list(
-                SupportTicket.objects.filter(tenant_id=resolved).select_related(
-                    "tenant", "created_by"
-                )
-            )
+            return list(rows.select_related("tenant", "created_by"))
 
         try:
             return await _load()

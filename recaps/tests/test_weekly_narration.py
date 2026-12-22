@@ -173,10 +173,10 @@ class TestWeeklyNarrationJob(AmbassadorsGraphQLTestCase):
         payload = admin.data["tenantWeeklyNarration"]
         assert payload["filedRecaps"] == 1
         assert "1 filed recaps" in payload["body"]
+        # Written for Ignite ops and built from every filed recap, approved or
+        # not, so a brand user gets nothing: not their own, not another brand's.
         assert client.errors is None, client.errors
-        client_payload = client.data["tenantWeeklyNarration"]
-        assert client_payload["body"] == payload["body"]
-        assert client_payload["filedRecaps"] == 1
+        assert client.data["tenantWeeklyNarration"] is None
 
         other = await sync_to_async(self.create_tenant)(name="Other Narration Brand")
         await sync_to_async(TenantWeeklyNarration.objects.create)(
@@ -195,10 +195,7 @@ class TestWeeklyNarrationJob(AmbassadorsGraphQLTestCase):
             self.endpoint_path,
         )
         assert other_read.errors is None, other_read.errors
-        pinned = other_read.data["tenantWeeklyNarration"]
-        assert pinned["body"] == payload["body"]
-        assert "Other brand" not in pinned["body"]
-        assert pinned["filedRecaps"] == 1
+        assert other_read.data["tenantWeeklyNarration"] is None
 
 
 @override_settings(INTERNAL_CRON_SECRET="test-cron-secret-value-only-for-tests")

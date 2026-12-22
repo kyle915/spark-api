@@ -315,8 +315,10 @@ def admin_recipients_for_tenant(tenant: Tenant) -> list[str]:
     no-mail admin (e.g. a view-only creative login) isn't mailed by
     this one path while every CC list drops them.
     """
+    from events.distributor_scope import hears_about_brand
+
     qs = (
-        TenantedUser.objects.filter(tenant=tenant, is_active=True)
+        TenantedUser.objects.filter(hears_about_brand(), tenant=tenant, is_active=True)
         .select_related("user", "user__role")
         .filter(
             Q(user__role__slug=Role.SPARK_ADMIN_SLUG)

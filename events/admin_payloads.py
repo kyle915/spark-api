@@ -16,6 +16,7 @@ from django.db.models.functions import Coalesce
 from django.utils import timezone
 from strawberry.relay import to_base64
 
+from events.distributor_scope import event_distributor_q, recap_distributor_q
 from events.models import Event, Request, Retailer
 from events.types import _serialize_dt
 from recaps.filed import (
@@ -40,10 +41,14 @@ def _status_q(*slugs: str) -> Q:
     return q
 
 
-def scoped_requests(tenant_id: int | None) -> QuerySet[Request]:
+def scoped_requests(
+    tenant_id: int | None, distributor_ids: list[int] | None = None
+) -> QuerySet[Request]:
     qs = Request.objects.filter(deleted_at__isnull=True)
     if tenant_id is not None:
         qs = qs.filter(tenant_id=tenant_id)
+    if distributor_ids:
+        qs = qs.filter(distributor_id__in=distributor_ids)
     qs._spark_tenant_id = tenant_id
     return qs
 
@@ -64,6 +69,7 @@ def compute_sidebar_request_counts(
     now=None,
     tenant_id: int | None = None,
     skip_missing_recaps: bool = False,
+    distributor_ids: list[int] | None = None,
 ) -> SidebarRequestCountsData:
     """Badge integers that used to be tallied client-side off 2,000 rows.
 
@@ -79,6 +85,9 @@ def compute_sidebar_request_counts(
     custom, empty clock-out shells excluded — not Request rows with a Done
     status. Torch-style programs stay APPROVED with filed recaps; counting
     Done-status requests under-reports to zero.
+
+    ``distributor_ids`` holds the recap tallies to those distributors' events;
+    ``qs`` is already narrowed by the caller (``scoped_requests``).
     """
     now = now or timezone.now()
     today = now.date()
@@ -89,12 +98,16 @@ def compute_sidebar_request_counts(
     approval_q = _status_q(*APPROVAL_SLUGS)
     upcoming_q = _status_q(*UPCOMING_SLUGS)
 
+    own_events_q = event_distributor_q(distributor_ids) if distributor_ids else Q()
+    own_recaps_q = recap_distributor_q(distributor_ids) if distributor_ids else Q()
     recaps_due = (
         0
         if skip_missing_recaps
         else missing_recap_events_queryset(
             now=now, lookback_days=30, tenant_id=tenant_id
-        ).count()
+        )
+        .filter(own_events_q)
+        .count()
     )
 
     req_ids = qs.values("pk")
@@ -129,12 +142,12 @@ def compute_sidebar_request_counts(
         )
     done_30d = (
         Recap.objects.filter(legacy_scope_q)
-        .filter(not_deleted_req, archived_at__isnull=True)
+        .filter(not_deleted_req, own_recaps_q, archived_at__isnull=True)
         .filter(legacy_filed_q())
         .filter(event_in_window)
         .count()
         + CustomRecap.objects.filter(custom_scope_q)
-        .filter(not_deleted_req, archived_at__isnull=True)
+        .filter(not_deleted_req, own_recaps_q, archived_at__isnull=True)
         .filter(custom_filed_q())
         .filter(event_in_window)
         .count()
@@ -230,7 +243,9 @@ class AccountMapCoverageData:
     planned: int
 
 
-def _filed_retailer_event_pairs_qs(model, filed_q, tenant_id: int | None):
+def _filed_retailer_event_pairs_qs(
+    model, filed_q, tenant_id: int | None, distributor_ids: list[int] | None = None
+):
     """Distinct SQL (retailer_id, event_id) pairs for filed, non-archived recaps."""
     qs = model.objects.filter(
         filed_q,
@@ -239,6 +254,8 @@ def _filed_retailer_event_pairs_qs(model, filed_q, tenant_id: int | None):
     )
     if tenant_id is not None:
         qs = qs.filter(event__tenant_id=tenant_id)
+    if distributor_ids:
+        qs = qs.filter(recap_distributor_q(distributor_ids))
     return (
         qs.annotate(
             _resolved_retailer_id=Coalesce(
@@ -267,14 +284,18 @@ def _filed_request_event_pairs_qs(model, filed_q, tenant_id: int | None):
     return qs.values("event__request_id", "event_id").distinct().order_by()
 
 
-def retailer_visit_counts(tenant_id: int | None = None) -> dict[int, int]:
+def retailer_visit_counts(
+    tenant_id: int | None = None, distributor_ids: list[int] | None = None
+) -> dict[int, int]:
     """Distinct filed-recap events per roster Retailer id. Nothing estimated."""
     events_by_retailer: dict[int, set[int]] = {}
     for model, filed_q in (
         (Recap, legacy_filed_q()),
         (CustomRecap, custom_filed_q()),
     ):
-        for row in _filed_retailer_event_pairs_qs(model, filed_q, tenant_id):
+        for row in _filed_retailer_event_pairs_qs(
+            model, filed_q, tenant_id, distributor_ids
+        ):
             rid = row["_resolved_retailer_id"]
             ev_id = row["event_id"]
             if rid and ev_id:
@@ -296,7 +317,12 @@ def request_visit_counts(tenant_id: int | None = None) -> dict[int, int]:
     return {rid: len(ids) for rid, ids in counts.items()}
 
 
-def planned_retailer_ids(tenant_id: int | None = None, *, now=None) -> set[int]:
+def planned_retailer_ids(
+    tenant_id: int | None = None,
+    *,
+    now=None,
+    distributor_ids: list[int] | None = None,
+) -> set[int]:
     """Retailers with a future event/request — labelled Planned, never Sampled."""
     now = now or timezone.now()
     out: set[int] = set()
@@ -307,6 +333,9 @@ def planned_retailer_ids(tenant_id: int | None = None, *, now=None) -> set[int]:
     if tenant_id is not None:
         events = events.filter(tenant_id=tenant_id)
         requests = requests.filter(tenant_id=tenant_id)
+    if distributor_ids:
+        events = events.filter(event_distributor_q(distributor_ids))
+        requests = requests.filter(distributor_id__in=distributor_ids)
     for rid in events.values_list("retailer_id", "request__retailer_id").distinct():
         out.update(int(v) for v in rid if v)
     for rid in (
@@ -320,10 +349,22 @@ def planned_retailer_ids(tenant_id: int | None = None, *, now=None) -> set[int]:
 
 def _compute_account_map_coverage_uncached(
     tenant_id: int | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> AccountMapCoverageData:
     roster = Retailer.objects.all()
     if tenant_id is not None:
         roster = roster.filter(tenant_id=tenant_id)
+    if distributor_ids:
+        # A distributor's accounts are the stores its own requests and events
+        # name: a Retailer row itself has no distributor.
+        roster = roster.filter(
+            Q(pk__in=scoped_requests(tenant_id, distributor_ids).values("retailer_id"))
+            | Q(
+                pk__in=Event.objects.filter(
+                    event_distributor_q(distributor_ids)
+                ).values("retailer_id")
+            )
+        )
     roster_ids = list(roster.values_list("id", flat=True))
     if not roster_ids:
         return AccountMapCoverageData(
@@ -333,8 +374,8 @@ def _compute_account_map_coverage_uncached(
             never_visited=0,
             planned=0,
         )
-    visits = retailer_visit_counts(tenant_id)
-    planned = planned_retailer_ids(tenant_id)
+    visits = retailer_visit_counts(tenant_id, distributor_ids)
+    planned = planned_retailer_ids(tenant_id, distributor_ids=distributor_ids)
     sampled = repeat = never = 0
     for rid in roster_ids:
         cls = coverage_class_for(visits.get(int(rid), 0))
@@ -353,8 +394,11 @@ def _compute_account_map_coverage_uncached(
     )
 
 
-def compute_account_map_coverage(tenant_id: int | None = None) -> AccountMapCoverageData:
-    """Roster-wide coverage counts for one tenant (all tenants when None)."""
+def compute_account_map_coverage(
+    tenant_id: int | None = None, distributor_ids: list[int] | None = None
+) -> AccountMapCoverageData:
+    """Roster-wide coverage counts for one tenant (all tenants when None), or
+    for the accounts of ``distributor_ids``."""
     if tenant_id is None:
         return _compute_account_map_coverage_uncached(None)
     from recaps.report_cache import cached_tenant_report
@@ -362,8 +406,13 @@ def compute_account_map_coverage(tenant_id: int | None = None) -> AccountMapCove
     return cached_tenant_report(
         "accountMapCoverage",
         int(tenant_id),
-        {"day": timezone.localdate().isoformat()},
-        lambda: _compute_account_map_coverage_uncached(int(tenant_id)),
+        {
+            "day": timezone.localdate().isoformat(),
+            "distributors": distributor_ids or [],
+        },
+        lambda: _compute_account_map_coverage_uncached(
+            int(tenant_id), distributor_ids
+        ),
         deepcopy_result=False,
         domain="core_recaps",
     )
@@ -459,7 +508,9 @@ def _infer_tenant_id(qs: QuerySet[Request], explicit: int | None = None) -> int 
     return None
 
 
-def _placed_requestless_filed_events_qs(tenant_id: int | None):
+def _placed_requestless_filed_events_qs(
+    tenant_id: int | None, distributor_ids: list[int] | None = None
+):
     has_filed = Exists(
         Recap.objects.filter(
             event_id=OuterRef("pk"), archived_at__isnull=True
@@ -477,6 +528,8 @@ def _placed_requestless_filed_events_qs(tenant_id: int | None):
     )
     if tenant_id is not None:
         qs = qs.filter(tenant_id=tenant_id)
+    if distributor_ids:
+        qs = qs.filter(event_distributor_q(distributor_ids))
     return qs
 
 
@@ -485,6 +538,7 @@ def _extra_event_pin_candidates(
     *,
     tenant_id: int | None,
     stores=None,
+    distributor_ids: list[int] | None = None,
 ) -> list[tuple]:
     """Return ``[(ev, skey, lat, lng, source, res_name, res_addr, recap_meta), ...]``
     for placed request-less filed-recap Events that do not duplicate an already-placed
@@ -495,7 +549,7 @@ def _extra_event_pin_candidates(
     from events.us_state_bounds import point_matches_expected_state, trusted_account_map_point
 
     events = list(
-        _placed_requestless_filed_events_qs(tenant_id)
+        _placed_requestless_filed_events_qs(tenant_id, distributor_ids)
         .select_related(
             "retailer",
             "retailer__location",
@@ -528,7 +582,7 @@ def _extra_event_pin_candidates(
         return []
 
     if stores is None:
-        stores = build_store_index(tenant_id)
+        stores = build_store_index(tenant_id, distributor_ids=distributor_ids)
 
     placed_req_stores = {
         stores.store_for_request(int(rpk))
@@ -619,14 +673,19 @@ def _extra_event_pin_candidates(
 
 
 def count_account_map_pins(
-    qs: QuerySet[Request], *, tenant_id: int | None = None
+    qs: QuerySet[Request],
+    *,
+    tenant_id: int | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> int:
     """How many pin rows exist before the 2,000-row page cap."""
     base_count = _account_map_pin_queryset(qs).count()
     eff_tenant = _infer_tenant_id(qs, tenant_id)
-    if not _placed_requestless_filed_events_qs(eff_tenant).exists():
+    if not _placed_requestless_filed_events_qs(eff_tenant, distributor_ids).exists():
         return base_count
-    extra = _extra_event_pin_candidates(qs, tenant_id=eff_tenant)
+    extra = _extra_event_pin_candidates(
+        qs, tenant_id=eff_tenant, distributor_ids=distributor_ids
+    )
     return base_count + len(extra)
 
 
@@ -720,6 +779,7 @@ def list_account_map_pins(
     limit: int = ACCOUNT_MAP_CAP,
     offset: int = 0,
     tenant_id: int | None = None,
+    distributor_ids: list[int] | None = None,
 ) -> list[AccountMapPinData]:
     """Lat/lng + label fields for Account Map. No products / shifts / recaps.
 
@@ -728,6 +788,9 @@ def list_account_map_pins(
 
     Visit counts and "planned" are per physical STORE (``store_key``), not per
     Retailer row: see :mod:`events.account_stores`.
+
+    ``distributor_ids`` holds the event pins and the tallies to those
+    distributors; ``qs`` is already narrowed by the caller.
     """
     from datetime import datetime as _dt
     from datetime import timezone as _dt_tz
@@ -753,14 +816,16 @@ def list_account_map_pins(
 
     start = max(0, offset)
     eff_tenant = _infer_tenant_id(qs, tenant_id)
-    has_requestless = _placed_requestless_filed_events_qs(eff_tenant).exists()
+    has_requestless = _placed_requestless_filed_events_qs(
+        eff_tenant, distributor_ids
+    ).exists()
 
     stores = None
     extra_events: list[tuple] = []
     if has_requestless:
-        stores = build_store_index(eff_tenant)
+        stores = build_store_index(eff_tenant, distributor_ids=distributor_ids)
         extra_events = _extra_event_pin_candidates(
-            qs, tenant_id=eff_tenant, stores=stores
+            qs, tenant_id=eff_tenant, stores=stores, distributor_ids=distributor_ids
         )
 
     if not extra_events:
@@ -842,7 +907,7 @@ def list_account_map_pins(
         rows = [obj for kind, obj in page_items if kind == "req"]
 
     if stores is None:
-        stores = build_store_index(eff_tenant)
+        stores = build_store_index(eff_tenant, distributor_ids=distributor_ids)
 
     alias_maps = (
         {eff_tenant: accepted_alias_map(eff_tenant)}

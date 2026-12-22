@@ -122,8 +122,8 @@ class TestCreateAmbassadorGroup(AmbassadorsGraphQLTestCase):
         """
 
     @pytest.mark.asyncio
-    async def test_create_ambassador_group_success_by_client(self):
-        """Test successful ambassador group creation by client."""
+    async def test_create_ambassador_group_refused_for_client(self):
+        """Ignite staff only."""
         variables = {
             "input": {
                 "name": "Marketing Ambassadors",
@@ -140,28 +140,9 @@ class TestCreateAmbassadorGroup(AmbassadorsGraphQLTestCase):
             self.mutation, variables, self.client_user, self.endpoint_path
         )
 
-        assert result.errors is None
-        assert result.data is not None
-        assert result.data["createAmbassadorGroup"]["success"] is True
-        assert "created successfully" in result.data["createAmbassadorGroup"]["message"].lower(
-        )
-        assert result.data["createAmbassadorGroup"]["clientMutationId"] == "test-123"
-        assert result.data["createAmbassadorGroup"]["ambassadorGroup"]["name"] == "Marketing Ambassadors"
-        assert result.data["createAmbassadorGroup"]["ambassadorGroup"]["description"] == "Marketing team ambassadors"
-        assert result.data["createAmbassadorGroup"]["ambassadorGroup"]["private"] is False
-        # Note: members field may not be in response if not prefetched
-        # We verify members separately via query if needed
-
-        # Verify in DB
-        @sync_to_async
-        def get_group():
-            return AmbassadorGroup.objects.select_related('created_by', 'group_type', 'tenant').get(
-                name="Marketing Ambassadors"
-            )
-        group = await get_group()
-        assert group.created_by == self.client_user
-        assert group.group_type == self.group_type
-        assert group.tenant == self.tenant
+        assert result.errors
+        assert "Only Ignite admins" in str(result.errors[0].message)
+        assert not await AmbassadorGroup.objects.filter(name="Marketing Ambassadors").aexists()
 
     @pytest.mark.asyncio
     async def test_create_ambassador_group_success_by_spark_admin(self):
@@ -201,7 +182,7 @@ class TestCreateAmbassadorGroup(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_mutation_authenticated(
-            self.mutation, variables, self.client_user, self.endpoint_path
+            self.mutation, variables, self.spark_admin_user, self.endpoint_path
         )
 
         assert result.errors is None
@@ -230,8 +211,7 @@ class TestCreateAmbassadorGroup(AmbassadorsGraphQLTestCase):
         assert result.data is None
         assert result.errors is not None
         assert len(result.errors) > 0
-        assert "You do not have permission to perform this action. Client or Spark Admin access required." in str(
-            result.errors[0].message)
+        assert "Only Ignite admins" in str(result.errors[0].message)
 
     @pytest.mark.asyncio
     async def test_create_ambassador_group_unauthorized_anonymous(self):
@@ -289,7 +269,7 @@ class TestCreateAmbassadorGroup(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_mutation_authenticated(
-            self.mutation, variables, self.client_user, self.endpoint_path
+            self.mutation, variables, self.spark_admin_user, self.endpoint_path
         )
 
         assert result.errors is None
@@ -358,7 +338,7 @@ class TestCreateAmbassadorGroup(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_mutation_authenticated(
-            self.mutation, variables, self.client_user, self.endpoint_path
+            self.mutation, variables, self.spark_admin_user, self.endpoint_path
         )
 
         assert result.errors is None
@@ -395,7 +375,7 @@ class TestCreateAmbassadorGroup(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_mutation_authenticated(
-            self.mutation, variables, self.client_user, self.endpoint_path
+            self.mutation, variables, self.spark_admin_user, self.endpoint_path
         )
 
         assert result.errors is None
@@ -415,7 +395,7 @@ class TestCreateAmbassadorGroup(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_mutation_authenticated(
-            self.mutation, variables, self.client_user, self.endpoint_path
+            self.mutation, variables, self.spark_admin_user, self.endpoint_path
         )
 
         # job_id is optional, so the group is created successfully without one
@@ -550,8 +530,8 @@ class TestUpdateAmbassadorGroup(AmbassadorsGraphQLTestCase):
         """
 
     @pytest.mark.asyncio
-    async def test_update_ambassador_group_success_by_client(self):
-        """Test successful ambassador group update by client."""
+    async def test_update_ambassador_group_refused_for_client(self):
+        """Ignite staff only."""
         variables = {
             "input": {
                 "id": str(self.ambassador_group.id),
@@ -569,23 +549,8 @@ class TestUpdateAmbassadorGroup(AmbassadorsGraphQLTestCase):
             self.mutation, variables, self.client_user, self.endpoint_path
         )
 
-        assert result.errors is None
-        assert result.data is not None
-        assert result.data["updateAmbassadorGroup"]["success"] is True
-        assert "updated successfully" in result.data["updateAmbassadorGroup"]["message"].lower(
-        )
-        assert result.data["updateAmbassadorGroup"]["ambassadorGroup"]["name"] == "New Group Name"
-        assert result.data["updateAmbassadorGroup"]["ambassadorGroup"]["description"] == "New description"
-        assert result.data["updateAmbassadorGroup"]["ambassadorGroup"]["private"] is True
-
-        # Verify in DB
-        @sync_to_async
-        def get_group():
-            return AmbassadorGroup.objects.select_related('updated_by', 'group_type').get(pk=self.ambassador_group.id)
-        group = await get_group()
-        assert group.name == "New Group Name"
-        assert group.updated_by == self.client_user
-        assert group.group_type == self.group_type2
+        assert result.errors
+        assert "Only Ignite admins" in str(result.errors[0].message)
 
     @pytest.mark.asyncio
     async def test_update_ambassador_group_success_by_spark_admin(self):
@@ -623,13 +588,13 @@ class TestUpdateAmbassadorGroup(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_mutation_authenticated(
-            self.mutation, variables, self.client_user, self.endpoint_path
+            self.mutation, variables, self.spark_admin_user, self.endpoint_path
         )
 
         assert result.errors is None
         assert result.data["updateAmbassadorGroup"]["success"] is False
         # Missing and out-of-tenant rows share one "not found" message.
-        assert "not found" in result.data["updateAmbassadorGroup"]["message"]
+        assert "does not exist" in result.data["updateAmbassadorGroup"]["message"]
 
     @pytest.mark.asyncio
     async def test_update_ambassador_group_unauthorized_ambassador(self):
@@ -738,8 +703,8 @@ class TestDeleteAmbassadorGroup(AmbassadorsGraphQLTestCase):
         """
 
     @pytest.mark.asyncio
-    async def test_delete_ambassador_group_success_by_client(self):
-        """Test successful ambassador group deletion by client."""
+    async def test_delete_ambassador_group_refused_for_client(self):
+        """Ignite staff only."""
         variables = {
             "input": {
                 "id": str(self.ambassador_group.id),
@@ -751,19 +716,8 @@ class TestDeleteAmbassadorGroup(AmbassadorsGraphQLTestCase):
             self.mutation, variables, self.client_user, self.endpoint_path
         )
 
-        assert result.errors is None
-        assert result.data is not None
-        assert result.data["deleteAmbassadorGroup"]["success"] is True
-        assert "deleted successfully" in result.data["deleteAmbassadorGroup"]["message"].lower(
-        )
-        assert result.data["deleteAmbassadorGroup"]["clientMutationId"] == "test-123"
-
-        # Verify in DB that it's deleted
-        @sync_to_async
-        def check_deleted():
-            return AmbassadorGroup.objects.filter(pk=self.ambassador_group.id).exists()
-        exists = await check_deleted()
-        assert exists is False
+        assert result.errors
+        assert "Only Ignite admins" in str(result.errors[0].message)
 
     @pytest.mark.asyncio
     async def test_delete_ambassador_group_success_by_spark_admin(self):
@@ -803,7 +757,7 @@ class TestDeleteAmbassadorGroup(AmbassadorsGraphQLTestCase):
         }
 
         result = await self._execute_mutation_authenticated(
-            self.mutation, variables, self.client_user, self.endpoint_path
+            self.mutation, variables, self.spark_admin_user, self.endpoint_path
         )
 
         assert result.errors is None
@@ -858,13 +812,13 @@ class TestAmbassadorGroupQueries(AmbassadorsGraphQLTestCase):
         self.tenant = self.create_tenant(name="Ambassador Group Query Tenant")
 
         unique_id = str(uuid.uuid4())[:8]
-        # Queries require IsClientOrSparkAdmin
-        self.client_user = self.create_user(
+        # Ignite staff only: a group lists its ambassadors
+        self.spark_admin_user = self.create_user(
             username=f"user_query_ag_{unique_id}@test.com",
             email=f"user_query_ag_{unique_id}@test.com",
-            role=self.roles["client"],
+            role=self.roles["spark_admin"],
         )
-        self.create_tenanted_user(self.client_user, self.tenant)
+        self.create_tenanted_user(self.spark_admin_user, self.tenant)
 
         system_user = self.get_system_user()
         self.group_type1 = GroupType.objects.create(
@@ -962,7 +916,7 @@ class TestAmbassadorGroupQueries(AmbassadorsGraphQLTestCase):
         """
 
         result = await self._execute_query_authenticated(
-            query, None, self.client_user, self.endpoint_path
+            query, None, self.spark_admin_user, self.endpoint_path
         )
 
         assert result.errors is None
@@ -991,7 +945,7 @@ class TestAmbassadorGroupQueries(AmbassadorsGraphQLTestCase):
         """
 
         result = await self._execute_query_authenticated(
-            query, None, self.client_user, self.endpoint_path
+            query, None, self.spark_admin_user, self.endpoint_path
         )
 
         assert result.errors is None
@@ -1020,7 +974,7 @@ class TestAmbassadorGroupQueries(AmbassadorsGraphQLTestCase):
         """
 
         result = await self._execute_query_authenticated(
-            query, None, self.client_user, self.endpoint_path
+            query, None, self.spark_admin_user, self.endpoint_path
         )
 
         assert result.errors is None
@@ -1057,8 +1011,14 @@ class TestAmbassadorGroupQueries(AmbassadorsGraphQLTestCase):
             }}
         """
 
+        # Staff read members in full; a brand gets no emails (test_ba_privacy).
+        self.spark_admin_user = await sync_to_async(self.create_user)(
+            username="group-staff@test.com",
+            email="group-staff@test.com",
+            role=self.roles["spark_admin"],
+        )
         result = await self._execute_query_authenticated(
-            query, None, self.client_user, self.endpoint_path
+            query, None, self.spark_admin_user, self.endpoint_path
         )
 
         assert result.errors is None
@@ -1096,7 +1056,7 @@ class TestAmbassadorGroupQueries(AmbassadorsGraphQLTestCase):
         """
 
         result = await self._execute_query_authenticated(
-            query, None, self.client_user, self.endpoint_path
+            query, None, self.spark_admin_user, self.endpoint_path
         )
 
         assert result.errors is None
@@ -1128,7 +1088,7 @@ class TestAmbassadorGroupQueries(AmbassadorsGraphQLTestCase):
         """
 
         result = await self._execute_query_authenticated(
-            query, None, self.client_user, self.endpoint_path
+            query, None, self.spark_admin_user, self.endpoint_path
         )
 
         assert result.errors is None
@@ -1157,7 +1117,7 @@ class TestAmbassadorGroupQueries(AmbassadorsGraphQLTestCase):
         """
 
         result = await self._execute_query_authenticated(
-            query, None, self.client_user, self.endpoint_path
+            query, None, self.spark_admin_user, self.endpoint_path
         )
 
         assert result.errors is None

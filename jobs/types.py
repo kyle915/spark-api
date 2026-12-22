@@ -12,6 +12,12 @@ from . import models
 from events.types import Location, Event
 from tenants.types import TenantType as Tenant
 from ambassadors.types import Ambassador, Attendance
+from utils.graphql.ba_privacy import (
+    BaPayPrivate,
+    BaPrivate,
+    resolve_ba_viewer,
+    short_ba_name_parts,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -177,7 +183,9 @@ class RateTypeDetailResponse:
 @strawberry_django.type(models.Rate)
 class Rate(Node):
     uuid: str
-    amount: float  # Note: typo in model field name (DecimalField)
+    # Note: typo in model field name (DecimalField). What an ambassador is
+    # paid: staff and ambassadors only.
+    amount: float = strawberry_django.field(extensions=[BaPayPrivate(0.0)])
     tenant_id: strawberry.ID
     rate_type: RateType
     created_at: str
@@ -206,12 +214,14 @@ class Job(Node):
     national: bool
     ongoing: bool
     coordinates: List[float] | None
-    extension_rate: float | None
+    extension_rate: float | None = strawberry_django.field(
+        extensions=[BaPayPrivate()]
+    )
     # Lifecycle fields — drive the admin Jobs page columns.
     # Stored as a CharField so the GraphQL type stays a plain string.
     lifecycle_status: str
     total_hours: float | None
-    hourly_rate: float | None
+    hourly_rate: float | None = strawberry_django.field(extensions=[BaPayPrivate()])
     uniform_notes: str | None
     favorites_only: bool
     posted_at: str | None
@@ -227,14 +237,19 @@ class Job(Node):
     updated_at: str
 
     @strawberry.field
-    async def attendances(self) -> List[Attendance]:
-        """Attendance records linked to this job."""
-        return await sync_to_async(list)(self.attendance.all())
+    async def attendances(self, info: strawberry.Info) -> List[Attendance]:
+        """Attendance records linked to this job (staff), or the caller's own."""
+        viewer = await resolve_ba_viewer(info)
+        rows = await sync_to_async(list)(self.attendance.all())
+        return [r for r in rows if viewer.sees_all or viewer.is_own(r.ambassador_id)]
 
     @strawberry.field
-    async def ambassador_jobs(self) -> List[AmbassadorJob]:
-        """Ambassador assignments linked to this job."""
-        return await sync_to_async(list)(self.ambassador_jobs.all())
+    async def ambassador_jobs(self, info: strawberry.Info) -> List[AmbassadorJob]:
+        """Ambassador assignments linked to this job, applicants and pay
+        included, for staff; an ambassador gets their own, a client none."""
+        viewer = await resolve_ba_viewer(info)
+        rows = await sync_to_async(list)(self.ambassador_jobs.all())
+        return [r for r in rows if viewer.sees_all or viewer.is_own(r.ambassador_id)]
 
     @strawberry.field(name="applied")
     def resolve_applied(self) -> bool:
@@ -393,7 +408,10 @@ class AmbassadorJob(Node):
     accepted_terms: bool
     appear_as_rfp: bool
     time_blocks_15m: int
-    real_amount: float | None
+    real_amount: float | None = strawberry_django.field(
+        only=["real_amount", "ambassador_id"],
+        extensions=[BaPrivate(owner="ambassador_id")],
+    )
     tenant_id: strawberry.ID
     ambassador_id: strawberry.ID
     ambassador: Ambassador
@@ -552,11 +570,28 @@ class ContractorAgreementType:
     body: str
 
 
+def _ba_name_part(index: int) -> BaPrivate:
+    """First or last name of the row's ambassador, short for anyone but staff."""
+
+    def _short(row) -> str:
+        user = getattr(getattr(row, "ambassador", None), "user", None)
+        return short_ba_name_parts(
+            getattr(user, "first_name", ""), getattr(user, "last_name", "")
+        )[index]
+
+    return BaPrivate(_short, owner="ambassador_id")
+
+
+_ba_only = BaPrivate(owner="ambassador_id")
+_ba_only_text = BaPrivate("", owner="ambassador_id")
+
+
 @strawberry_django.type(models.JobApplication)
 class JobApplication:
     uuid: str
     status: str
-    note: str
+    # The applicant's own message to staff.
+    note: str = strawberry_django.field(extensions=[_ba_only_text])
     applied_at: str
     decided_at: str | None
     # Apply-time rate + agreement evidence (admin-facing). Null on
@@ -572,29 +607,25 @@ class JobApplication:
     # attach the related row via the field-descriptor cache, which
     # __dict__.get misses → empty strings → the admin Applicants list shows
     # the literal "Ambassador" instead of the real name (task #256).
-    @strawberry.field
+    @strawberry.field(extensions=[_ba_only])
     def rate_confirmed_amount(self) -> float | None:
         v = getattr(self, "rate_confirmed_amount", None)
         return float(v) if v is not None else None
 
-    @strawberry.field
+    @strawberry.field(extensions=[_ba_name_part(0)])
     def ambassador_first_name(self) -> str:
         a = getattr(self, "ambassador", None)
         u = getattr(a, "user", None) if a else None
         return (getattr(u, "first_name", None) or "") if u else ""
 
-    @strawberry.field
+    @strawberry.field(extensions=[_ba_name_part(1)])
     def ambassador_last_name(self) -> str:
         a = getattr(self, "ambassador", None)
         u = getattr(a, "user", None) if a else None
         return (getattr(u, "last_name", None) or "") if u else ""
 
-    @strawberry.field
+    @strawberry.field(extensions=[_ba_only_text])
     def ambassador_email(self) -> str:
-        # Brand/client callers get contact fields stripped (set by the
-        # jobApplications resolver); only Ignite staff see them.
-        if getattr(self, "_redact_applicant_contact", False):
-            return ""
         a = getattr(self, "ambassador", None)
         u = getattr(a, "user", None) if a else None
         return (getattr(u, "email", None) or "") if u else ""
@@ -604,15 +635,13 @@ class JobApplication:
         a = getattr(self, "ambassador", None)
         return str(a.uuid) if a and getattr(a, "uuid", None) else ""
 
-    @strawberry.field
+    @strawberry.field(extensions=[_ba_only_text])
     def ambassador_phone(self) -> str:
         """BA's phone for the admin contact card (stripped for brand users)."""
-        if getattr(self, "_redact_applicant_contact", False):
-            return ""
         a = getattr(self, "ambassador", None)
         return (getattr(a, "phone", None) or "") if a else ""
 
-    @strawberry.field
+    @strawberry.field(extensions=[_ba_only])
     def ambassador_image(self) -> str | None:
         """Resolved public URL for the BA's headshot (None when unset) so the
         applicant card / profile pop-up can render an avatar."""
@@ -787,7 +816,7 @@ class GigTemplate:
     name: str
     # Mirror Job.hourly_rate / Job.total_hours — exposed as nullable floats
     # so the modal can leave them blank.
-    hourly_rate: float | None
+    hourly_rate: float | None = strawberry_django.field(extensions=[BaPayPrivate()])
     total_hours: float | None
     uniform_notes: str
     default_open_to_all: bool
@@ -836,7 +865,7 @@ class TenantFavoriteAmbassador:
                 a = None
         return strawberry.ID(str(a.id)) if a and getattr(a, "id", None) else strawberry.ID("")
 
-    @strawberry.field
+    @strawberry.field(extensions=[_ba_name_part(0)])
     def first_name(self) -> str:
         # Resolve the BA's user the same robust way as ambassador_uuid:
         # select_related("ambassador__user") caches the forward FK on
@@ -850,7 +879,7 @@ class TenantFavoriteAmbassador:
         u = getattr(a, "user", None) if a else None
         return (getattr(u, "first_name", None) or "") if u else ""
 
-    @strawberry.field
+    @strawberry.field(extensions=[_ba_name_part(1)])
     def last_name(self) -> str:
         a = self.__dict__.get("ambassador")
         if not a:
@@ -861,7 +890,7 @@ class TenantFavoriteAmbassador:
         u = getattr(a, "user", None) if a else None
         return (getattr(u, "last_name", None) or "") if u else ""
 
-    @strawberry.field
+    @strawberry.field(extensions=[BaPrivate("", owner="ambassador_id")])
     def email(self) -> str:
         a = self.__dict__.get("ambassador")
         if not a:

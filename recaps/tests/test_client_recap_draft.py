@@ -517,6 +517,29 @@ class TestClientRecapDraft(AmbassadorsGraphQLTestCase):
         assert "Peach flavor" in html and "noted on 2 recaps" in html
         assert "<blockquote>Loved the peach</blockquote>" in html
 
+    def test_a_note_to_staff_in_the_summary_never_reaches_a_deck(self):
+        from datetime import date
+
+        from tenants.models import TenantWeeklySummary
+
+        TenantWeeklySummary.objects.create(
+            tenant=self.tenant, period="month", week_start=date(2026, 10, 1),
+            week_end=date(2026, 10, 31), status="reviewed", facts={},
+            body="October went well.\n\nInternal note: check the Omaha count.",
+            generated_at=timezone.now(),
+        )
+        with patch("utils.ai_text._post_json"):
+            draft = drafts.create_draft(
+                self.tenant, date(2026, 10, 1), date(2026, 10, 31), self.admin
+            )
+        assert draft.summary == "October went well."
+
+        # A deck saved before this rule still has the note in its own copy.
+        draft.summary = "October went well.\n\nInternal note: check the Omaha count."
+        html = drafts.build_draft_html(draft, [])
+        assert "October went well." in html
+        assert "Omaha" not in html and "Internal note" not in html
+
     def test_a_week_or_month_already_summarised_reuses_that_text(self):
         from datetime import date
 

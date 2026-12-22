@@ -427,7 +427,11 @@ def compute_sample_next(
                 return False
         return True
 
-    index = build_store_index(tenant_id)
+    index = (
+        build_store_index(tenant_id, distributor_ids=distributor_ids)
+        if distributor_ids
+        else build_store_index(tenant_id)
+    )
     stores = (
         _visited_stores(tenant_id, index, today, distributor_ids=distributor_ids)
         if distributor_ids
@@ -457,7 +461,10 @@ def compute_sample_next(
 
     items: list[dict] = []
 
-    for target in _unvisited(tenant_id, index, stores):
+    # Which of the brand's other stores a distributor could serve is not
+    # recorded, so a distributor is only offered stores it has been to.
+    unvisited = [] if distributor_ids else _unvisited(tenant_id, index, stores)
+    for target in unvisited:
         if not _in_territory(target):
             continue
         where, near = _neighbours(target, neighbours_pool) if average else ("", [])

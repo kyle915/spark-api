@@ -39,6 +39,7 @@ from recaps.consumer_breakdown import _numbered, _store
 from recaps.models import ConsumerEngagements, CustomFieldValue, CustomRecap, Recap
 from recaps.numbers import parse_count
 from recaps.scoped_ai import _hide_names
+from recaps.shared_answers import is_private_label
 from recaps.tenant_overview import (
     _approved_only,
     _event_date_expr,
@@ -133,7 +134,7 @@ def _is_note(name: str | None, value: str | None) -> bool:
     text = (value or "").strip()
     if len(text) < 3 or _MEDIA_RE.search(text):
         return False
-    if name and _BA_NAME_FIELD_RE.search(str(name)):
+    if name and (_BA_NAME_FIELD_RE.search(str(name)) or is_private_label(str(name))):
         return False
     if parse_count(text) is not None and len(text) <= 12:
         return False

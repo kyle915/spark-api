@@ -41,7 +41,7 @@ class TestCreateSkill(AmbassadorsGraphQLTestCase):
         self.user = self.create_user(
             username=f"user_skill_{unique_id}@test.com",
             email=f"user_skill_{unique_id}@test.com",
-            role=self.roles['ambassador']
+            role=self.roles['spark_admin']
         )
         self.create_tenanted_user(self.user, self.tenant)
 
@@ -157,7 +157,7 @@ class TestUpdateSkill(AmbassadorsGraphQLTestCase):
         self.user = self.create_user(
             username=f"user_update_{unique_id}@test.com",
             email=f"user_update_{unique_id}@test.com",
-            role=self.roles['client']
+            role=self.roles['spark_admin']
         )
         self.create_tenanted_user(self.user, self.tenant)
 
@@ -266,7 +266,7 @@ class TestDeleteSkill(AmbassadorsGraphQLTestCase):
         self.user = self.create_user(
             username=f"user_delete_{unique_id}@test.com",
             email=f"user_delete_{unique_id}@test.com",
-            role=self.roles['client']
+            role=self.roles['spark_admin']
         )
         self.create_tenanted_user(self.user, self.tenant)
 
@@ -894,7 +894,7 @@ class TestAmbassadorSkillQueries(AmbassadorsGraphQLTestCase):
         self.user = self.create_user(
             username=f"user_query_skill_{unique_id}@test.com",
             email=f"user_query_skill_{unique_id}@test.com",
-            role=self.roles['ambassador']
+            role=self.roles['spark_admin']
         )
         self.create_tenanted_user(self.user, self.tenant)
 

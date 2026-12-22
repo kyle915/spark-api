@@ -23,12 +23,12 @@ class TestAdminAttendanceMutations(AmbassadorsGraphQLTestCase):
         uid = str(uuid.uuid4())[:8]
         self.tenant = self.create_tenant(name=f"Admin Clock {uid}")
 
-        self.client_user = self.create_user(
+        self.staff_user = self.create_user(
             username=f"admin_clock_client_{uid}@test.com",
             email=f"admin_clock_client_{uid}@test.com",
-            role=self.roles["client"],
+            role=self.roles["spark_admin"],
         )
-        self.create_tenanted_user(self.client_user, self.tenant)
+        self.create_tenanted_user(self.staff_user, self.tenant)
 
         ba_user = self.create_user(
             username=f"admin_clock_ba_{uid}@test.com",
@@ -96,7 +96,7 @@ class TestAdminAttendanceMutations(AmbassadorsGraphQLTestCase):
 
     async def _mutate(self, mutation, variables):
         return await self._execute_mutation_authenticated(
-            mutation, variables, self.client_user, self.endpoint
+            mutation, variables, self.staff_user, self.endpoint
         )
 
     @pytest.mark.asyncio
@@ -132,7 +132,7 @@ class TestAdminAttendanceMutations(AmbassadorsGraphQLTestCase):
 
         att = await sync_to_async(_load_att)(in_uuid)
         assert att.source.name == "clock_in"
-        assert att.created_by_id == self.client_user.id
+        assert att.created_by_id == self.staff_user.id
 
         # Second clock-in while open should fail.
         res = await self._mutate(
@@ -313,6 +313,16 @@ class TestAdminAttendanceMutations(AmbassadorsGraphQLTestCase):
         assert rows[0]["clockInAttendanceUuid"] == str(att.uuid)
         assert rows[0]["clockOutAttendanceUuid"] is None
 
+        def _brand_user():
+            user = self.create_user(
+                username="attendance-brand@test.com",
+                email="attendance-brand@test.com",
+                role=self.roles["client"],
+            )
+            self.create_tenanted_user(user, self.tenant)
+            return user
+
+        brand_user = await sync_to_async(_brand_user)()
         # A brand user, even of this event's own brand, gets no attendance
         # rows and no GPS trail: names, punch times and coordinates are for
         # Ignite staff.
@@ -326,7 +336,7 @@ class TestAdminAttendanceMutations(AmbassadorsGraphQLTestCase):
             hidden = await self._execute_query_authenticated(
                 query,
                 {"eventUuid": str(self.event.uuid)},
-                self.client_user,
+                brand_user,
                 self.endpoint,
             )
             assert hidden.errors is None, hidden.errors

@@ -317,6 +317,10 @@ class TestAmbassadorBulkProtection(_Base):
                                  first_name=f"Ba{i}", last_name="Test")
             self.bas.append(Ambassador.objects.create(user=u, is_active=True,
                                                       created_by=sysu, updated_by=sysu))
+        # A brand reads no roster any more. These limits are the second lock, so
+        # hold the first one open and check that they still work on their own.
+        with mock.patch("ambassadors.queries._is_staff", mock.AsyncMock(return_value=True)):
+            yield
 
     @pytest.mark.asyncio
     async def test_normal_use_response_unchanged(self):

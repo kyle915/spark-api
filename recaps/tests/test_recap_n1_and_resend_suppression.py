@@ -19,6 +19,7 @@ import logging
 import time
 import uuid
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -451,6 +452,12 @@ async def test_metric_edits_for_admin_batches_recap_and_custom_recap_and_falls_b
 # ---------------------------------------------------------------------------
 
 
+async def _custom_field_of(recap):
+    """The resolver called with no request, so as nobody in particular."""
+    resolver: Any = CustomRecapGraphQLType.custom_field
+    return await resolver(recap, None)
+
+
 @pytest.mark.asyncio
 async def test_custom_recap_custom_field_reads_prefetched_cache_without_db_queries():
     """Reads directly from _prefetched_objects_cache and isolates shared fields."""
@@ -498,8 +505,8 @@ async def test_custom_recap_custom_field_reads_prefetched_cache_without_db_queri
         },
     )
 
-    fields_1 = await CustomRecapGraphQLType.custom_field(recap_1)
-    fields_2 = await CustomRecapGraphQLType.custom_field(recap_2)
+    fields_1 = await _custom_field_of(recap_1)
+    fields_2 = await _custom_field_of(recap_2)
 
     # Recap 1 must NOT be clobbered by Recap 2 resolving against the same template.
     assert [(f.id, f._custom_recap_value, f._custom_field_value_id) for f in fields_1] == [
@@ -529,7 +536,7 @@ async def test_custom_recap_custom_field_fallback_when_not_prefetched():
         custom_recap_template=template,
     )
 
-    fields = await CustomRecapGraphQLType.custom_field(recap)
+    fields = await _custom_field_of(recap)
     assert [(f.id, f._custom_recap_value, f._custom_field_value_id) for f in fields] == [
         (201, "15", 701)
     ]

@@ -3,6 +3,7 @@ import logging
 from django.db.models.signals import post_save, pre_save
 from django.dispatch import receiver
 
+from ambassadors.models import AmbassadorEvent
 from events.models import Event
 from jobs.models import AmbassadorJob
 from tenants.models import TenantedUser
@@ -106,12 +107,24 @@ def ensure_tenant_membership_on_assignment(
     through, so ensuring the membership here closes the gap for all paths.
     Idempotent (get_or_create); only creates when absent, and never
     reactivates a membership that was deliberately turned off.
+
+    An application the BA filed themselves is not an assignment: anybody can
+    apply to any brand's job, and membership opens that brand's data. Their
+    membership comes with the approved booking (_ensure_approved_booking).
     """
     if not created:
         return
     tenant_id = instance.tenant_id
     user_id = getattr(instance.ambassador, "user_id", None)
     if not tenant_id or not user_id:
+        return
+    ambassador = instance.ambassador
+    applied = instance.created_by == ambassador.user
+    if applied and not AmbassadorEvent.objects.filter(
+        ambassador=ambassador,
+        event_id=instance.job.event_id,
+        is_approved=True,
+    ).exists():
         return
     try:
         TenantedUser.objects.get_or_create(

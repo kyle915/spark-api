@@ -48,12 +48,13 @@ wraps the snapshot front door in ``sync_to_async``.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 import re
 
 from django.db.models import Q
 
 from recaps.models import ConsumerFeedback, CustomFieldValue
+from recaps.shared_answers import is_private_label
 from recaps.tenant_overview import _filter_year
 from utils.text_clip import clip_words
 
@@ -313,7 +314,7 @@ def _custom_feedback_rows(
         .iterator()
     )
     for field_name, value, first, last, external in rows:
-        if _BA_NAME_FIELD_RE.search(field_name or ""):
+        if _BA_NAME_FIELD_RE.search(field_name or "") or is_private_label(field_name):
             continue
         names = _ba_names_for_row(first, last, external)
         cleaned = _clean_snippet(value, names)
@@ -665,3 +666,36 @@ def get_or_refresh_tenant_sentiment(
         return None, None
     except Exception:
         return None, None
+
+
+def client_sentiment(
+    tenant_id: int,
+    payload: dict | None,
+    generated_at: datetime | None,
+    year: int | None = None,
+) -> dict | None:
+    """A payload from :func:`get_or_refresh_tenant_sentiment` as the brand may
+    read it: ambassador names and contact details taken out.
+
+    An old read that was kept because no new one could be made is given only
+    while the brand can still open as many comments as it was made from;
+    otherwise it may quote one it cannot open.
+    """
+    from django.utils import timezone
+
+    from spark_mcp.privacy import Scrubber
+    from tenants.models import TenantSentimentSnapshot
+
+    if payload is None:
+        return None
+    if generated_at and timezone.now() - generated_at > timedelta(hours=24):
+        used = (
+            TenantSentimentSnapshot.objects.filter(
+                tenant_id=tenant_id, year=year, generated_at=generated_at
+            )
+            .values_list("sample_size", flat=True)
+            .first()
+        )
+        if (used or 0) > len(gather_consumer_feedback(tenant_id, year=year)):
+            return None
+    return Scrubber(tenant_id).deep(payload)

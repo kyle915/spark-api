@@ -165,11 +165,20 @@ class TestAdminRequestGateSweep(AmbassadorsGraphQLTestCase):
         assert {"A group", "B group"} <= names
 
     @pytest.mark.asyncio
-    async def test_list_client_still_scoped_to_own_tenant(self):
+    async def test_list_client_sees_no_ambassador_groups(self):
+        # A group lists its members, so it is a roster: staff only.
         result = await self._run(GROUPS, self.client_a)
         assert result.errors is None, result.errors
-        names = {e["node"]["name"] for e in result.data["ambassadorGroups"]["edges"]}
-        assert names == {"A group"}
+        assert result.data["ambassadorGroups"]["edges"] == []
+
+    @pytest.mark.asyncio
+    async def test_list_client_still_scoped_to_own_tenant(self):
+        result = await self._run(STATUSES, self.client_a)
+        assert result.errors is None, result.errors
+        names = {
+            e["node"]["name"] for e in result.data["ambassadorJobStatuses"]["edges"]
+        }
+        assert "A status" in names and "B status" not in names
 
     # ── utils/graphql/queries.py: get_single_record ──────────────────
 
@@ -273,12 +282,12 @@ class TestAdminRequestGateSweep(AmbassadorsGraphQLTestCase):
         assert result.data[field]["totalCount"] >= 0
 
     @pytest.mark.asyncio
-    async def test_ambassador_notes_removed_admin_scoped_to_own_tenant(self):
+    async def test_ambassador_notes_removed_admin_sees_none(self):
+        # Internal notes: with staff access gone, so are the notes.
         with _excluded(self.removed_email):
             result = await self._run(NOTES, self.removed)
         assert result.errors is None, result.errors
-        notes = {e["node"]["note"] for e in result.data["ambassadorNotes"]["edges"]}
-        assert notes == {"A note"}
+        assert result.data["ambassadorNotes"]["edges"] == []
 
     @pytest.mark.asyncio
     async def test_ambassador_notes_admin_sees_all(self):

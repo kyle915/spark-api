@@ -35,6 +35,7 @@ import re
 import sys
 import threading
 from datetime import date, datetime, timedelta
+from typing import Any
 
 import strawberry
 from asgiref.sync import sync_to_async
@@ -91,6 +92,10 @@ REASON_NO_RECIPIENTS = "Add at least one recipient email."
 REASON_BAD_EMAIL = "One of the recipient emails does not look valid."
 REASON_TOO_MANY = "Send to up to 20 recipients at a time."
 REASON_EMPTY_BODY = "Write or save the summary before sending."
+REASON_ALL_HELD_BACK = (
+    "Nothing is left to send: every line reads as a note to staff or has a "
+    "person's name, email or phone number in it. Edit the summary first."
+)
 REASON_SEND_FAILED = "Could not send the summary email. Try again."
 MAX_SEND_RECIPIENTS = 20
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -899,6 +904,32 @@ class WeeklyClientSummary:
     sent_at: str | None
     sent_by_name: str | None
     sent_to: list[str]
+    row: strawberry.Private[Any] = None
+
+    def _split(self) -> tuple[str, list[str]]:
+        from recaps.client_text import split_summary
+
+        return split_summary(self.row) if self.row is not None else (self.text, [])
+
+    @strawberry.field
+    async def brand_text(self) -> str | None:
+        """What the brand reads and is emailed: ``text`` without the notes to
+        staff and without lines that name an ambassador. "" when nothing is
+        left; null when it could not be worked out."""
+        try:
+            return (await sync_to_async(self._split, thread_sensitive=True)())[0]
+        except Exception:  # noqa: BLE001
+            logger.exception("weekly summary brand text failed id=%s", self.id)
+            return None
+
+    @strawberry.field
+    async def held_back(self) -> list[str]:
+        """The sentences of ``text`` the brand is not given."""
+        try:
+            return (await sync_to_async(self._split, thread_sensitive=True)())[1]
+        except Exception:  # noqa: BLE001
+            logger.exception("weekly summary held-back lines failed id=%s", self.id)
+            return []
 
 
 @strawberry.type
@@ -929,6 +960,10 @@ class WeeklyClientSummaryResult:
     reason: str | None
     summary: WeeklyClientSummary | None
     sent_count: int | None = None
+    # A send only: the text that went to the brand, and the sentences that did
+    # not. Also filled when nothing was left to send.
+    brand_text: str | None = None
+    held_back: list[str] = strawberry.field(default_factory=list)
 
 
 def _person(user) -> str | None:
@@ -964,6 +999,7 @@ def _summary_type(row) -> WeeklyClientSummary:
         sent_at=row.sent_at.isoformat() if getattr(row, "sent_at", None) else None,
         sent_by_name=_person(getattr(row, "sent_by", None)),
         sent_to=_sent_to_list(getattr(row, "sent_to", None)),
+        row=row,
     )
 
 
@@ -1003,6 +1039,7 @@ def _suggested_recipients_for_tenants(tenants: list) -> dict[int, list[str]]:
     the whole page instead of one per brand (same membership set as
     :func:`recaps.weekly_digest.client_digest_recipients`).
     """
+    from events.distributor_scope import hears_about_brand
     from tenants.models import Role, TenantedUser
 
     out: dict[int, list[str]] = {}
@@ -1032,6 +1069,7 @@ def _suggested_recipients_for_tenants(tenants: list) -> dict[int, list[str]]:
         if tenant_ids:
             rows = (
                 TenantedUser.objects.filter(
+                    hears_about_brand(),
                     tenant_id__in=tenant_ids,
                     is_active=True,
                     user__role__slug=Role.CLIENT_SLUG,
@@ -1059,27 +1097,50 @@ class TenantWeeklySummary:
     reviewed_at: str | None
 
 
-def latest_summary(tenant_id: int, *, include_drafts: bool):
-    """The newest stored summary for a brand: reviewed ones only, unless
-    ``include_drafts`` (Ignite staff)."""
-    from tenants.models import TenantWeeklySummary as Row
-
-    rows = Row.objects.filter(tenant_id=tenant_id, period=PERIOD_WEEK)
-    if not include_drafts:
-        rows = rows.filter(status=Row.STATUS_REVIEWED)
-    return rows.order_by("-week_start").first()
+# Rows read past the ones asked for, to stand in for a week with no text left.
+_SPARE_ROWS = 8
 
 
-def recent_summaries(tenant_id: int, *, include_drafts: bool, limit: int = 12) -> list:
-    """Newest stored weekly summaries for a brand: reviewed ones only unless
-    ``include_drafts`` (Ignite staff)."""
+def recent_summaries(
+    tenant_id: int, *, staff: bool, limit: int = 12
+) -> list[TenantWeeklySummary]:
+    """The newest stored weekly summaries for a brand's dashboard.
+
+    Ignite staff get every row, drafts included, as it is stored. A brand gets
+    reviewed rows only, read through ``client_text``: a note to staff is left
+    out, and a week that was nothing but a note is skipped for an older one."""
+    from recaps.client_text import usable_summaries
     from tenants.models import TenantWeeklySummary as Row
 
     cap = max(1, min(int(limit or 12), 26))
-    rows = Row.objects.filter(tenant_id=tenant_id, period=PERIOD_WEEK)
-    if not include_drafts:
-        rows = rows.filter(status=Row.STATUS_REVIEWED)
-    return list(rows.order_by("-week_start")[:cap])
+    rows = Row.objects.filter(tenant_id=tenant_id, period=PERIOD_WEEK).order_by("-week_start")
+    if staff:
+        shown = [(row, row.edited_body.strip() or row.body) for row in rows[:cap]]
+    else:
+        reviewed = rows.filter(status=Row.STATUS_REVIEWED)[: cap + _SPARE_ROWS]
+        shown = usable_summaries(tenant_id, reviewed, cap)
+    return [
+        TenantWeeklySummary(
+            week_start=row.week_start.isoformat(),
+            week_end=row.week_end.isoformat(),
+            text=text,
+            is_draft=row.status != Row.STATUS_REVIEWED,
+            reviewed_at=row.reviewed_at.isoformat() if row.reviewed_at else None,
+        )
+        for row, text in shown
+    ]
+
+
+def _dashboard_summaries(
+    info: strawberry.Info, tenant_id: int, *, staff: bool, limit: int
+) -> list[TenantWeeklySummary]:
+    from recaps.report_types import _caller_distributor_ids
+
+    # Written about the whole brand, and its sentences cannot be narrowed to
+    # one distributor's stores.
+    if _caller_distributor_ids(info, tenant_id, is_admin=staff):
+        return []
+    return recent_summaries(tenant_id, staff=staff, limit=limit)
 
 
 def _fail(reason: str) -> WeeklyClientSummaryResult:
@@ -1117,9 +1178,9 @@ class WeeklySummaryQueries:
         """The latest weekly summary for a brand's dashboard, or null.
 
         A brand user reads their own tenant whatever id is passed, and only
-        a summary staff have marked reviewed. Ignite staff may pass any
-        tenant and also get the latest unreviewed draft (``isDraft``).
-        Reads a stored row; never calls the model.
+        a published summary, without any note to staff in it. Ignite staff
+        may pass any tenant and also get the latest unreviewed draft
+        (``isDraft``). Reads a stored row; never calls the model.
         """
         from recaps.report_types import _CampaignReportService
 
@@ -1127,26 +1188,20 @@ class WeeklySummaryQueries:
         try:
             target = await service.resolve_target_tenant_id(info, tenant_id)
             staff = await service.is_staff_caller(info)
+            if await service.is_ambassador_caller(info):
+                return None
         except Exception:  # noqa: BLE001
             return None
         if target is None:
             return None
         try:
-            row = await sync_to_async(latest_summary, thread_sensitive=True)(
-                target, include_drafts=staff
+            rows = await sync_to_async(_dashboard_summaries, thread_sensitive=True)(
+                info, target, staff=staff, limit=1
             )
         except Exception:  # noqa: BLE001
             logger.exception("tenantWeeklySummary failed tenant=%s", target)
             return None
-        if row is None:
-            return None
-        return TenantWeeklySummary(
-            week_start=row.week_start.isoformat(),
-            week_end=row.week_end.isoformat(),
-            text=row.edited_body.strip() or row.body,
-            is_draft=row.status != "reviewed",
-            reviewed_at=row.reviewed_at.isoformat() if row.reviewed_at else None,
-        )
+        return rows[0] if rows else None
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def tenant_weekly_summaries(
@@ -1164,27 +1219,19 @@ class WeeklySummaryQueries:
         try:
             target = await service.resolve_target_tenant_id(info, tenant_id)
             staff = await service.is_staff_caller(info)
+            if await service.is_ambassador_caller(info):
+                return []
         except Exception:  # noqa: BLE001
             return []
         if target is None:
             return []
         try:
-            rows = await sync_to_async(recent_summaries, thread_sensitive=True)(
-                target, include_drafts=staff, limit=limit
+            return await sync_to_async(_dashboard_summaries, thread_sensitive=True)(
+                info, target, staff=staff, limit=limit
             )
         except Exception:  # noqa: BLE001
             logger.exception("tenantWeeklySummaries failed tenant=%s", target)
             return []
-        return [
-            TenantWeeklySummary(
-                week_start=r.week_start.isoformat(),
-                week_end=r.week_end.isoformat(),
-                text=r.edited_body.strip() or r.body,
-                is_draft=r.status != "reviewed",
-                reviewed_at=r.reviewed_at.isoformat() if r.reviewed_at else None,
-            )
-            for r in rows
-        ]
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def weekly_client_summaries(
@@ -1370,6 +1417,7 @@ class WeeklySummaryMutations:
 
         def _send():
             from events.event_confirmations import public_page_base
+            from recaps.client_text import split_summary
             from recaps.envelopes import WeeklyClientSummaryMailer
             from tenants.models import TenantWeeklySummary
 
@@ -1381,10 +1429,12 @@ class WeeklySummaryMutations:
                 .first()
             )
             if row is None:
-                return None, REASON_NOT_FOUND, 0
-            text = (row.edited_body.strip() or row.body or "").strip()
+                return _fail(REASON_NOT_FOUND)
+            text, held = split_summary(row)
             if not text:
-                return None, REASON_EMPTY_BODY, 0
+                result = _fail(REASON_ALL_HELD_BACK if held else REASON_EMPTY_BODY)
+                result.held_back = held
+                return result
 
             sender_name = _person(user) or getattr(user, "email", "") or "Ignite"
             period_label = _period_label(row.period, row.week_start, row.week_end)
@@ -1424,7 +1474,7 @@ class WeeklySummaryMutations:
                     continue
                 delivered.append(recipient)
             if not delivered:
-                return None, REASON_SEND_FAILED, 0
+                return _fail(REASON_SEND_FAILED)
 
             now = timezone.now()
             row.sent_at = now
@@ -1451,17 +1501,17 @@ class WeeklySummaryMutations:
                 .filter(id=rid)
                 .first()
             )
-            return _summary_type(row), None, len(delivered)
+            return WeeklyClientSummaryResult(
+                ok=True,
+                reason=None,
+                summary=_summary_type(row),
+                sent_count=len(delivered),
+                brand_text=text,
+                held_back=held,
+            )
 
         try:
-            summary, reason, sent_count = await sync_to_async(
-                _send, thread_sensitive=True
-            )()
+            return await sync_to_async(_send, thread_sensitive=True)()
         except Exception:  # noqa: BLE001
             logger.exception("sendWeeklyClientSummary failed id=%s", rid)
             return _fail(REASON_SEND_FAILED)
-        if summary is None:
-            return _fail(reason or REASON_SEND_FAILED)
-        return WeeklyClientSummaryResult(
-            ok=True, reason=None, summary=summary, sent_count=sent_count
-        )

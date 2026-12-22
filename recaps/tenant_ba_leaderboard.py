@@ -61,7 +61,7 @@ from __future__ import annotations
 from collections import defaultdict
 import logging
 
-from django.db.models import Avg, Count, Q, Sum
+from django.db.models import Avg, Count, Exists, OuterRef, Q, Sum
 from django.utils import timezone
 
 from ambassadors.models import Ambassador, AmbassadorEvent, AmbassadorRating, Attendance
@@ -100,10 +100,16 @@ def _ba_display_name(ambassador, *, mask_email: bool = False) -> str:
     """Human-readable BA name from the linked user, with stable fallbacks.
 
     Copies :func:`recaps.report_service._ba_display_name`: "First Last" when
-    present, else the user's email (staff only — omitted when ``mask_email=True``
-    so client portals never receive raw BA email PII), else a generic placeholder.
+    present, else the user's email, else a generic placeholder.
+
+    ``mask_email=True`` is every caller who is not staff: "First L." and no
+    email.
     """
     user = getattr(ambassador, "user", None)
+    if mask_email:
+        from utils.graphql.ba_privacy import short_ba_user_name
+
+        return short_ba_user_name(user) or "(ambassador)"
     if user is not None:
         full = " ".join(
             part
@@ -115,10 +121,9 @@ def _ba_display_name(ambassador, *, mask_email: bool = False) -> str:
         ).strip()
         if full:
             return full
-        if not mask_email:
-            email = getattr(user, "email", None)
-            if email:
-                return email
+        email = getattr(user, "email", None)
+        if email:
+            return email
     return "(ambassador)"
 
 
@@ -241,6 +246,7 @@ def _shifts_worked(
     states: list[str] | None = None,
     chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
+    approved_only: bool = False,
 ) -> dict[int, int]:
     """Per-BA shift count: tenant-scoped :class:`AmbassadorEvent` roster rows."""
     qs = _filter_event_window(
@@ -248,6 +254,20 @@ def _shifts_worked(
         "event__",
         window,
     )
+    if approved_only:
+        # Approving a recap has not always approved its booking, so an
+        # approved recap counts as a worked shift too.
+        done = {
+            "event_id": OuterRef("event_id"),
+            "ambassador_id": OuterRef("ambassador_id"),
+            "approved": True,
+            "archived_at__isnull": True,
+        }
+        qs = qs.filter(
+            Q(is_approved=True)
+            | Exists(Recap.objects.filter(**done))
+            | Exists(CustomRecap.objects.filter(**done))
+        )
     qs = _scope_event_qs(
         qs,
         prefix="event__",
@@ -332,6 +352,23 @@ def _ratings(
             distributor_ids=distributor_ids,
         )
     return _ratings_by_ambassador(qs)
+
+
+def _shown_ambassadors(
+    tenant_id: int, ba_ids: set[int], distributor_ids: list[int] | None
+) -> set[int]:
+    """The ones of ``ba_ids`` a brand's own people are shown, at any date."""
+    from events.distributor_scope import recap_distributor_q
+    from utils.graphql.ba_privacy import shown_brand_work
+
+    own = recap_distributor_q(distributor_ids) if distributor_ids else None
+    return {
+        ba_id
+        for rows in shown_brand_work([tenant_id], lambda _: own)
+        for ba_id in rows.filter(ambassador_id__in=ba_ids).values_list(
+            "ambassador_id", flat=True
+        )
+    }
 
 
 def _names_for(
@@ -851,6 +888,8 @@ def tenant_ba_leaderboard(
 
     Returns a list of per-BA dicts, best first, including zero-migration
     efficiency, reliability, and banner-normalized conversion metrics.
+    ``approved_only`` counts approved bookings and approved recaps, and ranks
+    only the BAs who have one.
     """
     window = _coerce_event_window(year=year, start=start, end=end)
     scope_kw = {
@@ -859,7 +898,9 @@ def tenant_ba_leaderboard(
         "distributor_ids": distributor_ids,
     }
     try:
-        shifts = _shifts_worked(tenant_id, window, **scope_kw)
+        shifts = _shifts_worked(
+            tenant_id, window, approved_only=approved_only, **scope_kw
+        )
         recap_data = _recap_metrics_and_banners(
             tenant_id, window, approved_only=approved_only, **scope_kw
         )
@@ -896,6 +937,8 @@ def tenant_ba_leaderboard(
         | set(samples)
         | set(units_sold_map)
     )
+    if approved_only and ba_ids:
+        ba_ids = _shown_ambassadors(tenant_id, ba_ids, distributor_ids)
     if not ba_ids:
         return []
 

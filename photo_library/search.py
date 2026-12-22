@@ -143,8 +143,12 @@ def clean_filters(raw: dict, *, is_staff: bool) -> Filters:
     )
 
 
-def visible_files(tenant_id: int, filters: Filters):
-    """Every image in the library this caller may see, before narrowing."""
+def visible_files(
+    tenant_id: int, filters: Filters, distributor_ids: list[int] | None = None
+):
+    """Every image in the library this caller may see, before narrowing.
+    ``distributor_ids`` keeps it to the photos of these distributors' events."""
+    from events.distributor_scope import recap_distributor_q
     from recaps.models import CustomRecapFile
     from recaps.photo_picks import _image_q
     from recaps.tenant_overview import (
@@ -158,6 +162,8 @@ def visible_files(tenant_id: int, filters: Filters):
         custom_recap__tenant_id=tenant_id,
         custom_recap__archived_at__isnull=True,
     )
+    if distributor_ids:
+        qs = qs.filter(recap_distributor_q(distributor_ids, "custom_recap__event__"))
     if filters.approved_only:
         qs = _approved_only(qs, "custom_recap__")
     qs = _filter_event_window(
@@ -444,13 +450,14 @@ def search_photos(
     is_staff: bool,
     first: int = 60,
     offset: int = 0,
+    distributor_ids: list[int] | None = None,
 ) -> dict:
     """One page of photos plus the choices that exist for this brand."""
     from dataclasses import replace
     from photo_library.models import RecapPhotoTag
     from photo_library.vision import catalog_labels
 
-    base = visible_files(tenant_id, filters)
+    base = visible_files(tenant_id, filters, distributor_ids)
     states = sorted(
         {
             (c or "").strip().upper()

@@ -6,6 +6,13 @@ from strawberry.relay import Node
 from strawberry.scalars import JSON
 
 from utils.gcs import extract_blob_name_from_url, public_url
+from utils.graphql.ba_privacy import (
+    BA_USER_COLUMNS,
+    ba_user_first_name,
+    ba_user_hidden,
+    ba_user_hidden_text,
+    ba_user_last_name,
+)
 
 from .models import ARCHIVED_NAME_PREFIX, Role, SupportTicket, Tenant, TenantTheme, User
 
@@ -306,12 +313,25 @@ class TenantType(Node):
 
 @strawberry_django.type(User)
 class SparkUserType(Node):
+    """A person on a record. When that person is an ambassador, only staff and
+    the ambassador get the full name and contact details."""
+
     uuid: strawberry.auto
-    username: strawberry.auto
-    email: strawberry.auto
-    first_name: strawberry.auto
-    last_name: strawberry.auto
-    image: strawberry.auto
+    username: strawberry.auto = strawberry_django.field(
+        only=["username", *BA_USER_COLUMNS], extensions=[ba_user_hidden_text]
+    )
+    email: strawberry.auto = strawberry_django.field(
+        only=["email", *BA_USER_COLUMNS], extensions=[ba_user_hidden_text]
+    )
+    first_name: strawberry.auto = strawberry_django.field(
+        only=BA_USER_COLUMNS, extensions=[ba_user_first_name]
+    )
+    last_name: strawberry.auto = strawberry_django.field(
+        only=BA_USER_COLUMNS, extensions=[ba_user_last_name]
+    )
+    image: strawberry.auto = strawberry_django.field(
+        only=["image", *BA_USER_COLUMNS], extensions=[ba_user_hidden]
+    )
 
 
 @strawberry_django.type(TenantTheme)

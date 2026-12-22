@@ -39,7 +39,9 @@ import logging
 import re
 from dataclasses import asdict
 from datetime import date
+from typing import Any
 
+from recaps.client_text import person_check, split_client_text, split_staff_notes
 from recaps.consumer_breakdown import tenant_consumer_breakdown
 from recaps.models import (
     ClientRecapDraft,
@@ -432,7 +434,8 @@ def _clean_line(raw, limit: int, names: list[str]) -> str:
 def stored_period_summary(tenant_id: int, start: date, end: date) -> str:
     """The weekly or monthly client summary already written for exactly
     these dates (``recaps/weekly_summary.py``), or "". Staff's edited text
-    wins over the generated one, and a reviewed row over a draft."""
+    wins over the generated one, and a reviewed row over a draft. A note to
+    staff in it is left out: this text goes into a deck the brand reads."""
     from tenants.models import TenantWeeklySummary
 
     rows = list(
@@ -440,7 +443,7 @@ def stored_period_summary(tenant_id: int, start: date, end: date) -> str:
     )
     rows.sort(key=lambda r: 0 if r.status == TenantWeeklySummary.STATUS_REVIEWED else 1)
     for row in rows:
-        text = (row.edited_body or row.body or "").strip()
+        text, _notes = split_staff_notes((row.edited_body or "").strip() or row.body)
         if text:
             return text
     return ""
@@ -889,6 +892,32 @@ def _embed_photos(photos: list[dict]) -> list[tuple[dict, str]]:
     return out
 
 
+def client_deck_title(draft: ClientRecapDraft, check=None) -> str:
+    """The deck's title as its brand may read it."""
+    title, held = split_client_text(draft.title or "", check or person_check(draft.tenant.id))
+    if title and not held:
+        return title
+    return f"{(draft.facts or {}).get('brand') or draft.tenant.name or 'Your brand'} recap"
+
+
+def client_deck_words(draft: ClientRecapDraft, deck) -> dict[str, Any]:
+    """Every word staff wrote or edited in a deck, as its brand may read it:
+    no notes to staff, no ambassador's name, email or phone number. The one
+    place for it, so the PDF and the .pptx export cannot differ."""
+    check = person_check(draft.tenant.id)
+
+    def lines(items) -> list[str]:
+        shown = (split_client_text(str(item), check)[0] for item in items or [])
+        return [line for line in shown if line]
+
+    return {
+        "title": client_deck_title(draft, check),
+        "summary": split_client_text(draft.summary or "", check)[0],
+        "takeaways": lines(draft.takeaways),
+        "next_steps": lines(deck.next_steps),
+    }
+
+
 def build_draft_html(draft: ClientRecapDraft, embedded: list[tuple[dict, str]]) -> str:
     """The deck as one HTML document (:mod:`recap_decks.deck_html`).
 
@@ -962,14 +991,15 @@ def build_draft_html(draft: ClientRecapDraft, embedded: list[tuple[dict, str]]) 
     shown_themes = [
         t for t in themes if trim_quote(t.get("quote") or "") not in hidden or not t.get("quote")
     ]
+    words = client_deck_words(draft, deck)
     return build_deck_html(
         brand=brand,
-        title=draft.title or f"{brand} recap",
+        title=words["title"],
         period=period,
         tiles=builder.deck_numbers(draft),
         basis_note=basis,
-        summary=draft.summary or "",
-        takeaways=[str(t) for t in draft.takeaways or []],
+        summary=words["summary"],
+        takeaways=words["takeaways"],
         weeks=weeks,
         stores=stores,
         states=states,
@@ -979,7 +1009,7 @@ def build_draft_html(draft: ClientRecapDraft, embedded: list[tuple[dict, str]]) 
         ],
         quotes=[q["text"] for q in builder.deck_quotes(draft)],
         photos=embedded,
-        next_steps=[str(s) for s in deck.next_steps or []],
+        next_steps=words["next_steps"],
         method=method,
         left_out=left_out,
         left_out_total=max(len(left_out), figures["no_product_visits"]),
