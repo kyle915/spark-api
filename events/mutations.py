@@ -19,6 +19,10 @@ from events import types
 from events import models
 from events import inputs
 from events.ba_count import BaCountError, normalize_ba_count
+from events.distributor_scope import (
+    is_distributor_scoped_user,
+    refuse_distributor_write,
+)
 from pilot.entitlements import PlanEntitlementError, require_new_visit_capacity
 from utils.graphql.inputs import SparkGraphQLInput
 from utils.graphql.permissions import StrictIsAuthenticated
@@ -405,11 +409,33 @@ async def _bulk_clone_refusal(user, source_pk: int) -> str | None:
 
     if not await _member_of_source_tenant():
         return "Source request not found."
+    source_tenant_id = await sync_to_async(
+        models.Request.objects.filter(pk=source_pk)
+        .values_list("tenant_id", flat=True)
+        .first
+    )()
+    if await sync_to_async(is_distributor_scoped_user)(user, source_tenant_id):
+        return "Distributor accounts have read-only access and cannot copy requests."
     return None
 
 
-class EventMutationService(BaseMutationService):
+class DistributorReadOnlyMixin:
+    """Request and event services refuse read-only distributor logins."""
+
+    distributor_action = "change requests"
+
+    async def set_user_and_tenant(self, info: strawberry.Info):
+        await super().set_user_and_tenant(info)  # type: ignore[misc]
+        await refuse_distributor_write(
+            self.user, self.tenant_id, self.distributor_action  # type: ignore[attr-defined]
+        )
+        return self
+
+
+class EventMutationService(DistributorReadOnlyMixin, BaseMutationService):
     """Service for event mutations."""
+
+    distributor_action = "change events"
 
     def get_model(self) -> Model:
         """Get the model for the service."""
@@ -477,6 +503,7 @@ class EventMutationService(BaseMutationService):
 
         self.input.status_id = approved_status.id
         self.tenant_id = tenant_id
+        await refuse_distributor_write(user, tenant_id, "create events")
         return self
 
     def save_sync(self) -> models.Event:
@@ -1517,6 +1544,9 @@ class EventMutations:
                     raise GraphQLError(
                         "You are not authorized to suspend events for this tenant."
                     )
+                await refuse_distributor_write(
+                    user, event.tenant_id, "suspend events"
+                )
 
             suspended_status = await sync_to_async(models.EventStatus.objects.get)(
                 slug="suspended", tenant_id=event.tenant_id
@@ -1583,6 +1613,9 @@ class EventMutations:
                     raise GraphQLError(
                         "You are not authorized to archive events for this tenant."
                     )
+                await refuse_distributor_write(
+                    user, event.tenant_id, "archive events"
+                )
 
             archived_status = await sync_to_async(models.EventStatus.objects.get)(
                 slug="archived", tenant_id=event.tenant_id
@@ -1648,6 +1681,9 @@ class EventMutations:
                     raise GraphQLError(
                         "You are not authorized to approve events for this tenant."
                     )
+                await refuse_distributor_write(
+                    user, event.tenant_id, "approve events"
+                )
 
             approved_status = await sync_to_async(models.EventStatus.objects.get)(
                 slug="approved", tenant_id=event.tenant_id
@@ -1713,6 +1749,9 @@ class EventMutations:
                     raise GraphQLError(
                         "You are not authorized to decline events for this tenant."
                     )
+                await refuse_distributor_write(
+                    user, event.tenant_id, "decline events"
+                )
 
             declined_status = await sync_to_async(models.EventStatus.objects.get)(
                 slug="declined", tenant_id=event.tenant_id
@@ -2772,7 +2811,7 @@ class RequestStatusMutationService(BaseMutationService):
         return models.RequestStatus
 
 
-class RequestMutationService(BaseMutationService):
+class RequestMutationService(DistributorReadOnlyMixin, BaseMutationService):
     """Service for request mutations."""
 
     def get_model(self) -> Model:
@@ -2965,6 +3004,9 @@ class RequestStoreManagerMutationService(BaseMutationService):
 
             self.tenant_id = tenant_id
 
+        await refuse_distributor_write(
+            self.user, self.tenant_id, "change store managers"
+        )
         return self
 
     async def _ensure_tenant_access(self, tenant_id: int) -> bool:
@@ -3348,7 +3390,7 @@ def _localize_model_times_to_own_tz(model) -> None:
             )
 
 
-class RequestWithDependenciesMutationService(BaseMutationService):
+class RequestWithDependenciesMutationService(DistributorReadOnlyMixin, BaseMutationService):
     """Service for request with dependencies mutations."""
 
     auto_approve: bool = False
@@ -4314,6 +4356,7 @@ class RequestMutations:
                     resolved_tenant_id = resolve_id_to_int(input_tenant_id)
                 tenant = await service.get_tenant(user, resolved_tenant_id)
                 tenant_id = tenant.id
+                await refuse_distributor_write(user, tenant_id, "import requests")
 
             default_timezone_id = (
                 resolve_id_to_int(input.default_timezone_id)
@@ -4881,7 +4924,6 @@ class RequestMutations:
         from datetime import datetime as _dt, time as _time, timedelta as _td
         from events import models as _evm
         from events.client_reschedule import _aware, load_request, zone_for
-        from events.distributor_scope import is_distributor_scoped_user
 
         cadence_steps = {"weekly": 7, "biweekly": 14}
         cadence_norm = (input.cadence or "").strip().lower()
@@ -5267,6 +5309,9 @@ class RequestMutations:
                     raise GraphQLError(
                         "You are not authorized to approve requests for this tenant."
                     )
+                await refuse_distributor_write(
+                    user, tenant.id, "approve requests"
+                )
 
             # Get the approved status for this tenant
             approval_status = await sync_to_async(
@@ -5427,6 +5472,9 @@ class RequestMutations:
                     raise GraphQLError(
                         "You are not authorized to decline requests for this tenant."
                     )
+                await refuse_distributor_write(
+                    user, tenant.id, "decline requests"
+                )
 
             # Get the decline status for this tenant
             decline_status = await sync_to_async(
@@ -5579,6 +5627,17 @@ class RequestMutations:
                 )()
                 if not active_tids:
                     raise GraphQLError("You are not authorized to cancel demos.")
+                read_only = await sync_to_async(
+                    lambda: {
+                        t for t in active_tids if is_distributor_scoped_user(user, t)
+                    }
+                )()
+                active_tids = [t for t in active_tids if t not in read_only]
+                if not active_tids:
+                    raise GraphQLError(
+                        "Distributor accounts have read-only access and cannot "
+                        "cancel demos."
+                    )
                 tenant_scope = active_tids[0] if len(active_tids) == 1 else active_tids
 
             result = await sync_to_async(request_demo_cancellation)(
@@ -5650,6 +5709,9 @@ class RequestMutations:
                     raise GraphQLError(
                         "You are not authorized to delete requests for this tenant."
                     )
+                await refuse_distributor_write(
+                    user, request.tenant_id, "delete requests"
+                )
 
             if request.deleted_at is not None:
                 return build_mutation_response(
@@ -5720,6 +5782,7 @@ class RequestMutations:
                     raise GraphQLError(
                         "You are not authorized to update requests for this tenant."
                     )
+                await refuse_distributor_write(user, tenant.id, "change requests")
 
             request.reviewed = input.reviewed
             request.updated_by = user

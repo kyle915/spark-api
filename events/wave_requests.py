@@ -34,6 +34,7 @@ from events.batch_requests import (
     _required_date,
     _required_time,
 )
+from events.distributor_scope import refuse_distributor_write
 from events.market import parse_address_geo
 from events.mutations import RequestMutationService
 from events.signals import create_pending_jobs_for_request
@@ -709,6 +710,11 @@ class WaveRequestMutations:
                     else await service.get_user_tenant(user, info)
                 )
                 await service.get_tenant(user, resolved_tenant_id)
+
+            # Covers dry runs too: a read-only login has nothing to preview.
+            await refuse_distributor_write(
+                user, resolved_tenant_id, "schedule store visits"
+            )
 
             max_rows = int(
                 getattr(
