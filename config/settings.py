@@ -193,6 +193,7 @@ MIDDLEWARE = [
     "corsheaders.middleware.CorsMiddleware",
     "utils.abuse.middleware.rate_limit_middleware",
     "django.middleware.gzip.GZipMiddleware",
+    "utils.job_answers.JobAnswerMiddleware",
     "django.middleware.security.SecurityMiddleware",
     "utils.security_headers.security_headers_middleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
@@ -698,6 +699,9 @@ EXPO_PUSH_TIMEOUT_SECONDS = env.float("EXPO_PUSH_TIMEOUT_SECONDS", default=10.0)
 # endpoint fails closed with 503 when unset rather than running
 # unauthed.
 INTERNAL_CRON_SECRET = env("INTERNAL_CRON_SECRET", default="")
+# The jobs are started from public job logs, so their full answers go to our own
+# logs and the caller only gets counts (utils/job_answers.py).
+JOB_ANSWERS_PRIVATE = env.bool("JOB_ANSWERS_PRIVATE", default=True)
 
 # Cloud Tasks async offload for the slow part of recap approval — the
 # client/RMM notification email + recap-PDF generation. When configured,
@@ -1044,8 +1048,18 @@ LOGGING = {
             "format": "{levelname} {message}",
             "style": "{",
         },
+        # The message is already one JSON line (utils/private_log.py).
+        "json_line": {
+            "format": "{message}",
+            "style": "{",
+        },
     },
     "handlers": {
+        "json_line": {
+            "class": "logging.StreamHandler",
+            "formatter": "json_line",
+            "stream": "ext://sys.stdout",
+        },
         "console": {
             "class": "logging.StreamHandler",
             "formatter": "verbose",
@@ -1056,6 +1070,11 @@ LOGGING = {
         "level": "INFO",
     },
     "loggers": {
+        "spark.private": {
+            "handlers": ["json_line"],
+            "level": "INFO",
+            "propagate": False,
+        },
         "django": {
             "handlers": ["console"],
             "level": "INFO",
