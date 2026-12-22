@@ -510,6 +510,8 @@ class DemoBudgetPacingAndLeaderboard:
     ntb_consumers: int = 0
     ntb_share_pct: float | None = None
     cost_per_ntb_trier: str | None = None
+    # Visits with no demo fee; above 0 every cost rate here is null.
+    labor_missing_visits: int = 0
 
 
 @strawberry.type
@@ -610,6 +612,7 @@ def _serialize_pacing_bundle(
         pace_status=pacing.pace_status,
         pace_note=pacing.pace_note,
         visit_count=pacing.visit_count,
+        labor_missing_visits=pacing.labor_missing_visits,
         incomplete_cost_visits=pacing.incomplete_cost_visits,
         can_edit_budget=can_edit_budget,
         targets=[_target_item(t) for t in pacing.targets],
@@ -754,6 +757,7 @@ class BrandInsightPacingQueries:
                 "demoBudgetPacingAndLeaderboard",
                 access.tenant.id,
                 {
+                    "v": 2,
                     "scope": scope_key,
                     "cvc": bool(access.can_view_brand_consolidated),
                     "m": parsed_month.isoformat(),

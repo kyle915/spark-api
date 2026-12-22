@@ -62,7 +62,7 @@ NEAR_PHOTO_WINDOW_DAYS = 60
 KIND_LABELS = {
     "duplicate_receipt": "Duplicate receipt",
     "store_mismatch": "Receipt from another store",
-    "short_clock": "Very short clock-in",
+    "short_clock": "Very short check-in",
     "late_staff_filing": "Filed late by staff",
     "duplicate_photo": "Duplicate photo",
     "receipt_math": "Receipt doesn't add up",
@@ -685,8 +685,8 @@ def short_clock_flags(recap) -> list[dict]:
             "short_clock",
             "high",
             (
-                f"On the clock for {_duration_label(seconds)} (first clock-in to "
-                f"last clock-out), but the recap reports {', '.join(activity)}."
+                f"Checked in for {_duration_label(seconds)} (first check-in to "
+                f"last check-out), but the recap reports {', '.join(activity)}."
             ),
             "",
             seconds=int(seconds),

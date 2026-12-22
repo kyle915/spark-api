@@ -973,10 +973,10 @@ def _check_clock(event, attendance: list) -> list[dict]:
         return [
             _item(
                 "clock_out_before_in",
-                "Your clock-out is earlier than your clock-in. Tell your lead "
+                "Your check-out is earlier than your check-in. Tell your lead "
                 "so your hours are right.",
                 severity=SEVERITY_ERROR,
-                staff="Clock-out recorded before clock-in",
+                staff="Check-out recorded before check-in",
             )
         ]
     worked = (last_out - first_in).total_seconds() / 3600
@@ -991,19 +991,19 @@ def _check_clock(event, attendance: list) -> list[dict]:
     planned = review._fmt_hours(round(scheduled, 1))
     if gap > 0:
         message = (
-            f"You were on the clock {on} for a {planned} shift. If you "
-            "clocked out late, tell your lead so your hours are right."
+            f"You were checked in {on} for a {planned} shift. If you "
+            "checked out late, tell your lead so your hours are right."
         )
     else:
         message = (
-            f"You were on the clock {on} for a {planned} shift. If that is "
+            f"You were checked in {on} for a {planned} shift. If that is "
             "not right, tell your lead so your hours are right."
         )
     return [
         _item(
             "clock_vs_schedule",
             message,
-            staff=f"On the clock {on} for a {planned} shift",
+            staff=f"Checked in {on} for a {planned} shift",
         )
     ]
 

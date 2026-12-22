@@ -7,7 +7,7 @@ import pytest
 from django.utils import timezone
 
 from ambassadors.models import AmbassadorEvent, Attendance, Source
-from ambassadors.ops_reliability import field_reliability
+from ambassadors.ops_reliability import demo_completion, field_reliability
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
 from config.schema_client import schema_clients
 from recaps.models import Recap
@@ -96,3 +96,50 @@ class TestFieldReliability(AmbassadorsGraphQLTestCase):
             assert (data is not None) is seen, res.errors
             if data is not None:
                 assert data["onTimeCheckIns"] == data["recapsWithinDay"] == 1
+
+    def test_demo_completion_steps_and_client_wait(self):
+        self._shift(hours_ago=72, late=5, recap_after=2)      # filed, approved
+        self._shift(hours_ago=96, late=5, recap_after=2)      # filed, approved
+        self._shift(hours_ago=120, late=5, recap_after=2)     # filed, waiting
+        self._shift(hours_ago=130, late=5)                    # worked, no recap
+        self._shift(hours_ago=140)                            # nobody came
+        self._shift(hours_ago=1, late=0)                      # still running
+        self._shift(hours_ago=24 * 60, late=0, recap_after=1)  # outside the window
+        recaps = list(Recap.objects.order_by("-event__start_time"))[:3]
+        Recap.objects.update(products_sold=1)
+        for recap, wait in zip(recaps[:2], (10, 30)):
+            Recap.objects.filter(pk=recap.pk).update(
+                approved=True, approved_at=recap.event.end_time + timedelta(hours=wait)
+            )
+
+        assert demo_completion(self.tenant.id, 30, now=self.now) == {
+            "days": 30, "booked": 5, "worked": 4, "filed": 3, "approved": 2,
+            "client_wait_hours": 20.0, "client_wait_demos": 2,
+        }
+
+    def test_completion_counts_a_recap_without_a_check_in_as_worked(self):
+        self._shift(hours_ago=72, recap_after=2)
+        Recap.objects.update(products_sold=1)
+        out = demo_completion(self.tenant.id, 30, now=self.now)
+        assert (out["worked"], out["filed"], out["client_wait_hours"]) == (1, 1, None)
+
+    @pytest.mark.asyncio
+    async def test_completion_is_staff_only(self):
+        from asgiref.sync import sync_to_async
+
+        await sync_to_async(self._shift)(hours_ago=72, late=5)
+        for role, email, seen in (
+            ("spark_admin", "dc_admin@t.com", True),
+            ("client", "dc_client@t.com", False),
+        ):
+            user = await sync_to_async(self.create_user)(
+                username=email, email=email, role=self.roles[role]
+            )
+            await sync_to_async(self.create_tenanted_user)(user=user, tenant=self.tenant)
+            res = await self._execute_query_authenticated(
+                query="query($t: ID) { demoCompletion(tenantId: $t) { booked worked } }",
+                user=user, endpoint_path=self.endpoint_path,
+                variables={"t": str(self.tenant.id)},
+            )
+            data = (res.data or {}).get("demoCompletion")
+            assert (data is not None) is seen, res.errors
