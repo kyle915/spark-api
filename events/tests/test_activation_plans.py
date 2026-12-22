@@ -215,8 +215,8 @@ class TestActivationPlans(EventsGraphQLTestCase):
         assert _pipeline_for_plan(plan.pk).recaps_due == 0
 
         stop("ran, no recap", now - timedelta(days=2))
-        deleted = stop("deleted", now - timedelta(days=2))
-        em.Request.objects.filter(pk=deleted.request_id).update(deleted_at=now)
+        stop("deleted", now - timedelta(days=2))
+        em.Request.objects.filter(name="deleted").update(deleted_at=now)
         assert _pipeline_for_plan(plan.pk).recaps_due == 1
 
     @pytest.mark.asyncio
