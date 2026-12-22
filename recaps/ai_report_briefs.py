@@ -658,6 +658,7 @@ def generate_retailer_pitch_note(
     end_date: date | str | None = None,
     deck_type: str = "qbr",
     distributor_ids: list[int] | None = None,
+    every_recap: bool = False,
 ) -> dict[str, Any]:
     """Build (and cache) a grounded buyer-ready QBR / Post-Wave executive note."""
     eff_start, eff_end = _resolve_date_span(
@@ -696,6 +697,7 @@ def generate_retailer_pitch_note(
         "start": eff_start.isoformat(),
         "end": eff_end.isoformat(),
         "deck_type": norm_deck,
+        "every_recap": bool(every_recap),
     }
     if clean_banner:
         cache_params["banner"] = clean_banner.casefold()
@@ -787,6 +789,7 @@ def generate_retailer_pitch_note(
                     period_end=eff_end,
                     retailer_filter=clean_banner,
                     market_filter=clean_market,
+                    every_recap=every_recap,
                 )
                 pos_halo = (
                     build_pitch_pos_halo(

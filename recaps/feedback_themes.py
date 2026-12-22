@@ -80,7 +80,8 @@ MAX_COMMENT_CHARS = 240
 MAX_QUOTE_CHARS = 160
 MAX_LABEL_CHARS = 60
 
-# Bump when the prompt or the cleaning changes, so stored themes are rebuilt.
+# Bump when the prompt changes, so stored themes are rebuilt. A change to the
+# cleaning needs no bump: the cleaned comments are part of the hash.
 _VERSION = "2"
 
 # How long one attempt may take. The page shows "not available right now"
@@ -115,9 +116,6 @@ def is_comment_field(name: str | None) -> bool:
     """Whether a custom-recap field holds consumer comments, by its name."""
     return bool(_COMMENT_FIELD_RE.search(name or "")) and not is_private_label(name)
 
-_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
-# Ten to fifteen digits with the usual separators between them.
-_PHONE_RE = re.compile(r"(?<!\w)\+?\(?\d(?:[\s().-]{0,2}\d){9,14}(?!\w)")
 _REMOVED = "[removed]"
 _HAS_LETTERS_RE = re.compile(r"[A-Za-z]{2}")
 _EMPTY_ANSWERS = frozenset(
@@ -221,33 +219,54 @@ def _flatten(raw) -> str:
     return " ".join(text.split())
 
 
+def without_contact_details(text: str) -> str:
+    from spark_mcp.privacy import remove_contact_details
+
+    return remove_contact_details(text, email=_REMOVED, phone=_REMOVED, number=_REMOVED)
+
+
 def clean_comment(raw, names: list[str]) -> str | None:
     """Text fit to show a brand, or None when there is nothing to say.
 
-    Ambassador names, email addresses and phone numbers are taken out, in
-    that order, before the text is clipped.
+    Ambassador names, then email addresses, phone numbers and numbers written
+    like a social security number, are taken out before the text is clipped.
     """
     text = _flatten(raw)
     if not text or not _HAS_LETTERS_RE.search(text):
         return None
     if text.casefold().strip(" .!-") in _EMPTY_ANSWERS:
         return None
-    text = _hide_names(text, names)
-    text = _EMAIL_RE.sub(_REMOVED, text)
-    text = _PHONE_RE.sub(_REMOVED, text)
+    text = without_contact_details(_hide_names(text, names))
     if len(text) > MAX_COMMENT_CHARS:
         text = clip_words(text, MAX_COMMENT_CHARS)
     return text
 
 
-def _client_visible(queryset, event_prefix: str, recap_prefix: str, window):
+def _client_visible(
+    queryset,
+    event_prefix: str,
+    recap_prefix: str,
+    window,
+    *,
+    include_non_aggregate: bool = False,
+    include_waiting: bool = False,
+):
     """Rows of recaps a brand may be shown, in the window by event date.
 
     ``_filter_event_window`` drops soft-deleted requests, events kept off
     the dashboard and filings kept out of aggregates; this adds approved
-    and not archived.
+    and not archived. ``include_non_aggregate`` keeps the filings that a brand
+    may open but that stay out of the totals. ``include_waiting`` keeps the
+    recaps not approved yet, for a brand that approves its own.
     """
-    rows = _approved_only(_filter_event_window(queryset, event_prefix, window), recap_prefix)
+    rows = _filter_event_window(
+        queryset,
+        event_prefix,
+        window,
+        include_non_aggregate=include_non_aggregate,
+    )
+    if not include_waiting:
+        rows = _approved_only(rows, recap_prefix)
     return rows.filter(**{f"{recap_prefix}archived_at__isnull": True})
 
 

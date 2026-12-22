@@ -50,15 +50,14 @@ from recaps.comment_insights import (
     product_words,
 )
 from recaps.feedback_themes import (
-    _EMAIL_RE,
     _EMPTY_ANSWERS,
     _HAS_LETTERS_RE,
-    _PHONE_RE,
     _REMOVED,
     _client_visible,
     _flatten,
     _full_name,
     is_comment_field,
+    without_contact_details,
 )
 from recaps.models import (
     ConsumerEngagements,
@@ -739,6 +738,8 @@ class SkuScorecardItem:
     units_delta_pct: float | None = None
     conversion_delta_pp: float | None = None
     weekly_trend: list[SkuTrendPoint] = strawberry.field(default_factory=list)
+    # The ``source_hash`` of themes made from exactly the comments counted here.
+    themes_key: strawberry.Private[str] = ""
 
 
 @strawberry.type
@@ -810,9 +811,7 @@ def _scrub_quote(
         return None
     if _PAYMENT_OR_INTERNAL_RE.search(text):
         return None
-    text = _hide_names(text, full_names)
-    text = _EMAIL_RE.sub(_REMOVED, text)
-    text = _PHONE_RE.sub(_REMOVED, text)
+    text = without_contact_details(_hide_names(text, full_names))
     text = _STREET_ADDRESS_RE.sub(_REMOVED, text)
     if _REMOVED in text:
         return None
@@ -2022,6 +2021,7 @@ def _compute_scorecard_uncached(
     ai_flag = "1" if api_key else "0"
     persist_db = bool(api_key) and _persist_ai_themes_enabled()
     theme_results: dict[int, tuple[str, list[SkuFeedbackTheme]]] = {}
+    themes_keys: dict[int, str] = {}
     db_candidates: list[tuple[int, list[dict], str, str]] = []
 
     for pid in shown_pids:
@@ -2034,13 +2034,19 @@ def _compute_scorecard_uncached(
                 "utf-8"
             )
         ).hexdigest()[:28]
-        cache_key = f"sku_scorecard_themes:v2:{ai_flag}:{tenant_id}:{pid}:{digest}"
+        source_hash = themes_keys[pid] = f"v2:{pid}:{digest}"
+        # The rule-based themes read every comment, not only the first ones.
+        every_comment = hashlib.sha256(
+            "\n".join(c["text"] for c in comments).encode("utf-8")
+        ).hexdigest()[:28]
+        cache_key = (
+            f"sku_scorecard_themes:v2:{ai_flag}:{tenant_id}:{pid}:{every_comment}"
+        )
         cached = cache.get(cache_key)
         if cached is not None:
             theme_results[pid] = cached
             continue
         if api_key and len(comments) >= 3:
-            source_hash = f"v2:{pid}:{digest}"
             db_candidates.append((pid, comments, cache_key, source_hash))
         else:
             det = _deterministic_themes(comments)
@@ -2541,6 +2547,7 @@ def _compute_scorecard_uncached(
                 units_delta_pct=units_delta_pct,
                 conversion_delta_pp=conv_delta_pp,
                 weekly_trend=weekly_trend,
+                themes_key=themes_keys.get(pid, ""),
             )
         )
 

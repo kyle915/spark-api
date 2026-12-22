@@ -547,7 +547,7 @@ def recap_href(recap, kind: str) -> str:
 
 def build_plan_results(plan, *, is_admin: bool) -> dict:
     def _compute() -> dict:
-        links = links_for_plans([plan.id])
+        links = links_for_plans([plan.id], client_view=not is_admin)
         counted = [link for link in links if counts_toward_results(link_recap(link)[0])]
         visible = links if is_admin else counted
         recaps = []

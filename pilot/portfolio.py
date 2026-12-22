@@ -29,6 +29,7 @@ from pilot.models import (
     WorkspaceMembership,
 )
 from pilot.permissions import is_ignite_staff_user
+from pilot.visible_rows import cost_lines_counted, visits_counted
 from recaps.models import CustomRecap, Recap
 from recaps.report_cache import cached_tenant_report
 from recaps.tenant_overview import (
@@ -187,7 +188,11 @@ def _bulk_budget_targets(tenant_ids: list[int], month_start: date) -> dict[int, 
 
 
 def _bulk_spend_by_tenant(
-    tenant_ids: list[int], eff_start: date, eff_end: date
+    tenant_ids: list[int],
+    eff_start: date,
+    eff_end: date,
+    *,
+    every_recap: bool = False,
 ) -> dict[int, Decimal]:
     if not tenant_ids:
         return {}
@@ -222,6 +227,13 @@ def _bulk_spend_by_tenant(
             qs = qs.filter(
                 Q(canonical_visit__primary_provider_id__isnull=True) | ~excluded_q
             )
+    if not every_recap:
+        qs = cost_lines_counted(qs, every_recap=False).filter(
+            canonical_visit__in=visits_counted(
+                CanonicalVisit.objects.filter(tenant_id__in=tenant_ids),
+                every_recap=False,
+            )
+        )
 
     signed_amount = Case(
         When(category=BrandCostLine.CAT_CREDIT, then=-Abs("amount")),
@@ -370,7 +382,9 @@ def build_multi_brand_portfolio(
 
     tenant_ids = [int(t.id) for t in tenants]
     budgets_by_tenant = _bulk_budget_targets(tenant_ids, month_start)
-    spend_by_tenant = _bulk_spend_by_tenant(tenant_ids, eff_start, eff_end)
+    spend_by_tenant = _bulk_spend_by_tenant(
+        tenant_ids, eff_start, eff_end, every_recap=is_staff
+    )
     upcoming_by_tenant = _bulk_upcoming_shifts(tenant_ids, today, upcoming_end)
     pending_by_tenant = _bulk_pending_recaps(tenant_ids)
     pos_by_tenant = _bulk_pos_active_imports(tenant_ids)

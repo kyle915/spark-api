@@ -48,6 +48,7 @@ from recaps.types import (
     _fk_chain_loaded,
 )
 from tenants.models import Role, Tenant, TenantedUser
+from tenants.tests.base import ensure_role
 from tenants.schema import _scoped_tenants_queryset, _selection_requests_any_field
 from utils.graphql.mixins import SparkGraphQLMixin
 from utils.graphql.relay import connection_from_queryset_async
@@ -387,12 +388,8 @@ def test_connection_from_queryset_async_uses_count_queryset():
 @pytest.mark.django_db(transaction=True)
 def test_tenants_default_external_rmm_no_n_plus_one():
     User = get_user_model()
-    admin_role, _ = Role.objects.get_or_create(
-        slug=Role.SPARK_ADMIN_SLUG, defaults={"name": "Spark Admin"}
-    )
-    client_role, _ = Role.objects.get_or_create(
-        slug=Role.CLIENT_SLUG, defaults={"name": "Client"}
-    )
+    admin_role = ensure_role("Spark Admin", slug=Role.SPARK_ADMIN_SLUG)
+    client_role = ensure_role("Client", slug=Role.CLIENT_SLUG)
     admin = cast(Any, User.objects).create_user(
         email="ops@igniteproductions.co",
         username="ops_perf",
@@ -451,12 +448,8 @@ def test_my_workspace_contexts_query_bounds_and_semantics():
     from pilot.models import UserActiveWorkspaceContext, WorkspaceMembership
 
     User = get_user_model()
-    client_role, _ = Role.objects.get_or_create(
-        slug=Role.CLIENT_SLUG, defaults={"name": "Client"}
-    )
-    admin_role, _ = Role.objects.get_or_create(
-        slug=Role.SPARK_ADMIN_SLUG, defaults={"name": "Spark Admin"}
-    )
+    client_role = ensure_role("Client", slug=Role.CLIENT_SLUG)
+    admin_role = ensure_role("Spark Admin", slug=Role.SPARK_ADMIN_SLUG)
     member = cast(Any, User.objects).create_user(
         email="member@brand.test",
         username="member_ws_perf",
@@ -517,9 +510,7 @@ def test_missing_recap_events_queryset_semantics_and_last_punch():
     from ambassadors.models import Ambassador, Attendance, Source
 
     User = get_user_model()
-    ba_role, _ = Role.objects.get_or_create(
-        slug=Role.AMBASSADOR_SLUG, defaults={"name": "Ambassador"}
-    )
+    ba_role = ensure_role("Ambassador", slug=Role.AMBASSADOR_SLUG)
     user = cast(Any, User.objects).create_user(
         email="ba@miss.test", username="ba_miss_perf", password="pw", role=ba_role
     )
@@ -635,9 +626,7 @@ def test_missing_recap_events_queryset_semantics_and_last_punch():
 @pytest.mark.django_db(transaction=True)
 def test_co_activation_batch_loader_single_query():
     User = get_user_model()
-    admin_role, _ = Role.objects.get_or_create(
-        slug=Role.SPARK_ADMIN_SLUG, defaults={"name": "Spark Admin"}
-    )
+    admin_role = ensure_role("Spark Admin", slug=Role.SPARK_ADMIN_SLUG)
     user = cast(Any, User.objects).create_user(
         email="co@test.co", username="co_perf_user", password="pw", role=admin_role
     )

@@ -30,9 +30,16 @@ from django.views.decorators.csrf import csrf_exempt
 
 from . import conf, quota, throttle
 from .access import authenticate_bearer
+from .json_body import read_json
 from .models import McpConnection, McpToolCall
 from .privacy import Scrubber
-from .tools import TOOLS, ToolContext, ToolInputError, summarize_args
+from .tools import (
+    TOOLS,
+    UNTRUSTED_NOTE,
+    ToolContext,
+    ToolInputError,
+    summarize_args,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -157,8 +164,8 @@ def _mcp_view_sync(request: HttpRequest) -> HttpResponse:
     if len(request.body or b"") > MAX_BODY_BYTES:
         return _rpc_error(None, INVALID_REQUEST, "Request too large.", status=413)
     try:
-        msg = json.loads(request.body or b"")
-    except (ValueError, UnicodeDecodeError):
+        msg = read_json(request.body or b"")
+    except ValueError:
         return _rpc_error(None, PARSE_ERROR, "Parse error.", status=400)
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
         if isinstance(msg, dict) and ("result" in msg or "error" in msg):
@@ -355,6 +362,8 @@ def _call_tool(connection: McpConnection, era: str, msg_id, params: dict) -> Htt
             _tool_text_result(era, "Spark couldn't answer that just now. Try again shortly.", is_error=True),
         )
     payload = Scrubber(connection.tenant_id).deep(payload)
+    # Any answer can hold a store name, an address or a comment somebody typed.
+    payload.setdefault("untrusted_text_note", UNTRUSTED_NOTE)
     quota.finish(
         slot, status=McpToolCall.STATUS_OK,
         result_count=count, latency_ms=int((time.monotonic() - started) * 1000),

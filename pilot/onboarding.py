@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import secrets
+from functools import partial
 from typing import Any
 
 from django.conf import settings
@@ -43,6 +44,7 @@ from pilot.models import (
     WorkspaceSharedLink,
 )
 from pilot.permissions import ResolvedWorkspaceAccess, log_workspace_audit
+from pilot.visible_rows import visits_listed
 from pilot.workspaces import (
     _mint_submission_code,
     _sync_tenanted_user_for_brand,
@@ -56,6 +58,7 @@ from recaps.models import (
     FileRecapCategory,
     RecapSection,
 )
+from recaps.saved_text import refresh_saved_text
 from sales_assist.marketing_lead import (
     queue_self_serve_close_sync,
     sanitize_utm,
@@ -1103,6 +1106,7 @@ def approve_canonical_visit_recap(
             sub.custom_recap.save(
                 update_fields=["approved", "approved_by", "approved_at", "updated_at"]
             )
+            transaction.on_commit(partial(refresh_saved_text, sub.custom_recap))
 
     ProviderAssignment.objects.filter(
         tenant=access.tenant, canonical_visit=visit
@@ -1228,6 +1232,11 @@ def get_onboarding_state(access: ResolvedWorkspaceAccess) -> dict[str, Any]:
             ]
         )
 
+    # The steps count every visit. The one shown is in the caller's own list.
+    shown_visit = latest_visit
+    if latest_visit is not None and not access.sees_every_recap:
+        shown_visit = visits_listed(access).filter(pk=latest_visit.pk).first()
+
     ent = resolve_brand_entitlements(access.tenant)
     usage = compute_monthly_visit_usage(access.tenant)
 
@@ -1272,11 +1281,11 @@ def get_onboarding_state(access: ResolvedWorkspaceAccess) -> dict[str, Any]:
             if progress.starter_assignment
             else None
         ),
-        "first_visit_uuid": str(latest_visit.uuid) if latest_visit else None,
+        "first_visit_uuid": str(shown_visit.uuid) if shown_visit else None,
         "first_visit_store_label": (
-            latest_visit.store_label if latest_visit else None
+            shown_visit.store_label if shown_visit else None
         ),
-        "first_visit_status": latest_visit.status if latest_visit else None,
+        "first_visit_status": shown_visit.status if shown_visit else None,
         "first_shared_token": (
             progress.first_shared_link.token
             if progress.first_shared_link

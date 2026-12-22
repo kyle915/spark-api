@@ -23,8 +23,6 @@ from utils.ai_text import AiUnavailable, generate_json
 
 logger = logging.getLogger(__name__)
 
-_PHONE_RE = re.compile(r"(?<!\d)(?:\+?1[\s.\-]?)?\(?\d{3}\)?[\s.\-]\d{3}[\s.\-]\d{4}(?!\d)")
-_EMAIL_RE = re.compile(r"[\w.+\-]+@[\w\-]+(?:\.[\w\-]+)+")
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 STORE_SIGNAL_SCHEMA = {
@@ -132,8 +130,11 @@ def empty_store_signals() -> dict:
 
 
 def _scrub_pii(text: str) -> str:
-    cleaned = _PHONE_RE.sub("[phone]", text or "")
-    cleaned = _EMAIL_RE.sub("[email]", cleaned)
+    from spark_mcp.privacy import remove_contact_details
+
+    cleaned = remove_contact_details(
+        text or "", email="[email]", phone="[phone]", number="[number]"
+    )
     return " ".join(cleaned.split())
 
 
@@ -289,11 +290,34 @@ def _gather_recap_free_text(recap) -> str:
     return "\n".join(chunks)
 
 
+def _save_signals(recap, extract) -> dict:
+    """Store what ``extract`` finds in the recap's answers, with the mark that
+    says which answers those were."""
+    from recaps.models import CustomRecap
+    from recaps.saved_text import MARK_KEY, answer_rows, answers_mark
+    from spark_mcp.privacy import Scrubber
+
+    # Before the text is read: an answer changed in between leaves an old mark.
+    mark = answers_mark(answer_rows([recap.pk]).get(recap.pk, []))
+    raw_text = _gather_recap_free_text(recap)
+    if raw_text.strip():
+        signals = extract(Scrubber(recap.tenant_id).text(raw_text))
+    else:
+        signals = empty_store_signals()
+    signals = {**signals, MARK_KEY: mark}
+    CustomRecap.objects.filter(pk=recap.pk).update(store_signals=signals)
+    return signals
+
+
+def save_rule_signals(recap) -> dict:
+    """Work the signals out again by rule. No model call."""
+    return _save_signals(recap, heuristic_extract_store_signals)
+
+
 def extract_and_save_recap_store_signals(recap_id: int) -> dict | None:
     """Extract and persist ``store_signals`` for one ``CustomRecap``. Never raises."""
     try:
         from recaps.models import CustomRecap
-        from spark_mcp.privacy import Scrubber
 
         recap = (
             CustomRecap.objects.select_related("tenant")
@@ -302,16 +326,10 @@ def extract_and_save_recap_store_signals(recap_id: int) -> dict | None:
         )
         if recap is None:
             return None
-        raw_text = _gather_recap_free_text(recap)
-        if not raw_text.strip():
-            signals = empty_store_signals()
-        else:
-            scrubber = Scrubber(recap.tenant_id)
-            scrubbed_text = scrubber.text(raw_text)
-            brand = (getattr(recap.tenant, "name", "") or "").strip()
-            signals = extract_store_signals_from_text(scrubbed_text, brand=brand)
-        CustomRecap.objects.filter(pk=recap_id).update(store_signals=signals)
-        return signals
+        brand = (getattr(recap.tenant, "name", "") or "").strip()
+        return _save_signals(
+            recap, lambda text: extract_store_signals_from_text(text, brand=brand)
+        )
     except Exception:  # noqa: BLE001
         logger.warning("store_signals persist failed recap_id=%s", recap_id, exc_info=True)
         return None
@@ -354,9 +372,14 @@ def list_account_map_store_signals(
     lookback_days: int = 90,
     limit: int = 40,
     distributor_ids: list[int] | None = None,
+    staff_view: bool = False,
 ) -> list[dict]:
     """Aggregate recent Store Signals mapped to Account Map ``storeKey``s (cached).
-    ``distributor_ids`` keeps them to those distributors' own events."""
+    ``distributor_ids`` keeps them to those distributors' own events.
+
+    A brand sees the signals of the recaps in its program report. With
+    ``staff_view``, those of every approved recap; with ``include_unapproved``,
+    those in review too."""
     from recaps.report_cache import cached_tenant_report
 
     return cached_tenant_report(
@@ -364,6 +387,7 @@ def list_account_map_store_signals(
         int(tenant_id),
         {
             "unapproved": bool(include_unapproved),
+            "staff": bool(staff_view),
             "days": int(lookback_days),
             "limit": int(limit),
             "distributors": distributor_ids or [],
@@ -374,6 +398,7 @@ def list_account_map_store_signals(
             lookback_days=lookback_days,
             limit=limit,
             distributor_ids=distributor_ids,
+            staff_view=staff_view,
         ),
         deepcopy_result=False,
         domain="core_recaps",
@@ -387,6 +412,7 @@ def _list_account_map_store_signals_uncached(
     lookback_days: int = 90,
     limit: int = 40,
     distributor_ids: list[int] | None = None,
+    staff_view: bool = False,
 ) -> list[dict]:
     """Uncached aggregation of recent Store Signals mapped to Account Map ``storeKey``s."""
     from django.utils import timezone
@@ -395,8 +421,9 @@ def _list_account_map_store_signals_uncached(
     from events.market import parse_address_geo
     from events.retailer_aliases import accepted_alias_map, resolve_store_name
     from recaps.cohort_analytics import _banner_for_fact
-    from recaps.models import CustomFieldValue, CustomRecap, CustomRecapFile
+    from recaps.models import CustomRecap, CustomRecapFile
     from recaps.photo_gallery import _image_url
+    from recaps.saved_text import read_signals
     from recaps.shelf_check import SHELF_CATEGORY_IREGEX, _image_q
     from recaps.store_places import store_header, tenant_places
     from recaps.types import _PAPERWORK_CATEGORY_RE
@@ -417,7 +444,13 @@ def _list_account_map_store_signals_uncached(
         "state",
     )
     if not include_unapproved:
-        qs = qs.filter(approved=True)
+        from recaps.feedback_themes import _client_visible
+
+        qs = (
+            qs.filter(approved=True)
+            if staff_view
+            else _client_visible(qs, "event__", "", None)
+        )
     if distributor_ids:
         qs = qs.filter(recap_distributor_q(distributor_ids))
 
@@ -425,19 +458,12 @@ def _list_account_map_store_signals_uncached(
     if not recaps:
         return []
 
-    missing_ids = [r.id for r in recaps if r.store_signals is None]
-    text_by_recap: dict[int, list[str]] = {}
-    if missing_ids:
-        for recap_id, fname, val in (
-            CustomFieldValue.objects.filter(custom_recap_id__in=missing_ids)
-            .values_list("custom_recap_id", "custom_field__name", "value")
-            .iterator()
-        ):
-            v = (val or "").strip()
-            if len(v) >= 8 and not v.startswith("data:image/") and not is_private_label(fname):
-                text_by_recap.setdefault(int(recap_id), []).append(
-                    f"{fname}: {v}" if fname else v
-                )
+    # Only staff ask for unapproved recaps or for the staff view.
+    signals = read_signals(
+        {r.id: r.store_signals for r in recaps},
+        tenant_id=tenant_id,
+        staff=include_unapproved or staff_view,
+    )
 
     places = tenant_places(tenant_id)
     event_ids = {int(r.event_id) for r in recaps if r.event_id}
@@ -450,11 +476,7 @@ def _list_account_map_store_signals_uncached(
     recap_id_to_index: dict[int, int] = {}
 
     for recap in recaps:
-        if isinstance(recap.store_signals, dict):
-            sig = normalize_store_signals(recap.store_signals)
-        else:
-            joined = "\n".join(text_by_recap.get(recap.id, []))
-            sig = heuristic_extract_store_signals(joined)
+        sig = signals[recap.id]
         if not sig.get("has_signal"):
             continue
 
@@ -620,6 +642,12 @@ def _parse_iso_date(raw: str | None) -> date | None:
         return None
 
 
+def _default_shelf_start() -> date:
+    from django.utils import timezone
+
+    return timezone.now().date() - timedelta(days=30)
+
+
 def _count_shelf_oos_stores(
     tenant_id: int,
     *,
@@ -628,14 +656,15 @@ def _count_shelf_oos_stores(
     states: list[str] | None = None,
     chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
+    staff: bool = False,
 ) -> int:
     """Lightweight shelf OOS/low-stock store count matching ShelfOosRadarCard semantics."""
     from django.db.models import Q
-    from django.utils import timezone
 
     from events.distributor_scope import recap_distributor_q
     from events.retailer_aliases import accepted_alias_map, resolve_store_name
     from recaps.models import CustomRecap, CustomRecapFile
+    from recaps.saved_text import read_signals
     from recaps.shelf_check import (
         NO,
         SHELF_CATEGORY_IREGEX,
@@ -652,9 +681,7 @@ def _count_shelf_oos_stores(
     )
     from utils.graphql.territory import recap_chains_q, recap_states_q
 
-    eff_start = start or (timezone.now().date() - timedelta(days=30))
-    eff_end = end
-    window = _inclusive_dates_to_window(eff_start, eff_end)
+    window = _inclusive_dates_to_window(start or _default_shelf_start(), end)
 
     base_qs = _approved_only(
         _filter_event_window(
@@ -748,7 +775,7 @@ def _count_shelf_oos_stores(
     event_ids = {int(r["event_id"]) for r in recap_rows if r.get("event_id")}
     event_store_map = places.for_event_ids(event_ids) if event_ids else {}
 
-    stockout_by_store: dict[str, str] = {}
+    signals_by_store: dict[str, dict[int, dict]] = {}
     store_state: dict[str, dict] = {}
     for rec in recap_rows:
         rec_id = int(rec["id"])
@@ -769,9 +796,7 @@ def _count_shelf_oos_stores(
         norm_key = skey or f"{store_name.casefold()}|{state_code}"
 
         if isinstance(rec.get("store_signals"), dict):
-            sig = normalize_store_signals(rec["store_signals"])
-            if sig["stockout_risk"]["flagged"] and sig["stockout_risk"]["detail"]:
-                stockout_by_store.setdefault(norm_key, sig["stockout_risk"]["detail"])
+            signals_by_store.setdefault(norm_key, {})[rec_id] = rec["store_signals"]
 
         known = answers_by_recap.get(rec_id)
         if not known:
@@ -815,18 +840,33 @@ def _count_shelf_oos_stores(
             if visit_facings:
                 sb["latest_facings"] = visit_facings[-1]
 
+    # The photos decide most stores. Only the rest need the saved signals.
     flagged = 0
+    undecided: dict[int, dict] = {}
+    store_of: dict[int, str] = {}
     for norm_key, sb in store_state.items():
-        is_oos = sb["latest_status"] == "not_found"
         latest_facings = sb["latest_facings"]
-        is_low = not is_oos and (
-            sb["oos_gap_visits"] > 0
-            or bool((stockout_by_store.get(norm_key) or "").strip())
+        if (
+            sb["latest_status"] == "not_found"
+            or sb["oos_gap_visits"] > 0
             or (latest_facings is not None and latest_facings <= 1)
-        )
-        if is_oos or is_low:
+        ):
             flagged += 1
-    return flagged
+            continue
+        for rec_id, saved in signals_by_store.get(norm_key, {}).items():
+            undecided[rec_id] = saved
+            store_of[rec_id] = norm_key
+    signals = read_signals(
+        undecided, tenant_id=tenant_id, staff=staff, kinds=("stockout_risk",)
+    )
+    return flagged + len(
+        {
+            store_of[rec_id]
+            for rec_id, sig in signals.items()
+            if sig["stockout_risk"]["flagged"]
+            and sig["stockout_risk"]["detail"].strip()
+        }
+    )
 
 
 def _count_deck_activity(tenant_id: int) -> int:
@@ -893,17 +933,21 @@ def compute_client_signal_counts(
     states: list[str] | None = None,
     chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
+    staff_view: bool = False,
 ) -> dict[str, int]:
     """Return lightweight tab badge counts for Client Home's Field Signals ledger.
 
     ``distributor_ids`` counts those distributors' own events, and no deck
     activity: a deck is about the whole brand."""
+    from recaps.report_cache import cached_tenant_report
+
     own: dict[str, Any] = (
         {"distributor_ids": distributor_ids} if distributor_ids else {}
     )
     rows = list_account_map_store_signals(
         int(tenant_id),
         include_unapproved=include_unapproved,
+        staff_view=staff_view,
         **own,
     )
     filtered_leads = filter_store_signals(
@@ -915,14 +959,33 @@ def compute_client_signal_counts(
     )
     leads_count = len(filtered_leads)
 
+    staff = bool(include_unapproved or staff_view)
+    # Worked out here, so that a stored count never outlives its first day.
+    start = _parse_iso_date(start_date) or _default_shelf_start()
+    end = _parse_iso_date(end_date)
     try:
-        oos_count = _count_shelf_oos_stores(
+        oos_count = cached_tenant_report(
+            "client_shelf_oos_count",
             int(tenant_id),
-            start=_parse_iso_date(start_date),
-            end=_parse_iso_date(end_date),
-            states=states,
-            chains=chains,
-            **own,
+            {
+                "staff": staff,
+                "start": start.isoformat(),
+                "end": end.isoformat() if end else None,
+                "states": sorted(states or []),
+                "chains": sorted(chains or []),
+                "distributors": sorted(distributor_ids or []),
+            },
+            lambda: _count_shelf_oos_stores(
+                int(tenant_id),
+                start=start,
+                end=end,
+                states=states,
+                chains=chains,
+                staff=staff,
+                **own,
+            ),
+            deepcopy_result=False,
+            domain="shelf_readings",
         )
     except Exception:  # noqa: BLE001
         logger.warning(

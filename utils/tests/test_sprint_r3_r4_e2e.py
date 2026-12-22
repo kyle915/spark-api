@@ -50,6 +50,7 @@ from tenants.models import GoogleCalendarConnection
 from tenants.tests.base import BaseGraphQLTestCase
 from utils.abuse import limiter
 from utils.abuse.identity import clear_identity_cache
+from utils.tests.recap_answers import add_signal_answer
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 
@@ -3806,6 +3807,8 @@ class TestRecapAccountStoresE2EDB(AmbassadorsGraphQLTestCase):
             store_signals=store_signals,
             created_by=self.sys,
         )
+        if store_signals:
+            add_signal_answer(recap)
         if store_field:
             rm.CustomFieldValue.objects.create(
                 custom_recap=recap, custom_field=self.cf_store, value=store_field, created_by=self.sys

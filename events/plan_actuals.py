@@ -2,7 +2,9 @@
 
 Only approved, non-archived attached recaps count — the same gate clients
 see on ``Event.recaps`` — and never 3rd-party ``exclude_from_aggregates``
-recaps, which stay out of every rollup. Values are re-read from each recap on every call,
+recaps, which stay out of every rollup. With ``client_view``, only the recaps
+in the brand's program report count: also none on a deleted request or on an
+event kept off the dashboard. Values are re-read from each recap on every call,
 limited to the metrics ops ticked when attaching.
 """
 
@@ -11,10 +13,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date
 
+from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
 from recaps import plan_metrics as pm
-from recaps.models import PlanRecapLink
+from recaps.models import CustomRecap, PlanRecapLink, Recap
 
 RECAP_RELATED = (
     "event",
@@ -29,9 +32,30 @@ RECAP_RELATED = (
 )
 
 
-def links_for_plans(plan_ids) -> list[PlanRecapLink]:
+def client_view_link_q() -> Q:
+    """``PlanRecapLink`` rows whose recap is in the brand's program report."""
+    from recaps.feedback_themes import _client_visible
+
+    def _in_report(model, path):
+        return Exists(
+            _client_visible(
+                model.objects.filter(pk=OuterRef(path)), "event__", "", None
+            )
+        )
+
+    return Q(_in_report(CustomRecap, "custom_recap_id")) | Q(
+        _in_report(Recap, "recap_id")
+    )
+
+
+def _plan_links(plan_ids, *, client_view: bool):
+    links = PlanRecapLink.objects.filter(plan_id__in=list(plan_ids))
+    return links.filter(client_view_link_q()) if client_view else links
+
+
+def links_for_plans(plan_ids, *, client_view: bool = False) -> list[PlanRecapLink]:
     return list(
-        PlanRecapLink.objects.filter(plan_id__in=list(plan_ids))
+        _plan_links(plan_ids, client_view=client_view)
         .select_related(
             *(f"recap__{path}" for path in RECAP_RELATED),
             *(f"custom_recap__{path}" for path in RECAP_RELATED),
@@ -112,10 +136,12 @@ class CountedRecap:
     pours_reported: bool = False
 
 
-def counted_recaps(plan_ids) -> dict[int, list[CountedRecap]]:
+def counted_recaps(
+    plan_ids, *, client_view: bool = False
+) -> dict[int, list[CountedRecap]]:
     """{plan id: counted recaps} — approved, not archived, not 3rd party."""
     per_plan: dict[int, list[CountedRecap]] = {}
-    for link in links_for_plans(plan_ids):
+    for link in links_for_plans(plan_ids, client_view=client_view):
         recap, kind = link_recap(link)
         if recap is None or not counts_toward_results(recap):
             continue
@@ -147,10 +173,14 @@ def plan_actuals(plan_ids) -> dict[int, dict[str, Total]]:
     }
 
 
-def result_counts(plan_ids) -> dict[int, tuple[int, int]]:
-    """{plan id: (counted recaps, attached recaps still in review)}."""
+def result_counts(
+    plan_ids, *, client_view: bool = False
+) -> dict[int, tuple[int, int]]:
+    """{plan id: (counted recaps, attached recaps still in review)}.
+
+    With ``client_view`` none are in review: a brand is not told of them."""
     out: dict[int, list[int]] = {}
-    rows = PlanRecapLink.objects.filter(plan_id__in=list(plan_ids)).values_list(
+    rows = _plan_links(plan_ids, client_view=client_view).values_list(
         "plan_id",
         "custom_recap_id",
         "recap__approved",

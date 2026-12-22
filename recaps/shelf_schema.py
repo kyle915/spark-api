@@ -22,6 +22,7 @@ import strawberry
 from asgiref.sync import sync_to_async
 from graphql import GraphQLError
 
+from events.distributor_scope import caller_distributor_ids
 from events.staffing_board import _accessible_tenants
 from recaps import shelf_check
 from recaps.ai_report_briefs import ReportAiBrief
@@ -590,6 +591,8 @@ class ShelfCheckQueries:
 
             dids = user_distributor_ids(user, target)
             hub_kwargs: dict = {"states": states, "chains": chains}
+            if is_admin:
+                hub_kwargs["staff"] = True
             if dids:
                 params = inspect.signature(build_shelf_voice_hub).parameters
                 accepts_dist = "distributor_ids" in params or any(
@@ -759,7 +762,13 @@ class ShelfCheckQueries:
                 return StorePrepKitPayload(allowed=False, message="Event not found.")
             return StorePrepKitPayload(
                 allowed=True,
-                kit=_kit_type(build_store_prep_kit(event)),
+                kit=_kit_type(
+                    build_store_prep_kit(
+                        event,
+                        viewer="staff" if is_admin else "client",
+                        distributor_ids=distributor_ids,
+                    )
+                ),
             )
 
         is_admin, allowed = await _accessible_tenants(info.context.request.user)
@@ -782,6 +791,7 @@ class ShelfCheckQueries:
             return StorePrepKitPayload(allowed=False, message="Event not found.")
         if not is_admin and tenant_id not in (allowed or set()):
             return StorePrepKitPayload(allowed=False, message="Not allowed.")
+        distributor_ids = await caller_distributor_ids(info, tenant_id)
 
         try:
             return await sync_to_async(_build, thread_sensitive=True)()

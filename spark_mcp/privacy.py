@@ -9,7 +9,7 @@ The tools are written so they never select those columns in the first place.
 This module is the second line of defence, run over every string a tool
 returns before it leaves the server:
 
-* any e-mail address or phone number is replaced;
+* any e-mail address, phone number or social security number is replaced;
 * the full name (and stand-in name) of every ambassador who has worked for
   the brand is replaced with "a brand ambassador" — this catches a name
   that slipped into free text such as a store label or a reviewed weekly
@@ -26,39 +26,142 @@ from django.core.cache import cache
 BA_LABEL = "a brand ambassador"
 REDACTED_EMAIL = "[email removed]"
 REDACTED_PHONE = "[phone removed]"
+REDACTED_NUMBER = "[number removed]"
 
-_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+# An address with a space round the "@", or "(at)" for it, ends in one of
+# these, so "met us @ store.We had" is not read as an address.
+_ENDINGS = (
+    r"(?:com|net|org|edu|gov|mil|info|biz|app|co|io|ai|us|ca|uk|me|tv|test|example)"
+)
+_EMAIL_RE = re.compile(
+    r"[\w.%+\-]{1,64}(?:"
+    r"@(?:[\w\-]+\.)+[^\W\d_]{2,}"
+    r"|\s{0,2}(?:@|[(\[{]\s?at\s?[)\]}])\s{0,2}"
+    r"(?:[\w\-]+(?:\.|\s?[(\[{]\s?dot\s?[)\]}]\s?|\s+dot\s+))+" + _ENDINGS + r"\b"
+    r"|\s+at\s+[\w\-]+\s+dot\s+(?:com|net|org|edu|co)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_DASH = r"\-\u2010-\u2015\u2212"
+# What people put between the groups of a phone number: nothing, a space, or a
+# point, dash ("--" too) or slash with or without spaces round it.
+_GROUP_GAP = rf"(?:\s{{0,2}}[.{_DASH}/]{{1,2}}\s{{0,2}}|\s{{0,2}})"
 # North American numbers in the usual written forms: (415) 555-0134,
-# 415-555-0134, 415.555.0134, +1 415 555 0134, 4155550134. Store numbers
-# ("#725") and dates do not match: 10+ digits in phone grouping are required.
+# 415-555-0134, 415.555.0134, 415 - 555 - 0134, 415/555/0134, 4155550134,
+# with +1 before or "x12" after. Store numbers ("#725"), prices and dates do
+# not match: ten digits in phone grouping are required.
 _PHONE_RE = re.compile(
-    r"(?<!\w)(?:\+?1[\s.\-]?)?(?:\(\d{3}\)\s?|\d{3}[\s.\-]?)\d{3}[\s.\-]?\d{4}(?!\w)"
+    rf"(?<!\w)(?:\+?1{_GROUP_GAP})?(?:\(\s?\d{{3}}\s?\)|\d{{3}}){_GROUP_GAP}"
+    rf"\d{{3}}{_GROUP_GAP}\d{{4}}(?:\s?(?:x|ext\.?)\s?\d{{1,5}})?(?!\w)",
+    re.IGNORECASE,
+)
+# The same ten digits one at a time, and a number that starts with a country code.
+_SPELLED_PHONE_RE = re.compile(
+    rf"(?<!\w)(?:\+?1[\s.{_DASH}])?[2-9](?:[\s.{_DASH}]\d){{2}}[\s.{_DASH}][2-9]"
+    rf"(?:[\s.{_DASH}]\d){{6}}(?!\w)"
+)
+_ABROAD_PHONE_RE = re.compile(rf"(?<!\w)(?:\+|011[\s.\-])\d(?:[\s.(){_DASH}/]{{0,2}}\d){{7,14}}(?!\w)")
+# "+45 12/22/2026" is a change and a date.
+_DATE_IN_RE = re.compile(r"(?<!\d)(?:\d{1,2}([/.\-])\d{1,2}\1(?:19|20)\d\d|20\d\d-\d\d-\d\d)(?!\d)")
+
+# 123-45-6789, the way a social security number is written.
+_ID_NUMBER_RE = re.compile(
+    rf"(?<![\w$#.,/{_DASH}])\d{{3}}(?:\s?[.{_DASH}]\s?\d{{2}}\s?[.{_DASH}]\s?|\s\d{{2}}\s)"
+    rf"\d{{4}}(?![\w/{_DASH}]|[.,]\d)"
+)
+_ID_NUMBER_NAMED_RE = re.compile(
+    rf"\b((?:ssn|ss\s?\#|social\s+security(?:\s+(?:number|no\.?))?)\s?[:#]{{0,2}}\s?(?:is\s+)?\#?)"
+    rf"\d{{3}}[\s.{_DASH}/]{{0,3}}\d{{2}}[\s.{_DASH}/]{{0,3}}\d{{4}}(?!\d)",
+    re.IGNORECASE,
 )
 
 _CACHE_SECONDS = 300
 
 
-# A ten-digit product code ("UPC 0123456789") is written like a bare phone number.
+# A ten-digit product code ("UPC 0123456789") is written like a bare phone
+# number. After the word "item" or "plus" it is a code only when no phone
+# number could have those digits.
 _CODE_BEFORE_RE = re.compile(
-    r"\b(?:upcs?|skus?|gtins?|eans?|plus?|barcodes?|item|product\s+code)"
+    r"\b(?:upcs?|skus?|gtins?|eans?|plu|barcodes?|product\s+code"
+    r"|item\s+(?:code|number|no\.?|\#))"
     r"(?:\s+(?:code|number|no\.?))?\s*[:#]?\s*$",
     re.IGNORECASE,
 )
+_MAYBE_CODE_BEFORE_RE = re.compile(r"\b(?:plus|items?)\s*[:#]?\s*$", re.IGNORECASE)
+_PHONE_SHAPED_RE = re.compile(r"\+?1?[2-9]\d{2}[2-9]\d{6}")
+# "355 / 473 / 1000 ml" is a list of sizes, "$250/300/1000" one of prices and
+# "250 / 300 / 1000" one of counts.
+_SIZE_AFTER_RE = re.compile(
+    r"\s?(?:ml|cl|l|oz|ounces?|g|mg|kg|lbs?|ct|pk|packs?|cans?|bottles?|cases?|units?|"
+    r"samples?|people|shoppers|consumers|%|percent)(?!\w)",
+    re.IGNORECASE,
+)
+_PLAIN_GAPS_RE = re.compile(r"\+?1?[\s.\-]?\(?\d{3}\)?[\s.\-]?\d{3}[\s.\-]?\d{4}")
 
 
-def _is_product_code(match: re.Match) -> bool:
-    return match.group().isdigit() and bool(
-        _CODE_BEFORE_RE.search(match.string[: match.start()])
+def _before(match: re.Match) -> str:
+    return match.string[max(0, match.start() - 40) : match.start()]
+
+
+def _follows_code(match: re.Match) -> bool:
+    return bool(_CODE_BEFORE_RE.search(_before(match)))
+
+
+def _is_phone(match: re.Match) -> bool:
+    found = re.split(r"\s?[xXeE]", match.group())[0]
+    digits = re.sub(r"\D", "", found)
+    if found.isdigit():
+        if _follows_code(match):
+            return False
+        maybe_code = _MAYBE_CODE_BEFORE_RE.search(_before(match))
+        return not maybe_code or bool(_PHONE_SHAPED_RE.fullmatch(digits))
+    if _PLAIN_GAPS_RE.fullmatch(found):
+        return True
+    # A slash, a long dash or a gap of more than one character.
+    if not _PHONE_SHAPED_RE.fullmatch(digits):
+        return False
+    if "/" in found and all(part.endswith("0") for part in re.findall(r"\d+", found)):
+        return False
+    return not (
+        _before(match).rstrip().endswith("$")
+        or _SIZE_AFTER_RE.match(match.string, match.end())
     )
 
 
 def has_phone(text: str) -> bool:
-    return any(not _is_product_code(m) for m in _PHONE_RE.finditer(text))
+    return (
+        any(_is_phone(m) for m in _PHONE_RE.finditer(text))
+        or bool(_SPELLED_PHONE_RE.search(text))
+        or any(not _DATE_IN_RE.search(m.group()) for m in _ABROAD_PHONE_RE.finditer(text))
+    )
 
 
-def remove_phones(text: str) -> str:
-    return _PHONE_RE.sub(
-        lambda m: m.group() if _is_product_code(m) else REDACTED_PHONE, text
+def remove_phones(text: str, label: str = REDACTED_PHONE) -> str:
+    text = _PHONE_RE.sub(lambda m: label if _is_phone(m) else m.group(), text)
+    text = _SPELLED_PHONE_RE.sub(label, text)
+    return _ABROAD_PHONE_RE.sub(
+        lambda m: m.group() if _DATE_IN_RE.search(m.group()) else label, text
+    )
+
+
+def remove_contact_details(
+    text: str,
+    *,
+    email: str = REDACTED_EMAIL,
+    phone: str = REDACTED_PHONE,
+    number: str = REDACTED_NUMBER,
+) -> str:
+    """``text`` without email addresses, phone numbers and numbers written like
+    a social security number. The one cleaner for comments, store signals and
+    everything the connector returns; each caller says what to put there."""
+    text = remove_phones(_EMAIL_RE.sub(email, text), phone)
+    text = _ID_NUMBER_NAMED_RE.sub(lambda m: m.group(1) + number, text)
+    return _ID_NUMBER_RE.sub(
+        lambda m: m.group()
+        if _follows_code(m) or _SIZE_AFTER_RE.match(m.string, m.end())
+        else number,
+        text,
     )
 
 
@@ -336,8 +439,7 @@ class Scrubber:
         self._names = _name_pattern(ambassador_names(tenant_id))
 
     def text(self, value: str) -> str:
-        value = _EMAIL_RE.sub(REDACTED_EMAIL, value)
-        value = remove_phones(value)
+        value = remove_contact_details(value)
         if self._names is not None:
             value = self._names.sub(BA_LABEL, value)
         return value

@@ -12,6 +12,11 @@ from datetime import date, timedelta
 from typing import Any
 
 from pilot.models import CanonicalVisit, ProviderSourceInclusionRule
+from pilot.visible_rows import (
+    cost_lines_prefetch,
+    drop_hidden_numbers,
+    visits_counted,
+)
 
 
 def recap_outcomes_by_event(tenant_id: int, start: date, end: date) -> dict[int, dict]:
@@ -65,8 +70,29 @@ def fill_visit_outcomes(visits: list[Any], outcomes: dict[int, dict]) -> None:
                 done.add(v.event_id)
 
 
+def count_open_recaps(
+    visits: list[Any], tenant_id: int, *, waiting: bool = False
+) -> None:
+    """Give in-memory ``visits`` that hold a hidden recap's numbers the numbers
+    of the event's open recaps instead. The other visits are left alone."""
+    changed = drop_hidden_numbers(visits, waiting=waiting)
+    if not changed:
+        return
+    days = [v.visit_date for v in changed]
+    events = {v.event_id for v in changed}
+    fill_visit_outcomes(
+        [v for v in visits if v.event_id in events],
+        recap_outcomes_by_event(tenant_id, *recap_window(min(days), max(days))),
+    )
+
+
 def visits_from_recaps(
-    tenant, start: date, end: date, outcomes: dict[int, dict]
+    tenant,
+    start: date,
+    end: date,
+    outcomes: dict[int, dict],
+    *,
+    every_recap: bool = False,
 ) -> list[Any]:
     """Visits for recapped events that no completed visit row covers.
 
@@ -93,9 +119,12 @@ def visits_from_recaps(
     open_rows: dict[int, Any] = {}
     settled: set[int] = set()
     rows: list[Any] = list(
-        CanonicalVisit.objects.filter(tenant=tenant, event_id__in=in_window)
+        visits_counted(
+            CanonicalVisit.objects.filter(tenant=tenant, event_id__in=in_window),
+            every_recap=every_recap,
+        )
         .select_related("primary_provider")
-        .prefetch_related("cost_lines")
+        .prefetch_related(cost_lines_prefetch(every_recap=every_recap))
         .order_by("id")
     )
     for v in rows:

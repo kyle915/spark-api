@@ -39,6 +39,7 @@ from recaps.recap_types import (
     RECAP_TYPE_ONPREM,
     RECAP_TYPE_RETAIL,
 )
+from utils.tests.recap_answers import add_signal_answer
 
 
 # ─── 1. Domain-Partitioned Report Cache Stamps ─────────────────────
@@ -793,6 +794,7 @@ def test_pg_wave25_coverage_pins_and_signal_counts_end_to_end(settings):
         created_by=admin,
         updated_by=admin,
     )
+    add_signal_answer(recap)
     ft = rm.FileType.objects.create(name="image/jpeg", created_by=admin)
     cat = rm.FileRecapCategory.objects.create(
         name="Shelf Photo", tenant=tenant, created_by=admin

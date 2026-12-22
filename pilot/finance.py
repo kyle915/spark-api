@@ -32,6 +32,7 @@ from pilot.models import (
     SharedCostSource,
 )
 from pilot.permissions import ResolvedWorkspaceAccess, log_workspace_audit
+from pilot.visible_rows import cost_lines_counted, open_custom_recap, visits_listed
 from recaps.models import ReceiptReading, RecapFlag
 from tenants.models import Tenant, User
 
@@ -956,16 +957,20 @@ def visible_finance_exceptions(
     access: ResolvedWorkspaceAccess,
 ) -> QuerySet[FinanceException]:
     """The brand's exceptions. One raised from a receipt is for Ignite staff
-    until the brand can open that receipt's recap: approved, not archived."""
+    until the brand can open that receipt's recap. The same goes for one about
+    a visit or a booked receipt that the brand's visit list leaves out."""
     qs = FinanceException.objects.filter(tenant=access.tenant)
     if access.is_ignite_admin:
         return qs
+    lines = cost_lines_counted(
+        BrandCostLine.objects.filter(tenant=access.tenant), **access.list_scope
+    )
     return qs.filter(
         Q(recap_file__custom_recap__isnull=True)
-        | Q(
-            recap_file__custom_recap__approved=True,
-            recap_file__custom_recap__archived_at__isnull=True,
-        )
+        | open_custom_recap("recap_file__custom_recap_id"),
+        Q(canonical_visit__isnull=True)
+        | Q(canonical_visit__in=visits_listed(access)),
+        Q(cost_line__isnull=True) | Q(cost_line__in=lines),
     )
 
 
@@ -982,8 +987,7 @@ def visible_cost_evidence(
         "receipt_reading__custom_recap_file__custom_recap",
     ):
         qs = qs.filter(
-            Q(**{f"{recap}__isnull": True})
-            | Q(**{f"{recap}__approved": True, f"{recap}__archived_at__isnull": True})
+            Q(**{f"{recap}__isnull": True}) | open_custom_recap(f"{recap}_id")
         )
     return qs
 
@@ -1060,7 +1064,7 @@ def list_operational_field_notices(
     )
     if not access.is_ignite_admin:
         flags_qs = flags_qs.exclude(kind=RecapFlag.KIND_LATE_STAFF_FILING).filter(
-            custom_recap__approved=True, custom_recap__archived_at__isnull=True
+            open_custom_recap("custom_recap_id")
         )
     if visit_uuid:
         visit = CanonicalVisit.objects.filter(

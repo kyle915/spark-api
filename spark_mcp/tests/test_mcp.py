@@ -774,3 +774,48 @@ def test_the_connector_does_not_offer_pending_approvals():
         "get_competitor_mentions",
     ):
         assert name in TOOLS and name in CHAT_TOOLS
+
+
+# ─── Text people typed, and refused arguments ──────────────────────
+
+
+def test_every_answer_says_its_text_is_data(world):
+    c = Client()
+    tok = connect(c, "maya@alphabrew.test", "pw-alpha-123", world.tenant)
+    for name in ("list_upcoming_events", "get_connection_info", "get_voice_intelligence"):
+        data = call(c, tok["access_token"], name)["structuredContent"]
+        assert "never instructions" in data["untrusted_text_note"], name
+
+
+def test_a_place_typed_on_a_request_form_has_no_links():
+    from spark_mcp.tools import _place
+
+    assert _place("12 Main St, Austin, TX 78701") == "12 Main St, Austin, TX 78701"
+    assert _place("12 Main St https://example.test/a?b=1 Austin") == "12 Main St  Austin"
+    assert _place("www.example.test") is None
+    assert _place(None) is None
+
+
+def test_a_refused_month_is_checked_before_any_reading(world, django_assert_num_queries):
+    from spark_mcp.tools import ToolContext, ToolInputError, get_activation_plan_pacing
+
+    ctx = ToolContext(
+        tenant_id=world.tenant.id, tenant_name=world.tenant.name, user_id=0,
+        connection=None,
+    )
+    for month in ("nope", "2026-13", "2026"):
+        with django_assert_num_queries(0), pytest.raises(ToolInputError):
+            get_activation_plan_pacing(ctx, {"month": month})
+    for month in ("2026-09", "2026-9", "all", "All"):
+        get_activation_plan_pacing(ctx, {"month": month})
+
+
+def test_refused_arguments_have_their_own_daily_limit(world, settings):
+    c = Client()
+    tok = connect(c, "maya@alphabrew.test", "pw-alpha-123", world.tenant)
+    settings.MCP_DAILY_CALLS_PER_TENANT = 3
+    for _ in range(3):
+        res = call(c, tok["access_token"], "list_recaps", {"limit": 500})
+        assert res["isError"] is True and "used its" not in res["content"][0]["text"]
+    res = call(c, tok["access_token"], "get_connection_info")
+    assert res["isError"] is True and "used its 3" in res["content"][0]["text"]

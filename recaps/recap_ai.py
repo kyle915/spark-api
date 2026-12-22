@@ -39,6 +39,8 @@ from recaps.recap_quality import (
     _is_blank,
     deterministic_quality_flags,
 )
+from recaps.saved_text import SENTENCE_END_RE, tags_wait
+from recaps.shared_answers import is_private_label
 from utils.ai_text import (
     AiUnavailable,
     generate_json,
@@ -218,51 +220,73 @@ def _api_key_configured() -> bool:
     return bool((getattr(settings, "OPENAI_API_KEY", "") or "").strip())
 
 
-def _feedback_snippets(recap_id: int, is_custom: bool) -> list[str]:
-    """Verbatim consumer-feedback / notes. Does not include demographics."""
-    from recaps.models import (
-        AccountFeedback,
-        ConsumerFeedback,
-        CustomFieldValue,
-        CustomRecap,
-        Recap,
-    )
+def _snippets_by_recap(
+    recap_ids, is_custom: bool, *, include_private: bool = False
+) -> dict[int, list[str]]:
+    """``{recap id: [consumer feedback and notes as typed]}``. Does not include
+    demographics. A question about the ambassador or marked internal is left
+    out, so it is not quoted and not sent to the model; ``include_private`` is
+    for text only Ignite staff read."""
+    from django.db.models import Q
 
-    texts: list[str] = []
+    from recaps.models import AccountFeedback, ConsumerFeedback, CustomFieldValue, Recap
+    from recaps.tenant_sentiment import _CUSTOM_FEEDBACK_NAME_IREGEX
+
+    ids = [int(pk) for pk in recap_ids]
+    texts: dict[int, list[str]] = {}
+
+    def add(recap_id: int, *values) -> None:
+        for value in values:
+            if not _is_blank(value):
+                texts.setdefault(recap_id, []).append(str(value).strip())
+
+    if not ids:
+        return texts
     if is_custom:
-        recap = CustomRecap.objects.filter(id=recap_id).first()
-        if recap is None:
-            return []
-        pairs = CustomFieldValue.objects.filter(custom_recap=recap).values_list(
-            "custom_field__name", "value"
-        )
-        for name, value in pairs:
+        for recap_id, name, value in (
+            CustomFieldValue.objects.filter(custom_recap_id__in=ids)
+            .filter(
+                Q(custom_field__name__iregex=_CUSTOM_FEEDBACK_NAME_IREGEX)
+                | Q(custom_field__name__iregex=_EXTRA_NOTE_RE.pattern)
+            )
+            .order_by("id")
+            .values_list("custom_recap_id", "custom_field__name", "value")
+        ):
             label = name or ""
-            if _is_blank(value):
+            if is_private_label(label) and not include_private:
                 continue
             if _CUSTOM_FEEDBACK_NAME_RE.search(label) or _EXTRA_NOTE_RE.search(label):
-                texts.append(str(value).strip())
+                add(recap_id, value)
         return texts
 
-    recap = Recap.objects.filter(id=recap_id).first()
-    if recap is None:
-        return []
-    for row in ConsumerFeedback.objects.filter(recap=recap):
-        for value in (
-            row.quotes,
-            row.positive_stories,
-            row.feedback,
-            row.reasons_to_decline,
-        ):
-            if not _is_blank(value):
-                texts.append(str(value).strip())
-    for row in AccountFeedback.objects.filter(recap=recap):
-        for value in (row.feedback, row.do_differently_feedback):
-            if not _is_blank(value):
-                texts.append(str(value).strip())
-    if not _is_blank(recap.competitive_presence):
-        texts.append(str(recap.competitive_presence).strip())
+    for recap_id, *values in (
+        ConsumerFeedback.objects.filter(recap_id__in=ids)
+        .order_by("id")
+        .values_list(
+            "recap_id", "quotes", "positive_stories", "feedback", "reasons_to_decline"
+        )
+    ):
+        add(recap_id, *values)
+    for recap_id, *values in (
+        AccountFeedback.objects.filter(recap_id__in=ids)
+        .order_by("id")
+        .values_list("recap_id", "feedback", "do_differently_feedback")
+    ):
+        add(recap_id, *values)
+    for recap_id, value in Recap.objects.filter(id__in=ids).values_list(
+        "id", "competitive_presence"
+    ):
+        add(recap_id, value)
     return texts
+
+
+def _feedback_snippets(
+    recap_id: int, is_custom: bool, *, include_private: bool = False
+) -> list[str]:
+    """One recap's part of :func:`_snippets_by_recap`."""
+    return _snippets_by_recap(
+        [recap_id], is_custom, include_private=include_private
+    ).get(int(recap_id), [])
 
 
 def _source_hash(snippets: list[str]) -> str:
@@ -327,6 +351,47 @@ def _clean_extract(raw: dict | None, source: str) -> dict | None:
         "purchase_intent": intent,
         "quotes": quotes,
     }
+
+
+def _said(label: str, sentences: list[set[str]]) -> bool:
+    """One sentence has all the words of ``label``. Words from two sentences say
+    something nobody wrote."""
+    words = {
+        word
+        for word in re.findall(r"[^\W_]+", label.casefold())
+        if len(word) > 2 and word not in _STOPWORDS
+    }
+    return any(words <= sentence for sentence in sentences)
+
+
+def client_extracts(
+    saved: dict[int, tuple[dict, str]], is_custom: bool
+) -> dict[int, dict]:
+    """``{recap id: tags}`` a brand may read, from ``{recap id: (feedback_extract,
+    feedback_source_hash)}``. The tags were made when the recap was filed. Where
+    the comments have changed since, or a question is now private, only what the
+    comments still say is kept."""
+    said = _snippets_by_recap(saved, is_custom)
+    out: dict[int, dict] = {}
+    for recap_id, (extract, digest) in saved.items():
+        snippets = said.get(int(recap_id), [])
+        if digest and digest == _source_hash(snippets):
+            out[recap_id] = extract
+            continue
+        source = _collapse(" ".join(snippets))
+        kept = _clean_extract(extract, source)
+        if kept is None:
+            continue
+        sentences = [
+            set(re.findall(r"[^\W_]+", sentence.casefold()))
+            for snippet in snippets
+            for sentence in SENTENCE_END_RE.split(snippet)
+        ]
+        for key in ("themes", "objections"):
+            kept[key] = [label for label in kept[key] if _said(label, sentences)]
+        if any(kept.values()):
+            out[recap_id] = kept
+    return out
 
 
 def _save_extract(recap_id: int, is_custom: bool, digest: str, payload: dict | None) -> None:
@@ -396,6 +461,9 @@ def extract_recap_feedback(recap_id: int, is_custom: bool) -> None:
         return
     payload = _clean_extract(raw, source)
     try:
+        if _source_hash(_feedback_snippets(int(recap_id), bool(is_custom))) != digest:
+            tags_wait(int(recap_id), bool(is_custom))
+            return
         _save_extract(int(recap_id), bool(is_custom), digest, payload)
     except Exception:
         logger.warning("recap feedback extract save failed recap=%s", recap_id)
@@ -458,7 +526,10 @@ class _ReviewFacts:
         self.ba = ""
         self.metrics: list[tuple[str, str]] = []
         self.photo_count = 0
+        # For the page staff read, and the same without private questions for
+        # the model. ``field_lines`` only go to the model.
         self.notes_preview = ""
+        self.model_notes = ""
         self.field_lines: list[str] = []
         self.extra_flags: list[dict] = []
 
@@ -506,6 +577,8 @@ def _load_review_facts(recap_id: int, is_custom: bool) -> _ReviewFacts:
         ).values_list("custom_field__name", "value"):
             text = _collapse(value)
             if not text or text.lower().startswith("http") or len(text) > 500:
+                continue
+            if is_private_label(name):
                 continue
             facts.field_lines.append(f"{_collapse(name) or 'Field'}: {text[:MAX_NOTE_CHARS]}")
         for sample in CustomRecapProductSample.objects.filter(
@@ -562,10 +635,12 @@ def _load_review_facts(recap_id: int, is_custom: bool) -> _ReviewFacts:
                 f"Competitive presence: {_collapse(recap.competitive_presence)}"
             )
 
-    snippets = _feedback_snippets(recap_id, is_custom)
-    preview = _collapse(" ".join(snippets))
-    if preview:
-        facts.notes_preview = preview[:MAX_NOTE_CHARS]
+    def preview(**kwargs) -> str:
+        snippets = _feedback_snippets(recap_id, is_custom, **kwargs)
+        return _collapse(" ".join(snippets))[:MAX_NOTE_CHARS]
+
+    facts.notes_preview = preview(include_private=True)
+    facts.model_notes = preview() if is_custom else facts.notes_preview
     return facts
 
 
@@ -582,8 +657,8 @@ def _fact_sheet(facts: _ReviewFacts, flags: list[dict]) -> str:
     lines.append(f"Photos on file: {facts.photo_count}")
     for line in facts.field_lines[:24]:
         lines.append(line)
-    if facts.notes_preview:
-        lines.append(f"BA notes verbatim: {facts.notes_preview}")
+    if facts.model_notes:
+        lines.append(f"BA notes verbatim: {facts.model_notes}")
     if flags:
         lines.append("Rule checks:")
         for flag in flags:

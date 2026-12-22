@@ -245,7 +245,7 @@ def send_buyer_digest_for_tenant(
     if not recipients:
         return {"status": "skipped_no_recipients"}
 
-    access = system_workspace_access(tenant)
+    access = system_workspace_access(tenant, for_brand_readers=True)
     # Default window: trailing 7 days ending yesterday (Mon cron → prior week).
     eff_end = period_end or (timezone.localdate() - timedelta(days=1))
     eff_start = period_start or (eff_end - timedelta(days=6))

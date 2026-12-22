@@ -175,8 +175,11 @@ def build_shelf_voice_hub(
     *,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    staff: bool = False,
 ) -> dict[str, Any]:
-    """Assemble full Shelf Compliance, Pricing & Competitor Voice Hub payload."""
+    """Assemble full Shelf Compliance, Pricing & Competitor Voice Hub payload.
+
+    ``staff`` reads saved store signals as they are; see ``recaps.saved_text``."""
     from recaps.report_cache import cached_tenant_report
     from utils.graphql.territory import normalize_chains, normalize_states
 
@@ -190,12 +193,14 @@ def build_shelf_voice_hub(
         cache_params["states"] = norm_states
     if norm_chains:
         cache_params["chains"] = norm_chains
+    if staff:
+        cache_params["staff"] = True
     return cached_tenant_report(
         "shelf_voice_hub",
         tenant_id,
         cache_params,
         lambda: _build_shelf_voice_hub_uncached(
-            tenant_id, start, end, states=norm_states, chains=norm_chains
+            tenant_id, start, end, states=norm_states, chains=norm_chains, staff=staff
         ),
         deepcopy_result=False,
         domain="shelf_readings",
@@ -209,6 +214,7 @@ def _build_shelf_voice_hub_uncached(
     *,
     states: list[str] | None = None,
     chains: list[str] | None = None,
+    staff: bool = False,
 ) -> dict[str, Any]:
     """Uncached builder for Shelf Compliance, Pricing & Competitor Voice Hub."""
     from events.retailer_aliases import accepted_alias_map
@@ -219,6 +225,7 @@ def _build_shelf_voice_hub_uncached(
     from recaps.feedback_themes import _short_quote, gather_comments
     from recaps.models import CustomRecap, CustomRecapFile, Recap
     from recaps.photo_gallery import _image_url
+    from recaps.saved_text import read_signals
     from recaps.shelf_check import (
         NO,
         SHELF_CATEGORY_IREGEX,
@@ -229,7 +236,6 @@ def _build_shelf_voice_hub_uncached(
         visit_answer,
     )
     from recaps.store_places import store_headers_bulk, tenant_places
-    from recaps.store_signals import normalize_store_signals
     from recaps.tenant_overview import (
         _approved_only,
         _filter_event_window,
@@ -319,6 +325,12 @@ def _build_shelf_voice_hub_uncached(
             _warm_headers((skey,))
         return header_by_skey.get(skey, {})
 
+    signals = read_signals(
+        {r.id: r.store_signals for r in recaps if isinstance(r.store_signals, dict)},
+        tenant_id=tenant_id,
+        staff=staff,
+        kinds=("stockout_risk", "competitor_promo"),
+    )
     for rec in recaps:
         ev = getattr(rec, "event", None)
         skey = event_store_map.get(int(rec.event_id)) if rec.event_id else None
@@ -339,8 +351,8 @@ def _build_shelf_voice_hub_uncached(
             "event_date": ev_day,
         }
 
-        if isinstance(rec.store_signals, dict):
-            sig = normalize_store_signals(rec.store_signals)
+        sig = signals.get(rec.id)
+        if sig is not None:
             if sig["stockout_risk"]["flagged"] and sig["stockout_risk"]["detail"]:
                 stockout_by_store.setdefault(norm_key, sig["stockout_risk"]["detail"])
             if sig["competitor_promo"]["flagged"] and (

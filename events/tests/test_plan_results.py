@@ -10,6 +10,7 @@ import pytest
 from asgiref.sync import async_to_sync, sync_to_async
 from django.core.management import call_command
 from django.utils import timezone
+from strawberry.relay import to_base64
 
 from events import models as em
 from events.field_marketing import (
@@ -491,6 +492,52 @@ class TestPlanResults(EventsGraphQLTestCase):
 
         walkup = self._event_recap(self._event())
         assert auto_attach_on_approval(kind="custom", recap_id=walkup.id, actor=self.admin) is None
+
+    @pytest.mark.parametrize("change", ["off_dashboard", "deleted_request"])
+    def test_a_brand_counts_the_recaps_in_its_program_report(self, change):
+        plan = self._plan(planned_emails=100)
+        shown, event = (self._event(request=plan.request) for _ in range(2))
+        for demo, emails in ((shown, "110"), (event, "7000")):
+            recap = self._event_recap(demo, emails=emails)
+            push_recap(kind="custom", recap_id=recap.id, plan_id=str(plan.uuid),
+                       metric_keys=[pm.EMAILS_COLLECTED], actor=self.admin,
+                       confirm_move=False)
+        if change == "off_dashboard":
+            event.exclude_from_dashboard = True
+        else:
+            event.request = em.Request.objects.create(
+                name="Moved", address="1 Main St", tenant=self.tenant, date=event.date,
+                request_type=em.RequestType.objects.get(tenant=self.tenant),
+                deleted_at=timezone.now(), created_by=self.sys,
+            )
+        event.save()
+        board = """query Board($month: String, $tenantId: ID) {
+          fieldMarketing(month: $month, tenantId: $tenantId) {
+            events { resultsCounted } kpis { key logged }
+          }
+        }"""
+
+        def numbers(user):
+            results = async_to_sync(self._execute_query_authenticated)(
+                RESULTS, {"planId": str(plan.uuid)}, user=user
+            )
+            assert results.errors is None, results.errors
+            seen = async_to_sync(self._execute_query_authenticated)(
+                board,
+                {"month": "2026-09", "tenantId": to_base64("TenantType", self.tenant.id)},
+                user=user,
+            )
+            assert seen.errors is None, seen.errors
+            data = seen.data["fieldMarketing"]
+            emails = next(k["logged"] for k in data["kpis"] if k["key"] == "emails")
+            return (
+                results.data["fieldMarketingPlanResults"]["counted"],
+                data["events"][0]["resultsCounted"],
+                emails,
+            )
+
+        assert numbers(self.marketer) == (1, 1, 110)
+        assert numbers(self.admin) == (2, 2, 7110)
 
     def test_third_party_recaps_stay_out_of_plan_actuals(self):
         plan = self._plan()

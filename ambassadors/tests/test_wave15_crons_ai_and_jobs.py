@@ -713,7 +713,10 @@ def test_mcp_activation_plan_pacing_wave14_forecasts_and_distributor_agency_secu
         access_patch = (
             patch("spark_mcp.tools._brand_workspace_access", side_effect=access_side_effect)
             if access_side_effect is not None
-            else patch("spark_mcp.tools._brand_workspace_access", return_value=SimpleNamespace())
+            else patch(
+                "spark_mcp.tools._brand_workspace_access",
+                return_value=SimpleNamespace(sees_every_recap=False),
+            )
         )
         with (
             patch("spark_mcp.tools._ops_today", return_value=date(2026, 12, 1)),

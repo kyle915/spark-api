@@ -756,13 +756,15 @@ def build_board(
     activity: str | None = None,
     include_deleted: bool = False,
     include_pending: bool = False,
+    client_view: bool = False,
 ):
     """Projected KPIs sum planned FieldMarketingEvent fields for the filter.
 
     Not retail recaps. Omit month (or pass blank/"all") for every plan row.
     Monthly targets only apply when a single month is selected. Deleted plans
     never count; ``include_deleted`` lists them separately for restore. Logged uses
-    the manual log, else the recaps ops pushed to the plan.
+    the manual log, else the recaps ops pushed to the plan. ``client_view``
+    counts only the recaps in the brand's program report.
     """
     month_raw = (month or "").strip()
     quarter_raw = (quarter or "").strip()
@@ -808,12 +810,13 @@ def build_board(
     now = timezone.now()
     locked = _locked_request_ids([event.request_id for event in events], now)
     event_ids = [event.id for event in events]
-    counts = result_counts(event_ids)
+    counts = result_counts(event_ids, client_view=client_view)
     by_id = {event.id: event for event in events}
     recap_logged = {
         plan_id: _recap_logged(by_id[plan_id], rows)
         for plan_id, rows in counted_recaps(
-            [plan_id for plan_id, (counted, _) in counts.items() if counted]
+            [plan_id for plan_id, (counted, _) in counts.items() if counted],
+            client_view=client_view,
         ).items()
     }
     # Cans and pours ignore product seeding. Planned sums stay on the columns
@@ -1851,6 +1854,7 @@ class FieldMarketingQueries:
                 activity=activity,
                 include_deleted=include_deleted and admin,
                 include_pending=admin,
+                client_view=not admin,
             )
         except FieldMarketingError as exc:
             raise GraphQLError(str(exc)) from exc

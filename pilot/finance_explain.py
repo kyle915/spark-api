@@ -99,6 +99,7 @@ def gather_dispute_facts(exc, *, brand_view: bool = False) -> list[dict[str, Any
     """Structured facts for one exception. Codes + numbers only where possible.
 
     ``brand_view`` reads receipts only from recaps the brand can open."""
+    from pilot.visible_rows import open_custom_recap
     from recaps.models import ReceiptReading
 
     facts: list[dict[str, Any]] = [
@@ -124,8 +125,7 @@ def gather_dispute_facts(exc, *, brand_view: bool = False) -> list[dict[str, Any
     readings = ReceiptReading.objects.all()
     if brand_view:
         readings = readings.filter(
-            custom_recap_file__custom_recap__approved=True,
-            custom_recap_file__custom_recap__archived_at__isnull=True,
+            open_custom_recap("custom_recap_file__custom_recap_id")
         )
     reading = None
     if exc.recap_file_id:

@@ -23,6 +23,7 @@ from recaps.models import (
     Recap,
     RecapSection,
 )
+from utils.tests.recap_answers import add_signal_answer
 
 NOW = datetime(2026, 11, 14, 12, 0, tzinfo=_tz.utc)
 
@@ -430,6 +431,8 @@ class TestBrandBuild(_ExecSummaryFixtures):
                     "reorder_opportunity": {"flagged": True, "detail": f"{name} wants a case"},
                 }
             )
+            recap.refresh_from_db()
+            add_signal_answer(recap)
 
         # Ran last week, filed today: in. Ran two weeks ago, filed last week: out.
         with_photo_and_lead(self._on("Inside", 6, days_ago=0), "inside")
@@ -459,6 +462,8 @@ class TestBrandBuild(_ExecSummaryFixtures):
                 "stockout_risk": {"flagged": True, "detail": "Two cans left on shelf"},
             }
         )
+        recap.refresh_from_db()
+        add_signal_answer(recap)
         assert [lead.detail for lead in self._brand().field_leads] == [
             "Two cans left on shelf"
         ]

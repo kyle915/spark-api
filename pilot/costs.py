@@ -24,6 +24,8 @@ from pilot.models import (
     SharedCostSource,
 )
 from pilot.permissions import ResolvedWorkspaceAccess, log_workspace_audit
+from pilot.recap_outcomes import count_open_recaps
+from pilot.visible_rows import cost_lines_counted
 from recaps.models import CustomRecapFile, ReceiptReading
 
 TWOPLACES = Decimal("0.01")
@@ -874,9 +876,9 @@ def build_brand_cost_rollups(
         feature_label="Brand-paid demo cost tracking",
         required_plan="pro",
     )
-    qs = brand_included_visits_queryset(access.tenant).select_related(
-        "primary_provider", "event_type"
-    )
+    qs = brand_included_visits_queryset(
+        access.tenant, every_recap=access.sees_every_recap
+    ).select_related("primary_provider", "event_type")
     if period_start:
         qs = qs.filter(visit_date__gte=period_start)
     if period_end:
@@ -885,6 +887,7 @@ def build_brand_cost_rollups(
         qs = qs.filter(primary_provider__uuid=provider_uuid)
 
     visits = list(qs)
+    count_open_recaps(visits, access.tenant.id)
     if states or chains:
         from events.routing import extract_state_code
         from utils.graphql.territory import normalize_chains, normalize_states
@@ -908,8 +911,11 @@ def build_brand_cost_rollups(
             visits = filtered_visits
     visit_ids = [v.id for v in visits]
     lines_by_visit: dict[int, list[BrandCostLine]] = {vid: [] for vid in visit_ids}
-    for line in BrandCostLine.objects.filter(
-        tenant=access.tenant, canonical_visit_id__in=visit_ids
+    for line in cost_lines_counted(
+        BrandCostLine.objects.filter(
+            tenant=access.tenant, canonical_visit_id__in=visit_ids
+        ),
+        every_recap=access.sees_every_recap,
     ).order_by("id"):
         if line.canonical_visit_id is not None:
             lines_by_visit[line.canonical_visit_id].append(line)

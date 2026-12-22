@@ -19,6 +19,7 @@ from events.torch_retail_routing import EXECUTION_EVENT
 from recaps import models
 from tenants.models import Goal, SupportTicket, Tenant
 from utils.tests.client_access_base import ClientAccessCase
+from utils.tests.recap_answers import add_signal_answer
 
 ONE, TWO, BEE = "Store One", "Store Two", "Store Bee"
 
@@ -241,7 +242,21 @@ class TestDistributorRecapReads(ClientAccessCase):
     @pytest.mark.asyncio
     async def test_field_signals(self):
         def _signals():
+            text = models.CustomRecapFieldType.objects.create(name="Text", created_by=self.staff)
+            section = models.RecapSection.objects.create(
+                name="Notes", tenant=self.brand_a, created_by=self.staff
+            )
             for store, recap in self.custom.items():
+                models.CustomFieldValue.objects.create(
+                    custom_recap=recap,
+                    custom_field=models.CustomField.objects.create(
+                        name="Store notes", custom_field_type=text, recap_section=section,
+                        custom_recap_template=recap.custom_recap_template,
+                        created_by=self.staff,
+                    ),
+                    value=f"Only two cans left. Wants a case. {store} buyer. Ask for a reorder.",
+                    created_by=self.staff,
+                )
                 recap.store_signals = {
                     "has_signal": True,
                     "stockout_risk": {"flagged": True, "detail": "Only two cans left"},
@@ -250,6 +265,7 @@ class TestDistributorRecapReads(ClientAccessCase):
                                         "detail": "Ask for a reorder"},
                 }
                 recap.save(update_fields=["store_signals"])
+                add_signal_answer(recap)
             BuyerPitchDeck.objects.create(
                 tenant=self.brand_a, title="Deck", token="deck-token", view_count=3,
                 period_start=self.now.date(), period_end=self.now.date(),

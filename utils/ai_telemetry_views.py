@@ -97,14 +97,13 @@ def _normalize_utc_now(now: dt.datetime | None) -> dt.datetime:
 
 
 def _sanitize_cluster_text(raw: str) -> str:
-    """Collapse whitespace, redact emails/phones via spark_mcp.privacy regexes, then cap."""
-    from spark_mcp.privacy import REDACTED_EMAIL, REDACTED_PHONE, _EMAIL_RE, _PHONE_RE
+    """Collapse whitespace, redact emails/phones with the shared cleaner, then cap."""
+    from spark_mcp.privacy import remove_contact_details
 
     collapsed = " ".join((raw or "").split())
     if not collapsed:
         return ""
-    scrubbed = _EMAIL_RE.sub(REDACTED_EMAIL, collapsed)
-    scrubbed = _PHONE_RE.sub(REDACTED_PHONE, scrubbed)
+    scrubbed = remove_contact_details(collapsed)
     return " ".join(scrubbed.split())[:_MAX_CLUSTER_TOPIC_CHARS].strip()
 
 

@@ -766,6 +766,7 @@ class BrandInsightPacingQueries:
                     "v": 2,
                     "scope": scope_key,
                     "cvc": bool(access.can_view_brand_consolidated),
+                    "every_recap": access.sees_every_recap,
                     "m": parsed_month.isoformat(),
                     "gb": gb,
                     "sb": sb,

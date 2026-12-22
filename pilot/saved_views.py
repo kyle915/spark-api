@@ -509,7 +509,7 @@ def send_saved_report_view_digest(
     filters = view.filters if isinstance(view.filters, dict) else {}
     period_start, period_end, period_label = resolve_saved_view_window(filters)
     filter_summary = describe_saved_view_filters(filters)
-    access = system_workspace_access(tenant)
+    access = system_workspace_access(tenant, for_brand_readers=True)
 
     metrics: list[tuple[str, str]]
     csv_text: str | None = None

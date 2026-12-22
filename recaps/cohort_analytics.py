@@ -581,6 +581,7 @@ def build_cohort_matrix(
     preloaded_facts: list[dict[str, Any]] | None = None,
     distributor_ids: list[int] | None = None,
     hide_spend: bool = False,
+    every_recap: bool = False,
 ) -> dict[str, Any]:
     """Build Retailer Banner or Market cohort matrix from existing tables."""
     from recaps.report_cache import cached_tenant_report
@@ -595,6 +596,7 @@ def build_cohort_matrix(
         "gb": gb,
         "start": start.isoformat() if start else None,
         "end": end.isoformat() if end else None,
+        "every_recap": bool(every_recap),
     }
     if norm_states:
         cache_params["states"] = norm_states
@@ -619,6 +621,7 @@ def build_cohort_matrix(
             preloaded_facts=preloaded_facts,
             distributor_ids=norm_dist or None,
             hide_spend=eff_hide_spend,
+            every_recap=bool(every_recap),
         ),
         deepcopy_result=False,
         domain="pilot_pos",
@@ -636,9 +639,11 @@ def _build_cohort_matrix_uncached(
     preloaded_facts: list[dict[str, Any]] | None = None,
     distributor_ids: list[int] | None = None,
     hide_spend: bool = False,
+    every_recap: bool = False,
 ) -> dict[str, Any]:
     from events.retailer_aliases import accepted_alias_map
     from pilot.models import CanonicalVisit, RetailerSalesRow
+    from pilot.visible_rows import supported_cost_counted, visits_counted
     from recaps.explain_facts import recap_facts
     from recaps.models import CustomRecapFile
     from recaps.shelf_check import (
@@ -798,17 +803,22 @@ def _build_cohort_matrix_uncached(
     # Suppressed for distributor-scoped and outside field-agency users.
     suppress_spend = bool(hide_spend or distributor_ids)
     if not suppress_spend and (store_key_cohort or event_ids):
-        cv_qs = CanonicalVisit.objects.filter(
-            tenant_id=tenant_id,
-            exclude_from_aggregates=False,
-        ).exclude(status=CanonicalVisit.STATUS_CANCELLED)
+        cv_qs = visits_counted(
+            CanonicalVisit.objects.filter(
+                tenant_id=tenant_id,
+                exclude_from_aggregates=False,
+            ).exclude(status=CanonicalVisit.STATUS_CANCELLED),
+            every_recap=every_recap,
+        )
         if start is not None:
             cv_qs = cv_qs.filter(visit_date__gte=start)
         if end is not None:
             cv_qs = cv_qs.filter(visit_date__lte=end)
-        for sk, cost, chain_lbl, market_lbl, st_code in cv_qs.values_list(
+        for sk, cost, chain_lbl, market_lbl, st_code in cv_qs.annotate(
+            _cost=supported_cost_counted(every_recap=every_recap)
+        ).values_list(
             "store_key",
-            "cached_supported_cost",
+            "_cost",
             "chain_label",
             "market",
             "state_code",
@@ -1179,6 +1189,7 @@ class CohortAnalyticsQueries:
                 group_by=group_by,
                 states=states,
                 chains=chains,
+                every_recap=bool(staff),
                 **extra_kw,
             )
             return CohortMatrixResult(

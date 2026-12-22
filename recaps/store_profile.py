@@ -40,7 +40,6 @@ from django.db.models import Sum
 from django.db.models.functions import Coalesce
 
 from events.distributor_scope import caller_distributor_ids, distributor_has_event
-from recaps.shared_answers import is_private_label
 from utils.graphql.permissions import StrictIsAuthenticated
 
 logger = logging.getLogger(__name__)
@@ -728,6 +727,7 @@ def _build_store_profile_uncached(
     today: date,
     distributor_ids: list[int] | None = None,
     note_only: bool = False,
+    staff_text: bool = False,
 ) -> StoreProfile | None:
     from recaps import explain_text
     from recaps.explain_facts import recap_facts
@@ -1186,32 +1186,17 @@ def _build_store_profile_uncached(
             shelf_audit = None
 
         try:
-            from recaps.models import CustomFieldValue, CustomRecap
-            from recaps.store_signals import (
-                heuristic_extract_store_signals,
-                normalize_store_signals,
-            )
+            from recaps.models import CustomRecap
+            from recaps.saved_text import read_signals
 
             sig_rows = list(
                 CustomRecap.objects.filter(
                     id__in=custom_ids, archived_at__isnull=True
                 ).values_list("id", "store_signals")
             )
-            missing_sig_cids = [cid for cid, raw in sig_rows if raw is None]
-            fallback_text: dict[int, list[str]] = {}
-            if missing_sig_cids:
-                for rid, fname, val in CustomFieldValue.objects.filter(
-                    custom_recap_id__in=missing_sig_cids
-                ).values_list("custom_recap_id", "custom_field__name", "value"):
-                    v = (val or "").strip()
-                    if (
-                        len(v) >= 8
-                        and not v.startswith("data:image/")
-                        and not is_private_label(fname)
-                    ):
-                        fallback_text.setdefault(int(rid), []).append(
-                            f"{fname}: {v}" if fname else v
-                        )
+            signals = read_signals(
+                dict(sig_rows), tenant_id=tenant_id, staff=staff or staff_text
+            )
 
             sig_rows.sort(
                 key=lambda item: (
@@ -1221,16 +1206,10 @@ def _build_store_profile_uncached(
                 reverse=True,
             )
             dated_sigs: list[tuple[str, dict]] = []
-            for cid, raw_sig in sig_rows:
+            for cid, _raw in sig_rows:
                 day_obj = fact_by_cid.get(int(cid), {}).get("day")
                 day_str = day_obj.isoformat() if isinstance(day_obj, date) else ""
-                sig = (
-                    normalize_store_signals(raw_sig)
-                    if isinstance(raw_sig, dict)
-                    else heuristic_extract_store_signals(
-                        "\n".join(fallback_text.get(int(cid), []))
-                    )
-                )
+                sig = signals[cid]
                 if sig.get("has_signal"):
                     dated_sigs.append((day_str, sig))
             field_signals = aggregate_store_field_signals(dated_sigs)
@@ -1247,7 +1226,9 @@ def _build_store_profile_uncached(
         t_obj = Tenant.objects.filter(id=tenant_id).first()
         if t_obj is not None and not note_only and not distributor_ids:
             store_visits = list(
-                brand_included_visits_queryset(t_obj).filter(store_key=key)
+                brand_included_visits_queryset(t_obj, every_recap=staff).filter(
+                    store_key=key
+                )
             )
             if store_visits:
                 v_dates = [v.visit_date for v in store_visits if v.visit_date]
@@ -1338,11 +1319,13 @@ def build_store_profile(
     today: date | None = None,
     distributor_ids: list[int] | None = None,
     note_only: bool = False,
+    staff_text: bool = False,
 ) -> StoreProfile | None:
     """``distributor_ids`` keeps it to one distributor's visits, with no brand
     averages, retail sales or share link, and None without a visit. ``note_only``
     is for a reader of the name, totals and field signals: no model call, no
-    comments, photos or comparisons."""
+    comments, photos or comparisons. ``staff_text`` is for Ignite staff reading
+    the brand's page: the saved store signals as they are, nothing else more."""
     from events.live_board import _ops_today
     from recaps.report_cache import cached_tenant_report
 
@@ -1357,6 +1340,7 @@ def build_store_profile(
             "today": eff_today.isoformat(),
             "distributors": sorted(distributor_ids or []),
             "note_only": bool(note_only),
+            "staff_text": bool(staff_text),
         },
         lambda: _build_store_profile_uncached(
             int(tenant_id),
@@ -1365,6 +1349,7 @@ def build_store_profile(
             today=eff_today,
             distributor_ids=distributor_ids,
             note_only=bool(note_only),
+            staff_text=bool(staff_text),
         ),
         deepcopy_result=False,
         domain="all",

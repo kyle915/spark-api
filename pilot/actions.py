@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import csv
 import io
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
@@ -46,6 +47,15 @@ from pilot.permissions import ResolvedWorkspaceAccess, log_workspace_audit
 from pilot.pos import (
     RETAILER_UNAVAILABLE_MESSAGE,
     build_retailer_pos_measurement,
+)
+from pilot.recap_outcomes import count_open_recaps
+from pilot.visible_rows import (
+    VISIT_NUMBERS,
+    cost_lines_prefetch,
+    crew_purchases_counted,
+    drop_hidden_numbers,
+    open_custom_recap,
+    visits_listed,
 )
 from pilot.workspaces import _mint_submission_code
 from recaps.models import CustomRecap, CustomRecapFile
@@ -220,14 +230,17 @@ def build_store_evidence_batch(
     max_visit_end = max(ins.period_end for ins in store_insights)
 
     all_visits = list(
-        brand_included_visits_queryset(access.tenant)
-        .prefetch_related("cost_lines")
+        brand_included_visits_queryset(
+            access.tenant, every_recap=access.sees_every_recap
+        )
+        .prefetch_related(cost_lines_prefetch(every_recap=access.sees_every_recap))
         .filter(
             store_key__in=store_keys,
             visit_date__gte=min_visit_start,
             visit_date__lte=max_visit_end,
         )
     )
+    count_open_recaps(all_visits, access.tenant.id)
     visits_by_store: dict[str, list[tuple[CanonicalVisit, Any]]] = {}
     for v in all_visits:
         csum = compute_visit_cost_summary(v, list(v.cost_lines.all()))
@@ -253,9 +266,12 @@ def build_store_evidence_batch(
         ).exclude(product_id__isnull=True):
             pos_rows_by_store.setdefault(r.store_key, []).append(r)
 
-        for adj in CrewPurchaseAdjustment.objects.filter(
-            tenant=access.tenant,
-            store_key__in=store_keys,
+        for adj in crew_purchases_counted(
+            CrewPurchaseAdjustment.objects.filter(
+                tenant=access.tenant,
+                store_key__in=store_keys,
+            ),
+            every_recap=access.sees_every_recap,
         ):
             w_end_bound = adj.week_start + timedelta(days=6)
             if adj.week_start <= adj.purchase_date <= w_end_bound:
@@ -318,14 +334,17 @@ def build_store_evidence_for_insight(
 ) -> dict[str, Any]:
     """Assemble cost + POS + visit count snapshot for `(insight, store_key)`."""
     visits = list(
-        brand_included_visits_queryset(access.tenant)
-        .prefetch_related("cost_lines")
+        brand_included_visits_queryset(
+            access.tenant, every_recap=access.sees_every_recap
+        )
+        .prefetch_related(cost_lines_prefetch(every_recap=access.sees_every_recap))
         .filter(
             store_key=store_key,
             visit_date__gte=insight.period_start - timedelta(days=60),
             visit_date__lte=insight.period_end,
         )
     )
+    count_open_recaps(visits, access.tenant.id)
     supported_cost = Decimal("0.00")
     incomplete_cost = False
     rep_units = 0
@@ -1054,6 +1073,102 @@ def complete_rebook_return_visit(
     return action
 
 
+@dataclass(frozen=True)
+class SavedRecord:
+    """What an action saved when it was decided and when it was completed."""
+
+    decision: dict[str, Any]
+    outcome: dict[str, Any]
+    history: list[dict[str, Any]]
+
+
+def _open_return_visits(
+    access: ResolvedWorkspaceAccess, actions: list[StoreRecommendationAction]
+) -> dict[int, CanonicalVisit]:
+    """``{action id: return visit}`` where the caller may open the visit and the
+    recap that was linked to it."""
+    done = {
+        a.id: a.outcome_visit.id
+        for a in actions
+        if a.outcome_visit is not None and a.outcome_summary
+    }
+    if not done:
+        return {}
+    scope = access.list_scope
+    visits = {
+        v.id: v for v in visits_listed(access).filter(pk__in=set(done.values()))
+    }
+    count_open_recaps(
+        list(visits.values()), access.tenant.id, waiting=scope["waiting"]
+    )
+    hidden = {
+        a.id for a in actions if a.id in done and a.outcome_summary.get("recap_id")
+    }
+    if scope["every_recap"]:
+        hidden = set()
+    elif hidden:
+        hidden -= set(
+            StoreRecommendationAction.objects.filter(
+                open_custom_recap("outcome_recap_id", waiting=scope["waiting"]),
+                pk__in=hidden,
+            ).values_list("pk", flat=True)
+        )
+    return {
+        action_id: visits[visit_id]
+        for action_id, visit_id in done.items()
+        if visit_id in visits and action_id not in hidden
+    }
+
+
+def _with_open_numbers(
+    saved: dict[str, Any], visit: CanonicalVisit | None
+) -> dict[str, Any]:
+    """A saved record with the numbers of ``visit`` as the reader counts them,
+    and without numbers or notes when they may not open it."""
+    numbers = [f for f in VISIT_NUMBERS if f in saved]
+    if not numbers or (
+        visit is not None and not getattr(visit, "has_hidden_recap", False)
+    ):
+        return saved
+    left_out = {*numbers, "notes"}
+    out = {k: v for k, v in saved.items() if k not in left_out}
+    if visit is not None:
+        out.update({f: getattr(visit, f) for f in numbers})
+    return out
+
+
+def saved_action_records(
+    access: ResolvedWorkspaceAccess, actions: list[StoreRecommendationAction]
+) -> dict[int, SavedRecord]:
+    """``{action id: record}`` for this reader.
+
+    Ignite staff read what was saved. The evidence of a decision was added up
+    from every visit of the store with the access of whoever decided, so the
+    others read the decision without it. They keep the numbers of a return
+    visit that they may open.
+    """
+    if access.sees_every_recap:
+        return {
+            a.id: SavedRecord(
+                a.decision_snapshot or {}, a.outcome_summary or {}, a.history_log or []
+            )
+            for a in actions
+        }
+    visits = _open_return_visits(access, actions)
+    return {
+        a.id: SavedRecord(
+            {
+                k: v
+                for k, v in (a.decision_snapshot or {}).items()
+                if k != "evidence_at_decision"
+            },
+            _with_open_numbers(a.outcome_summary or {}, visits.get(a.id)),
+            [_with_open_numbers(e, visits.get(a.id)) for e in a.history_log or []],
+        )
+        for a in actions
+    }
+
+
 def build_weekly_buyer_store_report(
     access: ResolvedWorkspaceAccess,
     *,
@@ -1088,9 +1203,12 @@ def build_weekly_buyer_store_report(
     eff_end = period_end or timezone.now().date()
     eff_start = period_start or (eff_end - timedelta(days=27))
 
-    visits_qs = brand_included_visits_queryset(access.tenant).select_related(
-        "primary_provider"
-    ).prefetch_related("cost_lines").filter(
+    every_recap = access.sees_every_recap
+    visits_qs = brand_included_visits_queryset(
+        access.tenant, every_recap=every_recap
+    ).select_related("primary_provider").prefetch_related(
+        cost_lines_prefetch(every_recap=every_recap)
+    ).filter(
         visit_date__gte=eff_start,
         visit_date__lte=eff_end,
     )
@@ -1102,7 +1220,10 @@ def build_weekly_buyer_store_report(
     )
     visits_qs = list(visits_qs)
     if not provider_uuid:
-        visits_qs += visits_from_recaps(access.tenant, eff_start, eff_end, outcomes)
+        visits_qs += visits_from_recaps(
+            access.tenant, eff_start, eff_end, outcomes, every_recap=every_recap
+        )
+    drop_hidden_numbers(visits_qs)
     fill_visit_outcomes(visits_qs, outcomes)
     if market_filter:
         mf = market_filter.strip().lower()

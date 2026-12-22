@@ -27,6 +27,7 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 
 from recaps.models import CustomFieldValue, CustomRecap
+from recaps.saved_text import refresh_saved_text
 
 
 def _resolve_recap(ident: str) -> CustomRecap:
@@ -144,6 +145,7 @@ class Command(BaseCommand):
         with transaction.atomic():
             cfv.value = new_value
             cfv.save(update_fields=["value", "updated_at"])
+        refresh_saved_text(recap)
 
         self.stdout.write(
             self.style.SUCCESS(

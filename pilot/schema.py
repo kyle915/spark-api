@@ -14,6 +14,7 @@ from django.db.models import Prefetch
 from utils.db import run_offthread
 from events.models import Event, EventType, Product, Retailer
 from pilot.actions import (
+    SavedRecord,
     build_weekly_buyer_store_report,
     complete_rebook_return_visit,
     create_store_recommendation_action,
@@ -21,6 +22,7 @@ from pilot.actions import (
     export_weekly_buyer_report_xlsx_base64,
     reassign_store_action_provider,
     respond_store_action,
+    saved_action_records,
     verify_restock_action,
 )
 from pilot.costs import (
@@ -103,6 +105,7 @@ from pilot.pos import (
     record_crew_purchase_adjustment,
     resolve_pos_sales_row,
 )
+from pilot.recap_outcomes import count_open_recaps
 from pilot.subscriptions import (
     approve_overage_or_volume_band,
     cancel_brand_subscription,
@@ -115,6 +118,11 @@ from pilot.subscriptions import (
     preview_subscription_change,
     provision_pro_pilot,
     run_billing_readiness_test_check,
+)
+from pilot.visible_rows import (
+    cost_lines_prefetch,
+    submissions_prefetch,
+    visits_listed,
 )
 from pilot.workspaces import (
     accept_workspace_invitation,
@@ -1113,7 +1121,9 @@ class BillingTestCheckOutcome:
     summary: str = ""
 
 
-def _serialize_action(act: StoreRecommendationAction) -> StoreActionItem:
+def _serialize_action(
+    act: StoreRecommendationAction, saved: SavedRecord
+) -> StoreActionItem:
     return StoreActionItem(
         uuid=str(act.uuid),
         finding_id=act.finding_id_snapshot,
@@ -1150,9 +1160,9 @@ def _serialize_action(act: StoreRecommendationAction) -> StoreActionItem:
         outcome_visit_uuid=(
             str(act.outcome_visit.uuid) if act.outcome_visit else None
         ),
-        decision_snapshot_json=json.dumps(act.decision_snapshot or {}, default=str),
-        outcome_summary_json=json.dumps(act.outcome_summary or {}, default=str),
-        history_log_json=json.dumps(act.history_log or [], default=str),
+        decision_snapshot_json=json.dumps(saved.decision, default=str),
+        outcome_summary_json=json.dumps(saved.outcome, default=str),
+        history_log_json=json.dumps(saved.history, default=str),
         created_at=act.created_at.isoformat(),
     )
 
@@ -1617,11 +1627,16 @@ class PilotQueries:
             access = _access_for_info(info)
             prefetches: list[str | Prefetch] = []
             if want_submissions:
-                prefetches.extend(["submissions", "submissions__provider"])
+                prefetches.extend(
+                    [
+                        submissions_prefetch(**access.list_scope),
+                        "submissions__provider",
+                    ]
+                )
             if need_cost_lines and access.can_view_brand_consolidated:
                 prefetches.extend(
                     [
-                        "cost_lines",
+                        cost_lines_prefetch(**access.list_scope),
                         "cost_lines__provider",
                         Prefetch(
                             "cost_lines__evidence_links",
@@ -1630,9 +1645,7 @@ class PilotQueries:
                     ]
                 )
 
-            qs = CanonicalVisit.objects.select_related("primary_provider").filter(
-                access.allowed_canonical_visits_q()
-            )
+            qs = visits_listed(access).select_related("primary_provider")
             if prefetches:
                 qs = qs.prefetch_related(*prefetches)
             p_start = _opt_date(period_start)
@@ -1646,8 +1659,12 @@ class PilotQueries:
             if provider_uuid and access.can_view_brand_consolidated:
                 qs = qs.filter(primary_provider__uuid=provider_uuid)
 
+            visits = list(qs.order_by("-visit_date", "-id")[:150])
+            count_open_recaps(
+                visits, access.tenant.id, waiting=access.list_scope["waiting"]
+            )
             out: list[CanonicalVisitItem] = []
-            for v in qs.order_by("-visit_date", "-id")[:150]:
+            for v in visits:
                 v_lines = (
                     list(v.cost_lines.all())
                     if need_cost_lines and access.can_view_brand_consolidated
@@ -1875,6 +1892,7 @@ class PilotQueries:
                 {
                     "scope": scope_key,
                     "cvc": bool(access.can_view_brand_consolidated),
+                    "every_recap": access.sees_every_recap,
                     "gb": group_by,
                     "s": period_start,
                     "e": period_end,
@@ -2206,7 +2224,9 @@ class PilotQueries:
                 # Build scoped CanonicalVisit set for the 2–4 week live POS halo trajectory.
                 eff_end = p_end or _tz.localdate()
                 eff_start = p_start or (eff_end - _td(days=180))
-                visits_qs = brand_included_visits_queryset(access.tenant).filter(
+                visits_qs = brand_included_visits_queryset(
+                    access.tenant, every_recap=access.sees_every_recap
+                ).filter(
                     visit_date__gte=eff_start,
                     visit_date__lte=eff_end,
                 )
@@ -2331,6 +2351,7 @@ class PilotQueries:
                 {
                     "scope": scope_key,
                     "cvc": bool(access.can_view_brand_consolidated),
+                    "every_recap": access.sees_every_recap,
                     "s": period_start,
                     "e": period_end,
                     "sk": store_key,
@@ -2366,7 +2387,9 @@ class PilotQueries:
                 qs = qs.filter(provider=access.provider)
             if store_key:
                 qs = qs.filter(store_key=store_key)
-            return [_serialize_action(a) for a in qs.order_by("-created_at")[:100]]
+            actions = list(qs.order_by("-created_at")[:100])
+            saved = saved_action_records(access, actions)
+            return [_serialize_action(a, saved[a.id]) for a in actions]
 
         return await run_offthread(_run)
 
@@ -2596,6 +2619,7 @@ class PilotQueries:
                 {
                     "scope": scope_key,
                     "cvc": bool(access.can_view_brand_consolidated),
+                    "every_recap": access.sees_every_recap,
                     "s": period_start,
                     "e": period_end,
                     "rf": retailer_filter,
@@ -2693,6 +2717,14 @@ class PilotQueries:
             access = _access_for_info(info)
             st = get_onboarding_state(access)
             profile = ensure_workspace_profile(access.tenant)
+            visits = list(
+                visits_listed(access)
+                .prefetch_related(submissions_prefetch(**access.list_scope))
+                .order_by("-created_at")[:10]
+            )
+            count_open_recaps(
+                visits, access.tenant.id, waiting=access.list_scope["waiting"]
+            )
             recent_visits = [
                 OnboardingVisitItem(
                     uuid=str(v.uuid),
@@ -2705,11 +2737,9 @@ class PilotQueries:
                     completed_at=(
                         v.completed_at.isoformat() if v.completed_at else None
                     ),
-                    submission_count=v.submissions.count(),
+                    submission_count=len(getattr(v, "submissions").all()),
                 )
-                for v in CanonicalVisit.objects.filter(
-                    tenant=access.tenant
-                ).order_by("-created_at")[:10]
+                for v in visits
             ]
             return OnboardingStateView(
                 tenant_uuid=st["tenant_uuid"],

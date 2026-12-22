@@ -46,6 +46,7 @@ from tenants.models import normalize_checkin_resources
 from recaps import co_activation
 from recaps.field_conditions import apply_conditions
 from recaps.photo_reuse import normalize_content_sha256
+from recaps.saved_text import clear_saved_text
 from recaps.fresh_vintage import inject_roadshow_calcs
 from utils.deep_links import with_tenant
 
@@ -2321,6 +2322,7 @@ def submit_checkin_recap(
                 update_fields.append("used_corpo_card")
             recap.save(update_fields=update_fields)
             rmodels.CustomFieldValue.objects.filter(custom_recap=recap).delete()
+            clear_saved_text(recap)
             rmodels.CustomRecapProductSample.objects.filter(
                 custom_recap=recap
             ).delete()

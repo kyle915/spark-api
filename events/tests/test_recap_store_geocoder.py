@@ -48,6 +48,7 @@ from recaps.store_signals import list_account_map_store_signals
 from staffing.matching import _resolve_store_target
 from store_logistics.service import get_store_logistics_note, save_store_logistics_note
 from utils.ai_text import AiUnavailable
+from utils.tests.recap_answers import add_signal_answer
 
 FE_MAP_QUERY = """
 query AccountMapQuery($tenantId: ID, $first: Int, $offset: Int) {
@@ -217,6 +218,8 @@ class TestRecapStoreGeocoderAndRecapStores(EventsGraphQLTestCase):
             store_signals=store_signals,
             created_by=self.sys,
         )
+        if store_signals:
+            add_signal_answer(recap)
         if store_field:
             rm.CustomFieldValue.objects.create(
                 custom_recap=recap,

@@ -58,7 +58,6 @@ from recaps.models import (
     CustomRecapProductSample,
     Recap,
 )
-from recaps.shared_answers import is_private_label
 from tenants.models import Tenant
 
 
@@ -491,10 +490,7 @@ def _weekly_field_leads(
 ) -> list[ExecutiveFieldLead]:
     """Approved Reorder / Low-stock store signals captured during the window."""
     try:
-        from recaps.store_signals import (
-            heuristic_extract_store_signals,
-            normalize_store_signals,
-        )
+        from recaps.saved_text import read_signals
         from recaps.tenant_overview import _approved_only
 
         qs = _approved_only(
@@ -515,30 +511,20 @@ def _weekly_field_leads(
         if not recaps:
             return []
 
-        missing_ids = [r.id for r in recaps if r.store_signals is None]
-        text_by_id: dict[int, list[str]] = {}
-        if missing_ids:
-            for rid, fname, val in CustomFieldValue.objects.filter(
-                custom_recap_id__in=missing_ids
-            ).values_list("custom_recap_id", "custom_field__name", "value"):
-                v = (val or "").strip()
-                if (
-                    len(v) >= 10
-                    and not v.startswith("data:image/")
-                    and not is_private_label(fname)
-                ):
-                    text_by_id.setdefault(int(rid), []).append(
-                        f"{fname}: {v}" if fname else v
-                    )
+        # Everything a brand gets is approved only; staff get the rest too.
+        signals = read_signals(
+            {r.id: r.store_signals for r in recaps},
+            tenant_id=tenant.id,
+            staff=not approved_only,
+            min_chars=10,
+            # ``_for_brand`` leaves out a lead that names somebody.
+            scrub_names=False,
+        )
 
         leads: list[ExecutiveFieldLead] = []
         seen_pairs: set[tuple[str, str]] = set()
         for recap in recaps:
-            sig = (
-                normalize_store_signals(recap.store_signals)
-                if isinstance(recap.store_signals, dict)
-                else heuristic_extract_store_signals("\n".join(text_by_id.get(recap.id, [])))
-            )
+            sig = signals[recap.id]
             if not sig.get("has_signal"):
                 continue
             ev = getattr(recap, "event", None)

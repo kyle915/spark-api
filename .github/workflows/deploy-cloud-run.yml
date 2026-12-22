@@ -77,7 +77,7 @@ jobs:
 
       # Drop non-serving unhealthy revisions AND prune excess retired revisions
       # beyond the 10 newest Ready revisions (preserving any revision referenced
-      # in status.traffic, including 0%-percent tagged revisions like gb-catchup).
+      # in status.traffic, including 0%-percent tagged revisions, and any named below).
       # Fetches service traffic JSON once instead of inside a per-revision loop.
       - name: Prune stuck and excess non-serving revisions
         timeout-minutes: 3
@@ -102,7 +102,8 @@ jobs:
                   text=True,
               )
           )
-          protected = set()
+          # Kept until the owner decides, though it takes no traffic and has no tag.
+          protected = {"spark-api-new-00630-juf"}
           for entry in (svc.get("status") or {}).get("traffic") or []:
               rev_name = entry.get("revisionName")
               if rev_name and (int(entry.get("percent") or 0) > 0 or entry.get("tag")):
@@ -363,7 +364,7 @@ jobs:
       # Once a previous deploy pinned 100% to a named revision, Cloud
       # Run creates the next revision at 0% and leaves the pin. Move
       # 100% onto the revision this deploy just created. Tagged
-      # revisions (e.g. gb-catchup) stay tagged with 0%.
+      # revisions stay tagged with 0%.
       - name: Route 100% traffic to the new revision
         run: |
           NEW_REVISION=$(gcloud run services describe "$CLOUD_RUN_SERVICE" \

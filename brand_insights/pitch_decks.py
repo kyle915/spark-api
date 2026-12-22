@@ -491,6 +491,7 @@ def _build_deck_snapshot(
         retailer_filter=retailer_filter,
         market_filter=market_filter,
         provider_uuid=provider_uuid,
+        every_recap=access.sees_every_recap,
     )
     adj_by_store = {
         r["store_key"]: int(r["adjusted_register_units"])

@@ -1,5 +1,6 @@
 """What the chat and AI connector tools answer to a brand and to a distributor."""
 
+import hashlib
 from dataclasses import replace
 from datetime import timedelta
 
@@ -169,9 +170,25 @@ class TestToolsByLogin(ClientAccessCase):
         rm.CustomRecapProductSample.objects.create(
             custom_recap=recap, product=product, quantity=4, created_by=self.staff
         )
+        said = "Lovely peach taste"
+        rm.CustomFieldValue.objects.create(
+            custom_recap=recap, value=said, created_by=self.staff,
+            custom_field=rm.CustomField.objects.create(
+                name="Consumer comments", created_by=self.staff,
+                custom_recap_template=recap.custom_recap_template,
+                custom_field_type=rm.CustomRecapFieldType.objects.create(
+                    name="Text", created_by=self.staff
+                ),
+                recap_section=rm.RecapSection.objects.create(
+                    name="Feedback", tenant=self.brand_a, created_by=self.staff
+                ),
+            ),
+        )
+        # Made from exactly the comments that the scorecard counts.
+        digest = hashlib.sha256(said.encode()).hexdigest()[:28]
         TenantCommentInsight.objects.create(
             tenant=self.brand_a, kind=KIND_SKU_THEMES,
-            source_hash=f"v2:{product.id}:x",
+            source_hash=f"v2:{product.id}:{digest}",
             payload={
                 "source": "ai",
                 "themes": [
