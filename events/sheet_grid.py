@@ -58,6 +58,13 @@ GRID_FIELDS = (
     "rowData(values(formattedValue,note,"
     "effectiveFormat(backgroundColor,textFormat(strikethrough,foregroundColor))))))"
 )
+# Only what decides whether a row is cancelled. Every formatted cell costs the
+# reader about a kilobyte, so nothing is asked for that is not used.
+ROW_FLAG_FIELDS = (
+    "sheets(data(startRow,rowMetadata(hiddenByUser),"
+    "rowData(values(formattedValue,note,"
+    "effectiveFormat(backgroundColor,textFormat(strikethrough))))))"
+)
 
 
 @dataclass
@@ -136,10 +143,19 @@ def parse_grid_response(response: dict[str, Any]) -> list[GridRow]:
     data_blocks = (sheets[0].get("data") or [])
     if not data_blocks:
         return []
-    block = data_blocks[0] or {}
+    return _parse_grid_block(data_blocks[0] or {})
+
+
+def _parse_grid_block(
+    block: dict[str, Any], *, empty_rows: bool = False
+) -> list[GridRow]:
+    """One requested range of a grid response, as rows. ``empty_rows`` also
+    returns rows at the end that have no cells: one of them can be hidden."""
     start_row = int(block.get("startRow") or 0)
     row_meta = block.get("rowMetadata") or []
-    row_data = block.get("rowData") or []
+    row_data = list(block.get("rowData") or [])
+    if empty_rows:
+        row_data += [{}] * (len(row_meta) - len(row_data))
 
     rows: list[GridRow] = []
     for idx, rd in enumerate(row_data):
@@ -222,6 +238,65 @@ def read_sheet_grid(
         .execute()
     )
     return parse_grid_response(resp or {})
+
+
+def read_row_flags(
+    svc,
+    *,
+    sheet_id: str,
+    tab_title: str,
+    row_ranges: list[tuple[int, int]],
+    first_col: str,
+    last_col: str,
+) -> list[GridRow]:
+    """Values, visibility and cancellation marks for a few stretches of rows.
+
+    ``row_ranges`` are 1-based and inclusive. Column indexes in the result
+    count from ``first_col``. Use this when only some rows matter: asking for
+    the formatting of a whole large tab takes more than a gigabyte.
+    """
+    resp = (
+        svc.spreadsheets()
+        .get(
+            spreadsheetId=sheet_id,
+            ranges=[
+                _qualify(tab_title, f"{first_col}{first}:{last_col}{last}")
+                for first, last in row_ranges
+            ],
+            includeGridData=True,
+            fields=ROW_FLAG_FIELDS,
+            prettyPrint=False,
+        )
+        .execute(num_retries=2)
+    )
+    return [
+        row
+        for sheet in (resp or {}).get("sheets") or []
+        for block in sheet.get("data") or []
+        for row in _parse_grid_block(block or {}, empty_rows=True)
+    ]
+
+
+def narrow_row(row: GridRow, columns: list[int]) -> GridRow:
+    """The same row holding only ``columns``, renumbered from 0."""
+    return GridRow(
+        row_number=row.row_number,
+        hidden_by_user=row.hidden_by_user,
+        values=[row.values[c] if c < len(row.values) else "" for c in columns],
+        strikethrough_cols={
+            i for i, c in enumerate(columns) if c in row.strikethrough_cols
+        },
+        bg_rgb_by_col={
+            i: row.bg_rgb_by_col[c]
+            for i, c in enumerate(columns)
+            if c in row.bg_rgb_by_col
+        },
+        notes_by_col={
+            i: row.notes_by_col[c]
+            for i, c in enumerate(columns)
+            if c in row.notes_by_col
+        },
+    )
 
 
 def row_cancellation_reason(
