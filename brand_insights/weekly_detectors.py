@@ -23,6 +23,7 @@ import logging
 import re
 from datetime import date, timedelta
 from decimal import Decimal
+from typing import Any
 
 from brand_insights import detectors
 from brand_insights.detectors import Finding
@@ -356,6 +357,12 @@ def detect_store_fatigue_rebook(
     return []
 
 
+def _rated_demos(item: Any) -> int:
+    """Demos behind a product's conversion rate: its retail and on-premise ones."""
+    rated = getattr(item, "rated_demos", None)
+    return int(item.demos_count if rated is None else rated)
+
+
 def detect_sku_retailer_mismatch(
     tenant_id: int, today: date, rec_start: date, rec_end: date
 ) -> list[tuple[Finding, date, date]]:
@@ -380,7 +387,7 @@ def detect_sku_retailer_mismatch(
     items = [
         it
         for it in (sc.items or [])
-        if it.demos_count >= SKU_MIN_DEMOS and it.conversion_pct is not None and it.top_retailers
+        if _rated_demos(it) >= SKU_MIN_DEMOS and it.conversion_pct is not None and it.top_retailers
     ]
     if len(items) < 2:
         return []
@@ -390,6 +397,7 @@ def detect_sku_retailer_mismatch(
 
     best = max(items, key=lambda it: float(it.conversion_pct or 0.0))
     best_conv = round(float(best.conversion_pct or 0.0), 1)
+    best_demos = _rated_demos(best)
     avg_conv_r = round(avg_conv, 1)
     if best_conv < avg_conv_r * 1.25:
         return []
@@ -409,13 +417,13 @@ def detect_sku_retailer_mismatch(
         ).strip()
     sold_most = f" It sold the most at {lead_name}." if lead_name else ""
     template = (
-        f"{best.product_name} converted {best_conv:.1f}% over {best.demos_count} demos, "
+        f"{best.product_name} converted {best_conv:.1f}% over {best_demos} demos, "
         f"against an average of {avg_conv_r:.1f}% for your products with "
         f"{SKU_MIN_DEMOS} or more demos.{sold_most} Demo it at more of your retailers."
     )
     facts_text = (
         f"Product: {best.product_name}\n"
-        f"Its conversion: {best_conv:.1f}% across {best.demos_count} demos\n"
+        f"Its conversion: {best_conv:.1f}% across {best_demos} demos\n"
         f"Average conversion of the products with {SKU_MIN_DEMOS} or more demos: "
         f"{avg_conv_r:.1f}%\n"
         f"Retailer where it sold the most: {lead_name or 'not known'}"
@@ -433,7 +441,7 @@ def detect_sku_retailer_mismatch(
             "product_name": best.product_name,
             "conversion_pct": best_conv,
             "brand_avg_conversion_pct": avg_conv_r,
-            "demos_count": best.demos_count,
+            "demos_count": best_demos,
             "lead_banner": lead_name,
         },
         directions={"conversion": "up"},

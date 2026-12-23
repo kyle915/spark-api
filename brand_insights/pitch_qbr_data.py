@@ -1145,6 +1145,7 @@ def build_native_recap_buyer_rollup(
         _conversion_sample_base_from_fields,
         _inclusive_dates_to_window,
         _sold_units_from_fields,
+        form_conversion_base,
         kpi_field_map_for_templates,
     )
     from recaps.types import _consumers_sampled_from_fields
@@ -1315,7 +1316,12 @@ def build_native_recap_buyer_rollup(
             or int(getattr(cr, "total_engagements", 0) or 0)
             or custom_sample_sums.get(cr.id, 0)
         )
-        conv_base_val = _conversion_sample_base_from_fields(flds) or sampled_val
+        form_base = form_conversion_base(flds)
+        conv_base_val = (
+            form_base
+            if form_base is not None
+            else _conversion_sample_base_from_fields(flds) or sampled_val
+        )
         sold_val = _sold_units_from_fields(flds) or 0
         _collect(
             cr,
@@ -1348,6 +1354,7 @@ def build_native_recap_buyer_rollup(
             "repObservedUnits": 0,
             "unitsPerDemo": None,
             "conversionPct": None,
+            "conversionBase": None,
             "retailerBreakdown": [],
             "topStoreWins": [],
             "footprint": {"statesCount": 0, "marketsCount": 0, "states": [], "topMarkets": []},
@@ -1360,9 +1367,12 @@ def build_native_recap_buyer_rollup(
     total_conv_base = sum(v["conv_base"] for v in visit_records)
     total_sold = sum(v["sold"] for v in visit_records)
     units_per_demo = _round1(total_sold / total_visits) if total_visits > 0 else None
+    # The main dashboard's rule: units count toward the rate only where that
+    # recap has people or samples to divide them by.
+    rated_sold = sum(v["sold"] for v in visit_records if v["conv_base"] > 0)
     conversion_pct = (
-        _conversion_pct(total_sold, total_conv_base)
-        if total_conv_base > 0 and total_sold <= total_conv_base
+        _conversion_pct(rated_sold, total_conv_base)
+        if total_conv_base > 0 and rated_sold <= total_conv_base
         else None
     )
 
@@ -1519,6 +1529,7 @@ def build_native_recap_buyer_rollup(
         "repObservedUnits": total_sold,
         "unitsPerDemo": units_per_demo,
         "conversionPct": conversion_pct,
+        "conversionBase": total_conv_base if conversion_pct is not None else None,
         "retailerBreakdown": retailer_breakdown,
         "topStoreWins": top_store_wins,
         "footprint": {

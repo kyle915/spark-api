@@ -403,6 +403,10 @@ class ActivationPlanOutcomeSummary:
     actual_spend: float
     pending_approval_count: int
     channel_counts: List[ActivationPlanChannelCount]
+    # What conversion_pct was made from. A rate over several plans is the sum of
+    # the units over the sum of the bases.
+    conversion_units: int = 0
+    conversion_base: int = 0
 
 
 def _empty_outcomes() -> ActivationPlanOutcomeSummary:
@@ -526,6 +530,7 @@ class ActivationPlanMarketRow:
     verified: int
     samples: int
     units_sold: int
+    conversion_pct: float | None = None
 
 
 @strawberry.type
@@ -966,6 +971,37 @@ def _request_recaps_for_reporting(
     return legacy, custom
 
 
+def _add_to_rate(rate: list[int], one, pairs=()) -> None:
+    """Add one recap's KPIs to a ``[people, units]`` rate. Units count only where
+    that recap has people to divide them by, the main dashboard's rule
+    (``tenant_overview.custom_conversion_rows``). ``pairs`` are a custom recap's
+    answers: they decide a dry demo or a typed 0, and samples given out come
+    before people sampled."""
+    from recaps.tenant_overview import (
+        _conversion_sample_base_from_fields,
+        form_conversion_base,
+    )
+
+    pairs = list(pairs)
+    people = form_conversion_base(pairs)
+    if people is None:
+        people = int(
+            _conversion_sample_base_from_fields(pairs)
+            or one.consumers_reached
+            or one.samples_distributed
+            or one.total_engagements
+            or 0
+        )
+    if people > 0:
+        rate[0] += people
+        rate[1] += int(one.products_sold or 0)
+
+
+def _rate_pct(rate: list[int]) -> float | None:
+    people, units = rate
+    return round((units / people) * 100.0, 1) if people > 0 and units > 0 else None
+
+
 def _outcomes_by_plan_ids(
     plan_ids: list[int],
     *,
@@ -981,6 +1017,7 @@ def _outcomes_by_plan_ids(
         _accumulate_custom,
         _accumulate_legacy,
         _confirmed_metrics_for,
+        _custom_field_pairs,
     )
 
     # Lean KPI-only prefetch: skip recap_files, custom_recap_files,
@@ -1008,6 +1045,7 @@ def _outcomes_by_plan_ids(
     for pid in plan_ids:
         buckets[pid] = {
             "kpis": CampaignReportKpis(),
+            "rate": [0, 0],
             "cases": 0,
             "spend": 0.0,
             "pending": 0,
@@ -1041,6 +1079,9 @@ def _outcomes_by_plan_ids(
 
         for r in legacy:
             _accumulate_legacy(r, b["kpis"])
+            one = CampaignReportKpis()
+            _accumulate_legacy(r, one)
+            _add_to_rate(b["rate"], one)
             b["spend"] += _parse_money_float(
                 getattr(r, "account_spend_amount", None)
             )
@@ -1051,17 +1092,15 @@ def _outcomes_by_plan_ids(
         for cr in custom:
             if not getattr(cr, "exclude_from_aggregates", False):
                 _accumulate_custom(cr, b["kpis"], confirmed)
+                one = CampaignReportKpis()
+                _accumulate_custom(cr, one, confirmed)
+                _add_to_rate(b["rate"], one, _custom_field_pairs(cr, confirmed))
 
     out: dict[int, ActivationPlanOutcomeSummary] = {}
     for pid, b in buckets.items():
         k = b["kpis"]
         sampled = int(k.consumers_reached or k.samples_distributed or 0)
         sold = int(k.products_sold or 0)
-        conv = (
-            round((sold / sampled) * 100.0, 1)
-            if sampled > 0 and sold > 0
-            else None
-        )
         ch_counts = [
             ActivationPlanChannelCount(
                 channel=ch,
@@ -1076,10 +1115,12 @@ def _outcomes_by_plan_ids(
             samples_distributed=int(k.samples_distributed or 0),
             units_sold=sold,
             cases_committed=int(b["cases"]),
-            conversion_pct=conv,
+            conversion_pct=_rate_pct(b["rate"]),
             actual_spend=round(float(b["spend"]), 2),
             pending_approval_count=int(b["pending"]),
             channel_counts=ch_counts,
+            conversion_units=b["rate"][1],
+            conversion_base=b["rate"][0],
         )
     return out
 
@@ -1202,6 +1243,7 @@ def _build_plan_results_uncached(
         _all,
         _collect_highlights,
         _confirmed_metrics_for,
+        _custom_field_pairs,
         _file_public_url,
         _is_image_url,
         report_request_queryset,
@@ -1224,7 +1266,7 @@ def _build_plan_results_uncached(
     channel_map: dict[str, dict[str, Any]] = {}
     week_map: dict[str, dict[str, int]] = {}
     venue_map: dict[str, dict[str, Any]] = {}
-    market_map: dict[str, dict[str, int]] = {}
+    market_map: dict[str, dict[str, Any]] = {}
     sku_map: dict[str, dict[str, int]] = {}
     all_legacy: list = []
     all_custom: list = []
@@ -1286,7 +1328,11 @@ def _build_plan_results_uncached(
         all_custom.extend(custom)
 
         req_kpis = CampaignReportKpis()
+        req_rate = [0, 0]
         for r in legacy:
+            one = CampaignReportKpis()
+            _accumulate_legacy(r, one)
+            _add_to_rate(req_rate, one)
             _accumulate_legacy(r, req_kpis)
             _accumulate_legacy(r, total_kpis)
             total_spend += _parse_money_float(getattr(r, "account_spend_amount", None))
@@ -1311,6 +1357,9 @@ def _build_plan_results_uncached(
 
         for cr in custom:
             if not getattr(cr, "exclude_from_aggregates", False):
+                one = CampaignReportKpis()
+                _accumulate_custom(cr, one, confirmed)
+                _add_to_rate(req_rate, one, _custom_field_pairs(cr, confirmed))
                 _accumulate_custom(cr, req_kpis, confirmed)
                 _accumulate_custom(cr, total_kpis, confirmed)
             cr_uuid = str(getattr(cr, "uuid", "") or "") or None
@@ -1405,13 +1454,16 @@ def _build_plan_results_uncached(
             w["units_sold"] += req_sold
 
         mk = market_map.setdefault(
-            market, {"planned": 0, "verified": 0, "samples": 0, "units_sold": 0}
+            market,
+            {"planned": 0, "verified": 0, "samples": 0, "units_sold": 0, "rate": [0, 0]},
         )
         mk["planned"] += 1
         if has_verified:
             mk["verified"] += 1
         mk["samples"] += req_samples
         mk["units_sold"] += req_sold
+        mk["rate"][0] += req_rate[0]
+        mk["rate"][1] += req_rate[1]
 
         vkey = f"{venue.lower()}|{(state or '').upper()}|{ch}"
         ve = venue_map.setdefault(
@@ -1424,10 +1476,13 @@ def _build_plan_results_uncached(
                 "visits": 0,
                 "consumers_sampled": 0,
                 "units_sold": 0,
+                "rate": [0, 0],
                 "cases_committed": 0,
             },
         )
         ve["visits"] += 1
+        ve["rate"][0] += req_rate[0]
+        ve["rate"][1] += req_rate[1]
         ve["consumers_sampled"] += req_sampled
         ve["units_sold"] += req_sold
         ve["cases_committed"] += req_cases
@@ -1437,11 +1492,8 @@ def _build_plan_results_uncached(
     )
     total_samples = int(total_kpis.samples_distributed or total_sampled)
     total_sold = int(total_kpis.products_sold or 0)
-    conv_pct = (
-        round((total_sold / total_sampled) * 100.0, 1)
-        if total_sampled > 0 and total_sold > 0
-        else None
-    )
+    # Every stop is in one market, so the plan's rate is the market rows added up.
+    total_rate = [sum(mk["rate"][side] for mk in market_map.values()) for side in (0, 1)]
     spend_basis = (
         total_spend
         if total_spend > 0
@@ -1502,11 +1554,7 @@ def _build_plan_results_uncached(
             visits=v["visits"],
             consumers_sampled=v["consumers_sampled"],
             units_sold=v["units_sold"],
-            conversion_pct=(
-                round((v["units_sold"] / v["consumers_sampled"]) * 100.0, 1)
-                if v["consumers_sampled"] > 0 and v["units_sold"] > 0
-                else None
-            ),
+            conversion_pct=_rate_pct(v["rate"]),
             cases_committed=v["cases_committed"],
         )
         for v in venue_rows
@@ -1519,6 +1567,7 @@ def _build_plan_results_uncached(
             verified=vals["verified"],
             samples=vals["samples"],
             units_sold=vals["units_sold"],
+            conversion_pct=_rate_pct(vals["rate"]),
         )
         for m, vals in sorted(
             market_map.items(), key=lambda kv: (-kv[1]["planned"], kv[0])
@@ -1557,7 +1606,7 @@ def _build_plan_results_uncached(
             cans_sold=int(total_kpis.cans_sold or 0),
             packs_sold=int(total_kpis.packs_sold or 0),
             cases_committed=int(total_cases),
-            conversion_pct=conv_pct,
+            conversion_pct=_rate_pct(total_rate),
             first_time_consumers=int(total_kpis.first_time_consumers or 0),
             actual_spend=round(float(total_spend), 2),
             cost_per_sample=cost_per_sample,

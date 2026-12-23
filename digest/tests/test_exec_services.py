@@ -335,8 +335,11 @@ class TestBrandBuild(_ExecSummaryFixtures):
         Event.objects.filter(tenant=self.tenant).update(retailer=store)
 
     def _sold(self, recap, units):
+        self._answer(recap, "Units sold", units)
+
+    def _answer(self, recap, question, value):
         field, _ = CustomField.objects.get_or_create(
-            name="Units sold",
+            name=question,
             custom_recap_template=self.template,
             defaults={
                 "custom_field_type": self.consumers_field.custom_field_type,
@@ -347,7 +350,7 @@ class TestBrandBuild(_ExecSummaryFixtures):
             },
         )
         CustomFieldValue.objects.create(
-            custom_recap=recap, custom_field=field, value=str(units), created_by=self.actor
+            custom_recap=recap, custom_field=field, value=str(value), created_by=self.actor
         )
 
     def test_only_approved_recaps_that_count_and_no_ambassadors(self):
@@ -494,6 +497,115 @@ class TestBrandBuild(_ExecSummaryFixtures):
             f"{dashboard['sold']:,} sold of {dashboard['engagements']:,} "
             "counted for conversion"
         )
+
+    def _dashboard_pct(self, first_day, last_day):
+        from recaps.tenant_overview import tenant_conversion_kpis
+
+        return tenant_conversion_kpis(
+            self.tenant.id,
+            (NOW - timedelta(days=first_day)).date(),
+            (NOW - timedelta(days=last_day)).date(),
+        )["pct"]
+
+    def test_staff_conversion_leaves_out_units_with_nobody_reached(self):
+        """Units count toward the staff rate only on recaps that reached someone.
+        Units sold and people reached still add up every recap."""
+        self._sold(self._on("Now", 2, consumers=50), 10)
+        self._sold(self._on("Now", 2), 25)
+        self._sold(self._on("Before", 9, days_ago=9, consumers=100), 10)
+        self._sold(self._on("Before", 9, days_ago=9), 40)
+        for consumers, sold in ((50, 10), (None, 30)):
+            Recap.objects.filter(id=self._legacy(consumers=consumers).id).update(
+                products_sold=sold, approved=True
+            )
+
+        staff = self._summary()
+        assert (staff.units_sold, staff.consumer_reach) == (75, 100)
+        assert staff.conversion_pct == 20.0  # 20 of 100, not 75 of 100
+        assert staff.conversion_pct_delta == 10.0  # from 10 of 100
+
+    def test_staff_conversion_divides_dry_demos_by_people_engaged(self):
+        """Both weeks. The other numbers are what every filed recap adds up to."""
+
+        def week(ran_days_ago, sampled, dry):
+            for consumers, units in sampled:
+                recap = self._on("Demo", ran_days_ago, days_ago=ran_days_ago, consumers=consumers)
+                self._sold(recap, units)
+            for engaged, units in dry:
+                recap = self._on("Dry demo", ran_days_ago, days_ago=ran_days_ago)
+                self._answer(recap, "Dry demo?", "Yes")
+                self._answer(recap, "People engaged", engaged)
+                self._sold(recap, units)
+
+        week(2, ((200, 50), (132, 23)), ((40, 5), (30, 4), (22, 3), (20, 1)))
+        week(9, ((299, 61),), ((50, 6), (51, 5)))
+
+        staff, brand = self._summary(), self._brand()
+        assert (staff.recap_count, staff.consumer_reach, staff.units_sold) == (6, 332, 86)
+        assert (staff.recap_count_delta, staff.units_sold_delta) == (3, 14)
+        assert staff.conversion_pct == 19.4  # 86 of 444, not 73 of 332
+        assert staff.conversion_basis == "86 sold of 444 counted for conversion"
+        assert staff.conversion_pct_delta == 1.4  # from 72 of 400
+        assert brand.conversion_pct == staff.conversion_pct == self._dashboard_pct(7, 1)
+
+    def test_staff_conversion_reads_every_recap_as_the_dashboard_does(self):
+        """Samples given before people sampled, then whatever else was logged. A
+        typed 0, a dry demo with nobody engaged, a demo still in review, a field
+        event and a demo on another day stay out of the rate, not the totals."""
+        from events.models import EventType, Product, ProductType
+        from recaps.models import ProductSamples
+
+        can = Product.objects.create(
+            tenant=self.tenant,
+            name="Can",
+            product_type=ProductType.objects.create(
+                tenant=self.tenant, name="Drink", created_by=self.actor
+            ),
+            created_by=self.actor,
+        )
+
+        def custom(answers, **kwargs):
+            recap = self._on("Demo", kwargs.pop("ran", 2), **kwargs)
+            for question, value in answers.items():
+                self._answer(recap, question, value)
+            return recap
+
+        given = "Total samples given out"
+        custom({given: 80, "Units sold": 10}, consumers=40)  # 10 of 80
+        custom({"Units sold": 6}, total_engagements=30)  # 6 of 30
+        custom({given: 0, "Units sold": 100}, total_engagements=50)
+        custom({"Dry demo?": "Yes", "Units sold": 100}, consumers=20)
+        custom({"Units sold": 100}, consumers=60, ran=20)
+        in_review = custom({"Units sold": 100}, consumers=60)
+        CustomRecap.objects.filter(id=in_review.id).update(approved=False)
+        festival = custom({"Units sold": 100}, consumers=60)
+        type(festival.event).objects.filter(id=festival.event.pk).update(
+            event_type=EventType.objects.create(
+                name="Event Activation", tenant=self.tenant, created_by=self.actor
+            )
+        )
+        for consumers, samples, engaged in ((50, 0, 0), (None, 25, 0), (None, 0, 15)):
+            legacy = self._legacy(consumers=consumers)
+            Recap.objects.filter(id=legacy.id).update(
+                approved=True, products_sold=8, total_engagements=engaged
+            )
+            if samples:
+                ProductSamples.objects.create(
+                    recap=legacy, product=can, quantity=samples, created_by=self.actor
+                )
+
+        staff = self._summary()
+        assert (staff.recap_count, staff.units_sold) == (10, 540)
+        assert staff.conversion_pct == 20.0 == self._dashboard_pct(7, 1)
+        assert staff.conversion_basis == "40 sold of 200 counted for conversion"
+        assert staff.conversion_pct_delta is None
+
+    def test_staff_conversion_is_blank_with_nothing_to_divide_by(self):
+        self._sold(self._on("Now", 2), 25)
+        staff = self._summary()
+        assert staff.units_sold == 25
+        assert (staff.conversion_pct, staff.conversion_basis) == (None, None)
+        assert staff.conversion_pct_delta is None and self._dashboard_pct(7, 1) is None
 
     def test_changes_need_ten_approved_recaps_on_each_side(self):
         for _ in range(9):

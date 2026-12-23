@@ -401,8 +401,9 @@ def _structured_drivers(
         c_s, p_s = int(cp.get("samples") or 0), int(pp.get("samples") or 0)
         if min(c_s, p_s) < STORE_MIN_BASE:
             continue
-        c_rate = _conv(int(cp["sold"]), c_s)
-        p_rate = _conv(int(pp["sold"]), p_s)
+        # Units count toward a rate only where samples were logged.
+        c_rate = _conv(int(cp["sold"]) - int(cp.get("unrated_sold") or 0), c_s)
+        p_rate = _conv(int(pp["sold"]) - int(pp.get("unrated_sold") or 0), p_s)
         if c_rate is None or p_rate is None:
             continue
         delta_pts = round(c_rate - p_rate, 1)

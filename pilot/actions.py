@@ -1403,6 +1403,17 @@ def build_weekly_buyer_store_report(
     ).filter(tenant=access.tenant).order_by("-created_at", "-id"):
         latest_actions.setdefault(keys.store(act.store_key, act.store_label), act)
 
+    def _demo_key(v) -> Any:
+        # One demo can have several visit rows: samples on one, units on another.
+        return f"event:{v.event_id}" if v.event_id else id(v)
+
+    # What a rate divides each demo's units by: its visit rows' samples, or what
+    # the main dashboard divides its recaps by.
+    rate_base: dict[Any, int] = {}
+    for v in visits_qs:
+        base = getattr(v, "recap_rate_base", v.samples_distributed)
+        rate_base[_demo_key(v)] = rate_base.get(_demo_key(v), 0) + int(base or 0)
+
     store_buckets: dict[str, dict[str, Any]] = {}
     for v in visits_qs:
         sk = v.store_key or (
@@ -1553,6 +1564,12 @@ def build_weekly_buyer_store_report(
         "period_end": eff_end.isoformat(),
         "pos_available": pos_data["available"],
         "total_visits": sum(r["visit_count"] for r in rows_out),
+        # A conversion rate counts units only from demos with something to
+        # divide them by.
+        "rated_units": sum(
+            v.rep_observed_units or 0 for v in visits_qs if rate_base[_demo_key(v)] > 0
+        ),
+        "rate_base": sum(b for b in rate_base.values() if b > 0),
         "total_supported_cost": str(
             quantize_money(
                 sum(

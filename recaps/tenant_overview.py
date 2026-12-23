@@ -43,6 +43,7 @@ import json
 import re
 from dataclasses import asdict, dataclass, fields as dataclass_fields
 from datetime import date, timedelta
+from collections.abc import Iterable
 from typing import cast
 
 from django.db.models import Count, Exists, F, Max, Min, OuterRef, Q, Sum, TextField, Value
@@ -2793,7 +2794,7 @@ def _conversion_type_q(name_field: str, channel: str | None = None) -> Q:
     return (retail_q | onprem_q) & ~seeding_q
 
 
-def _conversion_pct(sold: int, sampled: int) -> float | None:
+def _conversion_pct(sold: float, sampled: float) -> float | None:
     """Honest CONV — both sides must be > 0 (same gate as Recaps list strip)."""
     if sold <= 0 or sampled <= 0:
         return None
@@ -2816,6 +2817,66 @@ def _conversion_sample_base_from_fields(
     if consumers_sampled is not None:
         return int(consumers_sampled)
     return None
+
+
+def form_conversion_base(
+    pairs: list[tuple[str | None, str | None]],
+) -> int | None:
+    """The recap's CONV denominator where its form outranks anything else
+    logged, as :func:`custom_conversion_rows` reads it: People engaged on a dry
+    demo (0 when blank), and 0 when nobody sampled was the typed answer. None
+    when the form leaves it to the counts a report already uses."""
+    if _is_dry_demo_from_fields(pairs):
+        return max(0, _people_engaged_from_fields(pairs) or 0)
+    base = _conversion_sample_base_from_fields(pairs)
+    return 0 if base is not None and base <= 0 else None
+
+
+def conversion_recaps(queryset, *, custom: bool, channel: str | None = None):
+    """The recaps of ``queryset`` whose activation type counts toward CONV.
+
+    The type is the Request's, else the Event's own (standing walk-up / agency
+    events have no Request), else the recap template's name. Keying on the
+    Request alone dropped every walk-up recap from CONV.
+    """
+    names = ["event__request__request_type__name", "event__event_type__name"]
+    if custom:
+        names.append("custom_recap_template__name")
+    return queryset.annotate(
+        _conv_type=Coalesce(*names, output_field=TextField()),
+        _evtdate=_event_date_expr("event__"),
+    ).filter(_conversion_type_q("_conv_type", channel))
+
+
+def recap_conversion_rows(
+    legacy, custom, answers: Iterable[tuple[int, int, str | None]] | None = None
+) -> dict[str, dict]:
+    """What the main dashboard's rate counts at each recap of two querysets,
+    keyed ``L<id>`` / ``C<id>``: its ``base`` and ``units``.
+
+    For a report that splits the rate further, such as by product. A recap the
+    rate leaves out (a field event, nothing to divide by) is not in the result.
+    """
+    legacy_rows = legacy_conversion_rows(
+        list(
+            conversion_recaps(legacy, custom=False).values(
+                "id", "products_sold", "total_engagements"
+            )
+        )
+    )
+    engagements = {
+        int(rid): int(total or 0)
+        for rid, total in conversion_recaps(custom, custom=True).values_list(
+            "id", "total_engagements"
+        )
+    }
+    custom_rows = custom_conversion_rows(list(engagements), engagements, answers)
+    return {
+        f"{kind}{row['id']}": row
+        for kind, rows in (("L", legacy_rows), ("C", custom_rows))
+        for row in rows
+        if row["counted"]
+    }
 
 
 def conversion_window_totals(
@@ -2910,10 +2971,6 @@ def conversion_window_totals(
     custom_state_q = recap_states_q(states)
     custom_chain_q = recap_chains_q(chains, is_custom=True)
 
-    # Activation type: the Request's type, else the Event's own type
-    # (standing walk-up / agency events have no Request), else the
-    # recap template's name. Keying on the Request alone dropped every
-    # walk-up recap from CONV.
     legacy_base_qs = Recap.objects.filter(
         approved_q, event__tenant_id=tenant_id, archived_at__isnull=True
     )
@@ -2925,31 +2982,14 @@ def conversion_window_totals(
         from events.distributor_scope import recap_distributor_q
 
         legacy_base_qs = legacy_base_qs.filter(recap_distributor_q(distributor_ids))
-    legacy = (
-        _approved_only(
-            _filter_event_window(
-                legacy_base_qs,
-                "event__",
-                window,
-            ),
-            "",
-        )
-        .annotate(
-            _conv_type=Coalesce(
-                "event__request__request_type__name",
-                "event__event_type__name",
-                output_field=TextField(),
-            ),
-            _evtdate=_event_date_expr("event__"),
-        )
-        .filter(_conversion_type_q("_conv_type", norm_channel))
+    legacy = conversion_recaps(
+        _approved_only(_filter_event_window(legacy_base_qs, "event__", window), ""),
+        custom=False,
+        channel=norm_channel,
     )
-    # Per recap: consumers sampled (ConsumerEngagements), then structured
-    # ProductSamples qty, then typed total_engagements as last resort.
-    # Sold only counts where that recap has a sampled base, so a recap
-    # with nobody sampled can't add purchases with no denominator.
-    legacy_rows = list(
-        legacy.values(
+    legacy_meta = {
+        row["id"]: row
+        for row in legacy.values(
             "id",
             "event_id",
             "products_sold",
@@ -2957,50 +2997,19 @@ def conversion_window_totals(
             "_conv_type",
             "_evtdate",
         )
-    )
+    }
     sold = 0
     sampled = 0
     counted_n = 0
-    if legacy_rows:
-        legacy_ids = [row["id"] for row in legacy_rows]
-        consumers_by_recap = {
-            int(row["recap_id"]): int(row["qty"] or 0)
-            for row in ConsumerEngagements.objects.filter(recap_id__in=legacy_ids)
-            .values("recap_id")
-            .annotate(qty=Coalesce(Sum("total_consumer"), 0))
-        }
-        samples_by_recap = {
-            int(row["recap_id"]): int(row["qty"] or 0)
-            for row in ProductSamples.objects.filter(recap_id__in=legacy_ids)
-            .values("recap_id")
-            .annotate(qty=Coalesce(Sum("quantity"), 0))
-        }
-        for row in legacy_rows:
-            rid = int(row["id"])
-            base = (
-                consumers_by_recap.get(rid)
-                or samples_by_recap.get(rid)
-                or int(row["total_engagements"] or 0)
-            )
-            units = max(0, int(row["products_sold"] or 0))
-            if base > 0:
-                sampled += base
-                sold += units
-                counted_n += 1
-                _add_counted(row["_evtdate"], base, units, row["event_id"])
-            if detail:
-                detail_rows.append(
-                    {
-                        "kind": "legacy",
-                        "id": rid,
-                        "conv_type": row["_conv_type"],
-                        "dry": False,
-                        "base": base if base > 0 else None,
-                        "units": units,
-                        "counted": base > 0,
-                        "reason": "" if base > 0 else "no_base",
-                    }
-                )
+    for row in legacy_conversion_rows(list(legacy_meta.values())):
+        meta = legacy_meta[row["id"]]
+        if row["counted"]:
+            sampled += row["base"]
+            sold += row["units"]
+            counted_n += 1
+            _add_counted(meta["_evtdate"], row["base"], row["units"], meta["event_id"])
+        if detail:
+            detail_rows.append({"kind": "legacy", "conv_type": meta["_conv_type"], **row})
 
     custom_base_qs = CustomRecap.objects.filter(
         approved_q, tenant_id=tenant_id, archived_at__isnull=True
@@ -3013,25 +3022,10 @@ def conversion_window_totals(
         from events.distributor_scope import recap_distributor_q
 
         custom_base_qs = custom_base_qs.filter(recap_distributor_q(distributor_ids))
-    custom = (
-        _approved_only(
-            _filter_event_window(
-                custom_base_qs,
-                "event__",
-                window,
-            ),
-            "",
-        )
-        .annotate(
-            _conv_type=Coalesce(
-                "event__request__request_type__name",
-                "event__event_type__name",
-                "custom_recap_template__name",
-                output_field=TextField(),
-            ),
-            _evtdate=_event_date_expr("event__"),
-        )
-        .filter(_conversion_type_q("_conv_type", norm_channel))
+    custom = conversion_recaps(
+        _approved_only(_filter_event_window(custom_base_qs, "event__", window), ""),
+        custom=True,
+        channel=norm_channel,
     )
     custom_meta = {
         row["id"]: row
@@ -3134,9 +3128,56 @@ def _conversion_months(totals: dict, start: date, end: date) -> list[dict]:
     return rows
 
 
+def legacy_conversion_rows(recaps: list[dict]) -> list[dict]:
+    """Per-recap CONV base + units for legacy recaps (the Insights rule).
+
+    ``recaps`` holds each recap's ``id``, ``products_sold`` and
+    ``total_engagements``. The base is consumers sampled
+    (ConsumerEngagements), then structured ProductSamples qty, then typed
+    total_engagements as last resort. Units only count where that recap has a
+    base, so a recap with nobody sampled can't add purchases with no
+    denominator.
+    """
+    if not recaps:
+        return []
+    ids = [row["id"] for row in recaps]
+    consumers_by_recap = {
+        int(row["recap_id"]): int(row["qty"] or 0)
+        for row in ConsumerEngagements.objects.filter(recap_id__in=ids)
+        .values("recap_id")
+        .annotate(qty=Coalesce(Sum("total_consumer"), 0))
+    }
+    samples_by_recap = {
+        int(row["recap_id"]): int(row["qty"] or 0)
+        for row in ProductSamples.objects.filter(recap_id__in=ids)
+        .values("recap_id")
+        .annotate(qty=Coalesce(Sum("quantity"), 0))
+    }
+    out: list[dict] = []
+    for row in recaps:
+        rid = int(row["id"])
+        base = (
+            consumers_by_recap.get(rid)
+            or samples_by_recap.get(rid)
+            or int(row["total_engagements"] or 0)
+        )
+        out.append(
+            {
+                "id": rid,
+                "dry": False,
+                "base": base if base > 0 else None,
+                "units": max(0, int(row["products_sold"] or 0)),
+                "counted": base > 0,
+                "reason": "" if base > 0 else "no_base",
+            }
+        )
+    return out
+
+
 def custom_conversion_rows(
     custom_ids: list[int],
     engagements_fallback: dict[int, int] | None = None,
+    answers: Iterable[tuple[int, int, str | None]] | None = None,
 ) -> list[dict]:
     """Per-recap CONV base + units for custom recaps (the Insights rule).
 
@@ -3146,7 +3187,8 @@ def custom_conversion_rows(
     People engaged only — missing or 0 stays unpaired, with no fallback to
     consumers sampled, samples given, samples poured, or total engagements.
     ``counted`` is whether the recap lands in the rate; units are reported
-    either way.
+    either way. ``answers`` (recap id, field id, value) saves a second read
+    where the caller has the form answers already.
     """
     if not custom_ids:
         return []
@@ -3171,18 +3213,20 @@ def custom_conversion_rows(
         if tid:
             tagged_by_fid.update(kpi_field_map_for_templates(int(tid)))
     if tagged_by_fid:
-        for recap_id, field_id, value in (
-            CustomFieldValue.objects.filter(
-                custom_field_id__in=list(tagged_by_fid),
-                custom_recap_id__in=custom_ids,
+        if answers is None:
+            answers = (
+                CustomFieldValue.objects.filter(
+                    custom_field_id__in=list(tagged_by_fid),
+                    custom_recap_id__in=custom_ids,
+                )
+                .values_list("custom_recap_id", "custom_field_id", "value")
+                .order_by("custom_recap_id")
+                .iterator()
             )
-            .values_list("custom_recap_id", "custom_field_id", "value")
-            .order_by("custom_recap_id")
-            .iterator()
-        ):
-            per_recap.setdefault(recap_id, []).append(
-                (tagged_by_fid.get(int(field_id)), value)
-            )
+        for recap_id, field_id, value in answers:
+            name = tagged_by_fid.get(int(field_id))
+            if name is not None:
+                per_recap.setdefault(int(recap_id), []).append((name, value))
 
     structured_by_recap: dict[int, int] = {}
     for row in (

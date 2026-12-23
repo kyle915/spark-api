@@ -173,7 +173,12 @@ def build_msrp_dispersion(
 
 
 def build_sku_quadrant(sku_rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """Classify SKUs into 2x2 performance quadrants by sample reach x conversion."""
+    """Classify SKUs into 2x2 performance quadrants by sample reach x conversion.
+
+    A SKU whose rate is not known has no place on the conversion side, so it is
+    not listed, though its samples still count in the median. ``sold_none`` marks
+    one that people tried and nobody bought: its rate is blank too, but it is low.
+    """
     active = [
         r
         for r in sku_rows
@@ -199,6 +204,8 @@ def build_sku_quadrant(sku_rows: list[dict[str, Any]]) -> dict[str, Any]:
     for r in active:
         samples = int(r.get("samples_count") or 0)
         conv = _round1(r.get("conversion_pct"))
+        if conv is None and not r.get("sold_none"):
+            continue
         high_samples = med_samples is not None and samples >= med_samples
         high_conv = med_conv is not None and conv is not None and conv >= med_conv
 
@@ -1613,6 +1620,7 @@ def compute_program_dashboard_insights(
             "samples_count": item.samples_count,
             "units_sold": item.units_sold,
             "conversion_pct": item.conversion_pct,
+            "sold_none": item.rated_base > 0 and item.rated_units <= 0,
             "first_time_pct": getattr(item, "first_time_pct", None),
         }
         for item in (scorecard.items or [])

@@ -394,6 +394,60 @@ class TestDashboardExplain(AmbassadorsGraphQLTestCase):
         assert filtered["tenantConsumerBreakdown"]["total"] == chains[0]["currentValue"]
 
     @pytest.mark.asyncio
+    async def test_a_product_driver_rate_leaves_out_units_with_no_samples(self):
+        """A product's rate counts its units only where its samples were logged."""
+
+        def _seed():
+            kit = self.kit[self.tenant.id]
+            product = event_models.Product.objects.create(
+                name="Citrus Mint",
+                product_type=event_models.ProductType.objects.create(
+                    name="Can", tenant=self.tenant, created_by=self.sys
+                ),
+                tenant=self.tenant,
+                created_by=self.sys,
+            )
+            sold = kit["sold"]
+            assert isinstance(sold, recap_models.CustomField)
+            line = recap_models.CustomField.objects.create(
+                name="Units sold: Citrus Mint",
+                custom_recap_template=kit["template"],
+                custom_field_type=sold.custom_field_type,
+                recap_section=sold.recap_section,
+                created_by=self.sys,
+            )
+
+            def _demo(days_ago, sold, samples):
+                recap = self._recap(
+                    days_ago, 100, 10, retailer=self.costco, state=self.ca
+                )
+                recap_models.CustomFieldValue.objects.create(
+                    custom_recap=recap, custom_field=line, value=str(sold),
+                    created_by=self.sys,
+                )
+                if samples:
+                    recap_models.CustomRecapProductSample.objects.create(
+                        custom_recap=recap, product=product, quantity=samples,
+                        created_by=self.sys,
+                    )
+
+            for i in range(10):
+                _demo(31 + i, 10, 100)  # before: 10%
+                _demo(1 + i, 20, 100)  # now: 20%
+            _demo(2, 300, None)  # and 300 sold where no samples were logged
+
+        await sync_to_async(_seed)()
+        with patch(GENERATE, side_effect=AiUnavailable("off")):
+            data = await self._run(DRIVERS_Q, self._window(), self.client_user)
+        [driver] = [
+            d
+            for d in data["tenantWhatChanged"]["drivers"]
+            if d["dimension"] == "sku" and d["metric"] == "conversion"
+        ]
+        # 200 of 1,000 now, not 500 of 1,000.
+        assert (driver["priorValue"], driver["currentValue"]) == (10, 20)
+
+    @pytest.mark.asyncio
     async def test_the_prompt_holds_approved_recaps_only_and_no_ambassador(self):
         await sync_to_async(self._seed_growth)()
         with patch(GENERATE, side_effect=_reworded()) as generate:
