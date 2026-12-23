@@ -8,6 +8,7 @@ from utils.brand_color import tenant_brand_hex
 from utils.mailer import Envelope, Mailer
 from events import models
 from events.co_brands import co_brand_lines
+from events.market import tidy_city
 
 logger = logging.getLogger(__name__)
 
@@ -159,7 +160,7 @@ def _full_address(request) -> str | None:
         retailer = getattr(request, "retailer", None)
         loc = getattr(retailer, "location", None) if retailer else None
 
-    city = (getattr(loc, "name", None) or "").strip() if loc else ""
+    city = tidy_city(getattr(loc, "name", None)) if loc else ""
     zip_code = (getattr(loc, "zip", None) or "").strip() if loc else ""
     state_obj = getattr(request, "state", None)
     if state_obj is None and loc is not None:
@@ -403,7 +404,7 @@ class RequestorRequestApprovedMailer(Mailer):
         offset = _get_timezone_offset_minutes(self.request)
         location_name = "-"
         if self.location and self.location.name:
-            location_name = self.location.name
+            location_name = tidy_city(self.location.name)
             if self.location.state:
                 location_name = f"{location_name}, {self.location.state.code}"
         elif self.request.address:
@@ -540,7 +541,7 @@ class RequestorRequestDeclinedMailer(Mailer):
         offset = _get_timezone_offset_minutes(self.request)
         location_name = "-"
         if self.location and self.location.name:
-            location_name = self.location.name
+            location_name = tidy_city(self.location.name)
             if self.location.state:
                 location_name = f"{location_name}, {self.location.state.code}"
         elif self.request.address:
@@ -948,7 +949,7 @@ class RequestorRequestAutoApprovedMailer(Mailer):
         request_id = f"REQ-{self.request.id}" if self.request.id else "-"
         location_name = "-"
         if self.location and self.location.name:
-            location_name = self.location.name
+            location_name = tidy_city(self.location.name)
             if self.location.state:
                 location_name = f"{location_name}, {self.location.state.code}"
         elif self.request.address:

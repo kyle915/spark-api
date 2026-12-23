@@ -49,7 +49,6 @@ from utils.ai_text import (
     AiUnavailable,
     _completion_cap,
     _extract_usage_details,
-    _log_usage,
     _resolve_model_effort,
     _small_model,
     _supports_reasoning_effort,
@@ -266,6 +265,13 @@ def submit_photo_tag_batch(
         report["status"] = "empty"
         return report
 
+    from utils.ai_telemetry import hold_batch_cost, passes_daily_stop
+    from utils.batch_jobs import estimate_batch_usd
+
+    estimate = estimate_batch_usd(requests_list)
+    if passes_daily_stop(estimate):
+        report["status"] = "over_daily_stop"
+        return report
     jsonl = build_batch_jsonl(requests_list)
     report["jsonl_bytes"] = len(jsonl)
     file_id = upload_batch_file(jsonl, filename="spark-photo-tags.jsonl")
@@ -281,6 +287,7 @@ def submit_photo_tag_batch(
     )
     report["input_file_id"] = file_id
     report["batch_id"] = str(batch.get("id") or "")
+    hold_batch_cost(report["batch_id"], estimate, tenant_id=tenant_id)
     report["status"] = str(batch.get("status") or "submitted")
     return report
 
@@ -290,7 +297,7 @@ def photo_tag_batch_status(batch_id: str) -> dict[str, Any]:
     clean_id = (batch_id or "").strip()
     if not clean_id:
         raise AiUnavailable("Batch ID is required.")
-    return get_batch(clean_id)
+    return get_batch(clean_id, bypass_cap=True)
 
 
 def _extract_batch_content(line_obj: dict[str, Any]) -> tuple[dict[str, Any] | None, str, dict[str, int]]:
@@ -334,7 +341,15 @@ def parse_photo_tag_batch_output(jsonl_bytes: bytes) -> list[dict[str, Any]]:
         file_id, sha_prefix = parsed_id
         payload, model_name, usage = _extract_batch_content(obj)
         if payload is None:
-            out.append({"ok": False, "file_id": file_id, "error": "empty_or_failed"})
+            out.append(
+                {
+                    "ok": False,
+                    "file_id": file_id,
+                    "error": "empty_or_failed",
+                    "model": model_name,
+                    "usage": usage,
+                }
+            )
             continue
         out.append(
             {
@@ -353,6 +368,7 @@ def collect_photo_tag_batch(batch_id: str, *, apply: bool = False) -> dict[str, 
     """Download a completed Batch job's output and optionally persist tags."""
     from recaps.models import CustomRecapFile
     from recaps.scoped_ai import _ba_names
+    from utils.batch_jobs import TERMINAL_BATCH_STATUSES, _record_batch_cost
 
     info = photo_tag_batch_status(batch_id)
     status = str(info.get("status") or "")
@@ -365,14 +381,23 @@ def collect_photo_tag_batch(batch_id: str, *, apply: bool = False) -> dict[str, 
         "stale_skipped": 0,
         "errors": 0,
     }
-    if status != "completed":
+    if status not in TERMINAL_BATCH_STATUSES:
         return report
     output_file_id = str(info.get("output_file_id") or "").strip()
+    records: list[dict[str, Any]] = []
+    if output_file_id:
+        records = parse_photo_tag_batch_output(
+            download_file_content(output_file_id, bypass_cap=True)
+        )
+    if apply:
+        # A batch that ran out of time still charges for what it did.
+        _record_batch_cost(PHOTO_TAG_BATCH_JOB, report["batch_id"], records, tenant_id=None)
+    if status != "completed":
+        return report
     if not output_file_id:
         report["status"] = "missing_output"
         return report
 
-    records = parse_photo_tag_batch_output(download_file_content(output_file_id))
     report["results"] = len(records)
     if not apply:
         report["tagged"] = sum(1 for r in records if r.get("ok"))
@@ -423,11 +448,5 @@ def collect_photo_tag_batch(batch_id: str, *, apply: bool = False) -> dict[str, 
             report["errors"] += 1
             continue
         save_tags(rf, values, origin=ORIGIN_VISION, vision=stored_reply(rec["parsed"]))
-        _log_usage(
-            "photo_tag_batch",
-            rec["model"],
-            rec["usage"],
-            service_tier="batch",
-        )
         report["tagged"] += 1
     return report

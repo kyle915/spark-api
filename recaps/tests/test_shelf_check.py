@@ -9,14 +9,22 @@ mocked at ``utils.gcs.download_blob_bytes``.
 from __future__ import annotations
 
 import json
+import threading
+import time
+from base64 import b64decode
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from decimal import Decimal
-from io import BytesIO
+from io import BytesIO, StringIO
 from unittest.mock import patch
 
 import pytest
 from asgiref.sync import sync_to_async
-from django.test import Client
+from django.conf import settings
+from django.core.management import call_command
+from django.core.management.base import CommandError
+from django.db import connection
+from django.test import Client, override_settings
 from django.utils import timezone
 from PIL import Image
 
@@ -106,6 +114,15 @@ query ShelfSummaryQuery($tenantId: ID!, $startDate: String, $endDate: String) {
 }
 """
 
+APPROVE = """
+mutation Approve($id: ID!, $approved: Boolean!) {
+  approveCustomRecap(input: { id: $id, approved: $approved }) {
+    success
+    customRecap { approved }
+  }
+}
+"""
+
 
 def _jpeg() -> bytes:
     out = BytesIO()
@@ -189,7 +206,7 @@ class TestShelfCheck(AmbassadorsGraphQLTestCase):
         from config.schema_client import schema_clients
 
         settings.OPENAI_API_KEY = "test-key-not-real"
-        settings.OPENAI_MODEL = "gpt-4o-mini"
+        settings.OPENAI_MODEL = "gpt-6-luna"
         settings.INTERNAL_CRON_SECRET = "cron-secret"
 
         self.roles = self.setup_default_roles()
@@ -333,6 +350,47 @@ class TestShelfCheck(AmbassadorsGraphQLTestCase):
         assert set(rows) == {s1.id, s2.id}
         assert {r.product_on_shelf for r in rows.values()} == {"yes", "unclear"}
 
+    def test_the_program_dashboard_counts_an_empty_spot_the_reader_saw(self):
+        """A stored reading reaches the dashboard, and the gap is read from
+        the photos' own answers, whichever photo of the visit showed it."""
+        from recaps.program_dashboard_insights import compute_program_dashboard_insights
+
+        for store, answers in (
+            ("Kroger 12", [_answer(outOfStockGap="no"), _answer(outOfStockGap="yes")]),
+            ("Kroger 14", [_answer(outOfStockGap="no")]),
+            ("Kroger 16", [_answer(productOnShelf="no", outOfStockGap="unclear")]),
+        ):
+            recap = self._recap(store)
+            recap.event.address = f"{store[-2:]} Oak St, Austin, TX 78701"
+            recap.event.save()
+            for n, answer in enumerate(answers):
+                self._photo(recap, f"{store}-{n}.jpg")
+                self._model_says(answer)
+                assert read_pending_shelf_photos(limit=1)["read"] == 1
+
+        data = compute_program_dashboard_insights(self.tenant.id, None, None)
+
+        rows = data["store_action_matrix"]["rows"]
+        assert sorted(
+            (r["audited_visits"], r["in_stock_pct"], r["oos_count"]) for r in rows
+        ) == [(1, 0.0, 1), (1, 100.0, 0), (1, 100.0, 1)]
+
+    def test_a_staff_correction_clears_the_dashboard_gap(self):
+        from recaps.program_dashboard_insights import compute_program_dashboard_insights
+
+        photo = self._photo(self._recap("Kroger 12"), "shelf1.jpg")
+        self._reading(photo, out_of_stock_gap="yes")
+        recap_models.ShelfReadingCorrection.objects.create(
+            custom_recap_file=photo,
+            product_on_shelf="yes",
+            price_tag_visible="yes",
+            out_of_stock_gap="no",
+            corrected_by=self.admin,
+        )
+        data = compute_program_dashboard_insights(self.tenant.id, None, None)
+        (row,) = data["store_action_matrix"]["rows"]
+        assert (row["in_stock_pct"], row["oos_count"]) == (100.0, 0)
+
     def test_model_is_sent_the_brand_and_products_and_told_to_ignore_people(self):
         self._photo(self._recap("Kroger 12"), "shelf1.jpg")
         self._model_says(_answer())
@@ -389,6 +447,72 @@ class TestShelfCheck(AmbassadorsGraphQLTestCase):
         assert self.post.call_count == 12
         assert read_pending_shelf_photos(limit=10)["remaining"] == 0
 
+    @pytest.mark.parametrize("status", [429, 503, 401])
+    def test_photos_keep_their_tries_when_openai_cannot_answer(self, status):
+        from utils.ai_text import _http_error
+
+        recap = self._recap("Kroger 12")
+        for i in range(5):
+            self._photo(recap, f"s{i}.jpg")
+        self.post.side_effect = _http_error(status, '{"error": {"code": ""}}')
+        for _ in range(3):
+            report = read_pending_shelf_photos(limit=10)
+            assert (report["failed"], report["ai_unavailable"]) == (0, True)
+            assert report["remaining"] == 5
+        self._model_says(_answer())
+        assert read_pending_shelf_photos(limit=10)["read"] == 5
+
+    def test_photos_that_get_no_answer_in_time_let_the_others_go_first(self):
+        recap = self._recap("Kroger 12")
+        old = self._photo(recap, "old.jpg")
+        slow = [self._photo(recap, f"slow{i}.jpg").id for i in range(3)]
+        tried = []
+
+        def answer(url, payload, headers, timeout):
+            image = payload["messages"][1]["content"][1]["image_url"]["url"]
+            tried.append(b64decode(image.split(",")[1]))
+            if tried[-1] != b"old":
+                raise AiUnavailable("AI service timed out.", retryable=True)
+            return _reply(_answer())
+
+        self.post.side_effect = answer
+        self.download.side_effect = lambda blob, **_k: blob.split("/")[-1][:3].encode()
+        with patch("recaps.pdf.downscale_image_bytes", side_effect=lambda b, **_k: b):
+            first = read_pending_shelf_photos(limit=10)
+            assert (first["read"], first["stopped"]) == (0, "failures")
+            assert tried == [b"slo"] * 3
+            tried.clear()
+            second = read_pending_shelf_photos(limit=10)
+        # The older photo is read, then each slow one is tried once, no more.
+        assert second["read"] == 1 and sorted(tried) == [b"old"] + [b"slo"] * 3
+        assert recap_models.ShelfReading.objects.get(status="read").custom_recap_file == old
+        waiting = recap_models.ShelfReading.objects.filter(status="failed")
+        assert set(waiting.values_list("custom_recap_file_id", "attempts")) == {
+            (file_id, 0) for file_id in slow
+        }
+        self.download.side_effect = None
+        self._model_says(_answer())
+        assert read_pending_shelf_photos(limit=10)["read"] == 3
+
+    def test_every_photo_in_the_batch_is_put_back_at_the_daily_stop(self):
+        recap = self._recap("Kroger 12")
+        for i in range(3):
+            self._photo(recap, f"s{i}.jpg")
+        with patch("utils.ai_telemetry.is_daily_spend_cap_exceeded", return_value=True):
+            for _ in range(3):
+                assert read_pending_shelf_photos(limit=10)["remaining"] == 3
+        assert self.post.call_count == 0
+        assert not recap_models.ShelfReading.objects.exists()
+
+    def test_the_staff_button_reads_photos_that_used_up_their_tries(self):
+        recap = self._recap("Kroger 12")
+        recap_models.ShelfReading.objects.create(
+            custom_recap_file=self._photo(recap, "s1.jpg"), status="failed", attempts=2
+        )
+        self._model_says(_answer())
+        assert read_pending_shelf_photos(limit=10)["read"] == 0
+        assert shelf_check.read_recap_shelf_photos(recap.id)["read"] == 1
+
     def test_no_key_reads_nothing_and_stores_nothing(self, settings):
         settings.OPENAI_API_KEY = ""
         self._photo(self._recap("Kroger 12"), "shelf1.jpg")
@@ -417,6 +541,53 @@ class TestShelfCheck(AmbassadorsGraphQLTestCase):
         assert res.json()["report"]["remaining"] == 1
         # An absurd limit is cut to the ceiling, not honoured.
         assert shelf_check.MAX_RUN_LIMIT == 200
+
+    @override_settings(OPENAI_DAILY_SPEND_WARN_USD=5.0, OPENAI_DAILY_SPEND_CAP_USD=10.0)
+    def test_background_runs_pause_at_the_spending_warning_and_staff_do_not(self):
+        from django.core.cache import cache
+
+        from utils.ai_telemetry import record_ai_usage
+
+        cache.clear()
+        recap = self._recap("Kroger 12")
+        self._photo(recap, "shelf1.jpg")
+        self._tagged(recap, "old.jpg", old=True)
+        self._model_says(_answer())
+        with patch("utils.ai_telemetry._alert_on_spend"):
+            record_ai_usage(kind="seed", model="gpt-6-luna", cost_override_usd=6.0)
+
+            assert read_pending_shelf_photos(limit=10)["ai_unavailable"] is True
+            out = StringIO()
+            call_command("read_tagged_shelf_photos", "--apply", "--limit", "5", stdout=out)
+            assert "AI spending reached the daily warning" in out.getvalue()
+            # Nothing was sent, and no photo lost one of its tries.
+            assert self.post.call_count == 0
+            assert not recap_models.ShelfReading.objects.exists()
+
+            assert shelf_check.read_recap_shelf_photos(recap.id)["read"] == 1
+        cache.clear()
+
+    def test_the_catch_up_address_counts_until_apply_is_true(self):
+        recap = self._recap("Kroger 12")
+        for i in range(3):
+            self._tagged(recap, f"old{i}.jpg", old=True)
+        self._model_says(_answer())
+
+        def _post(**data):
+            res = Client(enforce_csrf_checks=True).post(
+                "/internal/cron/read-tagged-shelf-photos",
+                data=data, HTTP_X_CRON_SECRET="cron-secret",
+            )
+            assert res.status_code == 200, res.content
+            return res.json()
+
+        counted = _post()
+        assert counted["applied"] is False and "Total: 3" in counted["log"]
+        assert self.post.call_count == 0
+
+        applied = _post(apply="true", limit="2", tenant=str(self.tenant.id))
+        assert applied["applied"] is True and "Read 2," in applied["log"]
+        assert self.post.call_count == 2
 
     # ── staff review ──────────────────────────────────────────────────
 
@@ -700,3 +871,348 @@ class TestShelfCheck(AmbassadorsGraphQLTestCase):
         )
         assert effective_answers(reading, correction)["product_on_shelf"] == "yes"
         assert effective_answers(None, None) is None
+
+    # ── alerts wait for approval ──────────────────────────────────────
+
+    def _subscribe(self, **over):
+        from pilot.models import RegionalAlertSubscription
+
+        return RegionalAlertSubscription.objects.create(
+            tenant=self.tenant,
+            **{
+                "name": "All stores",
+                "target_msrp": Decimal("3.49"),
+                "recipient_emails": "manager@example.com",
+                **over,
+            },
+        )
+
+    @contextmanager
+    def _outbox(self):
+        """Everything that would leave: brand webhooks and regional alerts."""
+        webhooks: list[dict] = []
+        regional: list[dict] = []
+
+        def hook(*, tenant_id, event_type, data):
+            if event_type == "shelf.oos_detected":
+                webhooks.append(data)
+
+        def enqueue(path, payload, *args, **kwargs):
+            if path == "/api/tasks/regional-alert-dispatch":
+                regional.append(payload)
+            return True
+
+        with (
+            patch("pilot.webhooks.dispatch_webhook_event", side_effect=hook),
+            patch("utils.cloud_tasks.enqueue", side_effect=enqueue),
+        ):
+            yield webhooks, regional
+
+    async def _approve(self, recap, approved=True):
+        async def quiet(*args, **kwargs):
+            return None
+
+        with patch("recaps.mutations._kick_recap_approved_notify", side_effect=quiet):
+            data = await self._run(
+                APPROVE, {"id": str(recap.id), "approved": approved}, self.admin
+            )
+        assert data["approveCustomRecap"]["success"] is True
+
+    def _correct(self, photo, **over):
+        answers: dict = {
+            "product_on_shelf": "yes",
+            "facings": 4,
+            "price_tag_visible": "yes",
+            "price": "3.49",
+            "out_of_stock_gap": "no",
+            "user": self.admin,
+        }
+        return shelf_check.save_correction(photo, **{**answers, **over})
+
+    @pytest.mark.asyncio
+    async def test_alerts_wait_for_approval_and_go_out_once(self):
+        await sync_to_async(self._subscribe)()
+        recap = await sync_to_async(self._recap)("Kroger 12", approved=False)
+        photo = await sync_to_async(self._photo)(recap, "a.jpg")
+        self._model_says(_answer(productOnShelf="no", price="4.99"))
+
+        with self._outbox() as (webhooks, regional):
+            await sync_to_async(read_pending_shelf_photos)(limit=5)
+            assert webhooks == [] and regional == []
+
+            await self._approve(recap)
+            assert [w["fileId"] for w in webhooks] == [str(photo.id)]
+            assert webhooks[0]["productOnShelf"] == "no" and "source" not in webhooks[0]
+            assert len(regional) == 1
+            assert regional[0]["store_name"] == "Kroger 12"
+            assert regional[0]["product_on_shelf"] == "no"
+            assert regional[0]["observed_price"] == "4.99"
+
+            # Taking the approval back and giving it again sends nothing new.
+            await self._approve(recap, approved=False)
+            await self._approve(recap)
+            assert len(webhooks) == 1 and len(regional) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_correction_before_approval_replaces_or_cancels_the_alert(self):
+        await sync_to_async(self._subscribe)()
+        recap = await sync_to_async(self._recap)("Kroger 12", approved=False)
+        cleared = await sync_to_async(self._photo)(recap, "a.jpg")
+        changed = await sync_to_async(self._photo)(recap, "b.jpg")
+        self._model_says(_answer(productOnShelf="no"))
+
+        with self._outbox() as (webhooks, regional):
+            await sync_to_async(read_pending_shelf_photos)(limit=5)
+            await sync_to_async(self._correct)(cleared)
+            await sync_to_async(self._correct)(changed, price="4.99")
+            assert webhooks == [] and regional == []
+
+            await self._approve(recap)
+            assert webhooks == []  # neither photo is out of stock any more
+            assert len(regional) == 1
+            assert regional[0]["photo_url"].endswith("b.jpg")
+            assert regional[0]["product_on_shelf"] == "yes"
+            assert regional[0]["observed_price"] == "4.99"
+
+    def test_an_approved_recap_alerts_at_once_and_a_later_correction_adds_only_what_is_new(self):
+        self._subscribe()
+        photo = self._photo(self._recap("Kroger 12"), "a.jpg")
+        self._model_says(_answer(productOnShelf="no", priceTagVisible="yes", price="3.49"))
+
+        with self._outbox() as (webhooks, regional):
+            read_pending_shelf_photos(limit=5)
+            assert len(webhooks) == 1 and len(regional) == 1
+
+            # Still out of stock: already told. The missing tag is new.
+            self._correct(photo, product_on_shelf="no", price_tag_visible="no", price=None)
+            assert len(webhooks) == 1
+            assert len(regional) == 2
+            assert regional[1]["product_on_shelf"] is None
+            assert regional[1]["out_of_stock_gap"] is None
+            assert regional[1]["price_tag_visible"] == "no"
+
+            self._correct(photo, product_on_shelf="no", price_tag_visible="no", price=None)
+            assert len(webhooks) == 1 and len(regional) == 2
+
+    def test_archived_and_never_approved_recaps_send_nothing(self):
+        self._subscribe()
+        waiting = self._photo(self._recap("Kroger 12", approved=False), "a.jpg")
+        archived = self._recap("Safeway 88")
+        parked = self._photo(archived, "b.jpg")
+        archived.archived_at = timezone.now()
+        archived.save(update_fields=["archived_at"])
+
+        with self._outbox() as (webhooks, regional):
+            for photo in (waiting, parked):
+                self._correct(photo, product_on_shelf="no")
+                assert shelf_check.send_held_shelf_alerts(photo.custom_recap.id) == 0
+        assert webhooks == [] and regional == []
+
+    def test_readings_from_before_the_hold_are_not_sent_again_on_approval(self):
+        self._subscribe()
+        photo = self._photo(self._recap("Kroger 12"), "a.jpg")
+        self._reading(photo, "no")  # stored by the old code, which alerted then
+
+        with self._outbox() as (webhooks, regional):
+            assert shelf_check.send_held_shelf_alerts(photo.custom_recap.id) == 0
+        assert webhooks == [] and regional == []
+
+    def test_two_approvals_at_the_same_moment_send_one_alert(self):
+        recap = self._recap("Kroger 12", approved=False)
+        photo = self._photo(recap, "a.jpg")
+
+        def slow(*args, **kwargs):
+            time.sleep(0.5)  # long enough for the other one to arrive
+            return set()
+
+        def approve():
+            try:
+                shelf_check.send_held_shelf_alerts(recap.id)
+            finally:
+                connection.close()
+
+        with self._outbox() as (webhooks, _regional):
+            self._correct(photo, product_on_shelf="no")
+            recap.approved = True
+            recap.save(update_fields=["approved"])
+            with patch("pilot.regional_alerts.matching_alert_kinds", side_effect=slow):
+                threads = [threading.Thread(target=approve) for _ in range(2)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+        assert len(webhooks) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_broken_alert_never_blocks_an_approval_or_a_correction(self):
+        await sync_to_async(self._subscribe)()
+        recap = await sync_to_async(self._recap)("Kroger 12", approved=False)
+        photo = await sync_to_async(self._photo)(recap, "a.jpg")
+        with self._outbox():
+            await sync_to_async(self._correct)(photo, product_on_shelf="no")
+
+        with patch(
+            "pilot.regional_alerts.matching_alert_kinds", side_effect=RuntimeError("down")
+        ):
+            await self._approve(recap)
+            await sync_to_async(self._correct)(photo, product_on_shelf="no")
+        await sync_to_async(recap.refresh_from_db)()
+        assert recap.approved is True
+
+    def test_a_brand_side_visit_approval_sends_the_held_alert(self):
+        from pilot.models import CanonicalVisit, VisitSubmissionSource
+        from pilot.onboarding import approve_canonical_visit_recap
+        from pilot.permissions import resolve_workspace_access
+
+        recap = self._recap("Kroger 12", approved=False)
+        photo = self._photo(recap, "a.jpg")
+        visit = CanonicalVisit.objects.create(
+            tenant=self.tenant, event=recap.event, visit_date=self.today,
+            store_label="Kroger 12", status=CanonicalVisit.STATUS_NEEDS_REVIEW,
+        )
+        VisitSubmissionSource.objects.create(
+            tenant=self.tenant, canonical_visit=visit, custom_recap=recap
+        )
+        access = resolve_workspace_access(self.admin, tenant=self.tenant)
+
+        with self._outbox() as (webhooks, _regional):
+            self._correct(photo, product_on_shelf="no")
+            assert webhooks == []
+            approve_canonical_visit_recap(access, visit_uuid=str(visit.uuid))
+            approve_canonical_visit_recap(access, visit_uuid=str(visit.uuid))
+        assert [w["fileId"] for w in webhooks] == [str(photo.id)]
+        assert webhooks[0]["source"] == "staff_correction"
+
+    @pytest.mark.asyncio
+    async def test_every_brand_on_a_shared_activation_sends_its_own_alert(self):
+        host = await sync_to_async(self._recap)("Kroger 12", approved=False)
+        partner = await sync_to_async(self._recap)(
+            "Kroger 12 Beta", approved=False, tenant=self.other
+        )
+        partner.co_activation_parent = host
+        await sync_to_async(partner.save)()
+        photos = [
+            await sync_to_async(self._photo)(recap, name)
+            for recap, name in ((host, "a.jpg"), (partner, "b.jpg"))
+        ]
+        with self._outbox() as (webhooks, _regional):
+            for photo in photos:
+                await sync_to_async(self._correct)(photo, product_on_shelf="no")
+            assert webhooks == []
+            await self._approve(host)
+        assert sorted(w["fileId"] for w in webhooks) == sorted(str(p.id) for p in photos)
+
+    def test_the_feel_free_backlog_command_sends_held_alerts_with_apply_only(self):
+        feel_free = self.create_tenant(name="Feel Free")
+        photo = self._photo(
+            self._recap("Kroger 12", approved=False, tenant=feel_free), "a.jpg"
+        )
+        since = f"--since={self.today - timedelta(days=5)}"
+        with self._outbox() as (webhooks, _regional):
+            self._correct(photo, product_on_shelf="no")
+            call_command("approve_feel_free_walkup_recaps", since, stdout=StringIO())
+            assert webhooks == []
+            call_command(
+                "approve_feel_free_walkup_recaps", since, "--apply", stdout=StringIO()
+            )
+        assert [w["fileId"] for w in webhooks] == [str(photo.id)]
+
+    # ── photos tagged as a shelf display in another section ───────────
+
+    def _tagged(self, recap, name, *, old=False, shows=("shelf_display",), category=None, **over):
+        from photo_library.models import RecapPhotoTag
+
+        photo = self._photo(recap, name, category or self.table)
+        RecapPhotoTag.objects.create(
+            custom_recap_file=photo,
+            tenant=recap.tenant,
+            **{"status": "tagged", "shows": list(shows), **over},
+        )
+        cutoff = settings.TAGGED_SHELF_FROM
+        recap_models.CustomRecapFile.objects.filter(id=photo.id).update(
+            created_at=cutoff - timedelta(days=1) if old else cutoff
+        )
+        return photo
+
+    def test_the_regular_job_reads_new_tagged_photos_under_the_retail_rule(self):
+        retail = self._recap("Kroger 12")
+        festival = self._recap("Summer Fest", retail=False)
+        new = self._tagged(retail, "new.jpg")
+        self._tagged(retail, "old.jpg", old=True)
+        self._tagged(retail, "crowd.jpg", shows=("crowd",))
+        self._tagged(retail, "receipt.jpg", status="excluded")
+        self._tagged(festival, "fest.jpg")
+        self._model_says(_answer())
+
+        report = read_pending_shelf_photos(limit=10)
+
+        assert report["read"] == 1 and report["remaining"] == 0
+        assert list(
+            recap_models.ShelfReading.objects.values_list("custom_recap_file_id", flat=True)
+        ) == [new.id]
+        # Staff see it on the recap; the unread old one is not listed.
+        assert [r["file_id"] for r in shelf_check.recap_shelf_photos(retail.id)] == [new.id]
+
+    def test_moving_the_start_day_needs_only_the_setting(self):
+        recap = self._recap("Kroger 12")
+        self._tagged(recap, "new.jpg")
+        self._model_says(_answer())
+        later = settings.TAGGED_SHELF_FROM + timedelta(days=7)
+
+        with override_settings(TAGGED_SHELF_FROM=later):
+            assert read_pending_shelf_photos(limit=10)["read"] == 0
+            assert shelf_check.old_tagged_shelf_files().count() == 1
+        assert shelf_check.old_tagged_shelf_files().count() == 0
+        assert read_pending_shelf_photos(limit=10)["read"] == 1
+
+    @pytest.mark.asyncio
+    async def test_a_tagged_photo_does_not_move_the_brand_figures(self):
+        recap = await sync_to_async(self._recap)("Kroger 12")
+        photo = await sync_to_async(self._tagged)(recap, "new.jpg")
+        unread = await self._summary(self.client_user)
+        await sync_to_async(self._reading)(photo, "yes")
+        read = await self._summary(self.client_user)
+        assert unread["visits"] == read["visits"] == 0
+        assert unread["unreadVisits"] == read["unreadVisits"] == 0
+
+    def test_the_command_only_counts_unless_told_to_read(self):
+        recap = self._recap("Kroger 12")
+        self._tagged(recap, "old1.jpg", old=True)
+        self._tagged(recap, "old2.jpg", old=True)
+        self._tagged(recap, "new.jpg")
+        self._tagged(recap, "in-shelf.jpg", old=True, category=self.shelf)
+        out = StringIO()
+
+        call_command("read_tagged_shelf_photos", stdout=out)
+
+        month = (settings.TAGGED_SHELF_FROM - timedelta(days=1)).strftime("%Y-%m")
+        assert f"Alpha Seltzer (#{self.tenant.id}) | {month} | 2 | 2" in out.getvalue()
+        assert "Total: 2" in out.getvalue()
+        assert self.post.call_count == 0 and self.download.call_count == 0
+        assert not recap_models.ShelfReading.objects.exists()
+
+        for bad in (["--apply"], ["--apply", "--limit", "0"], ["--apply", "--limit", "9999"]):
+            with pytest.raises(CommandError):
+                call_command("read_tagged_shelf_photos", *bad, stdout=StringIO())
+        assert self.post.call_count == 0
+
+    def test_old_photos_read_by_the_command_respect_the_limit_and_never_alert(self):
+        self._subscribe()
+        recap = self._recap("Kroger 12")
+        first = self._tagged(recap, "old1.jpg", old=True)
+        second = self._tagged(recap, "old2.jpg", old=True)
+        self._model_says(_answer(productOnShelf="no", price="4.99"))
+        out = StringIO()
+
+        with self._outbox() as (webhooks, regional):
+            call_command("read_tagged_shelf_photos", "--apply", "--limit", "1", stdout=out)
+            assert self.post.call_count == 1
+            assert recap_models.ShelfReading.objects.get().custom_recap_file == second
+            assert shelf_check.send_held_shelf_alerts(recap.id) == 0
+            self._correct(second, product_on_shelf="no", price="5.99")
+            assert shelf_check.send_held_shelf_alerts(recap.id) == 0
+        assert webhooks == [] and regional == []
+        assert "Read 1," in out.getvalue()
+        assert not hasattr(
+            recap_models.CustomRecapFile.objects.get(id=first.id), "shelf_reading"
+        )

@@ -78,6 +78,29 @@ query Comparison($tenantId: ID!, $period: String) {
 }
 """
 
+DATES_QUERY = """
+query Comparison(
+  $tenantId: ID!, $startDate: String, $endDate: String, $states: [String!]
+) {
+  tenantKpiComparison(
+    tenantId: $tenantId, startDate: $startDate, endDate: $endDate, states: $states
+  ) {
+    period
+    currentLabel
+    previousLabel
+    current {
+      events recaps cansSold packsSold firstTimeConsumers
+      brandAwareConsumers willingToPurchase totalEngagements samplesDistributed
+    }
+    previous {
+      events recaps cansSold packsSold firstTimeConsumers
+      brandAwareConsumers willingToPurchase totalEngagements samplesDistributed
+    }
+    months { month recaps engagements samples }
+  }
+}
+"""
+
 # Fixed "now": mid-June 2026. With this anchor the COMPLETE-period selection
 # is fully determined:
 #   month   -> current May 2026,  previous Apr 2026
@@ -618,3 +641,74 @@ class TestTenantKpiComparison(AmbassadorsGraphQLTestCase):
             )
         assert result.errors is None, f"errored: {result.errors}"
         assert result.data["tenantKpiComparison"] is None
+
+    # -- the page's own dates -------------------------------------------
+
+    async def _for_dates(self, user, start, end, **variables):
+        result = await self._execute_query_authenticated(
+            DATES_QUERY,
+            {
+                "tenantId": str(self.tenant.id),
+                "startDate": start,
+                "endDate": end,
+                **variables,
+            },
+            user,
+            self.endpoint_path,
+        )
+        assert result.errors is None, f"errored: {result.errors}"
+        return result.data["tenantKpiComparison"]
+
+    @pytest.mark.asyncio
+    async def test_dates_compare_a_month_with_the_month_before(self):
+        for user in (self.client_user, self.spark_admin):
+            cmp = await self._for_dates(user, "2026-05-01", "2026-05-31")
+            assert cmp["period"] == "dates"
+            assert cmp["currentLabel"] == "May 1 – May 31, 2026"
+            assert cmp["previousLabel"] == "Apr 1 – Apr 30, 2026"
+            assert cmp["current"] == {
+                "events": 1,
+                "recaps": 1,
+                "cansSold": 8,
+                "packsSold": 4,
+                "firstTimeConsumers": 40,
+                "brandAwareConsumers": 110,
+                "willingToPurchase": 70,
+                "totalEngagements": 120,
+                # One sample per person: the headline follows consumers sampled.
+                "samplesDistributed": 300,
+            }
+            assert cmp["previous"]["firstTimeConsumers"] == 25
+            assert cmp["previous"]["packsSold"] == 2
+            assert cmp["months"] == [
+                {"month": "2026-05", "recaps": 1, "engagements": 120, "samples": 80}
+            ]
+
+    @pytest.mark.asyncio
+    async def test_dates_split_into_every_month_they_touch(self):
+        cmp = await self._for_dates(self.client_user, "2026-03-20", "2026-06-04")
+        # June 5 is outside the dates, so June is there with nothing in it.
+        assert cmp["months"] == [
+            {"month": "2026-03", "recaps": 0, "engagements": 0, "samples": 0},
+            {"month": "2026-04", "recaps": 1, "engagements": 90, "samples": 50},
+            {"month": "2026-05", "recaps": 1, "engagements": 120, "samples": 80},
+            {"month": "2026-06", "recaps": 0, "engagements": 0, "samples": 0},
+        ]
+        engagements = sum(m["engagements"] for m in cmp["months"])
+        assert engagements == cmp["current"]["totalEngagements"]
+        # Equal number of days before.
+        assert cmp["previousLabel"] == "Jan 2 – Mar 19, 2026"
+
+    @pytest.mark.asyncio
+    async def test_dates_follow_the_states_filter(self):
+        cmp = await self._for_dates(
+            self.client_user, "2026-05-01", "2026-05-31", states=["TX"]
+        )
+        assert cmp["current"]["recaps"] == 0
+        assert cmp["months"][0]["engagements"] == 0
+
+    @pytest.mark.asyncio
+    async def test_a_period_read_has_no_months(self):
+        cmp = await self._for_dates(self.client_user, None, None)
+        assert cmp["period"] == "month"
+        assert cmp["months"] == []

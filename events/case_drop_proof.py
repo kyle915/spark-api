@@ -34,6 +34,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
 from events import models
+from events.market import tidy_city
 from utils import security_log
 from utils.gcs import public_url, upload_bytes
 from utils.stored_links import key_in
@@ -361,7 +362,7 @@ def _case_drop_payload(req: models.Request) -> dict[str, Any]:
         or getattr(req, "name", None)
         or "Case drop delivery"
     ).strip()
-    city = getattr(getattr(req, "location", None), "name", None) or ""
+    city = tidy_city(getattr(getattr(req, "location", None), "name", None))
     state_code = getattr(getattr(req, "state", None), "code", None) or ""
     status_slug = (getattr(getattr(req, "status", None), "slug", None) or "pending").lower()
     tracking = parse_carrier_tracking(req.notes)

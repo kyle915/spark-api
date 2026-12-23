@@ -1,8 +1,7 @@
 """Live in-app OpenAI Brand Kit Visual Studio endpoints (zero DB migrations).
 
 Two visual workflows powered by OpenAI's Images REST API
-(``gpt-image-2.6-sunburst`` with automatic ``gpt-image-2.6-flare`` and
-legacy ``gpt-image-1.5`` / ``gpt-image-1`` fallback via
+(``gpt-image-2.6-sunburst`` with automatic ``gpt-image-2.6-flare`` fallback via
 ``POST /v1/images/edits`` and ``POST /v1/images/generations``) reusing Spark's
 existing ``OPENAI_API_KEY``, tenant-level JWT authorization, per-tenant hourly
 rate limiting, and shared daily AI spend cap:
@@ -88,7 +87,6 @@ SHELF_CONCEPT_INSIGHT_KIND = "studio_shelf_concept"
 SHELF_CONCEPT_SOURCE_HASH = "active"
 DEFAULT_IMAGE_MODEL = "gpt-image-2.6-sunburst"
 DEFAULT_IMAGE_FALLBACK_MODEL = "gpt-image-2.6-flare"
-_LEGACY_IMAGE_FALLBACK_MODELS = ("gpt-image-1.5", "gpt-image-1")
 DEFAULT_OPENAI_API_BASE_URL = "https://api.openai.com/v1"
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 STUDIO_PER_TENANT_HOURLY_LIMIT = 20
@@ -687,9 +685,8 @@ def _extract_openai_image_bytes(payload: dict[str, Any]) -> bytes:
 def _candidate_models() -> list[str]:
     primary = _openai_image_model()
     fallback = _openai_image_fallback_model()
-    candidates = [primary, fallback, *_LEGACY_IMAGE_FALLBACK_MODELS]
     out: list[str] = []
-    for m in candidates:
+    for m in (primary, fallback):
         clean = (m or "").strip()
         if clean and clean not in out:
             out.append(clean)
@@ -733,9 +730,8 @@ def call_openai_image_studio(
 
     Tries ``OPENAI_IMAGE_MODEL`` (default ``gpt-image-2.6-sunburst``) first,
     automatically stripping optional parameters like ``input_fidelity`` or
-    falling back through ``OPENAI_IMAGE_FALLBACK_MODEL``
-    (``gpt-image-2.6-flare``) and legacy ``gpt-image-1.5`` / ``gpt-image-1``
-    if rejected by the OpenAI account.
+    falling back to ``OPENAI_IMAGE_FALLBACK_MODEL``
+    (``gpt-image-2.6-flare``) if rejected by the OpenAI account.
     """
     api_key = _openai_api_key()
     if not api_key:

@@ -2,8 +2,8 @@
 
 Covers: the grouping rules (case, punctuation, "&"/"and", store numbers kept
 apart from their chain); the guards against a mega-merge (group size, cities,
-invented names, mixed store numbers); that only ACCEPTED aliases change a
-chart, through the real schema with the web client's own query; that a brand
+invented names, mixed store numbers); that a suggestion changes a chart only
+once ACCEPTED, through the real schema with the web client's own query; that a brand
 user can neither see nor act on suggestions; and that nothing but alias rows
 is ever written.
 
@@ -174,8 +174,8 @@ def test_spellings_of_one_chain_group_and_a_numbered_store_stays_a_store():
         _info("Heb 725", 3),
         _info("HEB #725", 2),
         _info("heb 612", 1),
-        _info("Total Wine", 9),
-        _info("Total Wine & More", 4),
+        _info("Twin Liquors", 9),
+        _info("Twin Liquors & More", 4),
         _info("Forever 21", 2),
     )
     groups, _parsed = ra.deterministic_groups(names)
@@ -185,7 +185,7 @@ def test_spellings_of_one_chain_group_and_a_numbered_store_stays_a_store():
         # The numbered store is its own store, named after its chain.
         ("store", "HEB #725"): ["HEB #725", "Heb 725"],
     }
-    # Store 612 is a different store, "Total Wine & More" needs a person (or
+    # Store 612 is a different store, "Twin Liquors & More" needs a person (or
     # the model) to say so, and "Forever 21" is a name, not store 21.
 
 
@@ -244,18 +244,18 @@ def test_the_model_cannot_invent_a_name_or_mix_store_numbers():
 
 
 def test_different_towns_only_group_as_a_clear_chain_alias():
-    plano = _info("Total Wine Plano", cities={"plano|TX"})
-    frisco = _info("Total Wine Frisco", cities={"frisco|TX"})
+    plano = _info("Twin Liquors Plano", cities={"plano|TX"})
+    frisco = _info("Twin Liquors Frisco", cities={"frisco|TX"})
     sent = _names(plano, frisco)
-    raw = {"canonical": "Total Wine", "kind": "chain", "names": [plano.display, frisco.display], "reason": ""}
+    raw = {"canonical": "Twin Liquors", "kind": "chain", "names": [plano.display, frisco.display], "reason": ""}
     assert _vet(raw, sent) is None
 
-    short = _info("Total Wine", 9, cities={"tempe|AZ"})
-    longer = _info("Total Wine & More", 4, cities={"dallas|TX"})
+    short = _info("Twin Liquors", 9, cities={"tempe|AZ"})
+    longer = _info("Twin Liquors & More", 4, cities={"dallas|TX"})
     sent = _names(short, longer)
-    raw = {"canonical": "Total Wine", "kind": "chain", "names": [short.display, longer.display], "reason": "Same chain."}
+    raw = {"canonical": "Twin Liquors", "kind": "chain", "names": [short.display, longer.display], "reason": "Same chain."}
     group = _vet(raw, sent)
-    assert group is not None and group.canonical == "Total Wine"
+    assert group is not None and group.canonical == "Twin Liquors"
     # Called one single location, in two towns: refused.
     raw["kind"] = "store"
     assert _vet(raw, sent) is None
@@ -415,17 +415,17 @@ class TestRetailerAliases(AmbassadorsGraphQLTestCase):
         assert self._snapshot() == before
 
     def test_the_model_sees_names_and_counts_only_and_is_asked_once(self):
-        self._visit(typed="Total Wine", consumers=10, address="1730 E Warner Rd, Tempe, AZ 85284")
-        self._visit(typed="Total Wine", consumers=10, address="1730 E Warner Rd, Tempe, AZ 85284")
-        self._visit(typed="Total Wine & More", consumers=10, address="9 Elm Ave, Dallas, TX 75201")
+        self._visit(typed="Twin Liquors", consumers=10, address="1730 E Warner Rd, Tempe, AZ 85284")
+        self._visit(typed="Twin Liquors", consumers=10, address="1730 E Warner Rd, Tempe, AZ 85284")
+        self._visit(typed="Twin Liquors & More", consumers=10, address="9 Elm Ave, Dallas, TX 75201")
         self._visit(typed="Spec's", consumers=10, address="77 Smith St, Houston, TX 77002")
         reply = _ai_reply(
             {
                 "groups": [
                     {
-                        "canonical": "Total Wine",
+                        "canonical": "Twin Liquors",
                         "kind": "chain",
-                        "names": ["Total Wine", "Total Wine & More"],
+                        "names": ["Twin Liquors", "Twin Liquors & More"],
                         "reason": "The same chain, with and without “& More”.",
                     },
                     # Not names it was sent: dropped.
@@ -439,7 +439,7 @@ class TestRetailerAliases(AmbassadorsGraphQLTestCase):
             sent = json.dumps(post.call_args.args[1])
             for private in ("Warner", "Tempe", "Dallas", "Elm Ave", "85284", "Houston"):
                 assert private not in sent
-            assert "Total Wine (2)" in sent and "Total Wine & More (1)" in sent
+            assert "Twin Liquors (2)" in sent and "Twin Liquors & More (1)" in sent
             # Nothing new to ask about: a second run costs no call.
             again = ra.propose_for_tenant(self.tenant.id)
             assert post.call_count == 1
@@ -447,14 +447,29 @@ class TestRetailerAliases(AmbassadorsGraphQLTestCase):
         assert again.groups == 0
         row = RetailerAlias.objects.get(status="proposed")
         assert (row.alias_name, row.canonical_name, row.source) == (
-            "Total Wine & More", "Total Wine", "ai",
+            "Twin Liquors & More", "Twin Liquors", "ai",
         )
         assert row.reason.startswith("The same chain")
         # Looked at, nothing found: remembered, and read by nothing.
         assert set(
             RetailerAlias.objects.filter(status="none").values_list("alias_name", flat=True)
-        ) == {"Total Wine", "Spec's"}
+        ) == {"Twin Liquors", "Spec's"}
         assert ra.accepted_alias_map(self.tenant.id) == {}
+
+    def test_total_wine_is_never_a_question_for_staff(self):
+        for name in ("Total Wine", "Total Wine & More", "Total Wines", "Total Wine #903"):
+            self._visit(typed=name)
+        self._visit(typed="Spec's")
+        with mock.patch(POST_JSON, return_value=_ai_reply({"groups": []})) as post:
+            result = ra.propose_for_tenant(self.tenant.id)
+            assert "Total Wine" not in json.dumps(post.call_args_list, default=str)
+        assert result.groups == 0
+        # One proposed before the rule existed is no longer shown.
+        RetailerAlias.objects.create(
+            tenant=self.tenant, alias_key="total wine", alias_name="Total Wine",
+            canonical_name="Total Wine & More", group_key="old", status="proposed",
+        )
+        assert ra.list_suggestions(self.tenant.id).groups == []
 
     def test_no_key_or_a_failed_call_still_proposes_by_rule(self, settings):
         self._seed_heb()
@@ -476,11 +491,13 @@ class TestRetailerAliases(AmbassadorsGraphQLTestCase):
         assert not RetailerAlias.objects.filter(status="none").exists()
 
     def test_many_spellings_of_one_name_are_split_into_groups_of_eight(self):
+        # Spaces and hyphens in other places: one name with the spaces out, but
+        # different words, so these are asked about and never merged on their own.
         spellings = [
-            "Total Wine", "TOTAL WINE.", "Total-Wine", "Total  Wine;", "Total.Wine",
-            "TotalWine", "Total Wine,", "Total, Wine", "Total_Wine", "(Total Wine)",
-            "Total Wine!", "Total / Wine",
+            "Oliver", "O liver", "Ol iver", "Oli ver", "Oliv er", "Olive r", "O l iver",
+            "O li ver", "O liv er", "O live r", "Ol i ver", "Ol iv er",
         ]
+        self._visit(typed="Oliver")
         for name in spellings:
             self._visit(typed=name)
         result = ra.propose_for_tenant(self.tenant.id, use_ai=False)
@@ -488,7 +505,7 @@ class TestRetailerAliases(AmbassadorsGraphQLTestCase):
         assert sum(sizes.values()) == 11  # every spelling but the one kept
         assert max(sizes.values()) + 1 <= ra.MAX_GROUP_NAMES
         assert result.groups == len(sizes) == 2
-        assert set(RetailerAlias.objects.values_list("canonical_name", flat=True)) == {"Total Wine"}
+        assert set(RetailerAlias.objects.values_list("canonical_name", flat=True)) == {"Oliver"}
 
     def test_the_command_is_safe_to_re_run(self):
         self._seed_heb()
@@ -504,24 +521,26 @@ class TestRetailerAliases(AmbassadorsGraphQLTestCase):
     # ── what a chart shows ────────────────────────────────────────────
 
     @pytest.mark.asyncio
-    async def test_only_an_accepted_alias_changes_the_grouping(self):
+    async def test_a_chain_is_one_row_and_staff_decide_its_name(self):
         await sync_to_async(self._seed_heb)()
         before = await sync_to_async(self._snapshot)()
-        as_typed = {"HEB": 205, "H-E-B": 40, "Heb 725": 7, "HEB #725": 3, "Kroger": 60}
+        # Every H-E-B is in the chain's row, whatever its number or spelling.
+        by_chain = {"H-E-B": 255, "Kroger": 60}
         stores, data = await self._stores()
-        assert stores == as_typed and data["total"] == 315 and data["retailerCount"] == 5
+        assert stores == by_chain and data["total"] == 315 and data["retailerCount"] == 2
 
-        # Every visit here is at one address, so two spellings of one store are
-        # already one location. A name with a store number stays apart.
+        # The stores under it stay apart. Every visit here is at one address, so
+        # two spellings of one store are already one location; a name with a
+        # store number is its own, printed the way that marks the number.
         by_store = {r["label"]: r["consumers"] for r in data["byStore"]}
         assert by_store == {
-            "HEB — Austin, TX": 245, "Heb 725 — Austin, TX": 10, "Kroger — Austin, TX": 60,
+            "HEB — Austin, TX": 245, "HEB #725 — Austin, TX": 10, "Kroger — Austin, TX": 60,
         }
 
         # Proposed: nothing moves.
         await sync_to_async(ra.propose_for_tenant)(self.tenant.id, use_ai=False)
         stores, _ = await self._stores()
-        assert stores == as_typed
+        assert stores == by_chain
 
         listed = await self._execute_mutation(
             FE_LIST_QUERY, {"tenantId": str(self.tenant.id)}, user=self.admin
@@ -551,13 +570,13 @@ class TestRetailerAliases(AmbassadorsGraphQLTestCase):
             "ok": True, "message": "", "changed": 1, "affectedRecords": 0,
         }
         stores, _ = await self._stores()
-        assert stores == as_typed
+        assert stores == by_chain
         await sync_to_async(ra.propose_for_tenant)(self.tenant.id, use_ai=False)
         assert await sync_to_async(
             RetailerAlias.objects.filter(status="proposed", kind="store").count
         )() == 0
 
-        # Accepted: the two spellings are one row, and the total is the same.
+        # Accepted: the chain takes the name staff kept, and no total moves.
         accepted = await self._execute_mutation(
             FE_DECIDE_MUTATION,
             {"tenantId": str(self.tenant.id), "groupKey": chain["groupKey"], "action": "accept"},
@@ -568,8 +587,9 @@ class TestRetailerAliases(AmbassadorsGraphQLTestCase):
             "ok": True, "message": "", "changed": 1, "affectedRecords": 1,
         }
         stores, data = await self._stores()
-        assert stores == {"HEB": 245, "Heb 725": 7, "HEB #725": 3, "Kroger": 60}
-        assert data["total"] == 315 and data["retailerCount"] == 4
+        assert stores == {"HEB": 255, "Kroger": 60}
+        assert data["total"] == 315 and data["retailerCount"] == 2
+        assert {r["label"]: r["consumers"] for r in data["byStore"]} == by_store
         # A brand's own user sees the same, tidied chart.
         client_stores, _ = await self._stores(user=self.brand_user)
         assert client_stores == stores
@@ -588,7 +608,7 @@ class TestRetailerAliases(AmbassadorsGraphQLTestCase):
         assert undone.errors is None, undone.errors
         assert undone.data["undoStoreNameAlias"] == {"ok": True, "message": "", "changed": 1}
         stores, _ = await self._stores()
-        assert stores == as_typed
+        assert stores == by_chain
 
         # Through all of it, no retailer, request or event was touched.
         assert await sync_to_async(self._snapshot)() == before
@@ -613,7 +633,7 @@ class TestRetailerAliases(AmbassadorsGraphQLTestCase):
         # 2 events as "HEB" + 1 as "heb" are re-labelled; "H-E-B" is kept.
         assert res.data["decideStoreNameGroup"]["affectedRecords"] == 3
         stores, _ = await self._stores()
-        assert stores == {"H-E-B": 245, "Heb 725": 7, "HEB #725": 3, "Kroger": 60}
+        assert stores == {"H-E-B": 255, "Kroger": 60}
         # The numbered store still waiting follows the spelling that was kept.
         waiting = await sync_to_async(RetailerAlias.objects.get)(alias_key="heb 725")
         assert waiting.canonical_name == "H-E-B #725" and waiting.status == "proposed"

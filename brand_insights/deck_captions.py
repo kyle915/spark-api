@@ -226,7 +226,7 @@ def _photo_facts_for_ids(
     tenant_id: int, photo_ids: list[int]
 ) -> dict[int, dict[str, Any]]:
     """Load score / shelf / mention facts for deck photos. Tenant-scoped."""
-    from consumer_mentions.models import RecapMentionTag
+    from consumer_mentions.tagging import current_tags
     from recaps.models import CustomRecapFile
     from recaps.photo_picks import _related
     from recaps.shelf_check import effective_answers
@@ -270,9 +270,7 @@ def _photo_facts_for_ids(
 
     if recap_ids:
         keys = [f"C{rid}" for rid in recap_ids]
-        tags = RecapMentionTag.objects.filter(
-            tenant_id=tenant_id, recap_key__in=keys
-        )
+        tags = current_tags(tenant_id, keys)
         themes_by_recap: dict[int, list[str]] = {}
         for tag in tags:
             try:

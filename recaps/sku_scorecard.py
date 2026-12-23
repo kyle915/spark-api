@@ -6,9 +6,10 @@ and optional R10 territory filters (``states``, ``chains``):
 
 * ``demosCount``, ``samplesCount``, ``unitsSold`` (per-SKU ``Units sold: <SKU>``
   lines first; single-SKU recap fallback only — never splitting multi-SKU totals),
-  ``unitsPerDemo``, ``conversionPct``, ``firstTimePct``.
-* ``topRetailers`` — top 5 retail chains via store-name precedence,
-  ``split_store_number``, and accepted ``RetailerAlias`` folding.
+  ``unitsPerDemo``, ``conversionPct``. ``firstTimePct`` is always null: a recap
+  asks how many people were new per demo, not per product.
+* ``topRetailers`` — top 5 retail chains by the shared chain rule
+  (``recaps.chain_names``).
 * ``feedbackThemes`` — AI-grouped via ``OPENAI_MODEL_SMALL`` with 900s Django
   cache and instant deterministic keyword/theme fallback.
 * ``sampleQuotes`` — 3–5 real shopper quotes with strict zero BA PII scrubbing.
@@ -32,12 +33,7 @@ import strawberry
 
 from ambassadors.models import AmbassadorEvent
 from events.models import Product
-from events.retailer_aliases import (
-    accepted_alias_map,
-    alias_key,
-    resolve_store_name,
-    split_store_number,
-)
+from events.retailer_aliases import accepted_alias_map, alias_key
 from events.routing import extract_state_code
 from recaps import metric_mapping
 from recaps.catalog_hygiene import (
@@ -45,6 +41,7 @@ from recaps.catalog_hygiene import (
     format_sku_name_map,
     is_placeholder_sku_name as _is_placeholder_sku_name,
 )
+from recaps.chain_names import chain_label
 from recaps.comment_insights import (
     normalise,
     product_words,
@@ -69,6 +66,7 @@ from recaps.models import (
     ProductSamples,
     Recap,
 )
+from recaps.period_change import percent_change, point_change, previous_window
 from recaps.product_choice_fields import (
     catalog_keys_for_products,
     is_product_choice_field,
@@ -81,12 +79,9 @@ from recaps.consumer_breakdown import place_from_walkin_title
 from tenants.models import TenantCommentInsight
 from recaps.tenant_overview import (
     _CUSTOM_KPI_NAME_RE,
-    _add_audience_from_pairs,
-    _asks_first_time,
     _confirmed_metrics_for,
     _conversion_sample_base_from_fields,
     _inclusive_dates_to_window,
-    _leading_int,
 )
 from recaps.types import (
     _SOLD_EXCLUDE_RE,
@@ -724,6 +719,8 @@ class SkuScorecardItem:
     units_sold: int = 0
     units_per_demo: float | None = None
     conversion_pct: float | None = None
+    # Always null and 0. No recap form asks who was new to the brand per
+    # product; the demo's one answer would be given to everything poured there.
     first_time_pct: float | None = None
     conversion_sampled_base: int = 0
     first_time_base: int = 0
@@ -1022,45 +1019,6 @@ def _ai_themes_for_sku(
     return "ai", themes
 
 
-def _expand_chains_with_aliases(
-    chains: list[str] | None, aliases: dict[str, str]
-) -> list[str] | None:
-    if not chains:
-        return chains
-    cleaned = [" ".join(str(c).split()) for c in chains if str(c).strip()]
-    if not cleaned:
-        return None
-    if not aliases:
-        return cleaned
-
-    target_keys: set[str] = set()
-    expanded: list[str] = []
-    seen_keys: set[str] = set()
-
-    def _add(term: str) -> None:
-        key = alias_key(term)
-        if key and key not in seen_keys:
-            seen_keys.add(key)
-            expanded.append(term)
-
-    for raw in cleaned:
-        _add(raw)
-        target_keys.add(alias_key(raw))
-        canonical = resolve_store_name(raw, aliases)
-        if canonical:
-            _add(canonical)
-            target_keys.add(alias_key(canonical))
-
-    for ak, canonical in aliases.items():
-        resolved = resolve_store_name(canonical, aliases) or canonical
-        res_key = alias_key(resolved)
-        base_key = alias_key(split_store_number(resolved)[0])
-        if res_key in target_keys or (base_key and base_key in target_keys):
-            _add(ak)
-
-    return expanded
-
-
 def _compute_scorecard_sync(
     *,
     tenant_id: int,
@@ -1176,11 +1134,11 @@ def _compute_scorecard_uncached(
         )
 
     aliases = accepted_alias_map(tenant_id)
-    expanded_chains = _expand_chains_with_aliases(chains, aliases)
+    chains = [chain_label(c, aliases) for c in chains or []]
     window = _inclusive_dates_to_window(start_d, end_d)
     st_q = recap_states_q(states)
-    ch_legacy_q = recap_chains_q(expanded_chains, is_custom=False)
-    ch_custom_q = recap_chains_q(expanded_chains, is_custom=True)
+    ch_legacy_q = recap_chains_q(chains, is_custom=False)
+    ch_custom_q = recap_chains_q(chains, is_custom=True)
 
     custom_qs = _client_visible(
         CustomRecap.objects.filter(tenant_id=tenant_id),
@@ -1384,14 +1342,13 @@ def _compute_scorecard_uncached(
             sku_map = recap_sku_samples.setdefault(rkey, {})
             sku_map[int(pid)] = sku_map.get(int(pid), 0) + int(qty)
 
-    # Custom recap field values: sold lines, sampled-SKU pickers, audience/first-time,
-    # sample base, and comments.
+    # Custom recap field values: sold lines, sampled-SKU pickers, sample base,
+    # and comments.
     recap_sku_sold: dict[str, dict[int, int]] = {}
     recap_choice_skus: dict[str, set[int]] = {}
     recap_sold_total: dict[str, int] = {}
     recap_unmatched_sold: dict[str, int] = {}
     recap_sample_base: dict[str, int] = {}
-    recap_first_time: dict[str, tuple[int, int]] = {}  # (first_time, base)
     staged_custom_comments: list[tuple[int, str]] = []
     staged_legacy_comments: list[tuple[int, tuple[str | None, ...]]] = []
 
@@ -1545,44 +1502,22 @@ def _compute_scorecard_uncached(
                 )
             recap_sample_base[rkey] = max(0, int(base or 0))
 
-            if any(
-                _asks_first_time(name) and _leading_int(val) is not None
-                for name, val in pairs
-            ):
-                aud = {
-                    "first_time_consumers": 0,
-                    "brand_aware_consumers": 0,
-                    "willing_to_purchase": 0,
-                }
-                _add_audience_from_pairs(pairs, aud)
-                ft_base = recap_sample_base[rkey]
-                if ft_base > 0:
-                    recap_first_time[rkey] = (
-                        int(aud["first_time_consumers"]),
-                        ft_base,
-                    )
-
     if legacy_ids:
-        eng_by_recap: dict[int, tuple[int, int]] = {}
-        for rid, total_c, ft_c in ConsumerEngagements.objects.filter(
+        eng_by_recap: dict[int, int] = {}
+        for rid, total_c in ConsumerEngagements.objects.filter(
             recap_id__in=legacy_ids
-        ).values_list("recap_id", "total_consumer", "first_time_consumers"):
-            prev_t, prev_f = eng_by_recap.get(int(rid), (0, 0))
-            eng_by_recap[int(rid)] = (
-                prev_t + max(0, int(total_c or 0)),
-                prev_f + max(0, int(ft_c or 0)),
+        ).values_list("recap_id", "total_consumer"):
+            eng_by_recap[int(rid)] = eng_by_recap.get(int(rid), 0) + max(
+                0, int(total_c or 0)
             )
         for rid in legacy_ids:
             rkey = f"L{rid}"
             if recaps[rkey]["legacy_sold"] > 0:
                 recap_sold_total[rkey] = recaps[rkey]["legacy_sold"]
-            total_c, ft_c = eng_by_recap.get(rid, (0, 0))
-            base = total_c or recaps[rkey]["total_engagements"] or sum(
+            base = eng_by_recap.get(rid, 0) or recaps[rkey]["total_engagements"] or sum(
                 recap_sku_samples.get(rkey, {}).values()
             )
             recap_sample_base[rkey] = max(0, int(base or 0))
-            if rid in eng_by_recap and base > 0:
-                recap_first_time[rkey] = (ft_c, base)
 
     # Determine SKUs featured per recap BEFORE querying AmbassadorEvent / scrubbing quotes.
     recap_skus: dict[str, set[int]] = {}
@@ -1687,8 +1622,6 @@ def _compute_scorecard_uncached(
             "sold": 0,
             "conv_sold": 0.0,
             "conv_base": 0.0,
-            "ft_num": 0,
-            "ft_den": 0,
             "retailers": {},  # chain_key -> {name, event_ids, samples, sold, conv_sold, conv_base}
             "comments": [],
             "weeks": {},  # week_start_iso -> {event_ids, samples, sold, conv_sold, conv_base}
@@ -1801,11 +1734,6 @@ def _compute_scorecard_uncached(
                 wb["sold"] += sold_qty
                 wb["conv_sold"] += conv_sold_add
                 wb["conv_base"] += conv_base_add
-
-            if rkey in recap_first_time:
-                ft_num, ft_den = recap_first_time[rkey]
-                st["ft_num"] += ft_num
-                st["ft_den"] += ft_den
 
             if ckey:
                 ret = st["retailers"].setdefault(
@@ -2144,9 +2072,7 @@ def _compute_scorecard_uncached(
     prior_by_pid: dict[int, dict[str, int | float | None]] = {}
     if start_d is not None and end_d is not None and shown_pids:
         try:
-            win_days = max(1, (end_d - start_d).days + 1)
-            prev_end = start_d - _td(days=1)
-            prev_start = prev_end - _td(days=win_days - 1)
+            prev_start, prev_end = previous_window(start_d, end_d)
             prev_window = _inclusive_dates_to_window(prev_start, prev_end)
             prev_c_qs = _client_visible(
                 CustomRecap.objects.filter(tenant_id=tenant_id),
@@ -2425,11 +2351,6 @@ def _compute_scorecard_uncached(
             round(units_sold / demos_count, 1) if demos_count > 0 else None
         )
         conversion_pct = _float_conversion_pct(st["conv_sold"], st["conv_base"])
-        first_time_pct = (
-            round((st["ft_num"] / st["ft_den"]) * 100, 1)
-            if st["ft_den"] > 0
-            else None
-        )
 
         retailer_rows = sorted(
             st["retailers"].values(),
@@ -2490,35 +2411,23 @@ def _compute_scorecard_uncached(
         prior_samples = int(p_info["samples"]) if p_info else None
         prior_sold = int(p_info["sold"]) if p_info else None
         prior_conv = p_info["conv"] if p_info else None
-        raw_units_delta_pct = (
-            round(((units_sold - prior_sold) / prior_sold) * 100.0, 1)
-            if prior_sold is not None and prior_sold >= 5
-            else None
-        )
-        units_delta_pct = (
-            raw_units_delta_pct
-            if raw_units_delta_pct is not None and abs(raw_units_delta_pct) <= 500.0
-            else None
-        )
+        units_delta_pct = percent_change(
+            units_sold, prior_sold, current_count=demos_count, previous_count=prior_demos or 0
+        ).shown_value
         prior_conv_base = (
             int(p_info.get("conv_base") if p_info.get("conv_base") is not None else p_info["samples"])
             if p_info
             else 0
         )
         cur_conv_base = int(round(st["conv_base"] or 0))
-        has_confident_conv_pair = (
-            conversion_pct is not None
-            and prior_conv is not None
-            and demos_count >= 2
-            and (prior_demos or 0) >= 2
-            and cur_conv_base >= 10
-            and prior_conv_base >= 10
-        )
-        conv_delta_pp = (
-            round(conversion_pct - float(prior_conv), 1)
-            if has_confident_conv_pair
-            else None
-        )
+        conv_delta_pp = point_change(
+            conversion_pct,
+            prior_conv,
+            current_count=demos_count,
+            previous_count=prior_demos or 0,
+            current_base=cur_conv_base,
+            previous_base=prior_conv_base,
+        ).shown_value
 
         items.append(
             SkuScorecardItem(
@@ -2533,9 +2442,7 @@ def _compute_scorecard_uncached(
                 units_sold=units_sold,
                 units_per_demo=units_per_demo,
                 conversion_pct=conversion_pct,
-                first_time_pct=first_time_pct,
                 conversion_sampled_base=cur_conv_base,
-                first_time_base=int(round(st["ft_den"] or 0)),
                 themes_source=themes_source,
                 top_retailers=top_retailers,
                 feedback_themes=feedback_themes,

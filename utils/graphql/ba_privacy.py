@@ -1,8 +1,10 @@
-"""What a non-staff viewer may read about a brand ambassador.
+"""What a non-staff viewer may read about an ambassador or Ignite staff.
 
-Ignite staff see everything. An ambassador sees their own record in full.
+Ignite staff see everything. Everybody sees their own record in full.
 Everybody else (a brand client, a distributor login, another ambassador) gets
-a short name ("Ana A.") and no email, phone, address, coordinates or files.
+a short name ("Ana A.") for an ambassador and for the staff member who
+approved, assigned or reviewed something, and no email, phone, address,
+coordinates or files. A brand's own teammates are shown as they are.
 
 The check sits on the GraphQL types themselves, so any query that returns an
 ambassador, or the user behind one, is covered without its own code:
@@ -17,19 +19,29 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from inspect import isawaitable
 from typing import Any
 
 from asgiref.sync import async_to_sync, sync_to_async
 from django.db.models import Q, QuerySet
+from django.db.models.functions import Lower
 from strawberry.extensions import FieldExtension
 
-from utils.graphql.permissions import _is_admin_access, resolve_request_user_access
+from utils.graphql.permissions import (
+    IGNITE_EMAIL_REGEX,
+    _is_admin_access,
+    is_ignite_domain_email,
+    resolve_request_user_access,
+)
 
 _VIEWER_ATTR = "_spark_ba_viewer"
 _BA_RECORD_ATTR = "_spark_ba_record"
+
+# Shown for a staff member who has no name on file, where a blank would read
+# as nobody.
+STAFF_TEAM_NAME = "Ignite team"
 
 
 # ---------------------------------------------------------------------------
@@ -42,8 +54,8 @@ class BaViewer:
     sees_all: bool = False
     user_id: int | None = None
     ambassador_ids: frozenset[int] = frozenset()
-    # Role rows that mark a user as an ambassador.
-    ba_role_ids: frozenset[int] = frozenset()
+    # Role rows of the people shown by short name: ambassadors and staff.
+    short_role_ids: frozenset[int] = frozenset()
     is_ambassador: bool = False
     # The login's own role, not a member who has an ambassador record too.
     ambassador_login: bool = False
@@ -62,6 +74,22 @@ def _request_of(info: Any) -> Any:
     return getattr(context, "request", None)
 
 
+def _short_role_ids() -> frozenset[int]:
+    from tenants.models import Role
+
+    return frozenset(
+        Role.objects.filter(
+            slug__in=(Role.AMBASSADOR_SLUG, Role.SPARK_ADMIN_SLUG)
+        ).values_list("id", flat=True)
+    )
+
+
+def viewer_for(*, staff: bool) -> BaViewer:
+    """A viewer for sync code that has already checked whether the caller is
+    Ignite staff, or that builds one answer for everybody who is not."""
+    return BaViewer(sees_all=True) if staff else BaViewer(short_role_ids=_short_role_ids())
+
+
 async def _build_viewer(user: Any, request: Any) -> BaViewer:
     role_slug, is_staff, is_super, email = await resolve_request_user_access(
         user, request=request
@@ -72,24 +100,19 @@ async def _build_viewer(user: Any, request: Any) -> BaViewer:
     @sync_to_async
     def _own() -> tuple[frozenset[int], frozenset[int]]:
         from ambassadors.models import Ambassador
-        from tenants.models import Role
 
         return (
             frozenset(
                 Ambassador.objects.filter(user_id=user.pk).values_list("id", flat=True)
             ),
-            frozenset(
-                Role.objects.filter(slug=Role.AMBASSADOR_SLUG).values_list(
-                    "id", flat=True
-                )
-            ),
+            _short_role_ids(),
         )
 
-    ambassador_ids, ba_role_ids = await _own()
+    ambassador_ids, short_role_ids = await _own()
     return BaViewer(
         user_id=user.pk,
         ambassador_ids=ambassador_ids,
-        ba_role_ids=ba_role_ids,
+        short_role_ids=short_role_ids,
         is_ambassador=bool(ambassador_ids) or role_slug == "ambassador",
         ambassador_login=role_slug == "ambassador",
     )
@@ -131,6 +154,87 @@ async def resolve_ba_viewer(info: Any) -> BaViewer:
     """:func:`ba_viewer` for async resolvers."""
     viewer = ba_viewer(info)
     return viewer if isinstance(viewer, BaViewer) else await viewer
+
+
+# ---------------------------------------------------------------------------
+# Who is shown by short name
+# ---------------------------------------------------------------------------
+def is_short_named(viewer: BaViewer, user: Any) -> bool:
+    """Whether ``viewer`` is shown this user row as "First L.": an ambassador
+    or a member of Ignite staff, unless it is the viewer's own row."""
+    if viewer.sees_all or (viewer.user_id is not None and user.pk == viewer.user_id):
+        return False
+    return bool(
+        getattr(user, _BA_RECORD_ATTR, False)
+        or getattr(user, "role_id", None) in viewer.short_role_ids
+        or getattr(user, "is_staff", False)
+        or getattr(user, "is_superuser", False)
+        or is_ignite_domain_email(getattr(user, "email", None))
+    )
+
+
+def short_named_q(viewer: BaViewer) -> Q:
+    """:func:`is_short_named` as a filter on the user table."""
+    if viewer.sees_all:
+        return Q(pk__in=[])
+    return (
+        Q(role_id__in=viewer.short_role_ids)
+        | Q(is_staff=True)
+        | Q(is_superuser=True)
+        | Q(email__iregex=IGNITE_EMAIL_REGEX)
+    ) & ~Q(pk=viewer.user_id)
+
+
+def shown_user_name(viewer: BaViewer, user: Any) -> str:
+    """A person's name in one string as ``viewer`` may read it, or their email
+    when they have no name. "" when there is nothing ``viewer`` may read."""
+    if user is None:
+        return ""
+    if is_short_named(viewer, user):
+        return short_ba_user_name(user)
+    name = f"{user.first_name or ''} {user.last_name or ''}".strip()
+    return name or (user.email or "")
+
+
+def shown_user_contact(viewer: BaViewer, user: Any) -> str:
+    """The email that says who a task is with, or their short name where
+    ``viewer`` may not read the address."""
+    if is_short_named(viewer, user):
+        return short_ba_user_name(user) or STAFF_TEAM_NAME
+    return user.email or ""
+
+
+_ADDRESS_RE = re.compile(r"[\w.+'-]+@[\w-]+(?:\.[\w-]+)+")
+
+
+def shown_contacts(viewer: BaViewer, texts: Iterable[Any]) -> Callable[[Any], Any]:
+    """:func:`shown_user_contact` for addresses saved inside text, such as a
+    log line. Returns a function that writes one of ``texts`` for ``viewer``.
+    One query for all of them, none for staff."""
+    if viewer.sees_all:
+        return lambda text: text
+    from tenants.models import User
+
+    found = {
+        address.lower()
+        for text in texts
+        if isinstance(text, str)
+        for address in _ADDRESS_RE.findall(text)
+    }
+    shown = {a: STAFF_TEAM_NAME for a in found if is_ignite_domain_email(a)}
+    if found:
+        for user in User.objects.annotate(address=Lower("email")).filter(
+            address__in=found
+        ):
+            if is_short_named(viewer, user):
+                shown[user.email.lower()] = shown_user_contact(viewer, user)
+
+    def _write(text: Any) -> Any:
+        if not isinstance(text, str):
+            return text
+        return _ADDRESS_RE.sub(lambda m: shown.get(m[0].lower(), m[0]), text)
+
+    return _write
 
 
 # ---------------------------------------------------------------------------
@@ -306,8 +410,9 @@ class BaUserPrivate(BaPrivate):
     """The same guard for a field on the user row behind an ambassador.
 
     A user is an ambassador when the row came through :class:`MarksBaUser`, or
-    by role. Teammates and Ignite staff (approvedBy, rmmAsigned) stay as they
-    are. ``everyone`` hides the field on those rows as well.
+    by role. Ignite staff (approvedBy, rmmAsigned) are guarded the same way;
+    see :func:`is_short_named`. A brand's own teammates stay as they are.
+    ``everyone`` hides the field on those rows as well.
     """
 
     def __init__(
@@ -327,14 +432,12 @@ class BaUserPrivate(BaPrivate):
         return user is not None and user.pk is not None and user.pk == source.pk
 
     def needed(self, viewer: BaViewer) -> tuple[str, ...]:
-        return (*self.columns, "role_id")
+        return (*self.columns, *_WHO_COLUMNS)
 
     def hides(self, viewer: BaViewer, source: Any) -> bool:
         if viewer.user_id is not None and source.pk == viewer.user_id:
             return False
-        if self.everyone or getattr(source, _BA_RECORD_ATTR, False):
-            return True
-        return getattr(source, "role_id", None) in viewer.ba_role_ids
+        return self.everyone or is_short_named(viewer, source)
 
     def resolve(
         self, next_: Callable[..., Any], source: Any, info: Any, **kwargs: Any
@@ -350,6 +453,31 @@ class BaUserPrivate(BaPrivate):
             result = next_(source, info, **kwargs)
             return await result if isawaitable(result) else result
         return await super().resolve_async(next_, source, info, **kwargs)
+
+
+class PersonPrivate(BaPrivate):
+    """The same guard for a name or email copied from a user onto another type,
+    which keeps that user in its ``person`` attribute."""
+
+    def __init__(self, hidden: Any = None, *, person: str) -> None:
+        super().__init__(hidden)
+        self.person = person
+
+    def hides(self, viewer: BaViewer, source: Any) -> bool:
+        user = getattr(source, self.person, None)
+        return user is not None and is_short_named(viewer, user)
+
+
+class StaffEmailPrivate(BaPrivate):
+    """An email address stored as text on a record (who asked for a demo, the
+    contact on file): hidden when it is one of Ignite's own."""
+
+    def __init__(self, column: str, hidden: Any = None) -> None:
+        super().__init__(hidden, columns=(column,))
+        self.column = column
+
+    def hides(self, viewer: BaViewer, source: Any) -> bool:
+        return is_ignite_domain_email(getattr(source, self.column, None))
 
 
 class MarksBaUser(FieldExtension):
@@ -378,9 +506,11 @@ def _user_part(index: int) -> Callable[[Any], str]:
 
 
 _NAME_COLUMNS = ("first_name", "last_name")
+# What says who the person is.
+_WHO_COLUMNS = ("role_id", "is_staff", "is_superuser", "email")
 # What the guards below read. Named in ``only=`` so the query optimizer loads
 # them with the row instead of one row at a time.
-BA_USER_COLUMNS = [*_NAME_COLUMNS, "role_id"]
+BA_USER_COLUMNS = [*_NAME_COLUMNS, *_WHO_COLUMNS]
 
 ba_user_hidden = BaUserPrivate()
 ba_user_hidden_text = BaUserPrivate("")

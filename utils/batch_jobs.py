@@ -11,14 +11,15 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Sequence
 from typing import Any
 
 from django.core.cache import cache
 
 from utils.ai_text import (
-    AiUnavailable,
     _extract_usage_details,
+    _log_usage,
     build_batch_jsonl,
     create_batch,
     download_file_content,
@@ -43,6 +44,39 @@ SUPPORTED_BATCH_JOBS = frozenset(
         "shelf_check",
     }
 )
+
+
+# The same names the daytime jobs save their cost under.
+_FEATURE_OF_JOB = {
+    "consumer_mentions": "shopper_comment_tags",
+    "photo_library_tag": "photo_tags",
+    "receipt_reader": "receipt_reading",
+    "shelf_check": "shelf_photos",
+}
+
+
+_PHOTO_RE = re.compile(r"data:image/[^\"]+")
+# What one photo may count as. OpenAI only says once it has read it, so this
+# is a guess on the high side.
+_TOKENS_PER_PHOTO = 3_000
+
+
+def estimate_batch_usd(items: Sequence[dict[str, Any]]) -> float:
+    """What a batch can cost, at the batch price: about four characters a token
+    going in, and the longest answer each item allows."""
+    from utils.ai_telemetry import estimate_cost_usd
+
+    total = 0.0
+    for item in items:
+        body = item.get("body") or {}
+        text, photos = _PHOTO_RE.subn("", json.dumps(body, ensure_ascii=False))
+        total += estimate_cost_usd(
+            str(body.get("model") or ""),
+            input_tokens=len(text) // 4 + photos * _TOKENS_PER_PHOTO,
+            output_tokens=int(body.get("max_completion_tokens") or 0),
+            service_tier="batch",
+        )
+    return round(total, 6)
 
 
 def active_batch_cache_key(job_name: str, *, tenant_id: int | None = None) -> str:
@@ -109,6 +143,15 @@ def submit_overnight_json_batch(
     if not apply or not items:
         return report
 
+    from utils.ai_telemetry import hold_batch_cost, passes_daily_stop
+
+    estimate = estimate_batch_usd(items)
+    report["estimated_usd"] = round(estimate, 2)
+    if passes_daily_stop(estimate):
+        logger.warning("batch %s not sent: $%.2f would pass the daily stop", clean_job, estimate)
+        report["status"] = "over_daily_stop"
+        return report
+
     safe_name = filename or f"spark-{clean_job.replace('_', '-')}.jsonl"
     file_id = upload_batch_file(jsonl, filename=safe_name)
     merged_meta: dict[str, str] = {
@@ -131,6 +174,7 @@ def submit_overnight_json_batch(
     report["batch_id"] = batch_id
     report["status"] = status
     if batch_id:
+        hold_batch_cost(batch_id, estimate, tenant_id=tenant_id)
         set_active_batch_id(clean_job, batch_id, tenant_id=tenant_id)
     return report
 
@@ -211,6 +255,29 @@ def parse_overnight_json_batch_output(jsonl_bytes: bytes) -> list[dict[str, Any]
     return records
 
 
+def _record_batch_cost(
+    job_name: str,
+    batch_id: str,
+    records: Sequence[dict[str, Any]],
+    *,
+    tenant_id: int | None,
+) -> None:
+    """Save what a finished batch cost, at the batch price, in place of the
+    estimate held since it was sent. Counted once per batch, so collecting the
+    same one again adds nothing. Answers that could not be used are counted
+    too: OpenAI charges for them."""
+    from utils.ai_telemetry import ai_telemetry_context, settle_batch_cost
+
+    if not settle_batch_cost(batch_id):
+        return
+    feature = _FEATURE_OF_JOB.get(job_name, job_name)
+    with ai_telemetry_context(feature=feature, tenant_id=tenant_id):
+        for record in records:
+            usage = record.get("usage")
+            if usage and (usage["prompt_tokens"] or usage["completion_tokens"]):
+                _log_usage("batch", record.get("model") or "", usage, service_tier="batch")
+
+
 def collect_overnight_json_batch(
     job_name: str,
     *,
@@ -219,7 +286,9 @@ def collect_overnight_json_batch(
     apply: bool = False,
     clear_on_terminal: bool = True,
 ) -> dict[str, Any]:
-    """Check status and (when completed) parse output JSONL for a cached Batch job."""
+    """Check status and (when completed) parse output JSONL for a cached Batch job.
+
+    Works at the daily stop too: the batch is already paid for."""
     clean_job = (job_name or "batch").strip()
     resolved_id = (batch_id or "").strip() or get_active_batch_id(
         clean_job, tenant_id=tenant_id
@@ -232,7 +301,7 @@ def collect_overnight_json_batch(
             "status": "no_active_batch",
             "records": [],
         }
-    info = get_batch(resolved_id)
+    info = get_batch(resolved_id, bypass_cap=True)
     status = str(info.get("status") or "").strip()
     result: dict[str, Any] = {
         "job": clean_job,
@@ -241,17 +310,20 @@ def collect_overnight_json_batch(
         "status": status,
         "records": [],
     }
-    if status == "completed":
+    if status in TERMINAL_BATCH_STATUSES:
+        # A batch that ran out of time still has, and charges for, what it did.
         output_file_id = str(info.get("output_file_id") or "").strip()
-        if not output_file_id:
-            result["status"] = "missing_output"
-        else:
-            try:
-                result["records"] = parse_overnight_json_batch_output(
-                    download_file_content(output_file_id)
-                )
-            except AiUnavailable:
-                raise
+        records: list[dict[str, Any]] = []
+        if output_file_id:
+            records = parse_overnight_json_batch_output(
+                download_file_content(output_file_id, bypass_cap=True)
+            )
+        if status == "completed":
+            result["records"] = records
+            if not output_file_id:
+                result["status"] = "missing_output"
+        if apply:
+            _record_batch_cost(clean_job, resolved_id, records, tenant_id=tenant_id)
     if apply and clear_on_terminal and result["status"] in TERMINAL_BATCH_STATUSES:
         clear_active_batch_id(clean_job, tenant_id=tenant_id)
     return result

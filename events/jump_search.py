@@ -26,7 +26,7 @@ from events.distributor_scope import (
     event_distributor_q,
     recap_distributor_q,
 )
-from events.market import parse_address_geo
+from events.market import parse_address_geo, tidy_city
 from events.models import Client, Event, Request, Retailer, RetailerAlias
 from events.queries import RequestQueriesService
 from events.retailer_aliases import accepted_alias_map, resolve_store_name
@@ -431,7 +431,7 @@ def _build_tenant_store_directory(
             clean_addr = addr.strip()
             per_store_address[s_key] = clean_addr
             geo = parse_address_geo(clean_addr)
-            city = (geo.city or "").strip()
+            city = tidy_city(geo.city)
             state = (state_code or geo.state_code or "").strip().upper()
             if city:
                 per_store_city[s_key] = city
@@ -568,7 +568,7 @@ def _search_stores(
                     store_key=None,
                     name=clean_name,
                     address=clean_addr or None,
-                    city=(loc_name or "").strip() or None,
+                    city=tidy_city(loc_name) or None,
                     state=(state_code or "").strip().upper() or None,
                 )
             )

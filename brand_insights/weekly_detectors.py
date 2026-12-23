@@ -5,9 +5,9 @@
 2. ``market_stock_runway`` (alert, ``market:<slug>``): market storage stock
    with upcoming scheduled demos and <= 2.0 weeks of estimated supply.
 3. ``store_fatigue_rebook`` (recommendation, ``cadence:repeat_visits``):
-   repeat-visit conversion drop at Visit #4+ or optimal rebook cadence.
-4. ``sku_retailer_mismatch`` (recommendation, ``sku:<id>``): breakout SKU
-   converting >= 1.25x brand SKU average at a lead retailer banner.
+   conversion on the fourth visit or later against the first one.
+4. ``sku_retailer_mismatch`` (recommendation, ``sku:<id>``): a product
+   converting >= 1.25x the average of the brand's products.
 5. ``rebate_budget_cap`` (alert, ``rebate:<id>``): active consumer rebate
    campaign >= 80% through its budget cap (also fires throttled webhook).
 6. ``goal_plan_off_pace`` (alert, ``plan:<id>`` / ``goal:<year>:<metric>``):
@@ -26,6 +26,7 @@ from decimal import Decimal
 
 from brand_insights import detectors
 from brand_insights.detectors import Finding
+from recaps.explain_text import plural
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +46,7 @@ REBATE_WEBHOOK_THROTTLE_SECONDS = 86400
 PLAN_MIN_ELAPSED_PCT = 35.0
 PLAN_OFF_PACE_GAP_PTS = 20.0
 GOAL_PLAN_MAX_FINDINGS = 3
+SKU_MIN_DEMOS = 3
 
 
 def _slug(raw: str) -> str:
@@ -105,16 +107,19 @@ def detect_msrp_price_drift(
         drift_pct = round(float(st["drift_pct"]), 1)
         direction_word = "above" if drift_pct > 0 else "below"
         abs_drift = abs(drift_pct)
-        baseline_label = "target MSRP" if target is not None else "brand median"
+        baseline_label = (
+            "your target price" if target is not None else "the middle price across your stores"
+        )
         template = (
-            f"{store_label} was audited at ${latest_price:.2f}, {abs_drift:.1f}% "
-            f"{direction_word} {baseline_label} (${baseline:.2f})."
+            f"The shelf price at {store_label} was ${latest_price:.2f}, {abs_drift:.1f}% "
+            f"{direction_word} {baseline_label} (${baseline:.2f}). "
+            f"Ask the store to check it."
         )
         facts_text = (
             f"Store: {store_label}\n"
-            f"Audited shelf price: ${latest_price:.2f}\n"
-            f"Baseline ({baseline_label}): ${baseline:.2f}\n"
-            f"Drift: {abs_drift:.1f}% {direction_word}"
+            f"Shelf price seen: ${latest_price:.2f}\n"
+            f"Compared with {baseline_label}: ${baseline:.2f}\n"
+            f"Difference: {abs_drift:.1f}% {direction_word}"
         )
         finding = Finding(
             kind=detectors.KIND_ALERT,
@@ -171,20 +176,22 @@ def detect_market_stock_runway(
         wks_r = round(wks, 1)
         runout = rw.get("projected_runout_date") or ""
         subject = f"{item.market} — {item.sku_label}"
-        runout_clause = f" (est. runout {runout})" if runout else ""
+        runs_out = date.fromisoformat(runout).strftime("%b %-d") if runout else ""
+        by_when = f" before {runs_out}, when it is due to run out" if runs_out else ""
         template = (
             f"{item.market} has {item.quantity_on_hand} {item.unit_type} of "
-            f"{item.sku_label} left (~{wks_r:.1f} weeks of supply) for "
-            f"{upcoming} upcoming demos needing ~{needed:.1f} cases{runout_clause}."
+            f"{item.sku_label} left, about {wks_r:.1f} weeks of supply. "
+            f"{plural(upcoming, 'demo')} coming up there will need about "
+            f"{needed:.1f} cases. Send more{by_when}."
         )
         facts_text = (
             f"Market: {item.market}\n"
-            f"SKU: {item.sku_label}\n"
+            f"Product: {item.sku_label}\n"
             f"On hand: {item.quantity_on_hand} {item.unit_type}\n"
             f"Upcoming demos (60d): {upcoming}\n"
             f"Estimated cases needed: {needed:.1f}\n"
             f"Estimated weeks of supply: {wks_r:.1f}\n"
-            f"Projected runout: {runout}"
+            f"Due to run out: {runs_out}"
         )
         finding = Finding(
             kind=detectors.KIND_ALERT,
@@ -207,6 +214,15 @@ def detect_market_stock_runway(
         )
         out.append((finding, week_start, week_end))
     return out
+
+
+def _store_and_town(store: dict) -> str:
+    """The store's name, with its town when the name does not say it."""
+    name = str(store.get("store_name") or "").strip()
+    city = str(store.get("city") or "").strip()
+    if not city or city.casefold() in name.casefold():
+        return name
+    return f"{name} — {', '.join(p for p in (city, store.get('state')) if p)}"
 
 
 def detect_store_fatigue_rebook(
@@ -234,37 +250,53 @@ def detect_store_fatigue_rebook(
 
     c1_f = round(float(c1), 1)
     c4_f = round(float(c4), 1)
-    v4_label = "4th+ visits" if ordinals.get("visit_4_plus") else "3rd visits"
+    later = "the fourth visit or later" if ordinals.get("visit_4_plus") else "the third visit"
     v4_count = int(v4.get("visits") or 0)
     v1_count = int(v1.get("visits") or 0)
-    rec_cadence = str(curve.get("recommended_cadence") or "").strip().rstrip(".")
-
-    def _cadence_suffix(prefix: str) -> str:
-        if not rec_cadence:
-            return ""
-        if rec_cadence.lower().startswith("best rebook cadence:"):
-            return f" {rec_cadence}."
-        return f" {prefix}: {rec_cadence}."
+    when = str(curve.get("recommended_cadence") or "").strip()
+    rates = (
+        f"First visit conversion: {c1_f:.1f}% across {v1_count} demos\n"
+        f"Conversion on {later}: {c4_f:.1f}% across {v4_count} demos\n"
+    )
 
     if c4_f <= c1_f * 0.85:
         drop_pts = round(c1_f - c4_f, 1)
-        cadence_clause = _cadence_suffix("Best repeat cadence so far")
-        template = (
-            f"Repeat-store conversion cools from {c1_f:.1f}% on Visit 1 ({v1_count} demos) "
-            f"to {c4_f:.1f}% on {v4_label} ({v4_count} demos, -{drop_pts:.1f} pts) — rotate "
-            f"fatigued doors before rebooking.{cadence_clause}"
+        store = next(
+            (
+                f
+                for f in curve.get("fatigued_stores") or []
+                if (f.get("conversion_drop_pp") or 0) > 0
+            ),
+            None,
         )
+        if store:
+            name = _store_and_town(store)
+            early = f"{float(store['early_conversion_pct']):.1f}%"
+            recent = f"{float(store['recent_conversion_pct']):.1f}%"
+            action = (
+                f"{name} fell the most, from {early} on its first two visits to "
+                f"{recent} on its last two: book other stores before it."
+            )
+            store_fact = (
+                f"Store that fell the most: {name}, from {early} on its first two "
+                f"visits to {recent} on its last two\n"
+            )
+        else:
+            action = "Book stores you have not been to before going back."
+            store_fact = ""
+        template = (
+            f"Repeat visits convert less: {c4_f:.1f}% on {later} ({v4_count} demos), "
+            f"against {c1_f:.1f}% on the first ({v1_count} demos). {action} {when}"
+        ).strip()
         facts_text = (
-            f"Visit 1 conversion: {c1_f:.1f}% across {v1_count} demos\n"
-            f"{v4_label} conversion: {c4_f:.1f}% across {v4_count} demos\n"
-            f"Drop: {drop_pts:.1f} percentage points\n"
-            f"Recommended cadence: {rec_cadence}"
+            f"{rates}Drop: {drop_pts:.1f} percentage points\n{store_fact}"
+            f"When to go back: {when}"
         )
         finding = Finding(
             kind=detectors.KIND_RECOMMENDATION,
             code=CODE_STORE_FATIGUE_REBOOK,
             scope_key="cadence:repeat_visits",
-            subject="Repeat-Visit Cadence & Fatigue",
+            subject="Repeat visits",
             rank=1,
             template=template,
             facts_text=facts_text,
@@ -272,7 +304,7 @@ def detect_store_fatigue_rebook(
                 "visit_1_conversion_pct": c1_f,
                 "later_conversion_pct": c4_f,
                 "drop_pts": drop_pts,
-                "recommended_cadence": rec_cadence,
+                "recommended_cadence": when,
             },
             directions={"conversion": "down"},
         )
@@ -280,22 +312,35 @@ def detect_store_fatigue_rebook(
 
     if c4_f >= c1_f * 1.15:
         lift_pts = round(c4_f - c1_f, 1)
-        cadence_clause = _cadence_suffix("Sweet spot cadence")
-        template = (
-            f"Repeat visits compound strongly: conversion climbs from {c1_f:.1f}% on Visit 1 "
-            f"({v1_count} demos) to {c4_f:.1f}% on {v4_label} ({v4_count} demos, +{lift_pts:.1f} pts).{cadence_clause}"
+        store = next(
+            (
+                w
+                for w in curve.get("one_visit_winners") or []
+                if w.get("conversion_pct") is not None
+            ),
+            None,
         )
+        if store:
+            name = _store_and_town(store)
+            once = f"{float(store['conversion_pct']):.1f}%"
+            action = f"{name} has had one visit, at {once} conversion: book it again."
+            store_fact = f"Best store with one visit so far: {name}, at {once} conversion\n"
+        else:
+            action = "Book another visit at the stores that sold the most."
+            store_fact = ""
+        template = (
+            f"Repeat visits convert more: {c4_f:.1f}% on {later} ({v4_count} demos), "
+            f"against {c1_f:.1f}% on the first ({v1_count} demos). {action} {when}"
+        ).strip()
         facts_text = (
-            f"Visit 1 conversion: {c1_f:.1f}% across {v1_count} demos\n"
-            f"{v4_label} conversion: {c4_f:.1f}% across {v4_count} demos\n"
-            f"Lift: {lift_pts:.1f} percentage points\n"
-            f"Recommended cadence: {rec_cadence}"
+            f"{rates}Lift: {lift_pts:.1f} percentage points\n{store_fact}"
+            f"When to go back: {when}"
         )
         finding = Finding(
             kind=detectors.KIND_RECOMMENDATION,
             code=CODE_STORE_FATIGUE_REBOOK,
             scope_key="cadence:repeat_visits",
-            subject="Optimal Repeat-Visit Window",
+            subject="Repeat visits",
             rank=1,
             template=template,
             facts_text=facts_text,
@@ -303,7 +348,7 @@ def detect_store_fatigue_rebook(
                 "visit_1_conversion_pct": c1_f,
                 "later_conversion_pct": c4_f,
                 "lift_pts": lift_pts,
-                "recommended_cadence": rec_cadence,
+                "recommended_cadence": when,
             },
             directions={"conversion": "up"},
         )
@@ -335,7 +380,7 @@ def detect_sku_retailer_mismatch(
     items = [
         it
         for it in (sc.items or [])
-        if it.demos_count >= 3 and it.conversion_pct is not None and it.top_retailers
+        if it.demos_count >= SKU_MIN_DEMOS and it.conversion_pct is not None and it.top_retailers
     ]
     if len(items) < 2:
         return []
@@ -351,37 +396,35 @@ def detect_sku_retailer_mismatch(
 
     lead_banner = best.top_retailers[0]
     if isinstance(lead_banner, str):
-        lead_name = lead_banner.strip() or "top retailer"
+        lead_name = lead_banner.strip()
     elif isinstance(lead_banner, dict):
-        lead_name = (
-            str(lead_banner.get("retailer_name") or lead_banner.get("name") or "").strip()
-            or "top retailer"
-        )
+        lead_name = str(
+            lead_banner.get("retailer_name") or lead_banner.get("name") or ""
+        ).strip()
     else:
-        lead_name = (
-            str(
-                getattr(lead_banner, "retailer_name", "")
-                or getattr(lead_banner, "name", "")
-                or ""
-            ).strip()
-            or "top retailer"
-        )
+        lead_name = str(
+            getattr(lead_banner, "retailer_name", "")
+            or getattr(lead_banner, "name", "")
+            or ""
+        ).strip()
+    sold_most = f" It sold the most at {lead_name}." if lead_name else ""
     template = (
-        f"{best.product_name} is a breakout SKU at {best_conv:.1f}% conversion across "
-        f"{best.demos_count} demos (vs. {avg_conv_r:.1f}% brand SKU avg), led by {lead_name} — "
-        f"expand it into under-indexed banners."
+        f"{best.product_name} converted {best_conv:.1f}% over {best.demos_count} demos, "
+        f"against an average of {avg_conv_r:.1f}% for your products with "
+        f"{SKU_MIN_DEMOS} or more demos.{sold_most} Demo it at more of your retailers."
     )
     facts_text = (
-        f"SKU: {best.product_name}\n"
-        f"SKU conversion: {best_conv:.1f}% across {best.demos_count} demos\n"
-        f"Brand SKU average conversion: {avg_conv_r:.1f}%\n"
-        f"Lead banner: {lead_name}"
+        f"Product: {best.product_name}\n"
+        f"Its conversion: {best_conv:.1f}% across {best.demos_count} demos\n"
+        f"Average conversion of the products with {SKU_MIN_DEMOS} or more demos: "
+        f"{avg_conv_r:.1f}%\n"
+        f"Retailer where it sold the most: {lead_name or 'not known'}"
     )
     finding = Finding(
         kind=detectors.KIND_RECOMMENDATION,
         code=CODE_SKU_RETAILER_MISMATCH,
         scope_key=f"sku:{best.product_id}",
-        subject=f"{best.product_name} @ {lead_name}"[:200],
+        subject=" at ".join(filter(None, (best.product_name, lead_name)))[:200],
         rank=1,
         template=template,
         facts_text=facts_text,

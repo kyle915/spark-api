@@ -243,7 +243,7 @@ class TestEventDashboardQueries(DashboardGraphQLTestCase):
         assert kpis["multiPacksSold"] == 27
 
     @pytest.mark.asyncio
-    async def test_purchase_intent_is_out_of_the_consumers_who_were_asked(self):
+    async def test_purchase_intent_is_out_of_the_consumers_on_recaps_that_answered(self):
         """Different event types use different recap forms. A form that never
         asks about purchase intent adds to consumers sampled, but must not
         dilute the intent percentage (Liquid Death read 11% after a month of
@@ -272,7 +272,7 @@ class TestEventDashboardQueries(DashboardGraphQLTestCase):
             return result.data["eventDashboard"]["metrics"]
 
         before = await metrics()
-        # Legacy recaps always carry the question: everyone sampled is the base.
+        # Every legacy recap here recorded both: everyone sampled is the base.
         assert before["purchaseIntentBase"] == before["consumersSampled"]
         assert before["brandAwarenessBase"] == before["consumersSampled"]
 
@@ -320,7 +320,8 @@ class TestEventDashboardQueries(DashboardGraphQLTestCase):
         after = await metrics()
 
         assert after["consumersSampled"] == before["consumersSampled"] + 1040
-        # Only the 40 who were asked join the base, not the festival's 1,000.
+        # Only the 40 on the recap with an answer join the base, not the
+        # festival's 1,000.
         assert after["purchaseIntentBase"] == before["purchaseIntentBase"] + 40
         # Neither form asked about awareness, so its base is unchanged.
         assert after["brandAwarenessBase"] == before["brandAwarenessBase"]
@@ -649,6 +650,53 @@ class TestEventDashboardQueries(DashboardGraphQLTestCase):
         metrics = result.data["eventDashboard"]["metrics"]
         assert metrics["brandAwareness"] == pytest.approx(100.0)
         assert 0.0 <= metrics["purchaseIntent"] <= 100.0
+
+    @pytest.mark.asyncio
+    async def test_a_percent_is_rounded_once_where_it_is_printed(self):
+        """1,262 of 2,406 is 52.45%: 52%. Sent as 52.5 it was printed as 53%."""
+        from recaps import models as recap_models
+
+        await sync_to_async(
+            lambda: (
+                recap_models.ConsumerEngagements.objects.all().delete(),
+                recap_models.ConsumerEngagements.objects.create(
+                    recap=self.recap1,
+                    total_consumer=2406,
+                    brand_aware_consumers=1262,
+                    willing_to_purchase_consumers=1262,
+                    created_by=self.get_system_user(),
+                ),
+            )
+        )()
+        result = await self._execute_query_authenticated(
+            """
+            query {
+                eventDashboard {
+                    metrics {
+                        brandAwareness brandAwarenessBase
+                        purchaseIntent purchaseIntentBase
+                    }
+                    performanceInsights {
+                        willingToPurchase willingToPurchasePercentage
+                        knewAboutBrandPercentage
+                    }
+                }
+            }
+            """,
+            {},
+            self.client_user,
+        )
+        assert result.errors is None, result.errors
+        board = result.data["eventDashboard"]
+        metrics, said = board["metrics"], board["performanceInsights"]
+        assert metrics["purchaseIntentBase"] == metrics["brandAwarenessBase"] == 2406
+        assert said["willingToPurchase"] == 1262
+        for rate in (
+            metrics["purchaseIntent"], metrics["brandAwareness"],
+            said["willingToPurchasePercentage"], said["knewAboutBrandPercentage"],
+        ):
+            assert rate == pytest.approx(1262 / 2406 * 100)
+            assert f"{rate:.0f}%" == "52%"
 
     @pytest.mark.asyncio
     async def test_event_dashboard_monthly_trends(self):

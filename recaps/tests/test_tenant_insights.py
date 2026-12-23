@@ -22,7 +22,7 @@ from django.utils import timezone
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
 from events import models as event_models
 from recaps import models as recap_models
-from recaps.tenant_insights import _format_delta, _momentum_bucket, build_insight_buckets
+from recaps.tenant_insights import _momentum_bucket, build_insight_buckets
 from recaps.tenant_overview import tenant_kpi_totals, tenant_monthly_trend
 
 
@@ -330,65 +330,59 @@ class TestTenantInsightBuckets(AmbassadorsGraphQLTestCase):
         # Still sourced from a REAL prior month, not the empty tail.
         assert "halted" not in momentum["detail"].lower()
 
-    def test_momentum_suppresses_sparse_base_absurd_pct(self):
-        """5 → 150 engagements is ~2900% — show n/a, not fake precision."""
+    def test_momentum_names_the_earlier_number_instead_of_an_absurd_pct(self):
+        """5 → 150 engagements is ~2900% — name the 5, not fake precision."""
         self._recap_in_month(self.older_month, engagements=5, consumers=5)
         self._recap_in_month(
             self.newer_active_month, engagements=150, consumers=150
         )
         by = {b["key"]: b for b in build_insight_buckets(self.tenant.id)}
         momentum = by["momentum"]
-        assert momentum["metric"].startswith("n/a vs ")
-        assert "2886%" not in momentum["metric"]
-        assert "2900%" not in momentum["metric"]
-        assert "sparse" in momentum["detail"].lower() or "collection" in momentum[
-            "detail"
-        ].lower()
+        assert momentum["metric"] == "Up from 5"
+        assert "%" not in momentum["detail"]
 
-    def test_momentum_caps_large_swing_off_solid_prior(self):
-        """100 → 3600 is +3500% — cap chip at >500% and annotate."""
+    def test_momentum_large_swing_off_solid_prior(self):
+        """100 → 3600 is +3500% — the raw numbers say it, no percent does."""
         self._recap_in_month(self.older_month, engagements=100, consumers=50)
         self._recap_in_month(
             self.newer_active_month, engagements=3600, consumers=1800
         )
         by = {b["key"]: b for b in build_insight_buckets(self.tenant.id)}
         momentum = by["momentum"]
-        assert momentum["metric"].startswith("▲ >500% vs ")
-        assert "3500%" not in momentum["metric"]
-        assert "organic growth" in momentum["detail"].lower()
+        assert momentum["metric"] == "Up from 100"
+        assert momentum["sentiment"] == "positive"
+        assert "3,600 engagements" in momentum["detail"]
+        assert "%" not in momentum["detail"]
 
-    def test_format_delta_honesty_gates(self):
-        assert _format_delta(0, 0) is None
-        assert _format_delta(50, 0) == "+50 (0 -> 50)"
-        sparse = _format_delta(149, 5)
-        assert sparse is not None and "n/a" in sparse and "sparse" in sparse
-        large = _format_delta(3581, 100)
-        assert large is not None and ">500%" in large and "organic growth" in large
-        normal = _format_delta(112, 100)
-        assert normal == "+12% (100 -> 112)"
-
-    def test_momentum_bucket_unit_sparse_and_cap(self):
+    def test_momentum_follows_the_shared_change_rule(self, monkeypatch):
         from types import SimpleNamespace
 
-        sparse = _momentum_bucket(
-            [
-                SimpleNamespace(month="2026-01", recaps=1, engagements=5, samples=5),
-                SimpleNamespace(month="2026-02", recaps=1, engagements=150, samples=150),
-            ]
-        )
-        assert sparse is not None
-        assert sparse["metric"].startswith("n/a vs ")
+        monkeypatch.setattr("recaps.tenant_overview.SPARSE_BASE_MIN_RECAPS", 10)
 
-        large = _momentum_bucket(
-            [
-                SimpleNamespace(month="2026-01", recaps=1, engagements=100, samples=50),
-                SimpleNamespace(
-                    month="2026-02", recaps=1, engagements=3600, samples=1800
-                ),
-            ]
+        def card(prior, latest):
+            bucket = _momentum_bucket(
+                [
+                    SimpleNamespace(month=month, recaps=recaps, engagements=eng, samples=eng)
+                    for month, (recaps, eng) in (("2026-01", prior), ("2026-02", latest))
+                ]
+            )
+            assert bucket is not None
+            return bucket
+
+        assert card((10, 100), (10, 112))["metric"] == "▲ 12% vs Jan"
+        down = card((10, 100), (10, 80))
+        assert (down["metric"], down["sentiment"]) == ("▼ 20% vs Jan", "neutral")
+        assert card((10, 1000), (10, 1003))["metric"] == "No change vs Jan"
+        assert card((10, 100), (10, 3600))["metric"] == "Up from 100"
+        thin = card((3, 100), (40, 900))
+        assert (thin["metric"], thin["sentiment"]) == ("n/a vs Jan", "neutral")
+        assert thin["detail"] == (
+            "900 engagements in 2026-02 vs 100 in 2026-01. No change shown: Jan had "
+            "3 approved recaps. A comparison needs at least 10."
         )
-        assert large is not None
-        assert large["metric"].startswith("▲ >500% vs ")
+        none_logged = card((12, 0), (12, 50))
+        assert none_logged["metric"] == "n/a vs Jan"
+        assert none_logged["detail"].endswith("No change shown: 0 in Jan.")
 
     def test_momentum_hides_pct_when_prior_month_has_few_recaps(self, monkeypatch):
         monkeypatch.setattr("recaps.tenant_overview.SPARSE_BASE_MIN_RECAPS", 10)
@@ -397,7 +391,7 @@ class TestTenantInsightBuckets(AmbassadorsGraphQLTestCase):
             "momentum"
         ]
         assert momentum["metric"] == "n/a vs " + self._short(self.older_month)
-        assert "had only 1 recap; % hidden" in momentum["detail"]
+        assert "had 1 approved recap. A comparison needs at least 10." in momentum["detail"]
 
     def test_single_active_month_reports_peak_not_delta(self):
         # Exactly one active month -> no comparison; a neutral "Peak" card.

@@ -23,6 +23,8 @@ class BrandChatTurn(models.Model):
     STATUS_FAILED = "failed"
     # Refused before any model call: rate limit or daily spend cap.
     STATUS_LIMITED = "limited"
+    # The person stopped it or left. Saved as cleared: it only counts.
+    STATUS_STOPPED = "stopped"
 
     id = models.BigAutoField(primary_key=True)
     uuid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)

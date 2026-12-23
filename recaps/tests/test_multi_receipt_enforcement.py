@@ -135,7 +135,7 @@ def test_estimate_ocr_receipt_count_detects_dual_sunoco_and_avoids_false_positiv
 def test_verdict_cache_and_find_multiple_receipt_blobs(monkeypatch, settings):
     cache.clear()
     settings.OPENAI_API_KEY = "test-key"
-    settings.OPENAI_MODEL = "gpt-4o-mini"
+    settings.OPENAI_MODEL = "gpt-6-luna"
     event = SimpleNamespace(id=9901, uuid="evt-9901")
     blob_cached = "recap_files/checkin/evt-9901/cached-dual.jpg"
     sha_cached = "b" * 64

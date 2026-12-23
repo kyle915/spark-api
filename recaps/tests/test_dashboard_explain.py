@@ -120,6 +120,24 @@ query W($tenantId: ID!, $startDate: String, $endDate: String) {
   }
 }
 """
+# What the dashboard's driver chips read, and the retailer list beside them.
+DRIVERS_Q = """
+query D($tenantId: ID!, $startDate: String, $endDate: String) {
+  tenantWhatChanged(tenantId: $tenantId, startDate: $startDate, endDate: $endDate) {
+    drivers { dimension key label metric priorValue currentValue }
+  }
+  tenantConsumerBreakdown(tenantId: $tenantId, startDate: $startDate, endDate: $endDate) {
+    byRetailer { label consumers }
+  }
+}
+"""
+CHAIN_TOTAL_Q = """
+query T($tenantId: ID!, $startDate: String, $endDate: String, $chains: [String!]) {
+  tenantConsumerBreakdown(
+    tenantId: $tenantId, startDate: $startDate, endDate: $endDate, chains: $chains
+  ) { total }
+}
+"""
 CALLOUTS_Q = """
 query C($tenantId: ID!, $startDate: String, $endDate: String) {
   tenantCallouts(tenantId: $tenantId, startDate: $startDate, endDate: $endDate) {
@@ -338,6 +356,42 @@ class TestDashboardExplain(AmbassadorsGraphQLTestCase):
         )
         assert out["previousEndDate"] == (self.start - timedelta(days=1)).isoformat()
         assert out["previousStartDate"] == (self.start - timedelta(days=30)).isoformat()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("who", ["client_user", "admin"])
+    async def test_a_chain_is_one_driver_that_filters_to_what_it_says(self, who):
+        """Numbered stores of one chain are one "retailer" driver, named as the
+        retailer list names it, and filtering by it gives the same figure."""
+
+        def _seed():
+            stores = [self._retailer(n) for n in ("H-E-B #104", "HEB 935", "H-E-B")]
+            for i in range(12):
+                self._recap(31 + i, 40, 4, retailer=stores[i % 3], state=self.tx)
+                self._recap(1 + i, 100, 30, retailer=stores[i % 3], state=self.tx)
+            # The recap's own retailer wins over the event's, as in the lists.
+            own = self._recap(2, 50, 15, retailer=self.costco, state=self.tx)
+            recap_models.CustomRecap.objects.filter(pk=own.pk).update(retailer=stores[0])
+
+        await sync_to_async(_seed)()
+        with patch(GENERATE, side_effect=AiUnavailable("off")):
+            data = await self._run(DRIVERS_Q, self._window(), getattr(self, who))
+        retailers = data["tenantConsumerBreakdown"]["byRetailer"]
+        assert retailers == [{"label": "H-E-B", "consumers": 1250}]
+        chains = [
+            d for d in data["tenantWhatChanged"]["drivers"] if d["dimension"] == "chain"
+        ]
+        assert [(d["key"], d["label"], d["metric"]) for d in chains] == [
+            ("H-E-B", "H-E-B", "sampled"),
+            ("H-E-B", "H-E-B", "conversion"),
+        ]
+        assert (chains[0]["priorValue"], chains[0]["currentValue"]) == (480, 1250)
+        assert (chains[1]["priorValue"], chains[1]["currentValue"]) == (10, 30)
+        filtered = await self._run(
+            CHAIN_TOTAL_Q,
+            {**self._window(), "chains": [chains[0]["key"]]},
+            getattr(self, who),
+        )
+        assert filtered["tenantConsumerBreakdown"]["total"] == chains[0]["currentValue"]
 
     @pytest.mark.asyncio
     async def test_the_prompt_holds_approved_recaps_only_and_no_ambassador(self):
@@ -700,9 +754,9 @@ class TestDashboardExplain(AmbassadorsGraphQLTestCase):
         assert generate.call_count == 1, "the same question is read from the cache"
         prompt = generate.call_args[0][1]
         assert "- Costco: rank 1, 1,000" in prompt
-        # Four Krogers in four cities are four stores, 100 each.
-        assert prompt.count("- Kroger — ") == 4
-        assert "- Kroger — Houston, TX: rank 5, 100" in prompt
+        # Four Krogers in one city are four stores, 100 each, told apart by street.
+        for number in range(100, 104):
+            assert prompt.count(f"- Kroger — {number} Texas Ave, Houston, TX: rank ") == 1
         assert "QUESTION: Which store is biggest?" in prompt
         for hidden in ("7,777", "9,999", "6,666", "Rivera"):
             assert hidden not in prompt, hidden
@@ -719,7 +773,8 @@ class TestDashboardExplain(AmbassadorsGraphQLTestCase):
         assert out["ok"] is True and out["answered"] is False
         assert out["answer"] == (
             "This chart shows 1,400 consumers sampled across 5 stores. "
-            "The highest is Costco with 1,000; the lowest is Kroger — Houston, TX with 100."
+            "The highest is Costco with 1,000; the lowest is "
+            "Kroger — 100 Texas Ave, Houston, TX with 100."
         )
 
     @pytest.mark.asyncio

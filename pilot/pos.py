@@ -17,7 +17,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from brand_insights.facts import store_identity
+from brand_insights.facts import SavedKeys, store_identity
 from events.models import Product, Retailer
 from events.retailer_aliases import (
     accepted_alias_map,
@@ -48,6 +48,7 @@ from pilot.pos_presets import (
 )
 from pilot.recap_outcomes import count_open_recaps
 from pilot.visible_rows import cost_lines_prefetch, crew_purchases_counted
+from recaps.chain_names import in_chains
 
 RETAILER_UNAVAILABLE_MESSAGE = "Retailer sales unavailable"
 
@@ -356,7 +357,7 @@ def import_retailer_pos_csv(
     if not raw_rows:
         raise ValueError("POS CSV contains no data rows.")
 
-    aliases = accepted_alias_map(access.tenant.id)
+    aliases = accepted_alias_map(access.tenant.id, spellings=False)
     product_lookup = build_product_lookup(access.tenant)
     store_lookup = _build_pos_store_lookup(access.tenant)
     parsed_rows: list[dict[str, Any]] = []
@@ -789,6 +790,7 @@ def pos_row_matches_territory(
     store_meta: dict[str, tuple[str, str]],
     state_set: set[str],
     chain_needles: list[str],
+    aliases: dict[str, str] | None = None,
 ) -> bool:
     if state_set:
         st_code = _extract_pos_row_state(row, store_meta)
@@ -800,17 +802,15 @@ def pos_row_matches_territory(
         imp_banner = (
             getattr(getattr(row, "sales_import", None), "retailer_banner", "") or ""
         )
-        hay = " ".join(
-            [
-                meta_chain,
-                row.chain_key or "",
-                row.raw_retailer or "",
-                imp_banner,
-                row.store_label or "",
-                row.raw_store_name or "",
-            ]
-        ).casefold()
-        if not any(ch in hay for ch in chain_needles):
+        written = (
+            meta_chain,
+            row.chain_key,
+            row.raw_retailer,
+            imp_banner,
+            row.store_label,
+            row.raw_store_name,
+        )
+        if not any(in_chains(name, chain_needles, aliases) for name in written if name):
             return False
     return True
 
@@ -825,7 +825,7 @@ def build_pos_store_territory_meta(tenant) -> dict[str, tuple[str, str]]:
         if not skey:
             continue
         code = (st_code or "").strip().upper() or (extract_state_code(addr) or "").upper()
-        chain_txt = f"{chain_lbl or ''} {store_lbl or ''}".strip()
+        chain_txt = (chain_lbl or store_lbl or "").strip()
         prev = meta.get(skey)
         if prev is None:
             meta[skey] = (code, chain_txt)
@@ -906,6 +906,7 @@ def build_retailer_pos_measurement(
     chain_needles = [c.casefold() for c in norm_chains]
     has_territory = bool(state_set or chain_needles)
     store_meta = build_pos_store_territory_meta(access.tenant) if has_territory else {}
+    names = accepted_alias_map(access.tenant.id) if chain_needles else {}
 
     pos_rows_qs = RetailerSalesRow.objects.select_related(
         "sales_import", "product", "retailer_store__location__state"
@@ -921,8 +922,24 @@ def build_retailer_pos_measurement(
         pos_rows_qs = pos_rows_qs.filter(
             Q(week_start__lte=period_end) | Q(week_start__isnull=True)
         )
+    # One store's visits, sales and crew purchases may be saved under different
+    # spellings of its name. They meet under today's key; nothing is rewritten.
+    keys = SavedKeys(accepted_alias_map(access.tenant.id, spellings=False))
+    saved_keys: set[str] = set()
     if store_key:
-        pos_rows_qs = pos_rows_qs.filter(store_key=store_key)
+        saved_keys = {store_key} | {
+            saved
+            for model, label in (
+                (RetailerSalesRow, "store_label"),
+                (CanonicalVisit, "chain_label"),
+                (CrewPurchaseAdjustment, "retailer_banner"),
+            )
+            for saved, name in model.objects.filter(tenant=access.tenant)
+            .values_list("store_key", label)
+            .distinct()
+            if keys.store(saved, name) == keys.store(store_key)
+        }
+        pos_rows_qs = pos_rows_qs.filter(store_key__in=saved_keys)
 
     all_pos_rows = list(pos_rows_qs)
     if has_territory:
@@ -934,8 +951,11 @@ def build_retailer_pos_measurement(
                 store_meta=store_meta,
                 state_set=state_set,
                 chain_needles=chain_needles,
+                aliases=names,
             )
         ]
+    for r in all_pos_rows:
+        r.store_key = keys.store(r.store_key, r.store_label)
     matched_rows = [
         r
         for r in all_pos_rows
@@ -962,6 +982,7 @@ def build_retailer_pos_measurement(
         .only(
             "id",
             "store_key",
+            "store_label",
             "product_id",
             "week_start",
             "register_units",
@@ -970,10 +991,11 @@ def build_retailer_pos_measurement(
         )
     )
     if store_key:
-        all_hist_qs = all_hist_qs.filter(store_key=store_key)
+        all_hist_qs = all_hist_qs.filter(store_key__in=saved_keys)
     all_hist_matched = list(all_hist_qs.order_by("week_start"))
     hist_by_store_sku: dict[tuple[str, int], list[RetailerSalesRow]] = {}
     for hr in all_hist_matched:
+        hr.store_key = keys.store(hr.store_key, hr.store_label)
         if hr.product_id is not None and hr.store_key:
             hist_by_store_sku.setdefault((hr.store_key, hr.product_id), []).append(
                 hr
@@ -989,9 +1011,10 @@ def build_retailer_pos_measurement(
     if period_end:
         visits_qs = visits_qs.filter(visit_date__lte=period_end)
     if store_key:
-        visits_qs = visits_qs.filter(store_key=store_key)
+        visits_qs = visits_qs.filter(store_key__in=saved_keys)
     visits = list(visits_qs)
     count_open_recaps(visits, access.tenant.id)
+    keys.restate(visits)
     if has_territory:
         scoped_v: list[CanonicalVisit] = []
         for v in visits:
@@ -1001,10 +1024,8 @@ def build_retailer_pos_measurement(
                 ).upper()
                 if v_st not in state_set:
                     continue
-            if chain_needles:
-                v_hay = f"{v.chain_label or ''} {v.store_label or ''} {v.chain_key or ''}".casefold()
-                if not any(ch in v_hay for ch in chain_needles):
-                    continue
+            if not in_chains(v.chain_label or v.store_label, chain_needles, names, v.address):
+                continue
             scoped_v.append(v)
         visits = scoped_v
 
@@ -1012,15 +1033,17 @@ def build_retailer_pos_measurement(
     visits_by_store_week: dict[tuple[str, date], list[CanonicalVisit]] = {}
     demo_weeks_qs = brand_included_visits_queryset(
         access.tenant, every_recap=every_recap
-    ).only("store_key", "visit_date")
+    ).only("store_key", "store_label", "chain_key", "chain_label", "visit_date")
     if store_key:
-        demo_weeks_qs = demo_weeks_qs.filter(store_key=store_key)
+        demo_weeks_qs = demo_weeks_qs.filter(store_key__in=saved_keys)
+    demo_weeks = list(demo_weeks_qs)
+    keys.restate(demo_weeks)
     demo_store_weeks_all: set[tuple[str, date]] = set(
         (
             v.store_key,
             monday_of_week(v.visit_date),
         )
-        for v in demo_weeks_qs
+        for v in demo_weeks
         if v.store_key
     )
     for v in visits:
@@ -1082,10 +1105,11 @@ def build_retailer_pos_measurement(
         every_recap=every_recap,
     )
     if store_key:
-        crew_qs = crew_qs.filter(store_key=store_key)
+        crew_qs = crew_qs.filter(store_key__in=saved_keys)
     for adj in crew_qs:
         w_end_bound = adj.week_start + timedelta(days=6)
         if adj.week_start <= adj.purchase_date <= w_end_bound:
+            adj.store_key = keys.store(adj.store_key, adj.retailer_banner)
             ckey = (adj.store_key, adj.product_id, adj.week_start)
             crew_map[ckey] = crew_map.get(ckey, 0) + adj.units_purchased
 

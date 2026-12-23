@@ -14,6 +14,7 @@ from django.test import Client as HttpClient, TransactionTestCase, override_sett
 from django.utils import timezone
 from gqlauth.models import UserStatus
 
+from brand_insights.deck_captions import _photo_facts_for_ids
 from brand_insights.models import BuyerPitchDeck, PhotoWallPin
 from brand_insights.photo_wall import toggle_photo_wall_pin
 from brand_insights.pitch_decks import (
@@ -26,6 +27,8 @@ from brand_insights.pitch_decks import (
     unlocked_pitch_deck_payload,
     verify_passcode,
 )
+from consumer_mentions.models import RecapMentionTag
+from consumer_mentions.tagging import recap_comments, source_hash
 from events import models as event_models
 from pilot.models import WorkspaceMembership
 from pilot.permissions import resolve_workspace_access
@@ -760,6 +763,8 @@ class PitchDeckPhotoWallTests(TransactionTestCase):
         self.assertEqual(payload["winningSkus"][0]["unitsSold"], 28)
         self.assertEqual(payload["winningSkus"][0]["unitsPerDemo"], 28.0)
         self.assertEqual(payload["winningSkus"][0]["sharePct"], 100.0)
+        self.assertEqual(payload["winningSkus"][0]["conversionPct"], 35.0)
+        self.assertEqual(payload["winningSkus"][0]["conversionBase"], 80)
 
         quotes_joined = " ".join(q["quote"] for q in payload["shopperVoice"]["quotes"])
         self.assertIn("crisp lime bite", quotes_joined)
@@ -768,6 +773,45 @@ class PitchDeckPhotoWallTests(TransactionTestCase):
         self.assertEqual(len(payload["photos"]), 1)
         self.assertEqual(payload["photos"][0]["id"], str(tw_photo.id))
         self.assertIn("tw_shelf.jpg", payload["photos"][0]["url"])
+
+        # A comment staff correct after the deck was made leaves the deck.
+        comment = recap_models.CustomFieldValue.objects.get(
+            custom_recap=cr_tw, custom_field=f_feedback
+        )
+        RecapMentionTag.objects.create(
+            tenant=self.brand_a,
+            recap_key=f"C{cr_tw.id}",
+            source_hash=source_hash(recap_comments(self.brand_a.id)[f"C{cr_tw.id}"]),
+            themes=[{"theme": "lime", "label": "Loves the lime", "polarity": "praise"}],
+        )
+        facts = _photo_facts_for_ids(self.brand_a.id, [tw_photo.id])
+        self.assertEqual(facts[tw_photo.id]["mention_themes"], ["Loves the lime"])
+        before = payload["shopperVoice"]
+        said = "Total Wine shoppers loved the crisp lime bite"
+        deck.snapshot_payload["winningSkus"][0]["topQuote"] = said
+        sku = unlocked_pitch_deck_payload(deck)["winningSkus"][0]
+        self.assertEqual(sku["topQuote"], said)
+        deck.snapshot_payload["shopperVoice"]["highlights"] = [
+            {"section": "liked", "text": "Shoppers loved the lime."}
+        ]
+        deck.snapshot_payload["shopperVoice"]["themes"] = [
+            {"section": "liked", "label": "Loves the lime", "recapCount": 1,
+             "quote": before["quotes"][0]["quote"]}
+        ]
+        comment.value = "Total Wine shoppers were in a hurry today."
+        comment.save()
+        after = unlocked_pitch_deck_payload(deck)
+        voice = after["shopperVoice"]
+        self.assertIsNone(after["winningSkus"][0]["topQuote"])
+        self.assertEqual(after["winningSkus"][0]["unitsSold"], 28)
+        self.assertEqual(voice["highlights"], [])
+        self.assertEqual(len(before["quotes"]), 1)
+        self.assertEqual(voice["quotes"], [])
+        self.assertEqual(
+            [(t["label"], t["quote"]) for t in voice["themes"]], [("Loves the lime", "")]
+        )
+        facts = _photo_facts_for_ids(self.brand_a.id, [tw_photo.id])
+        self.assertEqual(facts[tw_photo.id]["mention_themes"], [])
 
     def test_unlocked_pitch_deck_view_emits_throttled_brand_only_open_notifications(self):
         from django.core.cache import cache

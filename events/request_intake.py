@@ -545,7 +545,7 @@ def parse_details(tenant_id: int, text: str | None, *, today: date | None = None
         .order_by("id")
         .values_list("name", flat=True)
     )
-    aliases = accepted_alias_map(tenant_id)
+    aliases = accepted_alias_map(tenant_id, spellings=False)
     text_words = _words(cleaned)
     today = today or _ops_today()
 

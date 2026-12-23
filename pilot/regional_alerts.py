@@ -1,16 +1,17 @@
 """Territory-scoped Regional Manager Alert Subscriptions.
 
-Allows brand regional managers to subscribe to instant email and/or HMAC-signed
-HTTPS webhook alerts filtered to their own US/CA states and/or retail chains
-(e.g. "Texas H-E-B: alert immediately on out-of-stock, >5% MSRP drift, or
-missing price tag").
+Allows brand regional managers to subscribe to email and/or HMAC-signed HTTPS
+webhook alerts, sent once the recap is approved, filtered to their own US/CA
+states and/or retail chains (e.g. "Texas H-E-B: alert on out-of-stock, >5% MSRP
+drift, or missing price tag").
 
 Security & reliability invariants:
 - Strictly tenant-scoped: subscriptions only evaluate shelf audits for their own brand.
 - Reuses ``pilot.webhooks.validate_webhook_url`` (HTTPS + SSRF protection) and
   ``sign_webhook_payload`` (HMAC-SHA256) for outbound webhook deliveries.
 - Production shelf-audit dispatch runs in a daemon thread so a slow endpoint
-  never delays or breaks shelf reading or staff corrections.
+  never delays or breaks shelf reading, staff corrections or recap approval.
+- ``recaps.shelf_check`` holds each alert and calls in here on approval.
 """
 
 from __future__ import annotations
@@ -165,7 +166,8 @@ def evaluate_regional_alert_match(
                     drift_pct = pct_r
                     sign = "+" if pct_r > 0 else ""
                     reasons.append(
-                        f"Price drift {sign}{pct_r:.1f}% (${observed_str} vs. ${target_str} MSRP)"
+                        f"Price drift {sign}{pct_r:.1f}% (${observed_str} vs. ${target_str} MSRP), "
+                        "from 1 shelf photo"
                     )
                     trigger_kinds.append(RegionalAlertDelivery.TRIGGER_PRICE_DRIFT)
         except (InvalidOperation, ValueError, ZeroDivisionError):
@@ -551,6 +553,34 @@ def send_test_regional_alert(
     return deliveries
 
 
+def _matching_subscriptions(
+    tenant_id: int | None, **audit: Any
+) -> list[tuple[RegionalAlertSubscription, dict[str, Any]]]:
+    """Active subscriptions of one brand that this shelf audit triggers."""
+    if not tenant_id:
+        return []
+    try:
+        subs = list(
+            RegionalAlertSubscription.objects.select_related("tenant").filter(
+                tenant_id=tenant_id, is_active=True
+            )
+        )
+    except Exception:  # noqa: BLE001
+        logger.debug("regional alert lookup skipped tenant=%s", tenant_id)
+        return []
+    matches = ((sub, evaluate_regional_alert_match(sub, **audit)) for sub in subs)
+    return [(sub, match) for sub, match in matches if match is not None]
+
+
+def matching_alert_kinds(tenant_id: int | None, **audit: Any) -> set[str]:
+    """The kinds of alert this shelf audit would send. Sends nothing."""
+    return {
+        kind
+        for _sub, match in _matching_subscriptions(tenant_id, **audit)
+        for kind in match["trigger_kinds"]
+    }
+
+
 def dispatch_regional_shelf_alerts(
     *,
     tenant_id: int | None,
@@ -571,30 +601,15 @@ def dispatch_regional_shelf_alerts(
     """
     if not tenant_id:
         return 0
-    try:
-        subs = list(
-            RegionalAlertSubscription.objects.select_related("tenant").filter(
-                tenant_id=tenant_id, is_active=True
-            )
-        )
-    except Exception:  # noqa: BLE001
-        logger.debug("regional alert lookup skipped tenant=%s", tenant_id)
-        return 0
-
-    matches: list[tuple[RegionalAlertSubscription, dict[str, Any]]] = []
-    for sub in subs:
-        match = evaluate_regional_alert_match(
-            sub,
-            store_name=store_name,
-            state_code=state_code,
-            product_on_shelf=product_on_shelf,
-            out_of_stock_gap=out_of_stock_gap,
-            price_tag_visible=price_tag_visible,
-            observed_price=observed_price,
-        )
-        if match is not None:
-            matches.append((sub, match))
-
+    matches = _matching_subscriptions(
+        tenant_id,
+        store_name=store_name,
+        state_code=state_code,
+        product_on_shelf=product_on_shelf,
+        out_of_stock_gap=out_of_stock_gap,
+        price_tag_visible=price_tag_visible,
+        observed_price=observed_price,
+    )
     if not matches:
         return 0
 

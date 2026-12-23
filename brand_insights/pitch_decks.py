@@ -15,6 +15,8 @@ Security invariants:
   whenever `deck.include_costs` is False.
 - Private internal notes, owner emails, agency/provider names, ambassador
   identities, and other tenants' data never enter the public payload.
+- Totals and store names count only recaps the brand itself may open, also in a
+  deck that Ignite staff make.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import secrets
+from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
@@ -43,7 +46,9 @@ from brand_insights.pitch_qbr_data import (
     build_pitch_winning_skus,
     scoped_canonical_visits,
     synthesize_fallback_footprint,
+    without_outdated_quotes,
 )
+from events.retailer_aliases import chain_key
 from pilot.actions import build_weekly_buyer_store_report
 from pilot.costs import quantize_money
 from pilot.permissions import ResolvedWorkspaceAccess, log_workspace_audit
@@ -340,7 +345,7 @@ def _build_deck_snapshot(
     for r in rows:
         banner = (r.get("retailer_banner") or r.get("store_label") or "Retailer").strip()
         bucket = retailer_map.setdefault(
-            banner,
+            chain_key(banner) or banner.casefold(),
             {
                 "retailerBanner": banner,
                 "storesCount": 0,
@@ -676,8 +681,10 @@ def create_buyer_pitch_deck(
         validated_photo_ids = [pid for pid, _ in paired]
         photos = [p for _, p in paired]
 
+    # Whoever makes it, the deck opens on a public link: it counts and names
+    # only what the brand's own people may open.
     eff_start, eff_end, snapshot = _build_deck_snapshot(
-        access,
+        replace(access, for_brand_readers=True),
         period_start=period_start,
         period_end=period_end,
         retailer_filter=clean_retailer,
@@ -925,12 +932,13 @@ def _sanitize_public_deck_payload(deck: BuyerPitchDeck) -> dict[str, Any]:
             "themes": [],
             "quotes": [],
         }
-
-    winning_skus = [
-        dict(s)
-        for s in (snap.get("winningSkus") or [])
-        if isinstance(s, dict)
-    ]
+    shopper_voice, winning_skus = without_outdated_quotes(
+        deck.tenant_id,
+        shopper_voice,
+        [dict(s) for s in (snap.get("winningSkus") or []) if isinstance(s, dict)],
+        deck.period_start,
+        deck.period_end,
+    )
     merchandising_lift = refresh_pitch_merchandising_lift(
         deck,
         snapshot_lift=snap.get("merchandisingLift"),

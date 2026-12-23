@@ -315,7 +315,7 @@ class RoiPacingTests(TransactionTestCase):
             today=self.today,
         )
         assert len(rows) == 2
-        assert rows[0].group_key == "total-wine"
+        assert rows[0].group_key == "totalwineandmore"
         assert rows[0].units_per_dollar == Decimal("0.20")  # 40/200
         assert rows[1].group_key == "bevmo"
         assert all("999" not in (r.group_key + r.group_label) for r in rows)
@@ -352,7 +352,7 @@ class RoiPacingTests(TransactionTestCase):
             group_by="retailer",
             today=self.today,
         )
-        tw = next(r for r in rows if r.group_key == "total-wine")
+        tw = next(r for r in rows if r.group_key == "totalwineandmore")
         assert tw.units == 40  # rep-observed, not POS zero
         assert tw.sales_dollars == Decimal("500.00")
         assert tw.units_per_dollar == Decimal("0.20")

@@ -409,11 +409,14 @@ def _weekly_photo_thumbnails(
     approved_only: bool = False,
     distributor_ids: list[int] | None = None,
 ) -> list[ExecutivePhotoThumbnail]:
-    """Up to ``limit`` approved, non-paperwork field photos from the window."""
+    """Up to ``limit`` approved, non-paperwork field photos from the window,
+    the best first (``recaps/photo_rank.py``). A blurry, dark or tiny photo is
+    sent only when the window has nothing better."""
     try:
         from django.db.models import Q
         from recaps.models import CustomRecapFile
         from recaps.photo_gallery import _IMAGE_SUFFIXES
+        from recaps.photo_rank import featured, with_feature_rank
         from recaps.tenant_overview import _approved_only
         from recaps.types import _PAPERWORK_CATEGORY_RE
 
@@ -438,7 +441,7 @@ def _weekly_photo_thumbnails(
         for suffix in _IMAGE_SUFFIXES:
             img_q |= Q(url__iendswith=suffix)
         qs = (
-            qs.filter(img_q)
+            with_feature_rank(qs.filter(img_q))
             .exclude(library_tag__status="excluded")
             .exclude(file_recap_category__name__iregex=_PAPERWORK_CATEGORY_RE.pattern)
             .exclude(receipt_reading__status="read")
@@ -449,11 +452,11 @@ def _weekly_photo_thumbnails(
                 "custom_recap__event__retailer",
                 "custom_recap__retailer",
             )
-            .order_by("-custom_recap__created_at", "-id")[:24]
+            .order_by("-custom_recap__created_at", "-id")[:60]
         )
         thumbs: list[ExecutivePhotoThumbnail] = []
         seen_urls: set[str] = set()
-        for rf in qs:
+        for rf in featured(qs):
             url = _durable_email_photo_url(rf)
             if not url or url in seen_urls:
                 continue

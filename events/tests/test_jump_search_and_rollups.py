@@ -402,8 +402,9 @@ class TestJumpSearchAndRequestRollups(EventsGraphQLTestCase):
         sched_data = sched.data["tenantRequestsRollup"]
         assert sched_data["totalCount"] == 2
         assert sum(b["count"] for b in sched_data["byDay"]) == 2
+        # One row per chain: "South Lamar" is where this Sprouts is.
         assert sched_data["topRetailers"] == [
-            {"name": "Sprouts South Lamar", "count": 2}
+            {"name": "Sprouts Farmers Market", "count": 2}
         ]
 
         created = await self._execute_mutation(
@@ -421,3 +422,115 @@ class TestJumpSearchAndRequestRollups(EventsGraphQLTestCase):
         assert created_data["totalCount"] == 2
         by_type = {b["name"]: b["count"] for b in created_data["byRequestType"]}
         assert by_type == {"Retail Sampling": 1, "Event Activation": 1}
+
+    @pytest.mark.asyncio
+    async def test_coming_up_counts_the_requests_its_list_opens(self):
+        """Declined and cancelled demos are not coming up. Requests received
+        still counts them."""
+
+        @sync_to_async
+        def _seed():
+            for name in ("Pending", "Scheduled", "Declined", "Cancelled", "Done"):
+                em.Request.objects.create(
+                    name=f"{name} demo",
+                    address=self.retailer.address,
+                    request_type=self.retail_type,
+                    tenant=self.tenant,
+                    created_by=self.sys,
+                    status=em.RequestStatus.objects.create(
+                        name=name, tenant=self.tenant, created_by=self.sys
+                    ),
+                    retailer=self.retailer,
+                    location=self.location,
+                    state=self.state,
+                    date=self.tomorrow,
+                )
+
+        await _seed()
+        window = {
+            "startDate": self.now.date().isoformat(),
+            "endDate": (self.now.date() + timedelta(days=30)).isoformat(),
+        }
+
+        async def _listed(**extra):
+            res = await self._execute_mutation(
+                "query R($f: RequestFiltersInput) { requests(filters: $f) { totalCount } }",
+                {
+                    "f": {
+                        "tenantId": str(self.tenant.id),
+                        "statusSlugs": ["pending", "queue", "approved", "scheduled"],
+                        **window,
+                        **extra,
+                    }
+                },
+                user=self.client_user,
+            )
+            assert res.errors is None, res.errors
+            return res.data["requests"]["totalCount"]
+
+        async def _rollup(date_field):
+            res = await self._execute_mutation(
+                ROLLUP_Q,
+                {"tenantId": str(self.tenant.id), "dateField": date_field, **window},
+                user=self.client_user,
+            )
+            assert res.errors is None, res.errors
+            return res.data["tenantRequestsRollup"]
+
+        ahead = await _rollup("date")
+        assert ahead["totalCount"] == 4 == await _listed()
+        assert sum(b["count"] for b in ahead["byDay"]) == 4
+        assert sum(b["count"] for b in ahead["byRequestType"]) == 4
+        for row in ahead["topRetailers"]:
+            assert row["count"] == await _listed(chains=[row["name"]])
+        assert (await _rollup("created_at"))["totalCount"] == 7
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("first", ["distributor", "brand"])
+    async def test_tenant_requests_rollup_is_a_distributors_own_requests(self, first):
+        """The rollup counts what the same login's request list holds, whoever asks first."""
+
+        @sync_to_async
+        def _seed():
+            north = em.Distributor.objects.create(
+                name="North", tenant=self.tenant, created_by=self.sys
+            )
+            mine = (
+                em.Request.objects.filter(tenant=self.tenant)
+                .order_by("pk")
+                .values_list("pk", flat=True)[0]
+            )
+            em.Request.objects.filter(pk=mine).update(distributor=north)
+            users = {}
+            for who in ("brand", "distributor"):
+                users[who] = self.create_user(
+                    username=f"rollup-{who}",
+                    email=f"{who}@brand.example.com",
+                    role=self.roles["client"],
+                )
+                self.create_tenanted_user(user=users[who], tenant=self.tenant)
+            em.UserDistributor.objects.create(
+                user=users["distributor"], distributor=north, created_by=self.sys
+            )
+            return users
+
+        users = await _seed()
+        got = {}
+        for who in sorted(users, key=lambda w: w != first):
+            res = await self._execute_mutation(
+                ROLLUP_Q,
+                {"tenantId": str(self.tenant.id), "dateField": "created_at"},
+                user=users[who],
+            )
+            assert res.errors is None, res.errors
+            listed = await self._execute_mutation(
+                "query R($f: RequestFiltersInput) { requests(filters: $f) { totalCount } }",
+                {"f": {"tenantId": str(self.tenant.id)}},
+                user=users[who],
+            )
+            assert listed.errors is None, listed.errors
+            rollup = res.data["tenantRequestsRollup"]
+            assert rollup["totalCount"] == listed.data["requests"]["totalCount"]
+            assert sum(b["count"] for b in rollup["byRequestType"]) == rollup["totalCount"]
+            got[who] = rollup["totalCount"]
+        assert got == {"brand": 2, "distributor": 1}

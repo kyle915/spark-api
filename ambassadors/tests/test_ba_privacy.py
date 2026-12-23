@@ -1,16 +1,17 @@
 """What a brand, a distributor login or another ambassador can read about an
-ambassador, asked through the real GraphQL schemas with the web app's fields.
+ambassador or an Ignite staff member, asked through the real GraphQL schemas
+with the web app's fields.
 
 The rule: short name only ("Ana A."). Never a full name, email, phone, home
 address, coordinates, pay or an unapproved booking. Ignite staff and the
-ambassador themselves see what they always saw.
+person themselves see what they always saw.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-from datetime import timedelta
+from datetime import date, timedelta
 
 import pytest
 from asgiref.sync import sync_to_async
@@ -39,6 +40,9 @@ SECRETS = (
     "555-0101", "555-0202", "12 Home Street", "34 Other Street",
     "-97.743", "about ana", "bio of ana", "college of ana",
     "headshot-ana", "resume-ana", "avatar-ana", "141.75", "142.75", "143.75",
+    # The staff member who approved the recaps and is assigned to the event,
+    # and a manager known only by an address on Ignite's own domain.
+    "Stafferson", "sam.staff", "Managerson", "igniteproductions.co",
 )
 
 USER = "user { id uuid username firstName lastName email image { url name } }"
@@ -243,6 +247,48 @@ mutation OpenChat($ambassador: String, $job: String) {
 """
 
 
+PERSON = "{ firstName lastName email }"
+REQUEST_PEOPLE = f"""
+  uuid name requestorEmail clientEmail distributorEmail
+  client {{ name email }} distributor {{ name email }}
+  createdBy {PERSON} updatedBy {PERSON} approvedBy {PERSON} rmmAsigned {PERSON}
+"""
+REQUEST = f"query R($uuid: ID) {{ request(uuid: $uuid) {{ {REQUEST_PEOPLE} }} }}"
+REQUESTS = f"""
+query Rs {{ requests(first: 5) {{ edges {{ node {{ {REQUEST_PEOPLE} }} }} }} }}
+"""
+SAVE_REQUEST = """
+mutation Save($input: UpdateRequestInput!) {
+  updateRequest(input: $input) { success message }
+}
+"""
+FIND_USERS = """
+query Find($filters: UserFiltersInput) {
+  users(first: 50, filters: $filters) {
+    edges { node { uuid firstName lastName email username } }
+  }
+}
+"""
+FILTER_OPTIONS = """
+query Options {
+  eventDashboardFilterOptions { rmms { id name } }
+  recapDashboardFilterOptions { rmms { id name } }
+}
+"""
+MANAGER_TOTALS = """
+query Totals($filters: EventDashboardFiltersInput) {
+  eventDashboard(filters: $filters) { globalKpis { byRmm { rmmId rmmName } } }
+}
+"""
+STAFF_ON_REPORTS = f"""
+query Reports($tenantId: ID!, $custom: ID, $legacy: ID!) {{
+  customRecap(uuid: $custom) {{ clientSignoffResolvedBy approvedBy {PERSON} }}
+  recap(uuid: $legacy) {{ clientSignoffResolvedBy approvedBy {PERSON} }}
+  activationPlans(tenantId: $tenantId) {{ ownerName ownerEmail }}
+}}
+"""
+
+
 def nodes(connection) -> list[dict]:
     return [edge["node"] for edge in connection["edges"]]
 
@@ -304,6 +350,13 @@ class TestBaPrivacy(AmbassadorsGraphQLTestCase):
         self.in_brand = {"filters": {"tenantId": str(self.tenant.id)}}
 
     # ── fixtures ─────────────────────────────────────────────────────
+
+    def _ignite_manager(self):
+        """Staff by address alone: a client role and no staff flag."""
+        return self.create_user(
+            username="mia@igniteproductions.co", email="mia@igniteproductions.co",
+            role=self.roles["client"], first_name="Mia", last_name="Managerson",
+        )
 
     def _user(self, key, first, last, role):
         return self.create_user(
@@ -472,10 +525,12 @@ class TestBaPrivacy(AmbassadorsGraphQLTestCase):
             "BA Cell Phone": None,
             "Brand Ambassador feedback": "Store ran out of cups",
         }
-        # The person who approved it is Ignite staff, not an ambassador.
-        assert linked["approvedBy"]["lastName"] == "Stafferson"
+        # The person who approved it is Ignite staff: the same short name.
+        approver = {"firstName": "Sam", "lastName": "S.", "email": ""}
+        assert linked["approvedBy"] == approver
 
         row = nodes(legacy["recaps"])[0]
+        assert row["approvedBy"] == approver
         assert row["externalBaName"] == "Ana A."
         assert row["ambassadors"][0]["user"]["lastName"] == "A."
 
@@ -516,7 +571,11 @@ class TestBaPrivacy(AmbassadorsGraphQLTestCase):
         assert answers["BA Name"] == "Ana Alphason"
         assert answers["BA Cell Phone"] == "555-0101"
         legacy = await self._ask(LEGACY_RECAPS, self.staff, self.in_brand)
-        assert nodes(legacy["recaps"])[0]["externalBaName"] == "Ana Alphason"
+        row = nodes(legacy["recaps"])[0]
+        assert row["externalBaName"] == "Ana Alphason"
+        assert row["approvedBy"] == rows[str(self.linked.uuid)]["approvedBy"] == {
+            "firstName": "Sam", "lastName": "Stafferson", "email": "sam.staff@test.com",
+        }
 
     @pytest.mark.asyncio
     async def test_recap_job_holds_no_pay_or_applicants_for_a_brand(self):
@@ -561,13 +620,17 @@ class TestBaPrivacy(AmbassadorsGraphQLTestCase):
             assert {a["email"] for a in event["ambassadors"]} == {""}
             assert event["request"]["openShifts"][0]["releasedByName"] == "Bob B."
             assert event["request"]["openShiftsTooltip"].startswith("Bob B. dropped")
-            assert event["rmmAsigned"]["lastName"] == "Stafferson"
+            assert event["rmmAsigned"]["firstName"] == "Sam"
+            assert event["rmmAsigned"]["lastName"] == "S."
+            assert event["rmmAsigned"]["email"] == ""
 
         event = (await self._ask(EVENT, self.staff, ask))["event"]
         assert sorted(a["name"] for a in event["ambassadors"]) == [
             "Ana Alphason", "Bob Betason", "Cal Gammason",
         ]
         assert "cal.private@test.com" in {a["email"] for a in event["ambassadors"]}
+        assert event["rmmAsigned"]["lastName"] == "Stafferson"
+        assert event["rmmAsigned"]["email"] == "sam.staff@test.com"
         assert event["request"]["openShifts"][0]["releasedByName"] == "Bob Betason"
 
     @pytest.mark.asyncio
@@ -592,6 +655,213 @@ class TestBaPrivacy(AmbassadorsGraphQLTestCase):
         )
         assert staff["user"]["lastName"] == "Alphason"
         assert staff["user"]["ambassador"]["phone"] == "555-0101"
+
+    # ── Ignite staff ─────────────────────────────────────────────────
+
+    @pytest.mark.asyncio
+    async def test_request_page_people(self):
+        """Who asked for, assigned and approved a request, and the contact
+        addresses kept on it. A blank address keeps the short name, so the
+        page still says who."""
+
+        def _setup():
+            manager = self._ignite_manager()
+            event_models.Request.objects.filter(pk=self.request.pk).update(
+                requestor_email="mia@igniteproductions.co",
+                client_email="Mia@IgniteProductions.co",
+                distributor_email="mia@igniteproductions.co",
+                created_by=manager, updated_by=self.staff, approved_by=self.staff,
+                rmm_asigned=manager,
+            )
+            event_models.Client.objects.filter(requests=self.request).update(
+                email="mia@igniteproductions.co"
+            )
+
+        await sync_to_async(_setup)()
+        ask = {"uuid": str(self.request.uuid)}
+        sam = {"firstName": "Sam", "lastName": "S.", "email": ""}
+        mia = {"firstName": "Mia", "lastName": "M.", "email": ""}
+        for viewer in (self.client_user, self.dist_user, self.ana.user):
+            data = await self._ask(REQUEST, viewer, ask)
+            assert not leaked(data)
+            if data["request"] is None:
+                assert viewer is self.ana.user
+                continue
+            listed = nodes((await self._ask(REQUESTS, viewer))["requests"])
+            for row in (data["request"], listed[0]):
+                assert row["createdBy"] == row["rmmAsigned"] == mia
+                assert row["updatedBy"] == row["approvedBy"] == sam
+                assert row["requestorEmail"] is None
+                assert row["clientEmail"] is None and row["distributorEmail"] is None
+                assert row["client"] == {"name": "Client", "email": ""}
+                assert row["distributor"]["email"] == "one@dist.test"
+
+        row = (await self._ask(REQUEST, self.staff, ask))["request"]
+        assert row["createdBy"]["lastName"] == "Managerson"
+        assert row["approvedBy"]["email"] == "sam.staff@test.com"
+        assert row["requestorEmail"] == "mia@igniteproductions.co"
+        assert row["client"]["email"] == "mia@igniteproductions.co"
+
+    @pytest.mark.asyncio
+    async def test_a_brand_edit_keeps_the_address_it_is_not_shown(self):
+        """The edit form sends back what it read, which is now blank."""
+        zone = await sync_to_async(event_models.TimeZone.objects.create)(
+            name="Central", code="CST", offset=-360, created_by=self.sys
+        )
+        request = await sync_to_async(self.create_request)(
+            name="Winter push", date=self.request.date, address="1 Main St",
+            client=self.request.client, distributor=self.distributor,
+            retailer=self.retailer, request_type=self.request_type,
+            tenant=self.tenant,
+        )
+        await sync_to_async(
+            event_models.Request.objects.filter(pk=request.pk).update
+        )(requestor_email="mia@igniteproductions.co")
+        day = request.date.date().isoformat()
+        form = {
+            "id": to_base64("Request", request.pk), "name": "Winter push two",
+            "date": day, "startTime": f"{day}T17:00:00Z", "endTime": f"{day}T20:00:00Z",
+            "address": "1 Main St", "coordinates": [], "requestorEmail": None,
+            "requestTypeId": to_base64("RequestType", self.request_type.pk),
+            "timezoneId": to_base64("TimeZone", zone.pk), "details": [], "products": [],
+        }
+        saved = await self._ask(SAVE_REQUEST, self.client_user, {"input": form})
+        assert saved["updateRequest"]["success"], saved
+        await sync_to_async(request.refresh_from_db)()
+        assert request.name == "Winter push two"
+        assert request.requestor_email == "mia@igniteproductions.co"
+
+    @pytest.mark.asyncio
+    async def test_brand_people_search_finds_staff_by_short_name_only(self):
+        manager = await sync_to_async(self._ignite_manager)()
+        await sync_to_async(self.create_tenanted_user)(manager, self.tenant)
+
+        async def found(viewer, **filters):
+            data = await self._ask(FIND_USERS, viewer, {"filters": filters})
+            return data, {n["uuid"] for n in nodes(data["users"])}
+
+        mia = str(manager.uuid)
+        for typed in ("Mia", "Mia M."):
+            data, uuids = await found(self.client_user, search=typed)
+            assert mia in uuids and not leaked(data)
+        for filters in (
+            {"search": "nagerson"}, {"name": "nagerson"},
+            {"search": "mia@ignite"}, {"email": "igniteproductions"},
+        ):
+            _, uuids = await found(self.client_user, **filters)
+            assert mia not in uuids, filters
+        # A teammate is still found by either.
+        _, uuids = await found(self.client_user, email="tim.client")
+        assert uuids == {str(self.teammate.uuid)}
+        _, uuids = await found(self.staff, search="Managerson")
+        assert uuids == {mia}
+
+    @pytest.mark.asyncio
+    async def test_dashboard_manager_names(self):
+        from django.core.cache import cache
+
+        day = self.event.date.date().isoformat()
+        filters = {"tenantId": str(self.tenant.id), "startDate": day, "endDate": day}
+        for viewer, shown in (
+            (self.client_user, "Sam S."), (self.staff, "Sam Stafferson"),
+        ):
+            await sync_to_async(cache.clear)()
+            data = await self._ask(FILTER_OPTIONS, viewer)
+            assert [
+                r["name"] for r in data["eventDashboardFilterOptions"]["rmms"]
+            ] == [shown]
+            assert [
+                r["name"] for r in data["recapDashboardFilterOptions"]["rmms"]
+            ] == [shown]
+            data = await self._ask(MANAGER_TOTALS, viewer, {"filters": filters})
+            rows = data["eventDashboard"]["globalKpis"]["byRmm"]
+            assert [r["rmmName"] for r in rows] == [shown]
+
+    @pytest.mark.asyncio
+    async def test_report_names_of_staff(self):
+        """The program brief, client feedback on a recap, and a plan."""
+        from recaps import client_signoff
+        from recaps.program_brief import _brief_type
+        from recaps.recap_comments import comments_payload
+        from recaps.share_render import _signoff_payload
+        from tenants.models import TenantProgramBrief
+
+        def _setup():
+            event_models.ActivationPlan.objects.create(
+                tenant=self.tenant, name="Spring", owner=self.staff
+            )
+            for recap, kind in ((self.linked, "custom"), (self.legacy, "legacy")):
+                type(recap).objects.filter(pk=recap.pk).update(
+                    client_signoff_status="needs_changes"
+                )
+                recap.client_signoff_status = "needs_changes"
+                client_signoff.resolve_client_signoff(
+                    recap, kind=kind, note="Fixed", actor=self.staff
+                )
+                recap_models.RecapComment.objects.create(
+                    author_name="Mia Managerson",
+                    author_email="mia@igniteproductions.co",
+                    body="Thanks",
+                    **{"custom_recap" if kind == "custom" else "recap": recap},
+                )
+            brief = TenantProgramBrief.objects.create(
+                tenant=self.tenant, start_date=date(2026, 9, 1),
+                end_date=date(2026, 9, 30),
+                paragraph="A good month.", status="reviewed", reviewed_by=self.staff,
+                generated_at=timezone.now(), reviewed_at=timezone.now(),
+            )
+            return {
+                staff: _brief_type(brief, 1, staff=staff).reviewed_by_name
+                for staff in (True, False)
+            }, [
+                _signoff_payload(self.linked), _signoff_payload(self.legacy),
+            ], [
+                *comments_payload("custom", self.linked),
+                *comments_payload("legacy", self.legacy),
+            ]
+
+        briefs, signoffs, comments = await sync_to_async(_setup)()
+        assert briefs == {True: "Sam Stafferson", False: "Sam S."}
+        # The page a brand opens from a link, with no login.
+        assert not leaked([signoffs, comments])
+        assert [s and s["resolvedBy"] for s in signoffs] == ["Sam S.", "Sam S."]
+        assert [c["authorName"] for c in comments] == ["Mia M."] * 2
+
+        ask = {
+            "tenantId": str(self.tenant.id),
+            "custom": str(self.linked.uuid),
+            "legacy": str(self.legacy.uuid),
+        }
+        data = await self._ask(STAFF_ON_REPORTS, self.client_user, ask)
+        assert not leaked(data)
+        assert data["customRecap"]["clientSignoffResolvedBy"] == "Sam S."
+        assert data["recap"]["clientSignoffResolvedBy"] == "Sam S."
+        short = {"firstName": "Sam", "lastName": "S.", "email": ""}
+        assert data["customRecap"]["approvedBy"] == data["recap"]["approvedBy"] == short
+        assert data["activationPlans"] == [{"ownerName": "Sam S.", "ownerEmail": None}]
+
+        data = await self._ask(STAFF_ON_REPORTS, self.staff, ask)
+        assert data["customRecap"]["clientSignoffResolvedBy"] == "Sam Stafferson"
+        assert data["recap"]["approvedBy"]["email"] == "sam.staff@test.com"
+        assert data["activationPlans"] == [
+            {"ownerName": "Sam Stafferson", "ownerEmail": "sam.staff@test.com"}
+        ]
+
+    def test_the_approve_page_opened_from_an_email(self):
+        from events.views import _serialize_request_for_public
+
+        self.request.requestor_email = "mia@igniteproductions.co"
+        assert _serialize_request_for_public(self.request)["requestorEmail"] == ""
+        self.request.client_email = "buyer@brand.test"
+        page = _serialize_request_for_public(self.request)
+        assert page["requestorEmail"] == "buyer@brand.test"
+
+    def test_feedback_resolved_by_the_team_keeps_its_name(self):
+        from recaps.client_signoff import shown_resolved_by
+
+        assert shown_resolved_by("Ignite Ops") == "Ignite Ops"
+        assert shown_resolved_by("sam.staff@test.com") == "Ignite Ops"
+        assert shown_resolved_by("") == ""
 
     # ── the ambassador's own view ────────────────────────────────────
 

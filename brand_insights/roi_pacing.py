@@ -18,6 +18,9 @@ from typing import Any, Literal
 from django.db.models import Q
 from django.utils import timezone
 
+from brand_insights.facts import SavedKeys
+from events.market import tidy_city
+from events.retailer_aliases import accepted_alias_map, chain_key
 from pilot.costs import quantize_money, signed_line_amount
 from pilot.models import (
     BrandCostLine,
@@ -31,6 +34,9 @@ from pilot.visible_rows import (
     drop_hidden_numbers,
     visits_counted,
 )
+from recaps.catalog_hygiene import clean_store_display_name
+from recaps.chain_names import chains_q
+from utils.graphql.territory import normalize_chains
 
 GroupBy = Literal["retailer", "market", "sku"]
 PaceStatus = Literal["on_track", "under_booked", "over_booked", "no_target"]
@@ -308,14 +314,16 @@ def _visits_qs(
         clean_st = [s.strip().upper() for s in states if s and s.strip()]
         if clean_st:
             qs = qs.filter(state_code__in=clean_st)
-    if chains:
-        ch_q = Q()
-        for ch in chains:
-            c = (ch or "").strip()
-            if c:
-                ch_q |= Q(chain_label__icontains=c) | Q(store_label__icontains=c)
-        if ch_q:
-            qs = qs.filter(ch_q)
+    chain_names = normalize_chains(chains)
+    if chain_names:
+        qs = qs.filter(
+            chains_q(
+                chain_names,
+                names=["chain_label", "store_label"],
+                address="address",
+                tenant="tenant_id",
+            )
+        )
     return qs
 
 
@@ -712,14 +720,21 @@ def compute_budget_pacing(
     )
 
 
-def _group_identity(visit: CanonicalVisit, group_by: GroupBy) -> tuple[str, str]:
+def _group_identity(
+    visit: CanonicalVisit, group_by: GroupBy, aliases: dict[str, str]
+) -> tuple[str, str]:
     if group_by == "market":
-        key = (visit.market or visit.state_code or "unknown").strip() or "unknown"
-        label = visit.market or visit.state_code or "Unknown market"
-        return key.lower(), label
+        market = tidy_city(visit.market) or visit.state_code
+        return (market or "unknown").lower(), market or "Unknown market"
     if group_by == "sku":
         # SKU grouping uses POS product when available; fall back to visit store.
         return "visit", "All visits (no SKU breakdown without POS)"
+    # A retailer is its whole chain, whatever number or town a store carries.
+    chain = clean_store_display_name(
+        visit.chain_label, aliases, strip_store_number=True, address=visit.address
+    )
+    if chain:
+        return chain_key(chain), chain
     key = (visit.chain_key or "").strip() or (
         f"store:{visit.store_key}" if visit.store_key else "unknown"
     )
@@ -881,6 +896,11 @@ def compute_roi_leaderboard(
     fill_visit_outcomes(
         visits, recap_outcomes_by_event(access.tenant.id, *recap_window(start, end))
     )
+    # Visits and sales rows were saved under the name each was typed with; both
+    # meet under today's keys.
+    aliases = accepted_alias_map(access.tenant.id)
+    keys = SavedKeys(accepted_alias_map(access.tenant.id, spellings=False))
+    keys.restate(visits)
 
     if preloaded_lines_by_visit is not None:
         lines_by_visit = preloaded_lines_by_visit
@@ -907,12 +927,15 @@ def compute_roi_leaderboard(
     ).filter(Q(week_end__gte=start) | Q(week_end__isnull=True, week_start__gte=start))
     if not access.can_view_brand_consolidated and access.provider_id:
         # Provider-scoped: only sales for stores on their visits.
-        store_keys = {v.store_key for v in visits if v.store_key}
-        sales_qs = sales_qs.filter(store_key__in=store_keys)
+        own_stores = {v.store_key for v in visits if v.store_key}
+    else:
+        own_stores = None
 
-    sales_rows = list(
-        sales_qs.select_related("product") if group_by == "sku" else sales_qs
-    )
+    sales_rows = []
+    for row in sales_qs.select_related("product") if group_by == "sku" else sales_qs:
+        row.store_key = keys.store(row.store_key, row.store_label)
+        if own_stores is None or row.store_key in own_stores:
+            sales_rows.append(row)
     sales_by_store: dict[str, dict[str, Any]] = {}
     for row in sales_rows:
         dollars = (
@@ -957,7 +980,7 @@ def compute_roi_leaderboard(
             cost = quantize_money(visit.cached_supported_cost)
             cost_known = not visit.cached_cost_incomplete
 
-        key, label = _group_identity(visit, group_by)
+        key, label = _group_identity(visit, group_by, aliases)
         b = buckets.setdefault(
             key,
             {
@@ -992,8 +1015,8 @@ def compute_roi_leaderboard(
             b["store_keys"].add(visit.store_key)
 
     if group_by == "sku":
-        sku_ntb_by_key: dict[str, tuple[int, float]] = {}
-        sku_ntb_by_name: dict[str, tuple[int, float]] = {}
+        # Who was new to the brand is asked per demo, not per product, so a row
+        # here has no share or cost per new shopper.
         scorecard_items: list[Any] = []
         if not access.is_provider_scoped:
             try:
@@ -1011,16 +1034,6 @@ def compute_roi_leaderboard(
                     skip_ai_themes=True,
                 )
                 scorecard_items = list(sc.items or [])
-                for item in scorecard_items:
-                    ft_pct = getattr(item, "first_time_pct", None)
-                    if ft_pct is None:
-                        continue
-                    samples_n = max(0, int(getattr(item, "samples_count", 0) or 0))
-                    est_ntb = round(samples_n * (float(ft_pct) / 100.0)) if samples_n > 0 else 0
-                    sku_ntb_by_key[f"product:{item.product_id}"] = (est_ntb, round(float(ft_pct), 1))
-                    pname = (getattr(item, "product_name", "") or "").strip().casefold()
-                    if pname:
-                        sku_ntb_by_name[pname] = (est_ntb, round(float(ft_pct), 1))
             except Exception:  # noqa: BLE001
                 scorecard_items = []
 
@@ -1091,14 +1104,6 @@ def compute_roi_leaderboard(
                     else None
                 )
                 key = f"product:{item.product_id}"
-                ntb_pair = sku_ntb_by_key.get(key)
-                ntb_c = ntb_pair[0] if ntb_pair else None
-                ntb_pct = ntb_pair[1] if ntb_pair else None
-                cost_ntb = (
-                    quantize_money(demo / Decimal(ntb_c))
-                    if demo > ZERO and ntb_c and ntb_c > 0
-                    else None
-                )
                 fallback_rows.append(
                     LeaderboardRow(
                         group_key=key,
@@ -1110,15 +1115,11 @@ def compute_roi_leaderboard(
                         units_per_dollar=upd,
                         revenue_per_dollar=None,
                         note="Field recap SKU attribution (upload POS CSV for register revenue/$).",
-                        ntb_consumers=ntb_c,
-                        ntb_share_pct=ntb_pct,
-                        cost_per_ntb_trier=cost_ntb,
                     )
                 )
             fallback_rows.sort(
                 key=lambda r: (
                     (r.units_per_dollar or ZERO),
-                    Decimal(str(r.ntb_share_pct or 0)),
                     r.demo_dollars,
                 ),
                 reverse=True,
@@ -1171,16 +1172,6 @@ def compute_roi_leaderboard(
                 note = "Demo dollars incomplete — rate withheld."
             elif sales is None and units is None:
                 note = "No matched retailer sales for this SKU."
-            ntb_pair = sku_ntb_by_key.get(key) or sku_ntb_by_name.get(
-                (data["label"] or "").strip().casefold()
-            )
-            ntb_c = ntb_pair[0] if ntb_pair else None
-            ntb_pct = ntb_pair[1] if ntb_pair else None
-            cost_ntb = (
-                quantize_money(demo / Decimal(ntb_c))
-                if demo > ZERO and ntb_c and ntb_c > 0
-                else None
-            )
             rows.append(
                 LeaderboardRow(
                     group_key=key,
@@ -1192,9 +1183,6 @@ def compute_roi_leaderboard(
                     units_per_dollar=upd,
                     revenue_per_dollar=rpd,
                     note=note,
-                    ntb_consumers=ntb_c,
-                    ntb_share_pct=ntb_pct,
-                    cost_per_ntb_trier=cost_ntb,
                 )
             )
         reverse = True

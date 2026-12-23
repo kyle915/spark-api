@@ -90,7 +90,7 @@ class TestCheckinTallyRead(AmbassadorsGraphQLTestCase):
 
         cache.clear()
         settings.OPENAI_API_KEY = "test-key"
-        settings.OPENAI_MODEL = "gpt-4o-mini"
+        settings.OPENAI_MODEL = "gpt-6-luna"
 
         self.roles = self.setup_default_roles()
         self.tenant = self.create_tenant(name="Tally Tenant")

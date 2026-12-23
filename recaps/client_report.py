@@ -35,9 +35,10 @@ note below):
   - Monthly trend: a compact trailing-12-month table (recaps / engagements /
     samples per month) so the client sees the shape over time.
   - Highlights: the deterministic insight bullets.
-  - Sentiment: a one-line consumer-sentiment summary, only when a cached read
-    is available (the cron passes ``include_sentiment=False`` when it must not
-    trigger a fresh AI call).
+  - Sentiment: how many of the month's recaps hold shopper praise, complaints
+    and requests (counted from the comment tags), and the AI summary when a
+    cached read is available (the cron passes ``include_sentiment=False`` when
+    it must not trigger a fresh AI call).
 
 TRIMMED from the MVP (noted in the PR): per-recap photo thumbnails. Embedding
 photos means a GCS download + base64 blow-up per image, which is the heaviest
@@ -49,7 +50,10 @@ core deliverable; photos can be layered on later (the campaign PDF's
 
 from __future__ import annotations
 
+import calendar
+from datetime import date
 import html as _html
+import logging
 
 from recaps.pdf import _PDF_BASE_CSS
 from recaps.report_charts import kpi_bar_svg
@@ -63,6 +67,8 @@ from recaps.tenant_overview import (
     tenant_monthly_trend,
 )
 from tenants.models import Tenant
+
+logger = logging.getLogger(__name__)
 
 # Month names indexed 1..12 (index 0 unused) for the "May 2026" header label.
 # Hard-coded (not strftime) so the label is locale-independent and stable
@@ -214,32 +220,41 @@ def _highlights(buckets: list[dict]) -> str:
     return f"<div class='insights'>{''.join(rows)}</div>"
 
 
-def _sentiment_line(sentiment: dict | None) -> str:
-    """A one-line consumer-sentiment summary, or '' when there's nothing to show.
+def _sentiment_line(sentiment: dict | None, tone: dict | None = None) -> str:
+    """What consumers said, or '' when there's nothing to show.
 
-    ``sentiment`` is the cleaned payload from
-    :func:`recaps.tenant_sentiment.get_or_refresh_tenant_sentiment`
-    (``{overall_sentiment, positive_pct, summary, themes, quotes}``) or None.
-    Renders the overall label + positive-% and the one-line summary; returns an
-    empty string when no sentiment is available so the section is omitted
-    entirely rather than showing an empty card.
+    ``tone`` is the month's counts from
+    :func:`recaps.tenant_sentiment.count_comment_tone` (None when too few recaps
+    have been read). ``sentiment`` is the cleaned payload from
+    :func:`recaps.tenant_sentiment.get_or_refresh_tenant_sentiment`; only its
+    summary is used, and it is labelled, because the model wrote it, and not
+    from this month's comments alone. Returns an empty string with neither, so
+    the section is omitted rather than showing an empty card.
     """
-    if not sentiment:
+    from recaps.tenant_sentiment import summary_text
+
+    parts: list[str] = []
+    if tone:
+        parts.append(
+            "<p class='sentiment-meta'><strong>Praise in "
+            f"{tone['praise_recaps']} of {tone['recaps_read']} recaps read</strong>, "
+            f"complaints in {tone['complaint_recaps']}, requests in "
+            f"{tone['request_recaps']}. AI sorted the shopper comments on the "
+            "month's approved recaps. One recap can count more than once.</p>"
+        )
+    summary = summary_text(sentiment)
+    if summary:
+        parts.append(
+            f"<p class='sentiment-summary'>{_esc(summary)}</p>"
+            "<p class='sentiment-meta'>Summary written by AI from shopper comments "
+            "on approved recaps, not only this month's.</p>"
+        )
+    if not parts:
         return ""
-    summary = (sentiment.get("summary") or "").strip()
-    if not summary:
-        return ""
-    overall = _esc(sentiment.get("overall_sentiment") or "mixed")
-    try:
-        pct = int(sentiment.get("positive_pct") or 0)
-    except (TypeError, ValueError):
-        pct = 0
     return (
         "<section class='card'>"
         "<h2>What consumers are saying</h2>"
-        f"<p class='sentiment-meta'>Overall: <strong>{overall}</strong> · "
-        f"{pct}% positive</p>"
-        f"<p class='sentiment-summary'>{_esc(summary)}</p>"
+        f"{''.join(parts)}"
         "</section>"
     )
 
@@ -254,6 +269,7 @@ def _build_report_html(
     trend: list,
     buckets: list[dict],
     sentiment: dict | None,
+    tone: dict | None = None,
 ) -> str:
     return f"""
 <!doctype html>
@@ -285,7 +301,7 @@ def _build_report_html(
       {_highlights(buckets)}
     </section>
 
-    {_sentiment_line(sentiment)}
+    {_sentiment_line(sentiment, tone)}
   </body>
 </html>
 """
@@ -389,8 +405,8 @@ _REPORT_CSS = """
         }
         .insight-metric { font-size: 13px; font-weight: 700; color: #111827; }
         .insight-detail { margin: 4px 0 0 0; font-size: 11px; color: #1f2933; }
-        .sentiment-meta { margin: 0 0 6px 0; font-size: 11px; color: #52606d; }
-        .sentiment-summary { margin: 0; font-size: 12px; color: #111827; }
+        .sentiment-meta { margin: 0 0 6px 0; font-size: 12px; color: #52606d; }
+        .sentiment-summary { margin: 0 0 6px 0; font-size: 12px; color: #111827; }
         .empty { margin: 0; color: #9ca3af; font-style: italic; }
 """
 
@@ -414,7 +430,7 @@ def build_client_monthly_report_pdf(
     ``include_sentiment=False`` skips the sentiment lookup entirely (the
     snapshot front door can trigger a fresh AI call on a cache miss; the cron
     leaves it on, but callers that must guarantee zero AI cost can turn it
-    off). A None/empty sentiment simply omits that section.
+    off). With no summary and too few recaps read, that section is omitted.
 
     Returns the PDF bytes. Raises :class:`ClientMonthlyReportError` when the
     tenant doesn't exist or WeasyPrint can't render (missing native deps /
@@ -452,6 +468,19 @@ def build_client_monthly_report_pdf(
         except Exception:
             sentiment = None
 
+    # Counted from stored tags, so no AI call and no reason to skip it.
+    try:
+        from recaps.tenant_sentiment import count_comment_tone
+
+        tone = count_comment_tone(
+            tenant_id,
+            date(year, month, 1),
+            date(year, month, calendar.monthrange(year, month)[1]),
+        )
+    except Exception:
+        logger.exception("monthly report comment tone failed tenant=%s", tenant_id)
+        tone = None
+
     document_html = _build_report_html(
         tenant_name=tenant.name or "—",
         period_label=_month_label(year, month),
@@ -461,6 +490,7 @@ def build_client_monthly_report_pdf(
         trend=trend,
         buckets=buckets,
         sentiment=sentiment,
+        tone=tone,
     )
 
     try:

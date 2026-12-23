@@ -66,7 +66,7 @@ query TenantSkuScorecard(
       unitsSold
       unitsPerDemo
       conversionPct
-      firstTimePct
+      firstTimePct firstTimeBase
       themesSource
       topRetailers {
         retailerName
@@ -106,8 +106,8 @@ class TestTenantSkuScorecard(AmbassadorsGraphQLTestCase):
         cache.clear()
         settings.GS_BUCKET_NAME = "spark-test-bkt"
         settings.OPENAI_API_KEY = ""
-        settings.OPENAI_MODEL_SMALL = "gpt-5-mini"
-        settings.OPENAI_MODEL = "gpt-4o-mini"
+        settings.OPENAI_MODEL_SMALL = "gpt-6-luna"
+        settings.OPENAI_MODEL = "gpt-6-luna"
 
         self.schema = schema_clients
         self.endpoint = "/api/v615204/graphql/clients"
@@ -532,8 +532,10 @@ class TestTenantSkuScorecard(AmbassadorsGraphQLTestCase):
         assert trop["unitsSold"] == 40
         assert trop["unitsPerDemo"] == 5.7
         assert trop["conversionPct"] == 32.1  # (40 + 5 weighted from r2) / 140 * 100
-        # First-time across r1 (40/80) + legacy_recap (15/30) = 55 / 110 = 50.0%
-        assert trop["firstTimePct"] == 50.0
+        # r1 poured two products and has one answer for both (40 of 80 new to
+        # the brand), so neither product gets a share, nor does one poured alone.
+        assert [i["firstTimePct"] for i in sc["items"]] == [None, None]
+        assert [i["firstTimeBase"] for i in sc["items"]] == [0, 0]
         assert trop["themesSource"] == "deterministic"
         assert len(trop["topRetailers"]) == 5
         # HEB #101 + H-E-B #202 fold into "HEB"
@@ -541,8 +543,16 @@ class TestTenantSkuScorecard(AmbassadorsGraphQLTestCase):
         assert trop["topRetailers"][0]["demosCount"] == 2
         assert trop["topRetailers"][0]["samplesCount"] == 70
         assert trop["topRetailers"][0]["unitsSold"] == 20
-        assert trop["topRetailers"][1]["retailerName"] == "Whole Foods"
+        assert trop["topRetailers"][1]["retailerName"] == "Whole Foods Market"
         assert trop["topRetailers"][1]["unitsSold"] == 10
+
+        from recaps.data_portability import _dataset_skus
+
+        headers, rows = await sync_to_async(_dataset_skus)(
+            self.tenant, start=None, end=None, states=None, chains=None
+        )
+        assert not [h for h in headers if "First" in h]
+        assert rows and {len(row) for row in rows} == {len(headers)}
 
         lime = sc["items"][1]
         assert lime["productName"] == "Classic Lime"
@@ -574,7 +584,7 @@ class TestTenantSkuScorecard(AmbassadorsGraphQLTestCase):
         assert tx_data["totalSkus"] == 1
         assert tx_data["totalSamples"] == 30
         assert tx_data["totalUnitsSold"] == 10
-        assert tx_data["items"][0]["topRetailers"][0]["retailerName"] == "Whole Foods"
+        assert tx_data["items"][0]["topRetailers"][0]["retailerName"] == "Whole Foods Market"
 
         # productIds filter
         only_lime = await self._execute_query_authenticated(
@@ -737,7 +747,7 @@ class TestTenantSkuScorecard(AmbassadorsGraphQLTestCase):
         )
         assert res1.errors is None, res1.errors
         assert len(calls) == 1
-        assert calls[0]["model"] == "gpt-5-mini"
+        assert calls[0]["model"] == "gpt-6-luna"
 
         outbound_prompt = json.dumps(calls[0])
         for forbidden in (
@@ -1089,7 +1099,7 @@ class TestTenantSkuScorecard(AmbassadorsGraphQLTestCase):
         )
         assert res1.errors is None, res1.errors
         assert len(calls) == 1
-        assert calls[0]["model"] == "gpt-5-mini"
+        assert calls[0]["model"] == "gpt-6-luna"
         assert calls[0]["reasoning_effort"] == "low"
         assert res1.data["tenantSkuScorecard"]["items"][0]["themesSource"] == "ai"
 
@@ -1381,5 +1391,5 @@ class TestTenantSkuScorecard(AmbassadorsGraphQLTestCase):
         assert ret_by_name["Total Wine & More"]["unitsSold"] == 40
         assert ret_by_name["Total Wine & More"]["demosCount"] == 2
         assert ret_by_name["Total Wine & More"]["conversionPct"] == 40.0
-        assert ret_by_name["Sprouts"]["unitsSold"] == 5
-        assert ret_by_name["Sprouts"]["conversionPct"] == 25.0
+        assert ret_by_name["Sprouts Farmers Market"]["unitsSold"] == 5
+        assert ret_by_name["Sprouts Farmers Market"]["conversionPct"] == 25.0

@@ -156,8 +156,12 @@ def test_tool_context_effective_territory_and_distributor_intersection():
     assert _effective_states(ctx, arg_states=["CA"]) == ["__NO_STATE_MATCH__"]
     assert _effective_states(ctx, arg_states=["tx"]) == ["TX"]
     assert _effective_states(ctx) == ["TX", "CO"]
-    assert _effective_chains(ctx, arg_chains=["Whole Foods"]) == ["__NO_CHAIN_MATCH__"]
-    assert [c.casefold() for c in _effective_chains(ctx, arg_chains=["h-e-b"])] == ["h-e-b"]
+    with patch("spark_mcp.tools.accepted_alias_map", return_value={}):
+        assert _effective_chains(ctx, arg_chains=["Whole Foods"]) == ["__NO_CHAIN_MATCH__"]
+        assert _effective_chains(ctx, arg_chains=["heb"]) == ["heb"]
+        # Part of a pinned chain's name does not open every store with that text.
+        for other in ("e", "H-E-B Liquor Barn", "B"):
+            assert _effective_chains(ctx, arg_chains=[other]) == ["__NO_CHAIN_MATCH__"], other
     assert _effective_distributor_ids(ctx) == [7, 9]
 
 

@@ -29,6 +29,7 @@ from brand_insights.pitch_schema import PitchDeckMutations, PitchDeckQueries
 from brand_chat.schema import BrandChatMutations, BrandChatQueries
 from recaps.flag_explanation import RecapFlagExplanationQueries
 from recaps.receipt_audit_schema import ReceiptAuditMutations, ReceiptAuditQueries
+from recaps.store_number_schema import StoreNumberMutations, StoreNumberQueries
 from recaps.metric_mapping_schema import (
     RecapMetricMappingMutations,
     RecapMetricMappingQueries,
@@ -142,6 +143,7 @@ QueryClients = merge_types(
         BrandChatQueries,
         RecapFlagExplanationQueries,
         ReceiptAuditQueries,
+        StoreNumberQueries,
         RecapMetricMappingQueries,
         AmbassadorQueryClient,
         QueryClients,
@@ -186,6 +188,7 @@ MutationClients = merge_types(
         BrandChatMutations,
         RecapMetricMappingMutations,
         ReceiptAuditMutations,
+        StoreNumberMutations,
         TenantGoalsMutations,
         ScheduledReportMutations,
         StandingCheckinMutations,

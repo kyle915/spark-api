@@ -33,10 +33,18 @@ from events.distributor_scope import (
     user_distributor_ids,
 )
 from events.inputs import BaseTenantInput
+from events.market import tidy_city
+from events.retailer_aliases import accepted_alias_map
 from events.staffing_board import _accessible_tenants
 from recaps.ai_report_briefs import ReportAiBrief
+from recaps.catalog_hygiene import clean_store_display_name
 from recaps.report_cache import bump_tenant_report_cache, cached_tenant_report
 from utils.db import run_offthread
+from utils.graphql.ba_privacy import (
+    STAFF_TEAM_NAME,
+    PersonPrivate,
+    short_ba_user_name,
+)
 from utils.graphql.inputs import SparkGraphQLInput
 from utils.graphql.mixins import (
     SparkGraphQLMixin,
@@ -442,8 +450,20 @@ class ActivationPlanType:
     focus_retailers: List[str] = strawberry.field(default_factory=list)
     focus_skus: List[str] = strawberry.field(default_factory=list)
     owner_id: strawberry.ID | None = None
-    owner_name: str | None = None
-    owner_email: str | None = None
+    # The user the two lines under it are copied from.
+    owner: strawberry.Private[Any] = None
+    owner_name: str | None = strawberry.field(
+        default=None,
+        extensions=[
+            PersonPrivate(
+                lambda plan: short_ba_user_name(plan.owner) or STAFF_TEAM_NAME,
+                person="owner",
+            )
+        ],
+    )
+    owner_email: str | None = strawberry.field(
+        default=None, extensions=[PersonPrivate(person="owner")]
+    )
 
 
 @strawberry.type
@@ -1120,6 +1140,7 @@ def _serialize_plan(
         pipeline=pipe,
         outcomes=outcomes,
         owner_id=owner_id,
+        owner=owner,
         owner_name=owner_name,
         owner_email=owner_email,
     )
@@ -1195,6 +1216,7 @@ def _build_plan_results_uncached(
     )
 
     confirmed = _confirmed_metrics_for(plan.tenant_id)
+    aliases = accepted_alias_map(plan.tenant.pk)
     total_kpis = CampaignReportKpis()
     total_cases = 0
     total_spend = 0.0
@@ -1242,7 +1264,8 @@ def _build_plan_results_uncached(
             or getattr(req, "address", None)
             or "Activation stop"
         ).strip()
-        city = getattr(getattr(req, "location", None), "name", None)
+        venue = clean_store_display_name(venue, aliases) or venue
+        city = tidy_city(getattr(getattr(req, "location", None), "name", None)) or None
         state = getattr(getattr(req, "state", None), "code", None)
         market = (state or city or "Other").strip()
 

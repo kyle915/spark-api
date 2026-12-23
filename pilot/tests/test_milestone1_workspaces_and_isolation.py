@@ -8,7 +8,9 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import date, datetime, time
+from unittest.mock import patch
 
+from django.db.backends.utils import CursorWrapper
 from django.test import (
     Client as HttpClient,
     RequestFactory,
@@ -29,7 +31,7 @@ from pilot.models import (
     ProviderAssignment,
     WorkspaceMembership,
 )
-from pilot.permissions import resolve_workspace_access
+from pilot.permissions import log_workspace_audit, resolve_workspace_access
 from pilot.workspaces import (
     assign_provider_work,
     create_or_update_provider,
@@ -40,6 +42,7 @@ from pilot.workspaces import (
     switch_workspace_context,
     upsert_workspace_membership,
 )
+from recaps.shelf_check import save_shelf_telemetry
 from spark_mcp.access import eligible_tenants as mcp_eligible_tenants
 from tenants.models import Role, Tenant, TenantedUser, User
 from tenants.tests.base import ensure_role
@@ -419,6 +422,101 @@ class WorkspaceIsolationAndSecurityTests(TransactionTestCase):
         self.assertEqual(
             res_a.data["workspaceOverview"]["tenantName"], "Suncrest Sparkling"
         )
+
+    def test_only_ignite_staff_see_a_row_for_each_shelf_photo_read(self):
+        def activity(user, tenant):
+            res = _gql_exec(
+                "query { workspaceOverview { auditLogs { category summary } } }",
+                user=user,
+                tenant=tenant,
+            )
+            self.assertIsNone(res.errors)
+            overview = (res.data or {})["workspaceOverview"]
+            return [row["category"] for row in overview["auditLogs"]]
+
+        members = [
+            (self.brand_a_admin, self.brand_a),
+            (self.brand_a_viewer, self.brand_a),
+            (self.legacy_client, self.brand_b),
+        ]
+        before = {user.pk: activity(user, tenant) for user, tenant in members}
+        self.assertTrue(before[self.brand_a_admin.pk])
+        for tenant in (self.brand_a, self.brand_b):
+            # More than the 60 the list holds: they must not push out other rows.
+            for file_id in range(1, 62):
+                save_shelf_telemetry(tenant.id, file_id, {"shelf_level": "low"})
+
+        for user, tenant in members:
+            self.assertEqual(activity(user, tenant), before[user.pk])
+        self.assertIn("shelf_telemetry", activity(self.ignite_admin, self.brand_a))
+
+    def test_ambassadors_are_not_named_in_the_activity_members_see(self):
+        ambassador = _make_user("casey@ba.example", Role.AMBASSADOR_SLUG)
+        both = _make_user("robin@ba.example", Role.AMBASSADOR_SLUG)
+        for user in (ambassador, both):  # booking an ambassador adds this row
+            TenantedUser.objects.create(tenant=self.brand_a, user=user)
+        WorkspaceMembership.objects.create(
+            tenant=self.brand_a,
+            user=both,
+            workspace_role=WorkspaceMembership.ROLE_VIEWER,
+        )
+
+        def log(actor, category="test_row", tenant=self.brand_a):
+            log_workspace_audit(
+                tenant=tenant, actor=actor, category=category, action="x", summary="Casey"
+            )
+
+        def activity(user, tenant=self.brand_a):
+            statements = []
+            execute = CursorWrapper.execute
+
+            def counted(cursor, sql, params=None):
+                statements.append(sql)
+                return execute(cursor, sql, params)
+
+            with patch.object(CursorWrapper, "execute", counted):
+                res = _gql_exec(
+                    "query { workspaceOverview { auditLogs { category actorEmail } } }",
+                    user=user,
+                    tenant=tenant,
+                )
+            self.assertIsNone(res.errors)
+            rows = (res.data or {})["workspaceOverview"]["auditLogs"]
+            return (
+                {row["actorEmail"] for row in rows if row["category"] == "test_row"},
+                {row["category"] for row in rows},
+                len(statements),
+            )
+
+        log(ambassador, "jobboard_waitlist")
+        log(ambassador)
+        _, _, few = activity(self.brand_a_viewer)
+        for actor in (both, self.brand_a_admin, self.agency_1_mgr, self.ignite_admin, None):
+            log(actor)
+        for _ in range(20):
+            log(ambassador)
+        log(self.legacy_client, tenant=self.brand_b)
+        log(ambassador, tenant=self.brand_b)
+
+        shown = {
+            None,
+            both.email,
+            self.brand_a_admin.email,
+            self.agency_1_mgr.email,
+            self.ignite_admin.email,
+        }
+        for member in (self.brand_a_admin, self.brand_a_viewer):
+            emails, categories, _ = activity(member)
+            self.assertEqual(emails, shown)
+            self.assertNotIn("jobboard_waitlist", categories)
+        many = activity(self.brand_a_viewer)[2]
+        self.assertLessEqual(many, few)  # no statement per row
+        self.assertEqual(
+            activity(self.legacy_client, self.brand_b)[0], {None, self.legacy_client.email}
+        )
+        emails, categories, _ = activity(self.ignite_admin)
+        self.assertEqual(emails, shown | {ambassador.email})
+        self.assertIn("jobboard_waitlist", categories)
 
     def test_scoped_mobile_submission_and_immediate_revocation_across_all_surfaces(self):
         http = HttpClient()

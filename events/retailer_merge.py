@@ -18,7 +18,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from events.models import Retailer, RetailerAlias
-from events.retailer_aliases import alias_key
+from events.retailer_aliases import alias_key, clear_store_names
 from pilot.models import WorkspaceAuditLog
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import IsSparkAdminAccess
@@ -145,6 +145,8 @@ def merge_retailers_in_tenant(
                     "decided_at": now,
                 },
             )
+
+            clear_store_names(target.tenant.pk)
 
         # Preserve non-blank metadata from source when target is missing it.
         target_dirty: list[str] = []

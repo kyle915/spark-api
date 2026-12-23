@@ -340,14 +340,14 @@ async def marketing_close_sync_view(request: HttpRequest) -> HttpResponse:
 async def resolve_event_map_point_view(request: HttpRequest) -> HttpResponse:
     """POST `/api/tasks/resolve-event-map-point`.
 
-    Body JSON: ``{"event_id": int}``. Best-effort store resolution via
-    :func:`events.recap_store_geocoder.resolve_event_store_location`.
+    Body JSON: ``{"event_id": int}``. Best-effort store resolution and
+    store numbers via :func:`events.recap_store_geocoder.resolve_after_recap`.
     Always returns 200 after attempting so Cloud Tasks does not retry-storm.
     """
     if not _secret_ok(request):
         return HttpResponseForbidden("Forbidden")
 
-    from events.recap_store_geocoder import resolve_event_store_location
+    from events.recap_store_geocoder import resolve_after_recap
     from utils.db import run_offthread
 
     try:
@@ -361,7 +361,7 @@ async def resolve_event_map_point_view(request: HttpRequest) -> HttpResponse:
         return JsonResponse({"ok": False, "error": "bad-payload"}, status=200)
 
     try:
-        res = await run_offthread(resolve_event_store_location, event_id)
+        res = await run_offthread(resolve_after_recap, event_id)
     except Exception:  # noqa: BLE001
         logger.exception("resolve-event-map-point failed event_id=%s", event_id)
         return JsonResponse({"ok": False}, status=200)

@@ -154,7 +154,7 @@ class TestEventsTerritoryFilters(EventsGraphQLTestCase):
         )
         assert r_both.errors is None
         assert r_both.data["tenantRequestsRollup"]["totalCount"] == 1
-        assert [x["name"] for x in r_both.data["tenantRequestsRollup"]["topRetailers"]] == ["Whole Foods"]
+        assert [x["name"] for x in r_both.data["tenantRequestsRollup"]["topRetailers"]] == ["Whole Foods Market"]
 
         # requests connection: states=["TX", "NY"], chains=["Target", "Whole Foods"] -> 2
         req_res = await self._execute_mutation(

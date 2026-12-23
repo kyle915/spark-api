@@ -3,8 +3,11 @@
 Answers "which stores and time slots convert" for the program report:
 
 * totals — samples per hour and units sold per hour across the window
+* conversion — the program's own rate, from the recaps that count in it, so
+  this table and the Conversion figure never print two rates for one window
 * by weekday and by part of day (venue-local time)
-* top stores by units sold, with their own per-hour rates
+* top stores by units sold, one row per physical store, with their own
+  per-hour rates
 
 Built from the same sources as everything else so the figures agree:
 sampled / sold come from the recap field matchers the recap cards use
@@ -34,11 +37,14 @@ from __future__ import annotations
 from collections import OrderedDict, defaultdict
 from datetime import date
 
+from recaps.consumer_breakdown import name_stores
 from recaps.models import CustomFieldValue, CustomRecap
 from recaps.tenant_overview import (
     _approved_only,
+    _conversion_pct,
     _filter_event_window,
     _inclusive_dates_to_window,
+    conversion_window_totals,
     kpi_field_map_for_templates,
 )
 from recaps.types import (
@@ -87,7 +93,16 @@ def _hold(rate: float | None, ceiling: float) -> tuple[float | None, bool]:
 
 
 def _bucket() -> dict:
-    return {"recaps": 0, "sampled": 0, "sold": 0, "hours": 0.0, "timed_sampled": 0, "timed_sold": 0}
+    return {
+        "recaps": 0,
+        "sampled": 0,
+        "sold": 0,
+        "conv_sold": 0,
+        "conv_base": 0,
+        "hours": 0.0,
+        "timed_sampled": 0,
+        "timed_sold": 0,
+    }
 
 
 def _finish(label: str, b: dict) -> tuple[dict, bool]:
@@ -98,11 +113,6 @@ def _finish(label: str, b: dict) -> tuple[dict, bool]:
     recaps = b["recaps"]
     sampled_total = b["sampled"]
     sold_total = b["sold"]
-    conv_pct = (
-        round((sold_total / sampled_total) * 100.0, 1)
-        if sampled_total > 0 and sold_total <= sampled_total
-        else None
-    )
     return {
         "label": label,
         "recaps": recaps,
@@ -112,7 +122,10 @@ def _finish(label: str, b: dict) -> tuple[dict, bool]:
         # Rates use only the recaps that have clocked hours behind them.
         "samples_per_hour": samples,
         "units_per_hour": units,
-        "conversion_pct": conv_pct,
+        # The program's own conversion: only the recaps that count in its rate.
+        "conversion_sold": b["conv_sold"],
+        "conversion_base": b["conv_base"],
+        "conversion_pct": _conversion_pct(b["conv_sold"], b["conv_base"]),
         "avg_units_per_visit": round(sold_total / recaps, 1) if recaps > 0 else None,
         "avg_consumers_per_visit": round(sampled_total / recaps, 1) if recaps > 0 else None,
     }, held_samples or held_units
@@ -121,7 +134,13 @@ def _finish(label: str, b: dict) -> tuple[dict, bool]:
 def summarize_efficiency(rows: list[dict]) -> dict:
     """Pure roll-up. Each row: ``sampled``, ``sold``, ``hours`` (0 when no
     clock data), ``weekday`` (0=Mon or None), ``hour`` (0–23 or None),
-    ``store`` (display name)."""
+    ``store`` (display name) and, for a physical store, ``door`` (its
+    identity), ``where`` and ``address``
+    (:func:`recaps.consumer_breakdown.locate_rows`). Rows without a ``door``
+    group by name. ``conv_sold`` and ``conv_base`` are the recap's share of
+    the program's conversion
+    (:func:`recaps.tenant_overview.conversion_window_totals`), left out when
+    the recap is not in that rate."""
     total = _bucket()
     by_day = OrderedDict((d, _bucket()) for d in WEEKDAYS)
     by_part = OrderedDict((p, _bucket()) for p in DAYPARTS)
@@ -134,6 +153,8 @@ def summarize_efficiency(rows: list[dict]) -> dict:
         b["recaps"] += 1
         b["sampled"] += r["sampled"]
         b["sold"] += r["sold"]
+        b["conv_sold"] += r.get("conv_sold", 0)
+        b["conv_base"] += r.get("conv_base", 0)
         if r["hours"] > 0:
             b["hours"] += r["hours"]
             b["timed_sampled"] += r["sampled"]
@@ -151,17 +172,12 @@ def summarize_efficiency(rows: list[dict]) -> dict:
             add(grid[(day_lbl, part_lbl)], r)
         name = (r.get("store") or "").strip()
         if name:
-            key = name.casefold()
-            entry = stores.get(key)
-            if entry is None:
-                entry = {"label": name, "bucket": _bucket()}
-                stores[key] = entry
-            elif entry["label"] == entry["label"].lower() and name != name.lower():
-                entry["label"] = name
-            add(entry["bucket"], r)
+            add(stores.setdefault(r.get("door") or name.casefold(), _bucket()), r)
+    # Named as the store ranking names them, so one store reads the same in both.
+    labels = name_stores(rows)
 
     top = sorted(
-        ((entry["label"], entry["bucket"]) for entry in stores.values()),
+        ((labels[key], bucket) for key, bucket in stores.items()),
         key=lambda kv: (-kv[1]["sold"], -kv[1]["sampled"], kv[0].casefold()),
     )
 
@@ -194,6 +210,8 @@ def summarize_efficiency(rows: list[dict]) -> dict:
                     "hours": row["hours"],
                     "samples_per_hour": row["samples_per_hour"],
                     "units_per_hour": row["units_per_hour"],
+                    "conversion_sold": row["conversion_sold"],
+                    "conversion_base": row["conversion_base"],
                     "conversion_pct": row["conversion_pct"],
                     "avg_units_per_visit": row["avg_units_per_visit"],
                     "avg_consumers_per_visit": row["avg_consumers_per_visit"],
@@ -314,41 +332,45 @@ def _with_headline(tenant_id: int, start: date | None, end: date | None, summary
 
 
 def _resolve_efficiency_store(recap, aliases: dict[str, str]) -> str:
-    """Resolve a recap's display store in the same order as consumer_breakdown,
-    falling back to a clean walk-in place/address without leading dates."""
+    """The name half of :func:`_efficiency_place`."""
+    return _efficiency_place(recap, aliases)[0]
+
+
+def _efficiency_place(recap, aliases: dict[str, str]) -> tuple[str, bool]:
+    """A recap's display store in the same order as consumer_breakdown,
+    falling back to a clean walk-in place/address without leading dates, and
+    whether it names a store (not an event venue, an event or an address)."""
     from events.retailer_aliases import is_junk_name
     from recaps.catalog_hygiene import clean_store_display_name
     from recaps.consumer_breakdown import (
         KIND_VENUE,
         _PROGRAM_SEP,
         _WALKIN_DATE,
-        _numbered,
+        _store,
         place_from_walkin_title,
     )
 
     event = recap.event
     req = getattr(event, "request", None) if event is not None else None
-    recap_retailer = _numbered(
+    number = getattr(recap, "store_number", None)
+    named = _store(
         getattr(getattr(recap, "retailer", None), "name", None),
-        getattr(recap, "store_number", None),
+        getattr(getattr(event, "retailer", None), "name", None),
+        getattr(getattr(req, "retailer", None), "name", None),
+        getattr(req, "retailer_name", None),
+        aliases=aliases,
+        store_number=number,
     )
-    for candidate in (
-        recap_retailer,
-        getattr(getattr(event, "retailer", None), "name", None) if event is not None else None,
-        getattr(getattr(req, "retailer", None), "name", None) if req is not None else None,
-        getattr(req, "retailer_name", None) if req is not None else None,
-    ):
-        cleaned = clean_store_display_name(candidate, aliases)
-        if cleaned:
-            return cleaned
+    if named:
+        return named, True
 
     if event is None:
-        return ""
+        return "", False
     raw_name = (getattr(event, "name", None) or "").strip()
     if not raw_name:
-        return ""
+        return "", False
     if not _WALKIN_DATE.match(raw_name):
-        return clean_store_display_name(raw_name, aliases)
+        return clean_store_display_name(raw_name, aliases), False
 
     event_type_name = getattr(getattr(event, "event_type", None), "name", None)
     label, kind = place_from_walkin_title(
@@ -356,10 +378,10 @@ def _resolve_efficiency_store(recap, aliases: dict[str, str]) -> str:
     )
     if label:
         if kind == KIND_VENUE:
-            return label
-        cleaned_label = clean_store_display_name(label, aliases)
-        if cleaned_label:
-            return cleaned_label
+            return label, False
+        named = _store(label, aliases=aliases, store_number=number)
+        if named:
+            return named, True
 
     # Bare street-address walk-in: strip "M/D/YYYY - " and trailing " · <program>".
     stripped = _WALKIN_DATE.sub("", raw_name).strip()
@@ -370,8 +392,8 @@ def _resolve_efficiency_store(recap, aliases: dict[str, str]) -> str:
             break
         stripped = stripped[:cut].rstrip()
     if stripped and is_junk_name(stripped):
-        return ""
-    return stripped or ""
+        return "", False
+    return stripped, False
 
 
 def tenant_field_efficiency(
@@ -402,7 +424,8 @@ def tenant_field_efficiency(
     if norm_dist:
         cache_params["dist"] = norm_dist
     return cached_tenant_report(
-        "tenant_field_efficiency",
+        # v2: one row per physical store, the program's own conversion.
+        "tenant_field_efficiency_v2",
         tenant_id,
         cache_params,
         lambda: _compute_tenant_field_efficiency(
@@ -510,6 +533,7 @@ def _compute_tenant_field_efficiency(
     distributor_ids: list[int] | None = None,
 ) -> dict:
     from recaps.catalog_hygiene import clean_store_display_name
+    from recaps.consumer_breakdown import locate_rows
     from recaps.models import ConsumerEngagements, Recap
     from utils.graphql.territory import recap_chains_q, recap_states_q
     from utils.tz import iana_for_us_state, resolve_zoneinfo, _try_zone
@@ -673,6 +697,31 @@ def _compute_tenant_field_efficiency(
             hours,
         )
 
+    def _store_fields(r) -> dict:
+        name, is_store = _efficiency_place(r, aliases)
+        event = r.event
+        return {
+            "store": name,
+            "is_store": is_store,
+            "event": r.event_id,
+            "address": getattr(event, "address", None) or "",
+            "state": getattr(getattr(event, "state", None), "code", None),
+        }
+
+    in_rate = {
+        (row["kind"], row["id"]): {"conv_sold": row["units"], "conv_base": row["base"]}
+        for row in conversion_window_totals(
+            tenant_id,
+            start,
+            end,
+            detail=True,
+            states=states,
+            chains=chains,
+            distributor_ids=distributor_ids,
+        )["recaps"]
+        if row["counted"]
+    }
+
     rows: list[dict] = []
     banners_seen: set[str] = set()
     for r in recaps:
@@ -684,8 +733,8 @@ def _compute_tenant_field_efficiency(
         )
         sold = _sold_units_from_fields(fields) or 0
         wd, hr, hours = _event_when_hours(r)
-        store = _resolve_efficiency_store(r, aliases)
-        banner = clean_store_display_name(store, aliases, strip_store_number=True)
+        place = _store_fields(r)
+        banner = clean_store_display_name(place["store"], aliases, strip_store_number=True)
         if banner:
             banners_seen.add(banner)
         rows.append(
@@ -695,7 +744,8 @@ def _compute_tenant_field_efficiency(
                 "hours": hours,
                 "weekday": wd,
                 "hour": hr,
-                "store": store,
+                **place,
+                **in_rate.get(("custom", r.id), {}),
             }
         )
     for r in legacy_recaps:
@@ -704,8 +754,8 @@ def _compute_tenant_field_efficiency(
         )
         sold = max(0, int(getattr(r, "products_sold", 0) or 0))
         wd, hr, hours = _event_when_hours(r)
-        store = _resolve_efficiency_store(r, aliases)
-        banner = clean_store_display_name(store, aliases, strip_store_number=True)
+        place = _store_fields(r)
+        banner = clean_store_display_name(place["store"], aliases, strip_store_number=True)
         if banner:
             banners_seen.add(banner)
         rows.append(
@@ -715,9 +765,13 @@ def _compute_tenant_field_efficiency(
                 "hours": hours,
                 "weekday": wd,
                 "hour": hr,
-                "store": store,
+                **place,
+                **in_rate.get(("legacy", r.id), {}),
             }
         )
+    rows = [
+        r if r["is_store"] else {**r, "door": ""} for r in locate_rows(tenant_id, rows)
+    ]
     summary = _with_headline(tenant_id, start, end, summarize_efficiency(rows))
     summary["retailers"] = sorted(banners_seen, key=str.casefold)[:40]
     return summary

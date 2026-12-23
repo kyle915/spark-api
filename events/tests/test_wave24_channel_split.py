@@ -76,24 +76,24 @@ def test_fallback_weekly_summary_reports_channel_split_when_multi_channel():
         "units_sold": 195,
         "conversion": {
             "conversion_percent": 27.9,
-            "units_sold": 195,
-            "sampled_at_those_events": 700,
+            "covers": "retail and on-premise events only",
         },
         "channel_split": {
             "in_store_and_on_premise": {
                 "events": 8,
                 "consumers_sampled": 700,
-                "units_sold": 195,
-                "conversion_percent": 27.9,
             },
             "field_events": {
                 "events": 3,
                 "consumers_sampled": 1120,
                 "people_engaged": 1400,
-                "samples_per_hour": 62.2,
+                "samples_per_scheduled_or_clocked_hour": 62.2,
             },
         },
     }
     text = fallback_weekly_summary(facts)
-    assert "in-store and on-premise samplings accounted for 700 sampled across 8 demos" in text
-    assert "field events reached 1120 sampled across 3 events (62.2 samples/hr)" in text
+    assert "in-store and on-premise samplings accounted for 700 sampled across 8 events" in text
+    assert (
+        "field events reached 1120 sampled across 3 events "
+        "(62.2 samples per scheduled or clocked hour)"
+    ) in text

@@ -410,9 +410,10 @@ def test_filter_store_signals_and_client_signal_counts():
     tx_only = store_signals.filter_store_signals(sample_rows, states=["tx"])
     assert [r["recap_uuid"] for r in tx_only] == ["r1", "r3"]
 
-    # Chain/store substring filter
-    wf_only = store_signals.filter_store_signals(sample_rows, chains=["lamar"])
+    # Chain filter: that chain's stores, not every name containing the text
+    wf_only = store_signals.filter_store_signals(sample_rows, chains=["whole foods"])
     assert [r["recap_uuid"] for r in wf_only] == ["r1"]
+    assert store_signals.filter_store_signals(sample_rows, chains=["lamar"]) == []
 
     # Limit slicing
     limited = store_signals.filter_store_signals(sample_rows, limit=2)

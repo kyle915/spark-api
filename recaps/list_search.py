@@ -622,11 +622,10 @@ def _facts(
 
 
 def _geo(address, state_code, location_name) -> tuple[str, str]:
-    from events.market import parse_address_geo
+    from events.market import parse_address_geo, tidy_city
 
     geo = parse_address_geo(address)
-    city = (location_name or geo.city or "").strip()
-    return city, (state_code or geo.state_code or "").upper()
+    return tidy_city(location_name or geo.city), (state_code or geo.state_code or "").upper()
 
 
 def _first(*names) -> str:

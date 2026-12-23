@@ -60,8 +60,12 @@ class Fetcher:
         transport: httpx.BaseTransport | None = None,
         resolve_dns: bool = True,
         timeout: float = TIMEOUT_SECONDS,
+        max_seconds: float | None = None,
     ) -> None:
+        """``timeout`` limits each wait for the server; ``max_seconds`` one
+        whole :meth:`get`, redirects included."""
         self.resolve_dns = resolve_dns
+        self.max_seconds = max_seconds
         self._client = httpx.Client(
             transport=transport,
             timeout=httpx.Timeout(timeout, connect=min(timeout, 6.0)),
@@ -123,7 +127,10 @@ class Fetcher:
         """GET ``url``, following up to MAX_REDIRECTS redirects that pass
         ``allow_url`` and the address check. Never raises."""
         current = url
+        deadline = Deadline(self.max_seconds) if self.max_seconds else None
         for _hop in range(MAX_REDIRECTS + 1):
+            if deadline is not None and deadline.expired:
+                return FetchResult(url=current, error="timeout")
             parts = urlsplit(current)
             if parts.scheme not in ("http", "https") or not parts.hostname:
                 return FetchResult(url=current, error="unsupported-url")
@@ -158,6 +165,9 @@ class Fetcher:
                         return result
                     buf = bytearray()
                     for chunk in resp.iter_bytes():
+                        if deadline is not None and deadline.expired:
+                            result.error = "timeout"
+                            return result
                         buf.extend(chunk)
                         if len(buf) > max_bytes:
                             result.truncated = True

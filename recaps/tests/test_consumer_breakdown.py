@@ -84,6 +84,56 @@ def test_missing_store_is_kept_named_honestly_and_sorted_last():
     assert out["state_count"] == 2
 
 
+def test_no_two_stores_share_a_label():
+    """Town first, then street, then the whole address, then a number."""
+    from recaps.consumer_breakdown import label_stores
+
+    def store(address, where="Austin, TX", name="Joe's Liquor"):
+        return {"name": name, "where": where, "address": address}
+
+    assert label_stores(
+        [
+            store("1 Pine St, Reno, NV 89501", where="Reno, NV"),
+            store("12 Oak St, Austin, TX 78701"),
+            store("900 Elm St, Suite A, Austin, TX 78702"),
+            store("900 Elm St, Suite B, Austin, TX 78702"),
+            store("", name="Corner Shop"),
+            store("", name="CORNER SHOP"),
+        ]
+    ) == [
+        "Joe's Liquor — Reno, NV",
+        "Joe's Liquor — 12 Oak St, Austin, TX",
+        "Joe's Liquor — 900 Elm St, Suite A, Austin, TX 78702",
+        "Joe's Liquor — 900 Elm St, Suite B, Austin, TX 78702",
+        "Corner Shop — Austin, TX",
+        "CORNER SHOP — Austin, TX (2)",
+    ]
+
+
+def test_a_store_name_is_spelled_one_way():
+    """Two branches typed in different case print one name, in every split."""
+    day = date(2026, 10, 5)
+
+    def row(count, store, door, where):
+        return {
+            **_row(count, day, store=store), "chain": store, "door": door,
+            "where": where, "address": "",
+        }
+
+    out = summarize_consumers(
+        [
+            row(90, "corner shop", "a", "Omaha, NE"),
+            row(40, "Corner Shop", "b", "Austin, TX"),
+            row(30, "Corner Shop", "b", "Austin, TX"),
+        ]
+    )
+    assert [r["label"] for r in out["by_store"]] == [
+        "Corner Shop — Omaha, NE",
+        "Corner Shop — Austin, TX",
+    ]
+    assert [r["label"] for r in out["by_retailer"]] == ["Corner Shop"]
+
+
 def test_long_store_list_folds_its_tail():
     rows = [_row(100 - i, date(2026, 10, 5), store=f"Store {i:02d}") for i in range(12)]
     out = summarize_consumers(rows, top_stores=10)
@@ -94,6 +144,40 @@ def test_long_store_list_folds_its_tail():
     assert stores[-1]["recaps"] == 2
     assert out["store_count"] == 12
     assert sum(r["consumers"] for r in stores) == out["total"]
+
+
+def test_unsampled_recaps_only_reach_the_approved_counts():
+    """A recap that recorded no number is an approved event and nothing else."""
+    out = summarize_consumers(
+        [
+            {**_row(100, date(2026, 10, 5)), "event": 1},
+            {**_row(20, date(2026, 10, 5)), "event": 1},
+            {**_row(0, date(2026, 10, 6)), "event": 2, "sampled": False},
+            {**_row(0, date(2026, 10, 20), store="Kroger", state="TX"), "event": 3,
+             "sampled": False},
+        ]
+    )
+    assert (out["total"], out["recaps"], out["events"]) == (120, 2, 1)
+    assert (out["approved_recaps"], out["approved_events"]) == (4, 3)
+    # Nobody was sampled at Kroger, so it is not a store of the ranking.
+    (costco,) = out["by_store"]
+    assert (costco["recaps"], costco["events"]) == (2, 1)
+    assert (costco["approved_recaps"], costco["approved_events"]) == (3, 2)
+    assert (out["store_count"], out["state_count"]) == (1, 1)
+    assert [(w["events"], w["approved_events"]) for w in out["by_week"]] == [
+        (1, 2), (0, 0), (0, 1),
+    ]
+
+
+def test_an_event_in_two_folded_stores_counts_once():
+    rows = [
+        {**_row(100 - i, date(2026, 10, 5), store=f"Store {i}"), "event": min(i, 2)}
+        for i in range(4)
+    ]
+    out = summarize_consumers(rows, top_stores=2)
+    other = out["by_store"][-1]
+    assert other["kind"] == "other"
+    assert (other["recaps"], other["events"], other["approved_events"]) == (2, 1, 1)
 
 
 def test_empty_window():
@@ -461,6 +545,58 @@ class TestConsumerBreakdownSchema(AmbassadorsGraphQLTestCase):
             ("Kroger", 100),
             ("Costco", 5),
         ]
+
+    def test_a_store_number_goes_on_whichever_name_is_used(self):
+        from recaps.field_efficiency import _resolve_efficiency_store
+
+        activation = event_models.EventType.objects.create(
+            name="Event Activation", slug="breakdown-activation", tenant=self.tenant,
+            created_by=self.sys,
+        )
+        walkin = "1200 Main St, Austin, TX 78701"
+        recaps = {
+            "own": self._custom(self._event(day=5), 1, retailer=self.costco, store_number="11"),
+            "event": self._custom(self._event(day=6, retailer=self.costco), 2, store_number="12"),
+            "request": self._custom(
+                self._event(day=7, request=self._request(retailer_name="Kroger")),
+                3, store_number="13",
+            ),
+            "title": self._custom(
+                self._walkin(
+                    f"10/8/2026 - {walkin} (Sunoco) · Retail Sampling", walkin, day=8
+                ),
+                4, store_number="14",
+            ),
+            "venue": self._custom(
+                self._walkin(
+                    f"10/9/2026 - {walkin} (BBQ Fest) · Event Activation", walkin,
+                    day=9, event_type=activation,
+                ),
+                5, store_number="15",
+            ),
+            "typed with one": self._custom(
+                self._event(day=10, request=self._request(retailer_name="Kroger #99")),
+                6, store_number="16",
+            ),
+            "no number": self._custom(self._event(day=11, retailer=self.costco), 7),
+            "no name": self._custom(
+                self._event(day=12, request=self._request(retailer_name="Store")),
+                8, store_number="17",
+            ),
+        }
+        shown = {
+            "own": "Costco #11", "event": "Costco #12", "request": "Kroger #13",
+            "title": "Sunoco #14", "venue": "BBQ Fest", "typed with one": "Kroger #99",
+            "no number": "Costco", "no name": "",
+        }
+        rows = {
+            r["id"]: r
+            for r in consumer_rows(self.tenant.id, date(2026, 10, 1), date(2026, 10, 31))
+        }
+        assert {k: rows[r.id]["store"] for k, r in recaps.items()} == shown
+        assert {rows[recaps[k].id]["chain"] for k in ("own", "event", "no number")} == {"Costco"}
+        for key in ("own", "event", "request", "title", "venue", "typed with one"):
+            assert _resolve_efficiency_store(recaps[key], {}) == shown[key], key
 
     @pytest.mark.django_db(transaction=True)
     def test_store_cleanup_matches_sku_scorecard_and_preserves_total(self):

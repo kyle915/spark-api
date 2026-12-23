@@ -49,7 +49,7 @@ from pilot.saved_views import (
     send_saved_report_view_digest,
 )
 from recaps import report_cache
-from recaps.models import CustomRecap, CustomRecapTemplate
+from recaps.models import CustomRecap, CustomRecapTemplate, Recap
 from recaps.weekly_digest import build_weekly_digest
 from scripts import sync_cloud_scheduler
 from spark_mcp.tools import ToolContext
@@ -534,6 +534,8 @@ def test_ai_telemetry_fail_open_when_db_blocked_and_merges_db_spend():
         assert snap["calls"] == 42
         assert snap["capExceeded"] is True
         assert ai_telemetry.is_daily_spend_cap_exceeded() is True
+    # $10 is also the default stop, so the next tests would find AI switched off.
+    cache.clear()
 
     # Verify Postgres upsert path fails open cleanly on DatabaseError.
     with (
@@ -774,7 +776,7 @@ class TestP0BugFixesDatabase(BaseGraphQLTestCase):
             start_time=anchor - timedelta(days=2),
             created_by=self.sys,
         )
-        Event.objects.create(
+        excluded_past = Event.objects.create(
             name="Dashboard Excluded Past",
             address="12 Main St",
             tenant=self.active_tenant,
@@ -792,6 +794,16 @@ class TestP0BugFixesDatabase(BaseGraphQLTestCase):
             start_time=anchor - timedelta(days=2),
             created_by=self.sys,
         )
+
+        # Events are counted from their approved recaps, as on the dashboard.
+        for event in (host_past, excluded_past):
+            Recap.objects.create(
+                name=f"Recap {event.name}",
+                event=event,
+                approved=True,
+                created_by=self.sys,
+                updated_by=self.sys,
+            )
 
         # Upcoming week: 1 real + 1 cancelled + 1 excluded_from_dashboard.
         Event.objects.create(

@@ -19,7 +19,7 @@ Powers six Account Map capabilities on ``/graphql/clients``:
      with a deterministic parser fallback.
   6. ``cleanAccountListUpload`` — smart distributor CSV / roster normalization
      (banner extraction, store-# preservation, mashed-address splitting, title
-     casing, and deduplication) via deterministic rules + ``gpt-5-mini``.
+     casing, and deduplication) via deterministic rules + ``OPENAI_MODEL_SMALL``.
 
 Compliance & privacy posture:
   - Google Maps Platform content is NEVER passed into OpenAI prompts and NEVER

@@ -38,8 +38,8 @@ Design rules (mirroring the rest of the report surface):
   with the ``tenantKpis`` chart and the text overview.
 * **Never invent a number, never dramatize an empty month.** The Momentum
   bucket compares only months that actually have activity, so the empty
-  current/future month can never become a "-100%" card. Absurd MoM % swings
-  are capped or suppressed (collection-method / sparse-base honesty).
+  current/future month can never become a "-100%" card. Whether a change is
+  shown at all is :mod:`recaps.period_change`'s call, as everywhere else.
 * **One definition per metric.** Consumers sampled ≠ samples handed out;
   when the API mirrors one into the other, Insights shows a single card.
 
@@ -53,6 +53,7 @@ from datetime import date, datetime, timedelta
 
 from django.utils import timezone
 
+from recaps.period_change import Change, percent_change, point_change
 from recaps.tenant_overview import (
     _inclusive_dates_to_window,
     _tenant_event_recap_counts_window,
@@ -63,7 +64,6 @@ from recaps.tenant_overview import (
     tenant_kpi_totals,
     tenant_monthly_trend,
     tenant_trend_program,
-    thin_period,
 )
 
 # Sentiments the frontend knows how to render. Buckets only ever set one of
@@ -73,14 +73,6 @@ _VALID_SENTIMENTS = frozenset({"positive", "neutral", "attention"})
 # A month-over-month drop at least this steep flips Momentum to "attention"
 # (a meaningful decline worth a callout) rather than plain "neutral".
 _MOMENTUM_ATTENTION_PCT = -25
-
-# Absolute MoM % beyond this is not trustworthy as organic growth (collection
-# method change / bulk import / sparse prior). Cap the chip and annotate.
-_ABSURD_PCT_THRESHOLD = 500
-
-# Prior-period engagement floor: below this AND a large ratio → suppress %.
-_SPARSE_PREV_MAX = 20
-_SPARSE_RATIO_THRESHOLD = 10
 
 # Abbreviated month names indexed 1..12 (index 0 unused), for "2026-04" -> "Apr".
 _MONTH_ABBR = (
@@ -98,45 +90,6 @@ _MONTH_ABBR = (
     "Nov",
     "Dec",
 )
-
-
-def _format_delta(latest: int, prior: int) -> str | None:
-    """Human-readable month-over-month delta string, or None when not useful.
-
-    Returns e.g. ``"+42% (1,200 -> 1,704)"`` or ``"-15% (200 -> 170)"``. When
-    the prior month is zero we can't compute a percent, so we report the raw
-    move (``"+170 (0 -> 170)"``); when both months are zero there's nothing to
-    say and we return None.
-
-    Absurd swings (``|pct| > 500``) or sparse priors are annotated rather than
-    printed as fake-precision 2000%+ figures — same honesty gate as Momentum
-    and the front-end period comparison chips.
-
-    Retained from the original AI-prompt module per request as a generic,
-    reusable month-over-month delta formatter (e.g. for any future caller that
-    wants this verbose ``"+42% (a -> b)"`` form). The Momentum bucket computes
-    its own compact ``"▲ 12% vs Apr"`` figure inline because it needs the
-    arrow + absolute-percent rendering this verbose form doesn't produce.
-    """
-    if latest == 0 and prior == 0:
-        return None
-    if prior == 0:
-        sign = "+" if latest >= 0 else ""
-        return f"{sign}{latest:,} ({prior:,} -> {latest:,})"
-    pct = round((latest - prior) / prior * 100)
-    ratio = latest / prior if prior else 0
-    if prior <= _SPARSE_PREV_MAX and ratio >= _SPARSE_RATIO_THRESHOLD and latest > prior:
-        return (
-            f"n/a ({prior:,} -> {latest:,}; base period sparse / collection changed)"
-        )
-    if abs(pct) > _ABSURD_PCT_THRESHOLD:
-        sign = "+" if pct >= 0 else "-"
-        return (
-            f"{sign}>{_ABSURD_PCT_THRESHOLD}% ({prior:,} -> {latest:,}; "
-            f"large change — may reflect new collection, not organic growth)"
-        )
-    sign = "+" if pct >= 0 else ""
-    return f"{sign}{pct}% ({prior:,} -> {latest:,})"
 
 
 def _short_month(month: str) -> str:
@@ -164,11 +117,9 @@ def _momentum_bucket(trend: list) -> dict | None:
     against a real prior month and dramatized as a collapse.
 
     * ``>= 2`` active months — compare the latest active month's engagements
-      against the previous active month's: ``▲``/``▼``/``▬`` + percent vs the
-      prior active month's short name; detail names the latest active month,
-      its engagements, and the direction. Sentiment is ``positive`` when up,
+      against the previous active month's under the shared change rule
+      (:mod:`recaps.period_change`). Sentiment is ``positive`` when up,
       ``attention`` on a meaningful drop (<= -25%), else ``neutral``.
-      Absurd / sparse swings are capped or suppressed (never 2000%+ chips).
     * ``== 1`` active month — no comparison to make; report it as the peak so
       far. Sentiment ``neutral``.
     * ``0`` active months — return None so no (misleading) card is emitted.
@@ -197,104 +148,43 @@ def _momentum_bucket(trend: list) -> dict | None:
     latest_eng = latest.engagements
     prior_eng = prior.engagements
 
-    thin = thin_period((prior_short, prior.recaps), (latest_short, latest.recaps))
-    if thin:
-        label, n = thin
-        noun = "recap" if n == 1 else "recaps"
-        return {
-            "key": "momentum",
-            "title": "Momentum",
-            "metric": f"n/a vs {prior_short}",
-            "detail": (
-                f"Engagements {latest_eng:,} in {latest.month} vs "
-                f"{prior_eng:,} in {prior.month} — {label} had only "
-                f"{n:,} {noun}; % hidden."
-            ),
-            "sentiment": "neutral",
-        }
-
-    # Percent move on engagements, latest active month vs prior active month.
-    # When the prior active month had zero engagements we can't express a
-    # percent, so fall back to a flat "▬ vs <prior>" marker rather than a
-    # bogus number — and never a negative one (the empty-month guard above
-    # already prevents the latest from being the empty tail).
-    if prior_eng == 0:
-        return {
-            "key": "momentum",
-            "title": "Momentum",
-            "metric": f"▬ vs {prior_short}",
-            "detail": (
-                f"Engagements in {latest.month}: {latest_eng:,} "
-                f"(prior active month {prior.month} had none logged)."
-            ),
-            "sentiment": "neutral",
-        }
-
-    pct = round((latest_eng - prior_eng) / prior_eng * 100)
-    ratio = latest_eng / prior_eng
-
-    # Sparse prior + huge jump → don't invent a growth rate.
-    if (
-        prior_eng <= _SPARSE_PREV_MAX
-        and ratio >= _SPARSE_RATIO_THRESHOLD
-        and latest_eng > prior_eng
-    ):
-        return {
-            "key": "momentum",
-            "title": "Momentum",
-            "metric": f"n/a vs {prior_short}",
-            "detail": (
-                f"Engagements {latest_eng:,} in {latest.month} vs "
-                f"{prior_eng:,} in {prior.month} — base period sparse / "
-                f"collection changed; % not shown."
-            ),
-            "sentiment": "neutral",
-        }
-
-    # Absurd swing off a solid prior → cap the chip, annotate the detail.
-    if abs(pct) > _ABSURD_PCT_THRESHOLD:
-        arrow = "▲" if pct > 0 else "▼"
-        direction = "up" if pct > 0 else "down"
-        sentiment = (
-            "attention"
-            if pct <= _MOMENTUM_ATTENTION_PCT
-            else ("positive" if pct > 0 else "neutral")
-        )
-        return {
-            "key": "momentum",
-            "title": "Momentum",
-            "metric": f"{arrow} >{_ABSURD_PCT_THRESHOLD}% vs {prior_short}",
-            "detail": (
-                f"Engagements {direction} sharply in {latest.month} "
-                f"({latest_eng:,} vs {prior_eng:,} in {prior.month}). "
-                f"Large change — may reflect new collection, not organic growth."
-            ),
-            "sentiment": sentiment,
-        }
-
-    if pct > 0:
-        arrow = "▲"
-        direction = "up"
-        sentiment = "positive"
-    elif pct < 0:
-        arrow = "▼"
-        direction = "down"
-        sentiment = "attention" if pct <= _MOMENTUM_ATTENTION_PCT else "neutral"
-    else:
-        arrow = "▬"
-        direction = "flat"
-        sentiment = "neutral"
-
-    metric = f"{arrow} {abs(pct)}% vs {prior_short}"
-    detail = (
-        f"Engagements {direction} {abs(pct)}% in {latest.month} "
-        f"({latest_eng:,} vs {prior_eng:,} in {prior.month})."
+    change = percent_change(
+        latest_eng,
+        prior_eng,
+        current_count=latest.recaps,
+        previous_count=prior.recaps,
+        prior_label=prior_short,
     )
+    return _momentum_card(
+        change,
+        prior_short,
+        f"{latest_eng:,} engagements in {latest.month} vs {prior_eng:,} in {prior.month}",
+    )
+
+
+def _momentum_card(change: Change, prior_label: str, lead: str) -> dict:
+    """The Momentum card for one :mod:`recaps.period_change` result. ``lead``
+    names both raw numbers; the note says why when no change may be shown."""
+    sentiment = "neutral"
+    if change.kind == "large":
+        metric = change.label
+        sentiment = "positive"
+    elif change.kind == "flat":
+        metric = f"No change vs {prior_label}"
+    elif change.kind == "change":
+        up = change.direction == "up"
+        metric = f"{'▲' if up else '▼'} {change.label.lstrip('+-')} vs {prior_label}"
+        if up:
+            sentiment = "positive"
+        elif (change.value or 0) <= _MOMENTUM_ATTENTION_PCT:
+            sentiment = "attention"
+    else:
+        metric = f"n/a vs {prior_label}"
     return {
         "key": "momentum",
         "title": "Momentum",
         "metric": metric,
-        "detail": detail,
+        "detail": f"{lead}. {change.note}".strip(),
         "sentiment": sentiment,
     }
 
@@ -316,8 +206,7 @@ def _sales_momentum_bucket(
     """Units sold month-to-date vs the same days of the prior month.
 
     Like-for-like on purpose: comparing a 3-day-old month with a whole prior
-    month is what printed "▼ 74% vs Sep" on Oct 3. Either span under
-    :data:`SPARSE_BASE_MIN_RECAPS` recaps hides the % and says why.
+    month is what printed "▼ 74% vs Sep" on Oct 3.
     """
     today = today or timezone.localdate()
     cur_start = today.replace(day=1)
@@ -341,61 +230,28 @@ def _sales_momentum_bucket(
         f"{prev_units:,} {prev_label}"
     )
 
-    thin = thin_period((prev_label, prev["recaps"]), (cur_label, cur["recaps"]))
-    if thin:
-        label, n = thin
-        noun = "recap" if n == 1 else "recaps"
-        return {
-            "key": "momentum",
-            "title": "Momentum",
-            "metric": f"n/a vs {prev_label}",
-            "detail": f"{lead} — {label} had only {n:,} {noun}; % hidden.",
-            "sentiment": "neutral",
-        }
-
-    conv = ""
+    # The rate is per person, so its base is people ("consumers_sampled" is
+    # the whole conversion base, dry demos included).
+    points = point_change(
+        cur["conversion_pct"],
+        prev["conversion_pct"],
+        current_count=cur["recaps"],
+        previous_count=prev["recaps"],
+        current_base=cur["consumers_sampled"],
+        previous_base=prev["consumers_sampled"],
+    )
     if cur["conversion_pct"] is not None and prev["conversion_pct"] is not None:
-        pts = round(cur["conversion_pct"] - prev["conversion_pct"], 1)
-        conv = (
-            f" · conversion {cur['conversion_pct']}% vs "
-            f"{prev['conversion_pct']}% ({pts:+.1f} pts)"
-        )
-
-    if prev_units == 0:
-        return {
-            "key": "momentum",
-            "title": "Momentum",
-            "metric": f"▬ vs {prev_label}",
-            "detail": f"{lead}{conv}.",
-            "sentiment": "neutral",
-        }
-
-    pct = round((cur_units - prev_units) / prev_units * 100)
-    arrow = "▲" if pct > 0 else ("▼" if pct < 0 else "▬")
-    if pct > 0:
-        sentiment = "positive"
-    elif pct <= _MOMENTUM_ATTENTION_PCT:
-        sentiment = "attention"
-    else:
-        sentiment = "neutral"
-    if abs(pct) > _ABSURD_PCT_THRESHOLD:
-        return {
-            "key": "momentum",
-            "title": "Momentum",
-            "metric": f"{arrow} >{_ABSURD_PCT_THRESHOLD}% vs {prev_label}",
-            "detail": (
-                f"{lead}{conv}. Large change — may reflect new collection, "
-                f"not organic growth."
-            ),
-            "sentiment": sentiment,
-        }
-    return {
-        "key": "momentum",
-        "title": "Momentum",
-        "metric": f"{arrow} {abs(pct)}% vs {prev_label}",
-        "detail": f"{lead}{conv}.",
-        "sentiment": sentiment,
-    }
+        lead += f" · conversion {cur['conversion_pct']}% vs {prev['conversion_pct']}%"
+        if points.kind == "change":
+            lead += f" ({points.label})"
+    change = percent_change(
+        cur_units,
+        prev_units,
+        current_count=cur["recaps"],
+        previous_count=prev["recaps"],
+        prior_label=prev_label,
+    )
+    return _momentum_card(change, prev_label, lead)
 
 
 def _sales_buckets(
@@ -419,10 +275,12 @@ def _sales_buckets(
         return []
 
     sampled = m["consumers_sampled"]
-    demos = m["demos"]
+    # Distinct events behind the conversion rate, so it can be fewer than the
+    # brand's Events total.
+    events = m["demos"]
     reach_detail = (
-        f"{sampled:,} consumers sampled across {demos:,} "
-        f"demo{'' if demos == 1 else 's'}"
+        f"{sampled:,} consumers sampled across {events:,} "
+        f"event{'' if events == 1 else 's'} counted for conversion"
     )
     if m["dry_demos"]:
         reach_detail += (

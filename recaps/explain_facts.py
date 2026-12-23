@@ -20,7 +20,7 @@ READ-ONLY. No ambassador name is read here, so none can reach a sentence.
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date
 
 from django.db.models import Sum
 from django.db.models.functions import Coalesce
@@ -123,13 +123,13 @@ def _compute_recap_facts(
     distributor_ids: list[int] | None = None,
 ) -> list[dict]:
     from events.map_points import is_lookup_worthy, normalise_address
-    from events.market import parse_address_geo
+    from events.market import parse_address_geo, tidy_city
     from events.retailer_aliases import accepted_alias_map
     from recaps.consumer_breakdown import _store, consumer_rows, place_from_walkin_title
 
     window = _inclusive_dates_to_window(start, end)
-    # Accepted store-name aliases, so a sentence names a store the way the
-    # by-store chart does. Empty for most tenants.
+    # The tenant's store names, so a sentence names a store the way the
+    # by-store chart does.
     aliases = accepted_alias_map(tenant_id)
     rows: dict[tuple[str, int], dict] = {}
     for kind, model, tenant_filter in (
@@ -170,11 +170,12 @@ def _compute_recap_facts(
                 "event_id": event_id,
                 "day": day.date(),
                 "store": store,
+                "chain": "",
                 "title_place": title_place,
                 "title_place_kind": title_kind,
                 "place": normalise_address(address) if is_lookup_worthy(address) else "",
                 "state": (state or geo.state_code or "").upper(),
-                "city": (geo.city or "").strip(),
+                "city": tidy_city(geo.city),
                 "consumers": None,
                 "base": None,
                 "units": None,
@@ -188,10 +189,13 @@ def _compute_recap_facts(
         states=states,
         chains=chains,
         distributor_ids=distributor_ids,
+        include_unsampled=True,
     ):
         held = rows.get((row["kind"], row["id"]))
         if held is not None:
-            held["consumers"] = int(row["consumers"] or 0)
+            held["chain"] = row["chain"]
+            if row["sampled"]:
+                held["consumers"] = int(row["consumers"] or 0)
 
     conv_kw: dict = {
         "detail": True,
@@ -226,8 +230,10 @@ def recap_facts(
     distributor_ids: list[int] | None = None,
 ) -> list[dict]:
     """One dict per recap: ``kind``, ``id``, ``event_id``, ``day``, ``store``
-    (the retailer name the store chart uses, may be blank), ``place`` (the
-    folded street address, blank when there is none), ``state``, ``city``,
+    (the retailer name the store chart uses, may be blank), ``chain`` (the
+    retailer list's row the recap is counted in, blank for an event venue),
+    ``place`` (the folded street address, blank when there is none),
+    ``state``, ``city``,
     ``consumers`` (None when the recap recorded none), and ``base`` /
     ``units`` (None when the recap is not in the conversion rate).
 
@@ -243,7 +249,7 @@ def recap_facts(
     norm_chains = sorted(normalize_chains(chains), key=str.casefold)
     norm_dist = sorted({int(d) for d in distributor_ids}) if distributor_ids else []
     cached = cached_tenant_report(
-        "recap_facts",
+        "recap_facts_v2",  # rows carry ``chain``
         int(tenant_id),
         {
             "start": start.isoformat() if start else "",
@@ -487,13 +493,6 @@ def product_facts(
         )
     out.sort(key=lambda p: (-p["samples"], p["label"].casefold()))
     return out
-
-
-def previous_window(start: date, end: date) -> tuple[date, date]:
-    """The window of the same length that ends the day before ``start``."""
-    days = (end - start).days + 1
-    prev_end = start - timedelta(days=1)
-    return prev_end - timedelta(days=days - 1), prev_end
 
 
 def state_names(codes) -> dict[str, str]:

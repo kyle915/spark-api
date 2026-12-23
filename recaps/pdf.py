@@ -23,6 +23,9 @@ from recaps.drop_off_locations import (
     sku_label,
 )
 from events.event_confirmations import PRODUCT_CATEGORY_SEPARATOR
+from events.market import tidy_city
+from events.retailer_aliases import accepted_alias_map
+from recaps.catalog_hygiene import clean_store_display_name
 from recaps.products_sampled import is_products_sampled_field
 from recaps.sample_qty import sample_qty_labels
 from recaps.shared_answers import is_private_label, shared_answer
@@ -1020,7 +1023,22 @@ def _venue_from_custom_fields(recap) -> str:
     return ""
 
 
-def _pdf_title(recap, *, venue_hint: str | None = None) -> str:
+def _store_label(recap, name: str, name_maps: dict[int, dict]) -> str:
+    """A store's name as the brand's reports show it. ``name_maps`` holds each
+    brand's names, so one document reads them once."""
+    tenant_id = getattr(recap, "tenant_id", None) or getattr(
+        getattr(recap, "event", None), "tenant_id", None
+    )
+    if not name or not isinstance(tenant_id, int):
+        return name
+    if tenant_id not in name_maps:
+        name_maps[tenant_id] = accepted_alias_map(tenant_id)
+    return clean_store_display_name(name, name_maps[tenant_id]) or name
+
+
+def _pdf_title(
+    recap, *, venue_hint: str | None = None, name_maps: dict[int, dict]
+) -> str:
     """Store / venue (and city) when known, otherwise the recap name without
     the leading date or verbose geocoded state+ZIP suffix."""
     retailer = _event_retailer(recap)
@@ -1030,8 +1048,8 @@ def _pdf_title(recap, *, venue_hint: str | None = None) -> str:
     ).strip()
     if not retailer_name:
         retailer_name = (venue_hint or "").strip() or _venue_from_custom_fields(recap)
-    city = _recap_city(recap)
-    city_name = (getattr(city, "name", None) or "").strip()
+    retailer_name = _store_label(recap, retailer_name, name_maps)
+    city_name = tidy_city(getattr(_recap_city(recap), "name", None))
     if retailer_name:
         if city_name and city_name.lower() not in retailer_name.lower():
             return f"{retailer_name} · {city_name}"
@@ -1245,7 +1263,9 @@ def build_recap_pdf_html(
     include_internal_notes: bool = False,
     venue_hint: str | None = None,
     seen_campaign_hashes: list[tuple[str | None, int | None]] | None = None,
+    name_maps: dict[int, dict] | None = None,
 ) -> str:
+    name_maps = {} if name_maps is None else name_maps
     # Image-type custom fields (e.g. "Product Purchase Receipt (Image)")
     # store a GCS blob path as their value. The resolver pre-fetches those
     # blobs into `custom_field_images` ({blob_path: image_bytes}); when a
@@ -1312,7 +1332,9 @@ def build_recap_pdf_html(
         if clean_num.isdigit():
             headline_numbers.add(int(clean_num))
     resolved_title_for_recap = (
-        _pdf_title(recap, venue_hint=venue_hint) if is_custom_recap else safe(recap.name)
+        _pdf_title(recap, venue_hint=venue_hint, name_maps=name_maps)
+        if is_custom_recap
+        else safe(recap.name)
     )
     redundant_names = {
         _recap_brand_name(recap),
@@ -1421,7 +1443,7 @@ def build_recap_pdf_html(
 
         event_obj = getattr(recap, "event", None)
         location_bits = [
-            (getattr(_recap_city(recap), "name", None) or "").strip(),
+            tidy_city(getattr(_recap_city(recap), "name", None)),
             (getattr(_event_state(recap), "name", None) or "").strip(),
         ]
         location = ", ".join(b for b in location_bits if b)
@@ -1434,6 +1456,7 @@ def build_recap_pdf_html(
             if retailer_obj is not None
             else ((venue_hint or "").strip() or _venue_from_custom_fields(recap))
         )
+        retailer_label = _store_label(recap, retailer_label, name_maps)
         engagements_cell_val = _engagements_text(recap)
         if client_safe and engagements_cell_val and engagements_cell_val in {v for _, v in metrics}:
             engagements_cell_val = ""
@@ -2392,7 +2415,7 @@ def _resolve_campaign_venue_hints(recap_objs: list) -> dict[int, str]:
 
 
 def _market_short_label(recap) -> str:
-    city = (getattr(_recap_city(recap), "name", None) or "").strip()
+    city = tidy_city(getattr(_recap_city(recap), "name", None))
     st_obj = _event_state(recap)
     st_code = (getattr(st_obj, "code", None) or getattr(st_obj, "abbreviation", None) or "").strip()
     st_name = (getattr(st_obj, "name", None) or "").strip()
@@ -2461,6 +2484,7 @@ def _extract_campaign_cover_highlights(
     venue_hints: dict[int, str],
     *,
     max_items: int = 3,
+    name_maps: dict[int, dict],
 ) -> list[tuple[str, str, bool]]:
     """Extract up to ``max_items`` concise, client-safe qualitative highlights
     across the campaign's recaps as ``(snippet, attribution, is_quote)``.
@@ -2488,7 +2512,7 @@ def _extract_campaign_cover_highlights(
             _related_items(recap, "custom_field_value")
         )
         loc_label = (
-            _pdf_title(recap, venue_hint=venue_hints.get(idx))
+            _pdf_title(recap, venue_hint=venue_hints.get(idx), name_maps=name_maps)
             if is_custom
             else (
                 format_object_name(getattr(recap, "retailer", None))
@@ -2585,6 +2609,7 @@ def build_campaign_report_pdf(
     date_range = _format_date_range(recap_objs)
     count = len(recap_objs)
     venue_hints = _resolve_campaign_venue_hints(recap_objs)
+    name_maps: dict[int, dict] = {}
 
     primary_total = totals["total_consumer"]
     if primary_total <= 0:
@@ -2684,7 +2709,7 @@ def build_campaign_report_pdf(
         hero_strip_html = f'<div class="cover-photos {cols_cls}">{hero_imgs}</div>'
 
     cover_highlights = _extract_campaign_cover_highlights(
-        recap_objs, venue_hints, max_items=3
+        recap_objs, venue_hints, max_items=3, name_maps=name_maps
     )
     highlights_html = ""
     if cover_highlights:
@@ -2717,7 +2742,7 @@ def build_campaign_report_pdf(
             _related_items(recap, "custom_field_value")
         )
         loc_title = (
-            _pdf_title(recap, venue_hint=venue_hints.get(idx))
+            _pdf_title(recap, venue_hint=venue_hints.get(idx), name_maps=name_maps)
             if is_custom
             else (
                 format_object_name(getattr(recap, "retailer", None))
@@ -2824,6 +2849,7 @@ def build_campaign_report_pdf(
                 client_safe=not include_internal_notes,
                 include_internal_notes=include_internal_notes,
                 venue_hint=venue_hints.get(idx),
+                name_maps=name_maps,
                 seen_campaign_hashes=seen_campaign_hashes,
             )
         )

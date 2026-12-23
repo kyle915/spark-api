@@ -27,6 +27,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+from collections.abc import Callable
 from typing import Any
 
 from django.core.management import call_command
@@ -2075,7 +2076,14 @@ class NormalizeRecapLocationsView(View):
     (YYYY-MM-DD, event date, inclusive), after_id (only recaps with a larger
     id), limit, use_ai (default true), max_ai_calls (per call), time_budget
     (seconds, default 200, max 240), show (per-recap rows returned, default
-    300).
+    300), max_web_lookups (paid web searches for store numbers in this call,
+    one per store; default 20, max 100, 0 = none).
+
+    Store numbers: `store_numbers` in the answer counts, per chain, the recaps
+    with a number, what each step fills, and the stores left to look up on the
+    chain's website. A dry run makes no web lookup and only counts them. With
+    `apply=true`, call again until `store_numbers.web.stores_left` stops
+    falling: a store is looked up once and the outcome is remembered.
 
     BOUNDED: no new batch starts after `time_budget` seconds, so a call
     returns before Cloud Run's 300 s limit however big the tenant is; what
@@ -2107,6 +2115,8 @@ class NormalizeRecapLocationsView(View):
         from recaps.recap_location import (
             CRON_TIME_BUDGET_S,
             DEFAULT_MAX_AI_CALLS,
+            DEFAULT_MAX_WEB_LOOKUPS,
+            MAX_WEB_LOOKUPS,
             resolve_tenant,
             run,
         )
@@ -2137,6 +2147,13 @@ class NormalizeRecapLocationsView(View):
                     {"ok": False, "error": "bad time_budget (expected seconds)"}, status=400
                 )
         budget = min(max(budget, 1.0), 240.0)
+        lookups = DEFAULT_MAX_WEB_LOOKUPS
+        if _str("max_web_lookups"):
+            lookups = _int("max_web_lookups")
+            if lookups is None or lookups < 0:
+                return JsonResponse(
+                    {"ok": False, "error": "bad max_web_lookups (expected 0 or more)"}, status=400
+                )
         try:
             report = run(
                 tenant,
@@ -2148,6 +2165,7 @@ class NormalizeRecapLocationsView(View):
                 apply=apply,
                 use_ai=_bool("use_ai", default=True),
                 max_ai_calls=_int("max_ai_calls") or DEFAULT_MAX_AI_CALLS,
+                max_web_lookups=min(lookups, MAX_WEB_LOOKUPS),
             )
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("normalize-recap-locations cron failed")
@@ -6346,6 +6364,91 @@ class PrebuildFeedbackThemesView(View):
         return JsonResponse({"ok": True, "endpoint": "prebuild-feedback-themes"})
 
 
+class _CatchUpView(View):
+    """A one-off catch-up that somebody starts by hand. Nothing schedules it.
+
+    It only counts unless ``apply`` is exactly ``true``. A run that reads is
+    small, so it ends inside Cloud Run's 900 second limit: run it again for the
+    rest. A brand or limit that is not a whole number is refused, so a typing
+    mistake never widens a paid run.
+
+    Params: apply ("true"), tenant (int id, blank = every brand), limit (int).
+    """
+
+    slug = ""
+    command = ""
+    default_limit = 20
+    max_limit = 50
+
+    def _extra_args(self, param: Callable[[str], str]) -> list[str]:
+        return []
+
+    def _run_sync(self, request: HttpRequest) -> HttpResponse:
+        def _param(name: str) -> str:
+            return (request.GET.get(name) or request.POST.get(name) or "").strip()
+
+        apply = _param("apply") == "true"
+        tenant, limit = _param("tenant"), _param("limit") or str(self.default_limit)
+        for name, value in (("tenant", tenant), ("limit", limit)):
+            if value and not (value.isascii() and value.isdigit() and int(value) > 0):
+                return JsonResponse({"ok": False, "error": f"bad-{name}"}, status=400)
+        args = ["--limit", str(min(int(limit), self.max_limit))]
+        args += ["--tenant", tenant] if tenant else []
+        args += ["--apply"] if apply else []
+        args += self._extra_args(_param)
+        out = io.StringIO()
+        with cron_advisory_lock(self.slug) as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                call_command(self.command, *args, stdout=out, stderr=out)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("%s failed", self.slug)
+                return JsonResponse(
+                    {"ok": False, "error": "command-failed", "detail": str(exc),
+                     "log": out.getvalue()},
+                    status=500,
+                )
+        return JsonResponse({"ok": True, "applied": apply, "log": out.getvalue()})
+
+    async def post(self, request: HttpRequest) -> HttpResponse:
+        from utils.db import run_offthread
+
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+        return await run_offthread(self._run_sync, request)
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class ReadMissedRecapCommentsView(_CatchUpView):
+    """POST `/internal/cron/read-missed-recap-comments`.
+
+    Fires `read_missed_recap_comments`: shopper comments on approved recaps
+    that Spark never read. Extra param: retry_empty ("true") also reads the
+    ones that gave nothing before.
+    """
+
+    slug = "read-missed-recap-comments"
+    command = "read_missed_recap_comments"
+
+    def _extra_args(self, param: Callable[[str], str]) -> list[str]:
+        args = ["--max-seconds", "600"]
+        return [*args, "--retry-empty"] if param("retry_empty") == "true" else args
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class ReadTaggedShelfPhotosView(_CatchUpView):
+    """POST `/internal/cron/read-tagged-shelf-photos`.
+
+    Fires `read_tagged_shelf_photos`: older shelf photos filed in another
+    photo section. The reader itself stops after four minutes.
+    """
+
+    slug = "read-tagged-shelf-photos"
+    command = "read_tagged_shelf_photos"
+
+
 @method_decorator(csrf_exempt, name="dispatch")
 class GeocodeEventsView(View):
     """POST `/internal/cron/geocode-events`.
@@ -6543,6 +6646,8 @@ def _registered_views() -> dict[str, Any]:
         "score-recap-photos": ScoreRecapPhotosView,
         "build-recap-decks": BuildRecapDecksView,
         "read-shelf-photos": ReadShelfPhotosView,
+        "read-missed-recap-comments": ReadMissedRecapCommentsView,
+        "read-tagged-shelf-photos": ReadTaggedShelfPhotosView,
         "campaign-to-date": CampaignToDateView,
         "dedupe-skills": DedupeSkillsView,
         "purge-walkin-event": PurgeWalkinEventView,

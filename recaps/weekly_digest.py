@@ -2,10 +2,9 @@
 
 Assembles the payload for the client weekly digest email:
 
-  1. **This week at a glance** — KPI totals + activation / recap counts over the
-     trailing 7 days. KPIs are windowed on ``created_at`` (the same anchor the
-     period-comparison card uses), so the digest can never drift from the
-     in-app numbers.
+  1. **This week at a glance** — KPI totals + event / recap counts from
+     approved recaps of events dated in the trailing 7 days: the counts the
+     dashboard shows for those dates.
   2. **Coming up (next 7 days)** — upcoming events ordered by ``start_time``.
 
 Pure read path: every total is a DB aggregate; only the bounded "coming up"
@@ -80,6 +79,7 @@ class WeeklyDigest:
 
     # Section 1 — this week at a glance
     kpis: TenantKpiTotals
+    # Events with at least one approved recap, and those approved recaps.
     completed_activations: int
     recaps_filed: int
 
@@ -135,25 +135,12 @@ def build_weekly_digest(
     horizon = now + datetime.timedelta(days=7)
     window = (start, now)
 
-    # Section 1 — KPI totals + recap count over the trailing window. These are
-    # the same aggregates the period-comparison card and Insights use.
+    # Section 1 — KPI totals + event and recap counts over the trailing window.
+    # These are the same aggregates the period-comparison card and Insights use.
     kpis = _tenant_kpi_totals_window(tenant_id, window)
-    _events_created, recaps_filed = _tenant_event_recap_counts_window(
+    completed_activations, recaps_filed = _tenant_event_recap_counts_window(
         tenant_id, window
     )
-
-    # "Completed activations" = events that actually HAPPENED this week
-    # (``start_time`` in the trailing window) — what a client reads as "what
-    # ran". Deliberately distinct from the created_at-anchored recap count
-    # above (a recap can be filed days after the event).
-    completed_activations = Event.objects.filter(
-        active_event_q(""),
-        tenant_id=tenant_id,
-        start_time__gte=start,
-        start_time__lt=now,
-        co_activation_host__isnull=True,
-        exclude_from_dashboard=False,
-    ).count()
 
     # Section 2 — coming up in the next 7 days, soonest first.
     upcoming_qs = Event.objects.filter(

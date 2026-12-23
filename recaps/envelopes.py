@@ -867,9 +867,9 @@ class ClientWeeklyDigestMailer(Mailer):
         d = self.digest
         if d.recaps_filed:
             tail = (
-                f"{d.recaps_filed} recaps last week"
+                f"{d.recaps_filed} approved recaps last week"
                 if d.recaps_filed != 1
-                else "1 recap last week"
+                else "1 approved recap last week"
             )
         elif d.upcoming_total:
             tail = f"{d.upcoming_total} coming up"

@@ -52,6 +52,9 @@ SETTING_LABELS = {
 }
 
 ISSUES = ("blurry", "dark", "overexposed", "low_resolution")
+# The ones that make a photo a poor one: what "hide poor photos" leaves out of
+# a search, and what never leads a page (``recaps/photo_rank.py``).
+POOR_ISSUES = ("blurry", "dark", "overexposed", "low_resolution")
 ISSUE_LABELS = {
     "blurry": "Blurry",
     "dark": "Too dark",

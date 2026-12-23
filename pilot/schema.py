@@ -10,11 +10,26 @@ import strawberry
 from asgiref.sync import sync_to_async
 
 from django.conf import settings
-from django.db.models import Prefetch
+from django.db.models import (
+    BooleanField,
+    Exists,
+    ExpressionWrapper,
+    OuterRef,
+    Prefetch,
+    Q,
+)
 from utils.db import run_offthread
+from utils.graphql.ba_privacy import (
+    BaViewer,
+    shown_contacts,
+    shown_user_contact,
+    viewer_for,
+)
 from events.models import Event, EventType, Product, Retailer
+from events.retailer_aliases import accepted_alias_map
 from pilot.actions import (
     SavedRecord,
+    build_known_stores_map,
     build_weekly_buyer_store_report,
     complete_rebook_return_visit,
     create_store_recommendation_action,
@@ -23,6 +38,7 @@ from pilot.actions import (
     reassign_store_action_provider,
     respond_store_action,
     saved_action_records,
+    saved_store_keys,
     verify_restock_action,
 )
 from pilot.costs import (
@@ -141,7 +157,8 @@ from pilot.workspaces import (
     set_provider_source_inclusion,
     switch_workspace_context,
 )
-from tenants.models import Tenant
+from recaps.chain_names import in_chains
+from tenants.models import Role, Tenant
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import (
     StrictIsAuthenticated,
@@ -179,6 +196,17 @@ def _access_for_info(
     if tenant is None:
         tenant = resolve_tenant_from_request(user, req)
     return resolve_workspace_access(user, tenant=tenant, request=req)
+
+
+def _snapshot_access(
+    info: strawberry.Info, tenant_id: strawberry.ID | None = None
+) -> ResolvedWorkspaceAccess:
+    """The caller's access to the Executive snapshot, which adds up the whole
+    brand: for Ignite and the brand's own logins."""
+    access = _access_for_info(info, tenant_id=tenant_id)
+    if not access.can_view_brand_consolidated:
+        raise PermissionError("Outside providers cannot view the Executive snapshot.")
+    return access
 
 
 @strawberry.type
@@ -379,6 +407,11 @@ class PortfolioBrandRow:
     upcoming_shifts: int
     pending_recaps: int
     pos_active_imports: int
+    # Events with an approved recap. Two recaps on one event count once.
+    events_approved: int = 0
+    # The two counts conversion_pct is made from.
+    conversion_sold: int = 0
+    conversion_base: int = 0
 
 
 @strawberry.type
@@ -406,6 +439,11 @@ class MultiBrandPortfolioView:
     consumers_sampled_delta_pct: float | None = None
     units_sold_delta_pct: float | None = None
     conversion_delta_pp: float | None = None
+    total_events_approved: int = 0
+    prior_total_events_approved: int = 0
+    # The two counts overall_conversion_pct is made from.
+    total_conversion_sold: int = 0
+    total_conversion_base: int = 0
 
 
 @strawberry.type
@@ -1124,7 +1162,7 @@ class BillingTestCheckOutcome:
 
 
 def _serialize_action(
-    act: StoreRecommendationAction, saved: SavedRecord
+    act: StoreRecommendationAction, saved: SavedRecord, viewer: BaViewer
 ) -> StoreActionItem:
     return StoreActionItem(
         uuid=str(act.uuid),
@@ -1140,7 +1178,7 @@ def _serialize_action(
         previous_provider_name=(
             act.previous_provider.name if act.previous_provider else None
         ),
-        owner_email=act.owner.email if act.owner else None,
+        owner_email=shown_user_contact(viewer, act.owner) if act.owner else None,
         target_date=act.target_date.isoformat() if act.target_date else None,
         due_date=act.due_date.isoformat() if act.due_date else None,
         hold_reason=act.hold_reason,
@@ -1332,15 +1370,40 @@ class PilotQueries:
                             )
                         )
                 if want_audits:
-                    for log in (
-                        WorkspaceAuditLog.objects.select_related("actor")
-                        .filter(tenant=access.tenant)
-                        .order_by("-created_at")[:60]
-                    ):
+                    logs = WorkspaceAuditLog.objects.select_related("actor").filter(
+                        tenant=access.tenant
+                    )
+                    if not access.is_ignite_admin:
+                        # Staff only: a row per shelf photo read, unapproved
+                        # recaps included, and who joined a gig's waitlist.
+                        logs = logs.exclude(
+                            category__in=["shelf_telemetry", "jobboard_waitlist"]
+                        )
+                    # An ambassador is not named unless they are a member here too.
+                    # Booking one adds a TenantedUser row, so that does not count.
+                    logs = logs.annotate(
+                        by_ambassador=ExpressionWrapper(
+                            Q(actor__is_staff=False, actor__is_superuser=False)
+                            & (
+                                Q(actor__role=None)
+                                | Q(actor__role__slug=Role.AMBASSADOR_SLUG)
+                            )
+                            & ~Exists(
+                                WorkspaceMembership.objects.filter(
+                                    tenant=access.tenant, user=OuterRef("actor")
+                                )
+                            ),
+                            output_field=BooleanField(),
+                        )
+                    )
+                    for log in logs.order_by("-created_at")[:60]:
+                        named = log.actor and (
+                            access.is_ignite_admin or not getattr(log, "by_ambassador")
+                        )
                         audits_out.append(
                             WorkspaceAuditItem(
                                 uuid=str(log.uuid),
-                                actor_email=log.actor.email if log.actor else None,
+                                actor_email=log.actor.email if named else None,
                                 category=log.category,
                                 action=log.action,
                                 summary=log.summary,
@@ -1627,7 +1690,11 @@ class PilotQueries:
             if p_end:
                 qs = qs.filter(visit_date__lte=p_end)
             if store_key:
-                qs = qs.filter(store_key=store_key)
+                qs = qs.filter(
+                    store_key__in=saved_store_keys(
+                        build_known_stores_map(access.tenant), store_key
+                    )
+                )
             if provider_uuid and access.can_view_brand_consolidated:
                 qs = qs.filter(primary_provider__uuid=provider_uuid)
 
@@ -1920,6 +1987,21 @@ class PilotQueries:
                     required_plan=exc.required_plan,
                 )
             notices = list_operational_field_notices(access)
+            viewer = viewer_for(staff=access.is_ignite_admin)
+            audits = {e.pk: list(getattr(e, "audits").all()) for e in excs}
+            # Assigning an owner writes their address into the note.
+            named = shown_contacts(
+                viewer,
+                [
+                    text
+                    for e in excs
+                    for text in (
+                        e.clarification_note,
+                        e.resolution_reason,
+                        *(au.note for au in audits[e.pk]),
+                    )
+                ],
+            )
 
             exception_items: list[FinanceExceptionItem] = []
             for e in excs:
@@ -1962,21 +2044,25 @@ class PilotQueries:
                             e.provider.name if e.provider else None
                         ),
                         owner_user_id=e.owner_id,
-                        owner_email=e.owner.email if e.owner else None,
-                        clarification_note=e.clarification_note,
-                        resolution_reason=e.resolution_reason,
+                        owner_email=(
+                            shown_user_contact(viewer, e.owner) if e.owner else None
+                        ),
+                        clarification_note=named(e.clarification_note),
+                        resolution_reason=named(e.resolution_reason),
                         created_at=e.created_at.isoformat(),
                         audits=[
                             FinanceExceptionAuditItem(
                                 uuid=str(au.uuid),
                                 actor_email=(
-                                    au.actor.email if au.actor else None
+                                    shown_user_contact(viewer, au.actor)
+                                    if au.actor
+                                    else None
                                 ),
                                 action=au.action,
-                                note=au.note,
+                                note=named(au.note),
                                 created_at=au.created_at.isoformat(),
                             )
-                            for au in e.audits.all()
+                            for au in audits[e.pk]
                         ],
                         dispute_pack=FinanceDisputePack(
                             summary=pack["summary"],
@@ -2147,6 +2233,7 @@ class PilotQueries:
                         tenant=access.tenant
                     ).order_by("-created_at")[:30]
                 ]
+                names = accepted_alias_map(access.tenant.id) if norm_chains else None
                 unmatched_qs = RetailerSalesRow.objects.select_related(
                     "sales_import", "retailer_store__location__state"
                 ).filter(
@@ -2170,6 +2257,7 @@ class PilotQueries:
                             store_meta=st_meta,
                             state_set=st_set,
                             chain_needles=ch_needles,
+                            aliases=names,
                         )
                     ][:100]
                 else:
@@ -2203,7 +2291,11 @@ class PilotQueries:
                     visit_date__lte=eff_end,
                 )
                 if store_key:
-                    visits_qs = visits_qs.filter(store_key=store_key)
+                    visits_qs = visits_qs.filter(
+                        store_key__in=saved_store_keys(
+                            build_known_stores_map(access.tenant), store_key
+                        )
+                    )
                 if access.is_provider_scoped and access.provider_id:
                     visits_qs = visits_qs.filter(primary_provider_id=access.provider_id)
                 scoped_visits = list(visits_qs)
@@ -2221,15 +2313,11 @@ class PilotQueries:
                         in st_set
                     ]
                 if norm_chains:
-                    ch_low = [c.casefold() for c in norm_chains]
                     scoped_visits = [
                         v
                         for v in scoped_visits
-                        if any(
-                            ch in (v.chain_label or "").casefold()
-                            or ch in (v.store_label or "").casefold()
-                            or ch in (v.chain_key or "").casefold()
-                            for ch in ch_low
+                        if in_chains(
+                            v.chain_label or v.store_label, norm_chains, names, v.address
                         )
                     ]
 
@@ -2358,10 +2446,15 @@ class PilotQueries:
                     return []
                 qs = qs.filter(provider=access.provider)
             if store_key:
-                qs = qs.filter(store_key=store_key)
+                qs = qs.filter(
+                    store_key__in=saved_store_keys(
+                        build_known_stores_map(access.tenant), store_key
+                    )
+                )
             actions = list(qs.order_by("-created_at")[:100])
             saved = saved_action_records(access, actions)
-            return [_serialize_action(a, saved[a.id]) for a in actions]
+            viewer = viewer_for(staff=access.is_ignite_admin)
+            return [_serialize_action(a, saved[a.id], viewer) for a in actions]
 
         return await run_offthread(_run)
 
@@ -2500,6 +2593,10 @@ class PilotQueries:
                 consumers_sampled_delta_pct=data.get("consumers_sampled_delta_pct"),
                 units_sold_delta_pct=data.get("units_sold_delta_pct"),
                 conversion_delta_pp=data.get("conversion_delta_pp"),
+                total_events_approved=int(data["total_events_approved"]),
+                prior_total_events_approved=int(data["prior_total_events_approved"]),
+                total_conversion_sold=int(data["total_conversion_sold"]),
+                total_conversion_base=int(data["total_conversion_base"]),
                 brands=[
                     PortfolioBrandRow(
                         tenant_id=strawberry.ID(str(b["tenant_id"])),
@@ -2515,6 +2612,9 @@ class PilotQueries:
                         upcoming_shifts=int(b["upcoming_shifts"]),
                         pending_recaps=int(b["pending_recaps"]),
                         pos_active_imports=int(b["pos_active_imports"]),
+                        events_approved=int(b["events_approved"]),
+                        conversion_sold=int(b["conversion_sold"]),
+                        conversion_base=int(b["conversion_base"]),
                     )
                     for b in data["brands"]
                 ],
@@ -3006,7 +3106,7 @@ class PilotQueries:
                 resolve_snapshot_recipients,
             )
 
-            access = _access_for_info(info, tenant_id=tenant_id)
+            access = _snapshot_access(info, tenant_id=tenant_id)
             can_manage = bool(
                 access.is_brand_admin or access.is_ignite_admin or access.can_manage_pos
             )
@@ -3058,6 +3158,7 @@ class PilotQueries:
                         )
                         for k in data["kpis"]
                     ],
+                    change_note=str(data["change_note"]),
                     top_doors=[
                         ExecutiveSnapshotDoorItem(
                             store_name=str(d["store_name"]),
@@ -3117,7 +3218,8 @@ class PilotQueries:
                 else ("prov:none" if access.is_provider_scoped else "brand")
             )
             return cached_tenant_report(
-                "executiveSnapshot",
+                # v2: renamed cards, change rule and change_note.
+                "executiveSnapshot_v2",
                 access.tenant.id,
                 {
                     "scope": scope_key,
@@ -3391,6 +3493,8 @@ class ExecutiveSnapshotView:
     shelf: ExecutiveSnapshotShelfSummary
     themes: list[ExecutiveSnapshotThemeItem]
     photos: list[ExecutiveSnapshotPhotoItem]
+    # Why a KPI shows no change since last month. Empty when they all do.
+    change_note: str = ""
 
 
 @strawberry.type
@@ -5439,7 +5543,7 @@ class PilotMutations:
                     send_executive_snapshot_email,
                 )
 
-                access = _access_for_info(info, tenant_id=tenant_id)
+                access = _snapshot_access(info, tenant_id=tenant_id)
                 override = (test_email or "").strip()
                 cfg = get_or_create_executive_snapshot_config(access.tenant)
                 if not override and not (cfg.recipient_emails or "").strip():
@@ -5483,7 +5587,7 @@ class PilotMutations:
             try:
                 from pilot.executive_snapshot import export_executive_snapshot_pdf_b64
 
-                access = _access_for_info(info, tenant_id=tenant_id)
+                access = _snapshot_access(info, tenant_id=tenant_id)
                 out = export_executive_snapshot_pdf_b64(
                     access.tenant, year=year, month=month
                 )

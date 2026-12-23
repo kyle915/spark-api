@@ -24,6 +24,9 @@ from datetime import date, timedelta
 
 from django.conf import settings
 
+from events.retailer_aliases import accepted_alias_map
+from recaps.catalog_hygiene import clean_store_display_name
+from recaps.chain_names import in_chains
 from recaps.explain_text import Draft, n, pct, plural
 
 MAX_ITEMS = 10
@@ -431,16 +434,19 @@ def compute_sample_next(
     from utils.graphql.territory import normalize_chains, normalize_states
 
     states_set = {s.upper() for s in normalize_states(states)}
-    chains_low = [c.casefold() for c in normalize_chains(chains)]
+    chain_names = normalize_chains(chains)
+    aliases = accepted_alias_map(tenant_id)
+
+    def _named(store_dict: dict) -> dict:
+        name = store_dict["name"]
+        return {**store_dict, "name": clean_store_display_name(name, aliases) or name}
 
     def _in_territory(store_dict: dict) -> bool:
         if states_set and (store_dict.get("state") or "").upper() not in states_set:
             return False
-        if chains_low:
-            hay = f"{store_dict.get('name') or ''} {store_dict.get('address') or ''}".casefold()
-            if not any(ch in hay for ch in chains_low):
-                return False
-        return True
+        return in_chains(
+            store_dict.get("name"), chain_names, aliases, store_dict.get("address")
+        )
 
     index = (
         build_store_index(tenant_id, distributor_ids=distributor_ids)
@@ -452,6 +458,7 @@ def compute_sample_next(
         if distributor_ids
         else _visited_stores(tenant_id, index, today)
     )
+    stores = {key: _named(s) for key, s in stores.items()}
     oos_keys = _recent_oos_store_keys(
         tenant_id,
         index,
@@ -485,7 +492,7 @@ def compute_sample_next(
     # Which of the brand's other stores a distributor could serve is not
     # recorded, so a distributor is only offered stores it has been to.
     unvisited = [] if distributor_ids else _unvisited(tenant_id, index, stores)
-    for target in unvisited:
+    for target in map(_named, unvisited):
         if not _in_territory(target):
             continue
         where, near = _neighbours(target, neighbours_pool) if average else ("", [])

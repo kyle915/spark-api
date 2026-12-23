@@ -41,8 +41,9 @@ from __future__ import annotations
 from utils.text_clip import clip_words
 import json
 import re
-from dataclasses import dataclass, fields as dataclass_fields
+from dataclasses import asdict, dataclass, fields as dataclass_fields
 from datetime import date, timedelta
+from typing import cast
 
 from django.db.models import Count, Exists, F, Max, Min, OuterRef, Q, Sum, TextField, Value
 from django.db.models.functions import Coalesce, NullIf, TruncMonth
@@ -63,6 +64,7 @@ from recaps.models import (
 )
 from recaps import metric_mapping
 from recaps.aggregates import client_counted_q, exclude_non_aggregate_recaps
+from recaps.period_change import previous_window
 from recaps.report_service import (
     _confirmed_metrics_for,
     _format_date_range,
@@ -266,7 +268,12 @@ def _event_date_expr(prefix: str):
 
 
 def _filter_event_window(
-    queryset, prefix: str, window: tuple | None, *, include_non_aggregate: bool = False
+    queryset,
+    prefix: str,
+    window: tuple | None,
+    *,
+    include_non_aggregate: bool = False,
+    include_off_dashboard: bool = False,
 ):
     """Narrow ``queryset`` to rows whose effective EVENT date is in ``window``.
 
@@ -283,8 +290,11 @@ def _filter_event_window(
     through here — a one-off event in a different campaign phase/market
     shouldn't skew a program's KPIs, metro breakdown, or geo map. ``default
     False`` makes this a no-op for every normal event.
+    ``include_off_dashboard`` is only for a list of events that Ignite staff
+    work from, never for a total or anything a brand reads.
     """
-    queryset = queryset.filter(**{f"{prefix}exclude_from_dashboard": False})
+    if not include_off_dashboard:
+        queryset = queryset.filter(**{f"{prefix}exclude_from_dashboard": False})
     # Drop recaps whose parent Request was soft-deleted. deleteRequest
     # (events.mutations) only sets Request.deleted_at — it deliberately leaves
     # the linked Event + Recap/CustomRecap rows intact — so a "deleted" test
@@ -934,6 +944,12 @@ def _tenant_event_recap_counts_window(
 ) -> tuple[int, int]:
     """``(event_count, recap_count)`` over a ``[start, end)`` window — both COUNTs.
 
+    THE definition of "Events" on every dashboard, report and email. Events =
+    distinct events dated in the window with at least one approved,
+    non-archived recap that counts toward totals. Two recaps on one event
+    count once. Standalone events count. Deleted requests and events or
+    recaps marked excluded do not.
+
     The window-based core of :func:`tenant_event_recap_counts`.
     ``recap_count`` unions BOTH shapes (legacy ``Recap`` joined through the
     event + custom ``CustomRecap`` via its direct tenant FK), exactly like
@@ -1023,11 +1039,9 @@ def tenant_event_recap_counts(
     its direct tenant FK), exactly like the overview's headline. Each line
     is a single ``COUNT(*)``; no rows enter Python.
 
-    When ``year`` is given, each count is narrowed to its own ``created_at``
-    within that calendar year (events by ``Event.created_at``, each recap
-    shape by its own ``created_at`` — the same anchor the trend uses);
-    ``year=None`` leaves every count unfiltered, so the all-time SQL is
-    unchanged.
+    "Events" is defined in :func:`_tenant_event_recap_counts_window`. When
+    ``year`` is given, both counts are narrowed to recaps whose event is
+    dated in that calendar year; ``year=None`` counts all time.
 
     The calendar-year wrapper over :func:`_tenant_event_recap_counts_window`,
     so the year filter and the period comparison share one count code path.
@@ -1240,6 +1254,8 @@ def tenant_kpi_comparison(
     tenant_id: int,
     period: str = "month",
     *,
+    start: date | None = None,
+    end: date | None = None,
     states: list[str] | None = None,
     chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
@@ -1254,6 +1270,10 @@ def tenant_kpi_comparison(
 
     ``period`` is one of :data:`COMPARISON_PERIODS` (``"month"`` /
     ``"quarter"`` / ``"year"``); anything else falls back to ``"month"``.
+    With ``start`` and ``end`` (inclusive event dates) the period is those
+    dates instead, compared with
+    :func:`recaps.period_change.previous_window`, and ``period`` reads back
+    ``"dates"``.
 
     COMPLETE periods only — see the module comment above: "current" is the
     most recent period that has fully ELAPSED (never the in-progress current
@@ -1280,10 +1300,18 @@ def tenant_kpi_comparison(
     :func:`_custom_kpis_window` already pulls), so the cost is independent of
     tenant size.
     """
-    if period not in _COMPARISON_WINDOW_BUILDERS:
-        period = "month"
-    builder = _COMPARISON_WINDOW_BUILDERS[period]
-    cur_window, cur_label, prev_window, prev_label = builder()
+    if start is not None and end is not None:
+        period = "dates"
+        prev_start, prev_end = previous_window(start, end)
+        cur_window = cast(tuple, _inclusive_dates_to_window(start, end))
+        prev_window = cast(tuple, _inclusive_dates_to_window(prev_start, prev_end))
+        cur_label = date_range_label(start, end)
+        prev_label = date_range_label(prev_start, prev_end)
+    else:
+        if period not in _COMPARISON_WINDOW_BUILDERS:
+            period = "month"
+        builder = _COMPARISON_WINDOW_BUILDERS[period]
+        cur_window, cur_label, prev_window, prev_label = builder()
     scope_kw: dict = {}
     if states:
         scope_kw["states"] = states
@@ -1302,12 +1330,19 @@ def tenant_kpi_comparison(
         )
     prev_recaps = (previous.get("program") or previous)["recaps"]
     cur_recaps = (current.get("program") or current)["recaps"]
+    months = []
+    if start is not None and end is not None:
+        trend = tenant_monthly_trend(
+            tenant_id, dates=(start, end), sales="program" in current, **scope_kw
+        )
+        months = [asdict(m) for m in trend]
     return {
         "period": period,
         "current_label": cur_label,
         "previous_label": prev_label,
         "current": current,
         "previous": previous,
+        "months": months,
         "sparse_note": sparse_base_note(
             (prev_label, int(prev_recaps)), (cur_label, int(cur_recaps))
         ),
@@ -1401,6 +1436,7 @@ def tenant_monthly_trend(
     tenant_id: int,
     year: int | None = None,
     *,
+    dates: tuple[date, date] | None = None,
     sales: bool = False,
     states: list[str] | None = None,
     chains: list[str] | None = None,
@@ -1418,6 +1454,8 @@ def tenant_monthly_trend(
     * ``year=Y`` — the months of calendar year ``Y``: Jan→Dec for a past
       year, Jan→current month for the current year (future months are NOT
       padded), and an empty series for a future year.
+    * ``dates=(first, last)`` — inclusive event dates instead of a year: every
+      month they touch, counting only what falls inside them.
 
     Each metric is a database ``TruncMonth`` + ``Count``/``Sum`` over BOTH
     recap shapes, anchored to the recap's ``created_at`` (the non-null
@@ -1444,7 +1482,11 @@ def tenant_monthly_trend(
     :func:`conversion_window_totals` — the Conversion tile's base and sold,
     bucketed by event month — so the monthly bars sum to that tile.
     """
-    start, end, num_months = _trend_window(year)
+    if dates is not None:
+        start, end = cast(tuple, _inclusive_dates_to_window(*dates))
+        num_months = (dates[1].year - dates[0].year) * 12 + dates[1].month - dates[0].month + 1
+    else:
+        start, end, num_months = _trend_window(year)
 
     def _windowed(queryset, prefix):
         """Floor to ``start`` (cap at ``end`` for a year window) on the
@@ -1737,6 +1779,33 @@ def _grouped_count_state_or_address(
             continue
         out[code] = out.get(code, 0) + int(value or 0)
     return out
+
+
+def _recaps_and_events_by_state(
+    queryset, state_path: str, address_path: str
+) -> tuple[dict[str, int], dict[str, set[int]]]:
+    """``({state: recaps}, {state: event ids})`` for a recap queryset.
+
+    Same state placement as :func:`_grouped_count_state_or_address`. The ids
+    come back (one row per event) so an event with a legacy and a custom
+    recap can be counted once.
+    """
+    from events.routing import extract_state_code
+
+    recaps: dict[str, int] = {}
+    events: dict[str, set[int]] = {}
+    rows = (
+        queryset.values(state_path, address_path, "event_id")
+        .annotate(_v=Count("id"))
+        .values_list(state_path, address_path, "event_id", "_v")
+    )
+    for code, address, event_id, count in rows:
+        code = code or extract_state_code(address)
+        if not code:
+            continue
+        recaps[code] = recaps.get(code, 0) + int(count or 0)
+        events.setdefault(code, set()).add(int(event_id))
+    return recaps, events
 
 
 def _legacy_market_kpis(
@@ -2056,7 +2125,12 @@ def tenant_market_performance(
     chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
 ) -> list[dict]:
-    """Per-US-state KPI roll-up for one tenant, for the geographic heatmap."""
+    """Per-US-state KPI roll-up for one tenant, for the geographic heatmap.
+
+    ``event_count`` is events with an approved, counted recap (the definition
+    in :func:`_tenant_event_recap_counts_window`). A state with only booked
+    events keeps its row, with ``event_count`` 0.
+    """
     from utils.graphql.territory import (
         event_chains_q,
         event_states_q,
@@ -2076,7 +2150,7 @@ def tenant_market_performance(
         from events.distributor_scope import event_distributor_q
 
         ev_qs = ev_qs.filter(event_distributor_q(distributor_ids))
-    event_counts = _grouped_count_state_or_address(ev_qs, "state__code", "address")
+    booked_states = _grouped_count_state_or_address(ev_qs, "state__code", "address")
 
     leg_qs = _approved_only(
         _filter_event_window(
@@ -2094,7 +2168,7 @@ def tenant_market_performance(
         from events.distributor_scope import recap_distributor_q
 
         leg_qs = leg_qs.filter(recap_distributor_q(distributor_ids))
-    legacy_recap_counts = _grouped_count_state_or_address(
+    legacy_recap_counts, legacy_events = _recaps_and_events_by_state(
         leg_qs, _LEGACY_STATE_PATH, "event__address"
     )
 
@@ -2114,7 +2188,7 @@ def tenant_market_performance(
         from events.distributor_scope import recap_distributor_q
 
         cust_qs = cust_qs.filter(recap_distributor_q(distributor_ids))
-    custom_recap_counts = _grouped_count_state_or_address(
+    custom_recap_counts, custom_events = _recaps_and_events_by_state(
         _with_custom_state(cust_qs),
         _CUSTOM_STATE_ANNOTATION,
         "event__address",
@@ -2130,7 +2204,7 @@ def tenant_market_performance(
 
     # Union every state code that showed up in any of the per-state maps.
     codes = (
-        set(event_counts)
+        set(booked_states)
         | set(legacy_recap_counts)
         | set(custom_recap_counts)
         | set(legacy_kpis)
@@ -2142,7 +2216,9 @@ def tenant_market_performance(
         if not code:
             continue
         row = _blank_market_row(code)
-        row["event_count"] = event_counts.get(code, 0)
+        row["event_count"] = len(
+            legacy_events.get(code, set()) | custom_events.get(code, set())
+        )
         row["recap_count"] = legacy_recap_counts.get(
             code, 0
         ) + custom_recap_counts.get(code, 0)
@@ -2749,6 +2825,7 @@ def conversion_window_totals(
     *,
     detail: bool = False,
     by_month: bool = False,
+    by_week: bool = False,
     approved_between: tuple | None = None,
     states: list[str] | None = None,
     chains: list[str] | None = None,
@@ -2763,20 +2840,25 @@ def conversion_window_totals(
     by Request type → Event type → template name) with its base, units and
     whether it landed in the rate — so audits reconcile against the exact
     set Insights counts instead of re-deriving it. ``by_month=True`` adds
-    ``months``: ``{"YYYY-MM": {"sold", "base"}}`` over the recaps that land
-    in the rate, bucketed by event date, so a monthly series sums to the
-    window's ``sold`` / ``base`` exactly. ``approved_between`` (half-open
+    ``months``: ``{"YYYY-MM": {"sold", "base", "recaps", "events"}}`` over
+    the recaps that land in the rate, bucketed by event date, so a monthly
+    series sums to the window's ``sold`` / ``base`` exactly. ``by_week=True``
+    adds ``weeks`` the same way, keyed by the week's Monday. ``events`` is
+    the distinct events behind the ``n`` recaps in the rate.
+    ``approved_between`` (half-open
     tz-aware ``(start, end)``) further narrows to recaps approved in that
     span — the daily roll-up's "approved yesterday" set.
     """
+    from recaps.consumer_breakdown import week_start
     from recaps.recap_types import CHANNEL_FIELD, normalize_channel_filter
 
     norm_channel, _ = normalize_channel_filter(channel)
     if norm_channel == CHANNEL_FIELD:
-        empty_out = {
+        empty_out: dict = {
             "sold": 0,
             "base": 0,
             "n": 0,
+            "events": 0,
             "dry_sold": 0,
             "dry_base": 0,
             "dry_n": 0,
@@ -2786,6 +2868,8 @@ def conversion_window_totals(
             empty_out["recaps"] = []
         if by_month:
             empty_out["months"] = {}
+        if by_week:
+            empty_out["weeks"] = {}
         return empty_out
 
     window = _inclusive_dates_to_window(w_start, w_end)
@@ -2795,15 +2879,29 @@ def conversion_window_totals(
             approved_at__gte=approved_between[0], approved_at__lt=approved_between[1]
         )
     detail_rows: list[dict] = []
-    months: dict[str, dict[str, int]] = {}
+    months: dict[str, dict] = {}
+    weeks: dict[date, dict] = {}
+    counted_events: set[int] = set()
 
-    def _add_month(evtdate, base: int, units: int) -> None:
+    def _add_counted(evtdate, base: int, units: int, event_id: int | None) -> None:
+        """One recap that landed in the rate, in its month and its week."""
+        if event_id is not None:
+            counted_events.add(event_id)
         key = _month_key(evtdate)
         if key is None:
             return
-        bucket = months.setdefault(key, {"sold": 0, "base": 0})
-        bucket["base"] += base
-        bucket["sold"] += units
+        for bucket in (
+            months.setdefault(key, {"sold": 0, "base": 0, "recaps": 0, "events": set()}),
+            weeks.setdefault(
+                week_start(evtdate.date()),
+                {"sold": 0, "base": 0, "recaps": 0, "events": set()},
+            ),
+        ):
+            bucket["base"] += base
+            bucket["sold"] += units
+            bucket["recaps"] += 1
+            if event_id is not None:
+                bucket["events"].add(event_id)
 
     from utils.graphql.territory import recap_chains_q, recap_states_q
 
@@ -2852,7 +2950,12 @@ def conversion_window_totals(
     # with nobody sampled can't add purchases with no denominator.
     legacy_rows = list(
         legacy.values(
-            "id", "products_sold", "total_engagements", "_conv_type", "_evtdate"
+            "id",
+            "event_id",
+            "products_sold",
+            "total_engagements",
+            "_conv_type",
+            "_evtdate",
         )
     )
     sold = 0
@@ -2884,7 +2987,7 @@ def conversion_window_totals(
                 sampled += base
                 sold += units
                 counted_n += 1
-                _add_month(row["_evtdate"], base, units)
+                _add_counted(row["_evtdate"], base, units, row["event_id"])
             if detail:
                 detail_rows.append(
                     {
@@ -2932,7 +3035,9 @@ def conversion_window_totals(
     )
     custom_meta = {
         row["id"]: row
-        for row in custom.values("id", "total_engagements", "_conv_type", "_evtdate")
+        for row in custom.values(
+            "id", "event_id", "total_engagements", "_conv_type", "_evtdate"
+        )
     }
     custom_ids = list(custom_meta)
     rows_out = custom_conversion_rows(
@@ -2947,7 +3052,8 @@ def conversion_window_totals(
     for row in rows_out:
         if row["counted"]:
             counted_n += 1
-            _add_month(custom_meta[row["id"]]["_evtdate"], row["base"], row["units"])
+            meta = custom_meta[row["id"]]
+            _add_counted(meta["_evtdate"], row["base"], row["units"], meta["event_id"])
             if row["dry"]:
                 dry_base += row["base"]
                 dry_sold += row["units"]
@@ -2962,10 +3068,11 @@ def conversion_window_totals(
                 {"kind": "custom", "conv_type": custom_meta[row["id"]]["_conv_type"], **row}
             )
 
-    out = {
+    out: dict = {
         "sold": sold + dry_sold,
         "base": sampled + dry_base,
         "n": counted_n,
+        "events": len(counted_events),
         "dry_sold": dry_sold,
         "dry_base": dry_base,
         "dry_n": dry_n,
@@ -2974,8 +3081,57 @@ def conversion_window_totals(
     if detail:
         out["recaps"] = detail_rows
     if by_month:
-        out["months"] = months
+        out["months"] = {
+            key: {**month, "events": len(month["events"])} for key, month in months.items()
+        }
+    if by_week:
+        out["weeks"] = {
+            monday: {**week, "events": len(week["events"])} for monday, week in weeks.items()
+        }
     return out
+
+
+def _conversion_weeks(totals: dict, start: date, end: date) -> list[dict]:
+    """``conversion_window_totals(by_week=True)`` as one row per Monday from
+    ``start``'s week to ``end``'s, zero-filled. The rows add up to the window
+    exactly; ``pct`` is None when a side is zero, never 0%."""
+    from recaps.consumer_breakdown import week_start
+
+    rows: list[dict] = []
+    monday, last = week_start(start), week_start(end)
+    while monday <= last:
+        week = totals["weeks"].get(monday) or {"sold": 0, "base": 0, "recaps": 0, "events": 0}
+        rows.append(
+            {
+                "week_start": monday.isoformat(),
+                **week,
+                "pct": _conversion_pct(week["sold"], week["base"]),
+            }
+        )
+        monday += timedelta(days=7)
+    return rows
+
+
+def _conversion_months(totals: dict, start: date, end: date) -> list[dict]:
+    """:func:`_conversion_weeks` by calendar month of the event."""
+    from recaps.consumer_breakdown import months_between
+
+    rows: list[dict] = []
+    for month_start in months_between(start, end):
+        month = totals["months"].get(_month_key(month_start)) or {
+            "sold": 0,
+            "base": 0,
+            "recaps": 0,
+            "events": 0,
+        }
+        rows.append(
+            {
+                "month_start": month_start.isoformat(),
+                **month,
+                "pct": _conversion_pct(month["sold"], month["base"]),
+            }
+        )
+    return rows
 
 
 def custom_conversion_rows(
@@ -3321,6 +3477,15 @@ def emails_collected_metrics(
     }
 
 
+def date_range_label(a: date, b: date) -> str:
+    """"Oct 1 – Oct 31, 2026"; one date when both ends are the same day."""
+    if a == b:
+        return a.strftime("%b %-d, %Y")
+    if a.year == b.year:
+        return f"{a.strftime('%b %-d')} – {b.strftime('%b %-d, %Y')}"
+    return f"{a.strftime('%b %-d, %Y')} – {b.strftime('%b %-d, %Y')}"
+
+
 def tenant_conversion_kpis(
     tenant_id: int,
     start: date | None,
@@ -3341,9 +3506,10 @@ def tenant_conversion_kpis(
     only; a missing or zero people-engaged count adds neither sold nor
     base (no fallback to consumers sampled). ``dry_engagements`` is that
     people-engaged total. Dry demos with no people engaged are listed in
-    ``unpaired_dry_recap_ids``. Returns current + previous
-    equal-length windows so Insights can show a period delta without a
-    second round-trip.
+    ``unpaired_dry_recap_ids``. Returns the window and the one before it
+    (:func:`recaps.period_change.previous_window`) so Insights can show a
+    period delta without a second round-trip. ``by_week`` / ``by_month`` and
+    their ``previous_`` twins split each window by event date.
 
     The ``engagements`` key is the blended CONV denominator (product
     sampled + dry people engaged) kept under that GraphQL name.
@@ -3358,6 +3524,12 @@ def tenant_conversion_kpis(
             "previous_pct": None,
             "recaps": 0,
             "previous_recaps": 0,
+            "events": 0,
+            "previous_events": 0,
+            "by_week": [],
+            "previous_by_week": [],
+            "by_month": [],
+            "previous_by_month": [],
             "sparse_note": None,
             "dry_sold": 0,
             "dry_engagements": 0,
@@ -3385,30 +3557,22 @@ def tenant_conversion_kpis(
     if norm_channel != CHANNEL_ALL:
         cache_params["channel"] = norm_channel
 
-    def _compute() -> dict:
-        days = (end - start).days + 1
-        prev_end = start - timedelta(days=1)
-        prev_start = prev_end - timedelta(days=days - 1)
+    # Neither is None here; a name the nested function can rely on for that.
+    first_day, last_day = start, end
 
+    def _compute() -> dict:
+        prev_start, prev_end = previous_window(first_day, last_day)
         dist_kw = {"distributor_ids": norm_dist} if norm_dist else {}
         ch_kw = {"channel": norm_channel} if norm_channel != CHANNEL_ALL else {}
-        cur = conversion_window_totals(
-            tenant_id, start, end, states=states, chains=chains, **dist_kw, **ch_kw
-        )
-        prev = conversion_window_totals(
-            tenant_id, prev_start, prev_end, states=states, chains=chains, **dist_kw, **ch_kw
-        )
+        scope: dict = {"states": states, "chains": chains, **dist_kw, **ch_kw}
+        split: dict = {"by_week": True, "by_month": True}
+        cur = conversion_window_totals(tenant_id, start, end, **split, **scope)
+        prev = conversion_window_totals(tenant_id, prev_start, prev_end, **split, **scope)
         cur_sold, cur_sampled = cur["sold"], cur["base"]
         prev_sold, prev_sampled = prev["sold"], prev["base"]
 
-        def _label(a: date, b: date) -> str:
-            if a.year == b.year and a.month == b.month and a.day == b.day:
-                return a.strftime("%b %-d, %Y")
-            if a.year == b.year:
-                return f"{a.strftime('%b %-d')} – {b.strftime('%b %-d, %Y')}"
-            return f"{a.strftime('%b %-d, %Y')} – {b.strftime('%b %-d, %Y')}"
-
-        cur_label, prev_label = _label(start, end), _label(prev_start, prev_end)
+        cur_label = date_range_label(first_day, last_day)
+        prev_label = date_range_label(prev_start, prev_end)
         return {
             "sold": int(cur_sold),
             "engagements": int(cur_sampled),
@@ -3418,6 +3582,12 @@ def tenant_conversion_kpis(
             "previous_pct": _conversion_pct(prev_sold, prev_sampled),
             "recaps": int(cur["n"]),
             "previous_recaps": int(prev["n"]),
+            "events": int(cur["events"]),
+            "previous_events": int(prev["events"]),
+            "by_week": _conversion_weeks(cur, first_day, last_day),
+            "previous_by_week": _conversion_weeks(prev, prev_start, prev_end),
+            "by_month": _conversion_months(cur, first_day, last_day),
+            "previous_by_month": _conversion_months(prev, prev_start, prev_end),
             "sparse_note": sparse_base_note(
                 (prev_label, int(prev["n"])), (cur_label, int(cur["n"]))
             ),
@@ -3432,7 +3602,9 @@ def tenant_conversion_kpis(
         }
 
     return cached_tenant_report(
-        "tenant_conversion_kpis",
+        # v3: adds the monthly splits; a whole month, quarter or year compares
+        # with the one before it.
+        "tenant_conversion_kpis_v3",
         tenant_id,
         cache_params,
         _compute,
@@ -3469,6 +3641,8 @@ def tenant_channel_split(
     Zero DB migrations; reuses ``recaps.recap_types`` classification,
     ``consumer_rows``, and ``conversion_window_totals`` under ``cached_tenant_report``.
     """
+    from collections import defaultdict
+
     from ambassadors.models import Attendance
     from events.models import Event
     from recaps.consumer_breakdown import consumer_rows, locate_rows
@@ -3653,8 +3827,11 @@ def tenant_channel_split(
                     onprem_account_spend += float(amt)
 
         field_people_engaged_extra = 0
+        # Purchase intent on field events: answers over consumers sampled, only
+        # from recaps that recorded both. A recorded 0 is an answer.
         field_intent_num = 0
         field_intent_den = 0
+        field_willing: dict[int, int] = {}
         if field_custom_ids:
             f_pairs: dict[int, list[tuple[str | None, str | None]]] = {}
             for cid, fname, val in CustomFieldValue.objects.filter(
@@ -3666,18 +3843,16 @@ def tenant_channel_split(
                 pe = _people_engaged_from_fields(plist)
                 if pe is not None and pe > 0:
                     field_people_engaged_extra += int(pe)
-                aud_tmp = {
-                    "first_time_consumers": 0,
-                    "brand_aware_consumers": 0,
-                    "willing_to_purchase": 0,
-                }
-                _add_audience_from_pairs(plist, aud_tmp)
-                if aud_tmp["willing_to_purchase"] > 0:
-                    field_intent_num += int(aud_tmp["willing_to_purchase"])
+                answered: defaultdict[str, int] = defaultdict(int)
+                _add_audience_from_pairs(plist, answered)
+                if "willing_to_purchase" in answered:
+                    field_willing[cid] = answered["willing_to_purchase"]
 
         if field_legacy_ids:
             leg_aud = ConsumerEngagements.objects.filter(
-                recap_id__in=field_legacy_ids
+                recap_id__in=field_legacy_ids,
+                total_consumer__isnull=False,
+                willing_to_purchase_consumers__isnull=False,
             ).aggregate(
                 c=Coalesce(Sum("total_consumer"), 0),
                 wp=Coalesce(Sum("willing_to_purchase_consumers"), 0),
@@ -3768,13 +3943,17 @@ def tenant_channel_split(
                 if place:
                     onprem_accounts.add(place)
 
+        field_sampled_events: set[int] = set()
         for r in rows_field:
             c = int(r.get("consumers") or 0)
             place = r.get("door") or ""
             field_sampled += c
+            if r.get("event") is not None:
+                field_sampled_events.add(int(r["event"]))
             if place:
                 field_venues.add(place)
-            if r.get("kind") == "custom" and field_intent_num > 0:
+            if r.get("kind") == "custom" and r.get("id") in field_willing:
+                field_intent_num += field_willing[r["id"]]
                 field_intent_den += c
 
         # Channel-scoped conversion totals: retail and onprem are disjoint and
@@ -3803,7 +3982,10 @@ def tenant_channel_split(
         store_events = len(retail_event_ids | onprem_event_ids)
         retail_events = len(retail_event_ids)
         onprem_events = len(onprem_event_ids)
-        field_events = len(field_ev_seen) or field_recaps
+        field_events = len(field_ev_seen)
+        total_events = len(
+            {m["event_id"] for m in recap_meta.values() if m["event_id"] is not None}
+        )
         store_sampled = retail_sampled + onprem_sampled
         field_people_engaged = max(field_sampled, field_people_engaged_extra)
         field_samples_per_hour = (
@@ -3811,14 +3993,16 @@ def tenant_channel_split(
             if field_hours > 0 and field_sampled > 0
             else None
         )
+        # Only events that recorded a sampled number: one whose count was left
+        # blank would drag the average down as if nobody came.
         field_avg_per_event = (
-            round(field_sampled / field_events, 1)
-            if field_events > 0 and field_sampled > 0
+            round(field_sampled / len(field_sampled_events), 1)
+            if field_sampled_events and field_sampled > 0
             else None
         )
         field_purchase_intent_pct = (
             round(min(100.0, (field_intent_num / field_intent_den) * 100.0), 1)
-            if field_intent_num > 0 and field_intent_den > 0
+            if field_intent_den > 0
             else None
         )
 
@@ -3833,6 +4017,7 @@ def tenant_channel_split(
             "onprem_recaps": onprem_recaps,
             "field_recaps": field_recaps,
             "total_recaps": len(recap_meta),
+            "total_events": total_events,
             "store_events": store_events,
             "store_sampled": store_sampled,
             "store_units_sold": int(conv_store["sold"]),
@@ -3867,7 +4052,8 @@ def tenant_channel_split(
         }
 
     return cached_tenant_report(
-        "tenant_channel_split_v2",
+        # v3: adds total_events; the field average divides by sampled events.
+        "tenant_channel_split_v3",
         tenant_id,
         cache_params,
         _compute,

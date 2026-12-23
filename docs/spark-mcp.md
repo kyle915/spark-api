@@ -39,7 +39,7 @@ organization first.
 
 | Tool | What it returns |
 | --- | --- |
-| `get_program_kpis` | Events with recaps, approved recaps, consumers sampled, samples, products sold, first-time / brand-aware / willing-to-purchase, plus the previous period of equal length |
+| `get_program_kpis` | Events with recaps, approved recaps, consumers sampled, samples, products sold, first-time / brand-aware / willing-to-purchase, plus the previous period: the whole month, quarter or year before a whole one, otherwise the same number of days just before |
 | `list_recaps` | Approved recaps: date, store, state, activation type, consumers sampled, engagements, link to Spark (50 per call, paged) |
 | `get_consumer_breakdown` | Consumers sampled by store, state or week; units sold and sampled by product |
 | `list_upcoming_events` | Next 1-30 days of events and not-yet-scheduled requests, with a count of booked brand ambassadors |

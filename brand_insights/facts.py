@@ -127,6 +127,69 @@ def store_identity(
     return "", "", ckey, banner
 
 
+class SavedKeys:
+    """Reads the keys saved on visits, sales rows, actions and findings as
+    :func:`store_identity` builds them today.
+
+    Saved keys come from the name as it was typed; a report's own visits come
+    from the name it shows. Both sides of a join go through here, so "Total
+    Wine" sales meet "Total Wine & More" visits. In memory only: what is saved
+    is never rewritten. ``aliases`` is the tenant's accepted aliases.
+    """
+
+    def __init__(self, aliases: dict[str, str] | None):
+        from events.retailer_aliases import chain_key, split_store_number
+        from recaps.chain_names import TOTAL_WINE, total_wine_name
+
+        self._chain_key = chain_key
+        self._total_wine = chain_key(total_wine_name(TOTAL_WINE, aliases))
+        self._renamed = {
+            chain_key(name): chain_key(canonical)
+            for name, canonical in (aliases or {}).items()
+            if not split_store_number(name)[1]
+        }
+
+    def chain(self, key: str | None, label: str | None = "") -> str:
+        """``label`` is the name the key was made from, when it is saved."""
+        from recaps.chain_names import TOTAL_WINE, known_chain, total_wine_name
+
+        key = key or ""
+        if not key or key == self._total_wine:
+            return key
+        hit = known_chain(label)
+        if hit and hit.chain == TOTAL_WINE:
+            spelled = self._chain_key(hit.spelling)
+            if key.startswith(spelled):
+                return self._total_wine + key[len(spelled) :]
+        if total_wine_name(key):
+            return self._total_wine
+        for _ in range(3):
+            renamed = self._renamed.get(key)
+            if not renamed or renamed == key:
+                break
+            key = renamed
+        return key
+
+    def store(self, key: str | None, label: str | None = "") -> str:
+        m = re.match(r"([^#@|]*)(.*)$", key or "", re.S)
+        return f"{self.chain(m.group(1), label)}{m.group(2)}" if m and m.group(1) else key or ""
+
+    def scope(self, scope_key: str, label: str = "") -> str:
+        """A finding's scope key, to compare one saved earlier with one found
+        now. Two that differ only in how the store was typed are the same."""
+        kind, _, key = scope_key.partition(":")
+        if kind not in ("store", "chain"):
+            return scope_key
+        chain = re.split(r"[#@|]", key, maxsplit=1)[0]
+        return f"{kind}:{self.chain(self._chain_key(chain), label)}{key[len(chain):]}"
+
+    def restate(self, visits: list) -> None:
+        """Today's keys on in-memory ``CanonicalVisit`` rows. Never save them."""
+        for v in visits:
+            v.store_key = self.store(v.store_key, v.chain_label or v.store_label)
+            v.chain_key = self.chain(v.chain_key, v.chain_label)
+
+
 def _answer_says_no_product(name: str, value: str) -> bool:
     """One recap answer read for the no-product flag. Pure."""
     name = name or ""

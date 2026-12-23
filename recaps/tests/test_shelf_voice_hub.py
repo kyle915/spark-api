@@ -201,6 +201,7 @@ def test_shelf_voice_hub_bulk_headers_and_cache_invalidation(db, settings):
     from django.utils import timezone
     from ambassadors.tests.base import AmbassadorsGraphQLTestCase
     from events import models as event_models
+    from events.retailer_aliases import accepted_alias_map
     from recaps import models as recap_models
     from recaps.shelf_voice_hub import build_shelf_voice_hub
     from recaps.store_places import store_header, store_headers_bulk, tenant_places
@@ -305,6 +306,7 @@ def test_shelf_voice_hub_bulk_headers_and_cache_invalidation(db, settings):
     keys = sorted(places.keys())
     assert len(keys) == 4
 
+    accepted_alias_map(tenant.id)  # loads the brand's spellings, once, into the cache
     with CaptureQueriesContext(connection) as ctx_bulk:
         bulk = store_headers_bulk(tenant.id, places, keys)
     # Bulk lookup resolves all 4 stores in <= 3 queries (aliases + Request batch), never N+1.

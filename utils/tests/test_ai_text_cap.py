@@ -62,10 +62,10 @@ def test_generate_json_with_explicit_models_walks_flagship_chain_without_mini():
             "u",
             schema={"type": "object"},
             max_tokens=500,
-            models=("gpt-6.1-terra", "gpt-5.4", "gpt-4.1", "gpt-4o"),
+            models=("gpt-6.1-terra", "gpt-5.4", "gpt-5.1", "gpt-4o"),
         )
     assert out == {"ok": True}
-    assert calls == ["gpt-6.1-terra", "gpt-5.4", "gpt-4.1"]
+    assert calls == ["gpt-6.1-terra", "gpt-5.4", "gpt-5.1"]
     assert "gpt-5-mini" not in calls
     assert "gpt-4o-mini" not in calls
 
@@ -90,13 +90,13 @@ def test_generate_json_reasoning_effort_sent_only_to_reasoning_models():
             "s",
             "u",
             schema={"type": "object"},
-            models=("gpt-4o-mini",),
+            models=("gpt-4o",),
             reasoning_effort="low",
         )
 
     assert seen[0]["model"] == "gpt-5-mini"
     assert seen[0]["reasoning_effort"] == "low"
-    assert seen[1]["model"] == "gpt-4o-mini"
+    assert seen[1]["model"] == "gpt-4o"
     assert "reasoning_effort" not in seen[1]
 
 
@@ -163,11 +163,11 @@ def test_prompt_cache_key_attached_for_gpt_6_and_omitted_for_legacy_fallback():
             "static system",
             "user",
             schema={"type": "object"},
-            models=("gpt-4o-mini",),
+            models=("gpt-4o",),
             prompt_cache_key="spark:json:test",
         )
 
     assert seen[0]["model"] == "gpt-6.1-terra"
     assert seen[0]["prompt_cache_key"] == "spark:chat:t42:usr"
-    assert seen[1]["model"] == "gpt-4o-mini"
+    assert seen[1]["model"] == "gpt-4o"
     assert "prompt_cache_key" not in seen[1]

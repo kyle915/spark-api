@@ -18,6 +18,7 @@ import logging
 import re
 from typing import Any
 
+from recaps.chain_names import in_chains
 from recaps.shared_answers import is_private_label
 from utils.ai_text import AiUnavailable, generate_json
 
@@ -418,15 +419,16 @@ def _list_account_map_store_signals_uncached(
     from django.utils import timezone
 
     from events.distributor_scope import recap_distributor_q
-    from events.market import parse_address_geo
-    from events.retailer_aliases import accepted_alias_map, resolve_store_name
+    from events.market import parse_address_geo, tidy_city
+    from events.retailer_aliases import accepted_alias_map
+    from recaps.catalog_hygiene import clean_store_display_name
     from recaps.cohort_analytics import _banner_for_fact
     from recaps.models import CustomRecap, CustomRecapFile
     from recaps.photo_gallery import _image_url
+    from recaps.photo_rank import lead_photo_urls, with_feature_rank
     from recaps.saved_text import read_signals
     from recaps.shelf_check import SHELF_CATEGORY_IREGEX, _image_q
     from recaps.store_places import store_header, tenant_places
-    from recaps.types import _PAPERWORK_CATEGORY_RE
 
     cutoff = timezone.now() - timedelta(days=lookback_days)
     qs = CustomRecap.objects.filter(
@@ -494,18 +496,14 @@ def _list_account_map_store_signals_uncached(
             or getattr(recap, "name", None)
             or ""
         ).strip()
-        store_name = resolve_store_name(raw_name, aliases) if raw_name else "Retail Store"
+        store_name = clean_store_display_name(raw_name, aliases) or raw_name or "Retail Store"
         address = (
             header.get("address")
             or (getattr(ev, "address", None) or "")
             or (getattr(req, "address", None) or "")
         ).strip()
-        chain = _banner_for_fact(
-            {"store": store_name, "title_place": "", "address": address},
-            aliases,
-        )
         geo = parse_address_geo(address) if address else None
-        city = (header.get("city") or (geo.city if geo else "") or "").strip()
+        city = tidy_city(header.get("city") or (geo.city if geo else ""))
         state_code = (
             header.get("state")
             or getattr(getattr(ev, "state", None), "code", None)
@@ -513,6 +511,9 @@ def _list_account_map_store_signals_uncached(
             or (geo.state_code if geo else "")
             or ""
         ).strip().upper()
+        chain = _banner_for_fact(
+            {"store": store_name, "city": city, "state": state_code}, aliases
+        )
 
         dedupe_key = skey or f"{store_name.casefold()}|{state_code}"
         if dedupe_key in seen_stores:
@@ -557,31 +558,24 @@ def _list_account_map_store_signals_uncached(
         import re as _re
 
         shelf_re = _re.compile(SHELF_CATEGORY_IREGEX, _re.IGNORECASE)
-        best_photo: dict[int, tuple[int, str]] = {}
         file_qs = (
-            CustomRecapFile.objects.filter(
-                custom_recap_id__in=list(recap_id_to_index.keys()),
+            with_feature_rank(
+                CustomRecapFile.objects.filter(
+                    custom_recap_id__in=list(recap_id_to_index.keys()),
+                )
             )
             .exclude(library_tag__status="excluded")
             .filter(_image_q())
             .select_related("file_recap_category")
             .order_by("id")
         )
-        for rf in file_qs:
-            cat_name = (
-                getattr(getattr(rf, "file_recap_category", None), "name", "") or ""
-            )
-            if _PAPERWORK_CATEGORY_RE.search(cat_name):
-                continue
-            url = _image_url(rf)
-            if not url:
-                continue
-            rank = 0 if shelf_re.search(cat_name) else 1
-            prev = best_photo.get(rf.custom_recap_id)
-            if prev is None or rank < prev[0]:
-                best_photo[rf.custom_recap_id] = (rank, url)
-
-        for rid, (_rank, url) in best_photo.items():
+        shelf_first = sorted(
+            file_qs,
+            key=lambda rf: not shelf_re.search(
+                getattr(rf.file_recap_category, "name", "") or ""
+            ),
+        )
+        for rid, url in lead_photo_urls(shelf_first, _image_url).items():
             idx = recap_id_to_index.get(rid)
             if idx is not None:
                 items[idx]["photo_url"] = url
@@ -597,16 +591,19 @@ def filter_store_signals(
     states: list[str] | None = None,
     chains: list[str] | None = None,
     limit: int | None = None,
+    aliases: dict[str, str] | None = None,
 ) -> list[dict]:
-    """Filter store signal rows in Python by date range, state codes, chains, and limit."""
+    """Filter store signal rows in Python by date range, state codes, chains, and limit.
+
+    ``aliases`` is the brand's accepted store names, so a chain chosen under
+    an old spelling still finds its stores.
+    """
     start = (start_date or "").strip()[:10]
     end = (end_date or "").strip()[:10]
     states_set = {
         s.strip().upper() for s in (states or []) if isinstance(s, str) and s.strip()
     }
-    chains_low = [
-        c.strip().lower() for c in (chains or []) if isinstance(c, str) and c.strip()
-    ]
+    chain_names = [c for c in (chains or []) if isinstance(c, str) and c.strip()]
 
     filtered: list[dict] = []
     for row in rows:
@@ -621,10 +618,10 @@ def filter_store_signals(
             row_state = (str(row.get("state_code") or "")).strip().upper()
             if row_state not in states_set:
                 continue
-        if chains_low:
-            hay = f"{row.get('chain') or ''} {row.get('store_name') or ''}".lower()
-            if not any(needle in hay for needle in chains_low):
-                continue
+        if not in_chains(
+            str(row.get("chain") or row.get("store_name") or ""), chain_names, aliases
+        ):
+            continue
         filtered.append(row)
 
     if limit is not None and limit > 0:
@@ -939,6 +936,7 @@ def compute_client_signal_counts(
 
     ``distributor_ids`` counts those distributors' own events, and no deck
     activity: a deck is about the whole brand."""
+    from events.retailer_aliases import accepted_alias_map
     from recaps.report_cache import cached_tenant_report
 
     own: dict[str, Any] = (
@@ -956,6 +954,7 @@ def compute_client_signal_counts(
         end_date=end_date,
         states=states,
         chains=chains,
+        aliases=accepted_alias_map(int(tenant_id)) if chains else None,
     )
     leads_count = len(filtered_leads)
 

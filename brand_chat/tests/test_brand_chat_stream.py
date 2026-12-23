@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import json
+import threading
 from unittest.mock import patch
 
 import pytest
+import requests
 from django.core.cache import cache
 from django.test import Client
 
+from brand_chat import service
 from brand_chat.models import BrandChatTurn
 from spark_mcp.tests.test_mcp import World
+from utils.ai_telemetry import get_ai_telemetry_snapshot
 
 pytestmark = [pytest.mark.django_db(transaction=True)]
 
@@ -133,3 +137,141 @@ def test_stream_endpoint_emits_status_deltas_and_grounded_done(transactional_db)
     assert turn.tenant_id == w.tenant.id
     assert turn.model == "gpt-6.2-sol"
     assert turn.cost_micro_usd > 0
+
+
+class _Reply:
+    """An open OpenAI stream, one line at a time."""
+
+    status_code = 200
+    headers: dict = {}
+
+    def __init__(self, *events: dict):
+        self._lines = [x for e in events for x in (f"data: {json.dumps(e)}".encode(), b"")]
+
+    def iter_lines(self, decode_unicode=False):
+        yield from self._lines
+
+    def close(self):
+        pass
+
+
+_STARTED = {"type": "response.created", "response": {"id": "r1", "usage": None}}
+_TEXT = {"type": "response.output_text.delta", "delta": "You sampled plenty of people. " * 4}
+
+
+def _ask_and_stop(w, *, leave: bool):
+    """Ask, then press stop (or close the page) at the first words."""
+    cancel = threading.Event()
+    stream = service.ask_stream(
+        w.brand_user, w.tenant, "How did the last 30 days go?", cancel_event=cancel
+    )
+    for name, _payload in stream:
+        if name == "delta":
+            cancel.set()
+            if leave:
+                break
+    del stream
+
+
+@pytest.mark.parametrize("leave", [False, True])
+def test_a_stopped_question_counts_toward_every_limit(transactional_db, leave):
+    w = World().build()
+    with patch("utils.ai_text._http_session") as session:
+        session.return_value.post.side_effect = lambda *a, **k: _Reply(_STARTED, _TEXT, _TEXT)
+        _ask_and_stop(w, leave=leave)
+        assert session.return_value.post.call_count == 1
+
+    used = service.usage(w.brand_user.pk, w.tenant.id)
+    assert used["user_last_hour"] == used["tenant_today"] == 1
+    assert used["tenant_spend_micro"] == used["all_spend_micro"] > 0
+    spent = get_ai_telemetry_snapshot(hours=24)["dailySpendUsd"]
+    assert spent == pytest.approx(used["all_spend_micro"] / 1_000_000, rel=0.01)
+    # It only counts. The chat history looks as it did before.
+    turn = BrandChatTurn.objects.get()
+    assert (turn.status, turn.question, turn.answer) == ("stopped", "", "")
+    assert service.visible_turns(w.brand_user.pk, w.tenant.id) == (None, [])
+    assert service.list_sessions(w.brand_user.pk, w.tenant.id) == []
+
+
+def test_a_question_stopped_before_anything_was_sent_is_not_counted(transactional_db):
+    w = World().build()
+    cancel = threading.Event()
+    with patch("utils.ai_text._http_session") as session:
+        for _event in service.ask_stream(w.brand_user, w.tenant, "How are we doing?", cancel_event=cancel):
+            cancel.set()
+        assert session.return_value.post.call_count == 0
+    assert not BrandChatTurn.objects.exists()
+
+
+class _Drops(_Reply):
+    """A stream that goes silent after what it already sent."""
+
+    def iter_lines(self, decode_unicode=False):
+        yield from self._lines
+        raise requests.exceptions.ConnectionError("Read timed out.")
+
+
+def _ask(w) -> list[tuple[str, dict]]:
+    return list(service.ask_stream(w.brand_user, w.tenant, "How did the last 30 days go?"))
+
+
+_TOOL_CALL = {
+    "type": "response.completed",
+    "response": {
+        "id": "r1",
+        "usage": {"input_tokens": 500, "output_tokens": 20},
+        "output": [
+            {"type": "function_call", "call_id": "1", "name": "get_program_kpis", "arguments": "{}"}
+        ],
+    },
+}
+
+
+@pytest.mark.parametrize("before", [[], [_Reply(_TOOL_CALL)]])
+def test_a_stalled_answer_is_asked_again_when_nothing_was_shown(transactional_db, before):
+    w = World().build()
+    replies = list(before)
+    again = {"output_text": '{"answer": "All good.", "used_tools": []}'}
+    with (
+        patch("utils.ai_text._http_session") as session,
+        patch("utils.ai_text._post_json", return_value=again) as post,
+    ):
+        session.return_value.post.side_effect = lambda *a, **k: (
+            replies.pop() if replies else _Drops(_STARTED)
+        )
+        events = _ask(w)
+    assert post.call_count == 1
+    assert (events[-1][0], events[-1][1]["turn"]["answer"]) == ("done", "All good.")
+    assert get_ai_telemetry_snapshot(hours=24)["errors"] == 1
+
+
+def test_claude_takes_over_a_stalled_answer(transactional_db, settings):
+    settings.ANTHROPIC_API_KEY = "sk-ant-test"
+    w = World().build()
+    claude = _Reply(
+        {"type": "message_start", "message": {"usage": {"input_tokens": 10}}},
+        {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "All good."}},
+        {"type": "message_delta", "usage": {"output_tokens": 5}},
+    )
+    with patch("utils.ai_text._http_session") as session:
+        session.return_value.post.side_effect = lambda url, **k: (
+            claude if "anthropic" in url else _Drops(_STARTED)
+        )
+        events = _ask(w)
+    assert events[-1][1]["turn"]["answer"] == "All good."
+    assert get_ai_telemetry_snapshot(hours=24)["fallbacks"] >= 1
+
+
+def test_an_answer_that_drops_halfway_ends_cleanly_and_is_recorded(transactional_db):
+    w = World().build()
+    with (
+        patch("utils.ai_text._http_session") as session,
+        patch("utils.ai_text._post_json") as post,
+    ):
+        session.return_value.post.side_effect = lambda *a, **k: _Drops(_STARTED, _TEXT)
+        events = _ask(w)
+    assert post.call_count == 0
+    assert events[-1][1]["turn"]["status"] == "failed"
+    snap = get_ai_telemetry_snapshot(hours=24)
+    assert snap["errors"] == 1 and snap["dailySpendUsd"] > 0
+    assert BrandChatTurn.objects.get().cost_micro_usd > 0

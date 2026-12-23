@@ -1560,3 +1560,78 @@ class TestResendRecentSendsView:
     def test_requires_secret(self):
         resp = Client().post("/internal/cron/resend-recent-sends", {"recipient": "a@b.com"})
         assert resp.status_code == 401
+
+
+CATCH_UPS = {
+    "read-missed-recap-comments": ("read_missed_recap_comments", ("--max-seconds", "600")),
+    "read-tagged-shelf-photos": ("read_tagged_shelf_photos", ()),
+}
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("slug", CATCH_UPS)
+class TestManualCatchUps:
+    """Paid catch-ups that somebody starts by hand."""
+
+    @pytest.fixture(autouse=True)
+    def _secret(self, settings):
+        settings.INTERNAL_CRON_SECRET = VALID_SECRET
+
+    def _post(self, slug, data=None, secret=VALID_SECRET):
+        with patch("digest.cron_views.call_command") as call:
+            resp = Client(enforce_csrf_checks=True).post(
+                f"/internal/cron/{slug}", data or {}, HTTP_X_CRON_SECRET=secret
+            )
+        return resp, [c.args for c in call.call_args_list]
+
+    def test_needs_the_secret(self, slug):
+        resp, calls = self._post(slug, {"apply": "true"}, secret="wrong")
+        assert resp.status_code == 401 and calls == []
+
+    @pytest.mark.parametrize("apply", [None, "", "1", "yes", "True", "false", "on"])
+    def test_only_counts_unless_apply_is_exactly_true(self, slug, apply):
+        resp, calls = self._post(slug, {} if apply is None else {"apply": apply})
+        assert resp.status_code == 200 and resp.json()["applied"] is False
+        assert len(calls) == 1 and "--apply" not in calls[0]
+
+    def test_apply_runs_a_small_batch_for_one_brand(self, slug):
+        command, extra = CATCH_UPS[slug]
+        resp, calls = self._post(slug, {"apply": "true", "tenant": "12", "limit": "9999"})
+        assert resp.status_code == 200 and resp.json()["applied"] is True
+        assert calls == [(command, "--limit", "50", "--tenant", "12", "--apply", *extra)]
+
+        _resp, calls = self._post(slug, {"apply": "true"})
+        assert calls == [(command, "--limit", "20", "--apply", *extra)]
+
+    @pytest.mark.parametrize("bad", [{"tenant": "acme"}, {"tenant": "0"}, {"limit": "-5"}])
+    def test_a_typing_mistake_reads_nothing(self, slug, bad):
+        resp, calls = self._post(slug, {"apply": "true", **bad})
+        assert resp.status_code == 400 and calls == []
+
+    def test_nothing_starts_it_on_a_schedule(self, slug):
+        from pathlib import Path
+
+        from django.conf import settings
+
+        from digest.management.commands.check_cron_health import EXPECTED_MAX_HOURS
+
+        root = Path(settings.BASE_DIR)
+        workflow = (root / ".github" / "workflows" / f"{slug}.yml").read_text()
+        assert "workflow_dispatch:" in workflow
+        assert "schedule:" not in workflow and "cron:" not in workflow
+        assert slug not in (root / "scripts" / "sync_cloud_scheduler.py").read_text()
+        assert slug not in EXPECTED_MAX_HOURS
+
+
+@pytest.mark.django_db
+@override_settings(INTERNAL_CRON_SECRET=VALID_SECRET)
+def test_comment_catch_up_reads_empty_ones_again_only_when_asked():
+    with patch("digest.cron_views.call_command") as call:
+        for value in ("1", "true"):
+            Client().post(
+                "/internal/cron/read-missed-recap-comments",
+                {"retry_empty": value},
+                HTTP_X_CRON_SECRET=VALID_SECRET,
+            )
+    first, second = (c.args for c in call.call_args_list)
+    assert "--retry-empty" not in first and "--retry-empty" in second

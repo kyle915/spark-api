@@ -13,6 +13,8 @@ from django.db import transaction
 from django.db.models import Q
 
 from billing.models import InvoiceLineItem
+from brand_insights.facts import SavedKeys
+from events.retailer_aliases import accepted_alias_map
 from pilot.entitlements import require_plan_feature
 from pilot.imports import brand_included_visits_queryset
 from pilot.models import (
@@ -27,6 +29,8 @@ from pilot.permissions import ResolvedWorkspaceAccess, log_workspace_audit
 from pilot.proof_links import proof_to_save
 from pilot.recap_outcomes import count_open_recaps
 from pilot.visible_rows import cost_lines_counted
+from recaps.catalog_hygiene import clean_store_display_name
+from recaps.chain_names import in_chains
 from recaps.models import CustomRecapFile, ReceiptReading
 
 TWOPLACES = Decimal("0.01")
@@ -889,13 +893,14 @@ def build_brand_cost_rollups(
 
     visits = list(qs)
     count_open_recaps(visits, access.tenant.id)
+    aliases = accepted_alias_map(access.tenant.id)
     if states or chains:
         from events.routing import extract_state_code
         from utils.graphql.territory import normalize_chains, normalize_states
 
         st_set = {s.upper() for s in normalize_states(states)}
-        ch_low = [c.casefold() for c in normalize_chains(chains)]
-        if st_set or ch_low:
+        chain_names = normalize_chains(chains)
+        if st_set or chain_names:
             filtered_visits = []
             for v in visits:
                 if st_set:
@@ -904,10 +909,10 @@ def build_brand_cost_rollups(
                     ).upper()
                     if v_st not in st_set:
                         continue
-                if ch_low:
-                    hay = f"{v.chain_label or ''} {v.store_label or ''} {v.chain_key or ''}".casefold()
-                    if not any(ch in hay for ch in ch_low):
-                        continue
+                if not in_chains(
+                    v.chain_label or v.store_label, chain_names, aliases, v.address
+                ):
+                    continue
                 filtered_visits.append(v)
             visits = filtered_visits
     visit_ids = [v.id for v in visits]
@@ -921,11 +926,19 @@ def build_brand_cost_rollups(
         if line.canonical_visit_id is not None:
             lines_by_visit[line.canonical_visit_id].append(line)
 
+    if group_by == "store":
+        # The key sales are read under, so a store typed two ways is one row.
+        SavedKeys(accepted_alias_map(access.tenant.id, spellings=False)).restate(visits)
+
     buckets: dict[str, dict[str, Any]] = {}
     for v in visits:
         if group_by == "store":
             b_key = v.store_key or f"visit:{v.id}"
-            b_label = v.store_label or v.address or "Unspecified Store"
+            b_label = (
+                clean_store_display_name(v.store_label, aliases)
+                or v.address
+                or "Unspecified Store"
+            )
         elif group_by == "program":
             b_key = str(v.event_type_id or "unassigned")
             b_label = v.event_type.name if v.event_type else "General Sampling"

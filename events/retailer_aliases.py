@@ -9,9 +9,18 @@ What changes, and what does not
 -------------------------------
 * The only thing written is :class:`events.models.RetailerAlias`. No Retailer
   row is merged, renamed or deleted, and no request or event has its stored
-  store name rewritten. Dismissing an accepted alias puts every chart back.
-* Reports read ACCEPTED aliases only (:func:`accepted_alias_map` +
-  :func:`resolve_store_name`), so nothing moves until staff accept.
+  store name rewritten.
+* Reports show the accepted name of an accepted alias (:func:`accepted_alias_map`
+  + :func:`resolve_store_name`). Undoing one puts every chart back.
+* Two spellings of one name merge on their own: names that differ only in
+  case, spacing, punctuation, apostrophes or "&" / "and" (:func:`spelling_key`).
+  "HEB" and "H-E-B" differ in more than that, so they wait for staff, and a
+  pair staff dismissed stays apart.
+* Total Wine's spellings always merge (``recaps.chain_names.total_wine_name``),
+  dismissed or not. Rolling every chain's stores up into one row is a separate
+  step on top of this (``recaps.chain_names``); it does not rename a store.
+* What decides or matches stored data (imports, POS matching, request intake,
+  recap location) asks for ``spellings=False`` and sees accepted aliases only.
 
 Chain alias versus store identity (the decision)
 ------------------------------------------------
@@ -65,7 +74,9 @@ from difflib import SequenceMatcher
 
 import strawberry
 from asgiref.sync import sync_to_async
+from django.core.cache import cache
 from django.db import transaction
+from django.db.models import Count
 from django.utils import timezone
 from graphql import GraphQLError
 
@@ -163,6 +174,35 @@ def is_junk_name(name: str | None) -> bool:
     return False
 
 
+def spelling_key(name: str | None) -> str:
+    """The key names share when they are the same but for case, spacing,
+    punctuation, apostrophes and "&" / "and": "Trader Joe's" = "TRADER JOES",
+    "Kroger #055" = "kroger store 55". Words stay apart and plurals are not
+    folded, so "HEB" / "H-E-B" and "ABC Liquor" / "ABC Liquors" differ."""
+    base, number, marked = split_store_number(name or "")
+    if marked and _words(base):
+        return f"{_words(base)}#{number}"
+    return _words(name) or alias_key(name)
+
+
+def _well_cased(name: str) -> bool:
+    """ "Joe's Market", or initials such as "HEB"; not "joe's" or "JOE'S"."""
+    letters = re.sub(r"[^A-Za-z]", "", name)
+    if letters.isupper():
+        return len(letters) <= 4
+    words = re.findall(r"[A-Za-z][A-Za-z'’]*", name)
+    return all(w[0].isupper() or w in ("and", "of", "the", "at", "by") for w in words)
+
+
+def best_spelling(spellings: Counter, retailer_names: set[str]) -> str:
+    """The one way to write a name that is stored several ways: properly
+    capitalised first, then a Retailer row's own name, then the most used."""
+    return min(
+        spellings,
+        key=lambda s: (not _well_cased(s), s not in retailer_names, -spellings[s], s),
+    )
+
+
 def _city_of(address: str | None) -> str:
     """ "austin|TX" for an address that names its city and state, else ""."""
     from events.market import parse_address_geo
@@ -247,43 +287,225 @@ def collect_store_names(tenant_id: int) -> dict[str, NameInfo]:
     return names
 
 
-# ─── Reading accepted aliases (what reports call) ───────────────────
+# ─── Reading names (what reports call) ──────────────────────────────
+
+SPELLINGS_TTL_SECONDS = 300
 
 
-def accepted_alias_map(tenant_id: int | None) -> dict[str, str]:
-    """``{alias_key: canonical_name}`` of one tenant's ACCEPTED aliases."""
-    from events.models import RetailerAlias
+class StoreNames(dict):
+    """A tenant's store names for reports: a map of its accepted aliases
+    (``{alias_key: canonical_name}``) that also knows which spellings of its
+    names are one name. A plain dict holds accepted aliases and nothing more.
+    """
 
-    if not tenant_id:
-        return {}
-    return dict(
-        RetailerAlias.objects.filter(
-            tenant_id=tenant_id, status=RetailerAlias.STATUS_ACCEPTED
-        )
-        .exclude(canonical_name="")
-        .values_list("alias_key", "canonical_name")
-    )
+    def __init__(self, accepted: dict[str, str], spellings: dict | None = None):
+        super().__init__(accepted)
+        self.accepted = dict(accepted)
+        data = spellings or {}
+        self._names: dict[str, str] = data.get("names") or {}
+        self._apart: set[str] = set(data.get("apart") or ())
+        self._placed: dict[str, str] = data.get("placed") or {}
+        self._accepted_spellings: dict[str, str] = {}
+        for key, canonical in accepted.items():
+            if key not in self._apart:
+                self._accepted_spellings.setdefault(spelling_key(key), canonical)
+        self._memo: dict[str, str] = {}
+        # Known chain -> what this tenant calls it (recaps.chain_names).
+        self.chain_names: dict[str, str] = {}
+
+    def __bool__(self) -> bool:
+        # With no accepted alias there are still spellings to merge.
+        return True
+
+    def uses(self, name: str) -> bool:
+        """Does a record of this tenant carry this name, in any spelling?"""
+        key = spelling_key(name)
+        return key in self._names or key in self._accepted_spellings
+
+    def placed(self, name: str) -> str:
+        """``name`` in the spelling that sets its place apart, when the brand
+        writes it both ways: "LOL Liquors - Foster" is the store "LOL Liquors
+        (Foster)", so both belong to "LOL Liquors"."""
+        from recaps.chain_names import place_key
+
+        if alias_key(name) in self._apart:
+            return name
+        return self._placed.get(place_key(name)) or name
+
+    def spelled(self, name: str) -> str:
+        """``name`` as this tenant's reports write it."""
+        if name not in self._memo:
+            self._memo[name] = self._spelled(name)
+        return self._memo[name]
+
+    def _spelled(self, name: str) -> str:
+        from recaps.chain_names import total_wine_name
+
+        total_wine = total_wine_name(name, self)
+        if total_wine:
+            return total_wine
+        key = alias_key(name)
+        if key in self._apart:
+            return self._names.get(f"={key}") or name
+        key = spelling_key(name)
+        return self._accepted_spellings.get(key) or self._names.get(key) or name
 
 
-def accepted_alias_maps() -> dict[int, dict[str, str]]:
-    """Every tenant's accepted aliases, for a query that spans tenants."""
-    from events.models import RetailerAlias
+def _load_spellings(tenant_ids: list[int]) -> dict[int, dict]:
+    """``{tenant: {"names": {spelling key: name to show}, "apart": [...],
+    "placed": {place key: the spelling that sets its place apart}}}``.
 
-    out: dict[int, dict[str, str]] = {}
-    rows = (
-        RetailerAlias.objects.filter(status=RetailerAlias.STATUS_ACCEPTED)
-        .exclude(canonical_name="")
-        .values_list("tenant_id", "alias_key", "canonical_name")
-    )
-    for tenant_id, key, canonical in rows:
-        out.setdefault(tenant_id, {})[key] = canonical
+    ``apart`` are the names staff dismissed as another spelling of the same
+    name; each keeps its own row, under ``"=" + alias_key``. The database
+    filter reads the same records (``recaps.chain_names._used_names``).
+    """
+    from events.models import Event, Request, Retailer, RetailerAlias
+    from recaps.chain_names import placed_spellings
+    from recaps.consumer_breakdown import place_from_walkin_title
+
+    used: dict[int, Counter] = {t: Counter() for t in tenant_ids}
+    retailers: dict[int, set[str]] = {t: set() for t in tenant_ids}
+    apart: dict[int, set[str]] = {t: set() for t in tenant_ids}
+
+    def add(tenant_id: int, name: str | None, count: int) -> None:
+        cleaned = " ".join((name or "").split())
+        if cleaned:
+            used[tenant_id][cleaned] += count
+
+    for tenant_id, name in Retailer.objects.filter(tenant_id__in=tenant_ids).values_list(
+        "tenant_id", "name"
+    ):
+        cleaned = " ".join((name or "").split())
+        if cleaned:
+            retailers[tenant_id].add(cleaned)
+            used[tenant_id][cleaned] += 0
+
+    live = Request.objects.filter(tenant_id__in=tenant_ids, deleted_at__isnull=True)
+    for tenant_id, name, typed, count in live.values_list(
+        "tenant_id", "retailer__name", "retailer_name"
+    ).annotate(Count("pk")).order_by():
+        add(tenant_id, name or typed, count)
+
+    # Events of their own (walk-ins): the request's name is counted above.
+    walkins = Event.objects.filter(tenant_id__in=tenant_ids, request__isnull=True)
+    for tenant_id, name, count in (
+        walkins.filter(retailer__isnull=False)
+        .values_list("tenant_id", "retailer__name")
+        .annotate(Count("pk"))
+        .order_by()
+    ):
+        add(tenant_id, name, count)
+    for tenant_id, title, address, event_type in walkins.filter(
+        retailer__isnull=True
+    ).values_list("tenant_id", "name", "address", "event_type__name"):
+        add(tenant_id, place_from_walkin_title(title, address, event_type)[0], 1)
+
+    for tenant_id, key, canonical in RetailerAlias.objects.filter(
+        tenant_id__in=tenant_ids, status=RetailerAlias.STATUS_DISMISSED
+    ).values_list("tenant_id", "alias_key", "canonical_name"):
+        if spelling_key(key) == spelling_key(canonical):
+            apart[tenant_id].add(key)
+
+    out: dict[int, dict] = {}
+    for tenant_id in tenant_ids:
+        groups: dict[str, Counter] = {}
+        for name, count in used[tenant_id].items():
+            key = alias_key(name)
+            key = f"={key}" if key in apart[tenant_id] else spelling_key(name)
+            groups.setdefault(key, Counter())[name] += count
+        out[tenant_id] = {
+            "names": {
+                key: best_spelling(group, retailers[tenant_id]) for key, group in groups.items()
+            },
+            "apart": sorted(apart[tenant_id]),
+            "placed": placed_spellings(
+                name for name in used[tenant_id] if alias_key(name) not in apart[tenant_id]
+            ),
+        }
     return out
 
 
+def _spellings_cache_key(tenant_id: int) -> str:
+    return f"store_name_spellings:v2:{int(tenant_id)}"
+
+
+def _spellings_for(tenant_ids: list[int]) -> dict[int, dict]:
+    """:func:`_load_spellings`, cached per tenant. A name typed since is still
+    matched by its key; :func:`clear_store_names` drops a tenant's entry when
+    staff decide something."""
+    keys = {_spellings_cache_key(t): t for t in tenant_ids}
+    out = {keys[k]: v for k, v in cache.get_many(list(keys)).items() if v is not None}
+    missing = [t for t in tenant_ids if t not in out]
+    if missing:
+        loaded = _load_spellings(missing)
+        cache.set_many(
+            {_spellings_cache_key(t): v for t, v in loaded.items()}, SPELLINGS_TTL_SECONDS
+        )
+        out.update(loaded)
+    return out
+
+
+def clear_store_names(tenant_id: int) -> None:
+    """Forget a tenant's cached spellings and reports after a decision."""
+    from recaps.report_cache import bump_tenant_report_cache
+
+    def clear() -> None:
+        cache.delete(_spellings_cache_key(tenant_id))
+        bump_tenant_report_cache(tenant_id)
+
+    clear()
+    # Again once the decision is visible to other requests, in case one of
+    # them cached the old names in between.
+    transaction.on_commit(clear)
+
+
+def _accepted_rows(tenant_id: int | None = None):
+    from events.models import RetailerAlias
+
+    rows = RetailerAlias.objects.filter(status=RetailerAlias.STATUS_ACCEPTED).exclude(
+        canonical_name=""
+    )
+    return rows if tenant_id is None else rows.filter(tenant_id=tenant_id)
+
+
+def accepted_alias_map(tenant_id: int | None, *, spellings: bool = True) -> dict[str, str]:
+    """``{alias_key: canonical_name}`` of one tenant's accepted aliases, for
+    :func:`resolve_store_name`.
+
+    The map also merges spellings of one name (:class:`StoreNames`).
+    ``spellings=False`` is accepted aliases only, for code that writes or
+    matches stored data.
+    """
+    if not tenant_id:
+        return {}
+    accepted = dict(
+        _accepted_rows(tenant_id).values_list("alias_key", "canonical_name")
+    )
+    if not spellings:
+        return accepted
+    return StoreNames(accepted, _spellings_for([int(tenant_id)])[int(tenant_id)])
+
+
+def accepted_alias_maps() -> dict[int, dict[str, str]]:
+    """:func:`accepted_alias_map` of every tenant, for a query that spans
+    tenants."""
+    from tenants.models import Tenant
+
+    accepted: dict[int, dict[str, str]] = {
+        t: {} for t in Tenant.objects.values_list("pk", flat=True)
+    }
+    for tenant_id, key, canonical in _accepted_rows().values_list(
+        "tenant_id", "alias_key", "canonical_name"
+    ):
+        accepted.setdefault(tenant_id, {})[key] = canonical
+    spellings = _spellings_for(list(accepted))
+    return {t: StoreNames(rows, spellings[t]) for t, rows in accepted.items()}
+
+
 def resolve_store_name(name: str | None, aliases: dict[str, str] | None) -> str:
-    """The name to show for a written store name. A name with no accepted
-    alias (and every name when ``aliases`` is empty) comes back exactly as it
-    was given, so a caller's output is unchanged until staff accept one."""
+    """The name to show for a written store name: its accepted alias, else
+    (with a :class:`StoreNames` map) the one spelling its variants share. A
+    name with neither comes back exactly as it was given."""
     original = name or ""
     current = original.strip()
     if not current or not aliases:
@@ -298,6 +520,13 @@ def resolve_store_name(name: str | None, aliases: dict[str, str] | None) -> str:
         seen.add(key)
         current = target.strip()
         changed = True
+    if isinstance(aliases, StoreNames):
+        from recaps.chain_names import total_wine_name
+
+        written = " ".join(current.split())
+        shown = total_wine_name(written, aliases) if changed else aliases.spelled(written)
+        if shown and shown != written:
+            return shown
     return current if changed else original
 
 
@@ -676,6 +905,11 @@ def _store_groups(tenant_id: int, groups: list[Group], existing: dict[str, objec
     return groups_written, rows_written
 
 
+def _merges_itself(names) -> bool:
+    """Are these spellings reports already show as one name?"""
+    return len({spelling_key(n) for n in names}) < 2
+
+
 def propose_for_tenant(
     tenant_id: int, *, use_ai: bool = True, dry_run: bool = False
 ) -> ProposeResult:
@@ -684,8 +918,14 @@ def propose_for_tenant(
     """
     from events.models import Retailer, RetailerAlias
 
-    names = collect_store_names(tenant_id)
-    accepted = accepted_alias_map(tenant_id)
+    from recaps.chain_names import total_wine_name
+
+    names = {
+        key: info
+        for key, info in collect_store_names(tenant_id).items()
+        if not total_wine_name(info.display)  # merged by rule, nothing to ask
+    }
+    accepted = accepted_alias_map(tenant_id, spellings=False)
     retailer_names = set(
         Retailer.objects.filter(tenant_id=tenant_id).values_list("name", flat=True)
     )
@@ -695,6 +935,7 @@ def propose_for_tenant(
     result = ProposeResult(names=len(names))
 
     groups, parsed = deterministic_groups(names, accepted, retailer_names)
+    groups = [g for g in groups if not _merges_itself(m.key for m in g.members)]
     grouped_keys = {m.key for g in groups for m in g.members}
 
     ai_found: list[Group] = []
@@ -834,6 +1075,7 @@ def decide_group(
                 row.status = RetailerAlias.STATUS_DISMISSED
                 row.decided_by, row.decided_at = actor, now
                 row.save(update_fields=["status", "decided_by", "decided_at", "updated_at"])
+            clear_store_names(tenant_id)
             return len(rows), 0
 
         if len(rows) + 1 > MAX_GROUP_NAMES:
@@ -908,6 +1150,7 @@ def decide_group(
                     waiting.canonical_name = f"{canonical} #{waiting.canonical_name[len(prefix):]}"
                     waiting.save(update_fields=["canonical_name", "updated_at"])
 
+    clear_store_names(tenant_id)
     names = collect_store_names(tenant_id)
     affected = sum(
         names[r.alias_key].records
@@ -924,7 +1167,7 @@ def undo_alias(tenant_id: int, alias_uuid: str, *, actor) -> int:
     ``dismissed`` so it is not proposed again."""
     from events.models import RetailerAlias
 
-    return RetailerAlias.objects.filter(
+    undone = RetailerAlias.objects.filter(
         tenant_id=tenant_id, uuid=alias_uuid, status=RetailerAlias.STATUS_ACCEPTED
     ).update(
         status=RetailerAlias.STATUS_DISMISSED,
@@ -932,6 +1175,8 @@ def undo_alias(tenant_id: int, alias_uuid: str, *, actor) -> int:
         decided_at=timezone.now(),
         updated_at=timezone.now(),
     )
+    clear_store_names(tenant_id)
+    return undone
 
 
 # ─── GraphQL ────────────────────────────────────────────────────────
@@ -1007,6 +1252,7 @@ def _places(info: NameInfo | None) -> str:
 
 def list_suggestions(tenant_id: int) -> StoreNameSuggestions:
     from events.models import RetailerAlias
+    from recaps.chain_names import total_wine_name
 
     names = collect_store_names(tenant_id)
 
@@ -1021,6 +1267,10 @@ def list_suggestions(tenant_id: int) -> StoreNameSuggestions:
         grouped.setdefault(row.group_key, []).append(row)
     groups: list[StoreNameGroup] = []
     for key, rows in grouped.items():
+        if all(total_wine_name(r.alias_name) for r in rows) or _merges_itself(
+            [rows[0].canonical_name, *(r.alias_name for r in rows)]
+        ):
+            continue  # proposed before these merged without staff
         aliases = [
             StoreNameAlias(
                 uuid=str(r.uuid),

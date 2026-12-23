@@ -208,7 +208,9 @@ def test_all_seven_batch_openai_callers_pass_flex_service_tier():
         assert mock_gj.call_args.kwargs.get("service_tier") is None
 
     # 6. recaps/recap_ai.py
-    fake_facts = SimpleNamespace(exists=True, tenant_id=1)
+    fake_facts = SimpleNamespace(
+        exists=True, tenant_id=1, approved=False, archived=False
+    )
     with (
         patch.object(recap_ai, "_load_review_facts", return_value=fake_facts),
         patch.object(recap_ai, "_live_flags", return_value=[]),

@@ -9,7 +9,7 @@ import pytest
 from django.core.management import call_command
 from django.core.management.base import CommandError
 
-from events.models import Event, Product, ProductType
+from events.models import Event, Product, ProductType, RequestType
 from pilot import executive_snapshot
 from pilot.envelopes import ExecutiveSnapshotMailer
 from pilot.models import ExecutiveSnapshotConfig
@@ -25,6 +25,10 @@ class TestExecutiveSnapshotMonth(ClientAccessCase):
     def _month(self, _brands):
         self.sent: list[ExecutiveSnapshotMailer] = []
         Event.objects.update(date=datetime(2026, 3, 12, 18, tzinfo=timezone.utc))
+        # Only store demos are in the rate the stores are ranked by.
+        RequestType.objects.filter(tenant__in=(self.brand_a, self.brand_b)).update(
+            name="Retail"
+        )
         for brand, events in (
             (self.brand_a, (self.event_1, self.event_2)), (self.brand_b, (self.event_b,)),
         ):

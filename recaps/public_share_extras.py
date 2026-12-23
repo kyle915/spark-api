@@ -136,6 +136,7 @@ def _public_store_dossier_sync(request: HttpRequest, token: str) -> JsonResponse
                     "consumers": profile.totals.consumers,
                     "unitsSold": profile.totals.units_sold,
                     "conversion": profile.totals.conversion,
+                    "conversionBase": profile.totals.conversion_base,
                     "averageConsumers": profile.totals.average_consumers,
                     "averageUnitsSold": profile.totals.average_units_sold,
                     "firstVisit": profile.totals.first_visit,
@@ -255,6 +256,7 @@ def _public_store_dossier_sync(request: HttpRequest, token: str) -> JsonResponse
                         "consumers": v.consumers,
                         "unitsSold": v.units_sold,
                         "conversion": v.conversion,
+                        "conversionBase": v.conversion_base,
                     }
                     for v in profile.visits[:40]
                     if v.status != "recap_in_review"

@@ -99,7 +99,7 @@ class TestRepeatVisitCurveMath:
         assert by_cad["3_5w"]["visits"] == 2
         assert by_cad["3_5w"]["conversion_pct"] == 35.0
         assert by_cad["6_8w"]["visits"] == 1
-        assert "3–5 wks" in res["recommended_cadence"]
+        assert "after 3–5 weeks" in res["recommended_cadence"]
         assert "Visit #2" in res["headline"]
 
 
@@ -112,6 +112,10 @@ class TestFieldEfficiencyHeatmap:
             {"sampled": 40, "sold": 12, "hours": 4.0, "weekday": 4, "hour": 13, "store": "Whole Foods #2"},
             {"sampled": 60, "sold": 12, "hours": 4.0, "weekday": 5, "hour": 15, "store": "HEB #4"},
         ]
+        for r in rows:
+            r.update(conv_sold=r["sold"], conv_base=r["sampled"])
+        # Sold, but not in the program's conversion rate.
+        rows.append({"sampled": 0, "sold": 9, "hours": 4.0, "weekday": 5, "hour": 15, "store": "HEB #4"})
         summary = summarize_efficiency(rows)
         assert len(summary["heatmap"]) == 28
         fri_mid = next(
@@ -122,6 +126,9 @@ class TestFieldEfficiencyHeatmap:
         assert fri_mid["sold"] == 27
         assert fri_mid["conversion_pct"] == 30.0
         assert fri_mid["avg_units_per_visit"] == 13.5
+        assert summary["total"]["sold"] == 48
+        assert summary["total"]["conversion_sold"] == 39
+        assert summary["total"]["conversion_base"] == 150
         assert summary["total"]["conversion_pct"] == 26.0
 
 

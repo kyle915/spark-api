@@ -115,6 +115,7 @@ def _visit(
         store_key=store_key,
         chain_key=chain_key,
         chain_label=chain_label,
+        address="",
         store_label=store_label,
         market="TX",
         state_code="TX",
@@ -262,6 +263,7 @@ class TestRoiPacingBulkAndCacheIsolation:
             ) as spy_ntb,
             # Units come from approved recaps, read separately from the visits.
             patch("pilot.recap_outcomes.recap_outcomes_by_event", return_value={}),
+            patch("brand_insights.roi_pacing.accepted_alias_map", return_value={}),
             patch(
                 "brand_insights.roi_pacing._visits_qs",
                 side_effect=AssertionError("leaderboard must reuse preloaded visits"),
@@ -279,7 +281,7 @@ class TestRoiPacingBulkAndCacheIsolation:
         assert spy_ntb.call_count == 1
         assert pacing.spent_amount == Decimal("200.00")
         assert len(board) == 1
-        assert board[0].group_key == "total-wine"
+        assert board[0].group_key == "totalwineandmore"
         assert len(trend) == 6
         assert trend[-1]["spent_amount"] == "200.00"
 
@@ -462,7 +464,8 @@ class TestRoiPacingBulkAndCacheIsolation:
 class TestFieldEfficiencyUpgrades:
     def test_heatmap_cells_expose_samples_per_hour_and_hold_impossible_rates(self):
         rows = [
-            {"sampled": 80, "sold": 16, "hours": 4.0, "weekday": 4, "hour": 12, "store": "Costco"},
+            {"sampled": 80, "sold": 16, "hours": 4.0, "weekday": 4, "hour": 12, "store": "Costco",
+             "conv_sold": 16, "conv_base": 80},
             {"sampled": 600, "sold": 300, "hours": 1.0, "weekday": 0, "hour": 9, "store": "Chevron"},
         ]
         summary = summarize_efficiency(rows)
@@ -529,6 +532,14 @@ class TestFieldEfficiencyUpgrades:
             patch("recaps.field_efficiency.CustomRecap.objects.filter", return_value=fake_recaps_qs),
             patch("recaps.models.Recap.objects.filter", return_value=fake_legacy_qs),
             patch("recaps.field_efficiency._approved_only", side_effect=lambda qs, _p: qs),
+            patch(
+                "recaps.field_efficiency.conversion_window_totals",
+                return_value={
+                    "recaps": [
+                        {"kind": "custom", "id": 901, "units": 24, "base": 120, "counted": True}
+                    ]
+                },
+            ),
             patch("recaps.field_efficiency._filter_event_window", side_effect=lambda qs, _p, _w: qs),
             patch(
                 "recaps.field_efficiency.kpi_field_map_for_templates",
@@ -543,6 +554,10 @@ class TestFieldEfficiencyUpgrades:
                 return_value={501: 4.0},
             ) as spy_clock,
             patch("events.retailer_aliases.accepted_alias_map", return_value={}),
+            patch(
+                "recaps.store_places.tenant_places",
+                return_value=SimpleNamespace(for_event_ids=lambda _ids: {}),
+            ),
             patch(
                 "recaps.field_efficiency._with_headline",
                 side_effect=lambda _t, _s, _e, summary: {
@@ -562,6 +577,7 @@ class TestFieldEfficiencyUpgrades:
         assert summary["total"]["hours"] == 4.0
         assert summary["total"]["samples_per_hour"] == 30.0
         assert summary["total"]["units_per_hour"] == 6.0
+        assert [s["label"] for s in summary["top_stores"]] == ["H-E-B #614 — Austin, TX"]
         fri_mid = next(
             c for c in summary["heatmap"] if c["weekday"] == "Fri" and c["daypart"] == "Midday"
         )
@@ -762,6 +778,7 @@ class TestWhatChangedStructuredDrivers:
                 "event_id": i,
                 "day": date(2026, 10, 5),
                 "store": "Costco",
+                "chain": "Costco",
                 "place": f"{i} main st",
                 "state": "CA",
                 "city": "LA",
@@ -778,6 +795,7 @@ class TestWhatChangedStructuredDrivers:
                 "event_id": 100 + i,
                 "day": date(2026, 11, 5),
                 "store": "Costco",
+                "chain": "Costco",
                 "place": f"{i} main st",
                 "state": "CA",
                 "city": "LA",
@@ -793,6 +811,7 @@ class TestWhatChangedStructuredDrivers:
                 "event_id": 200 + i,
                 "day": date(2026, 11, 6),
                 "store": "Kroger",
+                "chain": "Kroger",
                 "place": f"{i} texas ave",
                 "state": "TX",
                 "city": "Houston",

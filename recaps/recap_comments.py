@@ -12,6 +12,8 @@ import re
 
 from events.outbound_policy import apply_outbound_policy
 from recaps.models import RecapComment
+from utils.graphql.ba_privacy import short_ba_name
+from utils.graphql.permissions import is_ignite_domain_email
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +35,11 @@ def comments_payload(kind: str, recap) -> list[dict]:
     return [
         {
             "id": str(c.uuid),
-            "authorName": c.author_name or "",
+            "authorName": (
+                short_ba_name(c.author_name)
+                if is_ignite_domain_email(c.author_email)
+                else c.author_name or ""
+            ),
             "body": c.body,
             "createdAt": c.created_at.isoformat() if c.created_at else None,
         }

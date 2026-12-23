@@ -49,6 +49,7 @@ from __future__ import annotations
 import re
 from datetime import date, datetime
 
+from events.market import tidy_city
 from recaps.heic_conversion import display_blob_name
 from recaps.models import CustomRecap, FileRecapCategory
 from recaps.pdf import _event_date, _event_state
@@ -198,7 +199,7 @@ def _city(recap) -> str:
     if location is None:
         event = getattr(recap, "event", None)
         location = getattr(event, "location", None) if event else None
-    return str(getattr(location, "name", "") or "") if location else ""
+    return tidy_city(getattr(location, "name", "")) if location else ""
 
 
 def _looks_like_receipt(blob: str, filename: str) -> bool:

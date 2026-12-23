@@ -20,6 +20,10 @@ and the answer is stored as a :class:`recaps.models.ShelfReading`.
   separately and always wins (:func:`effective_answers`).
 * Everything a brand sees (:func:`shelf_summary`) is counted here, in code,
   from stored answers on APPROVED recaps only.
+* Out-of-stock and price alerts wait until the recap is approved, then go out
+  once (:func:`send_held_shelf_alerts`).
+* A photo filed in another section is read too when the photo library tagged
+  it as a shelf display (:func:`tagged_shelf_q`).
 """
 
 from __future__ import annotations
@@ -32,11 +36,16 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from types import SimpleNamespace
+from typing import Any
 
-from django.db.models import Q
+from django.conf import settings
+from django.db import transaction
+from django.db.models import F, Q
 from django.utils import timezone
 
 from recaps.photo_check import _KIND_WORDS
+from recaps.receipt_reader import WAIT_KINDS
+from utils.ai_telemetry import ai_telemetry_context, watch_failures
 from utils.ai_text import AiUnavailable, generate_vision_json
 from utils.private_media import media_url
 from utils.stored_links import recap_file_key
@@ -398,13 +407,41 @@ def _image_q() -> Q:
     return images
 
 
+def tagged_shelf_q() -> Q:
+    """Files the photo library tagged as a shelf display, whatever section
+    they were filed in. Receipts are never tagged, so never included."""
+    from photo_library.models import RecapPhotoTag
+
+    return Q(
+        library_tag__status=RecapPhotoTag.STATUS_TAGGED,
+        library_tag__shows__contains=["shelf_display"],
+    )
+
+
+def counted_shelf_q() -> Q:
+    """Everything in an on-shelf style section, plus tagged photos from other
+    sections once they have an answer (so one that is not read yet never adds
+    an unread visit).
+
+    Client figures still count the shelf section only. They must all move to
+    this together, or two pages would show different numbers."""
+    answered = Q(shelf_reading__status="read") | Q(shelf_correction__isnull=False)
+    return Q(file_recap_category__name__iregex=SHELF_CATEGORY_IREGEX) | (
+        tagged_shelf_q() & answered
+    )
+
+
 def shelf_files(*, recap_id: int | None = None):
-    """Image files in an on-shelf style bucket on retail custom recaps."""
+    """Shelf photos on retail custom recaps: see :func:`counted_shelf_q`, plus
+    tagged photos still waiting to be read, if they were added on or after
+    ``settings.TAGGED_SHELF_FROM``. Older ones are read only by
+    ``manage.py read_tagged_shelf_photos --apply``."""
     from recaps.models import CustomRecapFile
 
     qs = (
         CustomRecapFile.objects.filter(
-            file_recap_category__name__iregex=SHELF_CATEGORY_IREGEX,
+            counted_shelf_q()
+            | (tagged_shelf_q() & Q(created_at__gte=settings.TAGGED_SHELF_FROM)),
             custom_recap__isnull=False,
         )
         .filter(retail_recap_q("custom_recap__"))
@@ -415,20 +452,56 @@ def shelf_files(*, recap_id: int | None = None):
     return qs.distinct()
 
 
+def _unanswered_q() -> Q:
+    """Never read, or a failed call with attempts left."""
+    from recaps.models import ShelfReading
+
+    return Q(shelf_reading__isnull=True) | Q(
+        shelf_reading__status=ShelfReading.STATUS_FAILED,
+        shelf_reading__attempts__lt=MAX_ATTEMPTS,
+    )
+
+
+def old_tagged_shelf_files(*, tenant_id: int | None = None):
+    """Unread tagged shelf photos from before
+    ``settings.TAGGED_SHELF_FROM`` that sit in another section, on retail
+    recaps that are not archived."""
+    from recaps.models import CustomRecapFile
+
+    qs = (
+        CustomRecapFile.objects.filter(
+            tagged_shelf_q(),
+            _unanswered_q(),
+            retail_recap_q("custom_recap__"),
+            _image_q(),
+            created_at__lt=settings.TAGGED_SHELF_FROM,
+            custom_recap__archived_at__isnull=True,
+        )
+        .exclude(file_recap_category__name__iregex=SHELF_CATEGORY_IREGEX)
+    )
+    if tenant_id:
+        qs = qs.filter(custom_recap__tenant_id=tenant_id)
+    return qs
+
+
+# Photos never tried come first, newest first. Then the ones a try left
+# without an answer, the longest ago first.
+_READING_ORDER = (F("shelf_reading__read_at").asc(nulls_first=True), "-id")
+
+
 def pending_shelf_files(
     *, tenant_id: int | None = None, since_days: int = 45, recap_id: int | None = None
 ):
     """Shelf photos with no answer yet (never read, or a failed call with
-    attempts left), newest first. Archived recaps are skipped."""
+    attempts left), in the order to read them. Archived recaps are skipped. With
+    ``recap_id``, staff asked for it, so used-up attempts don't count."""
     from recaps.models import ShelfReading
 
+    unanswered = _unanswered_q()
+    if recap_id is not None:
+        unanswered |= Q(shelf_reading__status=ShelfReading.STATUS_FAILED)
     qs = shelf_files(recap_id=recap_id).filter(
-        Q(shelf_reading__isnull=True)
-        | Q(
-            shelf_reading__status=ShelfReading.STATUS_FAILED,
-            shelf_reading__attempts__lt=MAX_ATTEMPTS,
-        ),
-        custom_recap__archived_at__isnull=True,
+        unanswered, custom_recap__archived_at__isnull=True
     )
     if recap_id is None:
         qs = qs.filter(
@@ -436,7 +509,7 @@ def pending_shelf_files(
         )
     if tenant_id:
         qs = qs.filter(custom_recap__tenant_id=tenant_id)
-    return qs.select_related("custom_recap__tenant").order_by("-id")
+    return qs.select_related("custom_recap__tenant").order_by(*_READING_ORDER)
 
 
 def _product_names(tenant_id: int, cache: dict) -> list[str]:
@@ -457,8 +530,13 @@ def _read_files(
     limit: int,
     max_seconds: float,
     service_tier: str | None = "flex",
+    alerts: bool = True,
+    background: bool = True,
 ) -> dict:
     """Read up to ``limit`` files within ``max_seconds`` and store each answer.
+    With ``alerts=False`` these photos never send an alert, now or later.
+    ``background=False`` is for staff who are waiting: background runs pause at
+    the daily AI spending warning, and theirs goes on until the daily stop.
 
     GCS download, downscaling, and vision API calls run concurrently across up to
     3 worker threads while every Django ORM read/write stays on the caller thread.
@@ -476,6 +554,7 @@ def _read_files(
     consecutive_failures = 0
     products: dict[int, list[str]] = {}
     stopped = ""
+    waiting = False
 
     pending_list = list(files[:limit])
 
@@ -507,13 +586,20 @@ def _read_files(
             if not data:
                 return ("error", None)
             data = _downscale_bounded(data)
-            ans = read_shelf_image(
-                data,
-                brand=brand,
-                product_names=prod_names,
-                service_tier=service_tier,
-                tenant_id=tenant_id,
-            )
+            # Set here because a thread pool does not carry it over.
+            with (
+                ai_telemetry_context(catch_up=background),
+                watch_failures() as reasons,
+            ):
+                ans = read_shelf_image(
+                    data,
+                    brand=brand,
+                    product_names=prod_names,
+                    service_tier=service_tier,
+                    tenant_id=tenant_id,
+                )
+            if ans["status"] == "failed" and reasons and reasons[-1] in WAIT_KINDS:
+                return ("no_answer" if reasons[-1] == "outage" else "wait", None)
             return ("ok", ans)
         except AiUnavailable:
             return ("unavailable", None)
@@ -579,10 +665,19 @@ def _read_files(
             for (recap_file, recap, _src, _brand, _pnames, attempts), (kind, payload) in zip(
                 batch, results
             ):
-                if kind == "unavailable":
-                    # No API key: roll back the pre-decode checkpoint when this
-                    # file had no prior row so it remains unread when AI returns.
-                    if attempts <= 1:
+                if kind in ("unavailable", "wait", "no_answer"):
+                    # No key, a daily limit, or OpenAI can't answer now: roll
+                    # back the pre-decode checkpoint, so the photo keeps its
+                    # tries and is read when AI returns. A call that got no
+                    # answer in time can be down to the photo, so its row
+                    # stays and the next run reads the others first.
+                    waiting = True
+                    consecutive_failures += 1
+                    if kind == "unavailable":
+                        stopped = "unavailable"
+                    elif consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                        stopped = stopped or "failures"
+                    if attempts <= 1 and kind != "no_answer":
                         ShelfReading.objects.filter(
                             custom_recap_file=recap_file,
                             status=ShelfReading.STATUS_FAILED,
@@ -592,7 +687,7 @@ def _read_files(
                         ShelfReading.objects.filter(
                             custom_recap_file=recap_file
                         ).update(attempts=attempts - 1)
-                    return {**counts, "ai_unavailable": True, "stopped": "unavailable"}
+                    continue
                 if kind == "unreadable":
                     logger.warning(
                         "shelf photo unreadable/oversized for file %s: %s",
@@ -622,6 +717,8 @@ def _read_files(
                 answer = dict(payload)  # type: ignore[arg-type]
                 status = answer.pop("status")
                 telemetry = answer.pop("telemetry", None)
+                if status == "read" and not alerts:
+                    _set_alert_state(recap_file, _ALERT_NEVER)
                 ShelfReading.objects.update_or_create(
                     custom_recap_file=recap_file,
                     defaults={"status": status, "attempts": attempts, **answer},
@@ -630,69 +727,18 @@ def _read_files(
                     save_shelf_telemetry(
                         getattr(recap, "tenant_id", None), recap_file.id, telemetry
                     )
-                if status == "read":
-                    ev = getattr(recap, "event", None)
-                    store_nm = _store_name(ev)
-                    ev_day = _event_day(ev)
-                    if (
-                        answer.get("product_on_shelf") == NO
-                        or answer.get("out_of_stock_gap") == YES
-                    ):
-                        try:
-                            from pilot.webhooks import dispatch_webhook_event
-
-                            dispatch_webhook_event(
-                                tenant_id=getattr(recap, "tenant_id", None),
-                                event_type="shelf.oos_detected",
-                                data={
-                                    "fileId": str(recap_file.id),
-                                    "recapUuid": str(getattr(recap, "uuid", "")),
-                                    "storeName": store_nm,
-                                    "eventDate": ev_day,
-                                    "productOnShelf": answer.get("product_on_shelf"),
-                                    "outOfStockGap": answer.get("out_of_stock_gap"),
-                                    "priceTagVisible": answer.get("price_tag_visible"),
-                                    "price": (
-                                        f"{answer['price']:.2f}"
-                                        if answer.get("price") is not None
-                                        else None
-                                    ),
-                                    "facings": answer.get("facings"),
-                                },
-                            )
-                        except Exception:  # noqa: BLE001
-                            logger.debug(
-                                "shelf.oos_detected webhook skipped file=%s",
-                                recap_file.id,
-                            )
-                    try:
-                        from pilot.regional_alerts import dispatch_regional_shelf_alerts
-
-                        dispatch_regional_shelf_alerts(
-                            tenant_id=getattr(recap, "tenant_id", None),
-                            store_name=store_nm,
-                            state_code=_event_state_code(ev),
-                            event_date=ev_day,
-                            product_on_shelf=answer.get("product_on_shelf"),
-                            out_of_stock_gap=answer.get("out_of_stock_gap"),
-                            price_tag_visible=answer.get("price_tag_visible"),
-                            observed_price=answer.get("price"),
-                            photo_url=str(getattr(recap_file, "url", "") or ""),
-                        )
-                    except Exception:  # noqa: BLE001
-                        logger.debug(
-                            "regional shelf alert skipped file=%s", recap_file.id
-                        )
+                if status == "read" and alerts:
+                    hold_shelf_alert(recap_file)
                 counts[status] += 1
                 consecutive_failures = (
                     consecutive_failures + 1 if status == "failed" else 0
                 )
                 if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-                    stopped = "failures"
+                    stopped = stopped or "failures"
             if stopped:
                 break
             gc.collect()
-    return {**counts, "ai_unavailable": False, "stopped": stopped}
+    return {**counts, "ai_unavailable": waiting, "stopped": stopped}
 
 
 def read_pending_shelf_photos(
@@ -733,6 +779,24 @@ def read_pending_shelf_photos(
         return report
 
 
+def read_old_tagged_shelf_photos(*, limit: int, tenant_id: int | None = None) -> dict:
+    """Read up to ``limit`` old tagged shelf photos (see
+    :func:`old_tagged_shelf_files`). They never send an alert."""
+    from digest.cron_views import cron_advisory_lock
+
+    with cron_advisory_lock("recaps.read_pending_shelf_photos") as acquired:
+        if not acquired:
+            return {"locked": True}
+        return _read_files(
+            old_tagged_shelf_files(tenant_id=tenant_id)
+            .select_related("custom_recap__tenant")
+            .order_by(*_READING_ORDER),
+            limit=max(1, min(int(limit), MAX_RUN_LIMIT)),
+            max_seconds=MAX_RUN_SECONDS,
+            alerts=False,
+        )
+
+
 def read_recap_shelf_photos(recap_id: int) -> dict:
     """Staff asked for one recap: read its unread shelf photos now."""
     files = pending_shelf_files(recap_id=recap_id)
@@ -741,6 +805,7 @@ def read_recap_shelf_photos(recap_id: int) -> dict:
         limit=RECAP_RUN_LIMIT,
         max_seconds=RECAP_RUN_SECONDS,
         service_tier=None,
+        background=False,
     )
 
 
@@ -804,49 +869,212 @@ def save_correction(
             "corrected_by": user if getattr(user, "pk", None) else None,
         },
     )
-    recap = getattr(recap_file, "custom_recap", None)
-    ev = getattr(recap, "event", None)
-    store_nm = _store_name(ev)
-    ev_day = _event_day(ev)
-    if product_on_shelf == NO or out_of_stock_gap == YES:
-        try:
-            from pilot.webhooks import dispatch_webhook_event
+    hold_shelf_alert(recap_file)
+    return row
 
+
+# ─── Alerts: held until the recap is approved, then sent once ───────
+
+# One row per photo in the internal audit log (staff only, no reading in it).
+# ``detail`` is the state; ``params["sent"]`` lists what already went out.
+_ALERT_LOG_KIND = "shelf_alert"
+_ALERT_HELD, _ALERT_DONE, _ALERT_NEVER = "held", "done", "never"
+# The brand webhook, next to the regional alert kinds.
+_ALERT_OOS_WEBHOOK = "oos_webhook"
+
+
+def _alert_log_key(file_id: int) -> str:
+    return f"shelf_photo:{file_id}"
+
+
+def _set_alert_state(recap_file, state: str) -> None:
+    """Record ``state`` for one photo. A photo marked never stays never."""
+    from recaps.models import CustomRecapFile
+    from utils.abuse.models import AuditLogEntry
+
+    with transaction.atomic():
+        # One writer per photo at a time: the log has no unique key.
+        CustomRecapFile.objects.select_for_update().filter(id=recap_file.id).first()
+        log = AuditLogEntry.objects.filter(
+            kind=_ALERT_LOG_KIND, operation=_alert_log_key(recap_file.id)
+        ).first()
+        if log is None:
+            AuditLogEntry.objects.create(
+                kind=_ALERT_LOG_KIND,
+                operation=_alert_log_key(recap_file.id),
+                tenant_id=getattr(
+                    getattr(recap_file, "custom_recap", None), "tenant_id", None
+                ),
+                detail=state,
+                params={"sent": []},
+            )
+        elif log.detail not in (state, _ALERT_NEVER):
+            log.detail = state
+            log.save(update_fields=["detail"])
+
+
+def hold_shelf_alert(recap_file) -> None:
+    """A photo was just read or corrected: hold its alert. If the recap is
+    approved already there is nothing to wait for, so send it. Never raises."""
+    try:
+        _set_alert_state(recap_file, _ALERT_HELD)
+        _send_held_alert(recap_file.id)
+    except Exception:  # noqa: BLE001
+        logger.warning("shelf alert not held for file %s", recap_file.id, exc_info=True)
+
+
+def send_held_shelf_alerts(recap_id: int) -> int:
+    """The recap was approved: send the alerts its shelf photos were holding,
+    each once, from the answers as they stand now (a staff correction wins,
+    and one that clears the problem sends nothing). Returns how many photos
+    alerted. Never raises, so it can never fail an approval."""
+    from recaps.models import CustomRecapFile
+    from utils.abuse.models import AuditLogEntry
+
+    sent = 0
+    try:
+        file_ids = {
+            _alert_log_key(pk): pk
+            for pk in CustomRecapFile.objects.filter(custom_recap_id=recap_id)
+            .filter(Q(shelf_reading__isnull=False) | Q(shelf_correction__isnull=False))
+            .values_list("id", flat=True)
+        }
+        if not file_ids:
+            return 0
+        held = AuditLogEntry.objects.filter(
+            kind=_ALERT_LOG_KIND, detail=_ALERT_HELD, operation__in=list(file_ids)
+        ).values_list("operation", flat=True)
+        for key in list(held):
+            sent += int(_send_held_alert(file_ids[key]))
+    except Exception:  # noqa: BLE001
+        logger.warning("held shelf alerts not sent for recap %s", recap_id, exc_info=True)
+    return sent
+
+
+def _send_held_alert(file_id: int) -> bool:
+    """Send one photo's held alert if its recap is approved. What is about to
+    go out is written down first, under a lock, so two callers can never both
+    send it."""
+    from pilot.regional_alerts import matching_alert_kinds
+    from recaps.models import CustomRecapFile
+    from utils.abuse.models import AuditLogEntry
+
+    with transaction.atomic():
+        recap_file = (
+            CustomRecapFile.objects.select_for_update(of=("self",))
+            .select_related(
+                "shelf_reading",
+                "shelf_correction",
+                "custom_recap__event__retailer",
+                "custom_recap__event__request__retailer",
+                "custom_recap__event__state",
+                "custom_recap__event__location__state",
+            )
+            .filter(
+                id=file_id,
+                custom_recap__approved=True,
+                custom_recap__archived_at__isnull=True,
+            )
+            .first()
+        )
+        if recap_file is None:
+            return False
+        log = AuditLogEntry.objects.filter(
+            kind=_ALERT_LOG_KIND, operation=_alert_log_key(file_id), detail=_ALERT_HELD
+        ).first()
+        if log is None:
+            return False
+        correction = getattr(recap_file, "shelf_correction", None)
+        answers = effective_answers(
+            getattr(recap_file, "shelf_reading", None), correction
+        )
+        recap = recap_file.custom_recap
+        event = recap.event
+        place: dict[str, Any] = {
+            "tenant_id": recap.tenant_id,
+            "store_name": _store_name(event),
+            "state_code": _event_state_code(event),
+        }
+        kinds: set[str] = set()
+        if answers is not None:
+            kinds = matching_alert_kinds(**place, **_alert_answers(answers))
+            if answers["product_on_shelf"] == NO or answers["out_of_stock_gap"] == YES:
+                kinds.add(_ALERT_OOS_WEBHOOK)
+        already = set((log.params or {}).get("sent") or [])
+        new = kinds - already
+        log.detail = _ALERT_DONE
+        log.params = {"sent": sorted(already | new)}
+        log.save(update_fields=["detail", "params"])
+    if answers is None or not new:
+        return False
+    _dispatch_shelf_alerts(
+        recap_file, answers, new, already, place, corrected=correction is not None
+    )
+    return True
+
+
+def _alert_answers(answers: dict, *, skip: frozenset | set = frozenset()) -> dict:
+    """The answers a regional alert is judged on, without what was sent."""
+    from pilot.models import RegionalAlertDelivery as Delivery
+
+    out_of_stock = Delivery.TRIGGER_OOS not in skip
+    return {
+        "product_on_shelf": answers["product_on_shelf"] if out_of_stock else None,
+        "out_of_stock_gap": answers["out_of_stock_gap"] if out_of_stock else None,
+        "price_tag_visible": (
+            answers["price_tag_visible"]
+            if Delivery.TRIGGER_MISSING_TAG not in skip
+            else None
+        ),
+        "observed_price": (
+            answers["price"] if Delivery.TRIGGER_PRICE_DRIFT not in skip else None
+        ),
+    }
+
+
+def _dispatch_shelf_alerts(
+    recap_file, answers: dict, new: set, already: set, place: dict, *, corrected: bool
+) -> None:
+    from pilot.regional_alerts import dispatch_regional_shelf_alerts
+    from pilot.webhooks import dispatch_webhook_event
+
+    recap = recap_file.custom_recap
+    event_day = _event_day(recap.event)
+    if _ALERT_OOS_WEBHOOK in new:
+        price = answers["price"]
+        data = {
+            "fileId": str(recap_file.id),
+            "recapUuid": str(recap.uuid),
+            "storeName": place["store_name"],
+            "eventDate": event_day,
+            "productOnShelf": answers["product_on_shelf"],
+            "outOfStockGap": answers["out_of_stock_gap"],
+            "priceTagVisible": answers["price_tag_visible"],
+            "price": f"{price:.2f}" if price is not None else None,
+            "facings": answers["facings"],
+        }
+        if corrected:
+            data["source"] = "staff_correction"
+        try:
             dispatch_webhook_event(
-                tenant_id=getattr(recap, "tenant_id", None),
-                event_type="shelf.oos_detected",
-                data={
-                    "fileId": str(recap_file.id),
-                    "recapUuid": str(getattr(recap, "uuid", "")),
-                    "storeName": store_nm,
-                    "eventDate": ev_day,
-                    "productOnShelf": product_on_shelf,
-                    "outOfStockGap": out_of_stock_gap,
-                    "priceTagVisible": price_tag_visible,
-                    "price": f"{amount:.2f}" if amount is not None else None,
-                    "facings": row.facings,
-                    "source": "staff_correction",
-                },
+                tenant_id=recap.tenant_id, event_type="shelf.oos_detected", data=data
             )
         except Exception:  # noqa: BLE001
-            logger.debug("shelf.oos_detected webhook skipped correction file=%s", recap_file.id)
-    try:
-        from pilot.regional_alerts import dispatch_regional_shelf_alerts
-
-        dispatch_regional_shelf_alerts(
-            tenant_id=getattr(recap, "tenant_id", None),
-            store_name=store_nm,
-            state_code=_event_state_code(ev),
-            event_date=ev_day,
-            product_on_shelf=product_on_shelf,
-            out_of_stock_gap=out_of_stock_gap,
-            price_tag_visible=price_tag_visible,
-            observed_price=amount if price_tag_visible == YES else None,
-            photo_url=str(getattr(recap_file, "url", "") or ""),
-        )
-    except Exception:  # noqa: BLE001
-        logger.debug("regional shelf alert skipped correction file=%s", recap_file.id)
-    return row
+            logger.warning(
+                "shelf.oos_detected webhook failed for file %s", recap_file.id, exc_info=True
+            )
+    if new - {_ALERT_OOS_WEBHOOK}:
+        try:
+            dispatch_regional_shelf_alerts(
+                **place,
+                event_date=event_day,
+                **_alert_answers(answers, skip=already),
+                photo_url=str(recap_file.url or ""),
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "regional shelf alert failed for file %s", recap_file.id, exc_info=True
+            )
 
 
 def recap_shelf_photos(recap_id: int) -> list[dict]:

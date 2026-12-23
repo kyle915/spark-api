@@ -80,15 +80,15 @@ def _month_name(key: tuple[int, int]) -> str:
 
 def visible_recaps(
     tenant_id: int,
-    start: date,
-    end: date,
+    start: date | None,
+    end: date | None,
     *,
     states: list[str] | None = None,
     chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
 ) -> dict[str, date]:
     """Recaps a brand may be shown with their event date, keyed ``L<id>`` /
-    ``C<id>``."""
+    ``C<id>``. ``None`` leaves that side of the dates open."""
     from events.distributor_scope import recap_distributor_q
     from utils.graphql.territory import recap_chains_q, recap_states_q
 
@@ -316,7 +316,7 @@ def get_mention_trends(
     """The card for a brand: ``status`` is ``ready``, ``not_tagged`` (no
     recap has been read yet), ``too_few`` (under :data:`MIN_RECAPS` recaps
     read in the months shown) or ``unavailable``."""
-    from consumer_mentions.models import RecapMentionTag
+    from consumer_mentions.tagging import current_tags
     from events.live_board import _ops_today
 
     end = end or _ops_today()
@@ -331,12 +331,9 @@ def get_mention_trends(
         chains=chains,
         distributor_ids=distributor_ids,
     )
-    rows = RecapMentionTag.objects.filter(tenant_id=tenant_id, recap_key__in=list(recaps))
-    tags: dict[str, dict] = {}
-    tagged_at = None
-    for key, themes, brands, when in rows.values_list("recap_key", "themes", "brands", "tagged_at"):
-        tags[key] = {"themes": themes, "brands": brands}
-        tagged_at = max(tagged_at, when) if tagged_at else when
+    rows = current_tags(tenant_id, recaps)
+    tags = {row.recap_key: {"themes": row.themes, "brands": row.brands} for row in rows}
+    tagged_at = max((row.tagged_at for row in rows), default=None)
     brand, products = tenant_names(tenant_id)
     data = summarize(
         recaps,

@@ -1,0 +1,87 @@
+name: Read missed recap comments
+
+# Reads shopper comments on approved recaps that Spark never read, so they
+# count in what shoppers said. See recaps/management/commands/read_missed_recap_comments.py.
+#
+# Started by hand only: there is no schedule. It counts unless "apply" is
+# "true". Reading costs AI credits, so a failed run is not retried here, and it
+# pauses once the day's AI spending reaches the warning.
+#
+# GitHub only offers "Run workflow" for files on the default branch: this file
+# must also be on `main`.
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "true reads and saves. false only counts"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      tenant:
+        description: "Brand id (blank = every brand)"
+        required: false
+        default: ""
+      limit:
+        description: "Most recaps to read this run (max 50)"
+        required: false
+        default: "20"
+      retry_empty:
+        description: "true also reads comments that gave nothing before"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  fire:
+    runs-on: ubuntu-latest
+    timeout-minutes: 16
+    steps:
+      - name: Fire read-missed-recap-comments cron endpoint
+        env:
+          CRON_URL: https://spark-api-new-490085168610.us-central1.run.app/internal/cron/read-missed-recap-comments
+          CRON_SECRET: ${{ secrets.INTERNAL_CRON_SECRET }}
+          APPLY: ${{ inputs.apply || 'false' }}
+          TENANT: ${{ inputs.tenant || '' }}
+          LIMIT: ${{ inputs.limit || '20' }}
+          RETRY_EMPTY: ${{ inputs.retry_empty || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CRON_SECRET" ]; then
+            echo "::error::INTERNAL_CRON_SECRET is not set in repo secrets."
+            exit 1
+          fi
+          STATUS=$(curl -sS --max-time 890 -o /tmp/cron-response.json -w '%{http_code}' \
+            -X POST "$CRON_URL" \
+            -H "X-Cron-Secret: $CRON_SECRET" \
+            --data-urlencode "apply=$APPLY" \
+            --data-urlencode "tenant=$TENANT" \
+            --data-urlencode "retry_empty=$RETRY_EMPTY" \
+            --data-urlencode "limit=$LIMIT") || STATUS="000"
+          echo "HTTP $STATUS"
+          python3 - <<'PY'
+          import json, os
+          path = "/tmp/cron-response.json"
+          raw = open(path, encoding="utf-8", errors="replace").read() if os.path.exists(path) else ""
+          try:
+              d = json.loads(raw)
+              print(d.get("log") or d)
+          except ValueError:
+              print("Non-JSON response:", " ".join(raw.split())[:300] or "(empty body)")
+          PY
+          if [ "$STATUS" != "200" ]; then
+            echo "::error::Cron endpoint returned $STATUS"
+            exit 1
+          fi

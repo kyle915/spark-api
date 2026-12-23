@@ -254,6 +254,18 @@ def _is_recap_only(code: str) -> bool:
     return kind == "tenant" and checkin_web.is_recap_only_code(code, target)
 
 
+def _public_context(event, ambassador) -> dict:
+    """The check-in page's context. The prep kit also says whether a spoken
+    brief can still be made, so the page can hide the button when it can't."""
+    from utils.ai_text import speech_audio_available
+
+    payload = checkin_web.build_public_context(event, ambassador)
+    kit = payload.get("storePrepKit")
+    if isinstance(kit, dict):
+        payload["storePrepKit"] = {**kit, "audioAvailable": speech_audio_available()}
+    return payload
+
+
 def _stamp_recap_only(payload: dict, code: str, tenant) -> dict:
     """Mark a standing-link payload as recap-only and drop clock leftovers."""
     recap_only = checkin_web.is_recap_only_code(code, tenant)
@@ -460,7 +472,7 @@ def public_checkin_context(request: HttpRequest, code: str) -> HttpResponse:
             loaded, err = _load_session(code, token)
             if err is None:
                 event, ambassador = loaded
-                payload = checkin_web.build_public_context(event, ambassador)
+                payload = _public_context(event, ambassador)
                 payload["mode"] = "tenant"
                 payload["unfiledShifts"] = checkin_web.unfiled_shifts_for(
                     ambassador=ambassador, tenant=target
@@ -499,7 +511,7 @@ def public_checkin_context(request: HttpRequest, code: str) -> HttpResponse:
         except (SignatureExpired, BadSignature, ValueError):
             ambassador = None
     try:
-        payload = checkin_web.build_public_context(event, ambassador)
+        payload = _public_context(event, ambassador)
     except Exception:  # noqa: BLE001
         logger.exception("checkin context build failed code=%s", code)
         return _err("Couldn't load this check-in.", status=500, code="server")
@@ -945,7 +957,7 @@ def public_checkin_identify(request: HttpRequest, code: str) -> HttpResponse:
 
     token = make_checkin_session_token(event.id, ambassador.id)
     security_log.attempt(ok=True, target_type="events.Event", target_id=getattr(event, "pk", None))
-    payload = checkin_web.build_public_context(event, ambassador)
+    payload = _public_context(event, ambassador)
     if kind == "tenant":
         payload["mode"] = "tenant"
         payload["unfiledShifts"] = checkin_web.unfiled_shifts_for(
@@ -2274,7 +2286,9 @@ def _submit_recap_and_respond(
                 if checkin_web.requires_store_identity(event.tenant, event)
                 else ""
             ),
-            store_number=_str_field(data, "storeNumber"),
+            # Absent when the form had no store number box (older pages too).
+            store_number=_str_field(data, "storeNumber") if "storeNumber" in data else None,
+            store_number_shown=_str_field(data, "storeNumberShown"),
             co_brands=(
                 data.get("coBrands")
                 if isinstance(data.get("coBrands"), list)
@@ -2653,7 +2667,7 @@ def public_checkin_change_program(request: HttpRequest, code: str) -> HttpRespon
         return _err("Couldn't change your program. Try again.", status=500, code="server")
 
     event = result["event"]
-    payload = checkin_web.build_public_context(event, ambassador)
+    payload = _public_context(event, ambassador)
     if kind == "tenant":
         payload["mode"] = "tenant"
         payload["unfiledShifts"] = checkin_web.unfiled_shifts_for(
@@ -2792,7 +2806,7 @@ def public_checkin_change_store(request: HttpRequest, code: str) -> HttpResponse
 
     event = result["event"]
     kind, target = checkin_web.resolve_checkin_target(code)
-    payload = checkin_web.build_public_context(event, ambassador)
+    payload = _public_context(event, ambassador)
     if kind == "tenant":
         payload["mode"] = "tenant"
         payload["unfiledShifts"] = checkin_web.unfiled_shifts_for(
@@ -3436,10 +3450,13 @@ def public_checkin_realtime_token(request: HttpRequest, code: str) -> HttpRespon
             token_info = create_realtime_client_secret(
                 instructions=instructions,
                 voice=voice,
+                language=lang,
             )
     except AiUnavailable as exc:
+        # The page shows this message, so the technical reason stays in the log.
+        logger.warning("checkin realtime-token unavailable kind=%s: %s", exc.kind, exc)
         return JsonResponse(
-            {"available": False, "message": str(exc) or "Live voice debrief is unavailable right now."},
+            {"available": False, "message": "Live voice debrief is unavailable right now."},
             status=503,
         )
     except Exception:  # noqa: BLE001
@@ -3630,8 +3647,9 @@ def public_checkin_prep_audio(request: HttpRequest, code: str) -> HttpResponse:
                 instructions=tts_instructions,
             )
     except AiUnavailable as exc:
+        logger.warning("checkin prep-audio unavailable kind=%s: %s", exc.kind, exc)
         return JsonResponse(
-            {"available": False, "message": str(exc) or "Audio prep brief is unavailable right now."},
+            {"available": False, "message": "Audio prep brief is unavailable right now."},
             status=503,
         )
     except Exception:  # noqa: BLE001

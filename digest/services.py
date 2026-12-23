@@ -17,9 +17,12 @@ from django.utils import timezone
 
 from ambassadors.models import AmbassadorEvent
 from events.cancelled import active_event_q
+from events.market import tidy_city
 from events.missing_recaps_gate import missing_recaps_disabled_for_tenant
 from events.models import Event, Request
 from events.outbound_policy import apply_outbound_policy
+from events.retailer_aliases import accepted_alias_map
+from recaps.catalog_hygiene import clean_store_display_name
 from recaps.models import CustomRecap, Recap
 from tenants.models import Tenant, TenantedUser, Role
 
@@ -79,25 +82,20 @@ def _slug(s: str | None) -> str:
     return (s or "").lower()
 
 
-def _request_label(request: Request) -> str:
-    retailer = getattr(request, "retailer", None)
-    return (
-        getattr(retailer, "name", None)
-        or request.name
-        or f"Request {request.id}"
+def _store_name(row: Request | Event, names: dict[str, str]) -> str:
+    """The store as the brand's reports name it. ``names`` is
+    ``accepted_alias_map`` of its tenant."""
+    name = getattr(getattr(row, "retailer", None), "name", None) or ""
+    return clean_store_display_name(name, names) or name
+
+
+def _market(row: Request | Event) -> str:
+    loc = getattr(getattr(row, "retailer", None), "location", None)
+    parts = (
+        tidy_city(getattr(loc, "name", None)),
+        getattr(getattr(loc, "state", None), "code", None),
     )
-
-
-def _request_market(request: Request) -> str:
-    retailer = getattr(request, "retailer", None)
-    loc = getattr(retailer, "location", None) if retailer else None
-    state = getattr(loc, "state", None) if loc else None
-    parts = []
-    if loc and getattr(loc, "name", None):
-        parts.append(loc.name)
-    if state and getattr(state, "code", None):
-        parts.append(state.code)
-    return ", ".join(parts) or "—"
+    return ", ".join(p for p in parts if p) or "—"
 
 
 def build_pending_approvals(tenant: Tenant) -> DigestSection:
@@ -113,14 +111,15 @@ def build_pending_approvals(tenant: Tenant) -> DigestSection:
         .select_related("retailer", "retailer__location", "retailer__location__state", "status")
         .order_by("created_at")
     )
+    names = accepted_alias_map(tenant.pk)
     rows = []
     for r in qs[:MAX_PER_SECTION]:
         rows.append(
             {
                 "id": r.id,
                 "uuid": str(r.uuid),
-                "label": _request_label(r),
-                "market": _request_market(r),
+                "label": _store_name(r, names) or r.name or f"Request {r.id}",
+                "market": _market(r),
                 "created_at": r.created_at.isoformat() if r.created_at else None,
                 "age_hours": int(
                     (timezone.now() - r.created_at).total_seconds() / 3600
@@ -161,27 +160,17 @@ def build_upcoming_shifts(tenant: Tenant, *, days: int = UPCOMING_WINDOW_DAYS) -
         )
         .order_by("event__start_time")
     )
+    names = accepted_alias_map(tenant.pk)
     rows = []
     for ae in qs[:MAX_PER_SECTION]:
         ev = ae.event
-        retailer = getattr(ev, "retailer", None)
-        loc = getattr(retailer, "location", None) if retailer else None
-        state = getattr(loc, "state", None) if loc else None
         rows.append(
             {
                 "id": ae.id,
                 "uuid": str(ae.uuid),
                 "event_label": getattr(ev, "name", None) or "(shift)",
-                "venue": getattr(retailer, "name", None) or "—",
-                "market": ", ".join(
-                    p
-                    for p in [
-                        getattr(loc, "name", None),
-                        getattr(state, "code", None),
-                    ]
-                    if p
-                )
-                or "—",
+                "venue": _store_name(ev, names) or "—",
+                "market": _market(ev),
                 "start_time": ev.start_time.isoformat() if ev.start_time else None,
                 "ba_name": " ".join(
                     p
@@ -240,26 +229,16 @@ def build_unfiled_recaps(tenant: Tenant) -> DigestSection:
     from recaps.dismissals import exclude_dismissed_events
 
     qs = exclude_dismissed_events(qs)
+    names = accepted_alias_map(tenant.pk)
     rows = []
     for ev in qs[:MAX_PER_SECTION]:
-        retailer = getattr(ev, "retailer", None)
-        loc = getattr(retailer, "location", None) if retailer else None
-        state = getattr(loc, "state", None) if loc else None
         rows.append(
             {
                 "id": ev.id,
                 "uuid": str(ev.uuid),
                 "label": getattr(ev, "name", None) or "(event)",
-                "venue": getattr(retailer, "name", None) or "—",
-                "market": ", ".join(
-                    p
-                    for p in [
-                        getattr(loc, "name", None),
-                        getattr(state, "code", None),
-                    ]
-                    if p
-                )
-                or "—",
+                "venue": _store_name(ev, names) or "—",
+                "market": _market(ev),
                 "ended_at": ev.end_time.isoformat() if ev.end_time else None,
             }
         )

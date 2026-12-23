@@ -50,6 +50,7 @@ from consumer_mentions.vocabulary import (
 from events import models as event_models
 from recaps import models as recap_models
 from recaps.feedback_themes import KIND_GENERAL, Comment
+from recaps.management.commands.run_ai_batch_jobs import _gather_mentions_items
 from recaps.weekly_narration import numbers_are_grounded
 from utils.ai_text import AiUnavailable
 
@@ -333,6 +334,163 @@ class TestMentionTrends(AmbassadorsGraphQLTestCase):
         assert self._tags() == {}
         assert not MentionThemeVocabulary.objects.exists()
 
+    def test_comments_on_web_check_in_recaps_are_read_by_their_question(self):
+        from consumer_mentions.tagging import KIND_DECLINE, recap_comments
+
+        recap = self.competitor_recap
+        first = recap_models.CustomFieldValue.objects.get(custom_recap=recap).custom_field
+        question = recap_models.CustomField.objects.create(
+            name="Reasons consumers declined to purchase",
+            custom_recap_template=first.custom_recap_template,
+            custom_field_type=first.custom_field_type,
+            recap_section=first.recap_section,
+            created_by=self.system_user,
+        )
+        recap_models.CustomFieldValue.objects.create(
+            custom_recap=recap, custom_field=question, created_by=self.system_user,
+            value="Too sweet for most people.",
+        )
+        found = [(c.text, c.kind) for c in recap_comments(self.tenant.id)[f"C{recap.id}"]]
+        assert ("Too sweet for most people.", KIND_DECLINE) in found
+
+        # Both the nightly run and the overnight batch get through that recap.
+        items = _gather_mentions_items([self.tenant.id], limit=50, save_themes=False)
+        assert "Too sweet for most people." in {c.text for i in items for c in i["comments"]}
+        self.post.side_effect = _fake_model
+        self._tag("--apply")
+        tag = self._tags()[f"C{recap.id}"]
+        assert [t["theme"] for t in tag.themes] == ["too_sweet"]
+
+    def test_recaps_from_before_the_start_date_wait_for_a_yes(self):
+        from datetime import timedelta
+
+        from django.test import override_settings
+
+        later = timezone.now() + timedelta(days=1)
+        with override_settings(COMMENT_TAGS_FROM=later), patch(
+            "utils.ai_text._post_json", side_effect=_fake_model
+        ) as post:
+            log = self._tag("--apply")
+            assert "older not read" in log and not _tag_calls(post) and not self._tags()
+            self._tag("--apply", "--include-older")
+            read = set(self._tags())
+            assert read
+            # One that was read is read again when it changes from then on, not
+            # when it had already changed.
+            feedback = recap_models.ConsumerFeedback.objects.filter(
+                recap_id__in=[int(k[1:]) for k in read if k.startswith("L")]
+            ).first()
+            assert feedback is not None
+            before = len(_tag_calls(post))
+            feedback.quotes = "The new label is easy to spot."
+            feedback.save()
+            assert "1 older not read" in self._tag("--apply")
+            assert _gather_mentions_items([self.tenant.id], limit=50, save_themes=False) == []
+            assert len(_tag_calls(post)) == before
+            recap_models.ConsumerFeedback.objects.filter(id=feedback.id).update(updated_at=later)
+            self._tag("--apply")
+            assert len(_tag_calls(post)) == before + 1
+
+    def test_the_start_date_is_release_day_unless_it_is_set(self):
+        import os
+        import subprocess
+        import sys
+
+        code = "from config import settings as s; print(s.COMMENT_TAGS_FROM, s.TAGGED_SHELF_FROM)"
+        env = {**os.environ, "COMMENT_TAGS_FROM": "", "TAGGED_SHELF_FROM": ""}
+        out = subprocess.run(
+            [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True
+        ).stdout
+        day = "2026-12-22 00:00:00+00:00"
+        assert out.strip().endswith(f"{day} {day}")
+
+    # ── the overnight batch ───────────────────────────────────────────
+
+    def _overnight(self, mode: str, answers: list[dict] | None = None) -> dict:
+        """Send or collect the batch. What was sent is kept in ``self.sent``."""
+        from recaps.management.commands.run_ai_batch_jobs import run_ai_batch_jobs
+
+        def upload(jsonl, **_kwargs):
+            self.sent = [json.loads(line) for line in jsonl.splitlines()]
+            return "file-1"
+
+        def output(*_args, **_kwargs):
+            return b"\n".join(json.dumps(line).encode() for line in answers or [])
+
+        done = {"id": "batch-1", "status": "completed", "output_file_id": "file-2"}
+        with (
+            patch("utils.batch_jobs.upload_batch_file", side_effect=upload),
+            patch("utils.batch_jobs.create_batch", return_value={"id": "batch-1"}),
+            patch("utils.batch_jobs.get_batch", return_value=done),
+            patch("utils.batch_jobs.download_file_content", side_effect=output),
+        ):
+            report = run_ai_batch_jobs(
+                job="mentions", mode=mode, apply=True, tenant_id=self.tenant.id
+            )
+        return report["results"]["mentions"]
+
+    def _answers(self) -> list[dict]:
+        return [
+            {
+                "custom_id": item["custom_id"],
+                "response": {
+                    "status_code": 200,
+                    "body": _fake_model("", item["body"], {}, 0),
+                },
+            }
+            for item in self.sent
+        ]
+
+    def test_a_batch_answer_goes_to_the_recap_it_was_read_from(self):
+        with patch("consumer_mentions.tagging.BATCH_MAX_COMMENTS", 1):
+            self._overnight("submit")
+            answers = self._answers()
+            # Meanwhile a recap is approved, one is corrected and one is taken back.
+            new = self._recap(self._event(self.tenant, date(2026, 11, 2)), quotes="Lovely can")
+            corrected, taken_back = self.recaps[0], self.recaps[6]
+            recap_models.ConsumerFeedback.objects.filter(recap=corrected).update(quotes="Fine")
+            recap_models.Recap.objects.filter(id=taken_back.id).update(approved=False)
+            applied = self._overnight("collect", answers)["applied"]
+        assert applied == {"tagged": 13, "failed": 0, "skipped": 2}
+        saved = self._tags()
+        assert not {f"L{r.id}" for r in (new, corrected, taken_back)} & set(saved)
+        for recap in (self.recaps[7], self.recaps[8], self.recaps[9], self.ba_recap):
+            tag = saved[f"L{recap.id}"]
+            quote = recap_models.ConsumerFeedback.objects.get(recap=recap)
+            said = quote.quotes or "the brand ambassador said shoppers found it too sweet"
+            assert [(t["theme"], t["quote"]) for t in tag.themes] == [("too_sweet", said)]
+        # What the batch read is not read again; the rest is.
+        self.post.side_effect = _fake_model
+        assert "2 to read" in self._tag()
+
+    def test_a_batch_sent_without_its_recaps_is_not_used(self):
+        self._overnight("submit")
+        answers = self._answers()
+        answers[0]["custom_id"] = f"cm:{self.tenant.id}:0"
+        assert self._overnight("collect", answers)["applied"]["tagged"] == 0
+        assert self._tags() == {}
+
+    def test_the_batch_leaves_older_recaps_for_a_yes_too(self):
+        from datetime import timedelta
+
+        from django.test import override_settings
+
+        with override_settings(COMMENT_TAGS_FROM=timezone.now() + timedelta(days=1)):
+            assert _gather_mentions_items([self.tenant.id], limit=50, save_themes=False) == []
+
+    def test_a_recap_reads_the_same_alone_as_with_the_others(self):
+        from consumer_mentions.tagging import recap_comments
+
+        named = self._recap(
+            self._event(self.other, date(2026, 10, 10), request=self._request(self.other, "B")),
+            quotes="Jordan Rivera was great",
+        )
+        recap_models.Recap.objects.filter(id=named.id).update(ambassador=None)
+        key = f"L{named.id}"
+        alone = recap_comments(self.other.id, [key])
+        assert alone[key][0].text == "the brand ambassador was great"
+        assert alone[key] == recap_comments(self.other.id)[key]
+
     def test_prompt_is_approved_only_this_brand_and_no_ba_name(self):
         self.post.side_effect = _fake_model
         self._tag("--apply")
@@ -372,6 +530,19 @@ class TestMentionTrends(AmbassadorsGraphQLTestCase):
         last = _tag_calls(self.post)[-1]
         assert "pricey" in last and "Too sweet for me" not in last
         assert self._tags()[f"L{changed.id}"].themes[0]["theme"] == "price_too_high"
+
+    def test_tags_go_when_a_recap_has_no_comment_left(self):
+        self.post.side_effect = _fake_model
+        self._tag("--apply")
+        blanked, unapproved = self.recaps[:2]
+        recap_models.ConsumerFeedback.objects.filter(recap=blanked).update(quotes="")
+        # Not shown to anyone now, but it comes back as it was when approved again.
+        recap_models.Recap.objects.filter(id=unapproved.id).update(approved=False)
+        self._tag()
+        assert f"L{blanked.id}" in self._tags()  # a dry run changes nothing
+        self._tag("--apply")
+        assert f"L{blanked.id}" not in self._tags()
+        assert f"L{unapproved.id}" in self._tags()
 
     def test_the_call_cap_holds_and_the_rest_waits(self):
         self.post.side_effect = _fake_model
@@ -471,6 +642,45 @@ class TestMentionTrends(AmbassadorsGraphQLTestCase):
         assert data["recapCounts"][-1] == 8
         sweet = next(t for t in data["themes"] if t["label"] == "Too sweet")
         assert sweet["current"] == 4
+
+    def test_a_comment_staff_changed_is_not_shown_until_it_is_read_again(self):
+        self.post.side_effect = _fake_model
+        self._tag("--apply")
+        end = date(2026, 10, 31)
+        # The quote is the newest October comment about the theme.
+        for recap, quote in ((self.ba_recap, "said shoppers"), (self.recaps[9], "Red Bull")):
+            sweet = next(t for t in self._card(end)["themes"] if t["label"] == "Too sweet")
+            assert quote in sweet["quote"]
+            recap_models.ConsumerFeedback.objects.filter(recap=recap).update(
+                quotes="Nice colours", feedback=""
+            )
+        card = self._card(end)
+        sweet = next(t for t in card["themes"] if t["label"] == "Too sweet")
+        assert sweet["quote"] == "a bit too sweet, prefer celsius"
+        assert sweet["counts"][-1] == 3 and card["recap_counts"][-1] == 7
+        self._tag("--apply")
+        assert self._card(end)["recap_counts"][-1] == 9
+
+    def test_the_card_makes_the_same_queries_for_any_number_of_recaps(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        self.post.side_effect = _fake_model
+        self._tag("--apply")
+        counts = []
+        for _ in range(2):
+            with CaptureQueriesContext(connection) as queries:
+                self._card(date(2026, 10, 31))
+            counts.append(len(queries))
+            for day in range(21, 26):
+                self._recap(self._event(self.tenant, date(2026, 10, day)), quotes=f"Tasty {day}")
+            self._tag("--apply")
+        assert counts[0] == counts[1]
+
+    def _card(self, end: date) -> dict:
+        from consumer_mentions.trends import get_mention_trends
+
+        return get_mention_trends(self.tenant.id, end)
 
 
 # ─── pure ───────────────────────────────────────────────────────────
@@ -602,3 +812,13 @@ def test_cron_needs_the_secret_and_is_a_dry_run_unless_told(client, settings):
         body = client.post(f"{url}?dry_run=false&max_calls=1", HTTP_X_CRON_SECRET="s3cret").json()
         assert body["ok"] and body["dry_run"] is False
     assert post.call_count == 0  # no brand has recaps here
+
+
+@pytest.mark.django_db
+def test_a_run_where_every_brand_fails_is_not_reported_as_fine(client, settings):
+    settings.INTERNAL_CRON_SECRET = "s3cret"
+    url = "/internal/cron/tag-consumer-mentions?dry_run=false&tenant=1"
+    with patch("consumer_mentions.tagging.tag_tenant", side_effect=TypeError("boom")):
+        reply = client.post(url, HTTP_X_CRON_SECRET="s3cret")
+    assert reply.status_code == 500
+    assert reply.json()["ok"] is False and "every brand failed" in reply.json()["detail"]

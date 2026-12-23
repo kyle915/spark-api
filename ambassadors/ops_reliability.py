@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import timedelta
 from statistics import median
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import strawberry
 from django.db.models import Max, Min, OuterRef, Q, Subquery
@@ -17,6 +18,7 @@ from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from ambassadors.reliability import ON_TIME_GRACE_MINUTES, RECAP_ON_TIME_HOURS
+from recaps.tenant_overview import _event_date_expr, _inclusive_dates_to_window
 from utils.db import run_offthread
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import (
@@ -26,8 +28,20 @@ from utils.graphql.permissions import (
 )
 
 
+def _window(days: int, now) -> tuple[int, Any]:
+    """``days`` and the first moment of the page's "last N days": today and
+    the whole days before it, never the hour it happens to be now."""
+    from events.live_board import OPS_TZ
+
+    days = max(1, min(int(days or 30), 180))
+    today = now.astimezone(ZoneInfo(OPS_TZ)).date()
+    window = _inclusive_dates_to_window(today - timedelta(days=days - 1), None)
+    assert window is not None
+    return days, window[0]
+
+
 def _wrapped_events(tenant_id: int | None, cutoff, now):
-    """Finished demos in the window, with ``ended`` when it is known.
+    """Finished demos dated in the window, with ``ended`` when it is known.
 
     Same idea of "finished" as the missing-recaps list: a scheduled demo ends
     at its end time, and a walk-up demo, which has none, ends at its last
@@ -51,20 +65,15 @@ def _wrapped_events(tenant_id: int | None, cutoff, now):
     events = (
         Event.objects.filter(exclude_from_dashboard=False)
         .annotate(last_punch=Subquery(last_punch))
-        .annotate(ended=Coalesce("end_time", "last_punch"))
+        .annotate(ended=Coalesce("end_time", "last_punch"), day=_event_date_expr(""))
+        .filter(day__gte=cutoff)
         .filter(
-            Q(end_time__gte=cutoff, end_time__lt=now)
+            Q(end_time__lt=now)
             | Q(
                 end_time__isnull=True,
-                last_punch__gte=cutoff,
                 last_punch__lt=now - timedelta(hours=WALKIN_WRAP_GRACE_HOURS),
             )
-            | Q(
-                end_time__isnull=True,
-                last_punch__isnull=True,
-                date__gte=cutoff,
-                date__lt=day_ago,
-            )
+            | Q(end_time__isnull=True, last_punch__isnull=True, date__lt=day_ago)
         )
         .exclude(Q(start_time__gt=now) | Q(date__gt=now))
         .filter(
@@ -109,7 +118,7 @@ def _checked_in(event_ids) -> set[int]:
 
 
 def field_reliability(tenant_id: int | None, days: int = 30, *, now=None) -> dict[str, Any]:
-    """Counts over scheduled shifts that started in the last ``days`` days.
+    """Counts over scheduled shifts dated in the last ``days`` days that have started.
 
     * On-time check-in: booked shifts with a check-in, where the first
       check-in is no later than the start plus the grace period. Walk-ups are
@@ -123,14 +132,15 @@ def field_reliability(tenant_id: int | None, days: int = 30, *, now=None) -> dic
     from recaps.filed import events_missing_filed_recap
 
     now = now or timezone.now()
-    cutoff = now - timedelta(days=max(1, min(int(days or 30), 180)))
+    days, cutoff = _window(days, now)
     bookings = (
         AmbassadorEvent.objects.filter(
             is_approved=True,
-            event__start_time__gte=cutoff,
             event__start_time__lt=now,
             event__exclude_from_dashboard=False,
         )
+        .annotate(day=_event_date_expr("event__"))
+        .filter(day__gte=cutoff)
         .exclude(event__request__deleted_at__isnull=False)
         .order_by()
     )
@@ -185,7 +195,7 @@ def field_reliability(tenant_id: int | None, days: int = 30, *, now=None) -> dic
         1 for eid, end in due.items() if eid in filed and filed[eid] <= end + window
     )
     return {
-        "days": (now - cutoff).days,
+        "days": days,
         "scheduled_shifts": scheduled,
         "checked_in_shifts": checked_in,
         "on_time_check_ins": on_time,
@@ -196,7 +206,7 @@ def field_reliability(tenant_id: int | None, days: int = 30, *, now=None) -> dic
 
 
 def demo_completion(tenant_id: int | None, days: int = 30, *, now=None) -> dict[str, Any]:
-    """Demos that ended in the last ``days`` days, counted at each step.
+    """Finished demos dated in the last ``days`` days, counted at each step.
 
     * Booked: on the calendar as confirmed, whether or not anyone was staffed,
       plus walk-up demos, which are created when somebody checks in.
@@ -211,7 +221,7 @@ def demo_completion(tenant_id: int | None, days: int = 30, *, now=None) -> dict[
     from recaps.filed import events_missing_filed_recap
 
     now = now or timezone.now()
-    cutoff = now - timedelta(days=max(1, min(int(days or 30), 180)))
+    days, cutoff = _window(days, now)
     events = _wrapped_events(tenant_id, cutoff, now)
     ends = dict(events.values_list("id", "ended"))
     worked = _checked_in(list(ends))
@@ -239,7 +249,7 @@ def demo_completion(tenant_id: int | None, days: int = 30, *, now=None) -> dict[
         if ends.get(eid) is not None
     ]
     return {
-        "days": (now - cutoff).days,
+        "days": days,
         "booked": len(ends),
         "worked": len((worked | filed) & ends.keys()),
         "filed": len(filed),

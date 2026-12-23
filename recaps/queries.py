@@ -29,6 +29,7 @@ from events.distributor_scope import (
 )
 from events.models import EventType
 from ambassadors import models as ambassador_models
+from recaps.photo_rank import with_feature_rank
 from recaps.recap_types import (
     RECAP_TYPE_RETAIL,
     RECAP_TYPES,
@@ -1117,10 +1118,12 @@ class CustomRecapQueriesService(SparkGraphQLMixin):
             ),
             Prefetch(
                 "custom_recap_files",
-                queryset=models.CustomRecapFile.objects.select_related(
-                    "file_type",
-                    "file_recap_category",
-                ),
+                queryset=with_feature_rank(
+                    models.CustomRecapFile.objects.select_related(
+                        "file_type",
+                        "file_recap_category",
+                    )
+                ).order_by("id"),
             ),
         ]
         if prefetch_custom_field_values:
@@ -2130,15 +2133,17 @@ class RecapQueries:
             .annotate(_cnt=Count("id"))
             .values("_cnt")[:1]
         )
+        photo_files = (
+            models.CustomRecapFile.objects.filter(types.visible_photo_file_q("url"))
+            .select_related("file_type", "file_recap_category")
+            .order_by("id")
+        )
+        if _selection_might_request_node_field(
+            info, "leadLast"
+        ) or _selection_might_request_node_field(info, "heroImageUrl"):
+            photo_files = with_feature_rank(photo_files)
         list_prefetches: list[object] = [
-            Prefetch(
-                "custom_recap_files",
-                queryset=models.CustomRecapFile.objects.filter(
-                    types.visible_photo_file_q("url")
-                )
-                .select_related("file_type", "file_recap_category")
-                .order_by("id"),
-            ),
+            Prefetch("custom_recap_files", queryset=photo_files),
         ]
         if needs_cfv:
             cfv_qs = (

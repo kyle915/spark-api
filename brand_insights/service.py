@@ -30,7 +30,8 @@ from django.utils import timezone
 
 from brand_insights import detectors
 from brand_insights.detectors import Finding
-from brand_insights.facts import gather_visits
+from brand_insights.facts import SavedKeys, gather_visits
+from events.retailer_aliases import accepted_alias_map
 
 logger = logging.getLogger(__name__)
 
@@ -130,22 +131,30 @@ def generate_for_tenant(tenant_id: int, today: date | None = None, *, use_model:
     now = timezone.now()
     periods = run_periods(today)
 
-    existing = {
-        (r.kind, r.code, r.scope_key, r.period_start): r
-        for r in Row.objects.filter(
+    # One finding is one row, also when its store was typed another way (and so
+    # keyed another way) when it was saved. What staff decided comes first.
+    scope = SavedKeys(accepted_alias_map(tenant_id, spellings=False)).scope
+    existing = list(
+        Row.objects.filter(
             tenant_id=tenant_id,
             period_start__in={start for start, _end in periods.values()},
         )
-    }
+    )
+    decided = (Row.STATUS_PUBLISHED, Row.STATUS_HIDDEN)
+    saved: dict[tuple, Row] = {}
+    for r in sorted(existing, key=lambda r: (r.status not in decided, r.pk)):
+        saved.setdefault((r.kind, r.code, scope(r.scope_key, r.subject), r.period_start), r)
     auto = auto_publish_recommendations()
     to_write: list[tuple[Finding, date, date, Row | None]] = []
     to_publish: list[Row] = []
-    seen: set[tuple] = set()
+    seen: set[int] = set()
     for finding, start, end in found:
-        key = (finding.kind, finding.code, finding.scope_key, start)
-        seen.add(key)
-        row = existing.get(key)
-        if row is not None and row.status in (Row.STATUS_PUBLISHED, Row.STATUS_HIDDEN):
+        row = saved.get(
+            (finding.kind, finding.code, scope(finding.scope_key, finding.subject), start)
+        )
+        if row is not None:
+            seen.add(row.pk)
+        if row is not None and row.status in decided:
             continue
         if (
             row is not None
@@ -190,15 +199,15 @@ def generate_for_tenant(tenant_id: int, today: date | None = None, *, use_model:
                 tenant_id=tenant_id,
                 kind=finding.kind,
                 code=finding.code,
-                scope_key=finding.scope_key,
+                scope_key=row.scope_key if row is not None else finding.scope_key,
                 period_start=start,
                 defaults=values,
             )
             counts["written"] += 1
             if publish:
                 counts["published"] += 1
-        for key, row in existing.items():
-            if key not in seen and row.status == Row.STATUS_DRAFT:
+        for row in existing:
+            if row.pk not in seen and row.status == Row.STATUS_DRAFT:
                 row.status = Row.STATUS_STALE
                 row.save(update_fields=["status", "updated_at"])
                 counts["stale"] += 1

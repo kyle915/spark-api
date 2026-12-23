@@ -22,10 +22,16 @@ from decimal import Decimal, ROUND_HALF_UP
 from statistics import median
 from typing import Any
 
+from django.db.models import Q
+
+from brand_insights.facts import SavedKeys
+from events.distributor_scope import recap_distributor_q
+from events.retailer_aliases import accepted_alias_map, chain_key
 from pilot.imports import brand_included_visits_queryset
 from pilot.models import CanonicalVisit, RetailerSalesImport, RetailerSalesRow
 from pilot.pos import monday_of_week
 from pilot.recap_outcomes import count_open_recaps
+from recaps.chain_names import in_chains
 
 logger = logging.getLogger(__name__)
 
@@ -46,35 +52,17 @@ MAX_VOICE_QUOTES = 6
 MAX_WINNING_SKUS = 8
 
 
-def matches_retailer_banner(
-    candidate_store_or_banner: str | None,
-    target_filter: str | None,
-    aliases: dict[str, str] | None = None,
-) -> bool:
-    """Case-insensitive canonical banner match ('Total Wine & More' <-> 'Total Ofallon' / 'Total Wine #204')."""
-    tf = (target_filter or "").strip()
-    if not tf:
-        return True
-    raw = (candidate_store_or_banner or "").strip()
-    if not raw:
-        return False
-    tf_low = tf.casefold()
-    if tf_low in raw.casefold():
-        return True
-    from events.retailer_aliases import alias_key
-    from recaps.catalog_hygiene import clean_store_display_name
+def _recap_in_chain(recap, chain: str, aliases: dict[str, str]) -> bool:
+    """Is this recap's store in ``chain``? A buyer only sees their own chain, so
+    this is the exact rule the chain rows use: "Target" is not "Target Liquor"."""
+    from recaps.field_efficiency import _resolve_efficiency_store
 
-    alias_map = aliases or {}
-    cand_banner = clean_store_display_name(raw, alias_map, strip_store_number=True)
-    target_banner = clean_store_display_name(tf, alias_map, strip_store_number=True)
-    if cand_banner and target_banner:
-        if cand_banner.casefold() == target_banner.casefold():
-            return True
-        if tf_low in cand_banner.casefold() or target_banner.casefold() in cand_banner.casefold():
-            return True
-        if alias_key(cand_banner) and alias_key(cand_banner) == alias_key(target_banner):
-            return True
-    return False
+    return in_chains(
+        _resolve_efficiency_store(recap, aliases),
+        [chain],
+        aliases,
+        getattr(recap.event, "address", None),
+    )
 
 
 def matches_market_scope(
@@ -129,17 +117,28 @@ def scoped_canonical_visits(
     retailer_filter: str = "",
     market_filter: str = "",
     provider_uuid: str | None = None,
+    distributor_ids: list[int] | None = None,
     every_recap: bool = False,
 ) -> list[CanonicalVisit]:
-    """Return included CanonicalVisits matching the exact buyer-report scope."""
+    """Return included CanonicalVisits matching the exact buyer-report scope.
+
+    The visits carry today's store keys, as the buyer report's rows do. They
+    are for reading only: never save them.
+    """
     qs = brand_included_visits_queryset(tenant, every_recap=every_recap).filter(
         visit_date__gte=period_start,
         visit_date__lte=period_end,
     )
     if provider_uuid:
         qs = qs.filter(primary_provider__uuid=provider_uuid)
+    if distributor_ids:
+        qs = qs.filter(
+            recap_distributor_q(distributor_ids)
+            | Q(request__distributor_id__in=distributor_ids)
+        )
     visits = list(qs)
     count_open_recaps(visits, tenant.id)
+    SavedKeys(accepted_alias_map(tenant.id, spellings=False)).restate(visits)
     if market_filter:
         mf = market_filter.strip().lower()
         visits = [
@@ -150,13 +149,13 @@ def scoped_canonical_visits(
             or mf in (v.state_code or "").lower()
         ]
     if retailer_filter:
-        rf = retailer_filter.strip().lower()
+        aliases = accepted_alias_map(tenant.id)
         visits = [
             v
             for v in visits
-            if rf in (v.chain_label or "").lower()
-            or rf in (v.store_label or "").lower()
-            or rf == (v.chain_key or "").lower()
+            if in_chains(
+                v.chain_label or v.store_label, [retailer_filter], aliases, v.address
+            )
         ]
     return visits
 
@@ -474,12 +473,16 @@ def build_pitch_pos_halo(
     ).exists():
         return compute_pos_halo_from_rows({}, [])
 
+    # Visits and sales may be saved under two spellings of one store's name.
+    keys = SavedKeys(accepted_alias_map(tenant.id, spellings=False))
     demo_weeks_by_store: dict[str, list[date]] = {}
     for v in visits:
         if not v.store_key:
             continue
         wk = monday_of_week(v.visit_date)
-        wks = demo_weeks_by_store.setdefault(v.store_key, [])
+        wks = demo_weeks_by_store.setdefault(
+            keys.store(v.store_key, v.chain_label or v.store_label), []
+        )
         if wk not in wks:
             wks.append(wk)
     if not demo_weeks_by_store:
@@ -488,18 +491,29 @@ def build_pitch_pos_halo(
     window_start = monday_of_week(period_start) - timedelta(days=28)
     window_end = monday_of_week(period_end) + timedelta(days=28)
 
-    rows_qs = RetailerSalesRow.objects.filter(
+    matched = RetailerSalesRow.objects.filter(
         tenant=tenant,
         sales_import__is_active_version=True,
         match_status=RetailerSalesRow.MATCH_MATCHED,
-        store_key__in=list(demo_weeks_by_store.keys()),
         week_start__gte=window_start,
         week_start__lte=window_end,
-    ).exclude(product_id__isnull=True).exclude(register_units__isnull=True)
+    )
+    saved_keys = {
+        saved
+        for saved, label in matched.order_by()
+        .values_list("store_key", "store_label")
+        .distinct()
+        if keys.store(saved, label) in demo_weeks_by_store
+    }
+    rows_qs = (
+        matched.filter(store_key__in=saved_keys)
+        .exclude(product_id__isnull=True)
+        .exclude(register_units__isnull=True)
+    )
 
     sales_rows = [
         {
-            "store_key": r.store_key,
+            "store_key": keys.store(r.store_key, r.store_label),
             "product_id": r.product_id,
             "week_start": r.week_start,
             "register_units": r.register_units,
@@ -507,6 +521,7 @@ def build_pitch_pos_halo(
         }
         for r in rows_qs.only(
             "store_key",
+            "store_label",
             "product_id",
             "week_start",
             "register_units",
@@ -553,34 +568,28 @@ def build_pitch_shelf_compliance(
         )
         .filter(archived_at__isnull=True)
         .select_related(
+            "retailer",
             "event",
             "event__retailer",
             "event__request__retailer",
+            "event__event_type",
             "event__location",
             "event__location__state",
         )
     )
 
-    rf = (retailer_filter or "").strip().lower()
+    rf = (retailer_filter or "").strip()
     mf = (market_filter or "").strip().lower()
     scoped = bool(rf or mf)
+    aliases = accepted_alias_map(tenant_id) if rf else {}
 
     recap_ids: list[int] = []
     for rec in recaps_qs:
         ev = getattr(rec, "event", None)
-        if scoped:
-            ret_name = ""
+        if rf and not _recap_in_chain(rec, rf, aliases):
+            continue
+        if mf:
             if ev is not None:
-                ret = getattr(ev, "retailer", None) or getattr(
-                    getattr(ev, "request", None), "retailer", None
-                )
-                ret_name = (
-                    (getattr(ret, "name", None) or "")
-                    + " "
-                    + (getattr(ev, "name", None) or "")
-                    + " "
-                    + (getattr(rec, "name", None) or "")
-                ).lower()
                 loc = getattr(ev, "location", None)
                 loc_text = " ".join(
                     filter(
@@ -596,9 +605,7 @@ def build_pitch_shelf_compliance(
                 ).lower()
             else:
                 loc_text = ""
-            if rf and rf not in ret_name:
-                continue
-            if mf and mf not in loc_text:
+            if mf not in loc_text:
                 continue
         recap_ids.append(rec.id)
 
@@ -743,8 +750,6 @@ def build_pitch_shopper_voice(
     legacy_ids: list[int] | None = None
     custom_ids: list[int] | None = None
     if scoped:
-        from events.retailer_aliases import accepted_alias_map
-        from recaps.field_efficiency import _resolve_efficiency_store
         from recaps.models import CustomRecap, Recap
         from recaps.tenant_overview import _inclusive_dates_to_window
 
@@ -785,24 +790,7 @@ def build_pitch_shopper_voice(
         )
         custom_ids = []
         for cr in custom_qs:
-            store_disp = _resolve_efficiency_store(cr, aliases)
-            raw_candidates = " ".join(
-                filter(
-                    None,
-                    [
-                        store_disp,
-                        getattr(getattr(cr, "retailer", None), "name", None),
-                        getattr(cr, "typed_store_name", None),
-                        getattr(getattr(cr.event, "retailer", None), "name", None)
-                        if cr.event
-                        else None,
-                    ],
-                )
-            )
-            if rf_clean and not (
-                matches_retailer_banner(store_disp, rf_clean, aliases)
-                or matches_retailer_banner(raw_candidates, rf_clean, aliases)
-            ):
+            if rf_clean and not _recap_in_chain(cr, rf_clean, aliases):
                 continue
             ev = cr.event
             loc = getattr(ev, "location", None) if ev else getattr(cr, "location", None)
@@ -824,8 +812,7 @@ def build_pitch_shopper_voice(
 
         legacy_ids = []
         for lr in legacy_qs:
-            store_disp = _resolve_efficiency_store(lr, aliases)
-            if rf_clean and not matches_retailer_banner(store_disp, rf_clean, aliases):
+            if rf_clean and not _recap_in_chain(lr, rf_clean, aliases):
                 continue
             ev = lr.event
             loc = getattr(ev, "location", None) if ev else None
@@ -935,13 +922,11 @@ def build_pitch_shopper_voice(
     # Deterministic fallback: combine stored RecapMentionTag themes + clean verbatim quotes
     themes_counter: Counter[str] = Counter()
     try:
-        from consumer_mentions.models import RecapMentionTag
+        from consumer_mentions.tagging import current_tags
 
         recap_keys = {c.recap for c in comments if c.recap}
         if recap_keys:
-            for tag in RecapMentionTag.objects.filter(
-                tenant_id=tenant_id, recap_key__in=recap_keys
-            ):
+            for tag in current_tags(tenant_id, recap_keys):
                 for item in tag.themes or []:
                     if not isinstance(item, dict):
                         continue
@@ -1008,6 +993,53 @@ def build_pitch_shopper_voice(
     }
 
 
+def _quote_words(text: Any) -> str:
+    """The words alone, so two ways of tidying one comment still match."""
+    return " ".join(re.findall(r"\w+", str(text or "").casefold()))
+
+
+def without_outdated_quotes(
+    tenant_id: int,
+    voice: dict[str, Any],
+    skus: list[dict[str, Any]],
+    period_start: date,
+    period_end: date,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """A saved deck's shopper voice and top products without the quotes that no
+    recap of the deck's dates holds any more, because staff removed or
+    corrected them. The summary sentences are left out: nothing says which
+    comments they came from, and no page shows them."""
+    from consumer_mentions.tagging import recap_comments
+    from consumer_mentions.trends import visible_recaps
+    from recaps.feedback_themes import _short_quote
+
+    themes = [t for t in voice.get("themes") or [] if isinstance(t, dict)]
+    quotes = [q for q in voice.get("quotes") or [] if isinstance(q, dict)]
+    current: set[str] = set()
+    said: list[str] = []
+    if any(item.get("quote") for item in [*themes, *quotes]) or any(
+        sku.get("topQuote") for sku in skus
+    ):
+        keys = list(visible_recaps(tenant_id, period_start, period_end))
+        for rows in recap_comments(tenant_id, keys).values():
+            current.update(_short_quote(comment.text) for comment in rows)
+            said.extend(f" {_quote_words(comment.text)} " for comment in rows)
+
+    def _still_said(quote: Any) -> bool:
+        words = _quote_words(quote)
+        return bool(words) and any(f" {words} " in comment for comment in said)
+
+    return {
+        **voice,
+        "highlights": [],
+        "themes": [t if t.get("quote") in current else {**t, "quote": ""} for t in themes],
+        "quotes": [q for q in quotes if q.get("quote") in current],
+    }, [
+        sku if _still_said(sku.get("topQuote")) else {**sku, "topQuote": None}
+        for sku in skus
+    ]
+
+
 def build_pitch_winning_skus(
     tenant_id: int,
     tenant_name: str,
@@ -1072,6 +1104,7 @@ def build_pitch_winning_skus(
                 "unitsSold": sold,
                 "unitsPerDemo": item.units_per_demo,
                 "conversionPct": item.conversion_pct,
+                "conversionBase": item.conversion_sampled_base,
                 "firstTimePct": item.first_time_pct,
                 "sharePct": share_pct,
                 "topQuote": top_quote,
@@ -1092,7 +1125,6 @@ def build_native_recap_buyer_rollup(
     """Synthesize buyer-safe KPIs, store wins, banner breakdown, and footprint
     directly from approved native CustomRecap + Recap rows when CanonicalVisit
     has no rows in scope."""
-    from events.retailer_aliases import accepted_alias_map
     from recaps.catalog_hygiene import clean_store_display_name
     from recaps.feedback_themes import _client_visible
     from recaps.field_efficiency import _resolve_efficiency_store
@@ -1225,21 +1257,8 @@ def build_native_recap_buyer_rollup(
             return
         store_label = _resolve_efficiency_store(rec_obj, aliases)
         ev = getattr(rec_obj, "event", None)
-        raw_ret = " ".join(
-            filter(
-                None,
-                [
-                    store_label,
-                    getattr(getattr(rec_obj, "retailer", None), "name", None),
-                    getattr(rec_obj, "typed_store_name", None),
-                    getattr(getattr(ev, "retailer", None), "name", None) if ev else None,
-                ],
-            )
-        )
-        if rf_clean and not (
-            matches_retailer_banner(store_label, rf_clean, aliases)
-            or matches_retailer_banner(raw_ret, rf_clean, aliases)
-        ):
+        address = getattr(ev, "address", None) if ev else ""
+        if rf_clean and not in_chains(store_label, [rf_clean], aliases, address):
             return
         loc = getattr(ev, "location", None) if ev else getattr(rec_obj, "location", None)
         city = getattr(loc, "name", None) if loc else ""
@@ -1250,7 +1269,6 @@ def build_native_recap_buyer_rollup(
             if loc and getattr(loc, "state", None)
             else ""
         )
-        address = getattr(ev, "address", None) if ev else ""
         if mf_clean and not matches_market_scope(
             market_filter=mf_clean,
             state_code=st_raw,
@@ -1260,7 +1278,9 @@ def build_native_recap_buyer_rollup(
             return
 
         banner = (
-            clean_store_display_name(store_label, aliases, strip_store_number=True)
+            clean_store_display_name(
+                store_label, aliases, strip_store_number=True, address=address
+            )
             or store_label
             or "Retail Store"
         )
@@ -1349,7 +1369,7 @@ def build_native_recap_buyer_rollup(
     market_buckets: dict[tuple[str, str], dict[str, Any]] = {}
 
     for v in visit_records:
-        bkey = v["banner"].casefold()
+        bkey = chain_key(v["banner"]) or v["banner"].casefold()
         bb = banner_buckets.setdefault(
             bkey,
             {

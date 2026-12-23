@@ -144,7 +144,7 @@ def test_hours_check_batch_explain_requests_flex_tier():
 def test_geocoder_flagship_fallback_prefers_gpt62_sol_over_legacy_models():
     from events import recap_store_geocoder as geocoder
 
-    assert geocoder._FLAGSHIP_FALLBACK_MODELS == ("gpt-6.2-sol", "gpt-5.4", "gpt-4.1")
+    assert geocoder._FLAGSHIP_FALLBACK_MODELS == ("gpt-6.2-sol", "gpt-5.4")
 
 
 def test_photo_batch_request_and_output_parsing():

@@ -581,7 +581,7 @@ def send_saved_report_view_digest(
         if view.export_format == SavedReportView.FORMAT_CSV:
             buf = io.StringIO()
             w = csv.writer(buf)
-            w.writerow(["SKU", "Category", "Demos", "Samples", "Units Sold", "Units/Demo", "Conversion %", "First-Time %"])
+            w.writerow(["SKU", "Category", "Demos", "Samples", "Units Sold", "Units/Demo", "Conversion %"])
             for item in sc.items:
                 w.writerow(
                     safe_csv_row(
@@ -593,7 +593,6 @@ def send_saved_report_view_digest(
                             item.units_sold,
                             item.units_per_demo if item.units_per_demo is not None else "",
                             f"{item.conversion_pct}%" if item.conversion_pct is not None else "",
-                            f"{item.first_time_pct}%" if item.first_time_pct is not None else "",
                         ]
                     )
                 )

@@ -63,6 +63,7 @@ from recaps.tenant_overview import (
     _custom_market_kpis,
     _filter_event_window,
     _grouped_count_state_or_address,
+    _recaps_and_events_by_state,
     _tenant_event_recap_counts_window,
     _tenant_kpi_totals_window,
     emails_collected_metrics,
@@ -144,6 +145,7 @@ def test_distributor_event_prefix_no_longer_crashes_recap_field_totals_or_photo_
     fake_pg_qs = MagicMock()
     fake_pg_qs.filter.return_value = fake_pg_qs
     fake_pg_qs.exclude.return_value = fake_pg_qs
+    fake_pg_qs.annotate.return_value = fake_pg_qs
     fake_pg_qs.values_list.return_value.distinct.return_value = []
     fake_pg_qs.count.return_value = 0
     fake_pg_qs.select_related.return_value.order_by.return_value.__getitem__.return_value = []
@@ -420,7 +422,7 @@ def test_month_highlight_scoping_caching_and_run_offthread():
     assert res is None  # < MIN_MONTH_RECAPS
     assert len(seen_calls) == 1
     assert seen_calls[0] == (
-        "month_highlight",
+        "month_highlight_v2",
         42,
         {
             "month": "2026-10",
@@ -803,9 +805,21 @@ def test_grouped_count_state_or_address_aligns_address_only_events():
     counts = _grouped_count_state_or_address(fake_qs, "state__code", "address")
     assert counts == {"TX": 5, "FL": 4}
 
-    # Verify tenant_market_performance wires _grouped_count_state_or_address for all three counts
+    # Recaps are placed the same way, and an event is counted once per state.
+    fake_qs.values.return_value.annotate.return_value.values_list.return_value = [
+        ("TX", "100 Main St, Austin, TX 78701", 7, 2),
+        (None, "400 Congress Ave, Austin, TX 78701, USA", 8, 1),
+        ("", "500 Biscayne Blvd, Miami, FL 33132", 9, 4),
+        (None, "", 10, 1),
+    ]
+    recaps, events = _recaps_and_events_by_state(fake_qs, "event__state__code", "event__address")
+    assert recaps == {"TX": 3, "FL": 4}
+    assert events == {"TX": {7, 8}, "FL": {9}}
+
+    # tenant_market_performance places all three queries by state or address
     src = inspect.getsource(tenant_market_performance)
-    assert src.count("_grouped_count_state_or_address(") == 3
+    assert src.count("_grouped_count_state_or_address(") == 1
+    assert src.count("_recaps_and_events_by_state(") == 2
     assert "_grouped_count(" not in src
 
     # Compile real SQL for the address-fallback count query shapes
@@ -951,15 +965,25 @@ def test_event_dashboard_custom_recap_helper_populates_monthly_and_by_event():
     assert sums["by_month"]["2026-10"] == {
         "consumers": 50,
         "willing": 30,
-        "event_ids": {100},
+        "willing_in_base": 30,
+        "willing_base": 50,
     }
     assert sums["by_month"]["2026-11"] == {
         "consumers": 80,
         "willing": 40,
-        "event_ids": {101},
+        "willing_in_base": 40,
+        "willing_base": 80,
     }
-    assert sums["by_event"][100] == {"consumers": 50, "willing": 30}
-    assert sums["by_event"][101] == {"consumers": 80, "willing": 40}
+    assert sums["by_event"][100] == {
+        "consumers": 50,
+        "willing_in_base": 30,
+        "willing_base": 50,
+    }
+    assert sums["by_event"][101] == {
+        "consumers": 80,
+        "willing_in_base": 40,
+        "willing_base": 80,
+    }
 
     # Verify legacy monthly_trends query with Coalesce compiles cleanly
     legacy_monthly_qs = (

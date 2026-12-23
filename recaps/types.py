@@ -14,6 +14,8 @@ from django.db.models import Q
 from strawberry.scalars import JSON
 
 from events import types as event_types
+from events.market import tidy_city
+from events.retailer_aliases import accepted_alias_map
 from jobs import types as job_types
 from ambassadors import types as ambassador_types
 from tenants import types as tenant_types
@@ -21,6 +23,7 @@ from . import models
 from asgiref.sync import sync_to_async
 from utils.gcs import public_url
 from utils.stored_links import answer_file_key, recap_file_key
+from .catalog_hygiene import clean_store_display_name
 from .heic_conversion import display_blob_name, is_heic_blob
 from .recap_types import recap_type_key
 from . import metric_mapping
@@ -643,6 +646,13 @@ _PAPERWORK_CATEGORY_RE = re.compile(
 )
 
 
+def _feature_rank_sql(info):
+    """The photo rank for the query optimizer (``CustomRecapFile.lead_last``)."""
+    from recaps.photo_rank import feature_rank_case
+
+    return feature_rank_case()
+
+
 def _is_paperwork_file(f) -> bool:
     """True when a recap file sits in a receipts/paperwork bucket.
 
@@ -1001,6 +1011,49 @@ def _get_request_dataloader(
     except Exception:
         return None
     return loader
+
+
+async def _load_store_names(tenant_ids: list[int]) -> list[dict[str, str]]:
+    def _load() -> list[dict[str, str]]:
+        return [accepted_alias_map(t) for t in tenant_ids]
+
+    return await sync_to_async(_load, thread_sensitive=True)()
+
+
+async def _shown_store_name(
+    info: strawberry.Info, recap, name: str | None
+) -> str | None:
+    """A recap's store as the brand's reports name it. The brand's names are
+    read once per request, however many recaps are listed."""
+    if not name:
+        return None
+    tenant_id = await _recap_tenant_id(recap)
+    if not tenant_id:
+        return name
+    loader = _get_request_dataloader(info, "_spark_store_names_loader", _load_store_names)
+    names = (
+        await loader.load(tenant_id)
+        if loader is not None
+        else (await _load_store_names([tenant_id]))[0]
+    )
+    return clean_store_display_name(name, names) or name
+
+
+async def _recap_tenant_id(recap) -> int | None:
+    """``tenant_id`` of a recap, or of its event; loads neither when they
+    are already in memory."""
+    event = getattr(getattr(recap, "_state", None), "fields_cache", {}).get("event")
+    for row in (recap, event):
+        loaded = getattr(row, "__dict__", {}).get("tenant_id")
+        if loaded:
+            return int(loaded)
+
+    def _get() -> int | None:
+        return getattr(recap, "tenant_id", None) or getattr(
+            getattr(recap, "event", None), "tenant_id", None
+        )
+
+    return await sync_to_async(_get)()
 
 
 async def _batch_load_retailer_proposals(
@@ -1634,11 +1687,13 @@ class Recap(Node):
         return (res or {}).get("at")
 
     @strawberry.field
-    async def client_signoff_resolved_by(self) -> str:
-        from recaps.client_signoff import get_signoff_resolution
+    async def client_signoff_resolved_by(self, info: strawberry.Info) -> str:
+        from recaps.client_signoff import get_signoff_resolution, shown_resolved_by
 
         res = await sync_to_async(get_signoff_resolution)(self, kind="legacy")
-        return (res or {}).get("by") or ""
+        name = (res or {}).get("by") or ""
+        viewer = await resolve_ba_viewer(info)
+        return name if viewer.sees_all else shown_resolved_by(name)
 
     @strawberry.field
     def submitted_at(self) -> str | None:
@@ -1838,7 +1893,7 @@ class Recap(Node):
         return await _retailer_proposal_for_admin(info, getattr(self, "event_id", None))
 
     @strawberry.field
-    async def event_retailer(self) -> str | None:
+    async def event_retailer(self, info: strawberry.Info) -> str | None:
         if not getattr(self, "event_id", None):
             return None
 
@@ -1868,7 +1923,7 @@ class Recap(Node):
             rec_ret = getattr(self, "retailer", None)
             return (getattr(rec_ret, "name", None) or "").strip() or None
 
-        return await _get()
+        return await _shown_store_name(info, self, await _get())
 
     @strawberry.field
     async def event_state(self) -> str | None:
@@ -2066,11 +2121,13 @@ class CustomRecap(Node):
         return (res or {}).get("at")
 
     @strawberry.field
-    async def client_signoff_resolved_by(self) -> str:
-        from recaps.client_signoff import get_signoff_resolution
+    async def client_signoff_resolved_by(self, info: strawberry.Info) -> str:
+        from recaps.client_signoff import get_signoff_resolution, shown_resolved_by
 
         res = await sync_to_async(get_signoff_resolution)(self, kind="custom")
-        return (res or {}).get("by") or ""
+        name = (res or {}).get("by") or ""
+        viewer = await resolve_ba_viewer(info)
+        return name if viewer.sees_all else shown_resolved_by(name)
 
     @strawberry.field
     async def custom_field(self, info: strawberry.Info) -> List["CustomField"]:
@@ -2340,13 +2397,15 @@ class CustomRecap(Node):
 
     @strawberry.field
     async def hero_image_url(self) -> str | None:
-        """Public URL of the first browser-renderable custom recap image.
+        """Public URL of the image that stands for this custom recap.
 
-        Walk customRecapFiles in order. Prefer the first browser image
-        (jpg/jpeg/png/webp/gif) via raw ``public_url``, or the first HEIC/
-        HEIF rewritten to its JPG sibling via ``display_blob_name`` — so a
-        phone-only photo gallery still gets a hero instead of None.
+        The best-ranked image (``recaps/photo_rank.py``); the first one filed
+        when none stands out. A browser image (jpg/jpeg/png/webp/gif) uses
+        raw ``public_url``; a HEIC / HEIF is rewritten to its JPG sibling via
+        ``display_blob_name`` — so a phone-only photo gallery still gets a
+        hero instead of None.
         """
+        from recaps.photo_rank import RANK_NEVER, rank_of, with_feature_rank
 
         def _image_url(f):
             field_file = f.__dict__.get("url")
@@ -2368,25 +2427,30 @@ class CustomRecap(Node):
 
         def _compute(files):
             # A receipt is often the first file on a recap, and a receipt is
-            # not the picture of the activation. Take the first image from a
-            # field-photo bucket; only if every image is paperwork fall back
-            # to the first image at all, so a card never loses its thumbnail.
-            fallback = None
+            # not the picture of the activation. Take the lowest rank, first
+            # filed on a tie; only if every image is paperwork is a paperwork
+            # image used, so a card never loses its thumbnail.
+            best_url, best_rank = None, None
             for f in files:
                 url = _image_url(f)
                 if not url:
                     continue
-                if not _is_paperwork_file(f):
-                    return url
-                if fallback is None:
-                    fallback = url
-            return fallback
+                rank = RANK_NEVER if _is_paperwork_file(f) else rank_of(f)
+                if best_rank is None or rank < best_rank:
+                    best_url, best_rank = url, rank
+            return best_url
 
         cached = _prefetched(self, "custom_recap_files")
         if cached is not None:
             return _compute(cached)
         return await sync_to_async(
-            lambda: _compute(self.custom_recap_files.all()),
+            lambda: _compute(
+                with_feature_rank(
+                    models.CustomRecapFile.objects.filter(
+                        custom_recap_id=self.__dict__["id"]
+                    )
+                ).order_by("id")
+            ),
             thread_sensitive=True,
         )()
 
@@ -2535,7 +2599,7 @@ class CustomRecap(Node):
         return await sync_to_async(_get)()
 
     @strawberry.field
-    async def event_venue(self) -> str | None:
+    async def event_venue(self, info: strawberry.Info) -> str | None:
         """Venue / store name for the event — the physical place a client
         would look for. Pulls the linked retailer's name, falling back to
         the request's retailer name."""
@@ -2554,11 +2618,11 @@ class CustomRecap(Node):
             req_name = (getattr(req, "retailer_name", None) or "").strip() if req else ""
             return req_name or None
 
-        if _fk_chain_loaded(self, "event", "retailer") and _fk_chain_loaded(
+        loaded = _fk_chain_loaded(self, "event", "retailer") and _fk_chain_loaded(
             self, "event", "request"
-        ):
-            return _get()
-        return await sync_to_async(_get)()
+        )
+        name = _get() if loaded else await sync_to_async(_get)()
+        return await _shown_store_name(info, self, name)
 
     @strawberry.field
     async def retailer_proposal(self, info: strawberry.Info) -> RetailerProposalType | None:
@@ -2566,7 +2630,7 @@ class CustomRecap(Node):
         return await _retailer_proposal_for_admin(info, getattr(self, "event_id", None))
 
     @strawberry.field
-    async def event_retailer(self) -> str | None:
+    async def event_retailer(self, info: strawberry.Info) -> str | None:
         """Retailer name for the linked event.
 
         Walks the event chain (event.retailer → request.retailer →
@@ -2600,11 +2664,11 @@ class CustomRecap(Node):
                     return req_name
             return None
 
-        if _fk_chain_loaded(self, "event", "retailer") and _fk_chain_loaded(
+        loaded = _fk_chain_loaded(self, "event", "retailer") and _fk_chain_loaded(
             self, "event", "request", "retailer"
-        ):
-            return _get()
-        return await sync_to_async(_get)()
+        )
+        name = _get() if loaded else await sync_to_async(_get)()
+        return await _shown_store_name(info, self, name)
 
     @strawberry.field
     async def event_city(self) -> str | None:
@@ -2617,14 +2681,12 @@ class CustomRecap(Node):
             ev = getattr(self, "event", None)
             if ev is None:
                 return None
-            loc = getattr(ev, "location", None)
-            name = (getattr(loc, "name", None) or "").strip() if loc else ""
-            if name:
-                return name
-            retailer = getattr(ev, "retailer", None)
-            r_loc = getattr(retailer, "location", None) if retailer else None
-            r_loc_name = (getattr(r_loc, "name", None) or "").strip() if r_loc else ""
-            return r_loc_name or None
+            for row in (ev, getattr(ev, "retailer", None)):
+                loc = getattr(row, "location", None)
+                city = tidy_city(getattr(loc, "name", None))
+                if city:
+                    return city
+            return None
 
         if _fk_chain_loaded(self, "event", "location") and _fk_chain_loaded(
             self, "event", "retailer", "location"
@@ -2832,6 +2894,29 @@ class CustomRecapFile(Node):
         # is scheduled at upload; the client falls back to `file`/`url`
         # if the sibling is not ready yet.
         return public_url(display_blob_name(blob_name))
+
+    @strawberry_django.field(annotate={"_feature_rank": _feature_rank_sql})
+    async def lead_last(self) -> bool:
+        """True when this photo belongs after the others: blurry, dark, washed
+        out or too small (``recaps/photo_rank.py``), or not a photo to feature.
+
+        The recap reads load the rank with the files, and ``annotate`` does
+        it wherever the optimizer builds the query. A single file handed back
+        some other way (a mutation) looks its own rank up, so the answer is
+        never a silent False.
+        """
+        from recaps.photo_rank import leads_last, with_feature_rank
+
+        if "_feature_rank" in self.__dict__:
+            return leads_last(self)
+
+        def _load() -> bool:
+            row = with_feature_rank(
+                models.CustomRecapFile.objects.filter(id=self.__dict__["id"]).only("id")
+            ).first()
+            return row is not None and leads_last(row)
+
+        return await sync_to_async(_load, thread_sensitive=True)()
 
 
 @strawberry.type

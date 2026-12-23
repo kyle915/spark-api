@@ -9,11 +9,11 @@ Design rules:
 * **Env-keyed and opt-in.** ``settings.ANTHROPIC_API_KEY`` defaults to ``""``.
   When unset, every routing helper returns ``False`` and Spark behaves 100%
   identically on OpenAI with zero extra overhead or mock changes.
-* **Drop-in activation.** Once ``ANTHROPIC_API_KEY`` is set in Cloud Run (with
-  default ``AI_PROSE_PROVIDER="auto"`` and ``AI_ASK_SPARK_PROVIDER="auto"``),
-  Claude automatically serves client-facing executive prose + Ask Spark live
-  streaming/tool-chat with ephemeral prompt caching, while OpenAI remains
-  primary for structured extraction, vision/OCR, embeddings, audio, and images.
+* **OpenAI first.** Once ``ANTHROPIC_API_KEY`` is set in Cloud Run, Claude
+  stands by for prose and Ask Spark and answers only when OpenAI can't. That
+  holds for the default ``AI_PROSE_PROVIDER`` / ``AI_ASK_SPARK_PROVIDER``
+  ``"openai"`` and for ``"auto"``. Only ``"anthropic"`` sends a lane to Claude
+  first. Extraction, vision/OCR, embeddings, audio and images stay on OpenAI.
 * **Automatic bidirectional failover.** When ``AI_CROSS_PROVIDER_FAILOVER`` is
   enabled (default ``True``) and both keys are configured, an outage, rate
   limit, or model error on either provider fails over transparently to the
@@ -88,25 +88,20 @@ def should_use_anthropic_for_prose() -> bool:
 
     Defaults to OpenAI primary (``AI_PROSE_PROVIDER="openai"``) so GPT-6.3
     Astra / GPT-6.1 Terra stay primary while Claude serves as hot failover.
-    Explicitly setting ``AI_PROSE_PROVIDER="anthropic"`` (or ``"auto"``)
-    routes prose to Claude first whenever ``ANTHROPIC_API_KEY`` is set.
+    ``"auto"`` also means OpenAI first. Only ``AI_PROSE_PROVIDER="anthropic"``
+    routes prose to Claude first, whenever ``ANTHROPIC_API_KEY`` is set.
     """
-    if not anthropic_configured():
-        return False
-    pref = _provider_pref("AI_PROSE_PROVIDER")
-    return pref in ("anthropic", "auto")
+    return anthropic_configured() and _provider_pref("AI_PROSE_PROVIDER") == "anthropic"
 
 
 def should_use_anthropic_for_chat() -> bool:
     """True when Ask Spark tool-chat helpers should route to Claude first.
 
     Defaults to OpenAI primary (``AI_ASK_SPARK_PROVIDER="openai"``) so Ask
-    Spark runs on GPT-6.3 Astra with automatic Claude failover.
+    Spark runs on GPT-6.3 Astra with automatic Claude failover. ``"auto"``
+    also means OpenAI first.
     """
-    if not anthropic_configured():
-        return False
-    pref = _provider_pref("AI_ASK_SPARK_PROVIDER")
-    return pref in ("anthropic", "auto")
+    return anthropic_configured() and _provider_pref("AI_ASK_SPARK_PROVIDER") == "anthropic"
 
 
 def cross_provider_failover_enabled() -> bool:
@@ -926,18 +921,19 @@ def iter_anthropic_chat_with_tools(
     cancel_event: threading.Event | None = None,
     bypass_cap: bool = False,
     parallel_tools: bool | None = None,
+    paid: Any = None,
 ) -> Iterator[tuple[str, object]]:
     """Same-thread SSE streaming generator over Anthropic Messages API with tools.
 
     Emits the exact same event protocol as
     :func:`utils.ai_text.iter_responses_chat_with_tools`:
     ``("tool_start", {"name": str, "args": dict})``, ``("delta", str)``,
-    and finally ``("result", ChatResult)``.
+    and finally ``("result", ChatResult)``. ``paid`` works the same way too.
     """
     from utils import ai_text
 
     headers = anthropic_headers(bypass_cap=bypass_cap)
-    result = ai_text.ChatResult()
+    result = paid or ai_text.ChatResult()
     started = time.monotonic()
     per_request = timeout or ai_text.DEFAULT_TIMEOUT_SECONDS
     cap = max(512, int(max_tokens))
@@ -998,8 +994,12 @@ def iter_anthropic_chat_with_tools(
         usage_cache_create = 0
         usage_cache_read = 0
         usage_out = 0
-        saw_any_event = False
+        saw_any_event = finished = opened = refused = False
         round_t0 = time.perf_counter()
+
+        def _on_open() -> None:
+            nonlocal opened
+            opened = True
 
         try:
             sse_kwargs: dict[str, Any] = {"timeout": per_request}
@@ -1007,6 +1007,8 @@ def iter_anthropic_chat_with_tools(
                 ai_text._post_sse_events, "cancel_event"
             ):
                 sse_kwargs["cancel_event"] = cancel_event
+            if ai_text._accepts_kwarg(ai_text._post_sse_events, "on_open"):
+                sse_kwargs["on_open"] = _on_open
             sse_iter = ai_text._post_sse_events(
                 anthropic_messages_url(), payload, headers, **sse_kwargs
             )
@@ -1089,7 +1091,9 @@ def iter_anthropic_chat_with_tools(
                         else str(err or "stream error")
                     )
                     raise ai_text.AiUnavailable(f"AI service error: {msg}")
+            finished = saw_any_event and not _is_cancelled()
         except ai_text.AiUnavailable as exc:
+            refused = not streamed_chunks and exc.kind in ("quota", "access", "refused")
             if _is_cancelled():
                 return
             status = getattr(exc, "status_code", None)
@@ -1104,6 +1108,30 @@ def iter_anthropic_chat_with_tools(
                 )
                 return
             raise
+        finally:
+            # Count it however it ended, as the OpenAI stream does. Claude
+            # sends what it read at the start and what it wrote at the end.
+            if (opened or saw_any_event) and not refused:
+                details = {
+                    "prompt_tokens": usage_in + usage_cache_create + usage_cache_read,
+                    "completion_tokens": usage_out,
+                    "cached_tokens": usage_cache_read,
+                    "reasoning_tokens": 0,
+                }
+                if not finished:
+                    guess = ai_text._estimate_usage_details(
+                        [combined_system, anthropic_msgs, anthropic_tools],
+                        "".join(streamed_chunks),
+                    )
+                    for name in ("prompt_tokens", "completion_tokens"):
+                        details[name] = details[name] or guess[name]
+                result.add_usage(model_name, details)
+                ai_text._log_usage(
+                    "anthropic_stream",
+                    model_name,
+                    details,
+                    latency_ms=int((time.perf_counter() - round_t0) * 1000),
+                )
 
         if _is_cancelled():
             return
@@ -1125,22 +1153,6 @@ def iter_anthropic_chat_with_tools(
             b for b in ordered_blocks if b.get("type") == "tool_use" and b.get("name")
         ]
         output_text = "".join(streamed_chunks).strip()
-        result.requests += 1
-        details = {
-            "prompt_tokens": usage_in + usage_cache_create + usage_cache_read,
-            "completion_tokens": usage_out,
-            "cached_tokens": usage_cache_read,
-            "reasoning_tokens": 0,
-        }
-        result.prompt_tokens += details["prompt_tokens"]
-        result.completion_tokens += details["completion_tokens"]
-        result.cached_tokens += details["cached_tokens"]
-        ai_text._log_usage(
-            "anthropic_stream",
-            model_name,
-            details,
-            latency_ms=int((time.perf_counter() - round_t0) * 1000),
-        )
         yield ("_round_done", (ordered_blocks, output_text, tool_uses))
 
     if _is_cancelled():

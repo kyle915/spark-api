@@ -8,14 +8,17 @@ Ensures every brand-facing surface agrees on:
   and collision-safe stripping of redundant leading brand prefixes.
 * Store / retailer names rejecting bare category placeholders ("Liquors",
   "Liquor Store", "Grocery", "Store", "N/A"), smart-casing all-lowercase typed
-  names ("lol liquor" -> "Lol Liquor"), and canonicalizing known Total Wine
-  shorthand ("Total Ofallon" -> "Total Wine & More").
+  and ALL-CAPS names ("lol liquor" -> "Lol Liquor", "KROGER MARKETPLACE" ->
+  "Kroger Marketplace") without harming "H-E-B", "CVS" or "O'Fallon". Which
+  spellings are one store or one chain is decided in
+  :mod:`events.retailer_aliases` and :mod:`recaps.chain_names`.
 """
 
 from __future__ import annotations
 
 import re
 
+from events.market import case_place_word
 from events.retailer_aliases import (
     alias_key,
     is_junk_name,
@@ -41,18 +44,6 @@ _KEEP_UPPER_ACRONYMS = frozenset(
 )
 _LOWER_CONNECTORS = frozenset({"and", "or", "with", "of", "in", "by", "for", "the"})
 
-# Chain-level matcher (used when collapsing store locations to retail banners).
-_TOTAL_WINE_CHAIN_RE = re.compile(
-    r"^(?:total\s+wine(?:\s+(?:&|and)\s+more)?\b|total\s+o'?fallon\b)",
-    re.IGNORECASE,
-)
-# Store-base matcher (preserves distinct suffixes like "#903 Palm Beach Gardens"
-# and RetailerAlias choices like "Total Wine", while canonicalizing typo/shorthand
-# "Total Ofallon" / "Total O'Fallon" / "Total Wine and More" -> "Total Wine & More").
-_TOTAL_WINE_BASE_RE = re.compile(
-    r"^(?:total\s+wine\s+(?:&|and)\s+more|total\s+o'?fallon)$",
-    re.IGNORECASE,
-)
 _LOWERCASE_STORE_CONNECTORS = frozenset({"&", "and", "of"})
 
 
@@ -154,13 +145,50 @@ def format_sku_name_map(
     return final_names
 
 
-def _smart_case_lowercase_store(name: str) -> str:
-    """Capitalize all-lowercase typed store names ('lol liquor' -> 'Lol Liquor')
-    while leaving mixed-case and acronym names ('HEB', 'H-E-B', 'Binny\\'s') alone."""
-    if not any(ch.isalpha() for ch in name) or name != name.lower():
+# Store words whose capitals are part of the name.
+_STORE_WORDS = {
+    w.casefold(): w
+    for w in (
+        "HEB", "ABC", "USA", "LLC", "IGA", "NYC", "AJ's", "BJ's", "CJ's", "TJ's",
+        "BevMo", "BevMo!", "Co-op", "WinCo", "ShopRite", "ACME", "QFC", "II", "III",
+    )
+}
+# Short words with no vowel that are words, not initials.
+_NOT_INITIALS = frozenset(
+    {"st", "mt", "ft", "dr", "jr", "sr", "mr", "ms", "mrs", "rd", "ln", "ct", "sq", "hwy", "blvd", "pkwy"}
+)
+
+
+def _case_store_word(word: str) -> str:
+    low = word.casefold()
+    if low in _STORE_WORDS:
+        return _STORE_WORDS[low]
+    if "-" in word:
+        # "h-e-b" is initials; "hy-vee" and "7-eleven" are words.
+        return "-".join(
+            p.upper() if len(p) == 1 else _case_store_word(p) for p in word.split("-")
+        )
+    letters = re.sub(r"[^a-z]", "", low)
+    if 2 <= len(letters) <= 3 and letters == low and not set(low) & set("aeiouy"):
+        if low not in _NOT_INITIALS:
+            return word.upper()
+    letters_at = re.search(r"[a-z]", low)
+    if letters_at is None:
+        return low
+    start = letters_at.start()
+    return low[:start] + case_place_word(low[start:])
+
+
+def _smart_case_store(name: str) -> str:
+    """Capitalize a store name typed all in lowercase ('lol liquor' -> 'Lol
+    Liquor') or, when it has several words, all in capitals. A mixed-case name
+    and a single word in capitals ('HEB', 'KROGER') are left as typed."""
+    if not any(ch.isalpha() for ch in name):
+        return name
+    if name != name.lower() and not (name == name.upper() and len(name.split()) > 1):
         return name
     return " ".join(
-        w if w in _LOWERCASE_STORE_CONNECTORS and i > 0 else w.capitalize()
+        w.lower() if w.lower() in _LOWERCASE_STORE_CONNECTORS and i > 0 else _case_store_word(w)
         for i, w in enumerate(name.split(" "))
     )
 
@@ -170,62 +198,40 @@ def clean_store_display_name(
     aliases: dict[str, str] | None = None,
     *,
     strip_store_number: bool = False,
+    address: str | None = "",
 ) -> str:
     """Clean a store or chain label for Program report, Dashboard, or SKU Scorecard.
+
+    ``strip_store_number=True`` gives the chain the store belongs to
+    (:func:`recaps.chain_names.chain_label`) instead of the store. With the
+    store's ``address``, its own town typed after the name comes off too.
 
     Returns ``""`` when ``raw`` is empty or a generic/junk placeholder
     (e.g. ``"Liquors"``, ``"Liquor Store"``, ``"Store"``, ``"Unknown"``), so
     multi-candidate callers naturally fall back to the next recorded retailer
     or walk-in place.
     """
+    from recaps.chain_names import chain_label, total_wine_name
+
     cleaned = " ".join((raw or "").split())
     if not cleaned or is_junk_name(cleaned):
         return ""
 
-    alias_map = aliases or {}
-    explicit_alias_hit = alias_key(cleaned) in alias_map
-    resolved = resolve_store_name(cleaned, alias_map).strip() if alias_map else cleaned
+    staff_named = alias_key(cleaned) in (aliases or {})
+    resolved = resolve_store_name(cleaned, aliases).strip()
+    if not staff_named:
+        resolved = total_wine_name(resolved, aliases) or resolved
     if not resolved or is_junk_name(resolved):
         return ""
 
+    # A marked store number ("H-E-B #614", "HEB #725") stays under its own
+    # store-level alias: never rewritten from a banner-only "HEB -> H-E-B"
+    # alias before the store's own is accepted.
     base, number, marked = split_store_number(resolved)
-
+    if marked and base and is_junk_name(base):
+        return ""
     if strip_store_number:
-        if number and not marked and len(number) < 3:
-            base = resolved
-        chain = resolve_store_name((base or resolved).strip(), alias_map).strip() if alias_map else (base or resolved).strip()
-        if not chain or is_junk_name(chain):
-            return ""
-        if _TOTAL_WINE_CHAIN_RE.match(chain):
-            canonical_tw = resolve_store_name("Total Wine & More", alias_map).strip() if alias_map else ""
-            return canonical_tw or "Total Wine & More"
-        return _smart_case_lowercase_store(chain)
-
-    # Store-level mode: keep marked store numbers ("H-E-B #614", "HEB #725")
-    # under their own store-level RetailerAlias rules (never rewriting "HEB #725"
-    # from a banner-only "HEB -> H-E-B" alias before the store alias is accepted),
-    # while still rejecting junk bases, fixing "Total Ofallon", and casing lowercase.
-    if marked and base:
-        if is_junk_name(base):
-            return ""
-        if explicit_alias_hit:
-            return _smart_case_lowercase_store(resolved)
-        if _TOTAL_WINE_BASE_RE.match(base):
-            clean_base = (
-                resolve_store_name("Total Wine & More", alias_map).strip()
-                if alias_map
-                else ""
-            ) or "Total Wine & More"
-        else:
-            clean_base = _smart_case_lowercase_store(base)
-        return f"{clean_base} #{number}"
-
-    if not explicit_alias_hit and _TOTAL_WINE_BASE_RE.match(resolved):
-        canonical_tw = (
-            resolve_store_name("Total Wine & More", alias_map).strip()
-            if alias_map
-            else ""
-        )
-        return canonical_tw or "Total Wine & More"
-
-    return _smart_case_lowercase_store(resolved)
+        return _smart_case_store(chain_label(resolved, aliases, address))
+    if marked and base and not staff_named:
+        return f"{_smart_case_store(base)} #{number}"
+    return _smart_case_store(resolved)

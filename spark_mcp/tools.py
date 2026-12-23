@@ -40,6 +40,11 @@ from urllib.parse import quote, urlencode
 
 from django.db.models import Count, Exists, OuterRef, Q
 
+from events.retailer_aliases import accepted_alias_map
+from recaps.catalog_hygiene import clean_store_display_name
+from recaps.chain_names import in_chains
+from recaps.period_change import PREVIOUS_PERIOD, previous_window
+
 from . import conf
 
 MAX_RANGE_DAYS = 366
@@ -177,12 +182,8 @@ def _effective_chains(
         requested_raw.extend(arg_chains)
     requested = normalize_chains(requested_raw)
     if pinned and requested:
-        pinned_low = [c.casefold() for c in pinned]
-        inter = [
-            r
-            for r in requested
-            if any(p in r.casefold() or r.casefold() in p for p in pinned_low)
-        ]
+        names = accepted_alias_map(ctx.tenant_id)
+        inter = [r for r in requested if in_chains(r, pinned, names)]
         return inter if inter else [_IMPOSSIBLE_CHAIN]
     if pinned:
         return pinned
@@ -190,6 +191,12 @@ def _effective_chains(
 
 
 # ─── Argument helpers ──────────────────────────────────────────────
+
+
+def _shown_store(name: str | None, names: dict[str, str]) -> str | None:
+    """A store as the brand's reports name it. ``names`` is the brand's
+    ``accepted_alias_map``."""
+    return clean_store_display_name(name, names) or name or None
 
 
 def _ops_today() -> date:
@@ -385,12 +392,9 @@ def get_program_kpis(ctx: ToolContext, args: dict) -> tuple[dict, int]:
     current = _kpi_block(
         ctx.tenant_id, start, end, states=states, chains=chains, distributor_ids=dist_ids
     )
-    span = (end - start).days + 1
-    prev_end = start - timedelta(days=1)
     previous = _kpi_block(
         ctx.tenant_id,
-        prev_end - timedelta(days=span - 1),
-        prev_end,
+        *previous_window(start, end),
         states=states,
         chains=chains,
         distributor_ids=dist_ids,
@@ -419,7 +423,7 @@ def get_program_kpis(ctx: ToolContext, args: dict) -> tuple[dict, int]:
             **({"chains": chains} if chains and chains != [_IMPOSSIBLE_CHAIN] else {}),
             "basis": (
                 "Approved recaps only, dated by the event date. Same source as the "
-                "Program KPIs on the Spark dashboard."
+                f"Program KPIs on the Spark dashboard: {PREVIOUS_PERIOD}."
             ),
             "current_period": current,
             "previous_period": previous,
@@ -429,17 +433,16 @@ def get_program_kpis(ctx: ToolContext, args: dict) -> tuple[dict, int]:
     )
 
 
-def _store_label(aliases, *names):
+def _store_label(aliases, *names, store_number: str = ""):
     from recaps.consumer_breakdown import _store
 
-    return _store(*names, aliases=aliases) or None
+    return _store(*names, aliases=aliases, store_number=store_number) or None
 
 
 def list_recaps(ctx: ToolContext, args: dict) -> tuple[dict, int]:
     from events.distributor_scope import recap_distributor_q
-    from events.retailer_aliases import accepted_alias_map
     from events.routing import extract_state_code
-    from recaps.consumer_breakdown import _numbered, consumer_rows
+    from recaps.consumer_breakdown import consumer_rows
     from recaps.feedback_themes import _client_visible
     from recaps.models import CustomRecap, Recap
     from recaps.tenant_overview import _event_date_expr, _inclusive_dates_to_window
@@ -520,10 +523,11 @@ def list_recaps(ctx: ToolContext, args: dict) -> tuple[dict, int]:
             "event_date": r["_day"].date().isoformat(),
             "store": _store_label(
                 aliases,
-                _numbered(r["retailer__name"], r["store_number"]),
+                r["retailer__name"],
                 r["event__retailer__name"],
                 r["event__request__retailer__name"],
                 r["event__request__retailer_name"],
+                store_number=r["store_number"],
             ),
             "state": (
                 r["event__state__code"] or r["state__code"]
@@ -668,22 +672,13 @@ def get_consumer_breakdown(ctx: ToolContext, args: dict) -> tuple[dict, int]:
         groups: dict[str, dict] = {}
 
         if by == "chain":
-            from events.retailer_aliases import accepted_alias_map
-            from recaps.catalog_hygiene import clean_store_display_name
-
-            aliases = accepted_alias_map(ctx.tenant_id)
             for r in c_rows:
                 consumers = int(r.get("consumers") or 0)
-                raw_store = (r.get("store") or "").strip()
-                is_venue = bool(raw_store) and r.get("store_kind") == KIND_VENUE
-                if is_venue:
-                    label = raw_store
-                    key = f"venue:{label.casefold()}"
-                else:
-                    label = clean_store_display_name(
-                        raw_store, aliases, strip_store_number=True
-                    )
-                    key = label.casefold()
+                # The row this recap has in "Top retailers".
+                chain = r.get("chain") or ""
+                label = chain or (r.get("store") or "").strip()
+                is_venue = bool(label) and not chain and r.get("store_kind") == KIND_VENUE
+                key = f"venue:{label.casefold()}" if is_venue else label.casefold()
                 bucket = groups.setdefault(
                     key,
                     {
@@ -871,6 +866,7 @@ def list_upcoming_events(ctx: ToolContext, args: dict) -> tuple[dict, int]:
         "timezone", "status", "retailer", "state", "event_type", "request__retailer"
     ).order_by("start_time", "date", "id")
 
+    names = accepted_alias_map(ctx.tenant_id)
     rows: list[dict] = []
     event_ids: list[int] = []
     for ev in events[:500]:
@@ -885,9 +881,15 @@ def list_upcoming_events(ctx: ToolContext, args: dict) -> tuple[dict, int]:
                 "date": day.isoformat(),
                 "start_time": _hhmm(ev.start_time, zone),
                 "end_time": _hhmm(ev.end_time, zone),
-                "store": (ev.retailer.name if ev.retailer_id else None)
-                or (ev.request.retailer.name if ev.request_id and ev.request.retailer_id else None)
-                or None,
+                "store": _shown_store(
+                    (ev.retailer.name if ev.retailer_id else None)
+                    or (
+                        ev.request.retailer.name
+                        if ev.request_id and ev.request.retailer_id
+                        else None
+                    ),
+                    names,
+                ),
                 "address": _place(ev.address),
                 "state": (ev.state.code if ev.state_id else None) or extract_state_code(ev.address) or None,
                 "activation_type": ev.event_type.name if ev.event_type_id else None,
@@ -934,8 +936,11 @@ def list_upcoming_events(ctx: ToolContext, args: dict) -> tuple[dict, int]:
                 "date": day.isoformat(),
                 "start_time": _hhmm(req.start_time, zone),
                 "end_time": _hhmm(req.end_time, zone),
-                "store": (req.retailer.name if req.retailer_id else None)
-                or _place(req.retailer_name),
+                "store": _shown_store(
+                    (req.retailer.name if req.retailer_id else None)
+                    or _place(req.retailer_name),
+                    names,
+                ),
                 "address": _place(req.address),
                 "state": (req.state.code if req.state_id else None) or extract_state_code(req.address) or None,
                 "activation_type": req.request_type.name if req.request_type_id else None,
@@ -1044,12 +1049,15 @@ def list_pending_approvals(ctx: ToolContext, args: dict) -> tuple[dict, int]:
         reqs = reqs.filter(distributor_id__in=dist_ids)
     reqs = reqs.select_related("retailer", "state", "request_type").order_by("-created_at")
 
+    names = accepted_alias_map(ctx.tenant_id)
     request_total = reqs.count()
     request_rows = [
         {
             "submitted_on": r.created_at.date().isoformat(),
             "event_date": (r.start_time or r.date).date().isoformat() if (r.start_time or r.date) else None,
-            "store": (r.retailer.name if r.retailer_id else None) or r.retailer_name or None,
+            "store": _shown_store(
+                (r.retailer.name if r.retailer else None) or r.retailer_name, names
+            ),
             "state": (r.state.code if r.state_id else None) or extract_state_code(r.address) or None,
             "activation_type": r.request_type.name if r.request_type_id else None,
             "url": f"{base}/request/view/{r.uuid}",
@@ -1093,7 +1101,9 @@ def list_pending_approvals(ctx: ToolContext, args: dict) -> tuple[dict, int]:
             recap_rows.append(
                 {
                     "event_date": r["_day"].date().isoformat() if r["_day"] else None,
-                    "store": r["event__retailer__name"] or r["event__request__retailer_name"] or None,
+                    "store": _shown_store(
+                        r["event__retailer__name"] or r["event__request__retailer_name"], names
+                    ),
                     "state": r["event__state__code"] or extract_state_code(r["event__address"]) or None,
                     "url": _recap_url(kind, r["uuid"]),
                 }
@@ -1589,6 +1599,7 @@ def _shelf_price_and_telemetry_stats(
         if not files:
             return empty
         telemetry_map = load_shelf_telemetry_map([rf.id for rf in files])
+        names = accepted_alias_map(tenant_id)
 
         by_recap_answers: dict[int, list[dict]] = defaultdict(list)
         by_recap_tel: dict[int, list[dict]] = defaultdict(list)
@@ -1620,7 +1631,7 @@ def _shelf_price_and_telemetry_stats(
                     all_prices.append(p_val)
                     rec = recap_by_id.get(rf.custom_recap_id)
                     ev = getattr(rec, "event", None) if rec is not None else None
-                    sname = _store_name(ev)
+                    sname = _shown_store(_store_name(ev), names) or ""
                     ev_day = _event_day(ev)
                     skey = sname.casefold()
                     prev = store_latest_price.get(skey)
@@ -2385,7 +2396,6 @@ def get_sku_scorecard(ctx: ToolContext, args: dict) -> tuple[dict, int]:
                 ),
                 "conversion_delta_pp": getattr(it, "conversion_delta_pp", None),
                 "units_delta_pct": getattr(it, "units_delta_pct", None),
-                "first_time_pct": it.first_time_pct,
                 "themes_source": themes_source,
                 "feedback_themes": themes_out,
                 "top_retailers": [
@@ -2636,7 +2646,7 @@ def get_rebates_summary(ctx: ToolContext, args: dict) -> tuple[dict, int]:
 
 
 def get_voice_intelligence(ctx: ToolContext, args: dict) -> tuple[dict, int]:
-    """Deterministic shopper objections, purchase-intent signals & competitor mentions."""
+    """Shopper objections, buying signals and other brands, as AI read them from recap notes."""
     from recaps.voice_intelligence import build_voice_intelligence
 
     start, end = date_range(args, default_days=90)
@@ -2676,8 +2686,9 @@ def get_voice_intelligence(ctx: ToolContext, args: dict) -> tuple[dict, int]:
             "state": state,
             "chain": chain,
             "basis": (
-                "Deterministic aggregation of stored shopper feedback extracts across "
-                "approved recaps by SKU, retailer, and market. Ambassador names are scrubbed."
+                "AI read the shopper comments on each approved recap and tagged them. These "
+                "are counts of those tags by SKU, retailer, and market. They count recaps, "
+                "not shoppers. Ambassador names are scrubbed."
             ),
             "recaps_analyzed": int(payload.get("recaps_analyzed") or 0),
             "purchase_intent": payload.get("purchase_intent") or {},
@@ -3084,7 +3095,6 @@ def get_activation_plan_pacing(ctx: ToolContext, args: dict) -> tuple[dict, int]
 
 def get_store_performance(ctx: ToolContext, args: dict) -> tuple[dict, int]:
     """Per-store approved recap metrics, last visit recency, chain, and ranking."""
-    from recaps.catalog_hygiene import clean_store_display_name
     from recaps.explain_facts import recap_facts
 
     start, end = date_range(args)
@@ -3108,8 +3118,10 @@ def get_store_performance(ctx: ToolContext, args: dict) -> tuple[dict, int]:
             "base": 0,
             "counted": 0,
             "last_day": None,
+            "chain": None,
         }
     )
+    names = accepted_alias_map(ctx.tenant_id)
     if not _is_impossible_scope(states, chains):
         scope_kw = {
             k: v
@@ -3124,12 +3136,16 @@ def get_store_performance(ctx: ToolContext, args: dict) -> tuple[dict, int]:
             if state and row.get("state") != state:
                 continue
             venue = not row.get("store") and row.get("title_place_kind") == "venue"
-            key = (
-                row.get("store") or row.get("title_place") or "No store recorded",
-                row.get("state") or "",
-                venue,
-            )
+            store = row.get("store") or row.get("title_place") or ""
+            key = (store or "No store recorded", row.get("state") or "", venue)
             held = by_store[key]
+            if store and not venue and not held["chain"]:
+                held["chain"] = clean_store_display_name(
+                    store,
+                    names,
+                    strip_store_number=True,
+                    address=f"{row.get('city') or ''}, {row.get('state') or ''}",
+                ) or None
             held["recaps"] += 1
             held["consumers"] += int(row.get("consumers") or 0)
             if row.get("base") is not None:
@@ -3148,15 +3164,10 @@ def get_store_performance(ctx: ToolContext, args: dict) -> tuple[dict, int]:
             continue
         last_day: date | None = held["last_day"]
         days_since = (today - last_day).days if isinstance(last_day, date) else None
-        chain_label = (
-            (clean_store_display_name(store, strip_store_number=True) or None)
-            if (not venue and store != "No store recorded")
-            else None
-        )
         rows.append(
             {
                 "store": store,
-                "chain": chain_label,
+                "chain": held["chain"],
                 # A festival / event activation, named by its walk-in title.
                 **({"event_venue": True} if venue else {}),
                 "state": st or None,
@@ -3390,11 +3401,11 @@ def get_period_change_drivers(ctx: ToolContext, args: dict) -> tuple[dict, int]:
                 "drivers": [],
                 "message": (
                     "Not enough approved recaps in either the selected period or the "
-                    "equal-length preceding period to attribute change drivers."
+                    "one before it to attribute change drivers."
                 ),
                 "basis": (
                     "Deterministic period-over-period attribution comparing approved recaps "
-                    "in the selected window against the equal-length window immediately before it."
+                    f"in the selected window against the one before it: {PREVIOUS_PERIOD}."
                 ),
             },
             0,
@@ -3448,8 +3459,8 @@ def get_period_change_drivers(ctx: ToolContext, args: dict) -> tuple[dict, int]:
             "summary": summary_text,
             "basis": (
                 "Deterministic period-over-period attribution comparing approved recaps "
-                "in the selected window against the equal-length window immediately before it "
-                "(state, store, new/lost doors, conversion shift, and SKU sample shifts)."
+                "in the selected window against the one before it (state, store, new/lost "
+                f"doors, conversion shift, and SKU sample shifts): {PREVIOUS_PERIOD}."
             ),
         },
         max(1, len(structured_drivers)),
@@ -3549,7 +3560,7 @@ def get_store_signals(ctx: ToolContext, args: dict) -> tuple[dict, int]:
                 raise
 
     states_set = {s.upper() for s in (states or [])}
-    chains_low = [c.casefold() for c in (chains or [])]
+    names = accepted_alias_map(ctx.tenant_id) if chains else {}
 
     matched: list[dict] = []
     counts = {"stockout": 0, "reorder": 0, "competitor": 0, "manager": 0}
@@ -3559,10 +3570,8 @@ def get_store_signals(ctx: ToolContext, args: dict) -> tuple[dict, int]:
         st = (it.get("state_code") or "").strip().upper()
         if states_set and st not in states_set:
             continue
-        if chains_low:
-            hay = f"{it.get('chain') or ''} {it.get('store_name') or ''}".casefold()
-            if not any(ch in hay for ch in chains_low):
-                continue
+        if not in_chains(it.get("chain") or it.get("store_name"), chains, names):
+            continue
 
         has_stockout = bool((it.get("stockout_risk") or "").strip())
         has_reorder = bool((it.get("reorder_opportunity") or "").strip())
@@ -4191,7 +4200,7 @@ def _resolve_store_key_for_dossier(
     q_low = clean_query.casefold()
     q_tokens = [tok for tok in q_low.replace(",", " ").split() if len(tok) >= 2]
     st_set = {s.upper() for s in (states or [])}
-    ch_low = [c.casefold() for c in (chains or [])]
+    names = accepted_alias_map(tenant_id) if chains else {}
 
     scored: list[tuple[tuple, dict]] = []
     for skey in all_keys:
@@ -4202,9 +4211,9 @@ def _resolve_store_key_for_dossier(
         st = (hdr.get("state") or "").strip().upper()
         if st_set and st not in st_set:
             continue
-        hay = f"{name} {address} {city} {st}".casefold()
-        if ch_low and not any(ch in hay for ch in ch_low):
+        if not in_chains(name, chains, names, address):
             continue
+        hay = f"{name} {address} {city} {st}".casefold()
         name_low = name.casefold()
         score = 0
         if name_low == q_low:
@@ -4581,7 +4590,7 @@ def get_recommended_next_actions(ctx: ToolContext, args: dict) -> tuple[dict, in
 
     scrub_text, scrub_deep = _make_text_scrubber(ctx.tenant_id)
     states_set = {s.upper() for s in (states or [])}
-    chains_low = [c.casefold() for c in (chains or [])]
+    names = accepted_alias_map(ctx.tenant_id) if chains else {}
 
     rebook_items: list[dict] = []
     alert_items: list[dict] = []
@@ -4608,12 +4617,17 @@ def get_recommended_next_actions(ctx: ToolContext, args: dict) -> tuple[dict, in
                 filter_hay, states_set, getattr(row, "facts", None)
             ):
                 return None
-            if chains_low and not any(ch in filter_hay.casefold() for ch in chains_low):
+            scope_key = str(getattr(row, "scope_key", "") or "").strip()
+            # A finding about a store or a chain is that chain's; one about the
+            # brand, a market or a product belongs to no single chain.
+            if chains and not (
+                scope_key.startswith(("store:", "chain:"))
+                and in_chains(raw_subject, chains, names)
+            ):
                 return None
 
             kind = str(getattr(row, "kind", "") or default_kind).strip().lower()
             code = str(getattr(row, "code", "") or "").strip() or None
-            scope_key = str(getattr(row, "scope_key", "") or "").strip()
             store_key = (
                 scope_key[len("store:") :].strip()
                 if scope_key.startswith("store:")
@@ -4728,10 +4742,8 @@ def get_recommended_next_actions(ctx: ToolContext, args: dict) -> tuple[dict, in
             st = (it.get("state_code") or "").strip().upper()
             if states_set and st not in states_set:
                 continue
-            if chains_low:
-                hay = f"{it.get('chain') or ''} {it.get('store_name') or ''}".casefold()
-                if not any(ch in hay for ch in chains_low):
-                    continue
+            if not in_chains(it.get("chain") or it.get("store_name"), chains, names):
+                continue
 
             raw_stockout = (it.get("stockout_risk") or "").strip()
             raw_reorder = (it.get("reorder_opportunity") or "").strip()
@@ -4914,8 +4926,8 @@ TOOLS: dict[str, Tool] = {
             "(max 366 days; default the last 30 days): events with recaps, approved "
             "recaps, consumers sampled, samples handed out, products sold, retail/on-premise "
             "conversion %, first-time, brand-aware and willing-to-purchase consumers, plus "
-            "the same figures for the previous period of equal length. Approved recaps only, "
-            "dated by event date — the same numbers as the Spark dashboard.",
+            f"the same figures for the previous period: {PREVIOUS_PERIOD}. Approved recaps "
+            "only, dated by event date — the same numbers as the Spark dashboard.",
             {"type": "object", "properties": dict(_DATE_PROPS), "additionalProperties": False},
             get_program_kpis,
         ),
@@ -5237,9 +5249,10 @@ TOOLS: dict[str, Tool] = {
         Tool(
             "get_voice_intelligence",
             "Shopper voice intelligence",
-            "Deterministic shopper objections, purchase-intent breakdown (likely / mixed / "
-            "unlikely), top themes, competitor mentions, and verbatim quote clusters across "
-            "approved recaps by SKU, retailer, and market (default last 90 days).",
+            "Shopper objections, purchase-intent breakdown (likely / mixed / unlikely), top "
+            "themes, competitor mentions, and verbatim quote clusters that AI read from the "
+            "comments on approved recaps, by SKU, retailer, and market (default last 90 "
+            "days). Counts are recaps, not shoppers.",
             {
                 "type": "object",
                 "properties": {
@@ -5407,8 +5420,8 @@ TOOLS: dict[str, Tool] = {
             "get_period_change_drivers",
             "Period change drivers",
             "Deterministic period-over-period attribution explaining why consumers "
-            "sampled, conversion % (conversion_delta_pts), or SKU sampling moved "
-            "compared with the equal-length preceding window, including ranked "
+            "sampled, conversion % (conversion_delta_pts), or SKU sampling moved since "
+            f"the previous period ({PREVIOUS_PERIOD}), including ranked "
             "structured drivers (dimension, key, label, metric, delta, prior_value, "
             "current_value, direction, share_of_change_pct) across chain, state, and SKU. "
             "Default last 30 days.",

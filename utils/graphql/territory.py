@@ -23,7 +23,10 @@ def normalize_states(states: list[str] | None) -> list[str]:
 
 
 def normalize_chains(chains: list[str] | None) -> list[str]:
-    """Normalize retailer chain names (trimmed, case-insensitively deduped)."""
+    """Normalize retailer chain names: trimmed, each chain once ("HEB" and
+    "H-E-B" are one), in the spelling it was first chosen in."""
+    from recaps.chain_names import known_chain
+
     if not chains:
         return []
     out: list[str] = []
@@ -34,7 +37,8 @@ def normalize_chains(chains: list[str] | None) -> list[str]:
         cleaned = " ".join(raw.split()).strip()
         if not cleaned:
             continue
-        key = cleaned.casefold()
+        known = known_chain(cleaned)
+        key = known.chain if known else cleaned.casefold()
         if key in seen:
             continue
         seen.add(key)
@@ -113,31 +117,49 @@ def recap_states_q(
 
 
 def request_chains_q(chains: list[str] | None, *, prefix: str = "") -> Q | None:
-    """Retailer chain filter for ``Request`` querysets."""
+    """Retailer chain filter for ``Request`` querysets.
+
+    The chain filters return the stores the chain's own row in a report
+    counts (:mod:`recaps.chain_names`), not every name that contains the text:
+    "Target" is not "Target Liquor".
+    """
+    from recaps.chain_names import chains_q
+
     names = normalize_chains(chains)
     if not names:
         return None
-    q = Q()
-    for name in names:
-        q |= Q(**{f"{prefix}retailer__name__icontains": name}) | Q(
-            **{f"{prefix}retailer_name__icontains": name}
-        )
-    return q
+    return chains_q(
+        names,
+        names=[f"{prefix}retailer__name", f"{prefix}retailer_name"],
+        address=f"{prefix}address",
+        tenant=f"{prefix}tenant_id",
+    )
+
+
+def _event_paths(prefix: str) -> dict:
+    return {
+        "address": f"{prefix}address",
+        "tenant": f"{prefix}tenant_id",
+        "title": f"{prefix}name",
+    }
+
+
+def _event_names(prefix: str) -> list[str]:
+    return [
+        f"{prefix}retailer__name",
+        f"{prefix}request__retailer__name",
+        f"{prefix}request__retailer_name",
+    ]
 
 
 def event_chains_q(chains: list[str] | None, *, prefix: str = "") -> Q | None:
     """Retailer chain filter for ``Event`` (or ``event__``-prefixed) querysets."""
+    from recaps.chain_names import chains_q
+
     names = normalize_chains(chains)
     if not names:
         return None
-    q = Q()
-    for name in names:
-        q |= (
-            Q(**{f"{prefix}retailer__name__icontains": name})
-            | Q(**{f"{prefix}request__retailer__name__icontains": name})
-            | Q(**{f"{prefix}request__retailer_name__icontains": name})
-        )
-    return q
+    return chains_q(names, names=_event_names(prefix), **_event_paths(prefix))
 
 
 def recap_chains_q(
@@ -147,14 +169,17 @@ def recap_chains_q(
     recap_prefix: str = "",
     event_prefix: str = "event__",
 ) -> Q | None:
-    """Retailer chain filter for ``Recap`` / ``CustomRecap`` querysets."""
+    """Retailer chain filter for ``Recap`` / ``CustomRecap`` querysets. The
+    recap's own retailer wins over its event's, as in the store reports."""
+    from recaps.chain_names import chains_q
+
     names = normalize_chains(chains)
     if not names:
         return None
-    ev_q = event_chains_q(names, prefix=event_prefix)
-    q = ev_q if ev_q is not None else Q()
-    for name in names:
-        q |= Q(**{f"{recap_prefix}retailer__name__icontains": name})
-        if is_custom:
-            q |= Q(**{f"{recap_prefix}typed_store_name__icontains": name})
-    return q
+    return chains_q(
+        names,
+        names=[f"{recap_prefix}retailer__name", *_event_names(event_prefix)],
+        uncounted=f"{recap_prefix}exclude_from_aggregates" if is_custom else "",
+        typed=f"{recap_prefix}typed_store_name" if is_custom else "",
+        **_event_paths(event_prefix),
+    )

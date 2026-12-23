@@ -28,6 +28,7 @@ own query.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date
 
 from recaps import metric_mapping
 
@@ -192,7 +193,20 @@ class _ScopeData:
     legacy_count: int
 
 
-def _scope_data(tenant_id: int, window, scope: str) -> _ScopeData:
+def _filtered(queryset, filters: dict, *, is_custom: bool, recap_prefix="", event_prefix="event__"):
+    """``queryset`` narrowed to the page's states, chains and distributors."""
+    from recaps.tenant_overview import _apply_recap_territory_and_distributor
+
+    return _apply_recap_territory_and_distributor(
+        queryset,
+        is_custom=is_custom,
+        recap_prefix=recap_prefix,
+        event_prefix=event_prefix,
+        **filters,
+    )
+
+
+def _scope_data(tenant_id: int, window, scope: str, filters: dict) -> _ScopeData:
     from recaps.models import CustomRecap, Recap
     from recaps.tenant_overview import (
         SCOPE_NON_AGGREGATE,
@@ -202,11 +216,15 @@ def _scope_data(tenant_id: int, window, scope: str) -> _ScopeData:
     )
 
     trace: dict = {}
-    custom = _custom_kpis_window(tenant_id, window, scope=scope, trace=trace)
-    legacy = _legacy_kpis_window(tenant_id, window, scope=scope)
+    custom = _custom_kpis_window(tenant_id, window, scope=scope, trace=trace, **filters)
+    legacy = _legacy_kpis_window(tenant_id, window, scope=scope, **filters)
     custom_recaps = list(
-        _scoped_rows(
-            CustomRecap.objects.filter(tenant_id=tenant_id), "event__", window, "", scope
+        _filtered(
+            _scoped_rows(
+                CustomRecap.objects.filter(tenant_id=tenant_id), "event__", window, "", scope
+            ),
+            filters,
+            is_custom=True,
         ).values_list(
             "id", "custom_recap_template_id", "custom_recap_template__name", "total_engagements"
         )
@@ -217,8 +235,12 @@ def _scope_data(tenant_id: int, window, scope: str) -> _ScopeData:
     recap_template.update(_template_of_recaps(missing))
     legacy_count = 0
     if scope != SCOPE_NON_AGGREGATE:
-        legacy_count = _scoped_rows(
-            Recap.objects.filter(event__tenant_id=tenant_id), "event__", window, "", scope
+        legacy_count = _filtered(
+            _scoped_rows(
+                Recap.objects.filter(event__tenant_id=tenant_id), "event__", window, "", scope
+            ),
+            filters,
+            is_custom=False,
         ).count()
     return _ScopeData(
         custom=custom,
@@ -231,7 +253,7 @@ def _scope_data(tenant_id: int, window, scope: str) -> _ScopeData:
 
 
 def _attribute(
-    tenant_id: int, window, scope: str, data: _ScopeData, metric: str
+    tenant_id: int, window, scope: str, data: _ScopeData, metric: str, filters: dict
 ) -> ScopeResult:
     """Split one metric's scope total by form and field."""
     custom, legacy, trace = data.custom, data.legacy, data.trace
@@ -280,12 +302,18 @@ def _attribute(
             from recaps.models import CustomRecapProductSample
             from recaps.tenant_overview import _scoped_rows
 
-            rows = _scoped_rows(
-                CustomRecapProductSample.objects.filter(custom_recap__tenant_id=tenant_id),
-                "custom_recap__event__",
-                window,
-                "custom_recap__",
-                scope,
+            rows = _filtered(
+                _scoped_rows(
+                    CustomRecapProductSample.objects.filter(custom_recap__tenant_id=tenant_id),
+                    "custom_recap__event__",
+                    window,
+                    "custom_recap__",
+                    scope,
+                ),
+                filters,
+                is_custom=True,
+                recap_prefix="custom_recap__",
+                event_prefix="custom_recap__event__",
             ).values_list("custom_recap_id", "quantity")
             seen: set = set()
             for rid, qty in rows:
@@ -334,8 +362,9 @@ def _attribute(
     )
 
 
-def _scope(tenant_id: int, window, metric: str, scope: str) -> ScopeResult:
-    return _attribute(tenant_id, window, scope, _scope_data(tenant_id, window, scope), metric)
+def _scope(tenant_id: int, window, metric: str, scope: str, filters: dict) -> ScopeResult:
+    data = _scope_data(tenant_id, window, scope, filters)
+    return _attribute(tenant_id, window, scope, data, metric, filters)
 
 
 # ---------------------------------------------------------------------------
@@ -404,9 +433,11 @@ def untracked_metrics(tenant_id: int) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def _window(year: int | None):
-    from recaps.tenant_overview import _year_bounds
+def _window(year: int | None, start: date | None = None, end: date | None = None):
+    from recaps.tenant_overview import _inclusive_dates_to_window, _year_bounds
 
+    if start is not None or end is not None:
+        return _inclusive_dates_to_window(start, end)
     return None if year is None else _year_bounds(year)
 
 
@@ -417,10 +448,10 @@ def _is_program(tenant_id: int) -> bool:
     return tenant_trend_program(tenant_id) == Tenant.TREND_SERIES_SALES
 
 
-def _program_total(tenant_id: int, window, metric: str) -> int:
+def _program_total(tenant_id: int, window, metric: str, filters: dict) -> int:
     from recaps.tenant_overview import sales_program_metrics, window_to_inclusive_dates
 
-    data = sales_program_metrics(tenant_id, *window_to_inclusive_dates(window))
+    data = sales_program_metrics(tenant_id, *window_to_inclusive_dates(window), **filters)
     return int(data.get(METRICS[metric][2]) or 0)
 
 
@@ -459,21 +490,36 @@ def _summary(label: str, total: int, counted: ScopeResult, excluded: list[dict],
     return " ".join([head, *tails])
 
 
-def explain_tenant_kpi(tenant_id: int, metric: str, year: int | None = None) -> dict | None:
-    """The explanation for one KPI tile, or None for an unknown metric."""
+def explain_tenant_kpi(
+    tenant_id: int,
+    metric: str,
+    year: int | None = None,
+    *,
+    start: date | None = None,
+    end: date | None = None,
+    filters: dict | None = None,
+    include_pending: bool = True,
+) -> dict | None:
+    """The explanation for one KPI tile, or None for an unknown metric.
+
+    ``start`` / ``end`` (inclusive event dates) replace ``year``. ``filters``
+    are the tile's own ``states`` / ``chains`` / ``distributor_ids``.
+    ``include_pending=False`` leaves out what recaps waiting for approval
+    would add: a client never sees a result that is not approved.
+    """
     from recaps.tenant_overview import SCOPE_COUNTED, SCOPE_NON_AGGREGATE, SCOPE_PENDING
 
     if metric not in METRICS:
         return None
-    window = _window(year)
+    window = _window(year, start, end)
+    filters = filters or {}
     program = _is_program(tenant_id) and METRICS[metric][2] is not None
     label = PROGRAM_LABELS.get(metric, METRICS[metric][0]) if program else METRICS[metric][0]
 
-    counted = _scope(tenant_id, window, metric, SCOPE_COUNTED)
-    pending = _scope(tenant_id, window, metric, SCOPE_PENDING)
-    kept_out = _scope(tenant_id, window, metric, SCOPE_NON_AGGREGATE)
+    counted = _scope(tenant_id, window, metric, SCOPE_COUNTED, filters)
+    kept_out = _scope(tenant_id, window, metric, SCOPE_NON_AGGREGATE, filters)
 
-    total = _program_total(tenant_id, window, metric) if program else counted.total
+    total = _program_total(tenant_id, window, metric, filters) if program else counted.total
     note = counted.note
     if program:
         note = (
@@ -494,7 +540,6 @@ def explain_tenant_kpi(tenant_id: int, metric: str, year: int | None = None) -> 
         }
 
     excluded = [
-        _bucket("pending_approval", "Waiting for approval", "waiting for approval", pending),
         _bucket(
             "excluded_from_totals",
             "Kept out of totals",
@@ -502,6 +547,11 @@ def explain_tenant_kpi(tenant_id: int, metric: str, year: int | None = None) -> 
             kept_out,
         ),
     ]
+    if include_pending:
+        pending = _scope(tenant_id, window, metric, SCOPE_PENDING, filters)
+        excluded.insert(
+            0, _bucket("pending_approval", "Waiting for approval", "waiting for approval", pending)
+        )
     excluded = [b for b in excluded if b["recaps"]]
 
     templates = _relevant_templates(tenant_id)
@@ -558,9 +608,14 @@ def explain_tenant_kpi(tenant_id: int, metric: str, year: int | None = None) -> 
     }
 
 
-def tenant_kpi_status(tenant_id: int, year: int | None = None) -> dict:
+def tenant_kpi_status(
+    tenant_id: int, year: int | None = None, *, include_pending: bool = True
+) -> dict:
     """What the tiles show beside their number: untracked metrics, and how
     many recaps waiting for approval would add to each.
+
+    ``include_pending=False`` leaves out what those recaps would add, as in
+    :func:`explain_tenant_kpi`: only how many are waiting is said.
 
     One pending-scope pass of the tile aggregation (pending recaps are a
     small set) plus a field-name read; kept off the dashboard's own query.
@@ -569,10 +624,10 @@ def tenant_kpi_status(tenant_id: int, year: int | None = None) -> dict:
 
     window = _window(year)
     program = _is_program(tenant_id)
-    data = _scope_data(tenant_id, window, SCOPE_PENDING)
+    data = _scope_data(tenant_id, window, SCOPE_PENDING, {})
     pending = []
     for metric in METRICS:
-        res = _attribute(tenant_id, window, SCOPE_PENDING, data, metric)
+        res = _attribute(tenant_id, window, SCOPE_PENDING, data, metric, {})
         in_program = program and METRICS[metric][2] is not None
         recaps = res.recaps_in_scope if in_program else res.recaps_with_value
         if not recaps:
@@ -581,7 +636,7 @@ def tenant_kpi_status(tenant_id: int, year: int | None = None) -> dict:
             {
                 "metric": metric,
                 "recaps": recaps,
-                "would_add": None if in_program else res.total,
+                "would_add": None if in_program or not include_pending else res.total,
             }
         )
     return {"untracked": untracked_metrics(tenant_id), "pending": pending}

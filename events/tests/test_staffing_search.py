@@ -89,7 +89,7 @@ class TestStaffingSearch(AmbassadorsGraphQLTestCase):
         from config.schema_client import schema_clients
 
         settings.OPENAI_API_KEY = "test-key"
-        settings.OPENAI_MODEL = "gpt-4o-mini"
+        settings.OPENAI_MODEL = "gpt-6-luna"
         self.roles = self.setup_default_roles()
         self.system_user = self.get_system_user()
         self.schema = schema_clients

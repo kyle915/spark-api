@@ -104,7 +104,8 @@ def test_empty_rollup_returns_safe_zeros():
         "reasoningTokens": 0,
         "cacheHitPct": 0.0,
         "avgReasoningTokens": 0.0,
-        "thumbsUp": 0,
+        "tokensRecorded": False,
+        "thumbsUp": None,
         "thumbsDown": 0,
         "unsupportedTurns": 0,
         "topThumbsDownClusters": [],
@@ -250,7 +251,8 @@ def test_rollup_metrics_clusters_pii_redaction_and_by_role():
     assert rollup["reasoningTokens"] == 100
     assert rollup["cacheHitPct"] == 50.0
     assert rollup["avgReasoningTokens"] == 25.0
-    assert rollup["thumbsUp"] == 0
+    assert rollup["tokensRecorded"] is True
+    assert rollup["thumbsUp"] is None
     assert rollup["thumbsDown"] == 16
     assert rollup["unsupportedTurns"] == 1
 

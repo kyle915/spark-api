@@ -246,6 +246,7 @@ class TestIgnoreRulesAndRuntimeFiles(SimpleTestCase):
             "keys/prod.pem",
             "config/my-serviceAccount.json",
             "config/google-credentials.json",
+            "gha-creds-0123456789abcdef.json",
             "config/spark-firebase-adminsdk-123.json",
             "fly.toml",
             "docs/architecture.md",

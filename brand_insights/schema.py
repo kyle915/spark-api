@@ -21,12 +21,14 @@ from collections.abc import Callable
 import strawberry
 from asgiref.sync import sync_to_async
 
+from brand_insights.detectors import CODE_SKU_RETAILER_MISMATCH
 from recaps.weekly_summary import _person, _staff_user
 from pilot.entitlements import (
     is_client_billing_launched,
     resolve_brand_entitlements,
 )
 from utils.db import run_offthread
+from utils.graphql.ba_privacy import BaViewer, shown_user_contact, viewer_for
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import StrictIsAuthenticated
 
@@ -121,6 +123,14 @@ class BrandInsightBatchResult:
     count: int
 
 
+def _subject(row) -> str:
+    """The finding's title. One saved before "at" took the place of "@" is
+    shown in today's words."""
+    if row.code == CODE_SKU_RETAILER_MISMATCH:
+        return row.subject.replace(" @ ", " at ")
+    return row.subject
+
+
 def _brand_item(
     row,
     *,
@@ -129,6 +139,7 @@ def _brand_item(
     known_stores=None,
     evidence_by_id=None,
     clean: Callable[[str], str] = str,
+    viewer: BaViewer = BaViewer(),
 ) -> StoreInsight:
     from pilot.actions import (
         build_store_evidence_for_insight,
@@ -156,19 +167,15 @@ def _brand_item(
 
     act = None
     if latest_actions:
-        if row.scope_key.startswith("store:"):
-            act = latest_actions.get(row.scope_key[len("store:") :])
-        else:
-            for es in elig:
-                if es["store_key"] in latest_actions:
-                    act = latest_actions[es["store_key"]]
-                    break
+        # An action is saved under the key its store had when it was taken.
+        keys = (key for es in elig for key in es.get("all_keys") or [es["store_key"]])
+        act = next((latest_actions[key] for key in keys if key in latest_actions), None)
 
     return StoreInsight(
         id=strawberry.ID(f"{_ID_PREFIX}{row.id}"),
         kind=row.kind,
         code=row.code,
-        subject=clean(row.subject),
+        subject=clean(_subject(row)),
         text=clean(row.body),
         period_start=row.period_start.isoformat(),
         period_end=row.period_end.isoformat(),
@@ -188,7 +195,7 @@ def _brand_item(
         current_action_type=act.action_type if act else None,
         current_action_status=act.status if act else None,
         current_action_owner=(
-            act.owner.email
+            shown_user_contact(viewer, act.owner)
             if act and act.owner
             else (act.provider.name if act and act.provider else None)
         ),
@@ -203,7 +210,7 @@ def _review_item(row) -> BrandInsightReviewItem:
         id=strawberry.ID(f"{_ID_PREFIX}{row.id}"),
         kind=row.kind,
         code=row.code,
-        subject=row.subject,
+        subject=_subject(row),
         text=row.body,
         template=row.template,
         facts_text=row.facts_text,
@@ -283,6 +290,7 @@ class BrandInsightQueries:
             )
 
             clean = str if staff else Scrubber(tenant_obj.id).text
+            viewer = viewer_for(staff=staff)
             view = brand_view(target, include_drafts=staff)
             all_rows = list(view["recommendations"]) + list(view["alerts"])
             known_stores = (
@@ -302,6 +310,7 @@ class BrandInsightQueries:
                         known_stores=known_stores,
                         evidence_by_id=evidence_by_id,
                         clean=clean,
+                        viewer=viewer,
                     )
                     for r in view["recommendations"]
                 ],
@@ -313,6 +322,7 @@ class BrandInsightQueries:
                         known_stores=known_stores,
                         evidence_by_id=evidence_by_id,
                         clean=clean,
+                        viewer=viewer,
                     )
                     for r in view["alerts"]
                 ],

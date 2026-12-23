@@ -221,6 +221,7 @@ class TestVoiceIntelligenceUncachedDb:
             CustomRecapTemplate,
             RecapAiReview,
         )
+        from recaps.recap_ai import comment_hashes
         from recaps.voice_intelligence import build_voice_intelligence
         from spark_mcp.tools import ToolContext, get_voice_intelligence
         from utils.tests.recap_answers import add_answer
@@ -234,7 +235,7 @@ class TestVoiceIntelligenceUncachedDb:
             defaults={"name": "Arizona", "created_by": self.owner},
         )
         retailer = Retailer.objects.create(
-            name="Circle K",
+            name="Circle K #118",
             tenant=self.tenant,
             created_by=self.owner,
         )
@@ -314,6 +315,7 @@ class TestVoiceIntelligenceUncachedDb:
         RecapAiReview.objects.create(
             is_custom=True,
             recap_id=recap.id,
+            feedback_source_hash=comment_hashes([recap.id], True)[recap.id],
             feedback_extract={
                 "purchase_intent": "likely",
                 "themes": ["Clean bags", "Jamie Chandler helped quickly"],
@@ -339,11 +341,16 @@ class TestVoiceIntelligenceUncachedDb:
         assert count >= 3
         assert payload["recaps_analyzed"] == 1
         assert payload["purchase_intent"]["likely"] == 1
-        assert payload["purchase_intent"]["likely_pct"] == 100.0
+        assert "likely_pct" not in payload["purchase_intent"]
+        assert payload["by_retailer"][0]["likely_recaps"] == 1
+        assert payload["by_retailer"][0]["intent_recaps"] == 1
         assert payload["top_objections"][0]["label"] == "Freezer full"
         assert payload["top_competitors"][0]["label"] == "Reddy Ice"
         assert payload["by_sku"][0]["label"] == "Party Ice 10lb"
-        assert payload["by_retailer"][0]["label"] == "Circle K"
+        assert payload["by_retailer"][0]["label"] == "Circle K #118"
+        # Printed after "Chains:", so the chain and not the store.
+        for signal in ("top_objections", "top_competitors", "top_themes"):
+            assert payload[signal][0]["top_retailers"] == ["Circle K"]
         assert payload["by_market"][0]["label"] == "AZ"
 
         quotes = [q["quote"] for q in payload["verbatim_quotes"]]

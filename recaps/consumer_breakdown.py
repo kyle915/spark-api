@@ -23,10 +23,10 @@ number ("HEB #725") stays its own row, so it is a physical store; a
 banner-only name is one row for the banner, as before. Proposed and dismissed
 aliases change nothing here.
 
-A recap's own retailer (``CustomRecap.retailer``, with its ``store_number``)
-and state win over / fill in for its event's, the same order the recap info
+A recap's own retailer (``CustomRecap.retailer``) and state win over / fill in for its event's, the same order the recap info
 panel uses; the recap location normalizer (:mod:`recaps.recap_location`)
-fills them from free text.
+fills them from free text. Its ``store_number`` goes on whichever of these
+names is used.
 
 When no retailer resolves at all, a walk-in event's title still names the
 place: "M/D/YYYY - <address> (<place>) · <program>". That place is used
@@ -40,6 +40,15 @@ under a row of ``kind="missing"`` so the split still adds up and the gap in
 the data stays visible. Recaps whose event has no date at all cannot be
 placed in a week and are left out of every figure here.
 
+Two event counts, never swapped:
+
+* ``events`` / ``recaps`` are the ones that recorded a sampled number. They
+  are the base to divide by ("per demo") and nothing else.
+* ``approved_events`` / ``approved_recaps`` are every approved recap, sampled
+  number or not: what a page prints as "Events". The total is the same count
+  as :func:`recaps.tenant_overview._tenant_event_recap_counts_window` for the
+  same window and filters.
+
 READ-ONLY. No ambassador names leave this module.
 """
 
@@ -47,12 +56,14 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from collections.abc import Iterable
 from datetime import date, timedelta
 from difflib import SequenceMatcher
 from types import SimpleNamespace
 
-from recaps.models import ConsumerEngagements, CustomFieldValue, CustomRecap
+from recaps.models import CustomFieldValue, CustomRecap, Recap
 from recaps.tenant_overview import (
+    _apply_recap_territory_and_distributor,
     _approved_only,
     _event_date_expr,
     _filter_event_window,
@@ -135,13 +146,56 @@ def week_start(day: date) -> date:
     return day - timedelta(days=day.weekday())
 
 
+def months_between(first: date, last: date) -> list[date]:
+    """The first day of every calendar month from ``first``'s to ``last``'s."""
+    months, month = [], first.replace(day=1)
+    while month <= last:
+        months.append(month)
+        month = (month + timedelta(days=32)).replace(day=1)
+    return months
+
+
+# Distinct event ids while rows are grouped, a count once they leave here.
+_EVENT_SETS = ("events", "approved_events")
+
+
+def _new_tally() -> dict:
+    return {
+        "consumers": 0,
+        "recaps": 0,
+        "events": set(),
+        "approved_recaps": 0,
+        "approved_events": set(),
+    }
+
+
+def _tally(bucket: dict, row: dict) -> None:
+    """Add one recap to a :func:`_new_tally` bucket."""
+    event = row.get("event")
+    bucket["approved_recaps"] += 1
+    if event is not None:
+        bucket["approved_events"].add(event)
+    if not row.get("sampled", True):
+        return
+    bucket["consumers"] += int(row["consumers"] or 0)
+    bucket["recaps"] += 1
+    if event is not None:
+        bucket["events"].add(event)
+
+
+def _with_event_counts(row: dict) -> dict:
+    return {k: len(v) if k in _EVENT_SETS else v for k, v in row.items()}
+
+
 def _ranked(groups: dict[str, dict], limit: int | None) -> tuple[list[dict], int]:
     """Named rows largest first, then "other", then "missing" last.
 
     ``groups`` maps a case-folded key to ``{label, consumers, recaps}`` (and
     ``kind`` for a venue); the ``""`` key is the recaps with nothing
     recorded. Venue rows rank with named rows by consumers. Returns the rows
-    and the number of distinct labeled groups.
+    and the number of distinct labeled groups. A group may also carry
+    ``approved_recaps`` and the event-id sets ``events`` and
+    ``approved_events``; rows give the sets as distinct counts.
     """
     named = sorted(
         (g for key, g in groups.items() if key and g["consumers"] > 0),
@@ -151,18 +205,18 @@ def _ranked(groups: dict[str, dict], limit: int | None) -> tuple[list[dict], int
     tail = [] if limit is None else named[limit:]
     rows = [{**g, "kind": g.get("kind") or KIND_NAMED} for g in head]
     if tail:
-        rows.append(
-            {
-                "label": "",
-                "kind": KIND_OTHER,
-                "consumers": sum(g["consumers"] for g in tail),
-                "recaps": sum(g["recaps"] for g in tail),
-            }
-        )
+        other: dict = {"label": "", "kind": KIND_OTHER}
+        for field in ("consumers", "recaps", "approved_recaps", *_EVENT_SETS):
+            values = [g[field] for g in tail if field in g]
+            if values:
+                other[field] = (
+                    set().union(*values) if field in _EVENT_SETS else sum(values)
+                )
+        rows.append(other)
     missing = groups.get("")
     if missing and missing["consumers"] > 0:
         rows.append({**missing, "label": "", "kind": KIND_MISSING})
-    return rows, len(named)
+    return [_with_event_counts(row) for row in rows], len(named)
 
 
 def _same_store_name(a: str, b: str) -> bool:
@@ -182,7 +236,7 @@ def locate_rows(tenant_id: int, rows: list[dict]) -> list[dict]:
     its store name + city + state, so two branches of a chain in different
     cities still count as two doors.
     """
-    from events.market import parse_address_geo
+    from events.market import parse_address_geo, place_key, tidy_city
     from recaps.store_places import tenant_places
 
     event_ids = {int(r["event"]) for r in rows if r.get("event")}
@@ -191,9 +245,7 @@ def locate_rows(tenant_id: int, rows: list[dict]) -> list[dict]:
     out: list[dict] = []
     for r in rows:
         geo = parse_address_geo(r.get("address") or "")
-        city = (geo.city or "").strip()
-        if city.isupper() or city.islower():
-            city = city.title()
+        city = tidy_city(geo.city)
         state = (r.get("state") or geo.state_code or "").strip().upper()
         where = f"{city}, {state}" if city and state else city
         name = (r.get("store") or "").strip()
@@ -206,11 +258,117 @@ def locate_rows(tenant_id: int, rows: list[dict]) -> list[dict]:
                 known = name
             door = f"place:{key}|{known.casefold()}"
         elif name:
-            door = f"name:{name.casefold()}|{city.casefold()}|{state}"
+            door = f"name:{name.casefold()}|{place_key(city, state)}"
         else:
             door = ""
         out.append({**r, "door": door, "where": where, "place_key": key or ""})
     return out
+
+
+def store_name(names: Counter) -> str:
+    """The spelling a store is shown under, of every way its recaps wrote it:
+    the most used name, though never one typed all in lower case when there is
+    another. "HEB 614" and "H-E-B #614" are one name; the one with a marked
+    number is printed. The order of the recaps never decides."""
+    from events.retailer_aliases import best_spelling, chain_key
+
+    used: Counter = Counter()
+    for name, count in names.items():
+        used[chain_key(name)] += count
+    most = min(names, key=lambda n: (n == n.lower(), -used[chain_key(n)], n))
+    same = {n: c for n, c in names.items() if chain_key(n) == chain_key(most)}
+    numbered = {n: c for n, c in same.items() if "#" in n}
+    return best_spelling(Counter(numbered or same), set())
+
+
+def spellings(names: Iterable[str | None]) -> dict[str, str]:
+    """The one spelling to print for each name, keyed by the name in lower
+    case, from every time a recap wrote it."""
+    seen: dict[str, Counter] = {}
+    for raw in names:
+        name = (raw or "").strip()
+        if name:
+            seen.setdefault(name.casefold(), Counter())[name] += 1
+    return {key: store_name(counted) for key, counted in seen.items()}
+
+
+def label_stores(stores: list[dict]) -> list[str]:
+    """One label for each physical store, never two alike: its name and town
+    ("Joe's Liquor — Austin, TX"), with its street when two in one town share
+    a name, then its whole address, and last a number.
+
+    Each store has ``name``, ``where`` and ``address`` ("" when unknown)."""
+
+    def _place(name: str, *parts: str) -> str:
+        place = ", ".join(filter(None, parts))
+        return f"{name} — {place}" if place else name
+
+    def _street(address: str) -> str:
+        parts = [p.strip() for p in address.split(",")]
+        return next((p for p in parts if any(c.isdigit() for c in p)), parts[0])
+
+    labels = [_place(s["name"], s["where"]) for s in stores]
+    for fuller in (
+        lambda s: _place(s["name"], _street(s["address"]), s["where"]),
+        lambda s: _place(s["name"], s["address"]),
+    ):
+        shared = Counter(label.casefold() for label in labels)
+        labels = [
+            fuller(s) if s["address"] and shared[label.casefold()] > 1 else label
+            for s, label in zip(stores, labels)
+        ]
+    used: set[str] = set()
+    out: list[str] = []
+    for label in labels:
+        told_apart, n = label, 1
+        while told_apart.casefold() in used:
+            n += 1
+            told_apart = f"{label} ({n})"
+        used.add(told_apart.casefold())
+        out.append(told_apart)
+    return out
+
+
+def name_stores(rows: Iterable[dict]) -> dict[str, str]:
+    """``{door: label}`` for the stores in ``rows`` (:func:`locate_rows`), a
+    row without a door being its own under its name in lower case.
+
+    Every store ranking names its stores here and from all its recaps, sampled
+    or not, so one store reads the same in each."""
+    named = [r for r in rows if (r.get("store") or "").strip()]
+    spelled = spellings(r["store"] for r in named)
+    doors: dict[str, dict[str, Counter]] = {}
+    for r in named:
+        name = r["store"].strip()
+        door = r.get("door")
+        entry = doors.setdefault(
+            door or name.casefold(),
+            {"name": Counter(), "where": Counter(), "address": Counter()},
+        )
+        entry["name"][name] += 1
+        for field in ("where", "address") if door else ():
+            if r.get(field):
+                entry[field][r[field]] += 1
+
+    def most_used(values: Counter) -> str:
+        return min(values, key=lambda v: (-values[v], v)) if values else ""
+
+    keys = sorted(doors)
+    return dict(
+        zip(
+            keys,
+            label_stores(
+                [
+                    {
+                        "name": spelled[store_name(doors[key]["name"]).casefold()],
+                        "where": most_used(doors[key]["where"]),
+                        "address": most_used(doors[key]["address"]),
+                    }
+                    for key in keys
+                ]
+            ),
+        )
+    )
 
 
 def summarize_consumers(
@@ -221,94 +379,98 @@ def summarize_consumers(
 ) -> dict:
     """Pure roll-up. Each row is one recap: ``consumers`` (int), ``day``
     (date of the event), ``store`` and ``state`` (may be blank), ``event``
-    (its id, optional) and ``store_kind`` (``"venue"`` when ``store`` is an
-    event venue rather than a store; optional).
+    (its id, optional), ``store_kind`` (``"venue"`` when ``store`` is an
+    event venue rather than a store; optional), ``chain`` (the chain the
+    store belongs to; optional) and ``sampled`` (False for an approved recap
+    that recorded no sampled number; it adds to the ``approved_*`` counts
+    only). ``by_retailer`` groups by chain, so its row is the sum of that
+    chain's ``by_store`` rows.
 
     Weeks run Monday to Sunday and are contiguous, zero-filled, from the
     first week to the last: the window's own weeks when ``start`` / ``end``
-    are given, widened to any recap that falls outside them.
+    are given, widened to any recap that falls outside them. Months are
+    calendar months by the same rule, counted from the recaps themselves: a
+    week that crosses a month is never added to one of them.
+
+    A store, chain or state where nobody was sampled gets no row, so the
+    rows' ``approved_events`` can add up to less than the total.
     """
-    total = 0
+    totals = _new_tally()
     weeks: dict[date, dict] = {}
+    months: dict[date, dict] = {}
     stores: dict[str, dict] = {}
     retailers: dict[str, dict] = {}
     states: dict[str, dict] = {}
-    door_names: dict[str, Counter] = {}
-    door_where: dict[str, str] = {}
+    door_rows: list[dict] = []
+    spelled = spellings(name for r in rows for name in (r.get("store"), r.get("chain")))
 
     def add(
-        groups: dict[str, dict], raw: str | None, consumers: int, kind: str | None = None
+        groups: dict[str, dict], raw: str | None, row: dict, kind: str | None = None
     ) -> None:
         label = (raw or "").strip()
+        label = spelled.get(label.casefold(), label)
         venue = bool(label) and kind == KIND_VENUE
         # A venue never merges into a store row of the same name.
         key = f"venue:{label.casefold()}" if venue else label.casefold()
         bucket = groups.setdefault(
             key,
-            {"label": label, "consumers": 0, "recaps": 0, **({"kind": KIND_VENUE} if venue else {})},
+            {"label": label, **_new_tally(), **({"kind": KIND_VENUE} if venue else {})},
         )
-        bucket["consumers"] += consumers
-        bucket["recaps"] += 1
+        _tally(bucket, row)
 
     for r in rows:
-        consumers = int(r["consumers"] or 0)
-        total += consumers
-        monday = week_start(r["day"])
-        week = weeks.setdefault(monday, {"consumers": 0, "recaps": 0})
-        week["consumers"] += consumers
-        week["recaps"] += 1
-        add(retailers, r.get("store"), consumers, r.get("store_kind"))
+        _tally(totals, r)
+        _tally(weeks.setdefault(week_start(r["day"]), _new_tally()), r)
+        _tally(months.setdefault(r["day"].replace(day=1), _new_tally()), r)
+        chain = r.get("chain")
+        add(retailers, chain or r.get("store"), r, None if chain else r.get("store_kind"))
         door = r.get("door")
         name = (r.get("store") or "").strip()
         if door and name and r.get("store_kind") != KIND_VENUE:
             # One physical store, whatever each recap called it.
             bucket = stores.setdefault(
                 door,
-                {
-                    "label": name,
-                    "consumers": 0,
-                    "recaps": 0,
-                    "store_key": r.get("place_key") or "",
-                },
+                {"label": name, **_new_tally(), "store_key": r.get("place_key") or ""},
             )
-            bucket["consumers"] += consumers
-            bucket["recaps"] += 1
-            door_names.setdefault(door, Counter())[name] += 1
-            if r.get("where") and not door_where.get(door):
-                door_where[door] = r["where"]
+            _tally(bucket, r)
+            door_rows.append(r)
         else:
-            add(stores, r.get("store"), consumers, r.get("store_kind"))
-        add(states, (r.get("state") or "").upper(), consumers)
+            add(stores, r.get("store"), r, r.get("store_kind"))
+        add(states, (r.get("state") or "").upper(), r)
 
-    mondays = list(weeks)
-    if start is not None:
-        mondays.append(week_start(start))
-    if end is not None:
-        mondays.append(week_start(end))
     by_week: list[dict] = []
-    if mondays and rows:
-        cursor, last = min(mondays), max(mondays)
+    by_month: list[dict] = []
+    if rows:
+        days = [r["day"] for r in rows] + [d for d in (start, end) if d is not None]
+        first, last = min(days), max(days)
+        cursor = week_start(first)
         while cursor <= last:
-            week = weeks.get(cursor, {"consumers": 0, "recaps": 0})
-            by_week.append({"week_start": cursor.isoformat(), **week})
+            week = weeks.get(cursor) or _new_tally()
+            by_week.append({"week_start": cursor.isoformat(), **_with_event_counts(week)})
             cursor += timedelta(days=7)
+        for month in months_between(first, last):
+            tally = months.get(month) or _new_tally()
+            by_month.append({"month_start": month.isoformat(), **_with_event_counts(tally)})
 
-    for door, names in door_names.items():
-        label = names.most_common(1)[0][0]
-        where = door_where.get(door)
-        stores[door]["label"] = f"{label} — {where}" if where else label
+    for door, label in name_stores(door_rows).items():
+        stores[door]["label"] = label
 
     by_store, store_count = _ranked(stores, top_stores)
     by_retailer, retailer_count = _ranked(retailers, top_stores)
     by_state, state_count = _ranked(states, None)
+    counted = _with_event_counts(totals)
     return {
-        "total": total,
-        "recaps": len(rows),
+        "total": counted["consumers"],
+        "recaps": counted["recaps"],
         # Distinct events behind those recaps: the base for "per event".
-        "events": len({r["event"] for r in rows if r.get("event") is not None}),
+        "events": counted["events"],
+        # Every approved recap, and its events: what a page calls "Events".
+        "approved_recaps": counted["approved_recaps"],
+        "approved_events": counted["approved_events"],
         "by_week": by_week,
+        "by_month": by_month,
         "by_store": by_store,
-        # The same recaps grouped by the name on the door (chain or account).
+        # The same recaps grouped by chain (or account with one store).
         "by_retailer": by_retailer,
         "retailer_count": retailer_count,
         "by_state": by_state,
@@ -317,19 +479,26 @@ def summarize_consumers(
     }
 
 
-def _store(*names: str | None, aliases: dict[str, str] | None = None) -> str:
-    """The first valid store name recorded, cleaned and shown under its accepted alias."""
+def _store(
+    *names: str | None,
+    aliases: dict[str, str] | None = None,
+    store_number: str | None = "",
+) -> str:
+    """The first valid store name recorded, cleaned and shown under its accepted
+    alias, with the recap's store number when one is known."""
     from recaps.catalog_hygiene import clean_store_display_name
 
     for name in names:
         cleaned = clean_store_display_name(name, aliases)
+        if cleaned and store_number:
+            return clean_store_display_name(_numbered(name, store_number), aliases)
         if cleaned:
             return cleaned
     return ""
 
 
 def _numbered(name: str | None, store_number: str | None) -> str:
-    """ "H-E-B" + "614" -> "H-E-B #614": a recap's retailer with its store
+    """ "H-E-B" + "614" -> "H-E-B #614": a recap's store with its store
     number, so a numbered store stays its own row in the store split. A
     name that already carries a number is left alone."""
     from events.retailer_aliases import split_store_number
@@ -347,10 +516,12 @@ def _where(
     address: str | None,
     event_type: str | None,
     *names: str | None,
+    store_number: str | None = "",
 ) -> dict:
     """``store`` (and ``store_kind`` for a venue) for one recap: the first
-    retailer name recorded, else the place its walk-in title names."""
-    store = _store(*names, aliases=aliases)
+    retailer name recorded, else the place its walk-in title names, with the
+    recap's store number. A venue takes none."""
+    store = _store(*names, aliases=aliases, store_number=store_number)
     if store:
         return {"store": store}
     label, kind = place_from_walkin_title(event_name, address, event_type)
@@ -358,7 +529,20 @@ def _where(
         return {"store": ""}
     if kind == KIND_VENUE:
         return {"store": label, "store_kind": KIND_VENUE}
-    return {"store": _store(label, aliases=aliases)}
+    return {"store": _store(label, aliases=aliases, store_number=store_number)}
+
+
+def _chain(where: dict, aliases: dict[str, str] | None, address: str | None) -> str:
+    """The chain row a recap's store is counted in, whatever its number or
+    location ("H-E-B #614" -> "H-E-B"). A venue has none, unless it is a store
+    of a chain Spark knows."""
+    from recaps.catalog_hygiene import clean_store_display_name
+    from recaps.chain_names import known_chain
+
+    store = where.get("store") or ""
+    if where.get("store_kind") == KIND_VENUE and not known_chain(store, address):
+        return ""
+    return clean_store_display_name(store, aliases, strip_store_number=True, address=address)
 
 
 def consumer_rows(
@@ -371,6 +555,7 @@ def consumer_rows(
     chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
     channel: str | None = None,
+    include_unsampled: bool = False,
 ) -> list[dict]:
     """One row per approved recap that recorded consumers sampled.
 
@@ -381,8 +566,12 @@ def consumer_rows(
     (the dashboard totals count them today; the sentences written from these
     rows must not). ``channel`` optionally narrows to one channel lens
     (``all`` / ``store`` / ``retail`` / ``onprem`` / ``field``).
+
+    A blank is not a zero: a recap whose count was left empty has no row, one
+    that recorded 0 does. ``include_unsampled=True`` also returns the
+    approved recaps with no recorded count, last, as ``consumers`` 0 and
+    ``sampled`` False (every other row has ``sampled`` True).
     """
-    from events.distributor_scope import recap_distributor_q
     from events.retailer_aliases import accepted_alias_map
     from events.routing import extract_state_code
     from recaps.recap_types import (
@@ -390,42 +579,33 @@ def consumer_rows(
         classify_recap_type_from_names,
         normalize_channel_filter,
     )
-    from utils.graphql.territory import recap_chains_q, recap_states_q
 
     _norm_channel, allowed_types = normalize_channel_filter(channel)
 
     live = {} if include_archived else {"archived_at__isnull": True}
-    custom_st_q = recap_states_q(states)
-    custom_ch_q = recap_chains_q(chains, is_custom=True)
-    legacy_st_q = recap_states_q(states, recap_prefix="recap__", event_prefix="recap__event__")
-    legacy_ch_q = recap_chains_q(
-        chains, is_custom=False, recap_prefix="recap__", event_prefix="recap__event__"
-    )
-
+    scope: dict = {"states": states, "chains": chains, "distributor_ids": distributor_ids}
     window = _inclusive_dates_to_window(start, end)
-    # Accepted store-name aliases only; empty for most tenants.
+    # Accepted store-name aliases, and which spellings are one name.
     aliases = accepted_alias_map(tenant_id)
     rows: list[dict] = []
+    unsampled: list[dict] = []
 
     # Custom recaps: where and when each one happened…
     placed: dict[int, dict] = {}
     template_ids: set[int] = set()
-    custom_base = _approved_only(
-        _filter_event_window(
-            CustomRecap.objects.filter(tenant_id=tenant_id, **live),
-            "event__",
-            window,
-        ),
-        "",
-    )
-    if custom_st_q is not None:
-        custom_base = custom_base.filter(custom_st_q)
-    if custom_ch_q is not None:
-        custom_base = custom_base.filter(custom_ch_q)
-    if distributor_ids:
-        custom_base = custom_base.filter(recap_distributor_q(distributor_ids))
     custom = (
-        custom_base
+        _apply_recap_territory_and_distributor(
+            _approved_only(
+                _filter_event_window(
+                    CustomRecap.objects.filter(tenant_id=tenant_id, **live),
+                    "event__",
+                    window,
+                ),
+                "",
+            ),
+            is_custom=True,
+            **scope,
+        )
         .annotate(_day=_event_date_expr("event__"))
         .filter(_day__isnull=False)
         .values_list(
@@ -481,10 +661,11 @@ def consumer_rows(
             event_name,
             address,
             event_type,
-            _numbered(recap_retailer, store_number),
+            recap_retailer,
             retailer,
             req_retailer,
             req_name,
+            store_number=store_number,
         )
         if (
             rtype in FIELD_RECAP_TYPES
@@ -499,9 +680,10 @@ def consumer_rows(
             "day": day.date(),
             "recap_type": rtype,
             # The recap's own retailer first (the eventRetailer resolver's
-            # order), with its store number when one is known; then the
-            # place a walk-in title names.
+            # order), then the event's, then the place a walk-in title names,
+            # with the recap's store number when one is known.
             **where_info,
+            "chain": _chain(where_info, aliases, address),
             # The event's state, then the recap's own, then the address.
             "state": state or recap_state or extract_state_code(address) or "",
             "address": address or "",
@@ -510,6 +692,7 @@ def consumer_rows(
     # …and how many consumers it sampled, via a single zero-JOIN B-tree index
     # scan over pre-classified KPI field IDs for the tenant's templates.
     if placed:
+        sampled_ids: set[int] = set()
         kpi_tagged_by_fid = kpi_field_map_for_templates(tenant_id, template_ids)
         if kpi_tagged_by_fid:
             pairs: dict[int, list[tuple[str | None, str | None]]] = {}
@@ -532,49 +715,52 @@ def consumer_rows(
                 consumers = _consumers_sampled_from_fields(fields)
                 if consumers is None:
                     continue
-                rows.append({**where, "consumers": int(consumers)})
+                sampled_ids.add(recap_id)
+                rows.append({**where, "consumers": int(consumers), "sampled": True})
+        if include_unsampled:
+            unsampled.extend(
+                {**where, "consumers": 0, "sampled": False}
+                for recap_id, where in placed.items()
+                if recap_id not in sampled_ids
+            )
 
-    # Legacy recaps: one row per recap, summing its engagement rows.
+    # Legacy recaps: one row per recap, summing its engagement rows. A recap
+    # with no engagement row, or only blank totals, is unsampled.
     legacy: dict[int, dict] = {}
-    engagements_base = _approved_only(
-        _filter_event_window(
-            ConsumerEngagements.objects.filter(
-                recap__event__tenant_id=tenant_id,
-                **{f"recap__{k}": v for k, v in live.items()},
+    legacy_qs = _apply_recap_territory_and_distributor(
+        _approved_only(
+            _filter_event_window(
+                Recap.objects.filter(event__tenant_id=tenant_id, **live),
+                "event__",
+                window,
             ),
-            "recap__event__",
-            window,
+            "",
         ),
-        "recap__",
+        is_custom=False,
+        **scope,
     )
-    if legacy_st_q is not None:
-        engagements_base = engagements_base.filter(legacy_st_q)
-    if legacy_ch_q is not None:
-        engagements_base = engagements_base.filter(legacy_ch_q)
-    if distributor_ids:
-        engagements_base = engagements_base.filter(
-            recap_distributor_q(distributor_ids, event_prefix="recap__event__")
-        )
+    if not include_unsampled:
+        legacy_qs = legacy_qs.filter(consumer_engagements__total_consumer__isnull=False)
     engagements = (
-        engagements_base
-        .annotate(_day=_event_date_expr("recap__event__"))
+        legacy_qs
+        .annotate(_day=_event_date_expr("event__"))
         .filter(_day__isnull=False)
         .values_list(
-            "recap_id",
-            "recap__event_id",
-            "total_consumer",
+            "id",
+            "event_id",
+            "consumer_engagements__total_consumer",
             "_day",
-            "recap__retailer__name",
-            "recap__event__retailer__name",
-            "recap__event__request__retailer__name",
-            "recap__event__request__retailer_name",
-            "recap__event__state__code",
-            "recap__state__code",
-            "recap__event__address",
-            "recap__event__name",
-            "recap__event__event_type__name",
-            "recap__event__custom_recap_template__name",
-            "recap__event__request__request_type__name",
+            "retailer__name",
+            "event__retailer__name",
+            "event__request__retailer__name",
+            "event__request__retailer_name",
+            "event__state__code",
+            "state__code",
+            "event__address",
+            "event__name",
+            "event__event_type__name",
+            "event__custom_recap_template__name",
+            "event__request__request_type__name",
         )
     )
     for (
@@ -626,14 +812,20 @@ def consumer_rows(
                 # Same order as the custom path: the recap's own retailer
                 # wins, its own state fills in for the event's.
                 **where_info,
+                "chain": _chain(where_info, aliases, address),
                 "state": state or recap_state or extract_state_code(address) or "",
                 "address": address or "",
                 "consumers": 0,
+                "sampled": False,
             },
         )
-        row["consumers"] += int(consumers or 0)
-    rows.extend(legacy.values())
-    return rows
+        if consumers is not None:
+            row["consumers"] += int(consumers)
+            row["sampled"] = True
+    for row in legacy.values():
+        (rows if row["sampled"] else unsampled).append(row)
+    # Last, so a store keeps the identity its sampled recaps gave it.
+    return rows + unsampled
 
 
 def consumers_sampled_total(
@@ -679,8 +871,8 @@ def tenant_consumer_breakdown(
     if norm_channel != CHANNEL_ALL:
         params["channel"] = norm_channel
     return cached_tenant_report(
-        # v2: stores are physical locations; adds by_retailer.
-        "tenant_consumer_breakdown_v2",
+        # v4: adds by_month.
+        "tenant_consumer_breakdown_v4",
         tenant_id,
         params,
         lambda: summarize_consumers(
@@ -694,6 +886,7 @@ def tenant_consumer_breakdown(
                     chains=norm_chains,
                     distributor_ids=norm_dist or None,
                     channel=norm_channel,
+                    include_unsampled=True,
                 ),
             ),
             start,

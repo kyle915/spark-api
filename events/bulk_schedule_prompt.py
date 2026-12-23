@@ -362,7 +362,7 @@ def _load_tenant_bulk_context(
     from recaps.store_places import tenant_places
 
     places = tenant_places(tenant_id)
-    aliases = accepted_alias_map(tenant_id)
+    aliases = accepted_alias_map(tenant_id, spellings=False)
 
     name_counts: dict[str, Counter[str]] = defaultdict(Counter)
     raw_meta: dict[str, dict] = {}

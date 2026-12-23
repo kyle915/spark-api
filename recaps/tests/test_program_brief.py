@@ -8,10 +8,12 @@ not invent a brief.
 from __future__ import annotations
 
 import json
+from dataclasses import fields
 from datetime import date
 from unittest.mock import patch
 
 import pytest
+from asgiref.sync import sync_to_async
 
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
 from recaps.program_brief import (
@@ -28,6 +30,7 @@ from recaps.program_brief import (
     quote_in_facts,
     window_reason,
 )
+from recaps.tenant_overview import TenantKpiTotals
 from tenants.models import TenantProgramBrief
 
 START_30 = "2026-10-24"
@@ -165,6 +168,40 @@ def test_grounding_rejects_invented_figures_percents_and_reach():
     assert brief_is_grounded("Conversion was 12% with 5 units sold.", with_conversion)
 
 
+def test_the_conversion_base_is_counted_for_conversion():
+    facts = {
+        **_facts(),
+        "conversion": {
+            "conversion_percent": "20.7%",
+            "covers": "retail and on-premise events only",
+            "units_sold": 701,
+            "conversion_counted_on": 3393,
+        },
+    }
+    assert brief_is_grounded("701 sold of 3,393 counted for conversion.", facts)
+    assert not brief_is_grounded("We sampled 3,393 consumers.", facts)
+    # A brief written under the old name can still be edited.
+    old = {**_facts(), "conversion": {"conversion_percent": "20.7%", "sampled_at_those_events": 3393}}
+    assert brief_is_grounded("Conversion was 20.7% of 3,393 sampled at those events.", old)
+
+
+def test_a_note_to_staff_is_not_kept_in_a_draft():
+    draft, reason = compose_brief(
+        _facts(),
+        generate=lambda _system, _user: {
+            **_good_draft(),
+            "paragraph": "6 events ran. Please verify the Omaha count before sending.",
+            "bullets": [
+                "Internal note: ask the account manager about shelf space.",
+                "Citrus flavor came up on 3 recaps.",
+            ],
+        },
+    )
+    assert reason is None and draft is not None
+    assert draft["paragraph"] == "6 events ran."
+    assert draft["bullets"] == ["Citrus flavor came up on 3 recaps."]
+
+
 def test_quote_must_be_copied_from_the_facts():
     facts = _facts()
     assert quote_in_facts("Loved the citrus flavor at the store.", facts)
@@ -280,6 +317,54 @@ class TestProgramBriefGraphQL(AmbassadorsGraphQLTestCase):
         assert "feedback_themes" not in facts
         assert "competitor_mentions" not in facts
         assert "reach" not in json.dumps(facts).lower()
+
+    def test_facts_name_each_count_once(self):
+        kpis = TenantKpiTotals(
+            **{f.name: 0 for f in fields(TenantKpiTotals)}
+            | {"consumers_reached": 40, "samples_distributed": 40, "products_sold": 9}
+        )
+        with (
+            patch("recaps.program_brief._tenant_kpi_totals_window", return_value=kpis),
+            patch(
+                "recaps.program_brief.tenant_conversion_kpis",
+                return_value={"pct": 25.0, "sold": 9, "engagements": 36},
+            ),
+        ):
+            facts = brief_facts(
+                self.tenant.id, date.fromisoformat(START_30), date.fromisoformat(END_30)
+            )
+        assert "samples_handed_out" not in facts
+        assert facts["units_sold"] == 9
+        assert facts["conversion"] == {
+            "conversion_percent": "25%",
+            "covers": "retail and on-premise events only",
+            "conversion_counted_on": 36,
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_brand_never_reads_a_note_to_staff(self):
+        noted = "6 events ran. Please verify the Omaha count before sending."
+        row = await self._store(self.tenant, paragraph=noted)
+        await sync_to_async(TenantProgramBrief.objects.filter(id=row.id).update)(
+            bullets=["Internal note: call the store.", "Citrus came up on 3 recaps."]
+        )
+        dates = {"tenantId": str(self.tenant.id), "startDate": START_30, "endDate": END_30}
+
+        async def read(user):
+            with patch("recaps.program_brief.approved_recap_count", return_value=6):
+                return (await self._run(QUERY, dates, user))["programBrief"]["brief"]
+
+        brand = await read(self.client_user)
+        assert brand["paragraph"] == "6 events ran."
+        assert brand["bullets"] == ["Citrus came up on 3 recaps."]
+        staff = await read(self.admin)
+        assert staff["paragraph"] == noted and len(staff["bullets"]) == 2
+
+        # Nothing left to read: no empty card.
+        await sync_to_async(TenantProgramBrief.objects.filter(id=row.id).update)(
+            paragraph="Internal note: hold this one."
+        )
+        assert await read(self.client_user) is None
 
     @pytest.mark.asyncio
     async def test_empty_tenant_does_not_call_the_model(self):
@@ -520,8 +605,6 @@ class TestProgramBriefGraphQL(AmbassadorsGraphQLTestCase):
         assert brief is None or "Other brand" not in (brief.get("paragraph") or "")
 
     async def _count(self) -> int:
-        from asgiref.sync import sync_to_async
-
         return await sync_to_async(TenantProgramBrief.objects.count)()
 
     async def _store(
@@ -535,7 +618,6 @@ class TestProgramBriefGraphQL(AmbassadorsGraphQLTestCase):
         end: date | None = None,
         approved: int = 6,
     ):
-        from asgiref.sync import sync_to_async
         from django.utils import timezone
 
         start = start or date.fromisoformat(START_30)

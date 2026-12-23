@@ -8,8 +8,8 @@
 
 Guarantees locked in:
 
-* **Section math.** Completed activations (events whose ``start_time`` lands in
-  the trailing week), recaps filed, the headline KPIs, the next-7-days list,
+* **Section math.** Events with an approved recap and those recaps (the
+  dashboard's two counts for the week), the headline KPIs, the next-7-days list,
   and the pending-approval list are each counted from the right rows — and a
   ``reviewed=True`` request is EXCLUDED from "needs your approval".
 * **Opt-in OFF safe default.** A tenant is only touched with BOTH
@@ -37,6 +37,8 @@ from django.utils import timezone
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
 from events import models as event_models
 from recaps import models as recap_models
+from recaps.envelopes import ClientWeeklyDigestMailer
+from recaps.tenant_overview import _tenant_event_recap_counts_window
 from recaps.weekly_digest import build_weekly_digest
 from tenants.management.commands import send_client_weekly_digest as cmd_mod
 
@@ -106,8 +108,7 @@ class TestClientWeeklyDigest(AmbassadorsGraphQLTestCase):
     ):
         tag = when.strftime("%H%M%S%f")
         event = self.create_event(name=f"ran {tag}", tenant=tenant)
-        # start_time drives "completed activations"; created_at drives the KPI
-        # / recap-count windows. Put BOTH in the trailing week.
+        # Events, recaps and KPIs are all counted by the event's own date.
         event_models.Event.objects.filter(id=event.id).update(
             start_time=when, created_at=when
         )
@@ -172,7 +173,10 @@ class TestClientWeeklyDigest(AmbassadorsGraphQLTestCase):
     def test_build_weekly_digest_sections(self):
         d = build_weekly_digest(self.enabled_tenant.id, _FAKE_NOW)
 
-        # Section 1 — this week at a glance.
+        # Section 1 — this week at a glance: the dashboard's own two counts.
+        assert (d.completed_activations, d.recaps_filed) == (
+            _tenant_event_recap_counts_window(self.enabled_tenant.id, (d.start, d.end))
+        )
         assert d.completed_activations == 1
         assert d.recaps_filed == 1
         assert d.kpis.total_engagements == 50
@@ -189,6 +193,30 @@ class TestClientWeeklyDigest(AmbassadorsGraphQLTestCase):
         assert len(d.pending) == 1
 
         assert d.has_content is True
+
+    def test_events_wait_for_an_approved_recap(self):
+        """An event with no recap, or one still in review, is not counted, and
+        an event with two approved recaps is counted once."""
+        event = self._completed_activation(self.enabled_tenant, _ago(2))
+        recap_models.Recap.objects.create(
+            name="second visit",
+            event=event,
+            approved=True,
+            created_by=self.system_user,
+            updated_by=self.system_user,
+        )
+        waiting = self._completed_activation(self.enabled_tenant, _ago(3))
+        recap_models.Recap.objects.filter(event=waiting).update(approved=False)
+        no_recap = self._completed_activation(self.enabled_tenant, _ago(4))
+        recap_models.Recap.objects.filter(event=no_recap).delete()
+
+        d = build_weekly_digest(self.enabled_tenant.id, _FAKE_NOW)
+        assert (d.completed_activations, d.recaps_filed) == (2, 3)
+
+        env = ClientWeeklyDigestMailer(
+            recipients=["ap@girlbeer.test"], tenant_name="Girl Beer", digest=d
+        ).envelope()
+        assert "3 approved recaps last week" in env.subject
 
     def test_quiet_week_has_no_content(self):
         d = build_weekly_digest(self.quiet_enabled.id, _FAKE_NOW)
@@ -228,10 +256,12 @@ class TestClientWeeklyDigest(AmbassadorsGraphQLTestCase):
         assert env.template == "events.templates.emails.client_weekly_digest"
         assert "Girl Beer" in env.subject
         assert "awaiting approval" not in env.subject
-        assert "1 recap last week" in env.subject
+        assert "1 approved recap last week" in env.subject
         html = env.render_template()
         assert "Needs your approval" not in html
         assert "Review &amp; approve" not in html
+        assert "EVENTS" in html and "APPROVED RECAPS" in html
+        assert "ACTIVATIONS RAN" not in html and "RECAPS FILED" not in html
         # Template-based email (no attachments, unlike the monthly PDF report).
         assert not env.attachments
         ctx = env.context

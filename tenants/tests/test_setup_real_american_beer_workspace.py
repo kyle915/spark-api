@@ -14,6 +14,7 @@ from django.test import Client, override_settings
 
 from brand_insights.models import BrandInsight
 from consumer_mentions.models import MentionThemeVocabulary, RecapMentionTag
+from consumer_mentions.tagging import current_tags
 from events import field_marketing as fm
 from events.field_marketing_mail import plan_submit_mail_for
 from events.models import (
@@ -275,7 +276,10 @@ def test_setup_rab_workspace_dry_run_apply_idempotent_and_purge():
         tenant=tenant, status=BrandInsight.STATUS_PUBLISHED
     ).count() == 3
     assert MentionThemeVocabulary.objects.filter(tenant=tenant).exists()
-    assert RecapMentionTag.objects.filter(tenant=tenant).count() >= 5
+    tags = set(RecapMentionTag.objects.filter(tenant=tenant).values_list("recap_key", flat=True))
+    assert len(tags) >= 5
+    # They count as read from the recaps' own comments, so the card shows them.
+    assert {tag.recap_key for tag in current_tags(tenant.id, tags)} == tags
     assert ShelfReading.objects.filter(custom_recap_file__custom_recap__tenant=tenant).exists()
 
     req_count_after_first = Request.objects.filter(tenant=tenant).count()

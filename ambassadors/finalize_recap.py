@@ -31,8 +31,31 @@ def _set_status(recap_id: int, status: str, error: str = "") -> None:
     )
 
 
-def run_finalize_recap(recap_id: int) -> bool:
-    """Run DQ + notify steps with fresh DB connections. Returns True on full ok."""
+def _read_comments_and_write_note(recap_id: int) -> None:
+    """Shopper comments and the staff review note, after the recap is finalized.
+
+    Extras: a failure is logged and nothing else. It never changes the finalize
+    status, so it can't make Cloud Tasks run the job, and its emails, again.
+    """
+    from recaps.recap_ai import prepare_recap_ai
+    from utils.db import close_thread_connections, fresh_db_connection
+
+    try:
+        fresh_db_connection(prepare_recap_ai)(int(recap_id), True)
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "checkin recap: comments and note skipped id=%s", recap_id, exc_info=True
+        )
+    finally:
+        close_thread_connections()
+
+
+def run_finalize_recap(recap_id: int, *, with_ai: bool = True) -> bool:
+    """Run DQ + notify steps with fresh DB connections. Returns True on full ok.
+
+    ``with_ai`` then reads the shopper comments and prepares the review note.
+    Off when a person is waiting on this call.
+    """
     from asgiref.sync import async_to_sync
 
     from ambassadors.checkin_web import notify_checkin_recap_submitted
@@ -117,6 +140,11 @@ def run_finalize_recap(recap_id: int) -> bool:
                     exc_info=True,
                 )
 
+        # Last: linking and store resolution above can add the address it uses.
+        from recaps.store_numbers import fill_quietly
+
+        fill_quietly(int(recap_id))
+
         if errors:
             logger.error(
                 "%s recap_id=%s steps=%s",
@@ -147,6 +175,8 @@ def run_finalize_recap(recap_id: int) -> bool:
     finally:
         close_thread_connections()
 
+    if with_ai:
+        _read_comments_and_write_note(recap_id)
     return not errors
 
 
@@ -154,6 +184,7 @@ def enqueue_finalize_recap(recap_id: int) -> None:
     """Enqueue finalize via Cloud Tasks, else run on a worker thread."""
     import concurrent.futures
 
+    from recaps.recap_ai import start_recap_ai
     from utils.cloud_tasks import enqueue_or_background
 
     path = "/api/tasks/checkin-recap-finalize"
@@ -162,7 +193,9 @@ def enqueue_finalize_recap(recap_id: int) -> None:
     def _fallback() -> None:
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-                ex.submit(run_finalize_recap, recap_id).result(timeout=90)
+                # This can run inside the filing request, so the AI steps wait
+                # for their own thread below.
+                ex.submit(run_finalize_recap, recap_id, with_ai=False).result(timeout=90)
         except Exception:  # noqa: BLE001
             logger.exception(
                 "%s checkin recap: finalize thread failed id=%s",
@@ -178,5 +211,6 @@ def enqueue_finalize_recap(recap_id: int) -> None:
                 )
             except Exception:  # noqa: BLE001
                 pass
+        start_recap_ai(recap_id, True)
 
     enqueue_or_background(path, payload, _fallback)

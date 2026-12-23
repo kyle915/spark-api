@@ -101,7 +101,12 @@ def test_voice_intelligence_aggregates_objections_intent_competitors_and_slices(
     assert result["purchase_intent"]["likely"] == 1
     assert result["purchase_intent"]["mixed"] == 1
     assert result["purchase_intent"]["unlikely"] == 1
-    assert result["purchase_intent"]["likely_pct"] == 33.3
+    # Counts with their base, never a share, in what AI apps and briefs read.
+    assert "likely_pct" not in result["purchase_intent"]
+    assert "recaps, not shoppers" in result["purchase_intent"]["basis"]
+    kroger = next(r for r in result["by_retailer"] if r["label"] == "Kroger")
+    assert (kroger["likely_recaps"], kroger["intent_recaps"]) == (1, 2)
+    assert "likely_pct" not in kroger
 
     top_obj = result["top_objections"][0]
     assert top_obj["label"].lower() == "price too high"

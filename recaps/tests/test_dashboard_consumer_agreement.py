@@ -5,9 +5,9 @@ days" headline (eventDashboard) over 10,641 in the chart for the same days
 (tenantConsumerBreakdown). Two causes, both covered here through the real
 client schema with the web app's full EventDashboardQuery field set:
 
-* staff are counted every recap (by design) and the Client view preview is
-  staff — 124 consumers on two recaps still awaiting review. ``clientView``
-  now counts the way the brand is counted;
+* staff were counted every recap and the Client view preview is staff — 124
+  consumers on two recaps still awaiting review. Staff now read the same
+  approved figures as the brand, with or without ``clientView``;
 * the headline's own sum windowed on any of date / start_time / request date
   and kept events flagged off the dashboard. A single-brand headline now
   reads the chart's rows (``consumers_sampled_total``).
@@ -157,6 +157,6 @@ class TestDashboardConsumerAgreement(AmbassadorsGraphQLTestCase):
         assert headline == chart == 500
 
     @pytest.mark.asyncio
-    async def test_staff_view_still_counts_recaps_awaiting_review(self):
-        headline, _ = await self._both(self.admin)
-        assert headline == 500 + 124 + 77
+    async def test_staff_headline_equals_the_chart_too(self):
+        headline, chart = await self._both(self.admin)
+        assert headline == chart == 500

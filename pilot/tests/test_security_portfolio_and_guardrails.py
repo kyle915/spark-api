@@ -835,15 +835,10 @@ async def test_event_dashboard_goals_not_leaked_across_users_in_same_tenant():
             "tenants.dashboard.queries._resolve_goals_progress",
             side_effect=_fake_resolve_goals,
         ),
-        patch("tenants.dashboard.queries.event_models.Event.objects") as mock_ev_mgr,
+        patch("tenants.dashboard.queries.event_models.Event.objects"),
     ):
-        mock_ev_mgr.exclude.return_value.filter.return_value.filter.return_value.filter.return_value = MagicMock()
-        with patch(
-            "tenants.dashboard.queries.exclude_non_aggregate_recaps",
-            side_effect=lambda qs, _p: qs,
-        ):
-            res_a = await dash_queries.DashboardQueries().event_dashboard(info_a, filters=filters)
-            res_b = await dash_queries.DashboardQueries().event_dashboard(info_b, filters=filters)
+        res_a = await dash_queries.DashboardQueries().event_dashboard(info_a, filters=filters)
+        res_b = await dash_queries.DashboardQueries().event_dashboard(info_b, filters=filters)
 
     assert res_a.goals_progress[0].target == 50.0
     assert res_b.goals_progress[0].target == 10.0

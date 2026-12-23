@@ -7,13 +7,16 @@ from __future__ import annotations
 import io
 import random
 from datetime import date, datetime, timedelta, timezone as dt_timezone
+from uuid import uuid4
 
 import pytest
 from django.core.management import CommandError, call_command
 from django.db import DatabaseError, connection
+from django.test.utils import CaptureQueriesContext
+from django.utils import timezone
 
 from events import sheet_event_confirmations, sheet_staffing
-from events.models import SheetShift
+from events.models import EventConfirmation, EventConfirmationSend, SheetShift
 from events.sheet_grid import read_sheet_grid
 from events.sheet_staffing import (
     MATCH_AMBIGUOUS,
@@ -27,6 +30,7 @@ from events.sheet_staffing import (
     name_key,
     parse_rows,
     sync_sheet_staffing,
+    waiting_for_checkin,
 )
 from events.tests.base import EventsGraphQLTestCase
 from events.tests.fake_sheets import FakeSheets, TooManyRequests, cell
@@ -566,7 +570,7 @@ SHEET_QUERY = """
     query SheetShifts($date: String, $tenantId: ID) {
       sheetShifts(date: $date, tenantId: $tenantId) {
         day storeName baName brandName sourceLabel sheetUrl match
-        eventUuid bookedNames agrees startText endText
+        eventUuid bookedNames agrees startText endText awaitingCheckin
       }
     }
 """
@@ -621,9 +625,9 @@ class TestSheetShiftsQuery:
         SheetShift.objects.create(row_number=4, ba_name="No Event", match="no_event",
                                   **common)
 
-    async def _rows(self, user):
+    async def _rows(self, user, day="2026-11-14"):
         result = await self.h._execute_query_authenticated(
-            SHEET_QUERY, {"date": "2026-11-14", "tenantId": None}, user,
+            SHEET_QUERY, {"date": day, "tenantId": None}, user,
             self.h.endpoint_path,
         )
         assert result.errors is None, result.errors
@@ -639,7 +643,139 @@ class TestSheetShiftsQuery:
         assert rows["No Event"]["agrees"] is None
         assert rows["No Event"]["eventUuid"] is None
         assert rows["No Event"]["sheetUrl"].endswith("#gid=0&range=A4")
+        assert not any(r["awaitingCheckin"] for r in rows.values())
+
+    @pytest.mark.asyncio
+    async def test_a_confirmed_long_drink_shift_says_it_is_waiting(self):
+        from asgiref.sync import sync_to_async
+
+        config = sheet_event_confirmations.LONG_DRINK_CONFIG
+        start = timezone.now().replace(microsecond=0) + timedelta(hours=30)
+
+        @sync_to_async
+        def _add():
+            conf = EventConfirmation.objects.create(
+                tenant=self.tenant, ba_name="Sam Lee", ba_email="sam@example.com",
+                store_name="Boca", starts_at=start, timezone_name="UTC",
+                sheet_key=config.key,
+            )
+            EventConfirmationSend.objects.create(
+                confirmation=conf, stage="booked", sent_at=timezone.now()
+            )
+            SheetShift.objects.create(
+                tenant=self.tenant, sheet_id=config.sheet_id,
+                tab_gid=config.tab_gid, row_number=9, day=start.date(),
+                store_name="Boca", ba_name="Sam Lee", ba_email="sam@example.com",
+                start_text=f"{start:%H:%M}", match="no_event",
+            )
+
+        await _add()
+        rows = await self._rows(self.admin, start.date().isoformat())
+        assert [r["awaitingCheckin"] for r in rows] == [True]
 
     @pytest.mark.asyncio
     async def test_brand_users_get_nothing(self):
         assert await self._rows(self.client_user) == []
+
+
+@pytest.mark.django_db(transaction=True)
+class TestWaitingForCheckin(EventsGraphQLTestCase):
+    """A Long Drink shift has no Spark event until the ambassador checks in.
+    That is on track only while it is really confirmed and has not started."""
+
+    START = datetime(2026, 12, 23, 22, 0, tzinfo=dt_timezone.utc)
+
+    @pytest.fixture(autouse=True)
+    def setup(self, db):
+        self.system_user = self.get_system_user()
+        self.tenant = self.create_tenant(name="Mark Anthony Brands")
+        config = sheet_event_confirmations.LONG_DRINK_CONFIG
+        self.row = SheetShift.objects.create(
+            tenant=self.tenant, sheet_id=config.sheet_id, tab_gid=config.tab_gid,
+            row_number=90, day=date(2026, 12, 23), start_text="5p", store_name="Boca",
+            ba_name="Sam Lee", ba_email="Sam@Example.com ", match=MATCH_NO_EVENT,
+        )
+        self.conf = EventConfirmation.objects.create(
+            tenant=self.tenant, ba_name="Sam Lee", ba_email="sam@example.com",
+            store_name="BOCA", starts_at=self.START,
+            timezone_name="America/New_York", source="sheet",
+            sheet_key=config.key, sheet_id=config.sheet_id, sheet_row=12,
+        )
+        self.send = EventConfirmationSend.objects.create(
+            confirmation=self.conf, stage=EventConfirmation.STAGE_BOOKED,
+            sent_at=self.START - timedelta(days=5),
+        )
+
+    def _waiting(self, *, before=timedelta(hours=3)):
+        rows = list(SheetShift.objects.all())
+        return waiting_for_checkin(rows, now=self.START - before) == {self.row.pk}
+
+    def test_a_confirmed_shift_waits_even_after_the_tab_is_sorted(self):
+        assert self._waiting()
+
+    def test_from_the_start_time_on_it_is_a_question_again(self):
+        assert self._waiting(before=timedelta(minutes=1))
+        assert not self._waiting(before=timedelta(0))
+
+    @pytest.mark.parametrize(
+        "model, change",
+        [
+            ("send", {"sent_at": None}),
+            ("send", {"stage": EventConfirmation.STAGE_T24}),
+            ("conf", {"cancelled_at": START}),
+            ("conf", {"ba_email": "someone-else@example.com"}),
+            ("conf", {"store_name": "Tampa"}),
+            ("conf", {"starts_at": START + timedelta(days=1)}),
+            ("conf", {"starts_at": START + timedelta(hours=2)}),
+            ("conf", {"starts_at": START + timedelta(minutes=30)}),
+            ("conf", {"ba_name": "Alex Kim"}),
+            ("conf", {"sheet_key": "torch"}),
+            ("row", {"start_text": "10a"}),
+            ("row", {"start_text": "8p"}),
+            ("row", {"start_text": ""}),
+            ("row", {"start_text": "TBD"}),
+            ("row", {"ba_name": "Alex Kim"}),
+            ("row", {"ba_email": ""}),
+            ("row", {"match": MATCH_AMBIGUOUS}),
+            ("row", {"match": MATCH_MATCHED}),
+            ("row", {"tab_gid": 0}),
+            ("row", {"sheet_id": SHEET}),
+        ],
+    )
+    def test_anything_less_than_confirmed_is_not_waiting(self, model, change):
+        obj = getattr(self, model)
+        type(obj).objects.filter(pk=obj.pk).update(**change)
+        assert not self._waiting()
+
+    @pytest.mark.parametrize("typed", ["5p", "5:00 PM", "17:00", "5pm"])
+    def test_the_time_may_be_typed_any_way(self, typed):
+        SheetShift.objects.filter(pk=self.row.pk).update(
+            start_text=typed, ba_name="sam  lee"
+        )
+        assert self._waiting()
+
+    def _another_row(self, number, **change):
+        row = SheetShift.objects.get(pk=self.row.pk)
+        row.pk, row.uuid, row.row_number = None, uuid4(), number
+        for field, value in change.items():
+            setattr(row, field, value)
+        row.save(force_insert=True)
+        return row
+
+    def test_two_shifts_in_one_store_on_one_day_are_told_apart(self):
+        # 11 AM was missed or never emailed; only the 5 PM one is confirmed.
+        self._another_row(91, start_text="11a")
+        assert self._waiting(before=timedelta(hours=8))
+        assert self._waiting(before=timedelta(hours=3))
+
+    def test_many_rows_take_one_query(self):
+        rows = [self.row, *(self._another_row(100 + i) for i in range(20))]
+        with CaptureQueriesContext(connection) as asked:
+            found = waiting_for_checkin(rows, now=self.START - timedelta(hours=3))
+        assert found == {row.pk for row in rows}
+        assert len(asked) == 1
+
+    def test_another_brands_confirmation_does_not_count(self):
+        other = self.create_tenant(name="Torch")
+        EventConfirmation.objects.filter(pk=self.conf.pk).update(tenant=other)
+        assert not self._waiting()

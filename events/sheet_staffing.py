@@ -717,3 +717,65 @@ def sync_sheet_staffing(*, dry_run: bool = False, svc=None, today: date | None =
         )
 
     return {**totals, "lines": lines, "dry_run": dry_run, "synced_at": timezone.now().isoformat()}
+
+
+def waiting_for_checkin(shifts, *, now=None) -> set[int]:
+    """Ids of the rows that have no Spark event yet because none is due.
+
+    Long Drink runs from its own tab: the ambassador is emailed one standing
+    check-in link, and the event is made when they check in. Until the shift
+    starts, such a row is on track. It counts only when the booked email went
+    to the person the sheet names now, for that store, day and start time, and
+    was not cancelled. A row whose time cannot be read stays a question, and
+    from the start time on every row without an event is one again.
+    """
+    from events.models import EventConfirmation
+    from events.sheet_event_confirmations import LONG_DRINK_CONFIG, parse_sheet_clock
+
+    def shift_key(tenant_id, email, name, store, day, clock):
+        return (
+            tenant_id, email.strip().lower(), name_key(name), name_key(store),
+            day, clock.hour, clock.minute,
+        )
+
+    now = now or timezone.now()
+    open_rows = [
+        shift
+        for shift in shifts
+        if shift.match == MATCH_NO_EVENT
+        and shift.sheet_id == LONG_DRINK_CONFIG.sheet_id
+        and shift.tab_gid == LONG_DRINK_CONFIG.tab_gid
+        and shift.ba_email.strip()
+    ]
+    if not open_rows:
+        return set()
+    # Row numbers move when someone sorts the tab, so the email is found by
+    # who, where and when, not by the row it was sent from.
+    emailed = {
+        shift_key(
+            conf.tenant.pk, conf.ba_email, conf.ba_name, conf.store_name,
+            start.date(), start,
+        )
+        for conf in EventConfirmation.objects.filter(
+            sheet_key=LONG_DRINK_CONFIG.key,
+            tenant_id__in={shift.tenant_id for shift in open_rows},
+            starts_at__gt=now,
+            cancelled_at__isnull=True,
+            sends__stage=EventConfirmation.STAGE_BOOKED,
+            sends__sent_at__isnull=False,
+        ).select_related("tenant", "timezone")
+        if (start := conf.local_start())
+    }
+    waiting = set()
+    for shift in open_rows:
+        try:
+            clock = parse_sheet_clock(shift.start_text)
+        except ValueError:
+            continue
+        key = shift_key(
+            shift.tenant_id, shift.ba_email, shift.ba_name, shift.store_name,
+            shift.day, clock,
+        )
+        if key in emailed:
+            waiting.add(shift.pk)
+    return waiting

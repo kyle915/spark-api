@@ -28,7 +28,8 @@ mutation Create($input: CreateProductInput!) {
 
 def old_name(folder="products", ext=".png"):
     """What ``getUploadUrl`` answered before the update."""
-    return f"{folder}/{uuid.uuid4().hex}{ext}"
+    # The first letters never read as a time near today, which a new name has.
+    return f"{folder}/f{uuid.uuid4().hex[1:]}{ext}"
 
 
 @pytest.mark.django_db(transaction=True)

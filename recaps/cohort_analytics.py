@@ -26,6 +26,7 @@ from typing import Any
 
 import strawberry
 
+from recaps.chain_names import in_chains
 from utils.graphql.permissions import StrictIsAuthenticated
 
 logger = logging.getLogger(__name__)
@@ -145,8 +146,11 @@ class RepeatVisitCurveResult:
 def _banner_for_fact(fact: dict[str, Any], aliases: dict[str, str]) -> str:
     from recaps.catalog_hygiene import clean_store_display_name
 
+    town = f"{fact.get('city') or ''}, {fact.get('state') or ''}"
     for cand in (fact.get("store"), fact.get("title_place")):
-        cleaned = clean_store_display_name(cand, aliases, strip_store_number=True)
+        cleaned = clean_store_display_name(
+            cand, aliases, strip_store_number=True, address=town
+        )
         if cleaned:
             return cleaned
     return "Other / Independent"
@@ -168,26 +172,15 @@ def _matches_territory(
     fact: dict[str, Any],
     *,
     states_set: set[str],
-    chains_low: list[str],
+    chains: list[str],
+    aliases: dict[str, str],
     banner: str,
 ) -> bool:
     if states_set:
         st = (fact.get("state") or "").strip().upper()
         if st not in states_set:
             return False
-    if chains_low:
-        haystack = " ".join(
-            part
-            for part in (
-                banner,
-                fact.get("store") or "",
-                fact.get("title_place") or "",
-            )
-            if part
-        ).casefold()
-        if not any(ch in haystack for ch in chains_low):
-            return False
-    return True
+    return in_chains(banner, chains, aliases)
 
 
 def _ordinal_bucket(ordinal: int) -> tuple[str, str]:
@@ -209,6 +202,15 @@ def _cadence_bucket(days_since_prev: int) -> tuple[str, str]:
     if weeks < 9.0:
         return "6_8w", "6–8 wks"
     return "9_plus_w", "9+ wks"
+
+
+#: The same gaps between visits, for a sentence.
+CADENCE_WORDS = {
+    "under_3w": "less than 3 weeks",
+    "3_5w": "3–5 weeks",
+    "6_8w": "6–8 weeks",
+    "9_plus_w": "9 weeks or more",
+}
 
 
 def compute_repeat_visit_curve_from_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -469,23 +471,24 @@ def compute_repeat_visit_curve_from_rows(rows: list[dict[str, Any]]) -> dict[str
     best_cad: dict[str, Any] | None = None
     solid_cadence = [b for b in by_cadence if b["visits"] >= 2 and (b["conversion_pct"] is not None or b["avg_units_sold"] is not None)]
     if solid_cadence:
-        best_cad = max(
+        best = max(
             solid_cadence,
             key=lambda b: (
                 b["conversion_pct"] if b["conversion_pct"] is not None else -1.0,
                 b["avg_units_sold"] if b["avg_units_sold"] is not None else -1.0,
             ),
         )
-        if best_cad["conversion_pct"] is not None:
-            recommended_cadence = (
-                f"Best rebook cadence: {best_cad['label']} "
-                f"({best_cad['conversion_pct']}% conversion across {best_cad['visits']} revisits)."
-            )
-        elif best_cad["avg_units_sold"] is not None:
-            recommended_cadence = (
-                f"Best rebook cadence: {best_cad['label']} "
-                f"({best_cad['avg_units_sold']} avg units/demo across {best_cad['visits']} revisits)."
-            )
+        best_cad = best
+        gap, visits = CADENCE_WORDS[best["key"]], best["visits"]
+        converted, sold = best["conversion_pct"], best["avg_units_sold"]
+        did_best = (
+            f"converted best, at {converted}%"
+            if converted is not None
+            else f"sold the most, {sold} units a visit"
+        )
+        recommended_cadence = (
+            f"Go back to a store after {gap}: return visits then {did_best} over {visits} visits."
+        )
 
     # Filter & rank high-converting 1-visit winners ready for Visit #2.
     v1_conv_floor = (
@@ -644,6 +647,7 @@ def _build_cohort_matrix_uncached(
     from events.retailer_aliases import accepted_alias_map
     from pilot.models import CanonicalVisit, RetailerSalesRow
     from pilot.visible_rows import supported_cost_counted, visits_counted
+    from recaps.catalog_hygiene import clean_store_display_name
     from recaps.explain_facts import recap_facts
     from recaps.models import CustomRecapFile
     from recaps.shelf_check import (
@@ -669,12 +673,13 @@ def _build_cohort_matrix_uncached(
     else:
         facts = recap_facts(tenant_id, start, end)
     states_set = {s.upper() for s in states}
-    chains_low = [c.casefold() for c in chains]
 
     filtered: list[tuple[dict[str, Any], str, str]] = []
     for f in facts:
         banner = _banner_for_fact(f, aliases)
-        if not _matches_territory(f, states_set=states_set, chains_low=chains_low, banner=banner):
+        if not _matches_territory(
+            f, states_set=states_set, chains=chains, aliases=aliases, banner=banner
+        ):
             continue
         label = _market_for_fact(f) if group_by == "market" else banner
         key = label.casefold()
@@ -814,12 +819,14 @@ def _build_cohort_matrix_uncached(
             cv_qs = cv_qs.filter(visit_date__gte=start)
         if end is not None:
             cv_qs = cv_qs.filter(visit_date__lte=end)
-        for sk, cost, chain_lbl, market_lbl, st_code in cv_qs.annotate(
+        for sk, cost, chain_lbl, store_lbl, address, market_lbl, st_code in cv_qs.annotate(
             _cost=supported_cost_counted(every_recap=every_recap)
         ).values_list(
             "store_key",
             "_cost",
             "chain_label",
+            "store_label",
+            "address",
             "market",
             "state_code",
         ):
@@ -830,7 +837,12 @@ def _build_cohort_matrix_uncached(
                 lbl = (
                     (market_lbl or st_code or "").strip()
                     if group_by == "market"
-                    else (chain_lbl or "").strip()
+                    else clean_store_display_name(
+                        chain_lbl or store_lbl,
+                        aliases,
+                        strip_store_number=True,
+                        address=address,
+                    )
                 )
                 if lbl and lbl.casefold() in buckets:
                     ckey = lbl.casefold()
@@ -1013,7 +1025,6 @@ def _build_repeat_visit_curve_uncached(
     event_store_map = places.for_event_ids(event_ids) if event_ids else {}
 
     states_set = {s.upper() for s in states}
-    chains_low = [c.casefold() for c in chains]
 
     custom_ids_in_window: list[int] = []
     legacy_ids_in_window: list[int] = []
@@ -1021,7 +1032,9 @@ def _build_repeat_visit_curve_uncached(
 
     for f in all_facts:
         banner = _banner_for_fact(f, aliases)
-        if not _matches_territory(f, states_set=states_set, chains_low=chains_low, banner=banner):
+        if not _matches_territory(
+            f, states_set=states_set, chains=chains, aliases=aliases, banner=banner
+        ):
             continue
         day: date = f["day"]
         in_window = (start is None or day >= start) and (end is None or day <= end)

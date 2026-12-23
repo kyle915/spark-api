@@ -227,36 +227,35 @@ def test_chat_with_tools_uses_reasoning_model_low_tool_effort_and_tracks_cached_
     sent: list[dict] = []
     replies = [
         {
-            "choices": [
+            "output": [
+                {"type": "function_call", "call_id": "call_1", "name": "ping", "arguments": "{}"}
+            ],
+            "usage": {
+                "input_tokens": 1000,
+                "output_tokens": 50,
+                "input_tokens_details": {"cached_tokens": 600},
+                "output_tokens_details": {"reasoning_tokens": 10},
+            },
+        },
+        {
+            "output": [
                 {
-                    "message": {
-                        "role": "assistant",
-                        "content": None,
-                        "tool_calls": [
-                            {
-                                "id": "call_1",
-                                "type": "function",
-                                "function": {"name": "ping", "arguments": "{}"},
-                            }
-                        ],
-                    }
+                    "type": "message",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": '{"answer": "Done", "used_tools": ["ping"]}',
+                        }
+                    ],
                 }
             ],
             "usage": {
-                "prompt_tokens": 1000,
-                "completion_tokens": 50,
-                "prompt_tokens_details": {"cached_tokens": 600},
-                "completion_tokens_details": {"reasoning_tokens": 10},
+                "input_tokens": 1400,
+                "output_tokens": 100,
+                "input_tokens_details": {"cached_tokens": 900},
+                "output_tokens_details": {"reasoning_tokens": 30},
             },
         },
-        _chat_reply(
-            '{"answer": "Done", "used_tools": ["ping"]}',
-            model="gpt-6.2-sol",
-            prompt_tokens=1400,
-            completion_tokens=100,
-            cached_tokens=900,
-            reasoning_tokens=30,
-        ),
     ]
 
     def fake_post(url, payload, headers, *, timeout):
@@ -279,8 +278,8 @@ def test_chat_with_tools_uses_reasoning_model_low_tool_effort_and_tracks_cached_
     assert res.cached_tokens == 1500
     assert res.reasoning_tokens == 40
     assert sent[0]["model"] == "gpt-6.2-sol"
-    assert sent[0]["reasoning_effort"] == "low"
-    assert "reasoning_effort" not in sent[1]
+    assert sent[0]["reasoning"] == {"effort": "low"}
+    assert "reasoning" not in sent[1]
 
 
 def test_brand_chat_pricing_discounts_cached_tokens_and_supports_models():
@@ -293,7 +292,7 @@ def test_brand_chat_pricing_discounts_cached_tokens_and_supports_models():
     assert cached_cost < uncached_cost
     # Backward-compatible 2-arg call still works
     assert brand_chat_service.cost_micro_usd(1_000, 200) > 0
-    assert brand_chat_conf.cached_input_price_per_million_usd("gpt-6.2-sol") == pytest.approx(0.20)
+    assert brand_chat_conf.cached_input_price_per_million_usd("gpt-6.2-sol") == pytest.approx(0.10)
     assert brand_chat_conf.input_price_per_million_usd("gpt-6.2-sol") == pytest.approx(2.00)
 
 

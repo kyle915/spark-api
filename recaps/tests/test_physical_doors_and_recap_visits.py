@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import date, datetime
 from decimal import Decimal
 
@@ -12,7 +13,7 @@ from ambassadors.tests.base import AmbassadorsGraphQLTestCase
 from config.schema_client import schema_clients
 from events import models as event_models
 from recaps import models as recap_models
-from recaps.consumer_breakdown import summarize_consumers
+from recaps.consumer_breakdown import store_name, summarize_consumers
 
 
 def _row(consumers, store, door="", where="", **kw):
@@ -47,6 +48,16 @@ def test_one_store_with_two_spellings_is_one_door():
         _row(5, "Total Wine", "place:s1", "Omaha, NE"),
     ])
     assert [r["label"] for r in out["by_store"]] == ["Total Wine — Omaha, NE"]
+
+
+def test_the_order_of_the_recaps_never_picks_the_spelling():
+    names = ("HEB 614", "H-E-B #614", "heb #614")
+    for order in (names, names[::-1]):
+        assert store_name(Counter(order)) == "H-E-B #614"
+    # Another store's name, or a slip, still loses to the one used most.
+    assert store_name(Counter({"HEB #614": 1, "Total Vine": 1, "Total Wine": 2})) == (
+        "Total Wine"
+    )
 
 
 @pytest.mark.django_db(transaction=True)
@@ -86,7 +97,7 @@ class TestDoorsAndVisits(AmbassadorsGraphQLTestCase):
         self._demo(4, "3411 Oak View Dr, Omaha, NE 68144", 20, 5)
         self._demo(5, "4625 Millenia Plaza Way, Orlando, FL 32839", 30, 6)
 
-    def _demo(self, day, address, sampled, sold):
+    def _demo(self, day, address, sampled, sold, **recap_values):
         when = timezone.make_aware(datetime(2026, 12, day, 18))
         event = event_models.Event.objects.create(
             name=f"Demo {day}", tenant=self.tenant, address=address, date=when,
@@ -96,9 +107,11 @@ class TestDoorsAndVisits(AmbassadorsGraphQLTestCase):
         recap = recap_models.CustomRecap.objects.create(
             name="r", approved=True, submitted_at=when, event=event,
             tenant=self.tenant, custom_recap_template=self.template,
-            created_by=self.sys,
+            created_by=self.sys, **recap_values,
         )
         for field, value in ((self.sampled, sampled), (self.sold, sold)):
+            if value is None:
+                continue
             recap_models.CustomFieldValue.objects.create(
                 custom_recap=recap, custom_field=field, value=str(value),
                 created_by=self.sys,
@@ -124,6 +137,30 @@ class TestDoorsAndVisits(AmbassadorsGraphQLTestCase):
         assert split["store_recaps"] if "store_recaps" in split else True
         assert split["store_doors_hit"] == 2
         assert split["retail_doors_hit"] == 2
+
+    def test_both_store_rankings_spell_a_store_one_way(self):
+        """Whatever each recap called it, and whichever list it is in."""
+        from recaps.consumer_breakdown import tenant_consumer_breakdown
+        from recaps.field_efficiency import tenant_field_efficiency
+
+        def named(name):
+            return event_models.Retailer.objects.create(
+                name=name, tenant=self.tenant, created_by=self.sys
+            )
+
+        address = "1000 E 41st St, Austin, TX 78751"
+        heb, numbered = named("H-E-B"), named("HEB 614")
+        self._demo(6, address, 90, 1, retailer=numbered)
+        self._demo(7, address, 80, 1, retailer=numbered)
+        # No sampled count was written down: only the units list ranks these.
+        for day in (8, 9, 10):
+            self._demo(day, address, None, 30, retailer=heb, store_number="614")
+
+        window = (self.tenant.id, date(2026, 12, 1), date(2026, 12, 31))
+        sampled = tenant_consumer_breakdown(*window)["by_store"][0]
+        sold = tenant_field_efficiency(*window)["top_stores"][0]
+        assert (sampled["consumers"], sold["sold"]) == (170, 92)
+        assert sampled["label"] == sold["label"] == "H-E-B #614 — Austin, TX"
 
     def test_buyer_report_counts_every_recapped_demo_once(self):
         from pilot.actions import build_weekly_buyer_store_report

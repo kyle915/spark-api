@@ -24,7 +24,6 @@ from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
 
-from django.db.models import Sum
 from django.utils import timezone
 
 from pilot.models import ExecutiveSnapshotConfig
@@ -107,59 +106,15 @@ def compute_conversion_pct(units_sold: int, sampled: int) -> float | None:
     return _round1((units_sold / sampled) * 100.0)
 
 
-def compute_mom_delta(
-    current: float | int | None,
-    prior: float | int | None,
-    *,
-    is_percent_points: bool = False,
-) -> dict[str, Any]:
-    """Compute a clean month-over-month delta descriptor."""
-    if current is None:
-        return {"delta": None, "pct": None, "direction": "flat", "label": "—"}
-    cur_f = float(current)
-    if prior is None:
-        return {"delta": None, "pct": None, "direction": "flat", "label": "New"}
-    pri_f = float(prior)
-    diff = cur_f - pri_f
-    if abs(diff) < 1e-9:
-        return {
-            "delta": 0.0,
-            "pct": 0.0,
-            "direction": "flat",
-            "label": "Flat vs. prior",
-        }
-    direction = "up" if diff > 0 else "down"
-    sign = "+" if diff > 0 else ""
-    if is_percent_points:
-        pp = _round1(diff)
-        return {
-            "delta": pp,
-            "pct": pp,
-            "direction": direction,
-            "label": f"{sign}{pp:.1f} pp",
-        }
-    if pri_f <= 0:
-        return {
-            "delta": _round1(diff),
-            "pct": None,
-            "direction": direction,
-            "label": f"{sign}{int(round(diff)):,}",
-        }
-    pct = _round1((diff / pri_f) * 100.0)
-    return {
-        "delta": _round1(diff),
-        "pct": pct,
-        "direction": direction,
-        "label": f"{sign}{pct:.1f}%",
-    }
-
-
 def rank_top_converting_doors(
     rows: list[dict[str, Any]],
     *,
     limit: int = 5,
 ) -> list[dict[str, Any]]:
-    """Sort aggregated door dicts by conversion % (with volume tie-breakers)."""
+    """Sort aggregated door dicts by conversion % (with volume tie-breakers).
+
+    ``conversion_base`` is what the rate is made on, when it is not the people
+    sampled; the label then says so."""
     ranked: list[dict[str, Any]] = []
     for row in rows:
         sampled = int(row.get("consumers_sampled") or 0)
@@ -167,7 +122,11 @@ def rank_top_converting_doors(
         recaps = int(row.get("recaps") or 0)
         if sampled <= 0 and sold <= 0:
             continue
-        conv = compute_conversion_pct(sold, sampled)
+        base = int(row.get("conversion_base") or sampled)
+        conv = compute_conversion_pct(sold, base)
+        label = f"{conv:.1f}%" if conv is not None else "—"
+        if conv is not None and base != sampled:
+            label += f" ({sold:,} of {base:,})"
         ranked.append(
             {
                 "store_name": str(row.get("store_name") or "Retail Store"),
@@ -177,12 +136,13 @@ def rank_top_converting_doors(
                 "consumers_sampled": sampled,
                 "units_sold": sold,
                 "conversion_pct": conv,
-                "conversion_label": f"{conv:.1f}%" if conv is not None else "—",
+                "conversion_base": base,
+                "conversion_label": label,
             }
         )
     ranked.sort(
         key=lambda r: (
-            1 if (r["units_sold"] > 0 and r["consumers_sampled"] >= 5) else 0,
+            1 if (r["units_sold"] > 0 and r["conversion_base"] >= 5) else 0,
             r["conversion_pct"] if r["conversion_pct"] is not None else -1.0,
             r["units_sold"],
             r["consumers_sampled"],
@@ -225,108 +185,62 @@ def _top_converting_doors_for_window(
     start: date,
     end: date,
     *,
+    conversion_recaps: list[dict[str, Any]],
     limit: int = 5,
 ) -> list[dict[str, Any]]:
-    from events.market import parse_address_geo
-    from events.retailer_aliases import accepted_alias_map, resolve_store_name
-    from recaps.models import CustomFieldValue, CustomRecap, CustomRecapProductSample
-    from recaps.tenant_overview import (
-        _approved_only,
-        _filter_event_window,
-        _inclusive_dates_to_window,
-    )
-    from recaps.types import _consumers_sampled_from_fields, _sold_units_from_fields
+    """The stores with the best rate, from the recaps the headline rate is made
+    of (``conversion_window_totals(detail=True)["recaps"]``): both kinds of
+    recap, no field events. One door per physical store, as in every other
+    store ranking (:func:`recaps.consumer_breakdown.locate_rows`)."""
+    from collections import Counter
 
-    window = _inclusive_dates_to_window(start, end)
-    recaps = list(
-        _approved_only(
-            _filter_event_window(
-                CustomRecap.objects.filter(tenant_id=tenant_id, archived_at__isnull=True),
-                "event__",
-                window,
-            ),
-            "",
-        ).select_related(
-            "event",
-            "event__retailer",
-            "event__state",
-            "event__location",
-            "event__location__state",
-            "event__request",
-            "event__request__retailer",
-        )[:400]
-    )
-    if not recaps:
+    from recaps.consumer_breakdown import consumer_rows, locate_rows, store_name
+
+    in_the_rate = {(r["kind"], r["id"]): r for r in conversion_recaps if r["counted"]}
+    if not in_the_rate:
         return []
-
-    recap_ids = [r.id for r in recaps]
-    field_map: dict[int, list[tuple[str, str]]] = {}
-    for row in CustomFieldValue.objects.filter(custom_recap_id__in=recap_ids).values(
-        "custom_recap_id", "custom_field__name", "value"
-    ):
-        field_map.setdefault(row["custom_recap_id"], []).append(
-            (row["custom_field__name"] or "", str(row["value"] or ""))
+    rows = [
+        row
+        for row in consumer_rows(
+            tenant_id, start, end, include_archived=False, include_unsampled=True
         )
-
-    samples_given: dict[int, int] = dict(
-        CustomRecapProductSample.objects.filter(custom_recap_id__in=recap_ids)
-        .values_list("custom_recap_id")
-        .annotate(total=Sum("quantity"))
-    )
-
-    aliases = accepted_alias_map(tenant_id)
-    by_store: dict[str, dict[str, Any]] = {}
-    for recap in recaps:
-        ev = getattr(recap, "event", None)
-        req = getattr(ev, "request", None) if ev else None
-        raw_name = (
-            getattr(getattr(ev, "retailer", None), "name", None)
-            or getattr(getattr(req, "retailer", None), "name", None)
-            or getattr(req, "retailer_name", None)
-            or getattr(ev, "name", None)
-            or recap.name
-            or ""
-        ).strip()
-        store_name = resolve_store_name(raw_name, aliases) if raw_name else "Retail Store"
-        address = (
-            (getattr(ev, "address", None) or "")
-            or (getattr(req, "address", None) or "")
-        ).strip()
-        geo = parse_address_geo(address) if address else None
-        loc = getattr(ev, "location", None) if ev else None
-        city = ((getattr(loc, "name", None) if loc else "") or (geo.city if geo else "") or "").strip()
-        state_code = (
-            getattr(getattr(loc, "state", None), "code", None)
-            or getattr(getattr(ev, "state", None), "code", None)
-            or (geo.state_code if geo else "")
-            or ""
-        ).strip().upper()
-        market = f"{city}, {state_code}" if city and state_code else (city or state_code or "")
-
-        pairs = field_map.get(recap.id, [])
-        # People sampled, or else the samples handed out, like the headline.
-        sampled = int(_consumers_sampled_from_fields(pairs) or 0) or (
-            samples_given.get(recap.id) or 0
-        )
-        sold = int(_sold_units_from_fields(pairs) or 0)
-
-        key = f"{store_name.lower()}|{state_code}"
-        bucket = by_store.setdefault(
-            key,
+        if (row["kind"], row["id"]) in in_the_rate and (row["store"] or "").strip()
+    ]
+    doors: dict[str, dict[str, Any]] = {}
+    for row in locate_rows(tenant_id, rows):
+        counted = in_the_rate[(row["kind"], row["id"])]
+        door = doors.setdefault(
+            row["door"],
             {
-                "store_name": store_name,
-                "market": market,
-                "state_code": state_code,
+                "names": Counter(),
+                "markets": Counter(),
+                "state_code": row["state"],
                 "recaps": 0,
                 "consumers_sampled": 0,
                 "units_sold": 0,
+                "conversion_base": 0,
             },
         )
-        bucket["recaps"] += 1
-        bucket["consumers_sampled"] += sampled
-        bucket["units_sold"] += sold
-
-    return rank_top_converting_doors(list(by_store.values()), limit=limit)
+        door["names"][row["store"].strip()] += 1
+        door["markets"][row["where"] or row["state"]] += 1
+        door["recaps"] += 1
+        # Without a count of people, the samples the rate is made on.
+        door["consumers_sampled"] += row["consumers"] or (
+            0 if row["sampled"] or counted["dry"] else counted["base"]
+        )
+        door["units_sold"] += counted["units"]
+        door["conversion_base"] += counted["base"]
+    return rank_top_converting_doors(
+        [
+            {
+                **door,
+                "store_name": store_name(door["names"]),
+                "market": min(door["markets"], key=lambda m: (-door["markets"][m], m)),
+            }
+            for door in doors.values()
+        ],
+        limit=limit,
+    )
 
 
 def _shelf_callouts_for_window(
@@ -496,28 +410,11 @@ def _best_field_photos_for_window(
     from recaps.photo_gallery import tenant_photo_gallery
 
     try:
-        picks = tenant_photo_gallery(
-            tenant_id,
-            start=start,
-            end=end,
-            picks_only=True,
-            first=limit,
-        ).get("photos") or []
-        if len(picks) < limit:
-            seen_ids = {p["id"] for p in picks}
-            fallback = tenant_photo_gallery(
-                tenant_id,
-                start=start,
-                end=end,
-                picks_only=False,
-                first=limit + 4,
-            ).get("photos") or []
-            for item in fallback:
-                if item["id"] not in seen_ids:
-                    picks.append(item)
-                    seen_ids.add(item["id"])
-                if len(picks) >= limit:
-                    break
+        photos = tenant_photo_gallery(
+            tenant_id, start=start, end=end, featured=True, first=limit
+        )["photos"]
+        # A blurry, dark or tiny photo only when there is nothing better.
+        photos = [p for p in photos if not p["lead_last"]] or photos
         return [
             {
                 "id": str(p.get("id") or ""),
@@ -528,7 +425,7 @@ def _best_field_photos_for_window(
                 "category": str(p.get("category") or ""),
                 "caption": str(p.get("caption") or ""),
             }
-            for p in picks[:limit]
+            for p in photos
             if p.get("url")
         ]
     except Exception:  # noqa: BLE001
@@ -606,11 +503,14 @@ def build_executive_snapshot_data(
     allow_ai_themes: bool = False,
 ) -> dict[str, Any]:
     """Assemble the complete monthly Executive Snapshot data structure."""
+    from recaps.period_change import percent_change, point_change
     from recaps.tenant_overview import (
         _add_months,
         _month_start,
+        _conversion_pct,
         _tenant_event_recap_counts_window,
         _tenant_kpi_totals_window,
+        conversion_window_totals,
     )
 
     y, m = resolve_snapshot_month(year, month)
@@ -627,24 +527,39 @@ def build_executive_snapshot_data(
     pri_sampled = _sampled_from_kpis(pri_kpis)
     cur_sold = _units_sold_from_kpis(cur_kpis)
     pri_sold = _units_sold_from_kpis(pri_kpis)
-    cur_conv = compute_conversion_pct(cur_sold, cur_sampled)
-    pri_conv = compute_conversion_pct(pri_sold, pri_sampled)
+    # The dashboard's rate, on its own base: retail and on-premise demos only.
+    start_d, end_d = month_bounds_inclusive(y, m)
+    cur_rate = conversion_window_totals(tenant.id, start_d, end_d, detail=True)
+    pri_rate = conversion_window_totals(tenant.id, *month_bounds_inclusive(py, pm))
+    cur_conv = _conversion_pct(cur_rate["sold"], cur_rate["base"])
+    pri_conv = _conversion_pct(pri_rate["sold"], pri_rate["base"])
 
-    def _kpi_row(key: str, label: str, cur_v, pri_v, fmt: str, is_pp: bool = False) -> dict[str, Any]:
-        d = compute_mom_delta(cur_v, pri_v, is_percent_points=is_pp)
+    prior_label = month_label(py, pm)
+    change_notes: dict[str, None] = {}  # distinct, in the order of the cards
+
+    def _kpi_row(key: str, label: str, cur_v, pri_v, fmt: str, change=None) -> dict[str, Any]:
+        change = change or percent_change(
+            cur_v,
+            pri_v,
+            current_count=cur_recaps,
+            previous_count=pri_recaps,
+            prior_label=prior_label,
+        )
+        if change.note:
+            change_notes[change.note] = None
         return {
             "key": key,
             "label": label,
             "value": float(cur_v) if cur_v is not None else None,
             "prior_value": float(pri_v) if pri_v is not None else None,
             "formatted_value": fmt,
-            "delta_label": d["label"],
-            "direction": d["direction"],
+            "delta_label": change.label,
+            "direction": change.direction or "flat",
         }
 
     kpis = [
-        _kpi_row("activations", "Activations", cur_events, pri_events, f"{cur_events:,}"),
-        _kpi_row("recaps", "Approved Recaps", cur_recaps, pri_recaps, f"{cur_recaps:,}"),
+        _kpi_row("activations", "Events", cur_events, pri_events, f"{cur_events:,}"),
+        _kpi_row("recaps", "Approved recaps", cur_recaps, pri_recaps, f"{cur_recaps:,}"),
         _kpi_row("sampled", "Consumers Sampled", cur_sampled, pri_sampled, f"{cur_sampled:,}"),
         _kpi_row("units_sold", "Units Sold", cur_sold, pri_sold, f"{cur_sold:,}"),
         _kpi_row(
@@ -653,12 +568,21 @@ def build_executive_snapshot_data(
             cur_conv,
             pri_conv,
             f"{cur_conv:.1f}%" if cur_conv is not None else "—",
-            is_pp=True,
+            point_change(
+                cur_conv,
+                pri_conv,
+                current_count=cur_recaps,
+                previous_count=pri_recaps,
+                prior_label=prior_label,
+                current_base=cur_rate["base"],
+                previous_base=pri_rate["base"],
+            ),
         ),
     ]
 
-    start_d, end_d = month_bounds_inclusive(y, m)
-    top_doors = _top_converting_doors_for_window(tenant.id, start_d, end_d, limit=5)
+    top_doors = _top_converting_doors_for_window(
+        tenant.id, start_d, end_d, conversion_recaps=cur_rate["recaps"], limit=5
+    )
     shelf = _shelf_callouts_for_window(
         tenant.id, start_d, end_d, target_msrp=target_msrp
     )
@@ -678,8 +602,10 @@ def build_executive_snapshot_data(
         "month": m,
         "month_key": f"{y:04d}-{m:02d}",
         "month_label": month_label(y, m),
-        "prior_month_label": month_label(py, pm),
+        "prior_month_label": prior_label,
         "kpis": kpis,
+        # Why a KPI shows no change since last month, printed once under the row.
+        "change_note": " ".join(change_notes),
         "top_doors": top_doors,
         "shelf": shelf,
         "themes": themes,
@@ -714,8 +640,6 @@ h2 { font-size: 10px; text-transform: uppercase; letter-spacing: 0.1em; color: #
 .kpi .lbl { font-size: 8px; text-transform: uppercase; letter-spacing: 0.06em; color: #6b705c; }
 .kpi .val { font-size: 17px; font-weight: 700; color: #14160f; margin: 3px 0 2px; }
 .kpi .delta { font-size: 9px; color: #464a3e; }
-.kpi .delta.up { color: #2b6b1d; font-weight: 600; }
-.kpi .delta.down { color: #a8340f; font-weight: 600; }
 table { width: 100%; border-collapse: collapse; border: 1px solid #e5e4dc; border-radius: 6px; overflow: hidden; }
 th { background: #f5f4ee; text-align: left; font-size: 8.5px; text-transform: uppercase; letter-spacing: 0.06em; color: #6b705c; padding: 6px 8px; border-bottom: 1px solid #e5e4dc; }
 td { padding: 6px 8px; border-bottom: 1px solid #f0efe8; color: #14160f; font-size: 10px; }
@@ -737,10 +661,12 @@ def render_executive_snapshot_html(data: dict[str, Any]) -> str:
         f"<div class='kpi'>"
         f"<div class='lbl'>{_esc(k.get('label'))}</div>"
         f"<div class='val'>{_esc(k.get('formatted_value'))}</div>"
-        f"<div class='delta {_esc(k.get('direction', 'flat'))}'>{_esc(k.get('delta_label'))}</div>"
+        f"<div class='delta'>{_esc(k.get('delta_label'))}</div>"
         f"</div>"
         for k in data.get("kpis") or []
     )
+    change_note = data.get("change_note")
+    note_html = f"<p class='muted'>{_esc(change_note)}</p>" if change_note else ""
 
     doors = data.get("top_doors") or []
     if doors:
@@ -831,6 +757,7 @@ def render_executive_snapshot_html(data: dict[str, Any]) -> str:
   <div class="section">
     <h2>Headline KPIs</h2>
     <div class="kpis">{kpi_cards}</div>
+    {note_html}
   </div>
 
   <div class="section">
@@ -940,6 +867,8 @@ def send_executive_snapshot_email(
 ) -> dict[str, Any]:
     """Generate and email the Executive Snapshot brief + PDF attachment."""
     from pilot.envelopes import ExecutiveSnapshotMailer
+    from utils.gcs import public_url
+    from utils.stored_links import own_key
 
     cfg = get_or_create_executive_snapshot_config(tenant)
     recipients = resolve_snapshot_recipients(tenant, cfg, override_email=override_email)
@@ -992,6 +921,11 @@ def send_executive_snapshot_email(
         logger.warning("Executive Snapshot PDF unavailable for tenant=%s: %s", tenant.id, exc)
 
     filename = f"{_slug(tenant.name)}-executive-snapshot-{month_key}.pdf"
+    # The gallery's links last about a day; an email is read for longer.
+    photos = [
+        {**p, "url": public_url(own_key(p["url"]), durable=True) or p["url"]}
+        for p in data["photos"]
+    ]
     mailer = ExecutiveSnapshotMailer(
         recipients=recipients,
         tenant_name=tenant.name or "Brand",
@@ -1001,7 +935,7 @@ def send_executive_snapshot_email(
         top_doors=data["top_doors"],
         shelf_summary=data["shelf"],
         themes=data["themes"],
-        photos=data["photos"],
+        photos=photos,
         pdf_bytes=pdf_bytes,
         pdf_filename=filename,
     )

@@ -60,6 +60,19 @@ READER_VERSION = 3
 
 # A photo whose download or model call failed is tried this many times.
 MAX_ATTEMPTS = 3
+# A run stops after this many model failures in a row, like photo tagging.
+MAX_CONSECUTIVE_FAILURES = 3
+# Failures that say nothing about the photo (see ``AiUnavailable.kind``): no
+# credits, OpenAI is down, Spark's own daily limit, or a key or model OpenAI
+# does not accept. The photo stays in line and keeps its tries. Shelf photos
+# use this too.
+WAIT_KINDS = ("quota", "outage", "cap", "access")
+# What a read that got no usable answer is saved with.
+ERROR_NO_ANSWER = "The model returned nothing usable"
+ERROR_NO_ANSWER_MULTI = "Multi-page receipt model returned nothing usable"
+ERROR_READING_FAILED = "Reading failed"
+# Not a used-up try: the receipt went to the back of the line.
+ERROR_NOT_IN_TIME = "The AI service did not answer in time. Spark will try again."
 # Model calls per UTC day, across all tenants, unless settings say otherwise.
 DEFAULT_DAILY_MAX_READS = 300
 # Receipts are long and the print is small: read them larger than the PDF
@@ -813,7 +826,7 @@ def read_receipt_image(
     if parsed is None:
         return {
             **interpret_reading(None), **interpret_detail(None), **usage,
-            "status": "failed", "raw": {}, "error": "The model returned nothing usable",
+            "status": "failed", "raw": {}, "error": ERROR_NO_ANSWER,
         }
     reading = {**interpret_reading(parsed), **interpret_detail(parsed, tokens), **usage}
     if parsed.get("isReceipt") is not True:
@@ -867,7 +880,7 @@ def read_receipt_images_multi(
             **interpret_detail(None),
             "status": "failed",
             "raw": {},
-            "error": "Multi-page receipt model returned nothing usable",
+            "error": ERROR_NO_ANSWER_MULTI,
         }
     reading = {**interpret_reading(parsed), **interpret_detail(parsed, tokens)}
     if parsed.get("isReceipt") is not True:
@@ -915,9 +928,10 @@ def pending_receipt_files(
 ):
     """Receipt-bucket image files on custom recaps that still need a read,
     newest first: no reading yet, queued (``pending``), or ``failed`` with
-    tries left. ``reread_older`` also includes files read by an older reader.
+    tries left. Those that got no answer in time come last. ``reread_older``
+    also includes files read by an older reader.
     A date range (event date) replaces ``since_days`` when given."""
-    from django.db.models import Q
+    from django.db.models import Case, F, Q, When
 
     from recaps.models import CustomRecapFile, ReceiptReading
 
@@ -955,7 +969,10 @@ def pending_receipt_files(
         )
     if tenant_id:
         qs = qs.filter(custom_recap__tenant_id=tenant_id)
-    return qs.order_by("-id")
+    back_since = Case(
+        When(receipt_reading__error=ERROR_NOT_IN_TIME, then=F("receipt_reading__read_at"))
+    )
+    return qs.order_by(back_since.asc(nulls_first=True), "-id")
 
 
 def _file_summary(recap_file) -> dict:
@@ -1078,7 +1095,13 @@ def read_pending_receipts(
     current reading.
 
     Stops at the daily cap (``RECEIPT_READER_DAILY_MAX_READS`` model calls
-    per UTC day). ``dry_run`` reads nothing and reports what would be read.
+    per UTC day), and after :data:`MAX_CONSECUTIVE_FAILURES` failures in a row
+    (``stopped``). When OpenAI is down or out of credits a receipt keeps its
+    tries for a later run, and is counted in ``kept_waiting``. One that got no
+    answer in time is then tried after the others.
+    Without ``file_ids`` this is a background catch-up job, so it pauses at
+    the daily spending warning. ``dry_run`` reads nothing and reports what
+    would be read.
     ``recap_ids`` lists the recaps whose receipts changed, for the flag
     checker."""
     from contextlib import nullcontext
@@ -1094,6 +1117,7 @@ def read_pending_receipts(
         ImageOversizedError,
         downscale_image_bytes,
     )
+    from utils.ai_telemetry import ai_telemetry_context, watch_failures
     from utils.gcs import (
         BlobTooLargeError,
         download_blob_bytes,
@@ -1102,7 +1126,7 @@ def read_pending_receipts(
 
     counts = {
         "read": 0, "unreadable": 0, "not_a_receipt": 0, "failed": 0,
-        "skipped": 0, "errors": 0,
+        "skipped": 0, "errors": 0, "kept_waiting": 0,
     }
     lock_ctx = (
         nullcontext(True)
@@ -1153,7 +1177,7 @@ def read_pending_receipts(
                 r.custom_recap_file_id: r
                 for r in ReceiptReading.objects.filter(
                     custom_recap_file_id__in=batch_file_ids
-                ).only("id", "custom_recap_file_id", "attempts")
+                ).only("id", "custom_recap_file_id", "attempts", "status")
             }
             if batch_file_ids
             else {}
@@ -1161,6 +1185,9 @@ def read_pending_receipts(
 
         hints: dict[int, tuple[str, set[str]]] = {}
         touched: set[int] = set()
+        failures_in_a_row = 0
+        worked = False
+        stopped = ""
         for recap_file in batch:
             blob = recap_file_key(str(recap_file.url)) or ""
             if not blob or not _IMAGE_RE.search(blob):
@@ -1198,11 +1225,18 @@ def read_pending_receipts(
                 except TypeError:
                     data = downscale_image_bytes(data, max_dim=READ_MAX_DIM) or data
                 dhash = image_dhash(data)
-                reading = read_receipt_image(data, "image/jpeg", brand_hint=hint, tokens=tokens)
+                with (
+                    ai_telemetry_context(tenant_id=tenant, catch_up=not file_ids),
+                    watch_failures() as reasons,
+                ):
+                    reading = read_receipt_image(
+                        data, "image/jpeg", brand_hint=hint, tokens=tokens
+                    )
             except AiUnavailable:
                 # No API key or spend cap hit: leave this file unread so a later
                 # run picks it up once AI recovers.
                 counts["skipped"] += 1
+                _use_store_numbers(touched)
                 return {**counts, **report_extra, "ai_unavailable": True,
                         "recap_ids": sorted(touched)}
             except (
@@ -1229,11 +1263,34 @@ def read_pending_receipts(
             except Exception as exc:  # noqa: BLE001
                 logger.warning("receipt read failed for file %s: %s", recap_file.id, exc)
                 counts["errors"] += 1
-                _save_failure(recap_file, attempts, "Reading failed", called=True)
+                _save_failure(recap_file, attempts, ERROR_READING_FAILED, called=True)
                 continue
             finally:
                 gc.collect()
             status = reading.get("status") or "unreadable"
+            wait = status == "failed" and bool(reasons) and reasons[-1] in WAIT_KINDS
+            if status == "failed":
+                failures_in_a_row += 1
+                if failures_in_a_row >= MAX_CONSECUTIVE_FAILURES and (wait or not worked):
+                    stopped = "failures"
+            else:
+                failures_in_a_row = 0
+                worked = True
+            if wait:
+                counts["kept_waiting"] += 1
+                if reasons[-1] == "outage" and _is_unread(prior):
+                    ReceiptReading.objects.update_or_create(
+                        custom_recap_file=recap_file,
+                        defaults={"error": ERROR_NOT_IN_TIME},
+                        create_defaults={
+                            "status": ReceiptReading.STATUS_PENDING,
+                            "reader_version": READER_VERSION,
+                            "error": ERROR_NOT_IN_TIME,
+                        },
+                    )
+                if stopped:
+                    break
+                continue
             defaults = {
                 "status": status,
                 "total": reading.get("total"),
@@ -1276,8 +1333,67 @@ def read_pending_receipts(
                 logger.exception(
                     "crew purchase staging for receipt reading %s failed", reading_row.id
                 )
+            if stopped:
+                break
+        _use_store_numbers(touched)
         report_extra["capped"] = budget < limit and pending.count() > 0
-        return {**counts, **report_extra, "ai_unavailable": False, "recap_ids": sorted(touched)}
+        return {
+            **counts,
+            **report_extra,
+            "ai_unavailable": counts["kept_waiting"] > 0,
+            "stopped": stopped,
+            "recap_ids": sorted(touched),
+        }
+
+
+def requeue_failed_receipts(*, apply: bool = False, since_days: int = 45) -> dict:
+    """Put receipts back in line that used up their tries on failed AI calls.
+
+    Until December 2026 an OpenAI outage or empty credits used up a receipt's
+    tries, and the reason was not saved. So this covers every receipt whose
+    last try got no usable answer, which can include a few photos that OpenAI
+    really could not read. A photo that could not be downloaded is left out.
+
+    Reads nothing itself: the hourly run picks them up within its own daily
+    limits. Only recaps from the last ``since_days`` days count, because the
+    hourly run looks no further back; older ones are only reported. Changes
+    nothing unless ``apply`` is True. Safe to run twice."""
+    from django.db.models import Count
+
+    from recaps.models import ReceiptReading
+
+    gave_up = ReceiptReading.objects.filter(
+        status=ReceiptReading.STATUS_FAILED,
+        attempts__gte=MAX_ATTEMPTS,
+        error__in=(ERROR_NO_ANSWER, ERROR_NO_ANSWER_MULTI, ERROR_READING_FAILED),
+        custom_recap_file__custom_recap__isnull=False,
+    )
+    since = timezone.now() - timedelta(days=since_days)
+    recent = gave_up.filter(custom_recap_file__custom_recap__created_at__gte=since)
+    by_brand = [
+        {"brand": name, "count": count}
+        for name, count in recent.values_list(
+            "custom_recap_file__custom_recap__tenant__name"
+        )
+        .annotate(count=Count("id"))
+        .order_by("-count", "custom_recap_file__custom_recap__tenant__name")
+    ]
+    report = {
+        "dryRun": not apply,
+        "sinceDays": since_days,
+        "found": sum(row["count"] for row in by_brand),
+        "tooOld": gave_up.filter(
+            custom_recap_file__custom_recap__created_at__lt=since
+        ).count(),
+        "byBrand": by_brand,
+        "requeued": 0,
+    }
+    if apply:
+        report["requeued"] = ReceiptReading.objects.filter(
+            id__in=list(recent.values_list("id", flat=True)),
+            status=ReceiptReading.STATUS_FAILED,
+        ).update(status=ReceiptReading.STATUS_PENDING, attempts=0, error="")
+    return report
 
 
 def reconcile_stored_readings(
@@ -1405,6 +1521,23 @@ def reconcile_stored_readings(
         "recap_ids": sorted(touched),
         "samples": samples,
     }
+
+
+def _use_store_numbers(recap_ids) -> None:
+    """The receipts just read may give their recaps the store number they
+    lack. Once per recap, after all of its receipts are read."""
+    from recaps.store_numbers import fill_quietly
+
+    for recap_id in sorted(filter(None, recap_ids)):
+        fill_quietly(recap_id)
+
+
+def _is_unread(reading) -> bool:
+    """No reading yet, or only queued or failed: there is nothing to keep."""
+    return reading is None or reading.status in (
+        reading.STATUS_PENDING,
+        reading.STATUS_FAILED,
+    )
 
 
 def _save_failure(recap_file, attempts: int, error: str, *, called: bool) -> None:
@@ -1585,6 +1718,7 @@ def apply_receipt_batch_results(
 
     tokens_map = tokens_by_file_id or {}
     parsed_readings: list[dict] = []
+    touched: set[int] = set()
     counts = {"read": 0, "unreadable": 0, "not_a_receipt": 0, "failed": 0, "skipped": 0}
     persisted = 0
 
@@ -1645,7 +1779,9 @@ def apply_receipt_batch_results(
                 custom_recap_file=rf, defaults=defaults
             )
             persisted += 1
+            touched.add(rf.custom_recap_id)
 
+    _use_store_numbers(touched)
     return {
         **counts,
         "dry_run": not apply,
