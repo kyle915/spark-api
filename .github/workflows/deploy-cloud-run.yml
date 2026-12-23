@@ -331,6 +331,15 @@ jobs:
       # --concurrency 60: Cloud Run adds a copy at about 60% of this number.
       # One dashboard sends about 25 requests at once, so at 30 a single page
       # view could start a copy and wait 10 to 20 seconds for it.
+      #
+      # --startup-probe: a new copy gets visitors only once config/asgi.py
+      # answers at /internal/ready, which it does when everything is loaded.
+      # Asked every second for up to 240 seconds, Cloud Run's own default limit.
+      # The service keeps this setting until told otherwise, so a version of the
+      # code without that address would never start: to deploy one, set
+      # --startup-probe="" in the same change instead of removing the line.
+      # Moving traffic back to an earlier revision needs nothing: each revision
+      # keeps the check it was deployed with.
       - name: Deploy to Cloud Run
         env:
           RUN_ID: ${{ github.run_id }}
@@ -353,6 +362,7 @@ jobs:
               --concurrency 60 \
               --timeout=900 \
               --cpu-boost \
+              --startup-probe=httpGet.path=/internal/ready,periodSeconds=1,timeoutSeconds=1,failureThreshold=240 \
               --set-cloudsql-instances="spark-479222:us-central1:spark-db-new" \
               --revision-suffix="$suffix" \
               "${EXTRA_ARGS[@]}" \
