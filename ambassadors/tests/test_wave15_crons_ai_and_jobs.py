@@ -658,6 +658,7 @@ def test_draft_reminders_advisory_lock_skips_when_held():
 # ─── 4. Item #4B: Spark MCP Wave 14 parity & distributor/agency security ────
 
 
+@pytest.mark.django_db
 def test_mcp_activation_plan_pacing_wave14_forecasts_and_distributor_agency_security():
     fake_plan = SimpleNamespace(
         id=10,

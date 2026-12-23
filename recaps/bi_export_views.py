@@ -238,6 +238,8 @@ def _resolve_tenant_for_bi_request(request: HttpRequest, *, dataset: str):
 
 
 def _handle_bi_csv_export(request: HttpRequest, dataset: str) -> HttpResponse:
+    from events.retailer_aliases import accepted_alias_map
+    from events.retailer_names import current_retailers
     from recaps.report_cache import cached_tenant_report
     from utils.graphql.territory import normalize_chains, normalize_states
 
@@ -278,6 +280,9 @@ def _handle_bi_csv_export(request: HttpRequest, dataset: str) -> HttpResponse:
 
     norm_states = sorted(normalize_states(states))
     norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+    if norm_chains:
+        # A saved feed address keeps the name a retailer had when it was made.
+        norm_chains = current_retailers(norm_chains, accepted_alias_map(tenant.id))
     cache_params = {
         "start": start_d.isoformat() if start_d else None,
         "end": end_d.isoformat() if end_d else None,
@@ -326,6 +331,8 @@ def _handle_bi_recaps_xlsx_export(request: HttpRequest) -> HttpResponse:
 
     from brand_chat.views import _authenticated_user
     from events.distributor_scope import _is_ignite_admin
+    from events.retailer_aliases import accepted_alias_map
+    from events.retailer_names import current_retailers
     from recaps.raw_excel_export import build_raw_recaps_xlsx
     from utils.graphql.territory import normalize_chains, normalize_states
 
@@ -369,6 +376,9 @@ def _handle_bi_recaps_xlsx_export(request: HttpRequest) -> HttpResponse:
 
     norm_states = sorted(normalize_states(states))
     norm_chains = sorted(normalize_chains(chains), key=str.casefold)
+    if norm_chains:
+        # A saved feed address keeps the name a retailer had when it was made.
+        norm_chains = current_retailers(norm_chains, accepted_alias_map(tenant.id))
     xlsx_bytes = build_raw_recaps_xlsx(
         tenant,
         start=start_d,

@@ -213,8 +213,10 @@ def _known_head(chain: str) -> str:
 def _other_head(name: str) -> str:
     gap = "[^a-z0-9]+"
     words = ["(?:and|&)" if w == "and" else _IN_WORD.join(w) for w in _words(name).split()]
+    # "Café (Tampa)": the last letter of "Café" is not one of a-z.
+    end = "[^ -~]*" if words and not name[-1:].isascii() else ""
     # "J&H" needs no spaces around the sign, "J and H" does around the word.
-    return gap.join(words).replace(
+    return (gap.join(words) + end).replace(
         f"{gap}(?:and|&){gap}", f"(?:{gap}and{gap}|{_SEP}&{_SEP})"
     )
 
@@ -715,24 +717,26 @@ def chains_q(
         .annotate(_key=_of_tenant(F("tenant_id"), _spelled(F("alias_key"))))
     )
 
+    # Spellings staff said are two stores.
+    kept_apart = (
+        RetailerAlias.objects.filter(status=RetailerAlias.STATUS_DISMISSED)
+        .annotate(_key=_of_tenant(F("tenant_id"), F("alias_key")))
+        .filter(In(_spelled(F("alias_key")), [_spelled(F("canonical_name"))]))
+        .values("_key")
+    )
+
+    def is_apart(tenant, name) -> Q:
+        single = Lower(_replace(name, r"\s+", " "))
+        return Q(In(_of_tenant(tenant, single), kept_apart))
+
     def written_as(whole: str, words: list[str]) -> Q:
         """Stores the brand also writes as a name ``whole`` matches: with "LOL
         Liquors (Foster)" on record, "LOL Liquors - Foster" is that store.
         Not for two spellings staff said are two stores."""
-        apart = (
-            RetailerAlias.objects.filter(status=RetailerAlias.STATUS_DISMISSED)
-            .annotate(_key=_of_tenant(F("tenant_id"), F("alias_key")))
-            .filter(In(_spelled(F("alias_key")), [_spelled(F("canonical_name"))]))
-            .values("_key")
-        )
         number = rf"{_OTHER_SHORT}{_SEP}$"
 
         def place(tenant, name):
             return _of_tenant(tenant, _spelled(_replace(name, number)))
-
-        def is_apart(tenant, name) -> Q:
-            single = Lower(_replace(name, r"\s+", " "))
-            return Q(In(_of_tenant(tenant, single), apart))
 
         out = Q()
         for used in _used_names(words, whole):
@@ -794,13 +798,20 @@ def chains_q(
             )
 
         maybe = is_whole | is_before_town
-        by_key = renamed_in(key, Q())
-        by_number = Q(In(F(tenant), given(maybe).values("tenant_id"))) & renamed_in(
-            without_number, unlisted
+        # A store with a name of its own follows that one, not its chain's; a
+        # spelling kept apart does not follow the name it is spelled like.
+        own = Q(In(key, accepted.values("_key"))) & ~is_apart(F(tenant), store)
+        plain_ok = ~is_apart(F(tenant), _without_number(store))
+        by_key = own & renamed_in(key, Q())
+        by_number = (
+            Q(In(F(tenant), given(maybe).values("tenant_id")))
+            & ~own
+            & plain_ok
+            & renamed_in(without_number, unlisted)
         )
-        renamed = Q(In(key, accepted.values("_key")))
+        renamed = own
         if not known:
-            renamed |= Q(In(without_number, accepted.values("_key")))
+            renamed |= Q(In(without_number, accepted.values("_key"))) & plain_ok
         letters = _has_letters(texts, words)
         by_name = _named(store, F(address), heads, tail, placed, alone)
         if shared:
@@ -863,18 +874,23 @@ def chains_q(
             shared=[head],
         )
         out |= _both(named, ~in_own_town) if in_own_town else named
-        # The name staff chose for Total Wine stands for every spelling of it.
-        total_wine = _whole(
-            [_known_head(TOTAL_WINE)], _KNOWN_TAIL, _placed_heads([TOTAL_WINE])
-        )
-        out |= Q(
-            In(
-                F(tenant),
-                accepted.filter(
-                    canonical_name__iregex=whole, alias_key__iregex=total_wine
-                ).values("tenant_id"),
+        # The name staff chose for Total Wine stands for every spelling of it,
+        # but not for one store of it, nor for a store staff named themselves.
+        head_of_it = [_known_head(TOTAL_WINE)]
+        total_wine = _whole(head_of_it, _KNOWN_TAIL, _placed_heads([TOTAL_WINE]))
+        named_else = accepted.exclude(canonical_name__iregex=total_wine)
+        out |= (
+            Q(
+                In(
+                    F(tenant),
+                    accepted.filter(
+                        canonical_name__iregex=whole, alias_key__iregex=_whole(head_of_it, "")
+                    ).values("tenant_id"),
+                )
             )
-        ) & _condition("{0} ~* {pattern}", store, pattern=total_wine)
+            & _condition("{0} ~* {pattern}", store, pattern=total_wine)
+            & ~Q(In(_of_tenant(F(tenant), _spelled(store)), named_else.values("_key")))
+        )
     if known:
         out |= in_group(
             [_known_head(c) for c in known],

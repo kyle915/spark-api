@@ -17,6 +17,7 @@ import sys
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
 from django.core.cache import cache
 from django.db.models import Count, Q, Sum
 from django.db.models.functions import Coalesce
@@ -138,6 +139,7 @@ def test_voice_intelligence_and_plan_pacing_registered_and_admin_get_tool():
     assert "ops_unstaffed_weekend_shifts" in admin_schemas
 
 
+@pytest.mark.django_db
 def test_get_voice_intelligence_delegates_cleanly():
     fake_voice = {
         "recaps_analyzed": 12,

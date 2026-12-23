@@ -32,6 +32,7 @@ from events.staffing_search import StaffingSearchQueries
 from events.request_intake import RequestIntakeMutations
 from events.retailer_aliases import RetailerAliasMutations, RetailerAliasQueries
 from events.retailer_merge import RetailerMergeMutations
+from events.retailer_names import RetailerNameMutations, RetailerNameQueries
 from events.live_board import LiveBoardQueries
 from events.payroll import PayrollQueries, PayrollMutations
 from events.campaign_pnl import CampaignPnlQueries
@@ -68,8 +69,10 @@ class EventQueryClient(
     # Uploaded account lists (Account Map): staff, or a brand's own users.
     AccountListQueries,
     AccountMapIntelQueries,
-    # Store names that look like the same store: staff only.
+    # Store names that look like the same store, and the names behind one
+    # retailer row: staff only.
     RetailerAliasQueries,
+    RetailerNameQueries,
     # Admin-only in practice: every resolver is gated by IsClientOrSparkAdmin
     # and scoped through _accessible_tenants. It lives on the CLIENTS schema
     # because that's the endpoint spark-front-client actually calls
@@ -165,10 +168,11 @@ class EventMutationsClient(
     WaveRequestMutations,
     AccountListMutations,
     AccountMapIntelMutations,
-    # Staff only: accept / dismiss store-name suggestions, merge duplicate
-    # retailers atomically, and read a pasted email or sheet row into a draft
-    # request (creates nothing).
+    # Staff only: accept / dismiss store-name suggestions, count a retailer
+    # under another name, merge duplicate retailers atomically, and read a
+    # pasted email or sheet row into a draft request (creates nothing).
     RetailerAliasMutations,
+    RetailerNameMutations,
     RetailerMergeMutations,
     RequestIntakeMutations,
     # Admin-gated; on the clients schema for the same endpoint reason as

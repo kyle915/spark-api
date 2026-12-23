@@ -323,7 +323,10 @@ class ChainIndex:
         out = ""
         resolved = resolve_store_name(cleaned, self.aliases)
         base, _num, _marked = split_store_number(resolved)
-        for candidate in (resolved, base):
+        # "Total Vine #12" goes where staff count "Total Vine". A new name staff
+        # gave it may have no retailer row yet; its own row is still the one.
+        own, _num, _marked = split_store_number(cleaned)
+        for candidate in (resolved, resolve_store_name(base, self.aliases), own):
             hit = self.keys.get(chain_key(candidate))
             if hit:
                 out = _CHAIN_BY_KEY.get(chain_key(hit), hit)
@@ -386,6 +389,9 @@ def chain_in_text(
                 if not hit:
                     continue
                 canonical = _CHAIN_BY_KEY.get(chain_key(hit), hit)
+                if index is not None and not builtin_only:
+                    # A retailer row staff count under another name.
+                    canonical = index.canonical(hit) or canonical
                 return canonical, _number_after(tokens, i + n, segment, text or "")
     return "", ""
 

@@ -71,12 +71,13 @@ import time
 from collections import Counter
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
+from typing import cast
 
 import strawberry
 from asgiref.sync import sync_to_async
 from django.core.cache import cache
 from django.db import transaction
-from django.db.models import Count
+from django.db.models import Count, Max
 from django.utils import timezone
 from graphql import GraphQLError
 
@@ -1037,6 +1038,22 @@ def propose_for_tenant(
 # ─── Deciding (staff) ───────────────────────────────────────────────
 
 
+def lock_names(tenant_id: int) -> None:
+    """One decision about a brand's names at a time: whoever saves second
+    reads what the first one saved. Call it inside a transaction."""
+    from tenants.models import Tenant
+
+    Tenant.objects.select_for_update(no_key=True).filter(pk=tenant_id).values_list(
+        "pk"
+    ).first()
+
+
+def names_version(tenant_id: int | None) -> str:
+    """Changes with every accepted name, for the keys of saved answers."""
+    rows = _accepted_rows(tenant_id or 0).aggregate(n=Count("pk"), at=Max("updated_at"))
+    return f"{rows['n']}:{rows['at'].isoformat() if rows['at'] else ''}"
+
+
 class AliasError(ValueError):
     """A decision that cannot be applied; the message is shown to staff."""
 
@@ -1057,6 +1074,7 @@ def decide_group(
     if action not in ("accept", "dismiss"):
         raise AliasError("Choose accept or dismiss.")
     with transaction.atomic():
+        lock_names(tenant_id)
         rows = list(
             RetailerAlias.objects.select_for_update().filter(
                 tenant_id=tenant_id,
@@ -1150,6 +1168,22 @@ def decide_group(
                     waiting.canonical_name = f"{canonical} #{waiting.canonical_name[len(prefix):]}"
                     waiting.save(update_fields=["canonical_name", "updated_at"])
 
+        # A name shown under one that was just renamed goes where it went.
+        # The database filter follows one rename, not two.
+        final = {
+            row.alias_key: row.canonical_name
+            for row in RetailerAlias.objects.filter(
+                tenant_id=tenant_id, group_key=group_key, status=RetailerAlias.STATUS_ACCEPTED
+            )
+        }
+        for row in RetailerAlias.objects.filter(
+            tenant_id=tenant_id, status=RetailerAlias.STATUS_ACCEPTED
+        ):
+            goes_to = final.get(alias_key(row.canonical_name))
+            if goes_to and alias_key(goes_to) != row.alias_key and goes_to != row.canonical_name:
+                row.canonical_name = goes_to
+                row.save(update_fields=["canonical_name", "updated_at"])
+
     clear_store_names(tenant_id)
     names = collect_store_names(tenant_id)
     affected = sum(
@@ -1164,17 +1198,32 @@ def decide_group(
 
 def undo_alias(tenant_id: int, alias_uuid: str, *, actor) -> int:
     """Stop showing one accepted name under another. The row is kept as
-    ``dismissed`` so it is not proposed again."""
+    ``dismissed`` so it is not proposed again. A name staff combined takes its
+    numbered stores back with it."""
     from events.models import RetailerAlias
+    from events.retailer_names import only_rewritten, separated_with
 
-    undone = RetailerAlias.objects.filter(
-        tenant_id=tenant_id, uuid=alias_uuid, status=RetailerAlias.STATUS_ACCEPTED
-    ).update(
-        status=RetailerAlias.STATUS_DISMISSED,
-        decided_by=actor,
-        decided_at=timezone.now(),
-        updated_at=timezone.now(),
-    )
+    with transaction.atomic():
+        lock_names(tenant_id)
+        accepted = RetailerAlias.objects.filter(
+            tenant_id=tenant_id, status=RetailerAlias.STATUS_ACCEPTED
+        )
+        row = accepted.filter(uuid=alias_uuid).first()
+        undone = 0
+        if row is not None:
+            names = cast(StoreNames, accepted_alias_map(tenant_id))
+            together = separated_with(row, list(accepted), names)
+            decided = {
+                "decided_by": actor,
+                "decided_at": timezone.now(),
+                "updated_at": timezone.now(),
+            }
+            rewritten = [r.pk for r in together if only_rewritten(r)]
+            undone = accepted.filter(pk__in=rewritten).update(
+                status=RetailerAlias.STATUS_NONE, canonical_name="", **decided
+            ) + accepted.filter(pk__in=[r.pk for r in together]).update(
+                status=RetailerAlias.STATUS_DISMISSED, **decided
+            )
     clear_store_names(tenant_id)
     return undone
 

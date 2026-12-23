@@ -41,6 +41,7 @@ from urllib.parse import quote, urlencode
 from django.db.models import Count, Exists, OuterRef, Q
 
 from events.retailer_aliases import accepted_alias_map
+from events.retailer_names import current_retailers
 from recaps.catalog_hygiene import clean_store_display_name
 from recaps.chain_names import in_chains
 from recaps.period_change import PREVIOUS_PERIOD, previous_window
@@ -181,13 +182,16 @@ def _effective_chains(
     if arg_chains:
         requested_raw.extend(arg_chains)
     requested = normalize_chains(requested_raw)
+    if not (pinned or requested):
+        return None
+    # A question or a filter may use the name staff have since combined.
+    names = accepted_alias_map(ctx.tenant_id)
+    pinned = current_retailers(pinned, names)
+    requested = current_retailers(requested, names)
     if pinned and requested:
-        names = accepted_alias_map(ctx.tenant_id)
         inter = [r for r in requested if in_chains(r, pinned, names)]
         return inter if inter else [_IMPOSSIBLE_CHAIN]
-    if pinned:
-        return pinned
-    return requested or None
+    return pinned or requested
 
 
 # ─── Argument helpers ──────────────────────────────────────────────

@@ -787,9 +787,11 @@ def record_code_interpreter_usage(
 
 
 def _repeat_cache_watermark(tenant_id: int) -> str:
-    """Cheap tenant data watermark from approved CustomRecap rows (fail-open '')."""
+    """Cheap tenant data watermark from approved CustomRecap rows and the store
+    names staff accepted (fail-open '')."""
     try:
         from django.db.models import Count, Max
+        from events.retailer_aliases import names_version
         from recaps.models import CustomRecap
 
         agg = CustomRecap.objects.filter(
@@ -801,7 +803,7 @@ def _repeat_cache_watermark(tenant_id: int) -> str:
         max_id = int(agg.get("max_id") or 0)
         max_upd = agg.get("max_upd")
         upd_str = max_upd.isoformat() if max_upd is not None else ""
-        return f"{cnt}:{max_id}:{upd_str}"
+        return f"{cnt}:{max_id}:{upd_str}:{names_version(tenant_id)}"
     except Exception:  # noqa: BLE001 — fail open with empty watermark
         return ""
 
