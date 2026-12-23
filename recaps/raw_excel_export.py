@@ -72,6 +72,7 @@ from recaps.types import (
     _CLIENT_HIDDEN_PHOTO_CATEGORY_RE,
     _VISIBLE_PHOTO_EXTENSIONS,
 )
+from utils import security_log
 from utils.gcs import public_url
 from utils.private_media import is_media_url
 from utils.stored_links import answer_file_key, own_key, recap_file_key
@@ -614,6 +615,7 @@ def build_raw_recaps_xlsx(
     unique_retailers: set[str] = set()
     unique_states: set[str] = set()
     by_type_counts: dict[str, int] = {}
+    security_log.note(rows=len(records))
 
     for kind, recap in records:
         is_custom = kind == "custom"

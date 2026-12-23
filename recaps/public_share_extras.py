@@ -22,6 +22,8 @@ from django.http import HttpRequest, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_http_methods
 
+from utils import security_log
+
 logger = logging.getLogger(__name__)
 
 STORE_DOSSIER_SALT = "spark.store-dossier.v1"
@@ -93,6 +95,7 @@ def _public_store_dossier_sync(request: HttpRequest, token: str) -> JsonResponse
         )
 
     tenant_id = int(data["t"])
+    security_log.note(tenant_id=tenant_id)
     store_key = str(data["k"]).strip()
     tenant = Tenant.objects.prefetch_related("themes").filter(id=tenant_id).first()
     if tenant is None:
@@ -335,6 +338,7 @@ def public_store_dossier_inquiry_view(
             status=400,
         )
 
+    security_log.note(tenant_id=tenant_id)
     tenant = Tenant.objects.filter(id=tenant_id).first()
     if tenant is None:
         return _no_store_json(
@@ -477,6 +481,7 @@ def public_photo_album_view(request: HttpRequest, token: str) -> JsonResponse:
         )
 
     tenant_id = int(data["t"])
+    security_log.note(tenant_id=tenant_id)
     photo_ids = [str(pid) for pid in data["ids"][:48] if pid]
     tenant = Tenant.objects.prefetch_related("themes").filter(id=tenant_id).first()
     if tenant is None:
@@ -486,7 +491,7 @@ def public_photo_album_view(request: HttpRequest, token: str) -> JsonResponse:
         )
 
     _validated, photos = resolve_deck_photos(
-        tenant_id, requested_photo_ids=photo_ids, max_photos=48
+        tenant_id, requested_photo_ids=photo_ids, max_photos=48, skip_missing=True
     )
     return _no_store_json(
         {

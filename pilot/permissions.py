@@ -19,6 +19,7 @@ from pilot.models import (
     WorkspaceMembership,
 )
 from tenants.models import Role, Tenant, TenantedUser
+from utils import security_log
 from utils.graphql.permissions import user_grants_ignite_admin
 
 SELECTED_TENANT_HEADER = "HTTP_X_SPARK_TENANT"
@@ -312,6 +313,7 @@ def resolve_workspace_access(
     resolved_tenant = tenant or resolve_tenant_from_request(user, request)
     if resolved_tenant is None:
         raise PermissionError("No active brand workspace selected.")
+    security_log.note(tenant_id=resolved_tenant.id)
 
     if is_ignite_staff_user(user):
         return ResolvedWorkspaceAccess(
@@ -495,6 +497,16 @@ def log_workspace_audit(
 ) -> WorkspaceAuditLog:
     actor_user = (
         actor if actor and getattr(actor, "is_authenticated", False) else None
+    )
+    security_log.emit(
+        "workspace.changed",
+        action=action,
+        kind=category,
+        tenant_id=tenant.pk,
+        target_type=target_type,
+        target_id=target_id,
+        via=security_log.through(),
+        **(security_log.person(actor_user) or {}),
     )
     return WorkspaceAuditLog.objects.create(
         tenant=tenant,

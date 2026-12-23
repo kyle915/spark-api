@@ -74,8 +74,9 @@ def photon_geocode_feature(
         data = resp.json()
     except (httpx.HTTPError, ValueError) as exc:
         # httpx.HTTPError covers transport + status errors; ValueError covers
-        # a non-JSON body. Best-effort: log and signal "skip".
-        logger.warning("Photon geocode failed for %r: %s", address, exc)
+        # a non-JSON body. Best-effort: log and signal "skip". The error's own
+        # text repeats the address that was looked up.
+        logger.warning("Photon geocode failed: %s", type(exc).__name__)
         return None
 
     features = (data or {}).get("features") or []
@@ -152,7 +153,7 @@ def photon_state_for_address(
         resp.raise_for_status()
         data = resp.json()
     except (httpx.HTTPError, ValueError) as exc:
-        logger.warning("Photon state lookup failed for %r: %s", address, exc)
+        logger.warning("Photon state lookup failed: %s", type(exc).__name__)
         return None
 
     features = (data or {}).get("features") or []
@@ -270,7 +271,7 @@ def photon_reverse(
         resp.raise_for_status()
         data = resp.json()
     except (httpx.HTTPError, ValueError) as exc:
-        logger.warning("Photon reverse failed for %s,%s: %s", lat, lng, exc)
+        logger.warning("Photon reverse failed: %s", type(exc).__name__)
         return None
 
     features = (data or {}).get("features") or []

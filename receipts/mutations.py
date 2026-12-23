@@ -23,6 +23,7 @@ from receipts.queries import (
     _enforce_client_tenant,
     _require_admin_or_client,
 )
+from utils import security_log
 from utils.gcs import download_blob_bytes
 from utils.stored_links import (
     CATALOG_PICTURE_FOLDERS,
@@ -912,6 +913,7 @@ class ReceiptMutations:
                 if explicit_ids is not None:
                     qs = qs.filter(id__in=explicit_ids)
                 rows = list(qs.order_by("submitted_at")[:1000])
+                security_log.note_brand_of(*rows)
                 return build_paypal_mass_pay_csv(rows)
 
             csv_text, row_count, skipped_count, total_amt = await sync_to_async(

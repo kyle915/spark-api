@@ -33,6 +33,7 @@ from recaps.client_deck_schema import (
     _no_draft,
     _Staff,
 )
+from utils import security_log
 from utils.graphql.permissions import StrictIsAuthenticated
 
 logger = logging.getLogger(__name__)
@@ -162,6 +163,7 @@ class ClientRecapDeckQueries:
         draft, status = await run_offthread(_load)
         if draft is None:
             return _pdf_denied()
+        security_log.note_brand_of(draft)
         if not is_staff:
             from recap_decks.models import ClientRecapDeck
 

@@ -20,11 +20,13 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from typing import Any, Iterable
 
 from asgiref.sync import sync_to_async
 from django.conf import settings
 from graphql import (
+    BooleanValueNode,
     ExecutionResult as GraphQLExecutionResult,
     FieldNode,
     FragmentDefinitionNode,
@@ -44,6 +46,8 @@ from strawberry.extensions import (
     QueryDepthLimiter,
     SchemaExtension,
 )
+
+from utils import security_log_graphql
 
 from . import policy
 from .audit import record_audit, summarize_args
@@ -97,11 +101,33 @@ def _iter_fields(selection_set, fragments, _seen=None) -> Iterable[FieldNode]:
             yield from _iter_fields(fragments[name].selection_set, fragments, _seen)
 
 
-def _root_fields(op, fragments) -> list[FieldNode]:
+def _left_out(node, op, variables: dict) -> bool:
+    """Whether ``@skip`` or ``@include`` keeps this part of a request from running."""
+    for one in node.directives or ():
+        if one.name.value not in ("skip", "include") or not one.arguments:
+            continue
+        on = one.arguments[0].value
+        if isinstance(on, VariableNode):
+            name = on.name.value
+            if name in variables:
+                on = variables[name]
+            else:
+                on = next((v.default_value for v in op.variable_definitions or ()
+                           if v.variable.name.value == name), None)
+        on = on.value if isinstance(on, BooleanValueNode) else on is True
+        if on == (one.name.value == "skip"):
+            return True
+    return False
+
+
+def _root_fields(op, fragments, variables: dict | None = None) -> list[FieldNode]:
+    """The fields at the top of a request; with ``variables``, the ones that run."""
     out: list[FieldNode] = []
 
     def collect(selection_set, seen):
         for sel in selection_set.selections:
+            if variables is not None and _left_out(sel, op, variables):
+                continue
             if isinstance(sel, FieldNode):
                 out.append(sel)
             elif isinstance(sel, InlineFragmentNode):
@@ -124,6 +150,22 @@ def _args(field: FieldNode, variables: dict | None) -> dict[str, Any]:
         except Exception:  # noqa: BLE001 - defensive: never fail the request here
             out[arg.name.value] = None
     return out
+
+
+def _asked(roots: list[FieldNode], variables) -> list[security_log_graphql.Asked]:
+    """Each root field with its own arguments, for the activity log."""
+    return [
+        security_log_graphql.Asked(
+            f.name.value, f.alias.value if f.alias else f.name.value, _args(f, variables)
+        )
+        for f in roots
+    ]
+
+
+def _whose(identity: Identity) -> security_log_graphql.Whose:
+    return security_log_graphql.Whose(
+        identity.brands, any_brand=identity.is_admin or not identity.is_authenticated
+    )
 
 
 def _max_list_len(value: Any) -> int:
@@ -208,6 +250,8 @@ class GuardrailsExtension(SchemaExtension):
     schema_label = "clients"
     enforce_ambassador_scraping = True
     enforce_client_page_cap = True
+    # Whether this operation already has its activity log line.
+    _in_log = False
 
     # ---- token limit ------------------------------------------------------
     def on_parse(self):
@@ -229,7 +273,14 @@ class GuardrailsExtension(SchemaExtension):
 
     # ---- complexity error tagging --------------------------------------
     def on_operation(self):
-        yield
+        try:
+            yield
+        finally:
+            self._not_run()
+
+    def _not_run(self) -> None:
+        """Name the reason, and write the activity log line, for text that
+        never got as far as ``on_execute``."""
         ctx = self.execution_context
         for err in list(ctx.pre_execution_errors or []):
             msg = getattr(err, "message", "") or ""
@@ -237,13 +288,25 @@ class GuardrailsExtension(SchemaExtension):
                 ext = dict(err.extensions or {})
                 ext.setdefault("code", "QUERY_TOO_COMPLEX")
                 err.extensions = ext
+        if not self._in_log:
+            errors = ctx.pre_execution_errors or getattr(ctx.result, "errors", None)
+            if errors:
+                security_log_graphql.refused(self.schema_label, self._name(), errors[0])
+
+    def _name(self) -> str | None:
+        try:
+            return self.execution_context.operation_name
+        except Exception:  # noqa: BLE001 - nothing to read a name from
+            return None
 
     # ---- main hook -------------------------------------------------------
     async def on_execute(self):
+        began = time.perf_counter()
+        ctx = self.execution_context
         if not getattr(settings, "ABUSE_GUARDRAILS_ENABLED", True):
             yield
+            await self._log_unguarded(began)
             return
-        ctx = self.execution_context
         request = getattr(ctx.context, "request", None)
         if request is None and isinstance(ctx.context, dict):
             request = ctx.context.get("request")
@@ -269,6 +332,17 @@ class GuardrailsExtension(SchemaExtension):
 
         lim = policy.limits()
         root_args = {f.name.value: _args(f, variables) for f in roots}
+        asked = _asked(roots, variables)
+        # What is left after @skip and @include, for the activity log. The limits
+        # count every field.
+        run_fields = _root_fields(op, fragments, variables)
+        to_run = _asked(run_fields, variables)
+        run_names = {one.name for one in to_run}
+        log_label = op_label if ctx.operation_name else min(run_names, default=op_label)
+        who = {"user_id": identity.user_id, "role": identity.role_slug, "staff": identity.is_admin}
+        who = who if identity.is_authenticated else {}
+        whose = _whose(identity)
+        security_log_graphql.started(who, run_names)
 
         async def _preflight():
             # 1) introspection — staff/spark-admin only (DEBUG keeps old behaviour)
@@ -340,16 +414,44 @@ class GuardrailsExtension(SchemaExtension):
             # execution when a result is already set, and every other
             # extension (e.g. the optimizer) unwinds normally.
             ctx.result = GraphQLExecutionResult(data=None, errors=[err])
+            self._in_log = True
+            await sync_to_async(security_log_graphql.refused)(
+                self.schema_label, op_label, err, who=who, asked=asked, whose=whose, began=began,
+            )
             yield
             return
 
         yield
 
-        # 5) after execution: usage, audit, BA reads (never raises)
+        # 5) after execution: activity log, usage, audit, BA reads (never raises)
+        self._in_log = True
+        kind = op.operation.value
+
+        def _finish():
+            security_log_graphql.finished(
+                self.schema_label, log_label, kind, to_run, ctx.result,
+                who=who, whose=whose, began=began,
+            )
+            self._after(identity, op_label, run_fields, variables, ip, ua, fragments)
+
         try:
-            await sync_to_async(self._after)(identity, op_label, roots, root_args, ip, ua, fragments)
+            await sync_to_async(_finish)()
         except Exception:  # noqa: BLE001
             logger.warning("guardrail post-processing failed", exc_info=True)
+
+    async def _log_unguarded(self, began: float) -> None:
+        """The activity log does not stop when the guardrails are switched off."""
+        ctx = self.execution_context
+        document = ctx.graphql_document
+        op = _operation(document, self._name()) if document is not None else None
+        if op is None:
+            return
+        self._in_log = True
+        to_run = _root_fields(op, _fragments(document), ctx.variables or {})
+        await sync_to_async(security_log_graphql.finished)(
+            self.schema_label, self._name(), op.operation.value,
+            _asked(to_run, ctx.variables), ctx.result, began=began,
+        )
 
     # ---- helpers ---------------------------------------------------------
     def _rules(self, identity: Identity, ip: str, root_names: set, root_args: dict, lim):
@@ -485,13 +587,14 @@ class GuardrailsExtension(SchemaExtension):
                             except ValueError:
                                 pass
 
-    def _after(self, identity, op_label, roots, root_args, ip, ua, fragments):
+    def _after(self, identity, op_label, roots, variables, ip, ua, fragments):
         ctx = self.execution_context
         result = ctx.result
         data = getattr(result, "data", None) or {}
         errors = getattr(result, "errors", None) or []
         error_paths = {str(e.path[0]) for e in errors if getattr(e, "path", None)}
-        paged = any(_is_paged(a or {}) for a in root_args.values())
+        asked = [(field, _args(field, variables)) for field in roots]
+        paged = any(_is_paged(args) for _, args in asked)
 
         size = 0
         if not identity.is_admin and data:
@@ -503,7 +606,7 @@ class GuardrailsExtension(SchemaExtension):
                      response_bytes=size)
 
         gschema = ctx.schema._schema if hasattr(ctx.schema, "_schema") else None
-        for field in roots:
+        for field, args in asked:
             name = field.name.value
             resp_key = field.alias.value if field.alias else name
             kind = None
@@ -515,9 +618,8 @@ class GuardrailsExtension(SchemaExtension):
                 kind = "download_url"
             value = data.get(resp_key) if isinstance(data, dict) else None
             if kind:
-                args = root_args.get(name) or {}
                 success = resp_key not in error_paths and value is not None
-                if isinstance(value, dict) and value.get("success") is False:
+                if security_log_graphql.said_no(resp_key, value):
                     success = False
                 record_audit(
                     kind, name, identity=identity, params=summarize_args(args),
@@ -540,7 +642,7 @@ class GuardrailsExtension(SchemaExtension):
                     record_ambassador_reads(identity, keys, name)
                     if name in policy.AMBASSADOR_LIST_FIELDS:
                         record_audit("ambassador_read", name, identity=identity,
-                                     params=summarize_args(root_args.get(name) or {}),
+                                     params=summarize_args(args),
                                      row_count=len(keys), ip=ip, ua=ua)
 
     @staticmethod

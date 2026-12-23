@@ -22,6 +22,7 @@ from django_rq import job
 from django.core.mail import EmailMultiAlternatives
 from rq import Retry
 
+from utils import security_log
 from utils.email_suppression import filter_suppressed_recipients
 from utils.notification_prefs import drop_muted_recipients
 from utils.outbound import block_if_suppressed
@@ -206,6 +207,9 @@ class Envelope:
     headers: dict = {}
     html: str = ""
     attachments: list[dict[str, Any]] = []
+    # Which email this is (the mailer's class name). Log lines name this and
+    # never the subject, which holds names, stores and brands.
+    kind: str = ""
 
     def __init__(self, **kwargs: Any) -> None:
         """
@@ -220,6 +224,7 @@ class Envelope:
         self.headers = kwargs.get("headers", self.headers)
         self.html = kwargs.get("html", self.html)
         self.attachments = kwargs.get("attachments", self.attachments)
+        self.kind = kwargs.get("kind", self.kind)
 
     def get_template(self) -> Template:
         """
@@ -285,6 +290,8 @@ class Envelope:
             "template": self.template,
             "headers": self.headers,
         }
+        if self.kind:
+            payload["kind"] = self.kind
         if self.cc_emails:
             payload["cc"] = self.cc_emails
         if self.attachments:
@@ -311,6 +318,7 @@ class Envelope:
             headers=payload.get("headers"),
             html=payload.get("html"),
             attachments=payload.get("attachments", []),
+            kind=payload.get("kind", ""),
         )
 
 
@@ -337,8 +345,8 @@ def _skip_if_no_recipients(envelope: Envelope) -> bool:
     if _deliverable_recipient_emails(envelope.to_emails, field="to"):
         return False
     logger.info(
-        "Mail send skipped — no valid recipients for subject=%r",
-        envelope.subject,
+        "Mail send skipped — no valid recipients for kind=%s",
+        envelope.kind,
     )
     return True
 
@@ -366,7 +374,7 @@ def _is_resend_transport_error(exc: Exception) -> bool:
     return getattr(exc, "error_type", None) == "HttpClientError"
 
 
-def _send_with_retry(params):
+def _send_with_retry(params, kind: str = ""):
     """Send through Resend, trying again when it cannot be reached.
 
     A read timeout does not say whether Resend took the message, so every
@@ -382,11 +390,25 @@ def _send_with_retry(params):
             if not _is_resend_transport_error(exc):
                 raise
             logger.warning(
-                "Resend unreachable for subject=%r, trying again in %ss: %s",
-                params.get("subject"), wait, exc,
+                "Resend unreachable for kind=%s, trying again in %ss: %s",
+                kind, wait, exc,
             )
             time.sleep(wait)
     return resend.Emails.send(params, options)
+
+
+def _email_line(envelope: Envelope, count: int, send_id) -> None:
+    """The provider's own list, looked up by this id, has the addresses."""
+    security_log.emit(
+        "email.sent",
+        severity="INFO" if send_id else "WARNING",
+        result="ok" if send_id else "failed",
+        email_kind=envelope.kind or None,
+        recipient_count=count,
+        provider_id=send_id,
+        via=security_log.through(),
+        **(security_log.signed_in_person() or {}),
+    )
 
 
 class ResendMailDriver(MailDriver):
@@ -398,8 +420,8 @@ class ResendMailDriver(MailDriver):
         to_emails = _deliverable_recipient_emails(envelope.to_emails, field="to")
         if not to_emails:
             logger.info(
-                "Resend send skipped — no valid recipients for subject=%r",
-                envelope.subject,
+                "Resend send skipped — no valid recipients for kind=%s",
+                envelope.kind,
             )
             return None
         params: resend.Emails.SendParams = {
@@ -417,7 +439,7 @@ class ResendMailDriver(MailDriver):
             params["cc"] = cc_emails
         if envelope.attachments:
             params["attachments"] = json_safe_attachments(envelope.attachments)
-        result = _send_with_retry(params)
+        result = _send_with_retry(params, envelope.kind)
         # When the API key is invalid or the FROM domain isn't verified,
         # the SDK still returns a payload (no exception) but `id` is
         # missing — without this check that's a SILENT failure: the caller
@@ -433,14 +455,13 @@ class ResendMailDriver(MailDriver):
         )
         if not send_id:
             logger.error(
-                "Resend send FAILED (no id in response) to=%s subject=%r result=%s",
-                envelope.to_emails, envelope.subject, result,
+                "Resend send FAILED (no id in response) kind=%s to_domains=%s result=%s",
+                envelope.kind, _recipient_domains(to_emails), result,
             )
+            _email_line(envelope, len(to_emails) + len(cc_emails), None)
             return False
-        logger.info(
-            "Resend send to=%s subject=%r id=%s",
-            envelope.to_emails, envelope.subject, send_id,
-        )
+        logger.info("Resend send kind=%s id=%s", envelope.kind, send_id)
+        _email_line(envelope, len(to_emails) + len(cc_emails), send_id)
         return True
 
 
@@ -453,8 +474,8 @@ class MailpitMailDriver(MailDriver):
         to_emails = _deliverable_recipient_emails(envelope.to_emails, field="to")
         if not to_emails:
             logger.info(
-                "Mailpit send skipped — no valid recipients for subject=%r",
-                envelope.subject,
+                "Mailpit send skipped — no valid recipients for kind=%s",
+                envelope.kind,
             )
             return None
         html_content = envelope.render_template()
@@ -535,12 +556,10 @@ def send_email_task(payload: dict) -> None:
             return
         driver = MailDrivers()
         driver.send(envelope)
-        logger.info(
-            f"Successfully sent email to {envelope.to_emails} with subject: {envelope.subject}")
+        logger.info("Successfully sent email kind=%s", envelope.kind)
 
     except Exception as exc:
-        logger.error(
-            f"Error sending email to {payload['to']} with subject '{payload['subject']}': {exc}")
+        logger.error("Error sending email kind=%s: %s", payload.get("kind"), exc)
         # RQ will automatically retry on exception (up to max retries with exponential backoff)
         raise
 
@@ -614,6 +633,7 @@ class Mailer:
         context.setdefault("EMAIL_LOGO_CID", settings.EMAIL_LOGO_CID)
         context.setdefault("EMAIL_LOGO_URL", settings.EMAIL_LOGO_URL)
         envelope.context = context
+        envelope.kind = envelope.kind or type(self).__name__
 
         attachments = list(envelope.attachments or [])
         logo_cid = settings.EMAIL_LOGO_CID
@@ -690,8 +710,8 @@ class Mailer:
                 if _is_placeholder_resend_rejection(inline_exc):
                     logger.warning(
                         "Inline mail send skipped placeholder recipient "
-                        "subject=%r to_domains=%s: %s",
-                        envelope.subject,
+                        "kind=%s to_domains=%s: %s",
+                        envelope.kind,
                         _recipient_domains(envelope.to_emails),
                         inline_exc,
                     )
@@ -721,8 +741,8 @@ class Mailer:
             # we don't 500 the user-facing mutation.
             logger.warning(
                 "Mail queue unreachable (%s); falling back to inline send "
-                "for subject=%r to=%s",
-                exc, envelope.subject, envelope.to_emails,
+                "for kind=%s",
+                exc, envelope.kind,
             )
             try:
                 return self.get_driver().send(envelope)
@@ -730,8 +750,8 @@ class Mailer:
                 if _is_placeholder_resend_rejection(inline_exc):
                     logger.warning(
                         "Inline mail fallback skipped placeholder recipient "
-                        "subject=%r to_domains=%s: %s",
-                        envelope.subject,
+                        "kind=%s to_domains=%s: %s",
+                        envelope.kind,
                         _recipient_domains(envelope.to_emails),
                         inline_exc,
                     )

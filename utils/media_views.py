@@ -34,7 +34,7 @@ from django.core.cache import cache
 from django.http import HttpRequest, HttpResponse, HttpResponseRedirect
 from django.views.decorators.http import require_GET
 
-from utils import private_media
+from utils import private_media, security_log
 from utils.gcs import (
     blob_exists,
     extract_blob_name_from_url,
@@ -82,6 +82,7 @@ def play_video(request: HttpRequest) -> HttpResponse:
     blob = _safe_blob(raw)
     if blob is None:
         return HttpResponse(status=400)
+    security_log.note_file(blob)
 
     content_type = playback_content_type(blob)
     if not content_type:
@@ -131,6 +132,7 @@ def _play_private(raw: str) -> HttpResponse:
     blob, status = resolve_requested_blob(raw)
     if blob is None:
         return HttpResponse(status=status)
+    security_log.note_file(blob)
     content_type = playback_content_type(blob)
     if not content_type:
         return HttpResponse(status=404)
@@ -217,6 +219,7 @@ def _media_object_sync(request: HttpRequest, token: str, name: str = "") -> Http
         return HttpResponse(status=410)
     except private_media.TokenError:
         return HttpResponse(status=404)
+    security_log.note_file(blob)
 
     if request.GET.get("w"):
         from utils.thumb_views import (

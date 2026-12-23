@@ -37,6 +37,7 @@ from django.db.models import QuerySet
 from django.utils import timezone
 
 from recaps import report_service
+from recaps.aggregates import client_open_q
 from recaps.ai_report_briefs import ReportAiBrief
 from recaps.photo_reuse import photo_reuse_checks
 from recaps.recap_quality import recap_quality_flags
@@ -83,6 +84,7 @@ from recaps.tenant_overview import (
     tenant_trend_program,
     window_to_inclusive_dates,
 )
+from utils import security_log
 from utils.ai_text import (
     AiUnavailable,
     generate_structured_answer,
@@ -164,8 +166,8 @@ def _caller_distributor_ids(
 def _recaps_open_to(
     user: Any, tenant_id: int, *, is_custom: bool, own_only: bool
 ) -> QuerySet:
-    """The recaps of one brand that a login outside Ignite can open: approved
-    and not archived, a distributor login's own events only. ``own_only`` is
+    """The recaps of one brand that a login outside Ignite can open: those
+    ``client_open_q`` keeps, a distributor login's own events only. ``own_only`` is
     an ambassador's login, which opens the recaps it filed in any state."""
     from events.distributor_scope import recap_distributor_q, user_distributor_ids
     from recaps.models import CustomRecap, Recap
@@ -177,7 +179,7 @@ def _recaps_open_to(
     )
     if own_only:
         return rows.filter(ambassador__user_id=user.pk)
-    rows = rows.filter(approved=True, archived_at__isnull=True)
+    rows = rows.filter(client_open_q())
     distributor_ids = user_distributor_ids(user, tenant_id, is_admin=False)
     return rows.filter(recap_distributor_q(distributor_ids)) if distributor_ids else rows
 
@@ -6881,6 +6883,7 @@ class ScheduledReportMutations:
             return fail("No expense receipts or spend in that range.")
 
         csv_text = build_expense_rows_csv(rows)
+        security_log.note(rows=len(rows))
 
         # Fan out the image downloads + HEIC/JPEG downscaling, then render + upload.
         def _fetch_images() -> dict[str, bytes]:

@@ -17,6 +17,8 @@ from typing import Any
 from asgiref.sync import sync_to_async
 from django.db import DatabaseError
 
+from utils import security_log
+
 from .identity import Identity, client_ip, resolve_identity, user_agent
 
 logger = logging.getLogger("spark.abuse")
@@ -57,6 +59,17 @@ def record_audit(kind: str, operation: str, *, user=None, identity: Identity | N
         if identity is None and user is not None:
             identity = resolve_identity(user)
         user_id = identity.user_id if identity else getattr(user, "pk", None)
+        security_log.emit(
+            "audit.noted",
+            place=True,
+            kind=kind,
+            operation=operation,
+            user_id=user_id,
+            staff=bool(identity.is_admin) if identity else None,
+            tenant_id=tenant_id,
+            rows=row_count,
+            result="ok" if success else "refused",
+        )
         entry = AuditLogEntry.objects.create(
             user_id=user_id,
             user_email=(identity.email if identity else getattr(user, "email", "") or "")[:254],

@@ -48,7 +48,7 @@ from django.http import HttpRequest, HttpResponse, HttpResponseRedirect
 from django.views.decorators.http import require_GET
 from PIL import UnidentifiedImageError
 
-from utils import private_media
+from utils import private_media, security_log
 from utils.gcs import (
     IMMUTABLE_CACHE_CONTROL,
     blob_exists,
@@ -496,7 +496,7 @@ def ensure_photo_thumbs(
             clean, data, tuple(missing), prefer_webp=prefer_webp
         )
     except Exception:  # noqa: BLE001
-        logger.warning("ensure_photo_thumbs failed for blob=%r", clean, exc_info=True)
+        logger.warning("ensure_photo_thumbs failed for blob=%.200r", clean, exc_info=True)
         return []
 
 
@@ -617,6 +617,7 @@ async def thumb(request: HttpRequest) -> HttpResponse:
     blob, status = resolve_requested_blob(request.GET.get("path") or "")
     if blob is None:
         return HttpResponse(status=status)
+    security_log.note_file(blob)
     if blob.startswith("thumbs/"):
         return HttpResponse(status=400)
 

@@ -18,6 +18,7 @@ from recaps import co_activation
 from recaps import types
 from recaps import models
 from recaps import inputs
+from recaps.aggregates import client_can_open
 from recaps.signoff import SignoffIncomplete, assert_recap_signoff, stored_signoff_value
 from recaps.spend_amount import SpendAmountNeedsCents, guard_spend_amount
 from recaps import heic_conversion
@@ -35,6 +36,7 @@ from events.distributor_scope import refuse_distributor_write
 from events.plan_results import auto_attach_quietly
 from jobs.models import Job, AmbassadorJob
 from tenants.models import Role, TenantedUser, Tenant
+from utils import security_log, security_log_records
 from utils.graphql.inputs import SparkGraphQLInput
 from utils.graphql.permissions import (
     IsSparkAdminAccess,
@@ -90,6 +92,7 @@ from recaps.mutation_parts.pdf_helpers import (  # noqa: F401, E402
 )
 from recaps.mutation_parts.notify import (  # noqa: F401, E402
     _compute_recap_data_quality_flags,
+    _dispatch_recap_approved_webhooks,
     _guard_recap_data_quality,
     _kick_recap_approved_notify,
     _kick_torch_portal_recap_submit_notify,
@@ -2290,6 +2293,13 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                         except SignoffIncomplete as exc:
                             raise GraphQLError(str(exc)) from exc
 
+                        if (stored_value or "") != (previous_value or ""):
+                            security_log_records.touched(
+                                "recaps.CustomRecap",
+                                custom_recap.pk,
+                                [f"answer:{custom_field.id}"],
+                                tenant_id=custom_recap.tenant_id,
+                            )
                         if custom_field_value:
                             custom_field_value.value = stored_value
                             custom_field_value.updated_by = self.user
@@ -2316,6 +2326,15 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                                 id__in=final_custom_field_value_ids
                             )
                         )
+                    removed = custom_field_values_to_delete.values_list(
+                        "custom_field_id", flat=True
+                    )
+                    security_log_records.touched(
+                        "recaps.CustomRecap",
+                        custom_recap.pk,
+                        [f"answer:{field_id}" for field_id in removed],
+                        tenant_id=custom_recap.tenant_id,
+                    )
                     custom_field_values_to_delete.delete()
 
                     from recaps.types import _consumers_sampled_from_fields
@@ -3264,6 +3283,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         user = self.user
         if user is None:
             raise GraphQLError("Authentication required.")
+        security_log.note_brand(tenant_id)
 
         # Admins (staff / superuser / spark-admin / @igniteproductions.co)
         # bypass the per-tenant check. Resolved from the DB row, not the
@@ -4235,56 +4255,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                     "recap-approved notification failed for recap=%s", recap.id
                 )
             await _notify_recap_approved_to_ambassador_by_push(recap)
-            try:
-                from pilot.webhooks import dispatch_webhook_event
-
-                ev = getattr(recap, "event", None)
-                await sync_to_async(dispatch_webhook_event, thread_sensitive=True)(
-                    tenant_id=getattr(ev, "tenant_id", None),
-                    event_type="recap.approved",
-                    data={
-                        "recapUuid": str(recap.uuid),
-                        "kind": "legacy",
-                        "storeName": (
-                            getattr(getattr(recap, "retailer", None), "name", None)
-                            or getattr(ev, "name", None)
-                            or recap.name
-                            or ""
-                        ),
-                        "eventDate": (
-                            ev.date.date().isoformat()
-                            if getattr(ev, "date", None)
-                            else ""
-                        ),
-                        "approvedAt": (
-                            recap.approved_at.isoformat() if recap.approved_at else ""
-                        ),
-                    },
-                )
-                await sync_to_async(dispatch_webhook_event, thread_sensitive=True)(
-                    tenant_id=getattr(ev, "tenant_id", None),
-                    event_type="event.completed",
-                    data={
-                        "eventUuid": str(ev.uuid) if ev is not None else "",
-                        "recapUuid": str(recap.uuid),
-                        "storeName": (
-                            getattr(getattr(recap, "retailer", None), "name", None)
-                            or getattr(ev, "name", None)
-                            or recap.name
-                            or ""
-                        ),
-                        "eventDate": (
-                            ev.date.date().isoformat()
-                            if getattr(ev, "date", None)
-                            else ""
-                        ),
-                        "completedAt": (
-                            recap.approved_at.isoformat() if recap.approved_at else ""
-                        ),
-                    },
-                )
-            except Exception:  # noqa: BLE001
-                logger.debug("recap.approved webhook skipped recap=%s", recap.id)
+            await _dispatch_recap_approved_webhooks(recap, "legacy")
             try:
                 from events.recap_store_geocoder import schedule_event_store_resolution
 
@@ -4415,62 +4386,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                     "recap-approved notification failed for custom_recap=%s",
                     custom_recap.id,
                 )
-            try:
-                from pilot.webhooks import dispatch_webhook_event
-
-                ev = getattr(custom_recap, "event", None)
-                await sync_to_async(dispatch_webhook_event, thread_sensitive=True)(
-                    tenant_id=custom_recap.tenant_id,
-                    event_type="recap.approved",
-                    data={
-                        "recapUuid": str(custom_recap.uuid),
-                        "kind": "custom",
-                        "storeName": (
-                            getattr(getattr(custom_recap, "retailer", None), "name", None)
-                            or getattr(ev, "name", None)
-                            or custom_recap.name
-                            or ""
-                        ),
-                        "eventDate": (
-                            ev.date.date().isoformat()
-                            if getattr(ev, "date", None)
-                            else ""
-                        ),
-                        "approvedAt": (
-                            custom_recap.approved_at.isoformat()
-                            if custom_recap.approved_at
-                            else ""
-                        ),
-                    },
-                )
-                await sync_to_async(dispatch_webhook_event, thread_sensitive=True)(
-                    tenant_id=custom_recap.tenant_id,
-                    event_type="event.completed",
-                    data={
-                        "eventUuid": str(ev.uuid) if ev is not None else "",
-                        "recapUuid": str(custom_recap.uuid),
-                        "storeName": (
-                            getattr(getattr(custom_recap, "retailer", None), "name", None)
-                            or getattr(ev, "name", None)
-                            or custom_recap.name
-                            or ""
-                        ),
-                        "eventDate": (
-                            ev.date.date().isoformat()
-                            if getattr(ev, "date", None)
-                            else ""
-                        ),
-                        "completedAt": (
-                            custom_recap.approved_at.isoformat()
-                            if custom_recap.approved_at
-                            else ""
-                        ),
-                    },
-                )
-            except Exception:  # noqa: BLE001
-                logger.debug(
-                    "recap.approved webhook skipped custom_recap=%s", custom_recap.id
-                )
+            await _dispatch_recap_approved_webhooks(custom_recap, "custom")
             try:
                 from inventory.service import decrement_stock_for_approved_recap
 
@@ -5114,10 +5030,10 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             recap=recap,
         )
 
-        # Client-only callers never share unapproved recaps — same posture
-        # as the read resolvers (drafts return None for them). Admins keep
-        # today's behavior: every recap is shareable.
-        if not getattr(recap, "approved", False):
+        # Client-only callers share only what they can open — same posture
+        # as the read resolvers (anything else returns None for them). Admins
+        # keep today's behavior: every recap is shareable.
+        if not await sync_to_async(client_can_open)(recap):
             role_slug, is_staff, is_super, email = (
                 await resolve_request_user_access(self.user)
             )
@@ -5151,8 +5067,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 sent += 1
             except Exception:
                 logger.exception(
-                    "share_recap_by_email: send failed to %s recap=%s",
-                    recipient,
+                    "share_recap_by_email: send failed recap=%s",
                     getattr(recap, "id", None),
                 )
         if sent == 0:
@@ -5213,8 +5128,8 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         if len(clean) > 10:
             raise GraphQLError("Share with up to 10 recipients at a time.")
 
-        # Resolve the caller's access tier once — the unapproved gate
-        # below only applies to non-admins (clients never see drafts).
+        # Resolve the caller's access tier once — the gate below only
+        # applies to non-admins (clients share only what they can open).
         role_slug, is_staff, is_super, email = (
             await resolve_request_user_access(self.user)
         )
@@ -5242,7 +5157,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 block_ambassadors=True,
                 recap=recap,
             )
-            if not recap.approved and not caller_is_admin:
+            if not caller_is_admin and not await sync_to_async(client_can_open)(recap):
                 raise GraphQLError("Recap not found.")
             token = make_recap_token("legacy", int(recap.id))
             items.append((recap, f"{base}/r/{token}"))
@@ -5267,7 +5182,9 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 record_label="Custom recap",
                 recap=custom_recap,
             )
-            if not custom_recap.approved and not caller_is_admin:
+            if not caller_is_admin and not await sync_to_async(client_can_open)(
+                custom_recap
+            ):
                 raise GraphQLError("Custom recap not found.")
             token = make_recap_token("custom", int(custom_recap.id))
             items.append((custom_recap, f"{base}/r/{token}"))
@@ -5292,8 +5209,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 sent += 1
             except Exception:
                 logger.exception(
-                    "share_recaps_by_email: send failed to %s (%d recaps)",
-                    recipient,
+                    "share_recaps_by_email: send failed (%d recaps)",
                     len(items),
                 )
         if sent == 0:
@@ -5995,8 +5911,8 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         # this method.
         #   - Ignite admins (DB-backed `_is_admin_access`, never the
         #     unhydrated JWT role) may bundle any recaps.
-        #   - Clients keep only APPROVED, un-archived recaps in a tenant they
-        #     are an active member of (what their recap list shows them).
+        #   - Clients keep only the recaps their own list shows them, in a
+        #     tenant they are an active member of.
         #   - Everyone else (brand ambassadors, a removed admin) gets
         #     nothing.
         # An out-of-scope id is dropped exactly like an id that doesn't
@@ -6005,12 +5921,17 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         scope = await self._export_scope()
         if scope == EXPORT_SCOPE_CLIENT:
             member_tenant_ids = await self._caller_member_tenant_ids()
-            ordered = [
-                (k, obj)
-                for (k, obj) in ordered
-                if self._recap_within_tenants(obj, member_tenant_ids)
-                and self._client_visible_recap(obj)
-            ]
+
+            @sync_to_async
+            def _open_to_client():
+                return [
+                    (k, obj)
+                    for (k, obj) in ordered
+                    if self._recap_within_tenants(obj, member_tenant_ids)
+                    and client_can_open(obj)
+                ]
+
+            ordered = await _open_to_client()
             own_events = await self._own_distributor_event_ids(
                 [getattr(obj, "event_id", None) for _k, obj in ordered]
             )

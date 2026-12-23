@@ -20,8 +20,8 @@ from django.template.loader import render_to_string  # noqa: E402
 
 
 class FakeUser:
-    first_name = "Ross"
-    email = "ross@liquid-death.com"
+    first_name = "Pat"
+    email = "pat@brand-mail.test"
 
 
 TOK = "eyJ1Ijo0MiwiZSI6InJvc3NAbGlxdWlkLWRlYXRoLmNvbSIsImsiOiJpbnZpdGUifQ:1tAbCd:xK9mQ2vR8sL4nP7wY3jH6gF0dS5aZ1bN2cV8xM4qW7eR"
@@ -29,7 +29,7 @@ BASE = "https://admin.igniteproductions.co"
 
 invite_ctx = {
     "user": FakeUser(),
-    "first_name": "Ross",
+    "first_name": "Pat",
     "tenant_name": "Liquid Death",
     "set_password_link": f"{BASE}/reset-password/{TOK}",
     "magic_link": f"{BASE}/magic/{TOK}",
@@ -42,7 +42,7 @@ invite_ctx = {
 
 magic_ctx = {
     "user": FakeUser(),
-    "first_name": "Ross",
+    "first_name": "Pat",
     "link": f"{BASE}/magic/{TOK}",
     "expires_minutes": 30,
 }

@@ -259,9 +259,8 @@ async def resolve_request_user_access(user, *, request=None):
         # so an Ignite-domain email gets no domain grant on this path.
         logger.warning(
             "resolve_request_user_access: no DB user "
-            "(pk=%r email=%r type=%s authed=%s)",
+            "(pk=%r type=%s authed=%s)",
             pk,
-            req_email,
             type(user).__name__,
             getattr(user, "is_authenticated", None),
         )

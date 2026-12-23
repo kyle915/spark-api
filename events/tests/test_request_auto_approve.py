@@ -301,6 +301,16 @@ class TestRequestAutoApprove(EventsGraphQLTestCase):
         return payload
 
     @staticmethod
+    def _assert_team_and_requestor_copies(approved_cls):
+        """The brand's list gets the details, the requestor a copy without them."""
+        team, requestor = (call.kwargs for call in approved_cls.call_args_list)
+        assert team["to_emails"] + team["cc_emails"] == _cc_with_standing(BRAND_CC)
+        assert team["listed_only"] is False
+        assert requestor["to_emails"] == ["buyer@store.com"]
+        assert requestor["cc_emails"] == []
+        assert requestor["listed_only"] is True
+
+    @staticmethod
     async def _event_for(uuid):
         return (
             await em.Event.objects.select_related("status")
@@ -334,15 +344,16 @@ class TestRequestAutoApprove(EventsGraphQLTestCase):
         ).afirst()
         assert log is not None and "auto-approved" in log.summary
 
-        approved_cls.assert_called_once()
-        kwargs = approved_cls.call_args.kwargs
-        assert kwargs["to_emails"] == ["buyer@store.com"]
-        assert kwargs["cc_emails"] == _cc_with_standing(BRAND_CC)
-        assert kwargs["auto_approved"] is True
-        assert kwargs["brand_color"] == "#C8A058"
-        assert kwargs["request_again_url"].endswith("/spark-form/famus-energy")
-        assert kwargs["request_again_url"].startswith("https://client.igniteproductions.co")
-        mailer.send.assert_called_once()
+        self._assert_team_and_requestor_copies(approved_cls)
+        for call in approved_cls.call_args_list:
+            kwargs = call.kwargs
+            assert kwargs["auto_approved"] is True
+            assert kwargs["brand_color"] == "#C8A058"
+            assert kwargs["request_again_url"].endswith("/spark-form/famus-energy")
+            assert kwargs["request_again_url"].startswith(
+                "https://client.igniteproductions.co"
+            )
+        assert mailer.send.call_count == 2
         for cls in (created_cls, group_cls, rmm_cls, alert_cls):
             cls.assert_not_called()
 
@@ -368,14 +379,8 @@ class TestRequestAutoApprove(EventsGraphQLTestCase):
             uuid=payload["request"]["uuid"]
         )
         assert request.request_type.name == "Event Activation"
-        kwargs = approved_cls.call_args.kwargs
-        assert kwargs["to_emails"] == ["buyer@store.com"]
-        assert kwargs["cc_emails"] == _cc_with_standing(BRAND_CC)
-        for standing in ALWAYS_INCLUDE_INTERNAL_EMAILS:
-            assert standing in kwargs["cc_emails"]
-        for existing in BRAND_CC:
-            assert existing in kwargs["cc_emails"]
-        mailer.send.assert_called_once()
+        self._assert_team_and_requestor_copies(approved_cls)
+        assert mailer.send.call_count == 2
 
     def test_request_cc_roll_up_includes_standing_internal_for_any_tenant(self):
         from events.mutations import _get_request_cc_emails
@@ -413,7 +418,7 @@ class TestRequestAutoApprove(EventsGraphQLTestCase):
             request=request, tenant=self.wook
         ).aexists()
         assert await em.Event.objects.filter(request=request).acount() == 1
-        assert approved_cls.call_count == 1
+        self._assert_team_and_requestor_copies(approved_cls)
 
     @pytest.mark.asyncio
     async def test_public_form_without_flag_stays_pending(self):

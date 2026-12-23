@@ -1,5 +1,6 @@
 import datetime
 import logging
+from typing import Any
 
 from django.conf import settings
 
@@ -351,6 +352,23 @@ class RequestApprovedNotificationMailer(Mailer):
         )
 
 
+def _listed_details(request: models.Request) -> dict[str, Any]:
+    """What a mail to an address typed on a public form puts in place of the
+    typed details: the store picked from the brand's own list, or nothing."""
+    retailer = getattr(request, "retailer", None)
+    typed = (
+        "request", "requestor_name", "account_spend_amount", "event_assets_needed",
+        "load_in_time", "onsite_poc", "additional_team_details",
+        "cases_to_be_shipped", "request_notes",
+    )
+    return {
+        **dict.fromkeys(typed),
+        "first_name": "there",
+        "account_name": getattr(retailer, "name", None),
+        "full_address": getattr(retailer, "address", None),
+    }
+
+
 class RequestorRequestApprovedMailer(Mailer):
     def _build_logo_attachment(self):
         return None
@@ -365,11 +383,13 @@ class RequestorRequestApprovedMailer(Mailer):
         auto_approved: bool = False,
         brand_color: str | None = None,
         request_again_url: str | None = None,
+        listed_only: bool = False,
     ) -> None:
         self.request = request
         self.location = location
         self.to_emails = to_emails
         self.cc_emails = cc_emails or []
+        self.listed_only = listed_only
         self.brand_color = brand_color
         self.request_again_url = request_again_url
         # Used when the request has no approved_by User on it — e.g. the
@@ -491,6 +511,7 @@ class RequestorRequestApprovedMailer(Mailer):
                     self.request, "cases_to_be_shipped", None
                 ),
                 "request_notes": getattr(self.request, "notes", None),
+                **(_listed_details(self.request) if self.listed_only else {}),
             },
         )
 
@@ -817,10 +838,12 @@ class RequestorRequestCreatedMailer(Mailer):
         request: models.Request,
         location: models.Location | None,
         to_emails: list[str],
+        listed_only: bool = False,
     ) -> None:
         self.request = request
         self.location = location
         self.to_emails = to_emails
+        self.listed_only = listed_only
 
     def envelope(self) -> Envelope:
         offset = _get_timezone_offset_minutes(self.request)
@@ -904,6 +927,7 @@ class RequestorRequestCreatedMailer(Mailer):
                 "request_end_time": _format_dt_no_tz(
                     self.request.end_time, "%I:%M %p", offset
                 ),
+                **(_listed_details(self.request) if self.listed_only else {}),
             },
         )
 

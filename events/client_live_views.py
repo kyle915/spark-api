@@ -18,6 +18,8 @@ from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
+from utils import security_log
+
 from events.client_live_tokens import (
     BadSignature,
     SignatureExpired,
@@ -51,6 +53,7 @@ def public_client_live_view(request: HttpRequest, token: str) -> HttpResponse:
             {"error": "invalid", "message": "This link is invalid."}, status=400
         )
 
+    security_log.note(tenant_id=tenant_id)
     try:
         payload = _build(tenant_id)
     except Exception:  # noqa: BLE001

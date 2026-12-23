@@ -8,3 +8,6 @@ class TenantsConfig(AppConfig):
     def ready(self):
         """Import signals when app is ready."""
         import tenants.dashboard.signals  # noqa: F401
+        from utils import security_log_records
+
+        security_log_records.install()

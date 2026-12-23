@@ -23,12 +23,14 @@ from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
+from recaps.aggregates import client_can_open
 from recaps.recap_tokens import BadSignature, SignatureExpired, verify_recap_token
 from recaps.share_render import (
     load_shared_recap,
     recap_to_public_dict,
     render_shared_recap_pdf,
 )
+from utils import security_log
 from utils.abuse.identity import client_ip
 from utils.abuse.limiter import hit as limiter_hit
 
@@ -163,7 +165,8 @@ def public_recap_view(request: HttpRequest, token: str) -> HttpResponse:
     kind, recap_id = verified
 
     recap = load_shared_recap(kind, recap_id)
-    if recap is None or not _is_client_visible(recap):
+    security_log.note_record(recap)
+    if recap is None or not client_can_open(recap):
         resp = JsonResponse(
             {"error": "not_found", "message": "Recap not found."}, status=404
         )
@@ -221,7 +224,8 @@ def _public_recap_pdf_sync(request: HttpRequest, token: str) -> HttpResponse:
     kind, recap_id = verified
 
     recap = load_shared_recap(kind, recap_id)
-    if recap is None or not _is_client_visible(recap):
+    security_log.note_record(recap)
+    if recap is None or not client_can_open(recap):
         return JsonResponse(
             {"error": "not_found", "message": "Recap not found."}, status=404
         )
@@ -274,11 +278,6 @@ async def public_recap_pdf_view(request: HttpRequest, token: str) -> HttpRespons
     return await run_offthread(_public_recap_pdf_sync, request, token)
 
 
-def _is_client_visible(recap) -> bool:
-    """Clients only ever comment on approved, non-archived recaps."""
-    return bool(getattr(recap, "approved", False)) and getattr(recap, "archived_at", None) is None
-
-
 @csrf_exempt
 @require_http_methods(["POST"])
 def public_recap_comment_view(request: HttpRequest, token: str) -> HttpResponse:
@@ -290,7 +289,8 @@ def public_recap_comment_view(request: HttpRequest, token: str) -> HttpResponse:
         return verified
     kind, recap_id = verified
     recap = load_shared_recap(kind, recap_id)
-    if recap is None or not _is_client_visible(recap):
+    security_log.note_record(recap)
+    if recap is None or not client_can_open(recap):
         return JsonResponse(
             {"error": "not_found", "message": "Recap not found."}, status=404
         )
@@ -327,7 +327,8 @@ def public_recap_signoff_view(request: HttpRequest, token: str) -> HttpResponse:
         return verified
     kind, recap_id = verified
     recap = load_shared_recap(kind, recap_id)
-    if recap is None or not _is_client_visible(recap):
+    security_log.note_record(recap)
+    if recap is None or not client_can_open(recap):
         return JsonResponse(
             {"error": "not_found", "message": "Recap not found."}, status=404
         )
@@ -366,7 +367,8 @@ def public_recap_view_beacon(request: HttpRequest, token: str) -> HttpResponse:
     kind, recap_id = verified
 
     recap = load_shared_recap(kind, recap_id)
-    if recap is None or not _is_client_visible(recap):
+    security_log.note_record(recap)
+    if recap is None or not client_can_open(recap):
         resp = JsonResponse(
             {"error": "not_found", "message": "Recap not found."}, status=404
         )
@@ -458,7 +460,8 @@ def public_recap_inquiry_view(request: HttpRequest, token: str) -> HttpResponse:
     kind, recap_id = verified
 
     recap = load_shared_recap(kind, recap_id)
-    if recap is None or not _is_client_visible(recap):
+    security_log.note_record(recap)
+    if recap is None or not client_can_open(recap):
         resp = JsonResponse(
             {"error": "not_found", "message": "Recap not found."}, status=404
         )

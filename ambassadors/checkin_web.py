@@ -57,6 +57,15 @@ User = get_user_model()
 # --------------------------------------------------------------------------
 # Event + code resolution
 # --------------------------------------------------------------------------
+def _log_refused(what: str, refused: list) -> None:
+    """One line for all of them: a request can send thousands."""
+    if refused:
+        logger.warning(
+            "checkin recap: rejected %d out-of-scope %s, the first is %.80s",
+            len(refused), what, refused[0],
+        )
+
+
 def resolve_event_by_code(code: str):
     """Resolve a walk-up code to its Event (or ``None``). Enforces the code's
     expiry, matching the mobile ``resolve_walkup_code`` contract."""
@@ -2336,6 +2345,7 @@ def submit_checkin_recap(
             ).filter(custom_recap_template_id=template.id)
         }
         cfv_to_create: list[rmodels.CustomFieldValue] = []
+        refused_answers = 0
         for fv in field_values or []:
             raw_id = fv.get("customFieldId") or fv.get("custom_field_id")
             try:
@@ -2351,7 +2361,7 @@ def submit_checkin_recap(
             # The same rule as for the photos below: only one sent in here.
             named_file = answer_file_key(value)
             if named_file and not named_file.startswith(expected_blob_prefix):
-                logger.warning("checkin recap: rejected out-of-scope file in an answer")
+                refused_answers += 1
                 continue
             value = stored_signoff_value(
                 custom_field,
@@ -2372,6 +2382,10 @@ def submit_checkin_recap(
                     value=str(value),
                     created_by=actor,
                 )
+            )
+        if refused_answers:
+            logger.warning(
+                "checkin recap: rejected an out-of-scope file in %d answers", refused_answers
             )
         if cfv_to_create:
             rmodels.CustomFieldValue.objects.bulk_create(cfv_to_create)
@@ -2395,6 +2409,7 @@ def submit_checkin_recap(
             recap.save(update_fields=["total_engagements", "updated_at"])
 
         samples_to_create: list[rmodels.CustomRecapProductSample] = []
+        refused_products: list[int] = []
         for sample in product_samples or []:
             raw_pid = sample.get("productId") or sample.get("product_id")
             qty = sample.get("quantity")
@@ -2409,9 +2424,7 @@ def submit_checkin_recap(
             # FE only offers these; a forged id would pull in another tenant's
             # product. (Empty allow-set ⇒ event has no products ⇒ skip all.)
             if str(product_id) not in allowed_product_ids:
-                logger.warning(
-                    "checkin recap: rejected out-of-scope product %s", product_id
-                )
+                refused_products.append(product_id)
                 continue
             samples_to_create.append(
                 rmodels.CustomRecapProductSample(
@@ -2421,6 +2434,7 @@ def submit_checkin_recap(
                     quantity=qty_int,
                 )
             )
+        _log_refused("product", refused_products)
         if samples_to_create:
             rmodels.CustomRecapProductSample.objects.bulk_create(samples_to_create)
 
@@ -2433,6 +2447,7 @@ def submit_checkin_recap(
             from events.models import Product as EventProduct
 
             dedup_sales: dict[int, int] = {}
+            refused_sales: list[int] = []
             for sale in product_sales:
                 if not isinstance(sale, dict):
                     continue
@@ -2446,12 +2461,10 @@ def submit_checkin_recap(
                 if qty_int <= 0:
                     continue
                 if str(product_id) not in allowed_product_ids:
-                    logger.warning(
-                        "checkin recap: rejected out-of-scope product sale %s",
-                        product_id,
-                    )
+                    refused_sales.append(product_id)
                     continue
                 dedup_sales[product_id] = qty_int
+            _log_refused("product sale", refused_sales)
 
             if dedup_sales:
                 prods_by_id = {
@@ -2543,6 +2556,8 @@ def submit_checkin_recap(
         category_cache: dict[str, object] = {}
         thumb_blobs_to_prewarm: list[str] = []
         files_to_create: list[rmodels.CustomRecapFile] = []
+        refused_blobs: list[str] = []
+        sent_twice = 0
         for file_input in files or []:
             raw = file_input.get("blobName") or file_input.get("blob_name") or file_input.get("file")
             blob_name = extract_blob_name_from_url(raw)
@@ -2552,9 +2567,7 @@ def submit_checkin_recap(
             # check-in prefix) — reject any arbitrary/foreign bucket path a
             # forged request might supply, and skip re-submitted duplicates.
             if not blob_name.startswith(expected_blob_prefix):
-                logger.warning(
-                    "checkin recap: rejected out-of-scope blob %s", blob_name
-                )
+                refused_blobs.append(blob_name)
                 continue
             if blob_name in existing_blobs:
                 continue
@@ -2614,12 +2627,7 @@ def submit_checkin_recap(
                 content_sha,
             )
             if content_sha and bucket_sha_key in existing_bucket_shas:
-                logger.info(
-                    "checkin recap: skipped duplicate sha256 photo %s in bucket %s on recap %s",
-                    content_sha[:12],
-                    bucket_sha_key[0],
-                    recap.id,
-                )
+                sent_twice += 1
                 continue
             if content_sha:
                 existing_bucket_shas.add(bucket_sha_key)
@@ -2643,6 +2651,11 @@ def submit_checkin_recap(
             else:
                 thumb_blobs_to_prewarm.append(blob_name)
 
+        _log_refused("blob", refused_blobs)
+        if sent_twice > 0:
+            logger.info(
+                "checkin recap: skipped %d duplicate photos on recap %s", sent_twice, recap.id
+            )
         if files_to_create:
             rmodels.CustomRecapFile.objects.bulk_create(files_to_create)
 

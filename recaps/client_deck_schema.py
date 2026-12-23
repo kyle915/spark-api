@@ -17,6 +17,7 @@ from datetime import date
 import strawberry
 from asgiref.sync import sync_to_async
 
+from utils import security_log
 from utils.graphql.mixins import SparkGraphQLMixin
 from utils.graphql.permissions import StrictIsAuthenticated
 
@@ -467,6 +468,7 @@ class ClientRecapDraftQueries:
                 return ClientRecapDraftPdf(
                     ok=False, reason="Draft not found.", filename="", pdf_base64=""
                 )
+            security_log.note_brand_of(draft)
             try:
                 data = render_draft_pdf(draft)
             except ClientRecapDraftError as exc:

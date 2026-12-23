@@ -211,7 +211,7 @@ def pending_files(*, tenant_id: int | None = None):
     newest event."""
     from photo_library.models import RecapPhotoTag
     from recaps.models import CustomRecapFile
-    from recaps.scoped_ai import _live_request_q
+    from events.cancelled import live_event_q
 
     fresh = RecapPhotoTag.objects.filter(
         custom_recap_file_id=OuterRef("pk"),
@@ -223,7 +223,7 @@ def pending_files(*, tenant_id: int | None = None):
             custom_recap__isnull=False,
             custom_recap__archived_at__isnull=True,
         )
-        .filter(_live_request_q("custom_recap__event__"))
+        .filter(live_event_q("custom_recap__event__"))
         .filter(_image_q())
         .filter(~Exists(fresh))
     )

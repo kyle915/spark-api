@@ -94,7 +94,7 @@ def _send_staffing_email_fail_open(
         result = _StaffingNotificationMailer().send_now()
         return bool(result)
     except Exception:  # noqa: BLE001 — fail open
-        logger.warning("staffing notification email skipped subject=%s", subject, exc_info=True)
+        logger.warning("staffing notification email skipped", exc_info=True)
         return False
 
 

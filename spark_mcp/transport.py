@@ -28,6 +28,8 @@ from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 
+from utils import security_log
+
 from . import conf, quota, throttle
 from .access import authenticate_bearer
 from .json_body import read_json
@@ -150,6 +152,8 @@ def _mcp_view_sync(request: HttpRequest) -> HttpResponse:
     if auth.connection is None:
         return _unauthorized(auth.error, auth.description)
     connection = auth.connection
+    security_log.note(**security_log.connection(connection), source="connector")
+    security_log.note_person(connection.user)
     # Every method counts here (initialize, ping, tools/list too), not only
     # tool calls; tool calls also have their own per-minute and daily limits.
     if throttle.hit(f"rpc:{connection.pk}", conf.rpc_per_minute_per_connection(), 60):
@@ -326,14 +330,18 @@ def _call_tool(connection: McpConnection, era: str, msg_id, params: dict) -> Htt
     name = params.get("name")
     args = params.get("arguments") or {}
     tool = TOOLS.get(name) if isinstance(name, str) else None
+    # Counts as failed until there is an answer.
+    security_log.note(event="connector.call", result="failed")
     if tool is None:
         return _rpc_error(msg_id, INVALID_PARAMS, f"Unknown tool: {name}")
+    security_log.note(tool=tool.name)
     if not isinstance(args, dict):
         return _rpc_error(msg_id, INVALID_PARAMS, "arguments must be an object.")
     summary = summarize_args(args)
 
     verdict, slot = quota.reserve(connection, tool=tool.name, args_summary=summary)
     if not verdict.allowed or slot is None:
+        security_log.note(reason="too_many")
         return _rpc_result(msg_id, _tool_text_result(era, verdict.message, is_error=True))
 
     ctx = ToolContext(
@@ -369,4 +377,5 @@ def _call_tool(connection: McpConnection, era: str, msg_id, params: dict) -> Htt
         result_count=count, latency_ms=int((time.monotonic() - started) * 1000),
     )
     text = json.dumps(payload, default=str, separators=(",", ":"))
+    security_log.note(result="ok", rows=count, bytes=len(text))
     return _rpc_result(msg_id, _tool_text_result(era, text, is_error=False, structured=payload))

@@ -25,6 +25,7 @@ from events.distributor_scope import (
     recap_distributor_q,
 )
 from events.models import Event
+from utils import security_log
 from utils.db import run_offthread
 from utils.graphql.permissions import IsClientOrSparkAdmin
 from utils.graphql.mixins import resolve_id_to_int
@@ -772,6 +773,7 @@ class LiveBoardQueries:
             raise ValueError("Not allowed for this tenant.")
         from events.client_live_tokens import make_client_live_token
 
+        security_log.note_brand(tid)
         return await run_offthread(make_client_live_token, tid)
 
     @strawberry.field(permission_classes=[IsClientOrSparkAdmin])

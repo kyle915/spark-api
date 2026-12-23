@@ -34,6 +34,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
 from events import models
+from utils import security_log
 from utils.gcs import public_url, upload_bytes
 from utils.stored_links import key_in
 
@@ -335,6 +336,7 @@ def _load_seeding_request_or_404(req_id: int) -> models.Request | HttpResponse:
             {"error": "not_found", "message": "Case drop stop not found."},
             status=404,
         )
+    security_log.note_record(req)
     return req
 
 

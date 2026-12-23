@@ -85,7 +85,7 @@ def attribute_signup(referral_code: str | None, new_user) -> bool:
             .first()
         )
         if ref is None:
-            logger.info("Referral code %r not found — signup unattributed.", code)
+            logger.info("Referral code not found — signup unattributed.")
             return False
         if ref.user_id == new_user.id:
             logger.info("Self-referral ignored for user=%s.", new_user.id)
@@ -107,7 +107,7 @@ def attribute_signup(referral_code: str | None, new_user) -> bool:
         logger.info("User %s already has a referral — kept first.", new_user.id)
         return False
     except Exception:  # noqa: BLE001 — never break signup
-        logger.exception("Referral attribution failed for code=%r.", code)
+        logger.exception("Referral attribution failed.")
         return False
 
 

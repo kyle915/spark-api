@@ -13,6 +13,7 @@ No test reaches OpenAI: ``utils.ai_text._post_json`` is patched.
 from __future__ import annotations
 
 import json
+import time
 from collections import Counter
 from datetime import datetime
 from unittest import mock
@@ -734,3 +735,11 @@ class TestRetailerAliases(AmbassadorsGraphQLTestCase):
         assert res.data["checkStoreNames"] == {
             "ok": True, "message": "", "namesChecked": 5, "groupsFound": 2, "aiUsed": True,
         }
+
+
+def test_a_very_long_name_takes_no_time():
+    began = time.process_time()
+    for part in ("a", "a ", "a#", "store "):
+        name = (part * 300_000)[:300_000]
+        assert ra.split_store_number(name) == (" ".join(name.split()), "", False)
+    assert time.process_time() - began < 1

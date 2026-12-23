@@ -19,12 +19,15 @@ def on(settings):
 
 @pytest.fixture
 def written():
-    """The private log entries, as Google reads them: one JSON line each."""
+    """The kept answers, as Google reads them: one JSON line each. The activity
+    log writes its own lines to the same place."""
     lines = []
 
     class Keep(logging.Handler):
         def emit(self, record):
-            lines.append(json.loads(record.getMessage()))
+            entry = json.loads(record.getMessage())
+            if entry["event"] == "job_answer":
+                lines.append(entry)
 
     logger, handler = logging.getLogger("spark.private"), Keep()
     logger.addHandler(handler)

@@ -13,6 +13,7 @@ from typing import Any
 
 from pilot.models import CostEvidenceLink
 from pilot.permissions import ResolvedWorkspaceAccess
+from recaps.aggregates import client_open_q
 from recaps.heic_conversion import display_blob_name
 from recaps.models import CustomRecapFile, RecapFile
 from utils.private_media import media_url
@@ -44,9 +45,7 @@ def _is_brand_file(tenant_id: Any, key: str, *, shown_only: bool) -> bool:
             **{f"{column}__contains": name, f"{recap}__{tenant}": tenant_id}
         )
         if shown_only:
-            rows = rows.filter(
-                **{f"{recap}__approved": True, f"{recap}__archived_at__isnull": True}
-            )
+            rows = rows.filter(client_open_q(f"{recap}__"))
         for saved in rows.values_list(column, flat=True):
             stored = recap_file_key(saved)
             if stored and key in (stored, display_blob_name(stored)):

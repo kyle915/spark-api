@@ -22,6 +22,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
 from brand_insights.facts import store_identity
+from events.cancelled import live_event_q
 from events.models import Product
 from pilot.costs import quantize_money, recompute_visit_cost_summary
 from pilot.models import (
@@ -37,6 +38,7 @@ from pilot.models import (
 )
 from pilot.subscriptions import process_stripe_webhook
 from pilot.workspaces import resolve_assignment_by_submission_code
+from utils import security_log
 from utils.db import run_offthread
 
 logger = logging.getLogger(__name__)
@@ -708,6 +710,7 @@ def public_workspace_shared_link_view(
             {"error": "not_found", "message": "Shared link not found."},
             status=404,
         )
+    security_log.note_record(link)
     if link.revoked_at is not None:
         return JsonResponse(
             {
@@ -736,6 +739,14 @@ def public_workspace_shared_link_view(
 
     if link.canonical_visit is not None:
         v = link.canonical_visit
+        # The visit leaves with its request, set on it or on its event.
+        if not CanonicalVisit.objects.filter(
+            live_event_q(""), live_event_q("event__"), pk=v.pk
+        ).exists():
+            return JsonResponse(
+                {"error": "not_found", "message": "Shared link not found."},
+                status=404,
+            )
         return JsonResponse(
             {
                 "ok": True,

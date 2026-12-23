@@ -7,6 +7,7 @@ from gqlauth.core.utils import get_token
 from asgiref.sync import sync_to_async
 from .models import Role, TenantedUser, Tenant
 from gqlauth.models import RefreshToken
+from utils import security_log
 from utils.utils import ROLE_ID
 
 from gqlauth.jwt.types_ import TokenType
@@ -92,6 +93,7 @@ async def authenticate_or_create_social_user(
 
 class BaseSocialAuthMutations:
     @staticmethod
+    @security_log.signs_in("google")
     async def social_auth_google(
         access_token: str | None = None,
         id_token: str | None = None,
@@ -123,6 +125,7 @@ class BaseSocialAuthMutations:
                 try:
                     identity = await sync_to_async(verify_google_id_token)(id_tok)
                 except OAuthVerificationError as exc:
+                    security_log.attempt(reason="bad_proof")
                     return SocialAuthResponse(
                         success=False,
                         message=str(exc) or "Invalid Google id token",
@@ -190,7 +193,9 @@ class BaseSocialAuthMutations:
                     client_mutation_id=client_mutation_id,
                 )
 
+            security_log.attempt(who=email)
             if not email_verified:
+                security_log.attempt(reason="not_verified")
                 return SocialAuthResponse(
                     success=False,
                     message="Google hasn't verified this email address.",
@@ -200,7 +205,9 @@ class BaseSocialAuthMutations:
             existing_user = await sync_to_async(
                 User.objects.filter(email__iexact=email).order_by("pk").first
             )()
+            security_log.attempt(user=existing_user)
             if existing_user is None or not existing_user.is_active:
+                security_log.attempt(reason="turned_off" if existing_user else "unknown_account")
                 return SocialAuthResponse(
                     success=False,
                     message="Unable to sign in with this account. Ask your Ignite contact for an invite.",
@@ -248,6 +255,7 @@ class BaseSocialAuthMutations:
             )
 
     @staticmethod
+    @security_log.signs_in("apple")
     async def social_auth_apple(
         identity_token: str,
         role_id: int | None = None,
@@ -270,6 +278,7 @@ class BaseSocialAuthMutations:
                     identity_token
                 )
             except OAuthVerificationError as exc:
+                security_log.attempt(reason="bad_proof")
                 return SocialAuthResponse(
                     success=False,
                     message=str(exc) or "Invalid Apple identity token",
@@ -277,7 +286,9 @@ class BaseSocialAuthMutations:
                 )
 
             email = identity.email
+            security_log.attempt(who=email)
             if not email or not identity.email_verified:
+                security_log.attempt(reason="not_verified")
                 return SocialAuthResponse(
                     success=False,
                     message="Unable to get a verified email from Apple token",
@@ -286,7 +297,9 @@ class BaseSocialAuthMutations:
             existing_user = await sync_to_async(
                 User.objects.filter(email__iexact=email).order_by("pk").first
             )()
+            security_log.attempt(user=existing_user)
             if existing_user is None or not existing_user.is_active:
+                security_log.attempt(reason="turned_off" if existing_user else "unknown_account")
                 return SocialAuthResponse(
                     success=False,
                     message="Unable to sign in with this account. Ask your Ignite contact for an invite.",

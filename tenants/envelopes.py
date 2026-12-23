@@ -74,6 +74,12 @@ class PasswordResetLinkMailer(_NoAttachedLogoMixin, Mailer):
         )
 
 
+def _greeting(user) -> str:
+    """The name an invite or sign-in email starts with."""
+    name = "" if getattr(user, "name_not_confirmed", False) else user.first_name
+    return (name or user.email.split("@")[0]).strip()
+
+
 class MagicLinkMailer(_NoAttachedLogoMixin, Mailer):
     """
     One-click magic-link login. Sends an email with a tokenised URL
@@ -91,7 +97,7 @@ class MagicLinkMailer(_NoAttachedLogoMixin, Mailer):
         self.expires_minutes = expires_minutes
 
     def envelope(self) -> Envelope:
-        first = (self.user.first_name or self.user.email.split("@")[0]).strip()
+        first = _greeting(self.user)
         return Envelope(
             subject="Your Spark sign-in link",
             template="tenants.templates.emails.magic_link",
@@ -143,7 +149,7 @@ class ClientInviteMailer(_NoAttachedLogoMixin, Mailer):
         self.expires_days = expires_days
 
     def envelope(self) -> Envelope:
-        first = (self.user.first_name or self.user.email.split("@")[0]).strip()
+        first = _greeting(self.user)
         subject = (
             f"You're invited to {self.tenant_name} on Spark"
             if self.tenant_name

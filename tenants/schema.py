@@ -15,6 +15,7 @@ from gqlauth.user import relay as mutations
 from gqlauth.user.resolvers import RefreshTokenMixin
 from django.core.exceptions import PermissionDenied
 from django.db.models import Exists, OuterRef, Q
+from utils import security_log
 from utils.stored_links import USER_PICTURE_FOLDERS, saved_file_url
 from utils.graphql.ba_privacy import (
     BA_USER_COLUMNS,
@@ -1237,17 +1238,23 @@ class ActiveUserRefreshToken(RefreshTokenMixin, RelayMixin):
                 token=input_.refresh_token
             )
         except GqlRefreshToken.DoesNotExist:
+            security_log.sign_in("refresh", False, reason="bad_link")
             return ObtainJSONWebTokenType(
                 success=False, errors=GqlAuthMessages.INVALID_TOKEN
             )
         user = res.user
+        # The usual sign-in token has run out by now, so say who this is.
+        security_log.note(**security_log.person(user))
         if not getattr(user, "is_active", False):
             if not res.revoked:
                 res.revoke()
+            security_log.sign_in("refresh", False, user=user, reason="turned_off")
             return ObtainJSONWebTokenType(
                 success=False, errors=GqlAuthMessages.INVALID_TOKEN
             )
         if res.is_expired_():
+            reason = "revoked" if res.revoked else "expired"
+            security_log.sign_in("refresh", False, user=user, reason=reason)
             return ObtainJSONWebTokenType(
                 success=False, errors=GqlAuthMessages.EXPIRED_TOKEN
             )
@@ -1259,6 +1266,7 @@ class ActiveUserRefreshToken(RefreshTokenMixin, RelayMixin):
         if input_.revoke_refresh_token:
             res.revoke()
             ret.refresh_token = GqlRefreshToken.from_user(user)  # type: ignore[assignment]
+        security_log.sign_in("refresh", True, user=user)
         return ret
 
 

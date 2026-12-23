@@ -28,6 +28,7 @@ from django.utils import timezone
 
 from pilot.models import RegionalAlertDelivery, RegionalAlertSubscription
 from pilot.permissions import ResolvedWorkspaceAccess, log_workspace_audit
+from pilot.report_mail import over_daily_limit
 from pilot.webhooks import (
     WEBHOOK_TIMEOUT_SECONDS,
     generate_webhook_secret,
@@ -369,6 +370,8 @@ def _deliver_alert_email(
     error_message = ""
     if not recipients:
         error_message = "No email recipients configured."
+    elif is_test and (refusal := over_daily_limit(sub.tenant, recipients)):
+        error_message = refusal
     else:
         try:
             mailer = RegionalShelfAlertMailer(

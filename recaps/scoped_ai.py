@@ -19,10 +19,10 @@ import re
 import uuid
 from dataclasses import dataclass
 
-from django.db.models import Q
-
+from events.cancelled import live_event_q
 from events.distributor_scope import distributor_has_event
 from events.models import Event
+from recaps.aggregates import client_open_q
 from recaps.models import CustomRecap, Recap
 from recaps.shared_answers import is_private_label
 
@@ -79,19 +79,9 @@ def build_event_scope(
     return _event_block(event, client_safe=client_safe)
 
 
-# The Request an event hangs off was not soft-deleted (standalone events,
-# with no request, are kept). ``prefix`` is the ORM path to the Event.
-def _live_request_q(prefix: str = "") -> Q:
-    return Q(**{f"{prefix}request__isnull": True}) | Q(
-        **{f"{prefix}request__deleted_at__isnull": True}
-    )
-
-
-def _client_visible(queryset, event_prefix: str = "event__"):
+def _client_visible(queryset):
     """Recaps a client may be shown: approved, not archived, request live."""
-    return queryset.filter(
-        _live_request_q(event_prefix), approved=True, archived_at__isnull=True
-    )
+    return queryset.filter(client_open_q())
 
 
 def _load_recap(tenant_id: int, raw_id: str, *, client_safe: bool = False):
@@ -123,7 +113,7 @@ def _load_event(
         return None
     events = Event.objects.filter(tenant_id=tenant_id)
     if client_safe:
-        events = events.filter(_live_request_q())
+        events = events.filter(live_event_q(""))
     return _one(events, token)
 
 

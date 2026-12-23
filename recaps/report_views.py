@@ -30,6 +30,7 @@ from django.views.decorators.http import require_http_methods
 from recaps import report_service
 from recaps.report_pdf import CampaignReportPdfError, generate_campaign_report_pdf
 from recaps.report_tokens import BadSignature, SignatureExpired, verify_report_token
+from utils import security_log
 from utils.abuse.identity import client_ip
 from utils.abuse.limiter import hit as limiter_hit
 
@@ -246,6 +247,7 @@ def _public_report_sync(token: str) -> HttpResponse:
     if isinstance(verified, HttpResponse):
         return verified
     request_id = verified
+    security_log.note(target_type="events.Request", target_id=request_id)
 
     meta = _load_report_request_meta(request_id)
     if meta is None:
@@ -255,6 +257,7 @@ def _public_report_sync(token: str) -> HttpResponse:
         resp["Cache-Control"] = "no-store"
         resp["X-Robots-Tag"] = "noindex, nofollow"
         return resp
+    security_log.note(tenant_id=meta.get("tenant_id"))
 
     def _compute_dict() -> dict | None:
         from django.utils import timezone
@@ -336,6 +339,7 @@ def _public_report_pdf_sync(request: HttpRequest, token: str) -> HttpResponse:
     if isinstance(verified, HttpResponse):
         return verified
     request_id = verified
+    security_log.note(target_type="events.Request", target_id=request_id)
 
     # Lightweight 1-query existence + stamp check BEFORE the 16-prefetch
     # report_service.get_report_request(request_id) call.
@@ -348,6 +352,7 @@ def _public_report_pdf_sync(request: HttpRequest, token: str) -> HttpResponse:
         resp["X-Robots-Tag"] = "noindex, nofollow"
         return resp
 
+    security_log.note(tenant_id=meta.get("tenant_id"))
     cache_key = _report_pdf_cache_key(request_id, meta)
     pdf_bytes: bytes | None = None
     cache_hit = False
@@ -412,6 +417,7 @@ def public_report_inquiry_view(request: HttpRequest, token: str) -> HttpResponse
     if isinstance(verified, HttpResponse):
         return verified
     request_id = verified
+    security_log.note(target_type="events.Request", target_id=request_id)
 
     patched = (
         getattr(report_service.get_report_request, "__module__", "")

@@ -11,6 +11,7 @@ from django.contrib.auth.models import AnonymousUser
 from django.db.models import Model
 
 from tenants.models import Tenant, TenantedUser
+from utils import security_log
 from utils.graphql.inputs import SparkGraphQLInput
 
 User = get_user_model()
@@ -183,6 +184,7 @@ class SparkGraphQLMixin:
             else None
         )
         if isinstance(req_cache, dict) and cache_key in req_cache:
+            security_log.note(tenant_id=getattr(req_cache[cache_key], "pk", None))
             return req_cache[cache_key]
 
         tenant: Tenant | None = None
@@ -262,13 +264,16 @@ class SparkGraphQLMixin:
             except (TypeError, ValueError, GraphQLError):
                 raise GraphQLError("Invalid tenant ID.")
 
+        person: Any = user
         try:
-            return await sync_to_async(user.get_tenant)(
+            tenant: Any = await sync_to_async(person.get_tenant)(
                 resolved_tenant_id,
                 tenant_uuid,
             )
-        except Exception as e:
+        except Exception:
             raise GraphQLError("It looks like you are not a member of this tenant.")
+        security_log.note(tenant_id=getattr(tenant, "pk", None))
+        return tenant
 
     async def _get_tenant_without_membership(
         self,
@@ -297,12 +302,14 @@ class SparkGraphQLMixin:
             else None
         )
         if isinstance(req_cache, dict) and cache_key in req_cache:
+            security_log.note(tenant_id=getattr(req_cache[cache_key], "pk", None))
             return req_cache[cache_key]
 
         try:
             tenant = await sync_to_async(Tenant.objects.get)(**filters)
         except Tenant.DoesNotExist:
             raise GraphQLError("Tenant not found.")
+        security_log.note(tenant_id=getattr(tenant, "pk", None))
 
         if request is not None:
             if not isinstance(req_cache, dict):
@@ -341,6 +348,7 @@ class SparkGraphQLMixin:
                 info,
                 tenant_id=resolved_tenant_id,
             )
+            security_log.note(tenant_id=tenant.id)
             return tenant.id
 
         return resolved_tenant_id
@@ -851,6 +859,7 @@ class BaseMutationService(SparkGraphQLMixin):
         except Tenant.DoesNotExist:
             raise GraphQLError("Tenant not found.")
 
+        security_log.note(tenant_id=tenant_pk)
         return tenant_pk
 
     async def save(self) -> Model:

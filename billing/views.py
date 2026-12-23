@@ -35,6 +35,7 @@ from billing import models
 from billing.email_service import build_public_invoice_url
 from billing.pdf import InvoicePdfError, generate_invoice_pdf
 from billing.tokens import BadSignature, SignatureExpired, verify_invoice_token
+from utils import security_log
 from utils.abuse.identity import client_ip
 from utils.abuse.limiter import hit as limiter_hit
 
@@ -216,6 +217,7 @@ def _load_invoice_or_404(invoice_id: int):
         resp["Cache-Control"] = "private, no-store"
         resp["X-Robots-Tag"] = "noindex, nofollow"
         return resp
+    security_log.note_record(invoice)
     return invoice
 
 

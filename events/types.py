@@ -22,6 +22,7 @@ from utils.graphql.ba_privacy import (
 from utils.stored_links import CATALOG_PICTURE_FOLDERS, saved_file_url
 
 from . import models
+from .cancelled import live_event_q
 from .co_brands import co_brand_lines, co_brand_rows
 from .distributor_scope import caller_distributor_ids
 from .market import market_for
@@ -31,6 +32,18 @@ logger = logging.getLogger(__name__)
 if TYPE_CHECKING:
     from events.activation_plans import ActivationPlanType
     from recaps.types import CustomRecap, CustomRecapTemplate, Recap
+
+
+async def _request_was_deleted(event) -> bool:
+    """Whether the request behind this event was deleted. Asks the database
+    only when the answer is not already on the loaded row."""
+    loaded = event.__dict__
+    if "request_id" in loaded and loaded["request_id"] is None:
+        return False
+    request = event._state.fields_cache.get("request")
+    if request is not None and "deleted_at" in request.__dict__:
+        return request.deleted_at is not None
+    return not await models.Event.objects.filter(live_event_q(""), pk=event.pk).aexists()
 
 
 def _serialize_dt(value, offset_minutes: int = 0):
@@ -1547,13 +1560,16 @@ class Event(Node):
         leak through here even though /recap/list filters them — a
         client viewing a Request page could read raw BA submissions
         before they're approved. Archived recaps are excluded the same
-        way (never client-visible). An ambassador's login sees its own.
+        way, and so are those of a deleted request (never client-visible).
+        An ambassador's login sees its own.
         """
         # Local import to avoid circular import at module load time
         # (events.types ⇄ recaps.queries pull in each other).
         from recaps.queries import _is_client_only_user
 
         is_client_only = await _is_client_only_user(info)
+        if is_client_only and await _request_was_deleted(self):
+            return []
         viewer = await resolve_ba_viewer(info)
 
         def _client_visible(r) -> bool:
@@ -1739,13 +1755,16 @@ class Event(Node):
         unapproved custom recap leaks to the client through the event
         even though the customRecaps query resolver filters them out
         (e.g. a Connecteam-imported draft visible on a Request page).
-        Archived recaps are excluded the same way (never client-visible).
+        Archived recaps are excluded the same way, and so are those of a
+        deleted request (never client-visible).
         """
         # Local import to avoid circular import at module load time
         # (events.types ⇄ recaps.queries pull in each other).
         from recaps.queries import _is_client_only_user
 
         is_client_only = await _is_client_only_user(info)
+        if is_client_only and await _request_was_deleted(self):
+            return []
         viewer = await resolve_ba_viewer(info)
 
         def _client_visible(r) -> bool:

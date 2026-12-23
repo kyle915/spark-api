@@ -29,6 +29,7 @@ from recaps.data_portability import (
     render_dataset_csv,
     verify_bi_feed_token,
 )
+from utils import security_log
 from utils.abuse.identity import client_ip
 from utils.abuse.limiter import hit as limiter_hit
 
@@ -168,6 +169,7 @@ def _resolve_tenant_for_bi_request(request: HttpRequest, *, dataset: str):
     """Return ``(tenant, error_response)`` via signed token, MCP Bearer, or JWT."""
     from tenants.models import Tenant
 
+    security_log.note(action=dataset)
     # 1. Signed BI feed token (?token=...)
     feed_token = (request.GET.get("token") or "").strip()
     if feed_token:
@@ -179,6 +181,7 @@ def _resolve_tenant_for_bi_request(request: HttpRequest, *, dataset: str):
         tenant = Tenant.objects.filter(id=tid).first()
         if tenant is None:
             return None, JsonResponse({"ok": False, "error": "Brand not found."}, status=404)
+        security_log.note(tenant_id=tenant.pk, source="feed_link")
         return tenant, None
 
     # 2. Spark MCP OAuth Bearer token
@@ -193,6 +196,8 @@ def _resolve_tenant_for_bi_request(request: HttpRequest, *, dataset: str):
                 tenant = Tenant.objects.filter(id=conn.tenant_id).first()
                 if tenant is not None:
                     conn_user = getattr(conn, "user", None)
+                    security_log.note_person(conn_user, tenant_id=tenant.pk, source="connector")
+                    security_log.note(connection_id=conn.pk)
                     if _is_bi_export_denied_for_user(conn_user, tenant.id):
                         return None, JsonResponse(
                             {
@@ -220,6 +225,7 @@ def _resolve_tenant_for_bi_request(request: HttpRequest, *, dataset: str):
         return None, JsonResponse(
             {"ok": False, "error": "No authorized brand in scope."}, status=403
         )
+    security_log.note_person(user, tenant_id=tenant.pk, source="app")
     if _is_bi_export_denied_for_user(user, tenant.id):
         return None, JsonResponse(
             {
@@ -304,6 +310,9 @@ def _handle_bi_csv_export(request: HttpRequest, dataset: str) -> HttpResponse:
         deepcopy_result=False,
         domain=bi_domain,
     )
+    # Lines after the heading. A few more than the rows when an answer has a
+    # line break in it.
+    security_log.note(rows=max(csv_body.count("\n") - 1, 0))
     slug = (tenant.slug or "brand").strip() or "brand"
     resp = HttpResponse(csv_body, content_type="text/csv; charset=utf-8")
     resp["Content-Disposition"] = f'attachment; filename="{slug}-{ds}.csv"'

@@ -201,6 +201,7 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **opts):
+        from recaps.aggregates import put_away
         from recaps.mutation_parts.notify import (
             _collect_recap_approved_recipients,
             _thread_recap_approved_notify,
@@ -253,6 +254,12 @@ class Command(BaseCommand):
                 self.stdout.write(
                     f"{recap_kind} #{recap.id} recipients={len(recipients)} "
                     f"action={action} tenant={_tenant_label(recap)}"
+                )
+                continue
+            if put_away(recap):
+                self.stdout.write(
+                    f"{recap_kind} #{recap.id} recipients=0 "
+                    f"action=skip-put-away tenant={_tenant_label(recap)}"
                 )
                 continue
             if recap.client_notified_at and not force:

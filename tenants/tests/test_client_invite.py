@@ -38,6 +38,16 @@ MAGIC = "https://client.igniteproductions.co/magic/tok-invite"
 LOGIN = "https://client.igniteproductions.co/login"
 
 
+@sync_to_async
+def _confirmed_client(case, email):
+    """A client who signed up and opened the link in the email."""
+    from gqlauth.models import UserStatus
+
+    user = case.create_user(username=email, email=email, role=case.roles["client"])
+    UserStatus.objects.filter(user=user).update(verified=True)
+    return user
+
+
 def _mailer(user, **overrides):
     kwargs = dict(
         tenant_name="Liquid Death",
@@ -58,10 +68,10 @@ class TestClientInviteEnvelope(BaseGraphQLTestCase):
     def setup(self):
         self.client_role = self.create_role(name="Client", slug="client")
         self.user = self.create_user(
-            username="ross@liquid-death.com",
-            email="ross@liquid-death.com",
+            username="pat@brand-mail.test",
+            email="pat@brand-mail.test",
             role=self.client_role,
-            first_name="Ross",
+            first_name="Pat",
         )
 
     def test_subject_names_the_tenant(self):
@@ -84,7 +94,7 @@ class TestClientInviteEnvelope(BaseGraphQLTestCase):
         # 2. Google SSO → the login page, keyed to their email
         assert "Continue with Google" in html
         assert LOGIN in html
-        assert "ross@liquid-death.com" in html
+        assert "pat@brand-mail.test" in html
         # 3. One-click magic link
         assert MAGIC in html
         assert "One-click sign-in" in html
@@ -93,7 +103,7 @@ class TestClientInviteEnvelope(BaseGraphQLTestCase):
 
     def test_body_is_a_welcome_not_a_welcome_back(self):
         html = _mailer(self.user).envelope().render_template()
-        assert "Welcome to Spark, Ross." in html
+        assert "Welcome to Spark, Pat." in html
         assert "Welcome back" not in html
 
     def test_actor_is_ignite_productions_not_a_person(self):
@@ -310,8 +320,8 @@ class TestInviteUserWelcomeEmail(BaseGraphQLTestCase):
                 """,
                 {
                     "input": {
-                        "email": "Ross@Liquid-Death.com",
-                        "firstName": "Ross",
+                        "email": "Pat@Brand-Mail.test",
+                        "firstName": "Pat",
                         "role": "client",
                         "tenantId": str(tenant.id),
                         "note": "Welcome aboard!",
@@ -341,7 +351,7 @@ class TestInviteUserWelcomeEmail(BaseGraphQLTestCase):
         assert kwargs["login_url"] == "https://client.igniteproductions.co/login"
 
         user = await sync_to_async(
-            lambda: User.objects.filter(email="ross@liquid-death.com").first()
+            lambda: User.objects.filter(email="pat@brand-mail.test").first()
         )()
         assert user is not None
         assert user.is_active is True  # no activation trap
@@ -369,11 +379,7 @@ class TestInviteUserWelcomeEmail(BaseGraphQLTestCase):
     @pytest.mark.asyncio
     async def test_existing_client_gets_workspace_invite(self):
         tenant = await self._tenant()
-        await sync_to_async(self.create_user)(
-            username="ross@liquid-death.com",
-            email="ross@liquid-death.com",
-            role=self.roles["client"],
-        )
+        await _confirmed_client(self, "pat@brand-mail.test")
 
         with patch(
             "tenants.mutations.ClientInviteMailer"
@@ -391,7 +397,7 @@ class TestInviteUserWelcomeEmail(BaseGraphQLTestCase):
                 """,
                 {
                     "input": {
-                        "email": "ross@liquid-death.com",
+                        "email": "pat@brand-mail.test",
                         "role": "client",
                         "tenantId": str(tenant.id),
                     }
@@ -447,11 +453,7 @@ class TestInviteClientUsersBulk(BaseGraphQLTestCase):
         tenant = await self._tenant()
         admin = await self._admin()
         # One seat already taken — must be linked but NOT emailed.
-        await sync_to_async(self.create_user)(
-            username="vet@liquid-death.com",
-            email="vet@liquid-death.com",
-            role=self.roles["client"],
-        )
+        await _confirmed_client(self, "vet@liquid-death.com")
 
         with patch(
             "tenants.mutations.ClientInviteMailer"

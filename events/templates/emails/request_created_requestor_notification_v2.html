@@ -59,7 +59,7 @@
                            font-family:Georgia,'Times New Roman',serif;
                            font-weight:700;font-size:34px;line-height:38px;
                            letter-spacing:-0.02em;color:#0a0d09;">
-                  Thanks, {{ requestor_name|default:first_name }}.
+                  Thanks{% if requestor_name %}, {{ requestor_name }}{% endif %}.
                 </h1>
               </td>
             </tr>
@@ -107,14 +107,18 @@
                     <td style="padding:10px 14px;border-bottom:1px solid #eeeae0;font-size:12px;font-weight:700;color:#3b4034;">Brand</td>
                     <td style="padding:10px 14px;border-bottom:1px solid #eeeae0;font-size:13px;color:#0a0d09;">{{ tenant_name|default:"—" }}</td>
                   </tr>
+                  {% if account_name %}
                   <tr>
                     <td style="padding:10px 14px;border-bottom:1px solid #eeeae0;font-size:12px;font-weight:700;color:#3b4034;">Account / Venue</td>
-                    <td style="padding:10px 14px;border-bottom:1px solid #eeeae0;font-size:13px;color:#0a0d09;">{{ account_name|default:"—" }}</td>
+                    <td style="padding:10px 14px;border-bottom:1px solid #eeeae0;font-size:13px;color:#0a0d09;">{{ account_name }}</td>
                   </tr>
+                  {% endif %}
+                  {% if full_address %}
                   <tr>
                     <td style="padding:10px 14px;border-bottom:1px solid #eeeae0;font-size:12px;font-weight:700;color:#3b4034;">Full Address</td>
-                    <td style="padding:10px 14px;border-bottom:1px solid #eeeae0;font-size:13px;color:#0a0d09;">{{ full_address|default:"—" }}</td>
+                    <td style="padding:10px 14px;border-bottom:1px solid #eeeae0;font-size:13px;color:#0a0d09;">{{ full_address }}</td>
                   </tr>
+                  {% endif %}
                   <tr>
                     <td style="padding:10px 14px;border-bottom:1px solid #eeeae0;font-size:12px;font-weight:700;color:#3b4034;">Activation Type</td>
                     <td style="padding:10px 14px;border-bottom:1px solid #eeeae0;font-size:13px;color:#0a0d09;">{{ activation_type|default:"—" }}</td>
@@ -142,7 +146,7 @@
                   <tr>
                     <td style="padding:10px 14px;font-size:12px;font-weight:700;color:#3b4034;">Submitted By</td>
                     <td style="padding:10px 14px;font-size:13px;color:#0a0d09;">
-                      {{ requestor_name|default:"—" }}{% if requestor_email %}<br/><a href="mailto:{{ requestor_email }}" style="color:#5fb8ef;text-decoration:none;">{{ requestor_email }}</a>{% endif %}
+                      {% if requestor_name %}{{ requestor_name }}<br/>{% endif %}{% if requestor_email %}<a href="mailto:{{ requestor_email }}" style="color:#5fb8ef;text-decoration:none;">{{ requestor_email }}</a>{% endif %}
                     </td>
                   </tr>
                 </table>

@@ -16,8 +16,10 @@ from events.distributor_scope import (
 from events.models import Event
 from recaps import inputs
 from recaps import models
+from recaps.aggregates import client_open_q
 from recaps.excel import build_recaps_xlsx
 from recaps.queries import CustomRecapQueriesService, RecapQueriesService
+from utils import security_log
 from utils.gcs import (
     public_url,
     upload_bytes,
@@ -87,7 +89,7 @@ def _export_frontend_url(*, client_only: bool) -> str | None:
 # Who may export what (recap exports, file downloads, campaign report):
 #   - Ignite admins (DB-backed ``_is_admin_access``): any recap, any tenant.
 #   - Clients: only recaps in a tenant they're an ACTIVE member of, and only
-#     approved, un-archived ones (the same rule the client recap lists use).
+#     those ``client_open_q`` keeps (the same rule the client recap lists use).
 #   - Everyone else (brand ambassadors, a removed admin whose role was
 #     cleared): refused.
 # Out-of-scope ids read as "<Recap> not found." so a probe can't confirm a
@@ -128,13 +130,6 @@ class RecapExportMixin:
             )
         )()
 
-    @staticmethod
-    def _client_visible_recap(recap) -> bool:
-        """Approved and not archived: what a client may see."""
-        return bool(getattr(recap, "approved", False)) and (
-            getattr(recap, "archived_at", None) is None
-        )
-
     async def _own_distributor_event_ids(self, event_ids) -> set[int] | None:
         """Which of ``event_ids`` the caller may open: on a brand where they are
         a distributor login their own events, on another brand all. None when
@@ -159,6 +154,7 @@ class RecapExportMixin:
         """Gate the PDF of one recap: what the caller can open, they can print.
         Staff any; an ambassador their own; a client an approved, un-archived
         recap (a distributor login only for its own events)."""
+        security_log.note_brand(tenant_id)
         scope = await self._export_scope()
         if scope == EXPORT_SCOPE_REFUSED:
             ambassador = getattr(recap, "ambassador", None)
@@ -167,33 +163,35 @@ class RecapExportMixin:
                 raise GraphQLError(f"{record_label} not found.")
             return
         await self._assert_recap_export_access(
+            type(recap),
+            recap.pk,
             tenant_id=tenant_id,
-            approved=recap.approved,
-            archived_at=recap.archived_at,
             event_id=recap.event_id,
             record_label=record_label,
         )
 
     async def _assert_recap_export_access(
         self,
+        model: type[models.Recap] | type[models.CustomRecap],
+        recap_id: int | None,
         *,
         tenant_id: int | None,
-        approved: bool,
-        archived_at,
         event_id: int | None,
         record_label: str = "Recap",
     ) -> None:
         """Gate one recap (or a file on it) for export. Raises
         "<record_label> not found." when out of scope."""
+        security_log.note_brand(tenant_id)
         scope = await self._export_scope()
         if scope == EXPORT_SCOPE_ADMIN:
             return
         not_found = GraphQLError(f"{record_label} not found.")
         if scope != EXPORT_SCOPE_CLIENT or tenant_id is None:
             raise not_found
-        if not approved or archived_at is not None:
-            raise not_found
         if tenant_id not in await self._export_member_tenant_ids():
+            raise not_found
+        shown = model._default_manager.filter(client_open_q(), pk=recap_id)
+        if not await sync_to_async(shown.exists)():
             raise not_found
         own_events = await self._own_distributor_event_ids([event_id])
         if own_events is not None and event_id not in own_events:
@@ -246,7 +244,7 @@ class RecapExportMixin:
                 approved=True if client_only else None,
             )
             if client_only:
-                queryset = queryset.filter(archived_at__isnull=True)
+                queryset = queryset.filter(client_open_q())
                 distributor_ids = user_distributor_ids(
                     getattr(self, "user", None), tenant.id
                 )
@@ -290,7 +288,7 @@ class RecapExportMixin:
         def fetch_recap_scope():
             return (
                 models.Recap.objects.filter(id=recap_id)
-                .values("event__tenant_id", "event_id", "approved", "archived_at")
+                .values("event__tenant_id", "event_id")
                 .first()
             )
 
@@ -298,9 +296,9 @@ class RecapExportMixin:
         if row is None:
             raise GraphQLError("Recap not found.")
         await self._assert_recap_export_access(
+            models.Recap,
+            recap_id,
             tenant_id=row["event__tenant_id"],
-            approved=row["approved"],
-            archived_at=row["archived_at"],
             event_id=row["event_id"],
         )
         scope = await self._export_scope()
@@ -380,7 +378,7 @@ class RecapExportMixin:
                 approved=True if client_only else None,
             )
             if client_only:
-                queryset = queryset.filter(archived_at__isnull=True)
+                queryset = queryset.filter(client_open_q())
                 distributor_ids = user_distributor_ids(
                     getattr(self, "user", None), tenant.id
                 )
@@ -425,7 +423,7 @@ class RecapExportMixin:
         def fetch_custom_recap_scope():
             return (
                 models.CustomRecap.objects.filter(id=custom_recap_id)
-                .values("tenant_id", "event_id", "approved", "archived_at")
+                .values("tenant_id", "event_id")
                 .first()
             )
 
@@ -433,9 +431,9 @@ class RecapExportMixin:
         if row is None:
             raise GraphQLError("Custom recap not found.")
         await self._assert_recap_export_access(
+            models.CustomRecap,
+            custom_recap_id,
             tenant_id=row["tenant_id"],
-            approved=row["approved"],
-            archived_at=row["archived_at"],
             event_id=row["event_id"],
             record_label="Custom recap",
         )
@@ -541,9 +539,11 @@ class RecapExportMixin:
         # Clients only get files on approved, un-archived recaps in their
         # own tenants; ambassadors are refused (see _export_scope).
         await self._assert_recap_export_access(
+            models.CustomRecap
+            if isinstance(recap_file, models.CustomRecapFile)
+            else models.Recap,
+            getattr(parent, "pk", None),
             tenant_id=file_tenant_id,
-            approved=bool(getattr(parent, "approved", False)),
-            archived_at=getattr(parent, "archived_at", None),
             event_id=getattr(parent, "event_id", None),
             record_label=record_label,
         )

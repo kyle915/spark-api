@@ -85,7 +85,7 @@ def _send_expiry_email(
         res = _ComplianceNoticeMailer().send_now()
         return res is not False and res is not None
     except Exception:  # noqa: BLE001
-        logger.warning("%s email failed to=%s", context, clean, exc_info=True)
+        logger.warning("%s email failed", context, exc_info=True)
         return False
 
 

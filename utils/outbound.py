@@ -46,5 +46,6 @@ def block_if_suppressed(kind: str, detail: object = "", *, context: str = "") ->
     if context:
         entry = f"{entry} ({context})"
     blocked.append(entry)
-    logger.info("outbound suppressed — %s", entry)
+    # Not the detail: it can be the subject of an email.
+    logger.info("outbound suppressed — %s", kind)
     return True

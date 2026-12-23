@@ -362,9 +362,8 @@ def _send_restock_shipment_email(
         return bool(_RestockRequestMailer().send())
     except Exception:  # noqa: BLE001 — audit log still records the request
         logger.warning(
-            "restock shipment email failed stock_item=%s recipient=%s",
+            "restock shipment email failed stock_item=%s",
             item.id,
-            recipient_email,
             exc_info=True,
         )
         return False

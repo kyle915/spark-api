@@ -88,6 +88,7 @@ async def recap_approved_notify_view(request: HttpRequest) -> HttpResponse:
     from utils.db import run_offthread
 
     from recaps import models
+    from recaps.aggregates import put_away
     from recaps.mutations import (
         _ensure_recap_pdf_for_notify,
         _notify_recap_approved_to_rmm_or_clients,
@@ -153,7 +154,8 @@ async def recap_approved_notify_view(request: HttpRequest) -> HttpResponse:
         return JsonResponse({"ok": False, "error": "not-found"}, status=200)
 
     try:
-        if not html_only:
+        # Put away since it was queued: no email, so no PDF either.
+        if not html_only and not put_away(recap):
             await _ensure_recap_pdf_for_notify(recap)
         await _notify_recap_approved_to_rmm_or_clients(recap, html_only=html_only)
     except Exception:  # noqa: BLE001 — best-effort; never trigger a Cloud Tasks retry
