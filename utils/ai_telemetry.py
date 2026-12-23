@@ -1140,6 +1140,8 @@ def _daily_state() -> str:
     except Exception:  # noqa: BLE001
         pass
     snap = get_ai_telemetry_snapshot(hours=24, breakdown=False)
+    # The AI call comes next and can take a minute: don't hold a connection.
+    _maybe_close_worker_db_connections()
     state = "stop" if snap["capExceeded"] else "warn" if snap["warnExceeded"] else "ok"
     try:
         cache.set(key, state, timeout=20)

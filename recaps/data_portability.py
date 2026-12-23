@@ -310,6 +310,7 @@ def _dataset_skus(
         chains=chains,
         product_ids=None,
         limit=200,
+        skip_ai_themes=True,  # the file has no comment themes
     )
     headers = [
         "SKU",

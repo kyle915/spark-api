@@ -17,13 +17,15 @@ and optional R10 territory filters (``states``, ``chains``):
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import date
 import hashlib
 import json
 import logging
 import os
 import re
+import threading
+import time
 
 from django.conf import settings
 from django.core.cache import cache
@@ -91,7 +93,9 @@ from recaps.types import (
     _parse_recap_int,
     _sold_unit_lines,
 )
+from utils.abuse.limiter import hit
 from utils.ai_text import AiUnavailable, generate_json
+from utils.db import fresh_db_connection
 from utils.stored_links import CATALOG_PICTURE_FOLDERS, saved_file_url
 from utils.graphql.mixins import SparkGraphQLMixin, resolve_id_to_int
 from utils.graphql.permissions import IsClientOrSparkAdmin
@@ -106,8 +110,21 @@ MAX_TOP_RETAILERS = 5
 MAX_SAMPLE_QUOTES = 5
 MAX_AI_SKUS_PER_CALL = 6
 MAX_AI_COMMENTS_PER_SKU = 40
-AI_CALL_TIMEOUT_SECONDS = 2.8
+# The page waits this long for new comment themes. An answer that comes later
+# is saved and shown on the next view.
 AI_WALL_DEADLINE_SECONDS = 3.0
+# Nobody waits for the call itself, so the slower, cheaper lane gets the time
+# it needs.
+AI_CALL_TIMEOUT_SECONDS = 45.0
+# The same comments are asked about at most once in this time, answered or not.
+AI_ASK_AGAIN_SECONDS = 600
+# Calls one server process may have open, all brands together. A product that
+# finds no free place is not asked; a later view asks.
+MAX_AI_CALLS_OPEN = 6
+_AI_SLOTS = threading.BoundedSemaphore(MAX_AI_CALLS_OPEN)
+_AI_EXECUTOR = ThreadPoolExecutor(
+    max_workers=MAX_AI_CALLS_OPEN, thread_name_prefix="sku-themes"
+)
 KIND_SKU_THEMES = "sku_themes"
 THEMES_CACHE_TTL_SECONDS = 900
 DEGRADED_REPORT_CACHE_TTL_SECONDS = 60
@@ -945,6 +962,8 @@ def _ai_themes_for_sku(
     *,
     tenant_id: int | None = None,
 ) -> tuple[str, list[SkuFeedbackTheme]] | None:
+    """The themes the model found, an empty list when it found none, or
+    ``None`` when there was no answer."""
     capped = comments[:MAX_AI_COMMENTS_PER_SKU]
     numbered = "\n".join(
         f"{idx}. {row['text']}" for idx, row in enumerate(capped, start=1)
@@ -1013,10 +1032,79 @@ def _ai_themes_for_sku(
             mention_count=len(indices),
             quote=quote_text,
         )
-    if not by_cat:
-        return None
+    if raw_themes and not by_cat:
+        return None  # themes that fit none of the comments: not an answer to keep
     themes = sorted(by_cat.values(), key=lambda item: (-item.mention_count, item.category))
     return "ai", themes
+
+
+def _ask_and_keep_themes(
+    *,
+    product_name: str,
+    comments: list[dict],
+    tenant_id: int,
+    cache_key: str,
+    source_hash: str,
+    start_d: date | None,
+    end_d: date | None,
+    persist_db: bool,
+) -> tuple[str, list[SkuFeedbackTheme]] | None:
+    """Ask for one product's themes and save the answer, whether or not the
+    page is still waiting for it."""
+    answer = _ai_themes_for_sku(product_name, comments, tenant_id=tenant_id)
+    if answer is None:
+        return None
+    if persist_db:
+        try:
+            TenantCommentInsight.objects.update_or_create(
+                tenant_id=tenant_id,
+                kind=KIND_SKU_THEMES,
+                source_hash=source_hash,
+                defaults={
+                    "start_date": start_d,
+                    "end_date": end_d,
+                    "payload": _serialize_ai_themes(answer[1]),
+                },
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "SKU scorecard theme store failed tenant=%s hash=%s", tenant_id, source_hash
+            )
+    themes = answer if answer[1] else _deterministic_themes(comments)
+    cache.set(cache_key, themes, THEMES_CACHE_TTL_SECONDS)
+    return themes
+
+
+def _start_ai_themes(
+    *, tenant_id: int, source_hash: str, persist_db: bool, **job
+) -> Future | None:
+    """Start asking for one product's themes, or ``None`` when every place is
+    taken or these comments were asked about in the last ten minutes.
+
+    If the server stops before the answer is in, nothing is saved and a view
+    after those ten minutes asks again.
+    """
+    if not _AI_SLOTS.acquire(blocking=False):
+        return None
+    slots, future = _AI_SLOTS, None
+    try:
+        claim = f"sku-themes-asked:{tenant_id}:{source_hash}"
+        if cache.add(claim, 1, AI_ASK_AGAIN_SECONDS) and (
+            # The cache is this server's own; the counter is shared by all.
+            not persist_db or hit(claim, 1, AI_ASK_AGAIN_SECONDS).allowed
+        ):
+            future = _AI_EXECUTOR.submit(
+                fresh_db_connection(_ask_and_keep_themes),
+                tenant_id=tenant_id,
+                source_hash=source_hash,
+                persist_db=persist_db,
+                **job,
+            )
+            future.add_done_callback(lambda _done: slots.release())
+        return future
+    finally:
+        if future is None:
+            slots.release()
 
 
 def _compute_scorecard_sync(
@@ -1944,7 +2032,8 @@ def _compute_scorecard_uncached(
     shown_pids = active_pids[:limit]
 
     # Resolve feedbackThemes: LocMemCache -> durable Postgres TenantCommentInsight
-    # -> single-wave bounded OPENAI_MODEL_SMALL (reasoning_effort="low") -> instant deterministic fallback.
+    # -> OPENAI_MODEL_SMALL (reasoning_effort="low"), which saves its answer even
+    # when the page has stopped waiting -> instant deterministic fallback.
     api_key = "" if skip_ai_themes else (getattr(settings, "OPENAI_API_KEY", "") or "").strip()
     ai_flag = "1" if api_key else "0"
     persist_db = bool(api_key) and _persist_ai_themes_enabled()
@@ -1998,6 +2087,9 @@ def _compute_scorecard_uncached(
     for pid, comments, cache_key, source_hash in db_candidates:
         if source_hash in stored_by_hash:
             deserialized = _deserialize_ai_themes(stored_by_hash[source_hash])
+            if stored_by_hash[source_hash] == _serialize_ai_themes([]):
+                # Asked, and the model found no theme in these comments.
+                deserialized = _deterministic_themes(comments)
             if deserialized is not None:
                 cache.set(cache_key, deserialized, THEMES_CACHE_TTL_SECONDS)
                 theme_results[pid] = deserialized
@@ -2012,60 +2104,37 @@ def _compute_scorecard_uncached(
             theme_results[pid] = det
 
     if ai_pending:
-        to_persist: list[tuple[str, list[SkuFeedbackTheme]]] = []
-        pool = ThreadPoolExecutor(max_workers=max(1, len(ai_pending)))
-        try:
-            fut_map = {
-                pool.submit(_ai_themes_for_sku, pname, comments, tenant_id=tenant_id): (
-                    pid,
-                    comments,
-                    cache_key,
-                    source_hash,
-                )
-                for pid, pname, comments, cache_key, source_hash in ai_pending
-            }
-            done, _not_done = wait(
-                list(fut_map.keys()), timeout=AI_WALL_DEADLINE_SECONDS
+        give_up_at = time.monotonic() + AI_WALL_DEADLINE_SECONDS
+        futures: dict[int, Future] = {}
+        for pid, pname, comments, cache_key, source_hash in ai_pending:
+            future = _start_ai_themes(
+                product_name=pname,
+                comments=comments,
+                tenant_id=tenant_id,
+                cache_key=cache_key,
+                source_hash=source_hash,
+                start_d=start_d,
+                end_d=end_d,
+                persist_db=persist_db,
             )
-            for fut, (pid, comments, cache_key, source_hash) in fut_map.items():
-                ai_res = None
-                if fut in done:
-                    try:
-                        ai_res = fut.result(timeout=0)
-                    except Exception:  # noqa: BLE001
-                        ai_res = None
-                if ai_res is None:
-                    cache_state["ai_failed"] = True
-                    res = _deterministic_themes(comments)
-                    cache.set(cache_key, res, DEGRADED_REPORT_CACHE_TTL_SECONDS)
-                else:
-                    res = ai_res
-                    cache.set(cache_key, res, THEMES_CACHE_TTL_SECONDS)
-                    if persist_db and res[0] == "ai" and res[1]:
-                        to_persist.append((source_hash, res[1]))
-                theme_results[pid] = res
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
-
-        if persist_db and to_persist:
-            for source_hash, ai_themes in to_persist:
+            if future is not None:
+                futures[pid] = future
+        done, _not_done = wait(
+            futures.values(), timeout=max(0.0, give_up_at - time.monotonic())
+        )
+        for pid, _pname, comments, _cache_key, _source_hash in ai_pending:
+            res = None
+            future = futures.get(pid)
+            if future is not None and future in done:
                 try:
-                    TenantCommentInsight.objects.update_or_create(
-                        tenant_id=tenant_id,
-                        kind=KIND_SKU_THEMES,
-                        source_hash=source_hash,
-                        defaults={
-                            "start_date": start_d,
-                            "end_date": end_d,
-                            "payload": _serialize_ai_themes(ai_themes),
-                        },
-                    )
+                    res = future.result()
                 except Exception:  # noqa: BLE001
-                    logger.debug(
-                        "SKU scorecard DB theme store skipped tenant=%s hash=%s",
-                        tenant_id,
-                        source_hash,
-                    )
+                    logger.exception("SKU scorecard AI themes failed tenant=%s", tenant_id)
+            if res is None:
+                # Not kept for this product: its answer may still be on its way.
+                cache_state["ai_failed"] = True
+                res = _deterministic_themes(comments)
+            theme_results[pid] = res
 
     # Lightweight prior-period rollup (skipping AI themes/quotes) when a bounded
     # date window is selected, so each SKU card can display MoM/prior-period deltas.

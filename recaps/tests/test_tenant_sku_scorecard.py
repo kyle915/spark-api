@@ -4,21 +4,33 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 import json
+import threading
+import time
+from types import SimpleNamespace
 import uuid
 
 import pytest
+import requests
 from asgiref.sync import sync_to_async
 from django.core.cache import cache
+from django.db import connection, connections
 from django.utils import timezone
 
 from ambassadors.models import AmbassadorEvent
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
+from brand_insights.pitch_qbr_data import build_pitch_winning_skus
 from config.schema_client import schema_clients
 from events import models as event_models
 from events.retailer_aliases import alias_key
+from pilot.models import SavedReportView
+from pilot.saved_views import SURFACE_SKU_SCORECARD, send_saved_report_view_digest
+from recaps import data_portability
 from recaps import models as recap_models
+from recaps import sku_scorecard
 from recaps.sku_scorecard import _scrub_quote
-from tenants.models import TenantedUser
+from tenants.models import TenantCommentInsight, TenantedUser
+from utils import ai_telemetry
+from utils.abuse.models import UsageBucket
 from utils.ai_text import AiUnavailable
 
 
@@ -97,6 +109,54 @@ query TenantSkuScorecard(
 
 def _completion(payload: dict) -> dict:
     return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+
+class _SlowProviders:
+    """Stands in for the web. OpenAI and Claude each answer after their own
+    delay, and a call that is given less time than that ends in a timeout."""
+
+    THEMES = [
+        {
+            "category": "taste",
+            "label": "Crisp flavor",
+            "sentiment": "positive",
+            "comments": [1, 2],
+            "quote": 1,
+        }
+    ]
+
+    def __init__(self, *, openai=0.0, claude=0.0, openai_status=200, claude_status=200, themes=None):
+        self.delay = {"openai": openai, "claude": claude}
+        self.status = {"openai": openai_status, "claude": claude_status}
+        self.themes = self.THEMES if themes is None else themes
+        self.asked: list[str] = []
+        self.prompts: list[str] = []
+        self.answered: list[str] = []
+        self.held_database: list[bool] = []
+        self.open = self.most_open = 0
+        self._lock = threading.Lock()
+
+    def post(self, url, *, json, headers, timeout):
+        name = "claude" if "anthropic" in url else "openai"
+        with self._lock:
+            self.asked.append(name)
+            self.prompts.append(str(json["messages"][-1]["content"]))
+            self.held_database.append(connection.connection is not None)
+            self.open += 1
+            self.most_open = max(self.most_open, self.open)
+        time.sleep(min(self.delay[name], timeout))
+        with self._lock:
+            self.open -= 1
+            if self.delay[name] > timeout:
+                raise requests.exceptions.ReadTimeout()
+            self.answered.append(name)
+        if self.status[name] != 200:
+            return SimpleNamespace(status_code=self.status[name], text="", headers={})
+        found = {"themes": self.themes}
+        body = _completion(found)
+        if name == "claude":
+            body = {"content": [{"type": "tool_use", "name": "structured_json", "input": found}]}
+        return SimpleNamespace(status_code=200, json=lambda: body)
 
 
 @pytest.mark.django_db(transaction=True)
@@ -1393,3 +1453,224 @@ class TestTenantSkuScorecard(AmbassadorsGraphQLTestCase):
         assert ret_by_name["Total Wine & More"]["conversionPct"] == 40.0
         assert ret_by_name["Sprouts Farmers Market"]["unitsSold"] == 5
         assert ret_by_name["Sprouts Farmers Market"]["conversionPct"] == 25.0
+
+    # ─── comment themes and slow AI answers ─────────────────────────────
+
+    @pytest.fixture
+    def providers(self, settings, monkeypatch):
+        """Set the made-up providers up, and wait for their calls at the end."""
+        self.places = sku_scorecard.MAX_AI_CALLS_OPEN
+        settings.OPENAI_API_KEY = "test-key"
+        settings.ANTHROPIC_API_KEY = "test-claude-key"
+        settings.SKU_SCORECARD_PERSIST_AI_THEMES = True
+        monkeypatch.setattr("utils.ai_text._retry_delay", lambda *_: None)
+        # The shared counter works in fixed ten minute steps: hold its clock.
+        self.clock = SimpleNamespace(now=1_800_000_000.0)
+        self.clock.time = lambda: self.clock.now
+        monkeypatch.setattr("utils.abuse.limiter.time", self.clock)
+
+        def use(**kwargs):
+            fake = _SlowProviders(**kwargs)
+            monkeypatch.setattr("utils.ai_text._http_session", lambda: fake)
+            return fake
+
+        yield use
+        self._finish_ai_calls()
+
+    def _finish_ai_calls(self):
+        """Return once no theme call is open any more."""
+        slots = sku_scorecard._AI_SLOTS
+        for _ in range(self.places):
+            assert slots.acquire(timeout=30)
+        slots.release(self.places)
+
+    def _seed_brand(self, tenant, *names):
+        """One approved recap with three comments for each product name."""
+        for offset, name in enumerate(names, start=1):
+            product = event_models.Product.objects.create(
+                name=name, product_type=self.ptype, tenant=tenant, created_by=self.sys
+            )
+            event, recap = self._make_event_and_custom_recap(
+                retailer=self._retailer(f"Store {name}"), state=self.tx_state, day_offset=offset
+            )
+            event_models.Event.objects.filter(id=event.id).update(tenant=tenant)
+            recap_models.CustomRecap.objects.filter(id=recap.id).update(tenant=tenant)
+            recap_models.CustomRecapProductSample.objects.create(
+                custom_recap=recap, product=product, quantity=20, created_by=self.sys
+            )
+            for comment in (
+                f"{name} flavor is crisp and super refreshing!",
+                f"Loved the {name} can artwork on shelf.",
+                f"Great value on the {name} 4-pack, bought two.",
+            ):
+                self._add_cfv(recap, self.f_feedback, comment)
+
+    def _view(self, tenant=None):
+        """Open the scorecard; the theme source by product name."""
+        tenant = tenant or self.tenant
+        card = sku_scorecard._compute_scorecard_sync(
+            tenant_id=tenant.id,
+            tenant_name=tenant.name,
+            start_d=self.today - timedelta(days=29),
+            end_d=self.today,
+            states=None,
+            chains=None,
+            product_ids=None,
+            limit=24,
+        )
+        return {item.product_name: item.themes_source for item in card.items if item.demos_count}
+
+    def _saved(self, tenant=None):
+        return TenantCommentInsight.objects.filter(
+            tenant=tenant or self.tenant, kind=sku_scorecard.KIND_SKU_THEMES
+        ).count()
+
+    def test_a_slow_answer_is_kept_for_the_next_view_and_asked_for_once(self, providers):
+        self._seed_brand(self.tenant, "Guava Mist")
+        web = providers(openai=5.0, claude=1.0)  # the page waits three seconds
+
+        assert self._view() == {"Guava Mist": "deterministic"}
+        assert web.answered == []  # the page did not wait for the answer
+        cache.clear()  # someone opens it on another server meanwhile
+        assert self._view() == {"Guava Mist": "deterministic"}
+
+        self._finish_ai_calls()
+        assert web.asked == web.answered == ["openai"]
+        assert self._saved() == 1
+
+        assert self._view() == {"Guava Mist": "ai"}
+        cache.clear()
+        assert self._view() == {"Guava Mist": "ai"}
+        assert web.asked == ["openai"]
+
+    def test_the_brand_pays_for_a_late_answer_under_its_own_name(self, providers, monkeypatch):
+        monkeypatch.setattr(sku_scorecard, "AI_WALL_DEADLINE_SECONDS", 0.05)
+        self._seed_brand(self.tenant, "Guava Mist")
+        providers(openai=0.5)
+        self._view()
+        self._finish_ai_calls()
+        row = UsageBucket.objects.get(operation__contains="gpt-6-luna")
+        assert row.tenant_id == self.tenant.id
+        assert "sku_scorecard" in row.operation
+
+    def test_no_themes_are_asked_for_once_the_daily_stop_is_reached(self, providers, settings):
+        settings.OPENAI_DAILY_SPEND_CAP_USD = 1.0
+        ai_telemetry.record_ai_usage(kind="seed", model="gpt-6.1-terra", cost_override_usd=1.5)
+        self._seed_brand(self.tenant, "Guava Mist")
+        web = providers()
+        assert self._view() == {"Guava Mist": "deterministic"}
+        self._finish_ai_calls()
+        assert web.asked == []
+
+    def test_an_answer_that_fits_no_comment_is_not_kept_as_no_themes(self, providers):
+        self._seed_brand(self.tenant, "Guava Mist")
+        providers(
+            themes=[
+                {
+                    "category": "taste",
+                    "label": "Crisp",
+                    "sentiment": "positive",
+                    "comments": [99],
+                    "quote": 99,
+                }
+            ]
+        )
+        assert self._view() == {"Guava Mist": "deterministic"}
+        assert self._saved() == 0
+
+        cache.clear()
+        self.clock.now += 600
+        web = providers()
+        assert self._view() == {"Guava Mist": "ai"}
+        assert web.asked == ["openai"]
+
+    def test_no_database_connection_is_held_while_a_question_is_open(
+        self, providers, monkeypatch
+    ):
+        monkeypatch.setitem(connections.settings["default"], "CONN_MAX_AGE", 0)  # as deployed
+        self._seed_brand(self.tenant, "Guava Mist")
+        web = providers()
+        assert self._view() == {"Guava Mist": "ai"}
+        assert web.held_database == [False]
+
+    def test_what_shows_no_themes_does_not_ask_for_them(self, providers):
+        self._seed_brand(self.tenant, "Guava Mist")
+        web = providers()
+        start, end = self.today - timedelta(days=29), self.today
+        view = SavedReportView.objects.create(
+            tenant=self.tenant,
+            name="Products",
+            surface=SURFACE_SKU_SCORECARD,
+            recipient_emails="reader@example.com",
+        )
+
+        deck = build_pitch_winning_skus(
+            self.tenant.id, self.tenant.name, period_start=start, period_end=end
+        )
+        _headers, rows = data_portability._dataset_skus(
+            self.tenant, start=start, end=end, states=None, chains=None
+        )
+        digest = send_saved_report_view_digest(view, dry_run=True)
+        self._finish_ai_calls()
+
+        assert [sku["skuName"] for sku in deck] == [row[0] for row in rows] == ["Guava Mist"]
+        assert digest["status"] == "dry_run"
+        assert web.asked == []
+
+    def test_claude_answers_when_openai_is_down_and_that_answer_is_kept(
+        self, providers, monkeypatch
+    ):
+        monkeypatch.setattr(sku_scorecard, "AI_WALL_DEADLINE_SECONDS", 0.05)
+        self._seed_brand(self.tenant, "Guava Mist")
+        web = providers(openai_status=500, claude=0.5)
+        assert self._view() == {"Guava Mist": "deterministic"}
+        self._finish_ai_calls()
+        assert web.asked == ["openai", "claude"]
+        assert self._saved() == 1
+        assert self._view() == {"Guava Mist": "ai"}
+
+    def test_a_failed_question_waits_ten_minutes_on_every_server(self, providers):
+        self._seed_brand(self.tenant, "Guava Mist")
+        web = providers(openai_status=500, claude_status=500)
+        for _ in range(3):
+            assert self._view() == {"Guava Mist": "deterministic"}
+            cache.clear()  # the next view is on another server
+        assert web.asked == ["openai", "claude"]
+
+        self.clock.now += sku_scorecard.AI_ASK_AGAIN_SECONDS
+        self._view()
+        assert web.asked == ["openai", "claude"] * 2
+        assert self._saved() == 0
+
+    def test_an_answer_without_themes_is_kept_too(self, providers):
+        self._seed_brand(self.tenant, "Guava Mist")
+        web = providers(themes=[])
+        for _ in range(2):
+            assert self._view() == {"Guava Mist": "deterministic"}
+            cache.clear()
+            self.clock.now += sku_scorecard.AI_ASK_AGAIN_SECONDS
+        assert web.asked == ["openai"]
+        assert self._saved() == 1
+
+    def test_many_brands_at_once_share_a_few_calls(self, providers, monkeypatch):
+        self.places = 2
+        monkeypatch.setattr(sku_scorecard, "_AI_SLOTS", threading.BoundedSemaphore(2))
+        monkeypatch.setattr(sku_scorecard, "AI_WALL_DEADLINE_SECONDS", 0.05)
+        self._seed_brand(self.tenant, "Guava Mist", "Plum Fizz", "Pear Snap")
+        self._seed_brand(self.other_tenant, "Kiwi Rush")
+        web = providers(openai=1.5)
+
+        assert set(self._view().values()) == {"deterministic"}
+        assert self._view(self.other_tenant) == {"Kiwi Rush": "deterministic"}
+        self._finish_ai_calls()
+        assert len(web.asked) == web.most_open == 2
+
+        # What found no free place was not asked, so a later view still asks.
+        cache.clear()
+        self._view()
+        self._view(self.other_tenant)
+        self._finish_ai_calls()
+        assert len(web.asked) == len(set(web.prompts)) == 4
+        assert web.most_open == 2
+        assert set(self._view().values()) == {"ai"}
+        assert self._view(self.other_tenant) == {"Kiwi Rush": "ai"}
