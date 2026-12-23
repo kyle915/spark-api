@@ -29,6 +29,7 @@ from strawberry.types.graphql import OperationType
 
 from tenants.inputs import CssVariablesDict
 from utils import security_log, security_log_graphql
+from utils.ambassador_sign_in import ExplainAmbassadorSignInOff
 from utils.log_cleanup import shorter
 from utils.sidebar_counts_cache import invalidate_sidebar_counts
 
@@ -99,6 +100,8 @@ class MonitoredJwtSchema(JwtSchema):
         exts = list(kwargs.get("extensions") or [])
         if _InvalidateSidebarCountsOnMutation not in exts:
             exts.append(_InvalidateSidebarCountsOnMutation)
+        if ExplainAmbassadorSignInOff not in exts:
+            exts.append(ExplainAmbassadorSignInOff)
         kwargs["extensions"] = exts
         self._log_label = next(
             (one.schema_label for one in exts if hasattr(one, "schema_label")), None

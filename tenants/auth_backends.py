@@ -3,6 +3,8 @@ from django.contrib.auth.backends import ModelBackend
 from django.db.models import Q
 
 from utils import security_log
+from utils.ambassador_sign_in import note_password_sign_in, sign_in_refused
+from utils.db import run_offthread
 
 
 @security_log.quiet
@@ -18,10 +20,12 @@ class CustomAuthenticationBackend(ModelBackend):
     """
     Authenticate with case-insensitive username/email matching.
 
-    This backend keeps Django's default password check and active-user rules.
+    This backend keeps Django's default password check and active-user rules,
+    and turns away people who are only ambassadors while their sign-in is off.
     """
 
     def authenticate(self, request, username=None, password=None, **kwargs):
+        note_password_sign_in(request, refused=False)
         user_model = get_user_model()
         if username is None:
             username = kwargs.get(user_model.USERNAME_FIELD)
@@ -53,8 +57,24 @@ class CustomAuthenticationBackend(ModelBackend):
             reason = "wrong_password"
         elif not self.user_can_authenticate(user):
             reason = "turned_off"
+        elif sign_in_refused(user):
+            note_password_sign_in(request, refused=True)
+            reason = "ambassador_off"
         else:
             _log_accepted(user)
             return user
         security_log.sign_in("password", False, user=user, who=username, reason=reason)
         return None
+
+    def get_user(self, user_id):
+        user = super().get_user(user_id)
+        return None if user is not None and sign_in_refused(user) else user
+
+    # Django's own async versions skip the two methods above.
+    async def aauthenticate(self, request, username=None, password=None, **kwargs):
+        return await run_offthread(
+            self.authenticate, request, username, password, **kwargs
+        )
+
+    async def aget_user(self, user_id):
+        return await run_offthread(self.get_user, user_id)

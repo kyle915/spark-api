@@ -304,15 +304,19 @@ class TestBrandRecordsAreRefused(AmbassadorWritesCase):
         query = """mutation {
           startSelfServeOnboarding(brandName: "Mine") { ok }
         }"""
-        for user, plan in (
-            (self.ba_user, WorkspaceProfile.PLAN_PRO),
-            # As before: a member of a brand set up by Ignite.
-            (self.client_a, WorkspaceProfile.PLAN_MANAGED_SOW),
-        ):
+        for user in (self.ba_user, self.client_a):
             data = await self.ask(user, query)
             assert data["startSelfServeOnboarding"]["ok"]
             await profile.arefresh_from_db()
-            assert profile.plan_tier == plan, user.email
+            assert profile.mode == WorkspaceProfile.MODE_SELF_SERVE, user.email
+            assert profile.plan_tier == WorkspaceProfile.PLAN_PRO, user.email
+
+        # A brand set up by Ignite has no such profile yet, and gets a managed one.
+        await profile.adelete()
+        data = await self.ask(self.client_a, query)
+        assert data["startSelfServeOnboarding"]["ok"]
+        profile = await WorkspaceProfile.objects.aget(tenant=self.brand_a)
+        assert profile.plan_tier == WorkspaceProfile.PLAN_MANAGED_SOW
 
 
 @pytest.mark.django_db(transaction=True)

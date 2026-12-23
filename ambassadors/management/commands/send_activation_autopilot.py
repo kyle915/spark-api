@@ -41,6 +41,7 @@ import logging
 from django.core.management.base import BaseCommand
 from django.utils import timezone
 
+from utils.ambassador_sign_in import ambassador_sign_in_enabled
 from utils.mobile_app import mobile_app_enabled
 
 logger = logging.getLogger(__name__)
@@ -85,6 +86,9 @@ class Command(BaseCommand):
             # "Never signed in" meant "never opened the app". Checking in on
             # the web needs no sign-in, so there is nobody to chase.
             w("The mobile app is retired. Nothing to send.")
+            return
+        if not ambassador_sign_in_enabled():
+            w("Ambassador sign-in is off. Nothing to send.")
             return
         dry = opts["dry_run"]
         window_hours = opts["window_hours"]

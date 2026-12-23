@@ -31,6 +31,7 @@ from utils.graphql.permissions import (
     StrictIsAuthenticated,
     IsClientOrSparkAdmin,
 )
+from utils.ambassador_sign_in import AMBASSADOR_SAVED_MESSAGE, sign_in_refused_async
 from utils.graphql.mixins import resolve_id_to_int
 from ambassadors import inputs as amb_inputs
 from .models import Ambassador, AmbassadorEvent, Attendance
@@ -219,6 +220,8 @@ class WalkupMobileMutations:
             )
         user = await sync_to_async(lambda: resp.ambassador.user)()
         security_log.attempt(user=user, kind="new_account")
+        if await sign_in_refused_async(user):
+            return WalkupSignUpResponse(success=True, message=AMBASSADOR_SAVED_MESSAGE)
         try:
             from gqlauth.jwt.types_ import TokenType
             from gqlauth.models import RefreshToken

@@ -58,6 +58,10 @@ class Command(BaseCommand):
         )
         from django.conf import settings
         from staffing.cascade import _send_email_fail_open, _send_sms_fail_open
+        from utils.ambassador_sign_in import (
+            SUPPORT_TEXT_NUMBER,
+            ambassador_sign_in_enabled,
+        )
 
         try:
             from ambassadors.staffing import _haversine_miles
@@ -110,6 +114,12 @@ class Command(BaseCommand):
                 if walkup_code
                 else f"{public_base}/jobs"
             )
+            near_ask = "Tap to grab it."
+            ask = "Tap to grab it before it's gone."
+            if not walkup_code and not ambassador_sign_in_enabled():
+                # The jobs page needs a sign-in, so they text us instead.
+                claim_url = ""
+                near_ask = ask = f"Text {SUPPORT_TEXT_NUMBER} if you want it."
 
             worked_amb_ids = set(
                 AmbassadorEvent.objects.filter(
@@ -169,13 +179,10 @@ class Command(BaseCommand):
                         continue
                     body = (
                         f"A shift opened up ~{int(round(distance))} mi away — "
-                        f"{venue}. Tap to grab it."
+                        f"{venue}. {near_ask}"
                     )
                 else:
-                    body = (
-                        f"A shift opened up — {venue}. Tap to grab it before "
-                        f"it's gone."
-                    )
+                    body = f"A shift opened up — {venue}. {ask}"
 
                 has_push = amb.user_id in device_user_ids
                 delivered = False
@@ -214,7 +221,7 @@ class Command(BaseCommand):
                         or getattr(amb.user, "email", "")
                         or f"BA #{amb.id}"
                     )
-                    sms_body = f"Ignite Open Shift ({tenant_name}): {body} {claim_url}"
+                    sms_body = f"Ignite Open Shift ({tenant_name}): {body} {claim_url}".rstrip()
                     sms_res = _send_sms_fail_open(
                         phone=getattr(amb, "phone", None),
                         recipient_label=ba_label,
@@ -236,8 +243,8 @@ class Command(BaseCommand):
                             body=(
                                 f"Hi {getattr(amb.user, 'first_name', None) or 'there'},\n\n"
                                 f"{body}\n\n"
-                                f"Open shift link: {claim_url}\n\n"
-                                "— Ignite Productions"
+                                + (f"Open shift link: {claim_url}\n\n" if claim_url else "")
+                                + "— Ignite Productions"
                             ),
                             role="open_shift_fallback",
                             now_iso=now_iso,

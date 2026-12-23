@@ -49,6 +49,13 @@ def _legal_gate_off_by_default(settings):
     # The retired apps' endpoints and pushes still have tests, so they are on
     # for the suite. utils/tests/test_mobile_app_retired.py covers "off".
     settings.MOBILE_APP_ENABLED = True
+    # Many tests sign an ambassador in. "Off" has its own tests in
+    # utils/tests/test_ambassador_sign_in*.py. AMBASSADOR_SIGN_IN_ENABLED=false
+    # in the shell turns it off for the whole run, to check what that touches
+    # (check-in, job board, training: nothing).
+    settings.AMBASSADOR_SIGN_IN_ENABLED = (
+        os.environ.get("AMBASSADOR_SIGN_IN_ENABLED", "").lower() != "false"
+    )
     if "ABUSE_USAGE_FLUSH_INTERVAL_SECONDS" not in os.environ:
         settings.ABUSE_USAGE_FLUSH_INTERVAL_SECONDS = 0.0
     if os.environ.get("ABUSE_HTTP_RATE_LIMIT_ENABLED", "").lower() != "true":

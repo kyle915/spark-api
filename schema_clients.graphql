@@ -10515,6 +10515,7 @@ type Query {
   suppressedEmails(limit: Int! = 50): [SuppressedEmailType!]!
   emailDeliveryConfigHealth: EmailDeliveryConfigHealth!
   adminClientDirectory: AdminClientDirectoryPayload!
+  ambassadorsWhoSignIn: [String!]!
   healthcheck: String!
   serverInfo: ServerInfoType!
   tenantPublic(requestUrlName: String!): TenantType

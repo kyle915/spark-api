@@ -12,7 +12,7 @@ from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db import transaction
-from django.db.models import Q, QuerySet
+from django.db.models import Case, Q, QuerySet, When
 from django.utils import timezone
 from graphql import GraphQLError
 
@@ -22,6 +22,12 @@ from gqlauth.core.utils import get_token
 from gqlauth.models import UserStatus
 from events.models import Location
 from utils import security_log
+from utils.ambassador_sign_in import (
+    AMBASSADOR_SAVED_MESSAGE,
+    AMBASSADOR_SIGN_IN_OFF_MESSAGE,
+    ambassador_sign_in_enabled,
+    sign_in_refused_async,
+)
 from utils.utils import ROLE_ID, build_mutation_response
 from utils.graphql.inputs import SparkGraphQLInput
 from utils.graphql.mixins import (
@@ -452,12 +458,13 @@ class PublicAmbassadorCreationService(BaseAmbassadorService):
 
             # Generate activation token
             activation_token: str | None = None
+            sign_in_off = await sign_in_refused_async(user)
             if is_admin_created:
                 await sync_to_async(UserStatus.objects.update_or_create)(
                     user=user,
                     defaults={"verified": True, "archived": False},
                 )
-            else:
+            elif not sign_in_off:
                 activation_token = await sync_to_async(get_token)(user, "activation")
                 frontend_urls = {
                     "client": settings.CLIENT_FRONTEND_URL,
@@ -504,6 +511,8 @@ class PublicAmbassadorCreationService(BaseAmbassadorService):
                 message=(
                     "Ambassador account created successfully."
                     if is_admin_created
+                    else AMBASSADOR_SAVED_MESSAGE
+                    if sign_in_off
                     else "Ambassador account created successfully. Please verify your email and wait for approval."
                 ),
                 input_obj=input,
@@ -549,7 +558,7 @@ class RegenerateAmbassadorPasswordsService(BaseAmbassadorService):
 
             try:
                 ambassador = await sync_to_async(
-                    Ambassador.objects.select_related("user").get
+                    Ambassador.objects.select_related("user__role").get
                 )(id=resolved_ambassador_id)
             except Ambassador.DoesNotExist:
                 results.append(
@@ -570,6 +579,20 @@ class RegenerateAmbassadorPasswordsService(BaseAmbassadorService):
                         email=None,
                         success=False,
                         message="Ambassador has no email.",
+                    )
+                )
+                continue
+
+            if await sign_in_refused_async(ambassador.user):
+                results.append(
+                    RegenerateAmbassadorPasswordResult(
+                        ambassador_id=ambassador.id,
+                        email=email,
+                        success=False,
+                        message=(
+                            "No password was sent, because ambassadors no "
+                            "longer sign in. Send them the link for their event."
+                        ),
                     )
                 )
                 continue
@@ -634,6 +657,8 @@ class AmbassadorInvitationService(BaseAmbassadorService):
         info: strawberry.Info,
     ) -> AmbassadorInvitationResponse:
         """Create an ambassador invitation."""
+        from utils.graphql.permissions import normalize_email
+
         user = info.context.request.user
 
         # If the email already has an account, the invite-by-email flow
@@ -644,7 +669,9 @@ class AmbassadorInvitationService(BaseAmbassadorService):
         # non-ambassador account (client/admin) still can't be turned into
         # a BA this way, so it keeps the original error.
         existing_user = await sync_to_async(
-            lambda: User.objects.filter(email=input.email).first()
+            lambda: User.objects.filter(email__iexact=normalize_email(input.email))
+            .order_by(Case(When(email=input.email.strip(), then=0), default=1), "id")
+            .first()
         )()
         if existing_user is not None:
             is_ambassador = await sync_to_async(
@@ -841,13 +868,22 @@ class AcceptInvitationService(BaseAmbassadorService):
                 used_by=invitation.invited_by,
             )
 
+            sign_in_off = await sign_in_refused_async(user)
             # Generate activation token
-            activation_token = await sync_to_async(get_token)(user, "activation")
+            activation_token = (
+                None
+                if sign_in_off
+                else await sync_to_async(get_token)(user, "activation")
+            )
 
             return build_mutation_response(
                 AcceptInvitationResponse,
                 success=True,
-                message="Invitation accepted successfully. Please verify your email.",
+                message=(
+                    AMBASSADOR_SAVED_MESSAGE
+                    if sign_in_off
+                    else "Invitation accepted successfully. Please verify your email."
+                ),
                 input_obj=input,
                 ambassador=ambassador,
                 activation_token=activation_token,
@@ -4016,7 +4052,11 @@ class OAuthSignInService(BaseAmbassadorService):
     async def _finish(cls, input, identity) -> OAuthSignInResponse:
         from utils.graphql.permissions import is_ignite_domain_email
 
-        allow_create = getattr(input, "create_if_missing", None) is not False
+        # A new account here could only ever be an ambassador's.
+        sign_in_on = ambassador_sign_in_enabled()
+        allow_create = (
+            sign_in_on and getattr(input, "create_if_missing", None) is not False
+        )
         security_log.attempt(who=identity.email)
         if is_ignite_domain_email(identity.email):
             # Staff accounts are provisioned by an admin, never auto-created
@@ -4048,6 +4088,15 @@ class OAuthSignInService(BaseAmbassadorService):
             )
 
         security_log.attempt(user=user, kind="new_account" if is_new else None)
+        if user is None and not sign_in_on:
+            security_log.attempt(reason="ambassador_off")
+            return build_mutation_response(
+                OAuthSignInResponse,
+                success=False,
+                message=AMBASSADOR_SIGN_IN_OFF_MESSAGE,
+                input_obj=input,
+            )
+
         if user is None:
             security_log.attempt(reason="unknown_account")
             # Guarded miss: no account matches this SSO email and the
@@ -4078,6 +4127,15 @@ class OAuthSignInService(BaseAmbassadorService):
                 OAuthSignInResponse,
                 success=False,
                 message="Account is disabled. Contact your RMM at Ignite.",
+                input_obj=input,
+            )
+
+        if await sign_in_refused_async(user):
+            security_log.attempt(reason="ambassador_off")
+            return build_mutation_response(
+                OAuthSignInResponse,
+                success=False,
+                message=AMBASSADOR_SIGN_IN_OFF_MESSAGE,
                 input_obj=input,
             )
 

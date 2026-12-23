@@ -204,6 +204,7 @@ class TalentReadinessMutations:
                 _ba_onboarding_url,
                 _send_expiry_email,
                 _send_expiry_sms,
+                where_to_finish,
             )
             from tenants.models import Tenant
             from utils.abuse.models import AuditLogEntry
@@ -304,12 +305,12 @@ class TalentReadinessMutations:
                     f"Hi {ba_name},\n\n"
                     f"Please complete the following {brand_prefix}readiness items so you are cleared for shifts:\n"
                     "- " + "\n- ".join(rd.missing_items) + "\n\n"
-                    f"Complete onboarding here: {action_url}{extra_training}\n"
+                    f"{where_to_finish('Complete onboarding here', action_url)}{extra_training}\n"
                 )
                 sms_body = (
                     f"Spark Readiness{f' ({brand_name})' if brand_name else ''}: "
                     f"Please complete: {missing_list}. "
-                    f"Finish here: {action_url}"
+                    f"{where_to_finish('Finish here', action_url)}"
                 )
 
                 channels: list[str] = []

@@ -6,6 +6,10 @@ from django.contrib.auth import get_user_model
 from gqlauth.core.utils import get_token
 from asgiref.sync import sync_to_async
 from .models import Role, TenantedUser, Tenant
+from utils.ambassador_sign_in import (
+    AMBASSADOR_SIGN_IN_OFF_MESSAGE,
+    sign_in_refused_async,
+)
 from gqlauth.models import RefreshToken
 from utils import security_log
 from utils.utils import ROLE_ID
@@ -213,6 +217,12 @@ class BaseSocialAuthMutations:
                     message="Unable to sign in with this account. Ask your Ignite contact for an invite.",
                     client_mutation_id=client_mutation_id,
                 )
+            if await sign_in_refused_async(existing_user):
+                return SocialAuthResponse(
+                    success=False,
+                    message=AMBASSADOR_SIGN_IN_OFF_MESSAGE,
+                    client_mutation_id=client_mutation_id,
+                )
 
             user, is_new = await authenticate_or_create_social_user(
                 email=email,
@@ -303,6 +313,12 @@ class BaseSocialAuthMutations:
                 return SocialAuthResponse(
                     success=False,
                     message="Unable to sign in with this account. Ask your Ignite contact for an invite.",
+                    client_mutation_id=client_mutation_id,
+                )
+            if await sign_in_refused_async(existing_user):
+                return SocialAuthResponse(
+                    success=False,
+                    message=AMBASSADOR_SIGN_IN_OFF_MESSAGE,
                     client_mutation_id=client_mutation_id,
                 )
             first_name = identity.first_name or ""

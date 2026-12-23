@@ -30,6 +30,12 @@ from django.core.management.base import BaseCommand
 from django.db.models import Q
 from django.utils import timezone
 
+from utils.ambassador_sign_in import (
+    PAPERWORK_HELP,
+    SUPPORT_TEXT_NUMBER,
+    ambassador_sign_in_enabled,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -43,6 +49,13 @@ def _ba_onboarding_url() -> str:
         if host and host not in ("localhost", "127.0.0.1") and not host.endswith((".local", ".internal")):
             return f"{raw}/onboarding"
     return "https://client.igniteproductions.co/onboarding"
+
+
+def where_to_finish(lead: str, url: str) -> str:
+    """The onboarding page needs a sign-in; the training page does not."""
+    if url == _ba_onboarding_url() and not ambassador_sign_in_enabled():
+        return PAPERWORK_HELP
+    return f"{lead}: {url}"
 
 
 def _plain_to_html(body: str) -> str:
@@ -302,9 +315,13 @@ class Command(BaseCommand):
                         f"[Spark] {title}",
                         (
                             f"Hi {ba_name},\n\n"
-                            f"{body}\n\n"
-                            "Please upload your renewed credential in Spark before your next shift "
-                            "so your eligibility stays active.\n"
+                            f"{body}\n"
+                            + (
+                                "\nPlease upload your renewed credential in Spark before your next shift "
+                                "so your eligibility stays active.\n"
+                                if ambassador_sign_in_enabled()
+                                else ""
+                            )
                         ),
                     ):
                         delivered = True
@@ -581,12 +598,12 @@ class Command(BaseCommand):
                     f"Hi {ba_name},\n\n"
                     f"Before your upcoming {brand_name} shift ({shift_name}), please complete:\n"
                     f"- " + "\n- ".join(rd.missing_items) + "\n\n"
-                    f"Complete onboarding here: {action_url}{extra_training}\n"
+                    f"{where_to_finish('Complete onboarding here', action_url)}{extra_training}\n"
                 )
                 sms_body = (
                     f"Spark Shift Readiness ({brand_name} - {shift_name}): "
                     f"Please finish before your shift: {missing_list}. "
-                    f"Complete here: {action_url}"
+                    f"{where_to_finish('Complete here', action_url)}"
                 )
 
                 if dry:
@@ -665,9 +682,21 @@ class Command(BaseCommand):
             )
             return (
                 "Document expiring soon",
-                f"Your {name} expires {when}. Renew and re-upload to keep your shift eligibility active.",
+                f"Your {name} expires {when}. "
+                + (
+                    "Renew and re-upload to keep your shift eligibility active."
+                    if ambassador_sign_in_enabled()
+                    else "Renew it to keep your shift eligibility active, then text "
+                    f"{SUPPORT_TEXT_NUMBER} and we'll tell you how to send it."
+                ),
             )
         return (
             "Documents expiring soon",
-            f"{len(docs)} of your compliance documents expire soon. Review and renew them in Spark.",
+            f"{len(docs)} of your compliance documents expire soon. "
+            + (
+                "Review and renew them in Spark."
+                if ambassador_sign_in_enabled()
+                else f"Renew them, then text {SUPPORT_TEXT_NUMBER} and we'll tell "
+                "you how to send them."
+            ),
         )
