@@ -57,6 +57,12 @@ COPY . /code
 
 RUN chmod +x /code/scripts/entrypoint.sh
 
+# Compile Python itself and our own code once, here. The base image comes with
+# Python uncompiled and PYTHONDONTWRITEBYTECODE is set above, so otherwise every
+# worker compiled all of it again on every start. (uv has already compiled the
+# packages in .venv.)
+RUN python -m compileall -q -j 0 -x '/\.venv/' /usr/local/lib/python3.* /code
+
 EXPOSE 8000
 
 # Entry-point honors $PORT (Cloud Run injects this — typically 8080).
