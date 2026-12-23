@@ -701,6 +701,12 @@ INTERNAL_CRON_SECRET = env("INTERNAL_CRON_SECRET", default="")
 # logs and the caller only gets counts (utils/job_answers.py).
 JOB_ANSWERS_PRIVATE = env.bool("JOB_ANSWERS_PRIVATE", default=True)
 
+# Google-signed alternative to that key, for the few endpoints Cloud Scheduler
+# calls (see digest/cron_google_auth.py). Neither value is a secret. Off unless
+# both are set: the scheduler's service account, and the URL its tokens are for.
+CRON_GOOGLE_SERVICE_ACCOUNT = env("CRON_GOOGLE_SERVICE_ACCOUNT", default="")
+CRON_GOOGLE_AUDIENCE = env("CRON_GOOGLE_AUDIENCE", default="")
+
 # Cloud Tasks async offload for the slow part of recap approval — the
 # client/RMM notification email + recap-PDF generation. When configured,
 # `approve_recap` / `approve_custom_recap` enqueue a Cloud Task and return

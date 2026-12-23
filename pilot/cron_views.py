@@ -126,6 +126,10 @@ class ProcessPosFeedDropsView(View):
     def _run_sync(self, request: HttpRequest) -> HttpResponse:
         from digest.cron_views import cron_advisory_lock
 
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+
         tenant = request.GET.get("tenant") or request.POST.get("tenant")
         limit = request.GET.get("limit") or request.POST.get("limit") or "50"
         if tenant:
@@ -177,13 +181,12 @@ class ProcessPosFeedDropsView(View):
     async def post(self, request: HttpRequest) -> HttpResponse:
         from utils.db import run_offthread
 
-        deny = _check_secret(request)
-        if deny is not None:
-            return deny
         return await run_offthread(self._run_sync, request)
 
     async def get(self, request: HttpRequest) -> HttpResponse:
-        deny = _check_secret(request)
+        from utils.db import run_offthread
+
+        deny = await run_offthread(_check_secret, request)
         if deny is not None:
             return deny
         return JsonResponse({"ok": True, "endpoint": "process-pos-feed-drops"})

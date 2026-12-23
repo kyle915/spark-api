@@ -234,6 +234,10 @@ jobs:
               "OPENAI_MODEL_REASONING": "gpt-6.2-sol",
               "RECEIPT_FLAGS_ENABLED": "true",
               "BRAND_CHAT_CODE_INTERPRETER_ENABLED": "true",
+              # Lets Cloud Scheduler sign in without the cron key; see
+              # digest/cron_google_auth.py. Neither value is a secret.
+              "CRON_GOOGLE_SERVICE_ACCOUNT": "spark-scheduler@spark-479222.iam.gserviceaccount.com",
+              "CRON_GOOGLE_AUDIENCE": "https://spark-api-new-490085168610.us-central1.run.app",
           }
           if "CLOUD_TASKS_SECRET" not in by_name:
               sec = secrets.token_hex(32)

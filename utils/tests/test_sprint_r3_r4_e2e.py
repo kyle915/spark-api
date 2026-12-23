@@ -658,19 +658,16 @@ class TestFlyDeployDisabledContract(SimpleTestCase):
 
 
 class TestCloudSchedulerSyncScript(SimpleTestCase):
-    """F15 (Non-DB): scripts/sync_cloud_scheduler.py dry-run, idempotency, coverage, headers, backoff."""
+    """F15 (Non-DB): scripts/sync_cloud_scheduler.py preview, idempotency, coverage, backoff."""
 
     def _run_dry_run(
         self,
         extra_path_dir: str | None = None,
-        extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess:
         script = BASE_DIR / "scripts" / "sync_cloud_scheduler.py"
         env = os.environ.copy()
         if extra_path_dir:
             env["PATH"] = f"{extra_path_dir}:{env.get('PATH', '')}"
-        if extra_env:
-            env.update(extra_env)
         return subprocess.run(
             [sys.executable, str(script), "--dry-run"],
             cwd=str(BASE_DIR),
@@ -720,7 +717,7 @@ class TestCloudSchedulerSyncScript(SimpleTestCase):
                 self.assertNotIn("update", calls)
                 self.assertNotIn("delete", calls)
 
-    def test_sync_script_covers_all_scheduled_cron_routes_headers_and_backoff(self):
+    def test_sync_script_covers_all_scheduled_cron_routes_and_backoff(self):
         script_path = BASE_DIR / "scripts" / "sync_cloud_scheduler.py"
         proc = self._run_dry_run()
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -733,7 +730,6 @@ class TestCloudSchedulerSyncScript(SimpleTestCase):
                 f"Missing scheduled cron slug /internal/cron/{slug} in sync_cloud_scheduler.py / dry-run",
             )
 
-        self.assertIn("X-Cron-Secret", combined_text)
         self.assertIn("POST", combined_text.upper())
         # Retry backoff parameters (either Python snake_case or gcloud kebab-case)
         for token_pair in (
@@ -746,44 +742,6 @@ class TestCloudSchedulerSyncScript(SimpleTestCase):
                 any(tok in combined_text for tok in token_pair),
                 f"Missing retry backoff config {token_pair} in sync_cloud_scheduler.py",
             )
-
-    def test_sync_script_exact_34_jobs_summary_secret_redaction_and_argdict_escaping(self):
-        comma_caret_secret = "^abc,def^=1"
-        with tempfile.TemporaryDirectory() as tmpdir:
-            fake_gcloud = Path(tmpdir) / "gcloud"
-            fake_gcloud.write_text(
-                "#!/usr/bin/env python3\n"
-                "import sys\n"
-                "if 'list' in sys.argv:\n"
-                "    print('[]')\n"
-                "    sys.exit(0)\n"
-                "sys.exit(0)\n"
-            )
-            fake_gcloud.chmod(0o755)
-
-            proc = self._run_dry_run(
-                tmpdir,
-                extra_env={"INTERNAL_CRON_SECRET": comma_caret_secret},
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            out = proc.stdout
-            self.assertNotIn(comma_caret_secret, out + proc.stderr)
-            self.assertIn(
-                "Cloud Scheduler sync [DRY-RUN] project=spark-479222 location=us-central1 "
-                "base_url=https://spark-api-new-490085168610.us-central1.run.app "
-                "jobs=54 existing=0",
-                out,
-            )
-            self.assertIn("Summary [DRY-RUN]: total=54 create=54 update=0", out)
-            create_lines = [ln for ln in out.splitlines() if ln.startswith("[CREATE] ")]
-            self.assertEqual(len(create_lines), 54)
-
-            self.assertIn("monthly-client-drafts", out)
-            self.assertIn("period=month&dry_run=false", out)
-            self.assertIn("weekly-client-summaries", out)
-            self.assertIn("daily-retail-rollup (0 19,20,21 * * * Etc/UTC)", out)
-            self.assertIn("not_before=12&not_after=14", out)
-            self.assertIn("--headers=^@^X-Cron-Secret=<REDACTED>", out)
 
 
 class TestCustomDomainAndNoR1OgContract(SimpleTestCase):

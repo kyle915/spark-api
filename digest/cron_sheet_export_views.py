@@ -490,15 +490,19 @@ class ReconcileTrackerRowsView(View):
             kwargs["apply"] = True
 
         out = io.StringIO()
-        try:
-            _call_command("reconcile_tracker_rows", stdout=out, **kwargs)
-        except Exception as exc:  # noqa: BLE001 — surface to caller
-            logger.exception("reconcile-tracker-rows cron failed")
-            return JsonResponse(
-                {"ok": False, "error": "command-failed", "detail": str(exc),
-                 "log": out.getvalue()},
-                status=500,
-            )
+        # Two runs at once would both find the row missing and both add it.
+        with _cron_advisory_lock("reconcile-tracker-rows") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                _call_command("reconcile_tracker_rows", stdout=out, **kwargs)
+            except Exception as exc:  # noqa: BLE001 — surface to caller
+                logger.exception("reconcile-tracker-rows cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": "command-failed", "detail": str(exc),
+                     "log": out.getvalue()},
+                    status=500,
+                )
         log = out.getvalue()
         report = None
         for line in log.splitlines():
@@ -1565,6 +1569,10 @@ class SyncSheetStaffingView(View):
     """
 
     def _run_sync(self, request: HttpRequest) -> HttpResponse:
+        deny = _check_secret(request)
+        if deny is not None:
+            return deny
+
         dry_run = (
             request.GET.get("dry_run") or request.POST.get("dry_run") or ""
         ).lower() in ("1", "true", "yes", "on")
@@ -1588,13 +1596,12 @@ class SyncSheetStaffingView(View):
     async def post(self, request: HttpRequest) -> HttpResponse:
         from utils.db import run_offthread
 
-        deny = _check_secret(request)
-        if deny is not None:
-            return deny
         return await run_offthread(self._run_sync, request)
 
     async def get(self, request: HttpRequest) -> HttpResponse:
-        deny = _check_secret(request)
+        from utils.db import run_offthread
+
+        deny = await run_offthread(_check_secret, request)
         if deny is not None:
             return deny
         return JsonResponse({"ok": True, "endpoint": "sync-sheet-staffing"})
