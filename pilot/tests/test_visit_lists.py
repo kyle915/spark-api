@@ -300,6 +300,11 @@ def _saved(shops, user):
     )
 
 
+def _unsigned(history):
+    """The entries without who made them: a brand reads staff by short name."""
+    return [{k: v for k, v in entry.items() if k != "actor"} for entry in history]
+
+
 def test_the_evidence_of_a_decision_is_for_staff(shops, staff, finding, reviewer):
     _two_people(shops)
     actions.create_store_recommendation_action(
@@ -316,7 +321,37 @@ def test_the_evidence_of_a_decision_is_for_staff(shops, staff, finding, reviewer
         assert "evidence_at_decision" not in decision
         assert "1012" not in json.dumps([decision, outcome, history])
         assert decision["store_label"] == "Shop open"
-        assert history == stored.history_log
+        assert _unsigned(history) == _unsigned(stored.history_log)
+
+
+@pytest.mark.parametrize(
+    ("first", "last", "shown"), [("Olive", "Operator", "Olive O."), ("", "", "Ignite team")]
+)
+def test_a_saved_record_names_staff_as_the_owner_is_named(
+    shops, staff, finding, reviewer, first, last, shown
+):
+    User.objects.filter(pk=staff.user.pk).update(first_name=first, last_name=last)
+    actions.create_store_recommendation_action(
+        staff, finding_id=str(finding.id), action_type="hold",
+        hold_reason="Wait for stock", next_review_date=shops.today,
+        owner_user_id=staff.user.pk,
+    )
+    action = StoreRecommendationAction.objects.get()
+    left = {**action.history_log[0], "actor": "gone@igniteproductions.co"}
+    theirs = {**action.history_log[0], "actor": reviewer.email}
+    action.history_log = [*action.history_log, left, theirs]
+    action.save()
+
+    def names(user):
+        (row,) = _ask(
+            shops, user, "query { storeRecommendationActions { ownerEmail historyLogJson } }"
+        )["storeRecommendationActions"]
+        return row["ownerEmail"], [e["actor"] for e in json.loads(row["historyLogJson"])]
+
+    email = staff.user.email
+    assert names(email) == (email, [email, left["actor"], reviewer.email])
+    for user in ("maya@alphabrew.test", reviewer):
+        assert names(user) == (shown, [shown, "Ignite team", reviewer.email])
 
 
 def _returned(shops, staff, finding, state):
@@ -358,7 +393,8 @@ def test_the_result_of_a_return_visit(shops, staff, finding, reviewer, state):
         ]
         assert outcome["completed_at"] == stored.outcome_summary["completed_at"]
         if opens:
-            assert (outcome, history) == (stored.outcome_summary, stored.history_log)
+            assert outcome == stored.outcome_summary
+            assert _unsigned(history) == _unsigned(stored.history_log)
         else:
             assert not {*NUMBERS, "notes"} & {*outcome, *history[-1]}
 
@@ -378,7 +414,7 @@ def test_the_result_of_a_visit_with_two_recaps(shops, staff, finding):
     assert outcome["samples_distributed"] == 20
     assert "notes" not in outcome
     assert _saved(shops, "ops@staff.test")[1] == action.outcome_summary
-    assert history[0] == action.history_log[0]
+    assert _unsigned(history)[0] == _unsigned(action.history_log)[0]
 
 
 def test_saved_decisions_are_read_together(shops, staff, finding):

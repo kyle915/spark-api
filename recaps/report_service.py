@@ -38,11 +38,13 @@ import re
 import uuid
 from dataclasses import dataclass, field
 
+from events.market import tidy_city
 from events.models import Request
 from recaps.shared_answers import is_private_label
 from recaps.types import (
     _consumers_sampled_from_fields,
     _is_image_url,
+    _is_paperwork_file,
     _samples_given_from_fields,
     _sold_unit_lines,
 )
@@ -350,36 +352,43 @@ def _file_public_url(file_obj, attr: str) -> str | None:
 def _collect_photos(legacy_recaps, custom_recaps) -> list[CampaignReportPhoto]:
     """Image-typed recap files across every recap, capped at MAX_PHOTOS.
 
+    The report opens on the first one, so blurry, dark or tiny photos go to
+    the end and receipts and other paperwork after those
+    (``recaps/photo_rank.py``). The rest keep the order they were filed in.
+
     Only browser-renderable image URLs are kept (jpg/jpeg/png/webp/gif) —
     the same ``isImage`` rule the recap hero-image picker uses — so the
     gallery never points an ``<img>`` at a PDF or a HEIC the browser can't
     decode.
     """
-    photos: list[CampaignReportPhoto] = []
+    from recaps.photo_rank import RANK_NEVER, RANK_NEUTRAL, rank_of
+
+    ranked: list[tuple[int, CampaignReportPhoto]] = []
 
     def _emit(files, attr: str, caption: str | None):
         for f in files:
-            if len(photos) >= MAX_PHOTOS:
-                return
             url = _file_public_url(f, attr)
             if url and _is_image_url(url):
-                photos.append(CampaignReportPhoto(url=url, caption=caption))
+                rank = RANK_NEVER if _is_paperwork_file(f) else rank_of(f)
+                ranked.append(
+                    (
+                        max(rank, RANK_NEUTRAL),
+                        CampaignReportPhoto(url=url, caption=caption),
+                    )
+                )
 
     for recap in legacy_recaps:
-        if len(photos) >= MAX_PHOTOS:
-            break
         ev = getattr(recap, "event", None)
         _emit(_all(recap, "recap_files"), "file", getattr(ev, "name", None))
     for custom_recap in custom_recaps:
-        if len(photos) >= MAX_PHOTOS:
-            break
         ev = getattr(custom_recap, "event", None)
         _emit(
             _all(custom_recap, "custom_recap_files"),
             "url",
             getattr(ev, "name", None),
         )
-    return photos
+    ranked.sort(key=lambda item: item[0])
+    return [photo for _rank, photo in ranked[:MAX_PHOTOS]]
 
 
 # ---------------------------------------------------------------------------
@@ -540,7 +549,7 @@ def _collect_highlights(legacy_recaps, custom_recaps) -> list[CampaignReportQuot
 # Event roster + date range.
 # ---------------------------------------------------------------------------
 def _event_row(event, recap_count: int) -> CampaignReportEventRow:
-    location = getattr(event, "location", None)
+    city = tidy_city(getattr(getattr(event, "location", None), "name", None)) or None
     state = getattr(event, "state", None)
     coordinates = getattr(event, "coordinates", None)
     coord_str = None
@@ -551,8 +560,8 @@ def _event_row(event, recap_count: int) -> CampaignReportEventRow:
         id=str(event.id),
         name=getattr(event, "name", None),
         date=date_val.isoformat() if date_val else None,
-        location_name=getattr(location, "name", None) if location else None,
-        city=getattr(location, "name", None) if location else None,
+        location_name=city,
+        city=city,
         state=getattr(state, "name", None) if state else None,
         coordinates=coord_str,
         recap_count=recap_count,
@@ -585,6 +594,11 @@ def report_request_queryset():
     campaign. Mirrors the prefetch posture of the ``requests`` resolver,
     extended with the recap children the aggregation reads.
     """
+    from django.db.models import Prefetch
+
+    from recaps.models import CustomRecapFile
+    from recaps.photo_rank import with_feature_rank
+
     return (
         Request.objects.filter(deleted_at__isnull=True)
         .select_related("tenant")
@@ -598,13 +612,21 @@ def report_request_queryset():
             "event_set__recaps__consumer_engagements",
             "event_set__recaps__product_samples",
             "event_set__recaps__consumer_feedback",
-            "event_set__recaps__recap_files",
+            "event_set__recaps__recap_files__file_recap_category",
             "event_set__recaps__ambassador__user",
             # Custom-template recaps + their KPI children.
             "event_set__custom_recap",
             "event_set__custom_recap__custom_field_value__custom_field",
             "event_set__custom_recap__custom_recap_product_sample",
-            "event_set__custom_recap__custom_recap_files",
+            # Ranked, and without the photos held back from every gallery.
+            Prefetch(
+                "event_set__custom_recap__custom_recap_files",
+                queryset=with_feature_rank(
+                    CustomRecapFile.objects.select_related("file_recap_category")
+                )
+                .exclude(library_tag__status="excluded")
+                .order_by("id"),
+            ),
             "event_set__custom_recap__ambassador__user",
         )
     )

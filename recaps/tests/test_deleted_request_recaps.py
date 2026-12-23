@@ -379,7 +379,9 @@ class TestDeletedRequestRecaps(ClientAccessCase):
             "recaps.program_share.public_url", side_effect=lambda name, **_kw: f"https://x/{name}"
         ):
             urls = " ".join(item["url"] for item in program_photos(self.brand_a.id))
-        assert {word for word in EVERY if word in urls} == SHOWN
+        # The page shows photos of the recaps its totals count, so an event kept
+        # off the dashboard has none here.
+        assert {word for word in EVERY if word in urls} == SHOWN - {ASIDE}
 
     def test_photo_wall_and_saved_albums(self):
         access = resolve_workspace_access(self.client_a, self.brand_a)

@@ -346,10 +346,16 @@ def test_custom_recap_fk_chain_loaded_and_sync_fast_path():
     assert _fk_chain_loaded(cr, "event", "request", "retailer") is True
     assert _fk_chain_loaded(cr, "event", "location", "state") is True
 
-    with patch("recaps.types.sync_to_async") as mock_sta:
+    # The brand's store names are read once per request, before the rows.
+    info = SimpleNamespace(context=SimpleNamespace(request=SimpleNamespace()))
+    cr.tenant_id = 7
+    with (
+        patch("recaps.types.sync_to_async") as mock_sta,
+        patch("recaps.types._load_store_names", AsyncMock(return_value=[{}])),
+    ):
         assert asyncio.run(cast(Any, CustomRecapGql.event_date)(cr)) == ev_row.date.isoformat()
         assert asyncio.run(cast(Any, CustomRecapGql.event_address)(cr)) == "99 Venue Blvd"
-        assert asyncio.run(cast(Any, CustomRecapGql.event_retailer)(cr)) == "Req Store"
+        assert asyncio.run(cast(Any, CustomRecapGql.event_retailer)(cr, info)) == "Req Store"
         assert asyncio.run(cast(Any, CustomRecapGql.event_state)(cr)) == "California"
         mock_sta.assert_not_called()
 

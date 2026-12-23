@@ -54,8 +54,11 @@ class ComparisonValues:
     """Period-over-period comparison values."""
     total_events: int
     consumers_sampled: int
+    # 0.0 when nobody answered; the base beside it is null then.
     brand_awareness: float
     purchase_intent: float
+    brand_awareness_base: int | None = None
+    purchase_intent_base: int | None = None
 
 
 @strawberry.type
@@ -65,14 +68,15 @@ class EventDashboardMetrics:
     consumers_sampled: int
     # Percentages. None = the tenant's recaps carry no awareness/intent
     # data at all (e.g. Girl Beer's template never asks) — the FE renders
-    # "—" instead of a misleading 0.0%.
+    # "—" instead of a misleading 0.0%. Not rounded: the page rounds once, when
+    # it prints, so 1,262 of 2,406 is 52% and not 52.5%, then 53%.
     brand_awareness: float | None
     purchase_intent: float | None
     comparison_period: str | None = None  # e.g., "Q4 2024"
     comparison_values: ComparisonValues | None = None
-    # How many consumers each percentage is out of: those sampled on recaps
-    # whose form asked the question. Smaller than consumers_sampled when some
-    # event types use a form that doesn't ask. None when there is no data.
+    # Consumers sampled on recaps that recorded an answer and a sampled count.
+    # Not the number of people asked, which is not recorded. None when no
+    # recap recorded both.
     brand_awareness_base: int | None = None
     purchase_intent_base: int | None = None
 
@@ -110,7 +114,9 @@ class PerformanceInsights:
     willing_to_purchase: int
     willing_to_purchase_percentage: float | None
     best_month: BestMonth | None = None
-    growth_rate: float  # Percentage (events vs last year)
+    # Percent change in events against last year. 0.0 when the two periods
+    # can't be compared (see recaps.period_change).
+    growth_rate: float
 
 
 @strawberry.type

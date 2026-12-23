@@ -53,8 +53,13 @@ def report_backend_error(
     message: str,
     location: str = "",
     tb: str = "",
+    notice_every: timedelta | None = None,
 ) -> None:
-    """Record an error occurrence + send a throttled alert email."""
+    """Record an error occurrence + send a throttled alert email.
+
+    ``notice_every`` is for news that isn't a crash, such as the AI spending
+    warning: the email reads as plain text, and that long passes between two.
+    """
     if getattr(_local, "reporting", False):
         return
     _local.reporting = True
@@ -86,15 +91,23 @@ def report_backend_error(
         if not getattr(settings, "BACKEND_ERROR_ALERTS_ENABLED", False):
             return
         now = timezone.now()
-        if row.last_alerted_at and now - row.last_alerted_at < ALERT_MIN_INTERVAL:
+        previous = row.last_alerted_at
+        if previous and now - previous < (notice_every or ALERT_MIN_INTERVAL):
             return
         # Claim the alert slot BEFORE sending so a slow/failing send can't
         # stampede duplicate emails from concurrent requests.
         claimed = BackendErrorEvent.objects.filter(
-            pk=row.pk, last_alerted_at=row.last_alerted_at
+            pk=row.pk, last_alerted_at=previous
         ).update(last_alerted_at=now)
-        if claimed:
+        if not claimed:
+            return
+        if notice_every is None:
             _send_alert(row)
+        elif _send_notice(row) is False:
+            # Not accepted: give the slot back, or a day would pass unheard.
+            BackendErrorEvent.objects.filter(pk=row.pk, last_alerted_at=now).update(
+                last_alerted_at=previous
+            )
     except Exception:
         _internal_logger.warning("error-monitor reporting failed", exc_info=True)
     finally:
@@ -102,14 +115,6 @@ def report_backend_error(
 
 
 def _send_alert(row) -> None:
-    from django.conf import settings
-
-    from utils.mailer import Envelope, Mailer
-
-    recipients = list(getattr(settings, "BACKEND_ERROR_ALERT_EMAILS", []) or [])
-    if not recipients:
-        return
-
     import html as _html
 
     body = f"""
@@ -125,15 +130,37 @@ def _send_alert(row) -> None:
        Full history in digest_backenderrorevent.</p>
     """
 
+    _email_staff(f"[Spark alert] {row.signature} (×{row.count})", body)
+
+
+def _send_notice(row) -> bool | None:
+    """Email a :func:`report_backend_error` notice. False when not accepted."""
+    import html as _html
+
+    return _email_staff(
+        f"[Spark alert] {row.signature}",
+        f"""
+    <h2 style="margin:0 0 8px">{_html.escape(row.signature)}</h2>
+    <p style="margin:0 0 12px">{_html.escape(row.message[:2000])}</p>
+    <p style="color:#666">Spark sends this at most once a day.</p>
+    """,
+    )
+
+
+def _email_staff(subject: str, body: str) -> bool | None:
+    from django.conf import settings
+
+    from utils.mailer import Envelope, Mailer
+
+    recipients = list(getattr(settings, "BACKEND_ERROR_ALERT_EMAILS", []) or [])
+    if not recipients:
+        return None
+
     class _AlertMailer(Mailer):
         def envelope(self) -> Envelope:
-            return Envelope(
-                subject=f"[Spark alert] {row.signature} (×{row.count})",
-                html=body,
-                to_emails=recipients,
-            )
+            return Envelope(subject=subject, html=body, to_emails=recipients)
 
-    _AlertMailer().send()
+    return _AlertMailer().send()
 
 
 class ErrorEventLogHandler(logging.Handler):

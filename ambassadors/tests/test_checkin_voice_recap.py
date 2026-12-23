@@ -132,8 +132,8 @@ class TestCheckinVoiceRecap(AmbassadorsGraphQLTestCase):
 
         cache.clear()
         settings.OPENAI_API_KEY = "test-key"
-        settings.OPENAI_MODEL = "gpt-4o-mini"
-        settings.OPENAI_TRANSCRIBE_MODEL = "whisper-1"
+        settings.OPENAI_MODEL = "gpt-6-luna"
+        settings.OPENAI_TRANSCRIBE_MODEL = "gpt-transcribe"
 
         self.roles = self.setup_default_roles()
         self.tenant = self.create_tenant(name="Voice Tenant")
@@ -395,7 +395,8 @@ class TestCheckinVoiceRecap(AmbassadorsGraphQLTestCase):
         assert body["draft"]["filledCount"] == 8
         url, fields, filename, ctype, size = sent[0]
         assert url.endswith("/audio/transcriptions")
-        assert fields["model"] == "whisper-1"
+        assert fields["model"] == "gpt-transcribe"
+        assert fields["languages[]"] == ["en"]
         assert "Mango" in fields["prompt"]  # product names help spelling
         assert filename == "recording.webm" and ctype == "audio/webm"
         log = " ".join(logged)

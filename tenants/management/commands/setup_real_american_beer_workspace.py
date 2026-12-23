@@ -36,7 +36,6 @@ Idempotent. DRY-RUN by default; pass ``--apply`` to write.
 
 from __future__ import annotations
 
-import hashlib
 import io
 import json
 import logging
@@ -58,6 +57,7 @@ from ambassadors import checkin_web
 from ambassadors.models import Ambassador
 from brand_insights.models import BrandInsight
 from consumer_mentions.models import MentionThemeVocabulary, RecapMentionTag
+from consumer_mentions.tagging import recap_comments, source_hash
 from consumer_mentions.vocabulary import (
     POLARITY_COMPLAINT,
     POLARITY_PRAISE,
@@ -1896,12 +1896,12 @@ class Command(BaseCommand):
 
             # Attach consumer mention tags for Voice Intelligence & Competitor Radar
             if spec.mention_themes or spec.mention_brands:
-                source_digest = hashlib.sha256(
-                    f"{PREVIEW_TAG}:{recap.id}:{spec.feedback}".encode()
-                ).hexdigest()
+                key = f"C{recap.id}"
+                # The recap's own hash: a tag of other comments is not shown.
+                source_digest = source_hash(recap_comments(tenant.id, [key]).get(key, []))
                 RecapMentionTag.objects.update_or_create(
                     tenant=tenant,
-                    recap_key=f"C{recap.id}",
+                    recap_key=key,
                     defaults={
                         "source_hash": source_digest,
                         "themes": [

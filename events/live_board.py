@@ -24,6 +24,7 @@ from events.distributor_scope import (
     event_distributor_q,
     recap_distributor_q,
 )
+from events.market import tidy_city
 from events.models import Event
 from utils import security_log
 from utils.db import run_offthread
@@ -323,6 +324,10 @@ class SheetShiftRow:
     # None when there is no single matched event to compare against.
     agrees: bool | None
     synced_at: str
+    # True when having no Spark event is expected: this sheet's shifts get
+    # one at check-in, the ambassador was emailed, and the shift has not
+    # started (events.sheet_staffing.waiting_for_checkin).
+    awaiting_checkin: bool = False
 
 
 @strawberry.type
@@ -702,10 +707,8 @@ def compute_upcoming_low_stock_shifts(
                     retailer_name = getattr(ev.request, "retailer_name", None)
                 store_label = hdr.get("name") or retailer_name or ev.name or "Retail Store"
                 addr = (hdr.get("address") or getattr(ev, "address", None) or "").strip()
-                city = (
-                    hdr.get("city")
-                    or getattr(getattr(ev, "location", None), "name", None)
-                    or None
+                city = hdr.get("city") or (
+                    tidy_city(getattr(getattr(ev, "location", None), "name", None)) or None
                 )
                 state_code = (
                     hdr.get("state")
@@ -799,7 +802,7 @@ class LiveBoardQueries:
 
         def _go():
             from events.models import SheetShift
-            from events.sheet_staffing import name_key
+            from events.sheet_staffing import name_key, waiting_for_checkin
 
             try:
                 day = _date.fromisoformat(str(date)) if date else _ops_today()
@@ -813,8 +816,10 @@ class LiveBoardQueries:
             )
             if resolved_tid is not None:
                 qs = qs.filter(tenant_id=resolved_tid)
+            shifts = list(qs[:400])
+            waiting = waiting_for_checkin(shifts)
             rows = []
-            for shift in qs[:400]:
+            for shift in shifts:
                 booked: list[str] = []
                 if shift.event_id:
                     for ae in shift.event.ambassadors_events.all():
@@ -850,6 +855,7 @@ class LiveBoardQueries:
                         booked_names=booked,
                         agrees=agrees,
                         synced_at=shift.synced_at.isoformat(),
+                        awaiting_checkin=shift.pk in waiting,
                     )
                 )
             return rows
@@ -1253,7 +1259,7 @@ class LiveBoardQueries:
                     retailer_name = getattr(ev.request, "retailer_name", None)
                 store = retailer_name or ev.name or ""
 
-                city = (
+                city = tidy_city(
                     getattr(getattr(ev, "location", None), "name", None)
                     or getattr(
                         getattr(getattr(ev, "retailer", None), "location", None),
@@ -1265,8 +1271,7 @@ class LiveBoardQueries:
                         "name",
                         None,
                     )
-                    or None
-                )
+                ) or None
                 state_code = (
                     getattr(getattr(ev, "state", None), "code", None)
                     or getattr(

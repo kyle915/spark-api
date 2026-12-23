@@ -21,6 +21,7 @@ def test_compute_known_stores_map_uses_scalar_values_list_and_merges_sources():
             "whole-foods-101",
             "Whole Foods #101",
             "whole-foods",
+            "Whole Foods",
             55,
             "101 Main St",
             "Austin",
@@ -35,6 +36,7 @@ def test_compute_known_stores_map_uses_scalar_values_list_and_merges_sources():
 
     mock_cv_qs = MagicMock()
     mock_cv_qs.exclude.return_value = mock_cv_qs
+    mock_cv_qs.order_by.return_value = mock_cv_qs
     mock_cv_qs.values_list.return_value = mock_cv_qs
     mock_cv_qs.iterator.return_value = iter(visit_rows)
 
@@ -42,9 +44,14 @@ def test_compute_known_stores_map_uses_scalar_values_list_and_merges_sources():
     mock_ret_qs.values_list.return_value = mock_ret_qs
     mock_ret_qs.iterator.return_value = iter(retailer_rows)
 
+    mock_sales_qs = MagicMock()
+    mock_sales_qs.exclude.return_value.values_list.return_value.distinct.return_value = []
+
     with (
         patch("pilot.actions.CanonicalVisit.objects.filter", return_value=mock_cv_qs),
         patch("pilot.actions.Retailer.objects.filter", return_value=mock_ret_qs),
+        patch("pilot.actions.RetailerSalesRow.objects.filter", return_value=mock_sales_qs),
+        patch("pilot.actions.accepted_alias_map", return_value={}),
     ):
         out = _compute_known_stores_map(7)
 
@@ -63,7 +70,7 @@ def test_build_known_stores_map_uses_pilot_pos_report_cache():
         out = build_known_stores_map(tenant)  # type: ignore[arg-type]
 
     assert out is sentinel
-    assert mock_cache.call_args.args[0] == "known_stores_map"
+    assert mock_cache.call_args.args[0] == "known_stores_map_v2"
     assert mock_cache.call_args.args[1] == 7
     assert mock_cache.call_args.kwargs["domain"] == "pilot_pos"
     assert mock_cache.call_args.kwargs["ttl"] == 300

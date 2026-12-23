@@ -32,7 +32,7 @@ def test_store_osa_excludes_unclear_visits():
 
 
 def test_sku_scorecard_confidence_guard_and_base_fields():
-    """SkuScorecardItem exposes conversion_sampled_base & first_time_base and gates conv_delta_pp."""
+    """SkuScorecardItem exposes its bases and takes both changes from the shared rule."""
     item = sku_scorecard.SkuScorecardItem(
         product_id="1",
         product_name="Test SKU",
@@ -42,21 +42,19 @@ def test_sku_scorecard_confidence_guard_and_base_fields():
         units_sold=4,
         conversion_pct=50.0,
         conversion_sampled_base=8,
-        first_time_base=6,
     )
     assert item.conversion_sampled_base == 8
-    assert item.first_time_base == 6
+    assert item.first_time_pct is None and item.first_time_base == 0
 
     src = inspect.getsource(sku_scorecard)
-    assert "demos_count >= 2" in src
-    assert "cur_conv_base >= 10" in src
-    assert "prior_conv_base >= 10" in src
+    assert "units_sold, prior_sold, current_count=demos_count" in src
+    assert "current_base=cur_conv_base" in src
+    assert "previous_base=prior_conv_base" in src
     assert "conversion_sampled_base=cur_conv_base" in src
-    assert 'first_time_base=int(round(st["ft_den"] or 0))' in src
 
 
 def test_portfolio_prior_window_deltas(monkeypatch):
-    """build_multi_brand_portfolio computes equal-length prior-window totals and deltas."""
+    """build_multi_brand_portfolio computes prior-window totals and deltas."""
     fake_tenants = [
         SimpleNamespace(id=101, uuid="u-101", name="Alpha"),
         SimpleNamespace(id=102, uuid="u-102", name="Beta"),
@@ -72,18 +70,22 @@ def test_portfolio_prior_window_deltas(monkeypatch):
     monkeypatch.setattr(portfolio, "_bulk_pending_recaps", lambda tids: {101: 1, 102: 0})
     monkeypatch.setattr(portfolio, "_bulk_pos_active_imports", lambda tids: {101: 1, 102: 0})
 
+    prior_recaps = {101: 6, 102: 4}
+
     def _fake_rollup(tid, start, end, window):
         is_current = start >= date(2026, 11, 13)
         if is_current:
             return {
-                "recaps_approved": 6 if tid == 101 else 4,
+                "events_approved": 7 if tid == 101 else 4,
+                "recaps_approved": 8 if tid == 101 else 4,
                 "consumers_sampled": 120 if tid == 101 else 80,
                 "units_sold": 36 if tid == 101 else 24,
                 "conv_base": 100 if tid == 101 else 50,
                 "conv_sold": 30 if tid == 101 else 15,
             }
         return {
-            "recaps_approved": 4 if tid == 101 else 4,
+            "events_approved": 5 if tid == 101 else 4,
+            "recaps_approved": prior_recaps[tid],
             "consumers_sampled": 100 if tid == 101 else 60,
             "units_sold": 20 if tid == 101 else 20,
             "conv_base": 100 if tid == 101 else 50,
@@ -97,9 +99,11 @@ def test_portfolio_prior_window_deltas(monkeypatch):
         start_date=date(2026, 11, 13),
         end_date=date(2026, 12, 12),
     )
-    assert res["total_recaps_approved"] == 10
-    assert res["prior_total_recaps_approved"] == 8
-    assert res["recaps_delta_pct"] == 25.0
+    assert res["total_events_approved"] == 11
+    assert res["prior_total_events_approved"] == 9
+    assert res["total_recaps_approved"] == 12
+    assert res["prior_total_recaps_approved"] == 10
+    assert res["recaps_delta_pct"] == 20.0
     assert res["total_consumers_sampled"] == 200
     assert res["prior_total_consumers_sampled"] == 160
     assert res["consumers_sampled_delta_pct"] == 25.0
@@ -107,8 +111,28 @@ def test_portfolio_prior_window_deltas(monkeypatch):
     assert res["prior_total_units_sold"] == 40
     assert res["units_sold_delta_pct"] == 50.0
     assert res["overall_conversion_pct"] == 30.0
+    assert (res["total_conversion_sold"], res["total_conversion_base"]) == (45, 150)
     assert res["prior_overall_conversion_pct"] == 20.0
     assert res["conversion_delta_pp"] == 10.0
+    alpha = next(b for b in res["brands"] if b["tenant_name"] == "Alpha")
+    assert (alpha["events_approved"], alpha["recaps_approved"]) == (7, 8)
+    assert (alpha["conversion_sold"], alpha["conversion_base"]) == (30, 100)
+
+    # Nine recaps last period is too few to compare against.
+    prior_recaps[101] = 5
+    thin = portfolio.build_multi_brand_portfolio(
+        user=SimpleNamespace(is_staff=True),
+        start_date=date(2026, 11, 13),
+        end_date=date(2026, 12, 12),
+    )
+    assert thin["prior_total_consumers_sampled"] == 160
+    for key in (
+        "recaps_delta_pct",
+        "consumers_sampled_delta_pct",
+        "units_sold_delta_pct",
+        "conversion_delta_pp",
+    ):
+        assert thin[key] is None
 
 
 def test_account_map_caching_and_offthread_resolvers():
@@ -204,8 +228,8 @@ def test_generate_retailer_pitch_note_grounded_and_schema(monkeypatch):
     from utils import anthropic_text
 
     # 1. Brand chat rate card parity with utils/ai_telemetry.py
-    assert brand_chat_conf._model_default_prices("gpt-6.2-sol") == (2.00, 0.20, 8.00)
-    assert brand_chat_conf._model_default_prices("gpt-6.1-terra") == (1.00, 0.10, 4.00)
+    assert brand_chat_conf._model_default_prices("gpt-6.2-sol") == (2.00, 0.10, 10.00)
+    assert brand_chat_conf._model_default_prices("gpt-6.1-terra") == (1.00, 0.05, 5.00)
     assert brand_chat_conf._model_default_prices("gpt-5") == (1.25, 0.125, 10.00)
 
     # 2. Anthropic ephemeral facts-block caching & cache_control stripping
@@ -292,8 +316,8 @@ def test_generate_retailer_pitch_note_grounded_and_schema(monkeypatch):
         voice_intelligence,
         "build_voice_intelligence",
         lambda tid, **kw: {
-            "purchase_intent": {"likely_pct": 78},
-            "top_themes": [{"label": "Refreshing citrus taste", "mentions": 14}],
+            "purchase_intent": {"likely": 7, "mixed": 2, "unlikely": 1},
+            "top_themes": [{"label": "Refreshing citrus taste", "count": 14, "recaps_count": 14}],
         },
     )
     monkeypatch.setattr(
@@ -315,8 +339,8 @@ def test_generate_retailer_pitch_note_grounded_and_schema(monkeypatch):
             "summary": "Across 10 demos at 6 stores, 500 consumers sampled and bought 150 units with 87.5% OSA.",
             "bullets": [
                 "Maintain 87.5% on-shelf availability across Total Wine doors.",
-                "Leverage 78% purchase intent and +24.5% POS lift for next-wave expansion.",
-                "Highlight Refreshing citrus taste (14 mentions) on QBR slides.",
+                "Leverage 7 of 10 recaps leaning toward buying and +24.5% POS lift.",
+                "Highlight Refreshing citrus taste (14 recaps) on QBR slides.",
             ],
         }
 

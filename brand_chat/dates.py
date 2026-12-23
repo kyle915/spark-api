@@ -211,8 +211,9 @@ def answer_calendar(question: str, today: date) -> str:
         ),
         (
             "Use these dates for those phrases. Call get_program_kpis once per "
-            "calendar month; its previous_period is an equal number of days, not "
-            "the previous calendar month. Copy events_with_recaps, "
+            "calendar month; its previous_period is the calendar month before only "
+            "when the dates are exactly one whole month, and otherwise the same "
+            "number of days just before them. Copy events_with_recaps, "
             "consumers_sampled, samples_distributed, products_sold, and "
             "willing_to_purchase exactly. Those are the Home program figures."
         ),

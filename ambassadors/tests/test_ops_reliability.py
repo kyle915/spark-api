@@ -1,7 +1,8 @@
 """On-time check-ins and recaps filed within a day, for the admin home."""
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
+from datetime import timezone as tz
 
 import pytest
 from django.utils import timezone
@@ -99,6 +100,27 @@ class TestFieldReliability(AmbassadorsGraphQLTestCase):
             "on_time_check_ins": 3, "demos_due_recap": 5, "recaps_within_day": 2,
             "recaps_missing": 2,
         }
+
+    @pytest.mark.parametrize("hour", [9, 21])
+    def test_window_is_the_pages_whole_days(self, hour):
+        """The first day of "last 30 days" counts in full and the day before
+        it not at all, at whatever hour the page is opened."""
+        now = datetime(2026, 12, 22, hour, tzinfo=tz.utc)
+        for day, start in ((22, 23), (23, 14), (23, 22)):
+            self.now = datetime(2026, 11, day, start, tzinfo=tz.utc)
+            self._shift(hours_ago=0, late=0, recap_after=1)
+        # Imported with a day and no times.
+        for day in (22, 23):
+            event = self.create_event(
+                name="Import", tenant=self.tenant, address="1 St",
+                date=datetime(2026, 11, day, tzinfo=tz.utc), start_time=None, end_time=None,
+            )
+            type(event).objects.filter(pk=event.pk).update(start_time=None, end_time=None)
+
+        rel = field_reliability(self.tenant.id, 30, now=now)
+        done = demo_completion(self.tenant.id, 30, now=now)
+        assert (rel["days"], rel["scheduled_shifts"], rel["demos_due_recap"]) == (30, 2, 2)
+        assert (done["days"], done["booked"], done["worked"]) == (30, 3, 2)
 
     def test_walkup_only_brand(self):
         """Walk-up demos have no start or end time, and most brands use them."""

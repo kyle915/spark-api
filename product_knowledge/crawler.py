@@ -235,13 +235,13 @@ def score_url(url: str, *, shopify: bool = False) -> int:
 
 
 def _robots(
-    fetcher: Fetcher, site: str, base_host: str
+    fetcher: Fetcher, site: str, base_host: str, *, allow_url=None
 ) -> tuple[RobotFileParser | None, str]:
     rp = RobotFileParser()
     res = fetcher.get(
         f"{site}/robots.txt",
         max_bytes=512 * 1024,
-        allow_url=lambda u: on_site(u, base_host),
+        allow_url=allow_url or (lambda u: on_site(u, base_host)),
     )
     if res.status in (401, 403):
         return None, "robots.txt denies access"

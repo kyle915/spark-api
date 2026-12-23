@@ -1034,7 +1034,13 @@ def list_finance_exceptions(
     if provider_uuid:
         qs = qs.filter(provider__uuid=provider_uuid)
     if store_key:
-        qs = qs.filter(canonical_visit__store_key=store_key)
+        from pilot.actions import build_known_stores_map, saved_store_keys
+
+        qs = qs.filter(
+            canonical_visit__store_key__in=saved_store_keys(
+                build_known_stores_map(access.tenant), store_key
+            )
+        )
     if period_start:
         qs = qs.filter(canonical_visit__visit_date__gte=period_start)
     if period_end:

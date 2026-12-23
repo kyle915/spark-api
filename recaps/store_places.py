@@ -145,10 +145,11 @@ def store_headers_bulk(
     from collections import Counter
 
     from events.map_points import _stored_point, is_lookup_worthy
-    from events.market import parse_address_geo
+    from events.market import parse_address_geo, tidy_city
     from events.models import Event, Request
-    from events.retailer_aliases import accepted_alias_map, resolve_store_name
+    from events.retailer_aliases import accepted_alias_map
     from events.store_labels import clean_store_label, is_date_only
+    from recaps.catalog_hygiene import clean_store_display_name
     from recaps.filed import custom_filed_q, legacy_filed_q
     from recaps.models import CustomRecap, Recap
 
@@ -208,7 +209,7 @@ def store_headers_bulk(
                 "",
             )
             if label:
-                names[resolve_store_name(label, aliases_map)] += 1
+                names[clean_store_display_name(label, aliases_map) or label] += 1
             eff_addr = (
                 (req.address or "").strip()
                 if is_lookup_worthy(req.address)
@@ -321,9 +322,8 @@ def store_headers_bulk(
                     "",
                 )
                 if raw_label:
-                    names[
-                        resolve_store_name(clean_store_label(raw_label), aliases_map)
-                    ] += 1
+                    label = clean_store_label(raw_label)
+                    names[clean_store_display_name(label, aliases_map) or label] += 1
                 eff_addr = (
                     (ev.address or "").strip()
                     if is_lookup_worthy(ev.address)
@@ -356,7 +356,7 @@ def store_headers_bulk(
         key: {
             "name": st["names"].most_common(1)[0][0] if st["names"] else "",
             "address": st["address"],
-            "city": st["city"],
+            "city": tidy_city(st["city"]),
             "state": st["state"],
         }
         for key, st in acc.items()
@@ -375,31 +375,44 @@ def store_header(tenant_id: int, places: Places, key: str) -> dict:
 def named_store_links(
     tenant_id: int, distributor_ids: list[int] | None = None
 ) -> list[dict]:
-    """Retailer names that are exactly one store: ``[{name, store_key}]``.
+    """Names on the charts that are exactly one store: ``[{name, store_key}]``.
 
-    A banner with several locations under one name ("Total Wine") is left
-    out: a chart row for the name is all of them, not one store.
+    A store is listed under its own name and its chain's, each as the charts
+    write it, and under the spelling it was typed with. A name with several
+    locations ("Total Wine & More") is left out: a chart row for the name is
+    all of them, not one store.
     ``distributor_ids`` keeps it to stores those distributors have events at.
     """
     from events.distributor_scope import event_distributor_q
     from events.map_points import _stored_point
     from events.models import Event, Request
-    from events.retailer_aliases import accepted_alias_map, resolve_store_name
+    from events.retailer_aliases import accepted_alias_map, alias_key
+    from recaps.catalog_hygiene import clean_store_display_name
 
     places = tenant_places(tenant_id)
     aliases = accepted_alias_map(tenant_id)
     by_name: dict[str, dict] = {}
+    typed_as: dict[str, tuple[str, str]] = {}
+
+    def add(label: str, address: str | None, key: str | None) -> None:
+        shown = clean_store_display_name(label, aliases) or label
+        chain = clean_store_display_name(
+            shown, aliases, strip_store_number=True, address=address
+        )
+        for name in {shown, chain or shown}:
+            held = by_name.setdefault(name.casefold(), {"name": name, "keys": set()})
+            held["keys"].add(key)
+        if alias_key(label) not in aliases:
+            typed_as.setdefault(label.casefold(), (label, shown.casefold()))
+
     requests = Request.objects.filter(tenant_id=tenant_id, deleted_at__isnull=True)
     if distributor_ids:
         requests = requests.filter(distributor_id__in=distributor_ids)
-    rows = requests.values_list("pk", "retailer__name", "retailer_name")
-    for pk, retailer, typed in rows.iterator():
+    rows = requests.values_list("pk", "retailer__name", "retailer_name", "address")
+    for pk, retailer, typed, address in rows.iterator():
         label = next((s.strip() for s in (retailer, typed) if s and s.strip()), "")
-        if not label:
-            continue
-        label = resolve_store_name(label, aliases)
-        held = by_name.setdefault(label.casefold(), {"name": label, "keys": set()})
-        held["keys"].add(places.index.store_for_request(int(pk)))
+        if label:
+            add(label, address, places.index.store_for_request(int(pk)))
 
     if places.index.by_event:
         ev_rows = (
@@ -423,11 +436,11 @@ def named_store_links(
             )
             ret_name = getattr(getattr(ev, "retailer", None), "name", None) or ""
             label = next((s.strip() for s in (ret_name, mp_name) if s and s.strip()), "")
-            if not label:
-                continue
-            label = resolve_store_name(label, aliases)
-            held = by_name.setdefault(label.casefold(), {"name": label, "keys": set()})
-            held["keys"].add(skey)
+            if label:
+                add(label, ev.address, skey)
+
+    for typed, (label, shown) in typed_as.items():
+        by_name.setdefault(typed, {"name": label, "keys": by_name[shown]["keys"]})
 
     return sorted(
         (

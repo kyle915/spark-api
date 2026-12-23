@@ -76,6 +76,8 @@ class StoreVisit:
     consumers: int | None
     units_sold: int | None
     conversion: float | None
+    # What conversion divides by. Null when no recap here counts for it.
+    conversion_base: int | None
 
 
 @strawberry.type
@@ -91,6 +93,9 @@ class StoreTotals:
     average_units_sold: float | None
     first_visit: str | None
     last_visit: str | None
+    # What conversion divides by: people or samples counted for conversion on
+    # retail and on-premise recaps. consumers covers every approved recap.
+    conversion_base: int = 0
 
 
 @strawberry.type
@@ -509,19 +514,20 @@ def _products(custom_ids: list[int], legacy_ids: list[int]) -> list[dict]:
 
 def _photos(tenant_id: int, custom_ids: list[int]) -> list[dict]:
     from recaps.photo_gallery import _base_queryset, _image_url
+    from recaps.photo_rank import poor_last, with_feature_rank
     from recaps.types import _PAPERWORK_CATEGORY_RE
 
     if not custom_ids:
         return []
     files = (
-        _base_queryset(tenant_id, None, None)
+        with_feature_rank(_base_queryset(tenant_id, None, None))
         .filter(custom_recap_id__in=custom_ids)
         .exclude(file_recap_category__name__iregex=_PAPERWORK_CATEGORY_RE.pattern)
         .select_related("file_recap_category", "custom_recap", "custom_recap__event")
         .order_by("-custom_recap__event__date", "-custom_recap_id", "id")[: MAX_PHOTOS * 2]
     )
     out: list[dict] = []
-    for f in files:
+    for f in poor_last(files):
         url = _image_url(f)
         if not url:
             continue
@@ -636,8 +642,12 @@ def summary_draft(name: str, totals: dict, top_product: str | None):
         f"Those recaps recorded {n(totals['consumers'])} consumers sampled "
         f"and {n(totals['units_sold'])} units sold"
     )
+    counted = (
+        f"{n(totals['units_sold'])} sold of {n(totals['conversion_base'])} "
+        "counted for conversion"
+    )
     if totals["conversion"] is not None:
-        figures += f", a conversion rate of {pct(totals['conversion'])}%"
+        figures += f", a conversion rate of {pct(totals['conversion'])}% ({counted})"
     sentences.append(figures + ".")
     if top_product:
         sentences.append(f"The product sampled most was {top_product}.")
@@ -649,7 +659,7 @@ def summary_draft(name: str, totals: dict, top_product: str | None):
         f"Units sold: {n(totals['units_sold'])}.",
     ]
     if totals["conversion"] is not None:
-        facts.append(f"Conversion rate: {pct(totals['conversion'])}%.")
+        facts.append(f"Conversion rate: {pct(totals['conversion'])}% ({counted}).")
     if top_product:
         facts.append(f"Product sampled most: {top_product}.")
     return Draft(key="summary", template=" ".join(sentences), facts="\n".join(facts))
@@ -846,6 +856,7 @@ def _build_store_profile_uncached(
                         if figures
                         else None
                     ),
+                    conversion_base=figures["base"] if figures else None,
                 ),
             )
         )
@@ -865,6 +876,7 @@ def _build_store_profile_uncached(
         "consumers": consumers,
         "units_sold": units,
         "conversion": _rate(units, base),
+        "conversion_base": base,
         "average_consumers": (
             round(consumers / len(with_consumers), 1) if with_consumers else None
         ),
@@ -1051,6 +1063,7 @@ def _build_store_profile_uncached(
         try:
             from recaps.models import CustomRecapFile
             from recaps.photo_gallery import _image_url
+            from recaps.photo_rank import lead_photo_urls, with_feature_rank
             from recaps.shelf_check import (
                 SHELF_CATEGORY_IREGEX,
                 YES,
@@ -1067,22 +1080,20 @@ def _build_store_profile_uncached(
             target_msrp_f = float(msrp_dec) if msrp_dec is not None and msrp_dec > 0 else None
 
             by_recap_ans: dict[int, list[dict]] = {}
-            by_recap_photo_url: dict[int, str] = {}
             recap_files = (
-                CustomRecapFile.objects.filter(
-                    custom_recap_id__in=custom_ids,
-                    file_recap_category__name__iregex=SHELF_CATEGORY_IREGEX,
+                with_feature_rank(
+                    CustomRecapFile.objects.filter(
+                        custom_recap_id__in=custom_ids,
+                        file_recap_category__name__iregex=SHELF_CATEGORY_IREGEX,
+                    )
                 )
                 .exclude(library_tag__status="excluded")
                 .filter(_image_q())
                 .select_related("shelf_reading", "shelf_correction")
                 .order_by("id")
             )
+            by_recap_photo_url = lead_photo_urls(recap_files, _image_url)
             for rf in recap_files:
-                if rf.custom_recap_id not in by_recap_photo_url:
-                    p_url = _image_url(rf)
-                    if p_url:
-                        by_recap_photo_url[rf.custom_recap_id] = p_url
                 ans = effective_answers(
                     getattr(rf, "shelf_reading", None),
                     getattr(rf, "shelf_correction", None),
@@ -1332,7 +1343,8 @@ def build_store_profile(
     eff_today = today or _ops_today()
     clean_key = str(raw_key or "").strip()
     return cached_tenant_report(
-        "storeProfile",
+        # v2: adds conversion_base to the totals and visits.
+        "storeProfile_v2",
         int(tenant_id),
         {
             "key": clean_key,

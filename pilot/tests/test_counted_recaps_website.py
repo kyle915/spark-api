@@ -9,6 +9,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 import pytest
+from django.test import Client
 from strawberry.relay import to_base64
 
 from events import models as em
@@ -70,6 +71,19 @@ PLANS = """query A($tenantId: ID, $id: ID) {
   }
   activationPlanResults(id: $id) {
     kpis { executedCount verifiedCount consumersSampled }
+  }
+}"""
+
+
+DECK = """mutation D($start: String, $end: String) {
+  createBuyerPitchDeck(
+    title: "Line review", periodStart: $start, periodEnd: $end, includeCosts: true
+  ) { ok error deck { token } }
+}"""
+
+FOLLOWUP = """mutation F($market: String) {
+  createPostWaveFollowupDeck(marketFilter: $market, includeCosts: true) {
+    ok error deck { token }
   }
 }"""
 
@@ -189,3 +203,26 @@ def test_activation_plan_results(shops):
         assert out["activationPlanResults"]["kpis"] == {
             "executedCount": 2, "verifiedCount": verified, "consumersSampled": consumers,
         }
+
+
+@pytest.mark.parametrize("field", ["createBuyerPitchDeck", "createPostWaveFollowupDeck"])
+def test_a_deck_on_a_public_link_counts_what_the_brand_may_open(shops, field):
+    """Whoever makes it: the reader is somebody outside with the link."""
+    for state, dollars in SPEND.items():
+        shops.visit(state, dollars)
+    query, variables = (
+        (DECK, _window(shops)) if field == "createBuyerPitchDeck" else (FOLLOWUP, {"market": "CA"})
+    )
+    decks = []
+    for data in _both(shops, query, **variables):
+        assert data[field]["ok"], data
+        reply = Client().get(f"/api/public/pitch/{data[field]['deck']['token']}/")
+        assert reply.status_code == 200
+        decks.append(reply.json())
+    for deck in decks:
+        assert deck["kpis"]["totalVisits"] == len(COUNTED)
+        assert deck["kpis"]["totalSamplesDistributed"] == CLIENT_SPEND
+        assert _money(deck["kpis"]["totalSupportedCost"]) == CLIENT_SPEND
+        text = str(deck)
+        assert [s for s in SPEND if f"Shop {s}" in text] == list(COUNTED)
+    assert decks[0]["kpis"] == decks[1]["kpis"]

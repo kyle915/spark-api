@@ -48,6 +48,7 @@ events/data/*.local.json
 *.pem
 *serviceAccount*.json
 *credentials*.json
+gha-creds-*.json
 *-adminsdk*.json
 
 # Non-runtime repo files & local media

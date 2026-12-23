@@ -13,6 +13,7 @@ Covers:
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -82,7 +83,10 @@ def test_generate_speech_audio_and_tts1_fallback():
         _mock_response(404, {"error": {"message": "model not found"}}),
         _mock_response(200, b"ID3-fake-mp3-bytes"),
     ]
-    with patch("utils.ai_text._http_session", return_value=fake_sess):
+    with (
+        patch("utils.ai_text._http_session", return_value=fake_sess),
+        patch("utils.ai_text._today", return_value=dt.date(2027, 1, 5)),
+    ):
         audio = ai_text.generate_speech_audio(
             "Welcome to your shift brief!",
             voice="coral",

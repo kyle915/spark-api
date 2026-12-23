@@ -3,12 +3,14 @@
 from decimal import Decimal
 
 import pytest
+from asgiref.sync import sync_to_async
 
 from pilot.models import (
     BrandCostLine,
     CanonicalVisit,
     CostEvidenceLink,
     FinanceException,
+    FinanceExceptionAudit,
 )
 from recaps import models as recap_models
 from utils.tests.client_access_base import ClientAccessCase
@@ -22,6 +24,9 @@ QUEUE = """query { financeExceptionQueue {
   exceptions { uuid explanation sourceLabel disputePack { summary facts } }
   operationalNotices { kind detail }
 } }"""
+PEOPLE = """query { financeExceptionQueue { exceptions {
+  uuid ownerEmail clarificationNote resolutionReason audits { actorEmail note }
+} } }"""
 VISITS = """query { canonicalVisits { costLines {
   amount evidenceCount evidences { label proofUrl verifiedAmount }
 } } }"""
@@ -106,6 +111,38 @@ class TestFinanceEvidence(ClientAccessCase):
             # The brand's own cost line keeps its item, without the receipt.
             line = await self.ask(self.client_a, PACK, id=str(receipt[1].uuid))
             assert line["financeExceptionDisputePack"]["suggestedNextStep"]
+
+    def _worked_on(self, by, note):
+        item = self.shared[1]
+        FinanceException.objects.filter(pk=item.pk).update(
+            owner=by, clarification_note=note, resolution_reason=note
+        )
+        FinanceExceptionAudit.objects.filter(exception=item).delete()
+        FinanceExceptionAudit.objects.create(
+            exception=item, actor=by, action="owner_assigned", note=note
+        )
+
+    @pytest.mark.asyncio
+    async def test_queue_names_staff_by_short_name(self):
+        def people(data):
+            (row,) = [
+                e for e in data["financeExceptionQueue"]["exceptions"]
+                if e["uuid"] == str(self.shared[1].uuid)
+            ]
+            (audit,) = row["audits"]
+            return {row["ownerEmail"], audit["actorEmail"]}, {
+                row["clarificationNote"], row["resolutionReason"], audit["note"]
+            }
+
+        for by, brand_reads in (
+            (self.staff, "Ignite team"), (self.client_a, self.client_a.email),
+        ):
+            note = f"Assigned owner to {by.email}."
+            await sync_to_async(self._worked_on)(by, note)
+            assert people(await self.ask(self.staff, PEOPLE)) == ({by.email}, {note})
+            assert people(await self.ask(self.client_a, PEOPLE)) == (
+                {brand_reads}, {f"Assigned owner to {brand_reads}."}
+            )
 
     @pytest.mark.asyncio
     async def test_queue_and_visit_costs(self):

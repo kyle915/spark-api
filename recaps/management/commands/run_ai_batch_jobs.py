@@ -175,55 +175,90 @@ def _run_receipts_job(
     return {**report, "mode": "submit", "skipped": skipped}
 
 
+def _mentions_items(
+    tid: int, groups: list[list[str]], comments: dict[str, list], themes: list[dict]
+) -> list[dict[str, Any]]:
+    """A brand's batch items: one per group of recaps, with the comments given."""
+    from consumer_mentions import tagging as cm_tagging
+
+    brand, products = cm_tagging.tenant_names(tid)
+    product_names = [name for _pid, name in products]
+    return [
+        {
+            "tenant_id": tid,
+            "recap_keys": group,
+            "comments": [c for key in group for c in comments.get(key, ())][
+                : cm_tagging.BATCH_MAX_COMMENTS * 2
+            ],
+            "comments_by_key": {key: comments.get(key, []) for key in group},
+            "themes": themes,
+            "brand": brand,
+            "product_names": product_names,
+        }
+        for group in groups
+    ]
+
+
 def _gather_mentions_items(
     tenant_ids: list[int],
     *,
     limit: int,
     save_themes: bool,
-) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+) -> list[dict[str, Any]]:
+    """What the nightly comment job would read, as batch items."""
     from consumer_mentions import tagging as cm_tagging
     from consumer_mentions.vocabulary import ensure_themes
 
     items: list[dict[str, Any]] = []
-    ctx_map: dict[str, dict[str, Any]] = {}
     for tid in tenant_ids:
         if len(items) >= limit:
             break
         comments = cm_tagging.recap_comments(tid)
         todo = cm_tagging.pending(tid, comments)
+        older = cm_tagging.left_for_later(tid, todo)
+        todo = [key for key in todo if key not in older]
         if not todo:
             continue
         themes = ensure_themes(tid, save=save_themes)
-        brand, products = cm_tagging.tenant_names(tid)
-        product_names = [name for _pid, name in products]
-        for batch_index, group in enumerate(cm_tagging.batches(todo, comments)):
-            if len(items) >= limit:
-                break
-            numbered = [c for key in group for c in comments[key]][
-                : cm_tagging.BATCH_MAX_COMMENTS * 2
-            ]
-            custom_id = f"cm:{tid}:{batch_index}"
-            items.append(
-                {
-                    "tenant_id": tid,
-                    "batch_index": batch_index,
-                    "custom_id": custom_id,
-                    "comments": numbered,
-                    "themes": themes,
-                    "brand": brand,
-                    "product_names": product_names,
-                }
-            )
-            ctx_map[custom_id] = {
-                "tenant_id": tid,
-                "recap_keys": list(group),
-                "comments": numbered,
-                "comments_by_key": {k: comments[k] for k in group},
-                "themes": themes,
-                "brand": brand,
-                "product_names": product_names,
-            }
-    return items, ctx_map
+        groups = cm_tagging.batches(todo, comments)[: limit - len(items)]
+        items.extend(_mentions_items(tid, groups, comments, themes))
+    return items
+
+
+def _sent_recaps_key(batch_id: str) -> str:
+    return f"spark:batch_job:mention_recaps:{batch_id}"
+
+
+def _note_sent_recaps(batch_id: str, items: list[dict[str, Any]]) -> None:
+    """Remember which recaps each item of a sent batch holds, by item name."""
+    from django.core.cache import cache
+
+    from consumer_mentions.tagging import batch_item_id
+    from utils.batch_jobs import DEFAULT_ACTIVE_BATCH_TTL_SECONDS
+
+    sent: dict[int, dict[str, list[str]]] = {}
+    for item in items:
+        name = batch_item_id(item["tenant_id"], item["comments"])
+        sent.setdefault(item["tenant_id"], {})[name] = item["recap_keys"]
+    cache.set(_sent_recaps_key(batch_id), sent, DEFAULT_ACTIVE_BATCH_TTL_SECONDS)
+
+
+def _sent_mentions_items(batch_id: str) -> dict[str, dict[str, Any]]:
+    """A sent batch's items by name, with their recaps' comments as they are
+    now. Empty when nothing was noted about the batch: its answers are not used."""
+    from django.core.cache import cache
+
+    from consumer_mentions import tagging as cm_tagging
+    from consumer_mentions.vocabulary import ensure_themes
+
+    out: dict[str, dict[str, Any]] = {}
+    for tid, groups in (cache.get(_sent_recaps_key(batch_id)) or {}).items():
+        comments = cm_tagging.recap_comments(tid, [k for keys in groups.values() for k in keys])
+        items = _mentions_items(
+            tid, list(groups.values()), comments, ensure_themes(tid, save=False)
+        )
+        out.update(zip(groups, items, strict=True))
+    return out
 
 
 def _run_mentions_job(
@@ -256,12 +291,10 @@ def _run_mentions_job(
             "record_count": len(collected.get("records") or ()),
         }
         if collected.get("status") == "completed" and collected.get("records"):
-            tenant_ids = _discover_tenant_ids(tenant_id, since_days)
-            _items, ctx_map = _gather_mentions_items(
-                tenant_ids, limit=MAX_BATCH_LIMIT, save_themes=False
-            )
             applied = cm_tagging.apply_consumer_mentions_batch_results(
-                collected["records"], context_by_custom_id=ctx_map, apply=True
+                collected["records"],
+                context_by_custom_id=_sent_mentions_items(collected["batch_id"]),
+                apply=True,
             )
             summary["applied"] = {
                 k: applied[k] for k in ("tagged", "failed", "skipped")
@@ -269,13 +302,13 @@ def _run_mentions_job(
         return summary
 
     tenant_ids = _discover_tenant_ids(tenant_id, since_days)
-    items, _ctx_map = _gather_mentions_items(
-        tenant_ids, limit=limit, save_themes=apply
-    )
+    items = _gather_mentions_items(tenant_ids, limit=limit, save_themes=apply)
     reqs = cm_tagging.build_consumer_mentions_batch_requests(items)
     report = submit_overnight_json_batch(
         job_name, reqs, tenant_id=tenant_id, apply=apply
     )
+    if report.get("batch_id"):
+        _note_sent_recaps(report["batch_id"], items)
     return {**report, "mode": "submit", "tenants_scanned": len(tenant_ids)}
 
 

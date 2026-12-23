@@ -8,7 +8,7 @@
   budget, with the same calendar-year filter the other tenant aggregates use.
 * :func:`recaps.tenant_sentiment.build_tenant_sentiment` + the defensive
   cleaner — too-little-data and AI-failure both degrade to ``None``, and a
-  malformed AI payload is clamped/dropped (including the verbatim-quote guard
+  malformed AI payload is cleaned/dropped (including the verbatim-quote guard
   that drops any quote not present in the gathered snippets). The OpenAI call is
   always MOCKED — these tests never hit the network.
 
@@ -28,10 +28,13 @@ from ambassadors.tests.base import AmbassadorsGraphQLTestCase
 from recaps import models as recap_models
 from recaps.tenant_sentiment import (
     MAX_SNIPPET_CHARS,
+    SENTIMENT_JSON_SCHEMA,
+    _SENTIMENT_SYSTEM_PROMPT,
     _clean_sentiment_payload,
     build_tenant_sentiment,
     gather_consumer_feedback,
     get_or_refresh_tenant_sentiment,
+    summary_text,
 )
 
 
@@ -46,7 +49,6 @@ def _mid_year(year: int):
 # Both quotes are substrings of snippets the fixtures feed in.
 _GOOD_AI_PAYLOAD = {
     "overall_sentiment": "positive",
-    "positive_pct": 80,
     "summary": "Consumers loved the flavor and the booth experience.",
     "themes": [
         {"label": "Loved the flavor", "tone": "positive"},
@@ -278,33 +280,87 @@ class TestCleanSentimentPayload:
         assert _clean_sentiment_payload({"summary": "   "}, self.SNIPPETS) is None
         assert _clean_sentiment_payload({}, self.SNIPPETS) is None
 
-    def test_bad_enum_and_pct_clamped(self):
+    def test_bad_enum_falls_back_and_a_guessed_share_is_not_kept(self):
         out = _clean_sentiment_payload(
             {
                 "overall_sentiment": "ecstatic",  # not a valid enum
-                "positive_pct": 250,  # over 100
+                "positive_pct": 82,  # the model's guess: no longer asked for
                 "summary": "Good overall.",
                 "themes": [],
                 "quotes": [],
             },
             self.SNIPPETS,
         )
+        assert out is not None
         assert out["overall_sentiment"] == "mixed"  # fell back
-        assert out["positive_pct"] == 100  # clamped
+        assert "positive_pct" not in out
 
-    def test_negative_pct_and_garbage_pct_clamped(self):
-        assert (
-            _clean_sentiment_payload(
-                {"summary": "x", "positive_pct": -5}, self.SNIPPETS
-            )["positive_pct"]
-            == 0
+    def test_the_model_is_not_asked_for_a_share(self):
+        assert "positive_pct" not in str(SENTIMENT_JSON_SCHEMA)
+        assert "positive_pct" not in _SENTIMENT_SYSTEM_PROMPT
+
+    @pytest.mark.parametrize(
+        "stated",
+        [
+            "About 80% of shoppers liked it.",
+            "Roughly 80 percent were happy.",
+            "8 out of 10 shoppers would buy it.",
+            "Nine in ten people smiled.",
+            "Praise came from 45 of 60 shoppers.",
+            "Three quarters of shoppers said they would buy.",
+            "Two-thirds of shoppers were positive.",
+            "Half of shoppers loved it.",
+            "Roughly 9/10 tasters liked it.",
+            "Eleven out of twelve people loved it.",
+            "Over 200 shoppers praised the flavor.",
+            "Dozens of happy consumers came back.",
+            "The majority would buy it again.",
+            "Most of the shoppers would buy it again.",
+            "Three-fourths of tasters liked it.",
+            "Four fifths of tasters liked it.",
+            "Nine tenths loved it.",
+            "A good third liked it.",
+            "One-fifth found it too sweet.",
+            "The remaining quarter wanted less sugar.",
+            "The third who disliked it wanted less sugar.",
+            "About \u00be of tasters liked it.",
+            "85 pct were positive.",
+            "85 pct. were positive.",
+            "85pct were positive.",
+            "A high percentage liked it.",
+            "Nearly all shoppers liked it.",
+            "Nearly all liked it.",
+            "Almost everyone liked it.",
+            "Everybody liked it.",
+            "Hardly anyone disliked it.",
+            "Every taster liked it.",
+            "All of the shoppers liked it.",
+            "All liked it.",
+            "Most liked it.",
+            "Most were happy with the price.",
+            "Most, if not all, liked it.",
+            "Overall most liked it.",
+            "A small minority disliked it.",
+            "The bulk of shoppers liked it.",
+        ],
+    )
+    def test_a_summary_sentence_that_states_a_share_is_dropped(self, stated):
+        kept = "Shoppers liked the mango flavor. Some found it too sweet."
+        assert summary_text({"summary": f"{stated} {kept}"}) == kept
+        assert summary_text({"summary": stated}) == ""
+
+    def test_a_summary_without_a_share_is_kept_whole(self):
+        text = (
+            "Shoppers liked the 12 oz can. One asked where to buy it in Texas. "
+            "What people liked most was the flavor. Tasters often came back for more. "
+            "The third flavor, mango, stood out. Shoppers came back on their fourth day. "
+            "Sales grew this quarter. Mango was the most popular flavor. "
+            "Most importantly, shoppers liked the price. Most popular was the mango. "
+            "Not everyone liked the can. Shoppers asked about all flavors. "
+            "It was busy nearly all day. Many shoppers liked the price most."
         )
-        assert (
-            _clean_sentiment_payload(
-                {"summary": "x", "positive_pct": "lots"}, self.SNIPPETS
-            )["positive_pct"]
-            == 0
-        )
+        assert summary_text({"summary": text}) == text
+        assert summary_text(None) == "" and summary_text({"summary": 3}) == ""
 
     def test_malformed_themes_dropped_and_tone_guarded(self):
         out = _clean_sentiment_payload(
@@ -440,7 +496,6 @@ class TestBuildTenantSentiment(AmbassadorsGraphQLTestCase):
         assert "schema" in mock_ai.call_args.kwargs
         assert result is not None
         assert result["overall_sentiment"] == "positive"
-        assert result["positive_pct"] == 80
         assert result["summary"].startswith("Consumers loved")
         assert len(result["themes"]) == 2
         # The single quote is verbatim from a seeded snippet -> kept.

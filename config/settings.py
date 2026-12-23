@@ -12,7 +12,7 @@ https://docs.djangoproject.com/en/5.2/ref/settings/
 
 import environ
 from pathlib import Path
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from corsheaders.defaults import default_headers
 from django.core.exceptions import ImproperlyConfigured
@@ -800,18 +800,21 @@ GOOGLE_OAUTH_AUDIENCES = list(
 # summaries, store suggestions, photo checks, voice drafts, tenant insights.
 # OPENAI_API_KEY defaults to "" so the app boots without it; when unset the
 # AI features say they are not configured. OPENAI_MODEL is overridable per
-# environment; ai_text falls back to gpt-4o-mini if that id isn't available
-# on the account.
+# environment; ai_text falls back to gpt-6-luna if that id isn't available
+# on the account, then to gpt-4o-mini until it closes on January 14, 2027
+# (MODEL_CLOSING_DATES in utils/ai_text.py has every closing date).
 OPENAI_API_KEY = env("OPENAI_API_KEY", default="")
 OPENAI_MODEL = env("OPENAI_MODEL", default="gpt-6.1-terra")
 # Short sorting jobs (store suggestions, photo and receipt reading, recap
 # checks, SKU Scorecard / Shelf & Voice theme clustering) also run on
-# gpt-6.1-terra with reasoning_effort="low" via small=True in utils/ai_text.py.
+# gpt-6.1-terra, with reasoning off, via small=True in utils/ai_text.py.
+# Photos and receipts are only read by the configured model: a refused photo
+# is left unread instead of going to a weaker one.
 OPENAI_MODEL_SMALL = env("OPENAI_MODEL_SMALL", default="gpt-6.1-terra")
 # Higher-reasoning frontier model for multi-step synthesis workloads: Ask Spark,
 # campaign executive summaries / Q&A, and Sales Assist outreach drafts.
-# Defaults to gpt-6.2-sol ($2/$0.20 cached/$8 per 1M tokens, 24h prompt cache
-# + Flex tier support); falls back to OPENAI_MODEL -> gpt-4o-mini if unavailable.
+# Defaults to gpt-6.2-sol ($2 in / $0.10 cached / $10 out per 1M tokens; no
+# Flex tier); falls back to OPENAI_MODEL -> gpt-6-luna if unavailable.
 OPENAI_MODEL_REASONING = env("OPENAI_MODEL_REASONING", default="gpt-6.2-sol")
 # Optional Anthropic Claude layer (utils/anthropic_text.py). Off by default
 # until ANTHROPIC_API_KEY is set in Cloud Run. OpenAI (gpt-6.2-sol for
@@ -848,8 +851,29 @@ OPENAI_FLEX_TIER_ENABLED = env.bool("OPENAI_FLEX_TIER_ENABLED", default=True)
 OPENAI_PROMPT_CACHE_RETENTION = env("OPENAI_PROMPT_CACHE_RETENTION", default="24h")
 # Explicit privacy default: pass store=False on stateless OpenAI calls.
 OPENAI_STORE_DEFAULT = env.bool("OPENAI_STORE_DEFAULT", default=False)
-# Soft daily OpenAI spend cap (USD) surfaced on System Health & checked by circuit breaker.
-OPENAI_DAILY_SPEND_CAP_USD = env.float("OPENAI_DAILY_SPEND_CAP_USD", default=50.0)
+# Estimated AI spend (OpenAI + Claude, USD) over a rolling 24 hours. At the
+# warning, staff get one email a day and background catch-up jobs pause. At the
+# stop, every AI feature pauses. 0 turns either off. See utils/ai_telemetry.py.
+OPENAI_DAILY_SPEND_WARN_USD = env.float("OPENAI_DAILY_SPEND_WARN_USD", default=5.0)
+OPENAI_DAILY_SPEND_CAP_USD = env.float("OPENAI_DAILY_SPEND_CAP_USD", default=10.0)
+# Photos in another section that the photo library tagged as a shelf display are
+# read by the regular shelf job when they were added on or after this moment.
+# Set it to release day: "2027-01-05" (midnight UTC) or
+# "2027-01-05T08:00:00-08:00". See recaps/shelf_check.py.
+TAGGED_SHELF_FROM = datetime.fromisoformat(
+    env("TAGGED_SHELF_FROM", default="").strip() or "2026-12-22"
+)
+if TAGGED_SHELF_FROM.tzinfo is None:
+    TAGGED_SHELF_FROM = TAGGED_SHELF_FROM.replace(tzinfo=timezone.utc)
+# The comment tagging jobs read recaps filed on or after this moment, and older
+# ones they had read that were edited since. The rest wait for
+# "manage.py tag_consumer_mentions --include-older". Set it to release day, in
+# the same format as above.
+COMMENT_TAGS_FROM = datetime.fromisoformat(
+    env("COMMENT_TAGS_FROM", default="").strip() or "2026-12-22"
+)
+if COMMENT_TAGS_FROM.tzinfo is None:
+    COMMENT_TAGS_FROM = COMMENT_TAGS_FROM.replace(tzinfo=timezone.utc)
 # Free multimodal safety screen (omni-moderation-latest) for uploads & verbatim quotes.
 OPENAI_MODERATION_ENABLED = env.bool("OPENAI_MODERATION_ENABLED", default=True)
 # OpenAI Responses API built-in web_search for Sales Assist lead research.
@@ -858,19 +882,19 @@ SALES_ASSIST_WEB_SEARCH_ENABLED = env.bool("SALES_ASSIST_WEB_SEARCH_ENABLED", de
 PRODUCT_KNOWLEDGE_HYBRID_EMBEDDINGS = env.bool("PRODUCT_KNOWLEDGE_HYBRID_EMBEDDINGS", default=True)
 # Flagship model override for recap store-name/address normalization
 # (events/recap_store_geocoder.py); empty falls through OPENAI_MODEL ->
-# gpt-6.2-sol -> gpt-5.4 -> gpt-4.1.
+# gpt-6.2-sol -> gpt-5.4.
 OPENAI_STORE_GEOCODE_MODEL = env("OPENAI_STORE_GEOCODE_MODEL", default="")
-# Speech-to-text for the check-in voice recap. Falls back to whisper-1 when
-# this id is not available on the account. Set to gpt-4o-mini-transcribe to
-# A/B test ~50% lower audio transcription cost ($1.25/$5 vs $2.50/$10 per 1M).
-OPENAI_TRANSCRIBE_MODEL = env("OPENAI_TRANSCRIBE_MODEL", default="gpt-4o-transcribe")
+# Speech-to-text for the check-in voice recap ($0.0045 a minute). Falls back
+# to gpt-4o-transcribe, until it closes on February 26, 2027, when this id is
+# not available on the account.
+OPENAI_TRANSCRIBE_MODEL = env("OPENAI_TRANSCRIBE_MODEL", default="gpt-transcribe")
 
 # OpenAI Images API for live in-app Brand Kit Visual Studio tools
 # (1-click SKU Studio Packshots & Ideal Tasting Table Setup reference cards).
 # Reuses OPENAI_API_KEY (already configured in production) and shares the
 # daily AI spend cap in utils/ai_telemetry.py. Defaults to GPT-Image-2.6
-# Sunburst (high-precision label/packaging fidelity) and cascades through
-# gpt-image-2.6-flare -> gpt-image-1.5 -> gpt-image-1 if unavailable.
+# Sunburst (high-precision label/packaging fidelity) and falls back to
+# gpt-image-2.6-flare if unavailable.
 OPENAI_IMAGE_MODEL = env("OPENAI_IMAGE_MODEL", default="gpt-image-2.6-sunburst")
 OPENAI_IMAGE_FALLBACK_MODEL = env(
     "OPENAI_IMAGE_FALLBACK_MODEL", default="gpt-image-2.6-flare"

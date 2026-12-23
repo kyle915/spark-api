@@ -3544,6 +3544,8 @@ type ComparisonValues {
   consumersSampled: Int!
   brandAwareness: Float!
   purchaseIntent: Float!
+  brandAwarenessBase: Int
+  purchaseIntentBase: Int
 }
 
 type CompetitorBrand {
@@ -3675,6 +3677,9 @@ type ConsumerBreakdown {
   stateCount: Int!
   byRetailer: [ConsumerBreakdownRow!]!
   retailerCount: Int!
+  approvedRecaps: Int!
+  approvedEvents: Int!
+  byMonth: [ConsumerMonth!]!
 }
 
 type ConsumerBreakdownRow {
@@ -3683,6 +3688,9 @@ type ConsumerBreakdownRow {
   consumers: Int!
   recaps: Int!
   storeKey: String
+  events: Int!
+  approvedRecaps: Int!
+  approvedEvents: Int!
 }
 
 """
@@ -3800,16 +3808,46 @@ type ConsumerReceiptTypeCountableEdge {
   node: ConsumerReceiptType!
 }
 
+type ConsumerMonth {
+  monthStart: String!
+  consumers: Int!
+  recaps: Int!
+  events: Int!
+  approvedRecaps: Int!
+  approvedEvents: Int!
+}
+
 type ConsumerWeek {
   weekStart: String!
   consumers: Int!
   recaps: Int!
+  events: Int!
+  approvedRecaps: Int!
+  approvedEvents: Int!
 }
 
 type ContractorAgreementType {
   uuid: String!
   version: String!
   body: String!
+}
+
+type ConversionMonth {
+  monthStart: String!
+  sold: Int!
+  base: Int!
+  recaps: Int!
+  events: Int!
+  pct: Float
+}
+
+type ConversionWeek {
+  weekStart: String!
+  sold: Int!
+  base: Int!
+  recaps: Int!
+  events: Int!
+  pct: Float
 }
 
 input CoordinatesFilterInput {
@@ -4947,6 +4985,7 @@ type CustomRecapFile implements Node {
   fileRecapCategory: FileRecapCategory
   url: String
   displayUrl: String
+  leadLast: Boolean!
 }
 
 type CustomRecapFileDetailResponse {
@@ -5120,6 +5159,19 @@ scalar Date
 
 """Date with time (isoformat)"""
 scalar DateTime
+
+input DecideRecapStoreNumberInput {
+  recapId: ID!
+  action: String!
+  number: String! = ""
+}
+
+type DecideRecapStoreNumberPayload {
+  success: Boolean!
+  message: String!
+  updatedRecaps: Int!
+  storeNumber: RecapStoreNumber
+}
 
 input DecideRetailerProposalInput {
   clientMutationId: ID = null
@@ -5637,6 +5689,8 @@ type EfficiencyHeatmapCell {
   hours: Float!
   samplesPerHour: Float
   unitsPerHour: Float
+  conversionSold: Int!
+  conversionBase: Int!
   conversionPct: Float
   avgUnitsPerVisit: Float
   avgConsumersPerVisit: Float
@@ -5650,6 +5704,8 @@ type EfficiencyRow {
   hours: Float!
   samplesPerHour: Float
   unitsPerHour: Float
+  conversionSold: Int!
+  conversionBase: Int!
   conversionPct: Float
   avgUnitsPerVisit: Float
   avgConsumersPerVisit: Float
@@ -6149,6 +6205,7 @@ type ExecutiveSnapshotView {
   shelf: ExecutiveSnapshotShelfSummary!
   themes: [ExecutiveSnapshotThemeItem!]!
   photos: [ExecutiveSnapshotPhotoItem!]!
+  changeNote: String!
 }
 
 type ExecutiveSummaryRow {
@@ -6553,6 +6610,7 @@ type GalleryPhoto {
   eventDate: String!
   isPick: Boolean!
   caption: String!
+  leadLast: Boolean!
 }
 
 input GenerateCampaignReportPdfInput {
@@ -6743,6 +6801,7 @@ type HighlightStore {
   name: String!
   market: String!
   conversion: Float!
+  conversionBase: Int!
   consumers: Int!
   unitsSold: Int!
   recaps: Int!
@@ -8300,6 +8359,10 @@ type MultiBrandPortfolioView {
   consumersSampledDeltaPct: Float
   unitsSoldDeltaPct: Float
   conversionDeltaPp: Float
+  totalEventsApproved: Int!
+  priorTotalEventsApproved: Int!
+  totalConversionSold: Int!
+  totalConversionBase: Int!
 }
 
 type Mutation {
@@ -8498,6 +8561,7 @@ type Mutation {
   saveRecapMetricMapping(templateId: ID!, fields: [RecapFieldMetricInput!]!): SaveRecapMetricMappingResult!
   resolveRecapFlag(input: ResolveRecapFlagInput!): ResolveRecapFlagPayload!
   recheckRecapReceipts(input: RecheckRecapReceiptsInput!): RecheckRecapReceiptsPayload!
+  decideRecapStoreNumber(input: DecideRecapStoreNumberInput!): DecideRecapStoreNumberPayload!
   setTenantGoals(tenantId: ID!, year: Int!, targetConsumersReached: Int = null, targetSamplesDistributed: Int = null, targetProductsSold: Int = null, targetTotalEngagements: Int = null): TenantGoals!
   setProgramShareEnabled(input: SetProgramShareEnabledInput!): SetProgramShareEnabledResponse!
   issueCheckinCode(input: IssueCheckinCodeInput!): IssueCheckinCodeResponse!
@@ -9660,6 +9724,9 @@ type PortfolioBrandRow {
   upcomingShifts: Int!
   pendingRecaps: Int!
   posActiveImports: Int!
+  eventsApproved: Int!
+  conversionSold: Int!
+  conversionBase: Int!
 }
 
 input PosAliasResolutionInput {
@@ -10281,7 +10348,7 @@ type Query {
   tenantAiAnswer(tenantId: ID!, question: String!, recapId: ID = null, eventId: ID = null): TenantAiAnswer!
   tenantProgramAiBrief(tenantId: ID!, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): ReportAiBrief!
   retailerPitchAiNote(tenantId: ID!, retailerBanner: String = null, market: String = null, startDate: String = null, endDate: String = null, deckType: String! = "qbr"): ReportAiBrief!
-  tenantKpiExplanation(tenantId: ID!, metric: String!, year: Int = null): TenantKpiExplanation
+  tenantKpiExplanation(tenantId: ID!, metric: String!, year: Int = null, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): TenantKpiExplanation
   tenantKpiStatus(tenantId: ID!, year: Int = null): TenantKpiStatus!
   tenantKpis(tenantId: ID!, year: Int = null, states: [String!] = null, chains: [String!] = null): TenantKpis!
   tenantActivationBreakdown(tenantId: ID!, startDate: String = null, endDate: String = null): TenantActivationBreakdown!
@@ -10290,7 +10357,7 @@ type Query {
   tenantSkuPulse(tenantId: ID!, startDate: String!, endDate: String!, states: [String!] = null, chains: [String!] = null): TenantSkuPulse!
   tenantFieldCadence(tenantId: ID!, states: [String!] = null, chains: [String!] = null): TenantFieldCadence!
   clientTodayCompletion(tenantId: ID!, lookbackDays: Int = null, states: [String!] = null, chains: [String!] = null): ClientTodayCompletion!
-  tenantKpiComparison(tenantId: ID!, period: String! = "month", states: [String!] = null, chains: [String!] = null): TenantKpiComparison
+  tenantKpiComparison(tenantId: ID!, period: String! = "month", states: [String!] = null, chains: [String!] = null, startDate: String = null, endDate: String = null): TenantKpiComparison
   tenantMarketPerformance(tenantId: ID!, year: Int = null, startDate: String = null, endDate: String = null, states: [String!] = null, chains: [String!] = null): [MarketPerformance!]!
   tenantMetroBreakdown(tenantId: ID!, startDate: String!, endDate: String!, eventTypeId: ID = null): TenantMetroBreakdown!
   tenantFieldSamplingReport(tenantId: ID!, startDate: String!, endDate: String!, eventTypeId: ID = null, market: String = null, states: [String!] = null, chains: [String!] = null): FieldSamplingReport!
@@ -10375,6 +10442,7 @@ type Query {
   recapReceiptAudit(recapId: ID!): RecapReceiptAudit
   recapStaffFlags(tenantId: ID = null, dateFrom: String = null, dateTo: String = null, kind: String = null, unresolvedOnly: Boolean! = true, first: Int! = 200): [RecapStaffFlag!]!
   receiptSpendSummary(tenantId: ID = null, dateFrom: String = null, dateTo: String = null, includeCsv: Boolean! = false): ReceiptSpendSummary
+  recapStoreNumber(recapId: ID!): RecapStoreNumber
   recapTemplateMetricMapping(templateId: ID!): RecapTemplateMetricMapping
   recapTemplateMetricPreview(fields: [RecapFieldPreviewInput!]!, templateId: ID = null, productSamples: Boolean! = false): RecapTemplateMetricPreview
   fileTypes(first: Int = null, after: String = null, last: Int = null, before: String = null, q: String = null): FileTypeCountableConnection!
@@ -11445,6 +11513,23 @@ type RecapStaffFlag {
 type RecapStandardMetric {
   key: String!
   label: String!
+}
+
+type RecapStoreNumber {
+  recapId: ID!
+  chain: String!
+  number: String!
+  sourceLabel: String!
+  sourceUrl: String!
+  note: String!
+  suggestion: RecapStoreNumberSuggestion
+  otherBlankRecaps: Int!
+}
+
+type RecapStoreNumberSuggestion {
+  number: String!
+  reason: String!
+  sourceUrl: String!
 }
 
 type RecapTemplateMetricMapping {
@@ -12979,6 +13064,7 @@ type SheetShiftRow {
   bookedNames: [String!]!
   agrees: Boolean
   syncedAt: String!
+  awaitingCheckin: Boolean!
 }
 
 type SheetSyncErrorRow {
@@ -13082,6 +13168,7 @@ type ShelfVisitSnapshot {
   visitDate: String!
   facings: Int
   inStock: Boolean
+  emptySpot: Boolean!
   price: Float
   photoUrl: String
 }
@@ -14145,6 +14232,7 @@ type StoreTotals {
   averageUnitsSold: Float
   firstVisit: String
   lastVisit: String
+  conversionBase: Int!
 }
 
 type StoreVisit {
@@ -14160,6 +14248,7 @@ type StoreVisit {
   consumers: Int
   unitsSold: Int
   conversion: Float
+  conversionBase: Int
 }
 
 input SubmitFieldMarketingInput {
@@ -14353,6 +14442,7 @@ type TenantChannelSplit {
   fieldAvgPerEvent: Float
   fieldPurchaseIntentPct: Float
   fieldVenuesHit: Int!
+  totalEvents: Int!
 }
 
 type TenantCompetitorMentions {
@@ -14385,6 +14475,12 @@ type TenantConversionKpis {
   recaps: Int!
   previousRecaps: Int!
   sparseNote: String
+  events: Int!
+  previousEvents: Int!
+  byWeek: [ConversionWeek!]!
+  previousByWeek: [ConversionWeek!]!
+  byMonth: [ConversionMonth!]!
+  previousByMonth: [ConversionMonth!]!
 }
 
 """
@@ -14473,6 +14569,7 @@ type TenantKpiComparison {
   current: TenantKpiTotals!
   previous: TenantKpiTotals!
   sparseNote: String
+  months: [TenantKpiMonth!]!
 }
 
 type TenantKpiExcludedBucket {
@@ -14705,12 +14802,12 @@ type TenantRequestsRollup {
 
 type TenantSentiment {
   overallSentiment: String!
-  positivePct: Int!
   summary: String!
   themes: [SentimentTheme!]!
   quotes: [SentimentQuote!]!
   sampleSize: Int!
   generatedAt: DateTime
+  positivePct: Int @deprecated(reason: "Was an AI guess. Use tenantVoiceIntelligence.commentTone.")
 }
 
 type TenantSkuPulse {
@@ -14828,6 +14925,7 @@ type TenantVoiceIntelligence {
   endDate: String
   recapsAnalyzed: Int!
   purchaseIntent: VoiceIntentBreakdown!
+  commentTone: VoiceCommentTone
   topObjections: [VoiceSignalItem!]!
   topCompetitors: [VoiceSignalItem!]!
   topThemes: [VoiceSignalItem!]!
@@ -15004,6 +15102,7 @@ type TrialToSaleFunnel {
   samplesPoured: Int!
   unitsSold: Int!
   conversionPct: Float
+  conversionBase: Int!
   samplesPerConsumer: Float
   brandSpend: Float
   costPerTrial: Float
@@ -16248,11 +16347,20 @@ type VisitSubmissionItem {
   notes: String!
 }
 
+type VoiceCommentTone {
+  recapsRead: Int!
+  praiseRecaps: Int!
+  complaintRecaps: Int!
+  requestRecaps: Int!
+}
+
 type VoiceDimensionRow {
   dimension: String!
   label: String!
   recapsCount: Int!
   likelyPct: Float
+  likelyRecaps: Int
+  intentRecaps: Int
   topObjections: [String!]!
   topCompetitors: [String!]!
 }
@@ -16479,6 +16587,7 @@ type WeeklyClientSummary {
   sentTo: [String!]!
   brandText: String
   heldBack: [String!]!
+  staffNotes: [String!]!
 }
 
 type WeeklyClientSummaryResult {

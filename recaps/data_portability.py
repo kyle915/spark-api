@@ -20,6 +20,8 @@ from asgiref.sync import sync_to_async
 from django.core import signing
 from django.utils import timezone
 
+from events.market import place_key
+from recaps.chain_names import in_chains
 from utils import security_log
 from utils.graphql.permissions import StrictIsAuthenticated
 
@@ -136,7 +138,7 @@ def _dataset_recaps(
 
     aliases = accepted_alias_map(tenant_id)
     states_set = {s.upper() for s in normalize_states(states)}
-    chains_low = [c.casefold() for c in normalize_chains(chains)]
+    chain_names = normalize_chains(chains)
 
     facts = (
         list(preloaded_facts)
@@ -159,7 +161,9 @@ def _dataset_recaps(
     rows: list[list[Any]] = []
     for f in facts:
         banner = _banner_for_fact(f, aliases)
-        if not _matches_territory(f, states_set=states_set, chains_low=chains_low, banner=banner):
+        if not _matches_territory(
+            f, states_set=states_set, chains=chain_names, aliases=aliases, banner=banner
+        ):
             continue
         store_name = f.get("store") or f.get("title_place") or banner
         base = f.get("base") or 0
@@ -198,7 +202,7 @@ def _dataset_stores(
 
     aliases = accepted_alias_map(tenant_id)
     states_set = {s.upper() for s in normalize_states(states)}
-    chains_low = [c.casefold() for c in normalize_chains(chains)]
+    chain_names = normalize_chains(chains)
 
     facts = (
         preloaded_facts
@@ -212,11 +216,13 @@ def _dataset_stores(
     by_store: dict[str, dict[str, Any]] = {}
     for f in facts:
         banner = _banner_for_fact(f, aliases)
-        if not _matches_territory(f, states_set=states_set, chains_low=chains_low, banner=banner):
+        if not _matches_territory(
+            f, states_set=states_set, chains=chain_names, aliases=aliases, banner=banner
+        ):
             continue
         skey = ev_map.get(int(f["event_id"])) if f.get("event_id") else ""
         store_lbl = f.get("store") or f.get("title_place") or banner
-        ident = skey or f"{store_lbl.casefold()}|{f.get('city') or ''}|{f.get('state') or ''}"
+        ident = skey or f"{store_lbl.casefold()}|{place_key(f.get('city'), f.get('state'))}"
         b = by_store.setdefault(
             ident,
             {
@@ -313,7 +319,6 @@ def _dataset_skus(
         "Attributed Units Sold",
         "Units / Demo",
         "Conversion %",
-        "First-Time Shopper %",
         "Top Retailer",
     ]
     rows: list[list[Any]] = []
@@ -328,7 +333,6 @@ def _dataset_skus(
                 item.units_sold,
                 item.units_per_demo if item.units_per_demo is not None else "",
                 item.conversion_pct if item.conversion_pct is not None else "",
-                item.first_time_pct if item.first_time_pct is not None else "",
                 top_ret,
             ]
         )
@@ -397,6 +401,7 @@ def _dataset_pos(
     states: list[str] | None,
     chains: list[str] | None,
 ) -> tuple[list[str], list[list[Any]]]:
+    from events.retailer_aliases import accepted_alias_map
     from pilot.models import RetailerSalesRow
     from utils.graphql.territory import normalize_chains, normalize_states
 
@@ -421,7 +426,8 @@ def _dataset_pos(
         qs = qs.filter(week_start__lte=end)
 
     states_set = {s.upper() for s in normalize_states(states)}
-    chains_low = [c.casefold() for c in normalize_chains(chains)]
+    chain_names = normalize_chains(chains)
+    aliases = accepted_alias_map(tenant.pk) if chain_names else {}
 
     headers = [
         "Week Start",
@@ -453,10 +459,8 @@ def _dataset_pos(
             norm_states = normalize_states([raw_state]) if raw_state else []
             if not norm_states or not any(s.upper() in states_set for s in norm_states):
                 continue
-        if chains_low:
-            hay = f"{banner} {store}".casefold()
-            if not any(ch in hay for ch in chains_low):
-                continue
+        if chain_names and not any(in_chains(n, chain_names, aliases) for n in (banner, store)):
+            continue
         lift = ""
         if r.register_units is not None and r.baseline_units is not None and float(r.baseline_units) > 0:
             lift = _round1(

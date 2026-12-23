@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections.abc import Sequence
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -126,6 +127,19 @@ def test_run_tool_batch_isolates_worker_exceptions_and_cleans_db_connections():
     assert all(name.startswith("spark-ai-tool") for name in close_calls)
 
 
+def _responses_reply(text: str = "", calls: Sequence[tuple[str, str, dict]] = ()) -> dict:
+    """One non-streamed Responses API reply: ``calls`` is ``(call_id, name, args)``."""
+    output: list[dict] = [
+        {"type": "function_call", "call_id": cid, "name": name, "arguments": json.dumps(args)}
+        for cid, name, args in calls
+    ]
+    if text:
+        output.append(
+            {"type": "message", "content": [{"type": "output_text", "text": text}]}
+        )
+    return {"output": output, "usage": {"input_tokens": 100, "output_tokens": 20}}
+
+
 # ---------------------------------------------------------------------------
 # Concurrent speedup tests (3 x 0.12s < 0.28s wall-clock)
 # ---------------------------------------------------------------------------
@@ -138,32 +152,13 @@ def test_chat_with_tools_parallel_speedup(monkeypatch):
         nonlocal round_num
         round_num += 1
         if round_num == 1:
-            return {
-                "choices": [
-                    {
-                        "message": {
-                            "role": "assistant",
-                            "content": None,
-                            "tool_calls": [
-                                {
-                                    "id": f"call_{i}",
-                                    "type": "function",
-                                    "function": {
-                                        "name": name,
-                                        "arguments": json.dumps({"slot": i}),
-                                    },
-                                }
-                                for i, name in enumerate(("tool_a", "tool_b", "tool_c"), 1)
-                            ],
-                        }
-                    }
-                ],
-                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
-            }
-        return {
-            "choices": [{"message": {"role": "assistant", "content": "All three done."}}],
-            "usage": {"prompt_tokens": 120, "completion_tokens": 15},
-        }
+            return _responses_reply(
+                calls=[
+                    (f"call_{i}", name, {"slot": i})
+                    for i, name in enumerate(("tool_a", "tool_b", "tool_c"), 1)
+                ]
+            )
+        return _responses_reply("All three done.")
 
     monkeypatch.setattr(ai_text, "_post_json", fake_post)
 
@@ -418,38 +413,14 @@ def test_deterministic_ordering_chat_with_tools(monkeypatch):
     def fake_post(url, payload, headers, *, timeout):
         sent_payloads.append(json.loads(json.dumps(payload)))
         if len(sent_payloads) == 1:
-            return {
-                "choices": [
-                    {
-                        "message": {
-                            "role": "assistant",
-                            "content": None,
-                            "tool_calls": [
-                                {
-                                    "id": "call_1",
-                                    "type": "function",
-                                    "function": {"name": "tool_a", "arguments": '{"slot": 1}'},
-                                },
-                                {
-                                    "id": "call_2",
-                                    "type": "function",
-                                    "function": {"name": "tool_b", "arguments": '{"slot": 2}'},
-                                },
-                                {
-                                    "id": "call_3",
-                                    "type": "function",
-                                    "function": {"name": "tool_c", "arguments": '{"slot": 3}'},
-                                },
-                            ],
-                        }
-                    }
-                ],
-                "usage": {"prompt_tokens": 50, "completion_tokens": 10},
-            }
-        return {
-            "choices": [{"message": {"role": "assistant", "content": "Ordered"}}],
-            "usage": {"prompt_tokens": 60, "completion_tokens": 10},
-        }
+            return _responses_reply(
+                calls=[
+                    ("call_1", "tool_a", {"slot": 1}),
+                    ("call_2", "tool_b", {"slot": 2}),
+                    ("call_3", "tool_c", {"slot": 3}),
+                ]
+            )
+        return _responses_reply("Ordered")
 
     monkeypatch.setattr(ai_text, "_post_json", fake_post)
     completed: list[str] = []
@@ -462,9 +433,9 @@ def test_deterministic_ordering_chat_with_tools(monkeypatch):
 
     assert completed == ["tool_c", "tool_b", "tool_a"]
     assert [r.name for r in res.runs] == ["tool_a", "tool_b", "tool_c"]
-    tool_msgs = [m for m in sent_payloads[1]["messages"] if m.get("role") == "tool"]
-    assert [m["tool_call_id"] for m in tool_msgs] == ["call_1", "call_2", "call_3"]
-    assert [json.loads(m["content"])["tool"] for m in tool_msgs] == [
+    tool_msgs = [m for m in sent_payloads[1]["input"] if m.get("type") == "function_call_output"]
+    assert [m["call_id"] for m in tool_msgs] == ["call_1", "call_2", "call_3"]
+    assert [json.loads(m["output"])["tool"] for m in tool_msgs] == [
         "tool_a",
         "tool_b",
         "tool_c",
@@ -668,34 +639,13 @@ def test_max_tool_calls_cap_mid_batch_all_engines(monkeypatch):
     def fake_openai_post(url, payload, headers, *, timeout):
         sent_chat.append(json.loads(json.dumps(payload)))
         if len(sent_chat) == 1:
-            return {
-                "choices": [
-                    {
-                        "message": {
-                            "role": "assistant",
-                            "content": None,
-                            "tool_calls": [
-                                {
-                                    "id": f"call_{i}",
-                                    "type": "function",
-                                    "function": {
-                                        "name": name,
-                                        "arguments": json.dumps({"slot": i}),
-                                    },
-                                }
-                                for i, name in enumerate(
-                                    ("tool_a", "tool_b", "tool_c", "tool_d"), 1
-                                )
-                            ],
-                        }
-                    }
-                ],
-                "usage": {"prompt_tokens": 50, "completion_tokens": 15},
-            }
-        return {
-            "choices": [{"message": {"role": "assistant", "content": "Capped chat answer"}}],
-            "usage": {"prompt_tokens": 70, "completion_tokens": 10},
-        }
+            return _responses_reply(
+                calls=[
+                    (f"call_{i}", name, {"slot": i})
+                    for i, name in enumerate(("tool_a", "tool_b", "tool_c", "tool_d"), 1)
+                ]
+            )
+        return _responses_reply("Capped chat answer")
 
     executed_chat: list[str] = []
     lock_chat = threading.Lock()
@@ -717,17 +667,19 @@ def test_max_tool_calls_cap_mid_batch_all_engines(monkeypatch):
     assert chat_res.stopped == "tool_cap"
     assert [r.name for r in chat_res.runs] == ["tool_a", "tool_b"]
     assert set(executed_chat) == {"tool_a", "tool_b"}
-    chat_tool_msgs = [m for m in sent_chat[1]["messages"] if m.get("role") == "tool"]
-    assert [m["tool_call_id"] for m in chat_tool_msgs] == [
+    chat_tool_msgs = [
+        m for m in sent_chat[1]["input"] if m.get("type") == "function_call_output"
+    ]
+    assert [m["call_id"] for m in chat_tool_msgs] == [
         "call_1",
         "call_2",
         "call_3",
         "call_4",
     ]
-    assert json.loads(chat_tool_msgs[0]["content"]) == {"ran": "tool_a"}
-    assert json.loads(chat_tool_msgs[1]["content"]) == {"ran": "tool_b"}
-    assert "limit" in json.loads(chat_tool_msgs[2]["content"])["error"].lower()
-    assert "limit" in json.loads(chat_tool_msgs[3]["content"])["error"].lower()
+    assert json.loads(chat_tool_msgs[0]["output"]) == {"ran": "tool_a"}
+    assert json.loads(chat_tool_msgs[1]["output"]) == {"ran": "tool_b"}
+    assert "limit" in json.loads(chat_tool_msgs[2]["output"])["error"].lower()
+    assert "limit" in json.loads(chat_tool_msgs[3]["output"])["error"].lower()
     assert sent_chat[1]["tool_choice"] == "none"
 
     # 2. iter_responses_chat_with_tools: 4 emitted calls, max_tool_calls=2

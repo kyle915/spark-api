@@ -11,11 +11,16 @@ from __future__ import annotations
 from django.db.models import Exists, Max, Min, OuterRef
 from django.utils import timezone
 
+from events.market import tidy_city
+from events.retailer_aliases import accepted_alias_map
 from recaps.aggregates import client_open_q, exclude_non_aggregate_recaps
+from recaps.catalog_hygiene import clean_store_display_name
 from recaps.heic_conversion import display_blob_name, is_heic_blob
 from recaps.models import CustomRecap, CustomRecapFile, Recap, RecapFile
+from recaps.photo_rank import RANK_NEVER, leads_last, with_feature_rank
 from recaps.public_share_extras import _brand_header
 from recaps.tenant_overview import (
+    _filter_event_window,
     tenant_event_recap_counts,
     tenant_kpi_totals,
     tenant_market_performance,
@@ -43,7 +48,7 @@ def _photo_url(recap_file) -> str | None:
     return None
 
 
-def _build_program_photo_item(recap_file, recap, url: str) -> dict:
+def _build_program_photo_item(recap_file, recap, url: str, aliases: dict[str, str]) -> dict:
     event = getattr(recap, "event", None) if recap is not None else None
     req = getattr(event, "request", None) if event is not None else None
     store_name = (
@@ -55,11 +60,11 @@ def _build_program_photo_item(recap_file, recap, url: str) -> dict:
         or getattr(recap, "name", None)
         or ""
     ).strip()
-    city = (
+    store_name = clean_store_display_name(store_name, aliases) or store_name
+    city = tidy_city(
         getattr(getattr(event, "location", None), "name", None)
         or getattr(getattr(recap, "location", None), "name", None)
-        or ""
-    ).strip()
+    )
     state_code = (
         getattr(getattr(event, "state", None), "code", None)
         or getattr(getattr(recap, "state", None), "code", None)
@@ -93,11 +98,19 @@ def _build_program_photo_item(recap_file, recap, url: str) -> dict:
 
 
 def _custom_program_photos_queryset(tenant_id: int):
-    return (
+    files = _filter_event_window(
         CustomRecapFile.objects.filter(
             client_open_q("custom_recap__"),
             custom_recap__tenant_id=tenant_id,
-        )
+            custom_recap__approved=True,
+            custom_recap__archived_at__isnull=True,
+        ),
+        "custom_recap__event__",
+        None,
+    )
+    return (
+        with_feature_rank(files)
+        .filter(_feature_rank__lt=RANK_NEVER)
         .select_related(
             "file_recap_category",
             "custom_recap",
@@ -110,17 +123,23 @@ def _custom_program_photos_queryset(tenant_id: int):
             "custom_recap__event__state",
             "custom_recap__event__request",
         )
-        .order_by("-custom_recap_id", "id")
+        .order_by("-custom_recap_id", "_feature_rank", "id")
     )
 
 
 def _legacy_program_photos_queryset(tenant_id: int):
-    return (
+    files = _filter_event_window(
         RecapFile.objects.filter(
             client_open_q("recap__"),
             recap__event__tenant_id=tenant_id,
-        )
-        .select_related(
+            recap__approved=True,
+            recap__archived_at__isnull=True,
+        ),
+        "recap__event__",
+        None,
+    )
+    return (
+        files.select_related(
             "file_recap_category",
             "recap",
             "recap__retailer",
@@ -137,15 +156,22 @@ def _legacy_program_photos_queryset(tenant_id: int):
 
 
 def program_photos(tenant_id: int, limit: int = MAX_PHOTOS) -> list[dict]:
-    """Recent field photos from recaps the brand can open — at most one
+    """Recent field photos from the recaps the page's totals count (approved,
+    not archived, not left out of totals, request not deleted) — at most one
     per recap first, so one photo-heavy activation cannot fill the page.
+
+    A recap shows its best-ranked photo (``recaps/photo_rank.py``), and
+    blurry, dark or tiny photos come after every other one. A receipt or a
+    photo that was held back is never here.
 
     Falls back to legacy ``RecapFile`` photos when ``CustomRecapFile`` photos
     are fewer than ``limit``.
     """
+    aliases = accepted_alias_map(tenant_id)
     files = _custom_program_photos_queryset(tenant_id)[:_PHOTO_SCAN_LIMIT]
     firsts: list[dict] = []
     extras: list[dict] = []
+    poor: list[dict] = []
     seen_custom_recaps: set[int] = set()
     seen_urls: set[str] = set()
     for f in files:
@@ -155,14 +181,17 @@ def program_photos(tenant_id: int, limit: int = MAX_PHOTOS) -> list[dict]:
         if not url or url in seen_urls:
             continue
         seen_urls.add(url)
-        item = _build_program_photo_item(f, getattr(f, "custom_recap", None), url)
-        if f.custom_recap_id in seen_custom_recaps:
+        item = _build_program_photo_item(f, getattr(f, "custom_recap", None), url, aliases)
+        if leads_last(f):
+            poor.append(item)
+        elif f.custom_recap_id in seen_custom_recaps:
             extras.append(item)
         else:
             seen_custom_recaps.add(f.custom_recap_id)
             firsts.append(item)
 
     if len(firsts) + len(extras) < limit:
+        # Older recaps' photos were never checked, so none of them is poor.
         legacy_files = _legacy_program_photos_queryset(tenant_id)[:_PHOTO_SCAN_LIMIT]
         seen_legacy_recaps: set[int] = set()
         for f in legacy_files:
@@ -172,14 +201,14 @@ def program_photos(tenant_id: int, limit: int = MAX_PHOTOS) -> list[dict]:
             if not url or url in seen_urls:
                 continue
             seen_urls.add(url)
-            item = _build_program_photo_item(f, getattr(f, "recap", None), url)
+            item = _build_program_photo_item(f, getattr(f, "recap", None), url, aliases)
             if f.recap_id in seen_legacy_recaps:
                 extras.append(item)
             else:
                 seen_legacy_recaps.add(f.recap_id)
                 firsts.append(item)
 
-    return (firsts + extras)[:limit]
+    return (firsts + extras + poor)[:limit]
 
 
 def _program_period_events_queryset(tenant_id: int):
@@ -230,11 +259,15 @@ def build_program_share(tenant) -> dict:
     event_count, recap_count = tenant_event_recap_counts(tenant.id)
     sold = int(totals.products_sold or 0)
     markets = [
-        {"state": row["state"], "activations": int(row.get("recap_count") or 0)}
+        {
+            "state": row["state"],
+            "activations": int(row.get("recap_count") or 0),
+            "events": int(row.get("event_count") or 0),
+        }
         for row in tenant_market_performance(tenant.id)
         if row.get("state") and int(row.get("recap_count") or 0) > 0
     ]
-    markets.sort(key=lambda m: (-m["activations"], m["state"]))
+    markets.sort(key=lambda m: (-m["events"], -m["activations"], m["state"]))
     brand_meta = _brand_header(tenant)
     period_start, period_end = _program_period_bounds(tenant.id)
     return {

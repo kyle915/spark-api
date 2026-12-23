@@ -5,7 +5,8 @@ The campaign report, its share link and PDF, and the client Home headline tiles
 every client surface agrees. Runs through the real ``schema_clients`` surface
 with the full field set the web app selects (outage lesson), plus the public views.
 
-Ignite staff keep every recap, as before.
+Ignite staff see the same headline figures as the client. Only the campaign
+report still counts every recap for them.
 """
 
 from datetime import timedelta
@@ -50,7 +51,10 @@ query EventDashboardQuery($filters: EventDashboardFiltersInput) {
     metrics {
       totalEvents consumersSampled brandAwareness purchaseIntent
       brandAwarenessBase purchaseIntentBase comparisonPeriod
-      comparisonValues { totalEvents consumersSampled brandAwareness purchaseIntent }
+      comparisonValues {
+        totalEvents consumersSampled brandAwareness purchaseIntent
+        brandAwarenessBase purchaseIntentBase
+      }
     }
     monthlyTrends { dataPoints { month consumersSampled willingToPurchase conversionRate eventsCount } }
     performanceInsights {
@@ -233,12 +237,12 @@ class TestClientCountsApprovedOnly(AmbassadorsGraphQLTestCase):
         assert metrics["totalEvents"] == 1
 
     @pytest.mark.asyncio
-    async def test_staff_dashboard_still_counts_every_recap(self):
+    async def test_staff_dashboard_counts_the_same_recaps_as_the_client(self):
         data = await self._query(EVENT_DASHBOARD, self._window(), self.admin)
-        assert data["eventDashboard"]["metrics"]["consumersSampled"] == 677
+        assert data["eventDashboard"]["metrics"]["consumersSampled"] == 130
 
     @pytest.mark.asyncio
-    async def test_needs_review_only_event_is_not_an_event_run_for_clients(self):
+    async def test_needs_review_only_event_is_not_an_event_run(self):
         now = timezone.now() - timedelta(days=1)
         lone = await self._make_event_with_pending_recap(now)
         assert lone
@@ -246,7 +250,7 @@ class TestClientCountsApprovedOnly(AmbassadorsGraphQLTestCase):
         assert data["eventDashboard"]["metrics"]["totalEvents"] == 1
         cache.clear()
         data = await self._query(EVENT_DASHBOARD, self._window(), self.admin)
-        assert data["eventDashboard"]["metrics"]["totalEvents"] == 2
+        assert data["eventDashboard"]["metrics"]["totalEvents"] == 1
 
     async def _make_event_with_pending_recap(self, when):
         from asgiref.sync import sync_to_async

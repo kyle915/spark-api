@@ -44,7 +44,7 @@ What is written (``apply=True`` only)
   shows is the same chain written another way ("heb" -> "H-E-B"). A retailer
   set on the recap by someone else (not listed in ``location_fill``) is never
   replaced.
-* ``CustomRecap.store_number`` when blank.
+* ``CustomRecap.store_number`` when blank (``recaps.store_numbers``).
 * ``CustomRecap.state`` when neither the recap, its event nor the event's
   Location has a state.
 * ``CustomRecap.location`` (the city) when neither the recap nor its event has
@@ -64,7 +64,9 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import date
+from typing import TYPE_CHECKING
 
+from django.db import transaction
 from django.utils import timezone
 
 from events.market import parse_address_geo
@@ -78,6 +80,9 @@ from events.retailer_aliases import (
     split_store_number,
 )
 from events.us_states import US_STATE_CODES, US_STATE_NAME_TO_CODE
+
+if TYPE_CHECKING:
+    from recaps.store_numbers import Answer, Spot, StoreBook
 
 logger = logging.getLogger(__name__)
 
@@ -101,38 +106,54 @@ GPS_NEAR_BORDER_KM = 5.0
 # Recaps sent to the model in one call, and the default cap on calls per run.
 AI_BATCH = 15
 DEFAULT_MAX_AI_CALLS = 10
+# Paid web searches for store numbers in one run, one per store.
+DEFAULT_MAX_WEB_LOOKUPS = 20
+MAX_WEB_LOOKUPS = 100
 
 # Canonical chain name -> spellings, compared with
 # ``events.retailer_aliases.chain_key`` (case, spaces and punctuation out).
+# The one list of known chains: reports group by it and chain filters match by
+# it (``recaps.chain_names``), so a spelling belongs here and nowhere else.
 CHAINS: dict[str, tuple[str, ...]] = {
     "H-E-B": ("heb", "hebplus", "hebgrocery", "hebfoodstore"),
-    "Whole Foods Market": ("wholefoods", "wholefoodsmarket"),
-    "Kroger": ("kroger", "krogers", "krogermarketplace"),
+    "Whole Foods Market": ("wholefoods", "wholefoodsmarket", "wholefood", "wholefoodmarket"),
+    "Kroger": ("kroger", "krogers", "krogermarketplace", "krogerfoodandpharmacy"),
     "Albertsons": ("albertsons", "albertson"),
     "Vons": ("vons",),
     "Safeway": ("safeway",),
-    "Ralphs": ("ralphs", "ralph"),
+    "Ralphs": ("ralphs", "ralph", "ralphsgrocery", "ralphsfreshfare"),
     "Pavilions": ("pavilions",),
     "Sprouts Farmers Market": ("sprouts", "sproutsfarmersmarket", "sproutsfarmers"),
     "Trader Joe's": ("traderjoes", "traderjoe"),
-    "Publix": ("publix",),
-    "Wegmans": ("wegmans",),
+    "Publix": ("publix", "publixsupermarket", "publixsupermarkets"),
+    "Wegmans": ("wegmans", "wegmansfoodmarket", "wegmansfoodmarkets"),
     "Harris Teeter": ("harristeeter",),
     "Meijer": ("meijer",),
-    "Target": ("target",),
-    "Walmart": ("walmart", "walmartsupercenter", "walmartneighborhoodmarket"),
-    "Costco": ("costco", "costcowholesale"),
+    "Target": ("target", "supertarget"),
+    "Walmart": (
+        "walmart", "walmartsupercenter", "walmartsuper", "walmartneighborhoodmarket",
+        "walmartneighborhood",
+    ),
+    "Costco": ("costco", "costcowholesale", "costcobusinesscenter"),
     "Sam's Club": ("samsclub",),
     "BJ's Wholesale Club": ("bjs", "bjswholesale", "bjswholesaleclub"),
-    "Total Wine & More": ("totalwine", "totalwineandmore", "totalwinemore"),
+    # "Total O'Fallon" is staff shorthand for the O'Fallon store.
+    "Total Wine & More": (
+        "totalwine", "totalwineandmore", "totalwinemore", "totalwines",
+        "totalwinesandmore", "totalwinesmore", "totalofallon",
+        "totalwinespiritsbeerandmore",
+    ),
     "BevMo!": ("bevmo",),
-    "Spec's": ("specs", "specswinesspirits", "specsliquor"),
-    "Binny's Beverage Depot": ("binnys", "binnysbeveragedepot"),
+    "Spec's": (
+        "specs", "specswinesspirits", "specswinesandspirits", "specswinespirits",
+        "specswineandspirits", "specsliquor", "specsliquors",
+    ),
+    "Binny's Beverage Depot": ("binnys", "binnysbeveragedepot", "binnysbeverage"),
     "ABC Fine Wine & Spirits": ("abcfinewine", "abcfinewineandspirits", "abcfinewinespirits"),
-    "Twin Liquors": ("twinliquors",),
+    "Twin Liquors": ("twinliquors", "twinliquorsfinewineandspirits"),
     "Central Market": ("centralmarket",),
     "CVS": ("cvs", "cvspharmacy"),
-    "Walgreens": ("walgreens",),
+    "Walgreens": ("walgreens", "walgreen", "walgreenspharmacy", "walgreenpharmacy"),
     "7-Eleven": ("7eleven", "seveneleven"),
     "Circle K": ("circlek",),
     "Food Lion": ("foodlion",),
@@ -151,16 +172,23 @@ CHAINS: dict[str, tuple[str, ...]] = {
     "Market of Choice": ("marketofchoice",),
     "Winn-Dixie": ("winndixie",),
     "ShopRite": ("shoprite",),
-    "Stop & Shop": ("stopandshop", "stopshop"),
+    "Stop & Shop": ("stopandshop", "stopshop", "superstopandshop"),
     "Hannaford": ("hannaford",),
     "Raley's": ("raleys",),
     "WinCo Foods": ("winco", "wincofoods"),
     "Lowes Foods": ("lowesfoods",),
-    "Ingles": ("ingles", "inglesmarkets"),
-    "Giant": ("giantfood",),
+    "Ingles": ("ingles", "inglesmarkets", "inglesmarket"),
+    "Giant": (
+        "giantfood", "giantfoodstore", "giantfoodstores", "giantcompany",
+        "thegiantcompany", "giantheirloommarket",
+    ),
     "Food 4 Less": ("food4less", "foodforless"),
-    "Cardenas Markets": ("cardenas", "cardenasmarkets"),
-    "Northgate Market": ("northgate", "northgatemarket", "northgategonzalez"),
+    "Cardenas Markets": ("cardenas", "cardenasmarkets", "cardenasmarket"),
+    # A key has no accented letters: "González" is "gonzlez".
+    "Northgate Market": (
+        "northgate", "northgatemarket", "northgategonzalez",
+        "northgategonzalezmarket", "northgategonzlez", "northgategonzlezmarket",
+    ),
 }
 _CHAIN_BY_KEY: dict[str, str] = {}
 for _canonical, _spellings in CHAINS.items():
@@ -258,7 +286,8 @@ class ChainIndex:
 
     @classmethod
     def for_tenant(cls, tenant_id: int | None, retailers: list[tuple[int, str]] | None = None):
-        idx = cls(aliases=accepted_alias_map(tenant_id) if tenant_id else {})
+        # Decides what is written onto recaps, so only what staff accepted.
+        idx = cls(aliases=accepted_alias_map(tenant_id, spellings=False) if tenant_id else {})
         idx.retailers = list(retailers or ())
         for _rid, name in idx.retailers:
             base, _num, _marked = split_store_number(_clean(name))
@@ -968,6 +997,12 @@ def _same_address_state(recap, snippets, book: AddressBook, notes: list[str]) ->
 # ─── Proposals ──────────────────────────────────────────────────────
 
 
+def _no_answer() -> Answer:
+    from recaps.store_numbers import Answer
+
+    return Answer()
+
+
 @dataclass
 class Proposal:
     recap_id: int
@@ -987,6 +1022,10 @@ class Proposal:
     # Write the retailer even though one shows (same chain, other spelling).
     normalize_retailer: bool = False
     zip: str = ""
+    # The store number: what each source says (``store_numbers.Answer``) and
+    # the address it belongs to (``store_numbers.Spot``).
+    number_answer: Answer = field(default_factory=_no_answer)
+    number_spot: Spot | None = None
 
     @property
     def changes(self) -> dict:
@@ -1042,11 +1081,13 @@ def propose(
     index: ChainIndex,
     gps: ClockinGps | None = _LOOKUP,  # type: ignore[assignment]
     book: AddressBook | None = None,
+    numbers: StoreBook | None = None,
 ) -> Proposal:
     """Deterministic proposal for one recap (no network). ``gps``: the
     recap's clock-in fixes from :func:`clockin_gps_for` (looked up here when
     not given). ``book``: the tenant's other places by street address, for
-    the same-address rule (skipped when not given)."""
+    the same-address rule (skipped when not given). ``numbers``: the tenant's
+    known store numbers by street address (skipped when not given)."""
     cur = current_values(recap)
     snippets = gather_snippets(recap)
     when = None
@@ -1063,15 +1104,12 @@ def propose(
     notes = prop.notes
 
     # Retailer: the chain the recap already shows, or one named in its text.
-    chain, chain_number = "", ""
+    chain = ""
     prop.cur_retailer_id = cur.retailer_id
     prop.cur_retailer_hand_set = cur.retailer_source == "recap" and not cur.retailer_ours
     if cur.retailer:
         chain = index.canonical(cur.retailer)
         if chain:
-            base, num, marked = split_store_number(resolve_store_name(cur.retailer, index.aliases))
-            if num and (marked or index.canonical(base)):
-                chain_number = num
             prop.chain = chain
             prop.sources["retailer"] = f"{cur.retailer_source}_retailer"
             prop.confidence["retailer"] = CONF_HIGH
@@ -1104,28 +1142,6 @@ def propose(
             unknown = [s.text for s in snippets if s.source in ("store_field", "typed_store")]
             if unknown and not any(n.startswith("retailer:") for n in notes):
                 notes.append(f"retailer: store written as {unknown[0]!r}, not a known chain")
-
-    # Store number.
-    if not cur.store_number and chain:
-        numbers: list[tuple[str, str]] = []
-        if chain_number:
-            numbers.append((chain_number, prop.sources.get("retailer", "retailer")))
-        for s in snippets:
-            if s.source == "store_number_field":
-                digits = re.sub(r"\D", "", s.text)
-                if 1 <= len(digits) <= 6:
-                    numbers.append((digits.lstrip("0") or "0", s.source))
-            elif s.source in ("store_field", "typed_store", TITLE_STORE_SOURCE, "event_name", "request_name"):
-                found_chain, num = chain_in_text(
-                    s.text, index, builtin_only=s.source in ("event_name", "request_name")
-                )
-                if num and found_chain == chain:
-                    numbers.append((num, s.source))
-        value, src = _pick(numbers, "store_number", notes)
-        if value:
-            prop.after["store_number"] = value
-            prop.sources["store_number"] = src
-            prop.confidence["store_number"] = CONF_HIGH
 
     # State and city, from addresses and the recap's own answers.
     states: list[tuple[str, str]] = []
@@ -1200,8 +1216,44 @@ def propose(
         elif value:
             notes.append(f"city: {value!r} found but no state to place it in; left blank")
     prop.zip = zips[0] if len(set(zips)) == 1 else ""
+    work_out_store_number(recap, prop, index, numbers, cur=cur, snippets=snippets)
     finalize_retailer(prop, index)
     return prop
+
+
+def work_out_store_number(
+    recap,
+    prop: Proposal,
+    index: ChainIndex,
+    numbers: StoreBook | None,
+    *,
+    cur: Current | None = None,
+    snippets: list[Snippet] | None = None,
+) -> None:
+    """Ask every source for the store number (see ``recaps.store_numbers``)
+    and put it on the proposal when they agree and nothing is there yet."""
+    from recaps.store_numbers import may_fill, recap_answer
+
+    cur = cur or current_values(recap)
+    answer, prop.number_spot = recap_answer(
+        recap,
+        snippets if snippets is not None else gather_snippets(recap),
+        chain=prop.chain,
+        retailer=cur.retailer,
+        retailer_source=cur.retailer_source,
+        city=prop.after.get("city") or "",
+        state=prop.after.get("state_code") or "",
+        index=index,
+        book=numbers,
+    )
+    prop.number_answer = answer
+    if not may_fill(recap.store_number, recap.location_fill):
+        return
+    prop.notes.extend(n for n in answer.notes if n not in prop.notes)
+    if answer.number:
+        prop.after["store_number"] = answer.number
+        prop.sources["store_number"] = answer.source
+        prop.confidence["store_number"] = answer.confidence
 
 
 def finalize_retailer(prop: Proposal, index: ChainIndex) -> None:
@@ -1234,7 +1286,7 @@ def finalize_retailer(prop: Proposal, index: ChainIndex) -> None:
 
 
 def _needs_ai(prop: Proposal) -> bool:
-    if any("disagree" in n for n in prop.notes):
+    if any("disagree" in n for n in prop.notes if not n.startswith("store_number:")):
         return False
     return not prop.after.get("retailer") or not prop.after.get("state_code") or not prop.after.get("city")
 
@@ -1251,11 +1303,10 @@ _AI_SCHEMA = {
             "items": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["id", "retailer", "store_number", "city", "state_code", "confidence"],
+                "required": ["id", "retailer", "city", "state_code", "confidence"],
                 "properties": {
                     "id": {"type": "integer"},
                     "retailer": {"type": ["string", "null"]},
-                    "store_number": {"type": ["string", "null"]},
                     "city": {"type": ["string", "null"]},
                     "state_code": {"type": ["string", "null"]},
                     "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
@@ -1267,10 +1318,9 @@ _AI_SCHEMA = {
 
 _AI_SYSTEM = (
     "You read short notes about where in-store product demos happened and say which "
-    "retail chain, store number, city and US state each one was at. Use ONLY the words "
+    "retail chain, city and US state each one was at. Use ONLY the words "
     "in the notes. retailer is the chain's banner name (\"Kroger\", not \"Kroger #412 "
-    "Houston\"); store_number is digits written next to the chain name, else null; city "
-    "must be a city written in the notes, else null; state_code is the 2-letter US code "
+    "Houston\"); city must be a city written in the notes, else null; state_code is the 2-letter US code "
     "of a state written in the notes, or of the written city when that city is "
     "unambiguous, else null. Never guess: when unsure, return null. A wrong state is "
     "worse than none. confidence is low when the notes barely support the answer."
@@ -1339,11 +1389,6 @@ def apply_ai_answer(prop: Proposal, answer: dict, texts: list[str], index: Chain
             prop.chain = chain
             prop.sources["retailer"] = "ai"
             prop.confidence["retailer"] = CONF_MEDIUM
-    number = re.sub(r"\D", "", str(answer.get("store_number") or ""))
-    if prop.chain and number and not prop.after.get("store_number") and _in_text(number, texts):
-        prop.after["store_number"] = number.lstrip("0") or "0"
-        prop.sources["store_number"] = "ai"
-        prop.confidence["store_number"] = CONF_MEDIUM
 
     city = _clean(answer.get("city"))
     city_ok = bool(city) and _in_text(city, texts) and bool(_city_value(city))
@@ -1466,14 +1511,45 @@ class _Writer:
 
 
 def write_proposal(recap, prop: Proposal, writer: _Writer) -> dict:
-    """Write one proposal's changes onto its recap. Returns what was written."""
+    """Write one proposal's changes onto its recap. Returns what was written.
+    The row is locked and read again first: a BA or staff may have saved a
+    store number since the page was read, and theirs stays."""
     from recaps.models import CustomRecap
 
-    changes = prop.changes
-    if not changes:
+    if not prop.changes:
         return {}
+    with transaction.atomic():
+        row = (
+            CustomRecap.objects.select_for_update()
+            .filter(pk=recap.pk)
+            .values("store_number", "location_fill")
+            .first()
+        )
+        if row is None:
+            return {}
+        updates = _proposal_updates(recap, prop, writer, row)
+        if not updates:
+            return {}
+        CustomRecap.objects.filter(pk=recap.pk).update(**updates)
+    return {k: v for k, v in updates.items() if k not in ("location_fill", "updated_at")}
+
+
+def _proposal_updates(recap, prop: Proposal, writer: _Writer, row: dict) -> dict:
+    from recaps.store_numbers import may_fill, stamped
+
+    changes = prop.changes
     updates: dict = {}
-    fill = dict(recap.location_fill or {})
+    fill = dict(row["location_fill"] or {})
+    if "store_number" in changes and may_fill(row["store_number"], fill):
+        updates["store_number"] = changes["store_number"]
+        fill = stamped(
+            fill,
+            changes["store_number"],
+            prop.sources.get("store_number", ""),
+            confidence=prop.confidence.get("store_number", ""),
+            chain=prop.chain,
+            address=prop.number_spot.text if prop.number_spot is not None else "",
+        )
     fields = dict(fill.get("fields") or {})
     now = timezone.now()
 
@@ -1492,9 +1568,6 @@ def write_proposal(recap, prop: Proposal, writer: _Writer) -> dict:
         if rid and rid != recap.retailer_id:
             updates["retailer_id"] = rid
             stamp("retailer", changes["retailer"], retailer_id=rid)
-    if "store_number" in changes:
-        updates["store_number"] = changes["store_number"][:16]
-        stamp("store_number", changes["store_number"])
     if "state_code" in changes:
         sid = writer.states.get(changes["state_code"])
         if sid:
@@ -1512,8 +1585,7 @@ def write_proposal(recap, prop: Proposal, writer: _Writer) -> dict:
     fill["fields"] = fields
     updates["location_fill"] = fill
     updates["updated_at"] = now
-    CustomRecap.objects.filter(pk=recap.pk).update(**updates)
-    return {k: v for k, v in updates.items() if k not in ("location_fill", "updated_at")}
+    return updates
 
 
 # ─── A run ──────────────────────────────────────────────────────────
@@ -1556,7 +1628,7 @@ def recaps_for(
         .select_related(
             "retailer", "location", "state", "ambassador__user",
             "event__retailer", "event__location__state", "event__state",
-            "event__request__retailer",
+            "event__request__retailer", "event__request__state", "event__request__location",
         )
         .prefetch_related("custom_field_value__custom_field")
         .order_by("id")
@@ -1614,6 +1686,7 @@ def run(
     apply: bool = False,
     use_ai: bool = True,
     max_ai_calls: int = DEFAULT_MAX_AI_CALLS,
+    max_web_lookups: int = DEFAULT_MAX_WEB_LOOKUPS,
     time_budget_s: float | None = None,
     actor=None,
 ) -> dict:
@@ -1627,8 +1700,15 @@ def run(
     passed (at least one segment always runs, so a caller always makes
     progress). ``partial`` is true when recaps in the window are left (time
     budget or ``limit``); ``next_after_id`` is then the ``after_id`` of the
-    next call. ``max_ai_calls`` caps the model calls of this call."""
+    next call. ``max_ai_calls`` caps the model calls of this call.
+
+    Store numbers are worked out by ``recaps.store_numbers``. A store none of
+    Spark's own sources knows is looked up on the chain's website, once per
+    store, at the end of an ``apply`` run: at most ``max_web_lookups`` paid
+    searches (0: none), and none in a dry run. ``store_numbers`` in the report
+    says, per chain, what each step fills and what is left to look up."""
     from events.models import Retailer, State
+    from recaps.store_numbers import NumberReport, StoreBook, load_readings
 
     started = _monotonic()
     retailers = list(
@@ -1636,6 +1716,11 @@ def run(
     )
     index = ChainIndex.for_tenant(tenant.id, retailers)
     book = AddressBook.for_tenant(tenant.id, index)
+    numbers = StoreBook.for_tenant(tenant.id, index)
+    web_on = bool(apply and use_ai and max_web_lookups > 0)
+    number_report = NumberReport(numbers, apply=apply)
+    # Half the time of a call that also looks stores up is kept for that.
+    walk_budget_s = time_budget_s / 2 if time_budget_s is not None and web_on else time_budget_s
     base_qs = recaps_for(tenant.id, since=since, until=until)
 
     writer = None
@@ -1682,9 +1767,10 @@ def run(
         if not page:
             break
         gps = clockin_gps_for([r for r in page if not current_values(r).state_code])
+        load_readings(page)
         items = []
         for recap in page:
-            prop = propose(recap, index, gps.get(recap.id), book)
+            prop = propose(recap, index, gps.get(recap.id), book, numbers)
             texts = None
             if ai_on and _needs_ai(prop):
                 texts = ai_texts(recap, gather_snippets(recap)) or None
@@ -1692,9 +1778,9 @@ def run(
 
         for seg in _segments(items, ai_on):
             if (
-                time_budget_s is not None
+                walk_budget_s is not None
                 and scanned > 0
-                and _monotonic() - started >= time_budget_s
+                and _monotonic() - started >= walk_budget_s
             ):
                 stopped = "time_budget"
                 exhausted = False
@@ -1722,6 +1808,9 @@ def run(
                         for recap, prop, texts in wanting:
                             if recap.id in answers:
                                 apply_ai_answer(prop, answers[recap.id], texts, index, city_states)
+                                # The chain or town may be known only now.
+                                work_out_store_number(recap, prop, index, numbers)
+                                finalize_retailer(prop, index)
 
             for recap, prop, _texts in seg:
                 changes = prop.changes
@@ -1742,6 +1831,7 @@ def run(
                         row["written"] = sorted(did)
                         written += 1 if did else 0
                     rows.append(row)
+                number_report.add(recap, prop)
             scanned += len(seg)
             cursor = seg[-1][0].id
         if not stopped and limit and scanned >= int(limit) and not exhausted:
@@ -1752,8 +1842,17 @@ def run(
         more = base_qs.filter(id__gt=cursor).exists()
     partial = bool(more)
 
+    web = number_report.look_up_stores(
+        tenant.id,
+        on=web_on,
+        cap=max_web_lookups,
+        seconds_left=(
+            None if time_budget_s is None else lambda: time_budget_s - (_monotonic() - started)
+        ),
+    )
+
     with_changes = sum(1 for r in rows if r["changes"])
-    if written:
+    if written or web["recaps_filled"]:
         from recaps.report_cache import bump_tenant_report_cache
 
         bump_tenant_report_cache(tenant.id)
@@ -1779,6 +1878,7 @@ def run(
         "blank_before": blank_before,
         "blank_after": blank_after,
         "ai": {"status": ai_status, "calls": ai_calls},
+        "store_numbers": {**number_report.as_dict(), "web": web},
         "created_retailers": writer.created_retailers if writer else [],
         "created_locations": writer.created_locations if writer else [],
         "rows": rows,

@@ -39,6 +39,10 @@ Design rules (mirroring the rest of the report surface):
   requires quotes to be selected verbatim; the cleaner additionally DROPS any
   returned quote whose text isn't present in the gathered snippets, so a
   paraphrased/fabricated quote can never reach the client.
+* **The model never gives a number.** It is not asked for a share, and a
+  summary sentence that states one is dropped (:func:`summary_text`). How many
+  recaps hold praise or complaints is counted from the stored comment tags
+  (:func:`count_comment_tone`).
 * **Bounded everywhere.** The gather is double-capped (count + chars) and every
   list in the AI result is capped (themes ≤ 5, quotes ≤ 3).
 
@@ -48,7 +52,7 @@ wraps the snapshot front door in ``sync_to_async``.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import re
 
 from django.db.models import Q
@@ -139,13 +143,12 @@ MAX_QUOTES = 3
 SENTIMENT_JSON_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["overall_sentiment", "positive_pct", "summary", "themes", "quotes"],
+    "required": ["overall_sentiment", "summary", "themes", "quotes"],
     "properties": {
         "overall_sentiment": {
             "type": "string",
             "enum": list(_VALID_SENTIMENTS),
         },
-        "positive_pct": {"type": "integer", "minimum": 0, "maximum": 100},
         "summary": {"type": "string"},
         "themes": {
             "type": "array",
@@ -185,9 +188,10 @@ _SENTIMENT_SYSTEM_PROMPT = (
     "beyond, or embellish. Any quote you return MUST be copied VERBATIM "
     "(word-for-word) from one of the provided snippets; never paraphrase, "
     "edit, translate, or fabricate a quote. Choose representative quotes that "
-    "reflect the overall sentiment. 'positive_pct' is your best estimate of "
-    "the share of feedback that is positive (0-100). Keep 'summary' to 1-2 "
-    "factual sentences. Return at most five themes and at most three quotes."
+    "reflect the overall sentiment. Keep 'summary' to 1-2 factual sentences. "
+    "Never state a percentage, a count or a share of people or comments, "
+    "in digits or in words such as 'half' or 'most'. "
+    "Return at most five themes and at most three quotes."
 )
 
 
@@ -409,13 +413,52 @@ def _compose_user_prompt(snippets: list[str]) -> str:
     return "\n".join(lines)
 
 
-def _clamp_pct(value) -> int:
-    """Coerce ``value`` to an int and clamp into ``[0, 100]`` (0 on garbage)."""
-    try:
-        pct = int(value)
-    except (TypeError, ValueError):
-        return 0
-    return max(0, min(100, pct))
+# A share or count in the model's prose: "80%", "8 percent", "8 of 10",
+# "nine out of ten", "9/10", "two thirds", "the majority", "over 200 shoppers",
+# "most of the shoppers", "nearly all", "everyone". When a word can mean a share
+# or something else, the sentence goes, unless the words around it settle it:
+# "the third flavor", "the most popular", "what people liked most was".
+_COUNT_WORD = (
+    r"(?:\d[\d,.]*\+?|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"(?:thir|four|fif|six|seven|eigh|nine)teen|"
+    r"(?:twen|thir|for|fif|six|seven|eigh|nine)ty|"
+    r"(?:dozen|hundred|thousand)s?)"
+)
+_NUMBER_WORD = rf"(?:one|{_COUNT_WORD})"
+_FRACTION = r"(?:third|quarter|fourth|fifth|sixth|seventh|eighth|ninth|tenth)"
+_STATED_SHARE_RE = re.compile(
+    r"\d\s*%|(?<![a-z])(?:per\s?cent|percentages?|pct)\b|\d\s*/\s*\d|"
+    r"[\u00bc-\u00be\u2150-\u215e]|"
+    r"\b(?:half|majority|minority)\b|"
+    rf"\b{_FRACTION}(?:s|\s+(?:of|who|that))\b|"
+    rf"(?<!\bthe )(?<!\bthis )(?<!\btheir )\b{_FRACTION}\b|"
+    rf"\b{_NUMBER_WORD}[\s-]+(?:out\s+of|of|in)[\s-]+(?:every\s+)?{_NUMBER_WORD}\b|"
+    rf"\b(?:{_COUNT_WORD}|all|every|each|no|(?:bulk|share|portion|proportion)\s+of)\s+"
+    r"(?:of\s+)?(?:the\s+)?(?:\w+\s+)?"
+    r"(?:shoppers?|people|person|consumers?|customers?|tasters?)\b|"
+    r"\b(?:nearly|almost|virtually|practically|just\s+about|pretty\s+much)\s+"
+    r"(?:all(?!\s+day\b)|every|none|nobody|no\s+one)\b|"
+    r"(?<!\bnot )\b(?:everyone|everybody)\b|\b(?:hardly|barely)\s+any(?:one|body)\b|"
+    r"\ball\s+(?:liked|loved|enjoyed|agreed|said|were|would)\b|"
+    r"(?<!\bthe )(?<!\btheir )\bmost\b"
+    r"(?!\s+(?:importantly|notably|often|commonly|recently|popular|common|of\s+all)\b)"
+    r"(?!(?<=\w most)(?:\s*(?:[,.;:!?]|$)|\s+(?:was|is|about)\b))",
+    re.IGNORECASE,
+)
+
+
+def summary_text(payload: dict | None) -> str:
+    """The stored summary without any sentence that states a share.
+
+    Nothing counted the numbers the model wrote, and snapshots saved before it
+    was told not to write them are still served, so this runs on every read.
+    Returns ``""`` when nothing is left.
+    """
+    summary = payload.get("summary") if isinstance(payload, dict) else None
+    if not isinstance(summary, str):
+        return ""
+    sentences = re.split(r"(?i)(?<!pct\.)(?<=[.!?])\s+", summary.strip())
+    return " ".join(s for s in sentences if s and not _STATED_SHARE_RE.search(s))
 
 
 def _guard_tone(value) -> str:
@@ -496,7 +539,7 @@ def _clean_sentiment_payload(raw: dict, snippets: list[str]) -> dict | None:
     """Defensively clean/clamp the model's structured result (or None).
 
     Returns a payload with EXACTLY ``overall_sentiment`` (enum-guarded),
-    ``positive_pct`` (clamped 0-100), ``summary`` (stripped string), ``themes``
+    ``summary`` (stripped string), ``themes``
     (well-formed + capped) and ``quotes`` (verbatim-verified + capped). Returns
     None only when the result isn't a dict or has no usable ``summary`` —
     everything else degrades field-by-field rather than failing the whole read.
@@ -514,7 +557,6 @@ def _clean_sentiment_payload(raw: dict, snippets: list[str]) -> dict | None:
 
     return {
         "overall_sentiment": overall,
-        "positive_pct": _clamp_pct(raw.get("positive_pct")),
         "summary": summary.strip(),
         "themes": _clean_themes(raw.get("themes")),
         "quotes": _clean_quotes(raw.get("quotes"), snippets),
@@ -539,8 +581,8 @@ def build_tenant_sentiment(
 
     ``year`` is threaded straight through to the gather (``None`` = all-time).
 
-    Returns the cleaned payload dict ``{overall_sentiment, positive_pct,
-    summary, themes, quotes}`` on success, or ``None`` when there's too little
+    Returns the cleaned payload dict ``{overall_sentiment, summary, themes,
+    quotes}`` on success, or ``None`` when there's too little
     data OR the AI call fails / returns nothing usable — the same degrade
     posture :func:`recaps.tenant_insights.build_tenant_insights` uses, so a
     single tenant's hiccup never raises.
@@ -666,6 +708,69 @@ def get_or_refresh_tenant_sentiment(
         return None, None
     except Exception:
         return None, None
+
+
+def count_comment_tone(
+    tenant_id: int,
+    start: date | None = None,
+    end: date | None = None,
+    *,
+    states: list[str] | None = None,
+    chains: list[str] | None = None,
+    distributor_ids: list[int] | None = None,
+) -> dict[str, int] | None:
+    """Approved recaps whose shopper comments hold praise, complaints, requests.
+
+    Counted from the stored per-recap tags (:mod:`consumer_mentions`) over the
+    same recaps the Insights mention card counts. The unit is recaps, because a
+    recap keeps one tag per theme however many comments repeat it. A recap can
+    count under more than one tone, so the three do not add up to
+    ``recaps_read``, the recaps whose comments have been tagged and that still
+    hold a shopper comment. An answer about other brands is not one.
+
+    ``None`` when fewer than ``trends.MIN_RECAPS`` recaps have been read, so a
+    handful of comments is never shown as a finding.
+    """
+    from consumer_mentions.models import RecapMentionTag
+    from consumer_mentions.tagging import with_shopper_comment
+    from consumer_mentions.trends import MIN_RECAPS, visible_recaps
+    from consumer_mentions.vocabulary import load_themes, resolve
+
+    recaps = visible_recaps(
+        tenant_id,
+        start,
+        end,
+        states=states,
+        chains=chains,
+        distributor_ids=distributor_ids,
+    )
+    if len(recaps) < MIN_RECAPS:
+        return None
+    tags = dict(
+        RecapMentionTag.objects.filter(
+            tenant_id=tenant_id, recap_key__in=list(recaps)
+        ).values_list("recap_key", "themes")
+    )
+    themes = load_themes(tenant_id)
+    read = 0
+    counts = {"praise": 0, "complaint": 0, "request": 0}
+    for key in with_shopper_comment(tenant_id, list(tags)):
+        items = tags[key]
+        read += 1
+        tones = set()
+        for item in items or []:
+            if isinstance(item, dict):
+                tones.add((resolve(item, themes) or item).get("polarity"))
+        for tone in counts:
+            counts[tone] += tone in tones
+    if read < MIN_RECAPS:
+        return None
+    return {
+        "recaps_read": read,
+        "praise_recaps": counts["praise"],
+        "complaint_recaps": counts["complaint"],
+        "request_recaps": counts["request"],
+    }
 
 
 def client_sentiment(

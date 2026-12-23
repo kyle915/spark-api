@@ -220,6 +220,7 @@ events/data/*.local.json
 *.pem
 *serviceAccount*.json
 *credentials*.json
+gha-creds-*.json
 *-adminsdk*.json
 *.sql
 *.sql.gz

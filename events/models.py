@@ -2014,10 +2014,10 @@ class RetailerAlias(models.Model):
     See ``events/retailer_aliases.py``.
 
     Nothing else is changed: no Retailer row is merged or renamed and no
-    request or event has its stored name rewritten, so dismissing an alias
-    puts every chart back exactly as it was. Only accepted rows are read by
-    reports; ``proposed`` rows wait for staff, ``dismissed`` rows are never
-    proposed again, and ``none`` records that the name was looked at and
+    request or event has its stored name rewritten, so undoing an alias puts
+    every chart back. Reports rename by accepted rows; ``proposed`` rows wait
+    for staff, ``dismissed`` rows are never proposed again (and keep a name
+    apart that would merge on spelling alone), and ``none`` records that the name was looked at and
     nothing was found (so the model is not asked about it twice).
 
     ``kind`` keeps two different things apart: ``chain`` is a banner spelled

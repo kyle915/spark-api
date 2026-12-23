@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import date
 
 import strawberry
@@ -27,29 +28,30 @@ from django.db.models import (
     Sum,
     When,
 )
-from django.db.models.functions import (
-    Coalesce,
-    TruncMonth,
-)
+from django.db.models.functions import TruncMonth
 from django.utils import timezone
 
 from events import models as event_models
 from events.distributor_scope import caller_distributor_ids
-from recaps.aggregates import client_counted_q, exclude_non_aggregate_recaps
-from recaps.models import ConsumerEngagements, CustomFieldValue
+from recaps.aggregates import aggregate_custom_recap_q, client_counted_q
+from recaps.models import ConsumerEngagements, CustomFieldValue, CustomRecap, Recap
 from tenants import models as tenant_models
 from utils.db import run_offthread
 from utils.graphql.ba_privacy import (
+    STAFF_TEAM_NAME,
     BaViewer,
     ba_user_hidden,
     resolve_ba_viewer,
     short_ba_name_parts,
+    shown_user_name,
+    viewer_for,
 )
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import StrictIsAuthenticated
 from utils.graphql.validation import clamp_percentage
 from . import inputs, types
 from .goals_service import build_goals_progress, get_current_values_for_user, get_goals
+from .rates import answers, rate, rate_sums
 from .services import DashboardQueriesService
 
 logger = logging.getLogger(__name__)
@@ -127,18 +129,6 @@ def _narrowed(filters) -> bool:
             "states", "chains",
         )
     )
-
-
-def _counted_events(events, client_only: bool):
-    """The events a dashboard counts. Agency-only events (every recap
-    exclude_from_aggregates) don't count as activations or feed any KPI. What a
-    brand is shown also leaves out events kept off the dashboard, like the
-    program report does."""
-    if client_only:
-        from recaps.tenant_overview import _filter_event_window
-
-        return _filter_event_window(events, "", None)
-    return exclude_non_aggregate_recaps(events, "")
 
 
 def _client_recaps(recaps):
@@ -429,13 +419,25 @@ async def _resolve_goals_progress(
     return await run_offthread(_load_progress)
 
 
+def _manager_names(user_ids, *, staff: bool) -> dict[int, str]:
+    """``{user id: name}`` of field managers, ordered by name. Only Ignite
+    staff read a staff member's full name or email."""
+    viewer = viewer_for(staff=staff)
+    managers = tenant_models.User.objects.filter(pk__in=user_ids).order_by(
+        "first_name", "last_name", "email"
+    )
+    return {
+        user.pk: shown_user_name(viewer, user) or STAFF_TEAM_NAME for user in managers
+    }
+
+
 def _goal_model_to_graphql(
     goal_model, viewer: BaViewer, current: dict | None = None
 ) -> types.Goal:
     """Build Goal GraphQL type from ORM Goal and optional current values dict.
 
-    An ambassador's goal shows ``viewer`` a short name and no email, unless
-    the viewer is Ignite staff or that ambassador."""
+    An ambassador's or a staff member's goal shows ``viewer`` a short name and
+    no email, unless the viewer is Ignite staff or that person."""
     goal_user = goal_model.user
     first_name, last_name = goal_user.first_name, goal_user.last_name
     email = goal_user.email
@@ -470,6 +472,27 @@ def _goal_model_to_graphql(
     )
 
 
+def _empty_custom_sums() -> dict:
+    return {
+        "consumers": 0,
+        "brand": 0,
+        "willing": 0,
+        "cans": 0,
+        "packs": 0,
+        "sampled_total": 0,
+        "pack_cans": 0,
+        # The two sides of each rate: answers and consumers sampled, only from
+        # recaps that recorded both. A recorded 0 counts.
+        "brand_in_base": 0,
+        "brand_base": 0,
+        "willing_in_base": 0,
+        "willing_base": 0,
+        "products_sold": 0,
+        "by_month": {},
+        "by_event": {},
+    }
+
+
 def _sum_custom_recap_metrics_for_events(
     events_qs,
     visible_q: Q,
@@ -492,22 +515,7 @@ def _sum_custom_recap_metrics_for_events(
         _sold_units_from_fields,
     )
 
-    sums: dict = {
-        "consumers": 0,
-        "brand": 0,
-        "willing": 0,
-        "cans": 0,
-        "packs": 0,
-        "sampled_total": 0,
-        "pack_cans": 0,
-        "brand_rows": 0,
-        "willing_rows": 0,
-        "brand_base": 0,
-        "willing_base": 0,
-        "products_sold": 0,
-        "by_month": {},
-        "by_event": {},
-    }
+    sums = _empty_custom_sums()
 
     cfv_qs = CustomFieldValue.objects.filter(
         visible_q,
@@ -557,9 +565,9 @@ def _sum_custom_recap_metrics_for_events(
     by_recap: dict[int, list[tuple[object, str | None]]] = {}
     recap_event: dict[int, int] = {}
     recap_month: dict[int, str] = {}
+    # Only recaps that recorded an answer are in these, a recorded 0 included.
+    recap_brand: dict[int, int] = {}
     recap_willing: dict[int, int] = {}
-    asked_brand: set[int] = set()
-    asked_willing: set[int] = set()
 
     for row in rows:
         recap_id, field_id, name, value = row[0], row[1], row[2], row[3]
@@ -583,13 +591,8 @@ def _sum_custom_recap_metrics_for_events(
         decided = metric_mapping.confirmed_metric_of(name)
         if decided is not None:
             if decided == metric_mapping.BRAND_AWARE:
-                sums["brand"] += num
-                sums["brand_rows"] += 1
-                asked_brand.add(recap_id)
+                recap_brand[recap_id] = recap_brand.get(recap_id, 0) + num
             elif decided == metric_mapping.WILLING_TO_BUY:
-                sums["willing"] += num
-                sums["willing_rows"] += 1
-                asked_willing.add(recap_id)
                 recap_willing[recap_id] = recap_willing.get(recap_id, 0) + num
             elif decided == metric_mapping.UNITS_SOLD_SINGLE:
                 sums["cans"] += num
@@ -600,13 +603,8 @@ def _sum_custom_recap_metrics_for_events(
                 )
             continue
         if "knew about" in low:
-            sums["brand"] += num
-            sums["brand_rows"] += 1
-            asked_brand.add(recap_id)
+            recap_brand[recap_id] = recap_brand.get(recap_id, 0) + num
         elif "willing to purchase" in low and "not" not in low:
-            sums["willing"] += num
-            sums["willing_rows"] += 1
-            asked_willing.add(recap_id)
             recap_willing[recap_id] = recap_willing.get(recap_id, 0) + num
         elif _is_giveaway_name(name):
             pass  # cans handed out free are not sold
@@ -616,6 +614,8 @@ def _sum_custom_recap_metrics_for_events(
             sums["packs"] += num
             sums["pack_cans"] += num * _pack_size_from_label(low)
 
+    sums["brand"] = sum(recap_brand.values())
+    sums["willing"] = sum(recap_willing.values())
     by_month = sums["by_month"]
     by_event = sums["by_event"]
     for recap_id, pairs in by_recap.items():
@@ -623,39 +623,163 @@ def _sum_custom_recap_metrics_for_events(
         if sold is not None:
             sums["products_sold"] += sold
         cs = _consumers_sampled_from_fields(pairs)
+        aware = recap_brand.get(recap_id)
+        willing = recap_willing.get(recap_id)
         if cs is not None:
             sums["consumers"] += cs
-            if recap_id in asked_brand:
+            if aware is not None:
+                sums["brand_in_base"] += aware
                 sums["brand_base"] += cs
-            if recap_id in asked_willing:
+            if willing is not None:
+                sums["willing_in_base"] += willing
                 sums["willing_base"] += cs
 
-        w = recap_willing.get(recap_id, 0)
-        if include_monthly and (cs is not None or w > 0):
+        in_base = cs is not None and willing is not None
+        if include_monthly and (cs is not None or willing):
             m_str = recap_month.get(recap_id)
             if m_str:
                 bucket = by_month.setdefault(
                     m_str,
-                    {"consumers": 0, "willing": 0, "event_ids": set()},
+                    {
+                        "consumers": 0,
+                        "willing": 0,
+                        "willing_in_base": 0,
+                        "willing_base": 0,
+                    },
                 )
-                if cs is not None:
-                    bucket["consumers"] += int(cs)
-                bucket["willing"] += int(w)
-                ev_id = recap_event.get(recap_id)
-                if ev_id is not None:
-                    bucket["event_ids"].add(ev_id)
+                bucket["consumers"] += cs or 0
+                bucket["willing"] += willing or 0
+                if in_base:
+                    bucket["willing_in_base"] += willing
+                    bucket["willing_base"] += cs
 
-        if include_by_event and (cs is not None or w > 0):
+        if include_by_event and cs is not None:
             ev_id = recap_event.get(recap_id)
             if ev_id is not None:
                 ev_bucket = by_event.setdefault(
-                    ev_id, {"consumers": 0, "willing": 0}
+                    ev_id, {"consumers": 0, "willing_in_base": 0, "willing_base": 0}
                 )
-                if cs is not None:
-                    ev_bucket["consumers"] += int(cs)
-                ev_bucket["willing"] += int(w)
+                ev_bucket["consumers"] += cs
+                if in_base:
+                    ev_bucket["willing_in_base"] += willing
+                    ev_bucket["willing_base"] += cs
 
     return sums
+
+
+def _with_counted_recap(events_qs):
+    """Events with an approved, unarchived recap that counts toward totals.
+
+    The rule of ``tenant_overview._tenant_event_recap_counts_window``, for a
+    view that helper can't take: several brands, or less than a whole one.
+    """
+    of_event = {"event_id": OuterRef("pk")}
+    return events_qs.filter(
+        Exists(Recap.objects.filter(client_counted_q(), **of_event))
+        | Exists(
+            CustomRecap.objects.filter(
+                client_counted_q(), aggregate_custom_recap_q(), **of_event
+            )
+        )
+    )
+
+
+def _event_recap_counts(
+    events_qs, start: date, end: date, whole_brand_id: int | None
+) -> tuple[int, int]:
+    """``(events, recaps)`` counted for one period of the Event Dashboard.
+
+    A whole brand reads the shared count, so its total can't differ from the
+    one printed on the brand's other screens.
+    """
+    if whole_brand_id:
+        from recaps.tenant_overview import (
+            _inclusive_dates_to_window,
+            _tenant_event_recap_counts_window,
+        )
+
+        return _tenant_event_recap_counts_window(
+            whole_brand_id, _inclusive_dates_to_window(start, end)
+        )
+    recaps = (
+        Recap.objects.filter(client_counted_q(), event__in=events_qs).count()
+        + CustomRecap.objects.filter(
+            client_counted_q(), aggregate_custom_recap_q(), event__in=events_qs
+        ).count()
+    )
+    return _with_counted_recap(events_qs).count(), recaps
+
+
+@dataclass(frozen=True)
+class _PeriodConsumers:
+    """Consumers sampled in one period, and the two rates made from them.
+
+    Each base is None when no recap recorded both an answer and a sampled
+    count. The counts are the ones their rate is made from; with no base they
+    are simply what was recorded.
+    """
+
+    sampled: int
+    brand_aware: int
+    brand_awareness: float | None
+    brand_awareness_base: int | None
+    willing: int
+    purchase_intent: float | None
+    purchase_intent_base: int | None
+
+
+_NO_CONSUMERS = _PeriodConsumers(0, 0, None, None, 0, None, None)
+
+
+def _period_consumers(
+    events_qs, custom: dict, start: date, end: date, whole_brand_id: int | None
+) -> _PeriodConsumers:
+    """Fold legacy engagements and ``custom`` sums for one period.
+
+    The current and the prior period both come through here, so they can't
+    be counted two ways.
+    """
+    legacy = ConsumerEngagements.objects.filter(
+        client_counted_q("recap__"), recap__event__in=events_qs
+    ).aggregate(
+        consumers=Sum("total_consumer", default=0),
+        **rate_sums(
+            brand="brand_aware_consumers", willing="willing_to_purchase_consumers"
+        ),
+    )
+    total = {name: value + custom[name] for name, value in legacy.items()}
+
+    sampled = total["consumers"]
+    if whole_brand_id:
+        # The same rows as the weekly chart under this figure.
+        from recaps.consumer_breakdown import consumers_sampled_total
+
+        sampled = consumers_sampled_total(whole_brand_id, start, end)
+
+    return _PeriodConsumers(
+        sampled=sampled,
+        brand_aware=answers(total, "brand"),
+        brand_awareness=rate(total, "brand"),
+        brand_awareness_base=total["brand_base"] or None,
+        willing=answers(total, "willing"),
+        purchase_intent=rate(total, "willing"),
+        purchase_intent_base=total["willing_base"] or None,
+    )
+
+
+def _growth_rate(
+    current: int, previous: int, *, current_recaps: int, previous_recaps: int
+) -> float:
+    """Percent change since last year, 0.0 when the two can't be compared."""
+    from recaps.period_change import percent_change
+
+    change = percent_change(
+        current,
+        previous,
+        current_count=current_recaps,
+        previous_count=previous_recaps,
+    )
+    return change.shown_value or 0.0
 
 
 @strawberry.type
@@ -719,31 +843,17 @@ class DashboardQueries:
             ] if distributors_data else None
 
             # Get unique assigned RMM users from events
-            rmms_data = list(
-                events_with_recaps.select_related('rmm_asigned')
-                .filter(rmm_asigned__isnull=False)
-                .values(
-                    'rmm_asigned_id',
-                    'rmm_asigned__first_name',
-                    'rmm_asigned__last_name',
-                    'rmm_asigned__email',
-                )
-                .distinct()
-                .order_by('rmm_asigned__first_name', 'rmm_asigned__last_name')
+            rmm_names = _manager_names(
+                events_with_recaps.filter(rmm_asigned__isnull=False)
+                .values('rmm_asigned_id'),
+                staff=allowed_tenant_ids is None,
             )
-
             rmms = [
                 types.RetailerOption(
-                    id=str(item['rmm_asigned_id']),
-                    name=(
-                        f"{(item['rmm_asigned__first_name'] or '').strip()} "
-                        f"{(item['rmm_asigned__last_name'] or '').strip()}"
-                    ).strip()
-                    or (item['rmm_asigned__email'] or ''),
-                    address=''
+                    id=strawberry.ID(str(pk)), name=name, address=''
                 )
-                for item in rmms_data
-            ] if rmms_data else None
+                for pk, name in rmm_names.items()
+            ] or None
 
             # Get available quarters derived dynamically from scoped events/recaps
             quarters_list = service._get_available_quarters(
@@ -832,68 +942,42 @@ class DashboardQueries:
         )
 
         def _execute_sync() -> types.EventDashboard:
-            from recaps import models as recap_models
-            from utils.date_bounds import date_range_q
-
-            # Build base queryset. Admins see all tenants (the global admin
-            # dashboard); a non-admin is constrained to their own tenant(s).
-            # Exclude events whose parent request was soft-deleted — a deleted
-            # gig must stop counting toward "Events run" / KPIs. Events with no
-            # request (bulk / born-approved) keep counting (nullable-FK join
-            # leaves deleted_at NULL for them).
-            base_queryset = event_models.Event.objects.exclude(
-                request__deleted_at__isnull=False
-            )
-            if allowed_tenant_ids is not None:
-                base_queryset = base_queryset.filter(
-                    tenant_id__in=allowed_tenant_ids
-                )
-            # Only further-filter by tenant if explicitly provided in filters
-            base_queryset = service._apply_event_dashboard_filters(
-                base_queryset,
-                filters,
-                allowed_tenant_ids=allowed_tenant_ids,
+            from recaps.tenant_overview import (
+                _event_date_expr,
+                _filter_event_window,
+                _inclusive_dates_to_window,
             )
 
-            # Get date range (defaults to current quarter if not provided)
             start_date, end_date = service._get_event_dashboard_date_range(
                 filters)
 
-            # Apply date range filter to queryset using index-friendly UTC bounds
-            base_queryset = base_queryset.filter(
-                date_range_q("date", start=start_date, end=end_date)
-                | date_range_q("start_time", start=start_date, end=end_date)
-                | date_range_q("request__date", start=start_date, end=end_date)
-            )
-
-            # A brand user is counted only approved recaps — the bar the
-            # Program-KPIs sections below the hero already use, so
-            # the client Home page can't disagree with itself. Ignite staff
-            # (allowed_tenant_ids is None) keep every recap, as before.
-            client_only = allowed_tenant_ids is not None or bool(
-                getattr(filters, "client_view", None)
-            )
-            base_queryset = _counted_events(base_queryset, client_only)
-
-            def _visible(prefix: str) -> Q:
-                return client_counted_q(prefix) if client_only else Q()
-
-            # An event "has a recap" when it has one this caller is shown.
-            # Use Exists(...) subqueries per AGENTS.md to avoid reverse-join
-            # fan-out and PostgreSQL SELECT DISTINCT over wide columns.
-            has_legacy_recap_exists = Exists(
-                recap_models.Recap.objects.filter(
-                    _visible(""),
-                    event_id=OuterRef("pk"),
+            def _events_in(start: date, end: date, *, off_dashboard: bool = False):
+                """Events dated in the window, by the rule every client total
+                uses: one date per event, no deleted requests, nothing kept
+                out of dashboards or totals. Admins see all tenants; everyone
+                else only their own. ``off_dashboard`` keeps the events left
+                out of dashboards, for a list only staff read."""
+                return _filter_event_window(
+                    service._apply_event_dashboard_filters(
+                        event_models.Event.objects.all(),
+                        filters,
+                        allowed_tenant_ids=allowed_tenant_ids,
+                    ),
+                    "",
+                    _inclusive_dates_to_window(start, end),
+                    include_off_dashboard=off_dashboard,
                 )
-            )
-            has_custom_recap_exists = Exists(
-                recap_models.CustomRecap.objects.filter(
-                    _visible(""),
-                    event_id=OuterRef("pk"),
-                )
-            )
-            has_recap = has_legacy_recap_exists | has_custom_recap_exists
+
+            base_queryset = _events_in(start_date, end_date)
+
+            # One whole brand, when this caller may read it: its totals come
+            # from the shared per-brand helpers.
+            whole_brand_id = service._resolve_filter_tenant_id(filters)
+            if _narrowed(filters) or (
+                allowed_tenant_ids is not None
+                and whole_brand_id not in allowed_tenant_ids
+            ):
+                whole_brand_id = None
 
             # Section short-circuit: None → full dashboard; otherwise only
             # compute requested sections and stub the rest.
@@ -920,339 +1004,126 @@ class DashboardQueries:
             recent_events = None
             global_kpis = _empty_global_kpis()
 
-            total_events = 0
-            consumers_sampled = 0
-            total_brand_aware = 0
-            total_willing_to_purchase = 0
-            brand_awareness = None
-            purchase_intent = None
-            brand_awareness_base = None
-            purchase_intent_base = None
-            custom_consumers = custom_brand_aware_n = custom_willing_n = 0
-            custom_brand_base = custom_willing_base = 0
-            custom_single_cans = custom_packs = 0
-            custom_brand_rows = custom_willing_rows = custom_pack_cans = 0
-            custom_products_sold = 0
-            custom_by_month: dict = {}
-            custom_by_event: dict | None = None
+            total_events = total_recaps = 0
             monthly_data_points: list = []
 
-            events_with_recaps = None
-            if need_consumer_agg or need_monthly:
-                events_with_recaps = base_queryset.filter(
-                    has_legacy_recap_exists
-                )
-
-            # Key Metrics
-            # "Events Run" = events that have a recap (legacy OR custom),
-            # matching the Program-KPIs event count.
-            if need_total_events:
-                total_events = base_queryset.filter(has_recap).count()
-
-            # Load custom-recap metrics once when any consumer/trend section needs them.
-            if need_consumer_agg or need_monthly:
+            def _custom_sums(events_qs, **kwargs) -> dict:
                 try:
-                    _cm = _sum_custom_recap_metrics_for_events(
-                        base_queryset,
-                        _visible("custom_recap__"),
-                        include_monthly=need_monthly,
-                        include_by_event=want_recent,
+                    return _sum_custom_recap_metrics_for_events(
+                        events_qs, client_counted_q("custom_recap__"), **kwargs
                     )
-                    custom_consumers = _cm["consumers"]
-                    custom_brand_aware_n = _cm["brand"]
-                    custom_willing_n = _cm["willing"]
-                    custom_single_cans = _cm["cans"]
-                    custom_packs = _cm["packs"]
-                    custom_brand_rows = _cm["brand_rows"]
-                    custom_willing_rows = _cm["willing_rows"]
-                    custom_brand_base = _cm["brand_base"]
-                    custom_willing_base = _cm["willing_base"]
-                    custom_pack_cans = _cm["pack_cans"]
-                    custom_products_sold = _cm["products_sold"]
-                    custom_by_month = _cm["by_month"]
-                    if want_recent:
-                        custom_by_event = _cm["by_event"]
                 except Exception:
                     logger.warning(
                         "event_dashboard: custom-recap metric fold-in failed",
                         exc_info=True,
                     )
+                    return _empty_custom_sums()
 
-            if need_consumer_agg:
-                # Aggregate ConsumerEngagements data
-                consumer_data = recap_models.ConsumerEngagements.objects.filter(
-                    _visible("recap__"),
-                    recap__event__in=events_with_recaps,
-                ).aggregate(
-                    total_consumers=Sum('total_consumer', default=0),
-                    total_brand_aware=Sum('brand_aware_consumers', default=0),
-                    total_willing_to_purchase=Sum(
-                        'willing_to_purchase_consumers', default=0)
+            if need_total_events:
+                total_events, total_recaps = _event_recap_counts(
+                    base_queryset, start_date, end_date, whole_brand_id
                 )
 
-                consumers_sampled = (
-                    consumer_data['total_consumers'] or 0) + custom_consumers
+            # Load custom-recap metrics once when any consumer/trend section needs them.
+            custom = _empty_custom_sums()
+            if need_consumer_agg or need_monthly:
+                custom = _custom_sums(base_queryset, include_monthly=need_monthly)
+            consumers = (
+                _period_consumers(
+                    base_queryset, custom, start_date, end_date, whole_brand_id
+                )
+                if need_total_events
+                else _NO_CONSUMERS
+            )
 
-                # A brand's own dashboard (one tenant, a date window, no
-                # store/state/distributor/RMM narrowing) prints its consumers
-                # sampled from the SAME rows as the weekly chart under it and
-                # Program KPIs (recaps.consumer_breakdown.consumers_sampled_total).
-                single_tenant_id = service._resolve_filter_tenant_id(filters)
-                if (
-                    client_only
-                    and single_tenant_id
-                    and (
-                        allowed_tenant_ids is None
-                        or single_tenant_id in allowed_tenant_ids
-                    )
-                    and not _narrowed(filters)
-                ):
-                    from recaps.consumer_breakdown import consumers_sampled_total
-
-                    consumers_sampled = consumers_sampled_total(
-                        single_tenant_id, start_date, end_date
-                    )
-                total_brand_aware = (
-                    consumer_data['total_brand_aware'] or 0) + custom_brand_aware_n
-                total_willing_to_purchase = (
-                    consumer_data['total_willing_to_purchase'] or 0
-                ) + custom_willing_n
-
-                legacy_ce_exists = recap_models.ConsumerEngagements.objects.filter(
-                    _visible("recap__"),
-                    recap__event__in=events_with_recaps,
-                ).exists()
-                has_brand_signal = legacy_ce_exists or custom_brand_rows > 0
-                has_willing_signal = legacy_ce_exists or custom_willing_rows > 0
-
-                legacy_consumers = consumer_data['total_consumers'] or 0
-                brand_base = (legacy_consumers + custom_brand_base) or consumers_sampled
-                willing_base = (
-                    legacy_consumers + custom_willing_base
-                ) or consumers_sampled
-
-                brand_awareness = clamp_percentage(
-                    (total_brand_aware / brand_base * 100)
-                    if brand_base > 0 else 0.0
-                ) if has_brand_signal else None
-
-                purchase_intent = clamp_percentage(
-                    (total_willing_to_purchase / willing_base * 100)
-                    if willing_base > 0 else 0.0
-                ) if has_willing_signal else None
-                brand_awareness_base = brand_base if has_brand_signal else None
-                purchase_intent_base = willing_base if has_willing_signal else None
-
-            # Shared previous-quarter event queryset + count (reused by both
-            # comparison_values and performance_insights.growth_rate so we never
-            # run prev_events.count() twice).
-            prev_events_count_cached: int | None = None
-            prev_events_qs = None
-            prev_quarter_label: str | None = None
-            if (want_metrics or want_insights) and filters and filters.quarter:
+            # Same quarter last year, counted exactly like the current period.
+            prior_label = comparison_values = None
+            prior_events = prior_recaps = 0
+            if need_total_events and filters and filters.quarter:
                 try:
-                    current_start, _current_end = service._parse_quarter(
-                        filters.quarter
-                    )
-                    prev_year = current_start.year - 1
+                    current_start, _ = service._parse_quarter(filters.quarter)
                     quarter_num = (current_start.month - 1) // 3 + 1
-                    prev_quarter_label = f"Q{quarter_num} {prev_year}"
-                    prev_start, prev_end = service._parse_quarter(prev_quarter_label)
-
-                    prev_events_qs = event_models.Event.objects.exclude(
-                        request__deleted_at__isnull=False
-                    )
-                    prev_events_qs = service._apply_event_dashboard_filters(
-                        prev_events_qs,
-                        filters,
-                        allowed_tenant_ids=allowed_tenant_ids,
-                        apply_date_filters=False,
-                    )
-                    prev_events_qs = prev_events_qs.filter(
-                        date_range_q("date", start=prev_start, end=prev_end)
-                        | date_range_q("start_time", start=prev_start, end=prev_end)
-                        | date_range_q("request__date", start=prev_start, end=prev_end)
-                    )
-                    prev_events_qs = _counted_events(prev_events_qs, client_only)
-                    prev_events_count_cached = (
-                        prev_events_qs.filter(has_recap).count()
-                    )
+                    label = f"Q{quarter_num} {current_start.year - 1}"
+                    prior_start, prior_end = service._parse_quarter(label)
                 except ValueError:
-                    prev_events_qs = None
-                    prev_quarter_label = None
-                    prev_events_count_cached = None
+                    pass
+                else:
+                    prior_label = label
+                    prior_queryset = _events_in(prior_start, prior_end)
+                    prior_events, prior_recaps = _event_recap_counts(
+                        prior_queryset, prior_start, prior_end, whole_brand_id
+                    )
+                    if want_metrics:
+                        prior = _period_consumers(
+                            prior_queryset,
+                            _custom_sums(prior_queryset),
+                            prior_start,
+                            prior_end,
+                            whole_brand_id,
+                        )
+                        comparison_values = types.ComparisonValues(
+                            total_events=prior_events,
+                            consumers_sampled=prior.sampled,
+                            brand_awareness=prior.brand_awareness or 0.0,
+                            purchase_intent=prior.purchase_intent or 0.0,
+                            brand_awareness_base=prior.brand_awareness_base,
+                            purchase_intent_base=prior.purchase_intent_base,
+                        )
 
             if want_metrics:
-                comparison_period = None
-                comparison_values = None
-                if prev_events_qs is not None and prev_quarter_label is not None:
-                    comparison_period = prev_quarter_label
-                    prev_events_with_recaps = prev_events_qs.filter(
-                        has_legacy_recap_exists
-                    )
-
-                    prev_consumer_data = recap_models.ConsumerEngagements.objects.filter(
-                        _visible("recap__"),
-                        recap__event__in=prev_events_with_recaps,
-                    ).aggregate(
-                        total_consumers=Sum('total_consumer', default=0),
-                        total_brand_aware=Sum(
-                            'brand_aware_consumers', default=0),
-                        total_willing_to_purchase=Sum(
-                            'willing_to_purchase_consumers', default=0)
-                    )
-
-                    prev_custom_consumers = 0
-                    prev_custom_brand = 0
-                    prev_custom_willing = 0
-                    prev_custom_brand_base = 0
-                    prev_custom_willing_base = 0
-                    try:
-                        prev_cm = _sum_custom_recap_metrics_for_events(
-                            prev_events_qs,
-                            _visible("custom_recap__"),
-                        )
-                        prev_custom_consumers = prev_cm["consumers"]
-                        prev_custom_brand = prev_cm["brand"]
-                        prev_custom_willing = prev_cm["willing"]
-                        prev_custom_brand_base = prev_cm["brand_base"]
-                        prev_custom_willing_base = prev_cm["willing_base"]
-                    except Exception:
-                        logger.warning(
-                            "event_dashboard: prior-period custom-recap fold-in failed",
-                            exc_info=True,
-                        )
-
-                    prev_legacy_consumers = prev_consumer_data['total_consumers'] or 0
-                    prev_consumers = prev_legacy_consumers + prev_custom_consumers
-                    prev_brand_aware = (
-                        prev_consumer_data['total_brand_aware'] or 0
-                    ) + prev_custom_brand
-                    prev_willing = (
-                        prev_consumer_data['total_willing_to_purchase'] or 0
-                    ) + prev_custom_willing
-
-                    prev_brand_base = (
-                        prev_legacy_consumers + prev_custom_brand_base
-                    ) or prev_consumers
-                    prev_willing_base = (
-                        prev_legacy_consumers + prev_custom_willing_base
-                    ) or prev_consumers
-
-                    prev_brand_awareness = clamp_percentage(
-                        (prev_brand_aware / prev_brand_base * 100)
-                        if prev_brand_base > 0 else 0.0
-                    )
-                    prev_purchase_intent = clamp_percentage(
-                        (prev_willing / prev_willing_base * 100)
-                        if prev_willing_base > 0 else 0.0
-                    )
-
-                    comparison_values = types.ComparisonValues(
-                        total_events=prev_events_count_cached or 0,
-                        consumers_sampled=prev_consumers,
-                        brand_awareness=prev_brand_awareness,
-                        purchase_intent=prev_purchase_intent,
-                    )
-
                 metrics = types.EventDashboardMetrics(
                     total_events=total_events,
-                    consumers_sampled=consumers_sampled,
-                    brand_awareness=(
-                        round(brand_awareness, 1)
-                        if brand_awareness is not None else None
-                    ),
-                    purchase_intent=(
-                        round(purchase_intent, 1)
-                        if purchase_intent is not None else None
-                    ),
-                    comparison_period=comparison_period,
+                    consumers_sampled=consumers.sampled,
+                    brand_awareness=consumers.brand_awareness,
+                    purchase_intent=consumers.purchase_intent,
+                    comparison_period=prior_label,
                     comparison_values=comparison_values,
-                    brand_awareness_base=brand_awareness_base,
-                    purchase_intent_base=purchase_intent_base,
+                    brand_awareness_base=consumers.brand_awareness_base,
+                    purchase_intent_base=consumers.purchase_intent_base,
                 )
 
             if need_monthly:
                 # Monthly Performance Trends — merge legacy ConsumerEngagements
                 # with custom-recap monthly totals so custom-recap tenants populate
                 # monthly_trends and best_month accurately.
-                monthly_data = list(
-                    recap_models.ConsumerEngagements.objects.filter(
-                        _visible("recap__"),
-                        recap__event__in=events_with_recaps,
+                months: dict[str, dict[str, int]] = {}
+                monthly_data = (
+                    ConsumerEngagements.objects.filter(
+                        client_counted_q("recap__"),
+                        recap__event__in=base_queryset,
                     )
-                    .annotate(
-                        month=TruncMonth(
-                            Coalesce(
-                                'recap__event__date',
-                                'recap__event__start_time',
-                                'recap__event__request__date',
-                            )
-                        )
-                    )
+                    .annotate(month=TruncMonth(_event_date_expr("recap__event__")))
                     .values('month')
                     .annotate(
-                        consumers_sampled=Sum('total_consumer', default=0),
-                        willing_to_purchase=Sum(
-                            'willing_to_purchase_consumers', default=0),
-                        events_count=Count('recap__event_id', distinct=True)
+                        consumers=Sum('total_consumer', default=0),
+                        **rate_sums(willing='willing_to_purchase_consumers'),
                     )
                     .order_by('month')
                 )
-
-                legacy_monthly: dict[str, dict[str, int]] = {}
                 for item in monthly_data:
-                    month_str = (
-                        item['month'].strftime('%Y-%m') if item['month'] else None
-                    )
-                    if not month_str:
-                        continue
-                    legacy_monthly[month_str] = {
-                        "consumers": int(item['consumers_sampled'] or 0),
-                        "willing": int(item['willing_to_purchase'] or 0),
-                        "events_count": int(item['events_count'] or 0),
-                    }
+                    months[item.pop('month').strftime('%Y-%m')] = item
+                for month_str, bucket in custom["by_month"].items():
+                    month = months.setdefault(month_str, dict.fromkeys(bucket, 0))
+                    for name, value in bucket.items():
+                        month[name] += value
 
-                overlap_custom_eids: set[int] = set()
-                shared_months = set(legacy_monthly) & set(custom_by_month)
-                if shared_months and events_with_recaps is not None:
-                    candidate_eids: set[int] = set()
-                    for m_str in shared_months:
-                        candidate_eids.update(custom_by_month[m_str]["event_ids"])
-                    if candidate_eids:
-                        overlap_custom_eids = set(
-                            events_with_recaps.filter(
-                                id__in=candidate_eids
-                            ).values_list("id", flat=True)
-                        )
+                month_events = {
+                    month.strftime('%Y-%m'): count
+                    for month, count in _with_counted_recap(base_queryset)
+                    .annotate(month=TruncMonth("_evtdate"))
+                    .values_list("month")
+                    .annotate(Count("id"))
+                    .order_by("month")
+                }
 
-                for month_str in sorted(set(legacy_monthly) | set(custom_by_month)):
-                    leg = legacy_monthly.get(month_str)
-                    cust = custom_by_month.get(month_str)
-                    consumers = (leg["consumers"] if leg else 0) + (
-                        cust["consumers"] if cust else 0
-                    )
-                    willing = (leg["willing"] if leg else 0) + (
-                        cust["willing"] if cust else 0
-                    )
-                    ev_count = leg["events_count"] if leg else 0
-                    if cust:
-                        cust_eids = cust["event_ids"]
-                        if leg and overlap_custom_eids:
-                            ev_count += len(cust_eids - overlap_custom_eids)
-                        else:
-                            ev_count += len(cust_eids)
-
-                    conversion_rate = clamp_percentage(
-                        (willing / consumers * 100) if consumers > 0 else 0.0
-                    )
+                for month_str, month in sorted(months.items()):
                     monthly_data_points.append(
                         types.MonthlyDataPoint(
                             month=month_str,
-                            consumers_sampled=consumers,
-                            willing_to_purchase=willing,
-                            conversion_rate=round(conversion_rate, 1),
-                            events_count=ev_count,
+                            consumers_sampled=month["consumers"],
+                            willing_to_purchase=answers(month, "willing"),
+                            conversion_rate=round(rate(month, "willing") or 0.0, 1),
+                            events_count=month_events.get(month_str, 0),
                         )
                     )
 
@@ -1262,12 +1133,6 @@ class DashboardQueries:
                 )
 
             if want_insights:
-                # Performance Insights
-                knew_about_brand = total_brand_aware
-                knew_about_brand_percentage = brand_awareness
-                willing_to_purchase_count = total_willing_to_purchase
-                willing_to_purchase_percentage = purchase_intent
-
                 # Best Month (month with highest consumers sampled)
                 best_month_data = None
                 if monthly_data_points:
@@ -1281,47 +1146,46 @@ class DashboardQueries:
                         consumers_count=best_month_point.consumers_sampled
                     )
 
-                # Growth Rate (events vs last year — reuses prev_events_count_cached)
-                growth_rate = 0.0
-                if prev_events_count_cached and prev_events_count_cached > 0:
-                    growth_rate = (
-                        (total_events - prev_events_count_cached)
-                        / prev_events_count_cached
-                        * 100
-                    )
-
                 performance_insights = types.PerformanceInsights(
-                    knew_about_brand=knew_about_brand,
-                    knew_about_brand_percentage=(
-                        round(knew_about_brand_percentage, 1)
-                        if knew_about_brand_percentage is not None else None
-                    ),
-                    willing_to_purchase=willing_to_purchase_count,
-                    willing_to_purchase_percentage=(
-                        round(willing_to_purchase_percentage, 1)
-                        if willing_to_purchase_percentage is not None else None
-                    ),
+                    knew_about_brand=consumers.brand_aware,
+                    knew_about_brand_percentage=consumers.brand_awareness,
+                    willing_to_purchase=consumers.willing,
+                    willing_to_purchase_percentage=consumers.purchase_intent,
                     best_month=best_month_data,
-                    growth_rate=round(growth_rate, 1)
+                    growth_rate=_growth_rate(
+                        total_events,
+                        prior_events,
+                        current_recaps=total_recaps,
+                        previous_recaps=prior_recaps,
+                    ),
                 )
 
             if want_recent:
                 from zoneinfo import ZoneInfo
 
-                from recaps.tenant_overview import _event_date_expr
+                # The timeline is a work list, not a total: Ignite staff see
+                # every recap on it, and events kept off the dashboard. Brand
+                # users see approved recaps, and the events that are counted.
+                client_only = allowed_tenant_ids is not None or bool(
+                    getattr(filters, "client_view", None)
+                )
+
+                def _visible(prefix: str) -> Q:
+                    return client_counted_q(prefix) if client_only else Q()
 
                 ops_tz = ZoneInfo("America/Los_Angeles")
                 ops_today = timezone.now().astimezone(ops_tz).date()
-                recent_events_qs = base_queryset.annotate(
-                    _timeline_at=_event_date_expr("")
-                ).filter(
-                    _timeline_at__isnull=False
-                ).select_related(
+                listed_events = (
+                    base_queryset
+                    if client_only
+                    else _events_in(start_date, end_date, off_dashboard=True)
+                )
+                recent_events_qs = listed_events.select_related(
                     'request__retailer'
                 ).prefetch_related(
                     Prefetch(
                         'recaps',
-                        queryset=recap_models.Recap.objects.filter(
+                        queryset=Recap.objects.filter(
                             _visible("")
                         ).prefetch_related('consumer_engagements'),
                     )
@@ -1334,11 +1198,12 @@ class DashboardQueries:
                             if client_only else {}
                         ),
                     ),
-                ).order_by('-_timeline_at', '-id')[:10]
+                ).order_by('-_evtdate', '-id')[:10]
 
                 recent_events_list = list(recent_events_qs)
 
-                if custom_by_event is None and recent_events_list:
+                custom_by_event: dict = {}
+                if recent_events_list:
                     recent_eids = [ev.id for ev in recent_events_list]
                     try:
                         recent_cm = _sum_custom_recap_metrics_for_events(
@@ -1352,7 +1217,6 @@ class DashboardQueries:
                             "event_dashboard: recent_events custom-recap fold-in failed",
                             exc_info=True,
                         )
-                        custom_by_event = {}
 
                 recent_events = []
                 for event in recent_events_list:
@@ -1360,25 +1224,21 @@ class DashboardQueries:
                     if event.request and event.request.retailer:
                         retailer_name = event.request.retailer.name
 
-                    event_consumers = 0
-                    event_willing = 0
+                    sums = custom_by_event.get(event.id) or {
+                        "consumers": 0, "willing_in_base": 0, "willing_base": 0
+                    }
                     legacy_recaps = list(event.recaps.all())
                     for recap in legacy_recaps:
                         for ce in recap.consumer_engagements.all():
-                            event_consumers += ce.total_consumer or 0
-                            event_willing += ce.willing_to_purchase_consumers or 0
+                            if ce.total_consumer is None:
+                                continue
+                            sums["consumers"] += ce.total_consumer
+                            willing = ce.willing_to_purchase_consumers
+                            if willing is not None:
+                                sums["willing_in_base"] += willing
+                                sums["willing_base"] += ce.total_consumer
 
-                    custom_ev = (custom_by_event or {}).get(event.id)
-                    if custom_ev:
-                        event_consumers += custom_ev.get("consumers", 0)
-                        event_willing += custom_ev.get("willing", 0)
-
-                    intent_rate = clamp_percentage(
-                        (event_willing / event_consumers * 100)
-                        if event_consumers > 0 else 0.0
-                    )
-
-                    when = event._timeline_at
+                    when = event._evtdate
                     if timezone.is_aware(when):
                         when = when.astimezone(ops_tz)
                     event_day = when.date()
@@ -1398,8 +1258,8 @@ class DashboardQueries:
                             name=event.name,
                             date=event_day.isoformat(),
                             location=retailer_name or '',
-                            consumers=event_consumers,
-                            intent_rate=round(intent_rate, 1),
+                            consumers=sums["consumers"],
+                            intent_rate=round(rate(sums, "willing") or 0.0, 1),
                             status=status,
                         )
                     )
@@ -1407,13 +1267,8 @@ class DashboardQueries:
                     recent_events = None
 
             if want_global_kpis:
-                if events_with_recaps is None:
-                    events_with_recaps = base_queryset.filter(
-                        has_legacy_recap_exists
-                    )
-                recap_queryset = recap_models.Recap.objects.filter(
-                    _visible(""),
-                    event__in=events_with_recaps,
+                recap_queryset = Recap.objects.filter(
+                    client_counted_q(), event__in=base_queryset
                 )
 
                 global_kpis_data = recap_queryset.aggregate(
@@ -1422,24 +1277,19 @@ class DashboardQueries:
                     products_sold=Sum('products_sold', default=0),
                 )
                 legacy_packs = global_kpis_data.get('multi_packs_sold') or 0
-                pack_cans_equivalent = legacy_packs * 12 + custom_pack_cans
+                pack_cans_equivalent = legacy_packs * 12 + custom["pack_cans"]
 
                 global_kpis_data['single_cans_sold'] = (
                     global_kpis_data.get('single_cans_sold') or 0
-                ) + custom_single_cans
+                ) + custom["cans"]
                 global_kpis_data['multi_packs_sold'] = (
                     global_kpis_data.get('multi_packs_sold') or 0
-                ) + custom_packs
+                ) + custom["packs"]
 
                 global_by_rmm_data = list(
                     recap_queryset.select_related('event__rmm_asigned')
                     .filter(event__rmm_asigned__isnull=False)
-                    .values(
-                        'event__rmm_asigned_id',
-                        'event__rmm_asigned__first_name',
-                        'event__rmm_asigned__last_name',
-                        'event__rmm_asigned__email',
-                    )
+                    .values('event__rmm_asigned_id')
                     .annotate(
                         single_cans_sold=Sum('total_cans_sold', default=0),
                         multi_packs_sold=Sum('total_packs_sold', default=0),
@@ -1450,15 +1300,15 @@ class DashboardQueries:
                         'event__rmm_asigned__email',
                     )
                 )
+                rmm_names = _manager_names(
+                    [item['event__rmm_asigned_id'] for item in global_by_rmm_data],
+                    staff=allowed_tenant_ids is None,
+                )
 
                 global_kpis_by_rmm = [
                     types.RecapGlobalKPIByRMM(
                         rmm_id=str(item['event__rmm_asigned_id']),
-                        rmm_name=(
-                            f"{(item['event__rmm_asigned__first_name'] or '').strip()} "
-                            f"{(item['event__rmm_asigned__last_name'] or '').strip()}"
-                        ).strip()
-                        or (item['event__rmm_asigned__email'] or ''),
+                        rmm_name=rmm_names.get(item['event__rmm_asigned_id'], ''),
                         single_cans_sold=item['single_cans_sold'] or 0,
                         multi_packs_sold=item['multi_packs_sold'] or 0,
                     )
@@ -1467,7 +1317,7 @@ class DashboardQueries:
 
                 products_sold_total = (
                     global_kpis_data.get('products_sold') or 0
-                ) + custom_products_sold
+                ) + custom["products_sold"]
 
                 global_kpis = types.RecapGlobalKPIs(
                     single_cans_sold=global_kpis_data['single_cans_sold'] or 0,
@@ -1503,7 +1353,7 @@ class DashboardQueries:
 
             base_result = await run_offthread(
                 lambda: cached_tenant_report(
-                    "event_dashboard",
+                    "event_dashboard_v2",
                     int(tenant_id_for_cache),
                     {
                         "scope": scope_token,
@@ -1522,7 +1372,7 @@ class DashboardQueries:
             filter_str = json.dumps(sorted(filter_dict.items()), sort_keys=True)
             filter_hash = hashlib.sha256(filter_str.encode()).hexdigest()[:32]
             cache_key = (
-                f"dashboard:event_dashboard:0:"
+                f"dashboard:event_dashboard_v2:0:"
                 f"{scope_token}:v{version}:{filter_hash}"
             )
             base_result = cache.get(cache_key)
@@ -1614,31 +1464,17 @@ class DashboardQueries:
             ] if distributors_data else None
 
             # Get unique assigned RMM users from recap events
-            rmms_data = list(
-                recaps.select_related('event__rmm_asigned')
-                .filter(event__rmm_asigned__isnull=False)
-                .values(
-                    'event__rmm_asigned_id',
-                    'event__rmm_asigned__first_name',
-                    'event__rmm_asigned__last_name',
-                    'event__rmm_asigned__email',
-                )
-                .distinct()
-                .order_by('event__rmm_asigned__first_name', 'event__rmm_asigned__last_name')
+            rmm_names = _manager_names(
+                recaps.filter(event__rmm_asigned__isnull=False)
+                .values('event__rmm_asigned_id'),
+                staff=allowed_tenant_ids is None,
             )
-
             rmms = [
                 types.RetailerOption(
-                    id=str(item['event__rmm_asigned_id']),
-                    name=(
-                        f"{(item['event__rmm_asigned__first_name'] or '').strip()} "
-                        f"{(item['event__rmm_asigned__last_name'] or '').strip()}"
-                    ).strip()
-                    or (item['event__rmm_asigned__email'] or ''),
-                    address=''
+                    id=strawberry.ID(str(pk)), name=name, address=''
                 )
-                for item in rmms_data
-            ] if rmms_data else None
+                for pk, name in rmm_names.items()
+            ] or None
 
             # Get available quarters derived dynamically from scoped events/recaps
             quarters_list = service._get_available_quarters(
@@ -1763,15 +1599,14 @@ class DashboardQueries:
                 recap__in=base_queryset
             ).aggregate(
                 total_consumers=Sum('total_consumer', default=0),
-                total_willing=Sum(
-                    'willing_to_purchase_consumers', default=0),
-                total_first_time=Sum('first_time_consumers', default=0),
-                total_brand_aware=Sum('brand_aware_consumers', default=0)
+                **rate_sums(
+                    willing='willing_to_purchase_consumers',
+                    first_time='first_time_consumers',
+                    brand_aware='brand_aware_consumers',
+                ),
             )
 
             total_consumers_sampled = consumers_data['total_consumers'] or 0
-            total_willing = consumers_data['total_willing'] or 0
-
             # Single scalar aggregate for purchases, revenue, and recap count
             # (reused below for growth_rate so base_queryset.count() isn't run twice).
             recap_totals = base_queryset.aggregate(
@@ -1784,10 +1619,7 @@ class DashboardQueries:
             current_recaps_count = recap_totals['recaps_count'] or 0
 
             # Conversion Rate
-            conversion_rate = clamp_percentage(
-                (total_willing / total_consumers_sampled * 100)
-                if total_consumers_sampled > 0 else 0.0
-            )
+            conversion_rate = rate(consumers_data, "willing") or 0.0
 
             # Comparison values + previous-period recap count (computed ONCE and
             # reused for growth_rate below, eliminating duplicate prev_recaps queries).
@@ -1825,12 +1657,10 @@ class DashboardQueries:
                         recap__in=prev_recaps
                     ).aggregate(
                         total_consumers=Sum('total_consumer', default=0),
-                        total_willing=Sum(
-                            'willing_to_purchase_consumers', default=0)
+                        **rate_sums(willing='willing_to_purchase_consumers'),
                     )
 
                     prev_total_consumers = prev_consumers_data['total_consumers'] or 0
-                    prev_total_willing = prev_consumers_data['total_willing'] or 0
 
                     prev_totals = prev_recaps.aggregate(
                         total_purchases=Sum('products_sold', default=0),
@@ -1841,15 +1671,10 @@ class DashboardQueries:
                     prev_revenue = prev_totals['total_revenue'] or 0.0
                     prev_recaps_count = prev_totals['recaps_count'] or 0
 
-                    prev_conversion_rate = clamp_percentage(
-                        (prev_total_willing / prev_total_consumers * 100)
-                        if prev_total_consumers > 0 else 0.0
-                    )
-
                     comparison_values = types.RecapComparisonValues(
                         total_consumers_sampled=prev_total_consumers,
                         total_purchases=prev_total_purchases,
-                        conversion_rate=prev_conversion_rate,
+                        conversion_rate=rate(prev_consumers_data, "willing") or 0.0,
                         revenue_generated=float(prev_revenue)
                     )
                 except ValueError:
@@ -1884,34 +1709,25 @@ class DashboardQueries:
                 .values('month')
                 .annotate(
                     consumers=Sum('total_consumer', default=0),
-                    willing=Sum('willing_to_purchase_consumers', default=0),
+                    **rate_sums(willing='willing_to_purchase_consumers'),
                 )
                 .order_by('month')
             )
-            monthly_eng_by_month = {
-                item['month']: (
-                    int(item['consumers'] or 0),
-                    int(item['willing'] or 0),
-                )
-                for item in monthly_eng_data
-            }
+            monthly_eng_by_month = {item['month']: item for item in monthly_eng_data}
 
             monthly_points = []
             for item in monthly_recap_data:
                 m_bucket = item['month']
                 month_str = m_bucket.strftime('%Y-%m') if m_bucket else ''
-                consumers_month, willing_month = monthly_eng_by_month.get(
-                    m_bucket, (0, 0)
-                )
-                conversion_month = clamp_percentage(
-                    (willing_month / consumers_month * 100)
-                    if consumers_month > 0 else 0.0
-                )
+                eng_month = monthly_eng_by_month.get(m_bucket)
+                conversion_month = (
+                    rate(eng_month, "willing") if eng_month else None
+                ) or 0.0
 
                 monthly_points.append(
                     types.RecapMonthlyDataPoint(
                         month=month_str,
-                        consumers_sampled=consumers_month,
+                        consumers_sampled=eng_month['consumers'] if eng_month else 0,
                         purchases=item['purchases'] or 0,
                         conversion_rate=round(conversion_month, 1),
                         revenue=float(item['revenue'] or 0),
@@ -1947,7 +1763,7 @@ class DashboardQueries:
                 .values('recap__retailer_id', 'recap__retailer__name')
                 .annotate(
                     consumers=Sum('total_consumer', default=0),
-                    willing=Sum('willing_to_purchase_consumers', default=0),
+                    **rate_sums(willing='willing_to_purchase_consumers'),
                     brand_aware=Sum('brand_aware_consumers', default=0),
                 )
             )
@@ -1968,7 +1784,7 @@ class DashboardQueries:
                 )
                 .annotate(
                     consumers=Sum('total_consumer', default=0),
-                    willing=Sum('willing_to_purchase_consumers', default=0),
+                    **rate_sums(willing='willing_to_purchase_consumers'),
                     brand_aware=Sum('brand_aware_consumers', default=0),
                 )
             )
@@ -1983,6 +1799,8 @@ class DashboardQueries:
                 purchases=0,
                 demos=0,
                 willing=0,
+                willing_in_base=0,
+                willing_base=0,
                 brand_aware=0,
             ):
                 if r_id not in market_dict:
@@ -1993,12 +1811,16 @@ class DashboardQueries:
                         'purchases': 0,
                         'demos': 0,
                         'willing': 0,
+                        'willing_in_base': 0,
+                        'willing_base': 0,
                         'brand_aware': 0,
                     }
                 market_dict[r_id]['consumers'] += consumers or 0
                 market_dict[r_id]['purchases'] += purchases or 0
                 market_dict[r_id]['demos'] += demos or 0
                 market_dict[r_id]['willing'] += willing or 0
+                market_dict[r_id]['willing_in_base'] += willing_in_base
+                market_dict[r_id]['willing_base'] += willing_base
                 market_dict[r_id]['brand_aware'] += brand_aware or 0
 
             for item in market_scalar_recap:
@@ -2014,6 +1836,8 @@ class DashboardQueries:
                     item['recap__retailer__name'],
                     consumers=item['consumers'],
                     willing=item['willing'],
+                    willing_in_base=item['willing_in_base'],
+                    willing_base=item['willing_base'],
                     brand_aware=item['brand_aware'],
                 )
             for item in market_scalar_event:
@@ -2029,17 +1853,15 @@ class DashboardQueries:
                     item['recap__event__request__retailer__name'],
                     consumers=item['consumers'],
                     willing=item['willing'],
+                    willing_in_base=item['willing_in_base'],
+                    willing_base=item['willing_base'],
                     brand_aware=item['brand_aware'],
                 )
 
             market_points = []
             for market in market_dict.values():
                 market_consumers = market['consumers']
-                market_willing = market['willing']
-                market_conversion = clamp_percentage(
-                    (market_willing / market_consumers * 100)
-                    if market_consumers > 0 else 0.0
-                )
+                market_conversion = rate(market, "willing") or 0.0
                 market_efficiency = clamp_percentage(
                     (market['purchases'] / market_consumers * 100)
                     if market_consumers > 0 else 0.0
@@ -2057,22 +1879,8 @@ class DashboardQueries:
                 )
 
             # Performance Insights
-            new_customers = consumers_data['total_first_time'] or 0
-            new_customers_percentage = clamp_percentage(
-                (new_customers / total_consumers_sampled * 100)
-                if total_consumers_sampled > 0 else 0.0
-            )
-
-            brand_awareness = consumers_data['total_brand_aware'] or 0
-            brand_awareness_percentage = clamp_percentage(
-                (brand_awareness / total_consumers_sampled * 100)
-                if total_consumers_sampled > 0 else 0.0
-            )
-
-            willing_to_purchase_percentage = clamp_percentage(
-                (total_willing / total_consumers_sampled * 100)
-                if total_consumers_sampled > 0 else 0.0
-            )
+            new_customers_percentage = rate(consumers_data, "first_time") or 0.0
+            brand_awareness_percentage = rate(consumers_data, "brand_aware") or 0.0
 
             # Best Month (most active = month with most recaps)
             best_month = None
@@ -2117,25 +1925,23 @@ class DashboardQueries:
                     )
 
             # Growth Rate (recaps vs last year — reuses prev_recaps_count & current_recaps_count)
-            growth_rate = 0.0
-            if prev_recaps_count and prev_recaps_count > 0:
-                growth_rate = (
-                    (current_recaps_count - prev_recaps_count)
-                    / prev_recaps_count
-                    * 100
-                )
+            growth_rate = _growth_rate(
+                current_recaps_count,
+                prev_recaps_count or 0,
+                current_recaps=current_recaps_count,
+                previous_recaps=prev_recaps_count or 0,
+            )
 
             performance_insights = types.RecapPerformanceInsights(
-                new_customers_sampled=new_customers,
+                new_customers_sampled=answers(consumers_data, "first_time"),
                 new_customers_percentage=round(new_customers_percentage, 1),
-                brand_awareness=brand_awareness,
+                brand_awareness=answers(consumers_data, "brand_aware"),
                 brand_awareness_percentage=round(
                     brand_awareness_percentage, 1),
-                willing_to_purchase=total_willing,
-                willing_to_purchase_percentage=round(
-                    willing_to_purchase_percentage, 1),
+                willing_to_purchase=answers(consumers_data, "willing"),
+                willing_to_purchase_percentage=round(conversion_rate, 1),
                 best_month=best_month,
-                growth_rate=round(growth_rate, 1),
+                growth_rate=growth_rate,
                 top_converting_market=top_converting_market,
                 highest_willingness_to_buy=highest_willingness_to_buy,
                 strongest_brand_awareness=strongest_brand_awareness
@@ -2186,7 +1992,7 @@ class DashboardQueries:
                 .values('recap__retailer_id', 'recap__retailer__name')
                 .annotate(
                     consumers=Sum('total_consumer', default=0),
-                    willing=Sum('willing_to_purchase_consumers', default=0),
+                    **rate_sums(willing='willing_to_purchase_consumers'),
                 )
             )
 
@@ -2215,7 +2021,7 @@ class DashboardQueries:
                 )
                 .annotate(
                     consumers=Sum('total_consumer', default=0),
-                    willing=Sum('willing_to_purchase_consumers', default=0),
+                    **rate_sums(willing='willing_to_purchase_consumers'),
                 )
             )
 
@@ -2314,7 +2120,8 @@ class DashboardQueries:
                 consumers=0,
                 purchases=0,
                 demos=0,
-                willing=0,
+                willing_in_base=0,
+                willing_base=0,
             ):
                 if market_id not in market_analysis_dict:
                     market_analysis_dict[market_id] = {
@@ -2323,12 +2130,14 @@ class DashboardQueries:
                         'consumers': 0,
                         'purchases': 0,
                         'demos': 0,
-                        'willing': 0,
+                        'willing_in_base': 0,
+                        'willing_base': 0,
                     }
                 market_analysis_dict[market_id]['consumers'] += consumers or 0
                 market_analysis_dict[market_id]['purchases'] += purchases or 0
                 market_analysis_dict[market_id]['demos'] += demos or 0
-                market_analysis_dict[market_id]['willing'] += willing or 0
+                market_analysis_dict[market_id]['willing_in_base'] += willing_in_base
+                market_analysis_dict[market_id]['willing_base'] += willing_base
 
             for item in approved_market_data_recap:
                 _accumulate_market(
@@ -2342,7 +2151,8 @@ class DashboardQueries:
                     item['recap__retailer_id'],
                     item['recap__retailer__name'],
                     consumers=item['consumers'],
-                    willing=item['willing'],
+                    willing_in_base=item['willing_in_base'],
+                    willing_base=item['willing_base'],
                 )
 
             for item in approved_market_data_event:
@@ -2357,7 +2167,8 @@ class DashboardQueries:
                     item['recap__event__request__retailer_id'],
                     item['recap__event__request__retailer__name'],
                     consumers=item['consumers'],
-                    willing=item['willing'],
+                    willing_in_base=item['willing_in_base'],
+                    willing_base=item['willing_base'],
                 )
 
             for item in custom_market_data_recap:
@@ -2380,11 +2191,7 @@ class DashboardQueries:
             market_analysis_points = []
             for market in market_analysis_dict.values():
                 market_consumers = market['consumers']
-                market_willing = market['willing']
-                market_conversion = clamp_percentage(
-                    (market_willing / market_consumers * 100)
-                    if market_consumers > 0 else 0.0
-                )
+                market_conversion = rate(market, "willing") or 0.0
                 market_efficiency = clamp_percentage(
                     (market['purchases'] / market_consumers * 100)
                     if market_consumers > 0 else 0.0
@@ -2410,20 +2217,13 @@ class DashboardQueries:
             # RMM Performance (grouped by retailer, reusing fan-out-free market_dict)
             rmm_points = []
             for market in market_dict.values():
-                rmm_consumers = market['consumers']
-                rmm_willing = market['willing']
-                rmm_conversion = clamp_percentage(
-                    (rmm_willing / rmm_consumers * 100)
-                    if rmm_consumers > 0 else 0.0
-                )
-
                 rmm_points.append(
                     types.RMMPerformanceData(
                         rmm_id=str(market['market_id']),
                         rmm_name=market['market_name'] or '',
-                        consumers_sampled=rmm_consumers,
+                        consumers_sampled=market['consumers'],
                         demos=market['demos'],
-                        conversion_rate=round(rmm_conversion, 1)
+                        conversion_rate=round(rate(market, "willing") or 0.0, 1)
                     )
                 )
 

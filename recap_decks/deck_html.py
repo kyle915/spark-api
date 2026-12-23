@@ -32,6 +32,8 @@ MAX_WEEK_BARS = 12
 MAX_LEFT_OUT_ROWS = 12
 PHOTOS_PER_SLIDE = 6
 MAX_LABEL_CHARS = 28
+# A store's bar has its town too: "Whole Foods Market — Kansas City, MO".
+MAX_STORE_CHARS = 46
 COLUMN_MAX_PX = 92
 
 FONT_STACK = '"Helvetica Neue", "Liberation Sans", Helvetica, Arial, sans-serif'
@@ -91,7 +93,9 @@ class _Deck:
         )
 
 
-def _bars(rows: list[tuple[str, int]], css: str = "") -> str:
+def _bars(
+    rows: list[tuple[str, int]], css: str = "", limit: int = MAX_LABEL_CHARS
+) -> str:
     peak = max((value for _label, value in rows), default=0)
     if peak <= 0:
         return ""
@@ -100,7 +104,7 @@ def _bars(rows: list[tuple[str, int]], css: str = "") -> str:
         width = max(1.5, round(100 * value / peak, 1))
         out.append(
             "<div class='bar-row'>"
-            f"<div class='bar-label'>{_esc(_clip(label))}</div>"
+            f"<div class='bar-label'>{_esc(_clip(label, limit))}</div>"
             f"<div class='bar-track'><div class='bar-fill' style='width:{width}%'></div></div>"
             f"<div class='bar-value'>{value:,}</div>"
             "</div>"
@@ -240,7 +244,7 @@ def build_deck_html(
     if stores:
         panels.append(
             "<div class='panel'><h3>Top stores by consumers sampled</h3>"
-            + _bars(stores[:MAX_STORE_ROWS])
+            + _bars(stores[:MAX_STORE_ROWS], "stores", MAX_STORE_CHARS)
             + "</div>"
         )
     trend = weeks[-MAX_WEEK_BARS:]
@@ -421,6 +425,7 @@ h3 { margin: 0 0 14px 0; font-size: 15px; font-weight: 600; color: #16191c; }
 .bar-row { display: flex; align-items: center; height: 26px; }
 .bar-label { width: 42%%; font-size: 14px; padding-right: 12px; white-space: nowrap;
     overflow: hidden; box-sizing: border-box; }
+.stores .bar-label { width: 62%%; font-size: 13px; }
 .bar-track { flex: 1; height: 10px; background: #efeee9; }
 .bar-fill { height: 10px; background: #16191c; }
 .bar-value { width: 64px; text-align: right; font-size: 14px; font-variant-numeric: tabular-nums; }

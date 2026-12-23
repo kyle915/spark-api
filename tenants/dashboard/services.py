@@ -363,18 +363,17 @@ class DashboardQueriesService(SparkGraphQLMixin):
         filters: inputs.EventDashboardFiltersInput | None,
         *,
         allowed_tenant_ids: set[int] | None = None,
-        apply_date_filters: bool = True,
     ):
         """
-        Apply Event Dashboard specific filters including quarter and tenant.
+        Apply every Event Dashboard filter except the dates.
+
+        The caller places events in a window (current or prior period).
 
         Args:
             queryset: Base queryset (Event model)
             filters: EventDashboardFiltersInput filters
             allowed_tenant_ids: When non-None, restrict queryset and validate
                 any requested ``filters.tenant_id`` against this membership set.
-            apply_date_filters: Set False when reusing non-date filters for
-                prior-period comparison windows.
 
         Returns:
             Filtered queryset
@@ -391,51 +390,6 @@ class DashboardQueriesService(SparkGraphQLMixin):
             if allowed_tenant_ids is not None and tenant_id not in allowed_tenant_ids:
                 return queryset.none()
             queryset = queryset.filter(tenant_id=tenant_id)
-
-        if not apply_date_filters:
-            pass
-        # Quarter filter (takes precedence over start_date/end_date)
-        elif filters.quarter:
-            try:
-                from utils.date_bounds import date_range_q
-
-                start_date, end_date = self._parse_quarter(filters.quarter)
-                # Use event date or start_time for filtering (index-friendly UTC bounds)
-                queryset = queryset.filter(
-                    date_range_q("date", start=start_date, end=end_date)
-                    | date_range_q("start_time", start=start_date, end=end_date)
-                    | date_range_q("request__date", start=start_date, end=end_date)
-                )
-            except ValueError:
-                # Invalid quarter format, ignore
-                pass
-        elif filters.start_date or filters.end_date:
-            from utils.date_bounds import date_range_q
-
-            # Use date range if quarter not provided
-            if filters.start_date:
-                try:
-                    start = datetime.fromisoformat(
-                        filters.start_date.replace('Z', '+00:00')).date()
-                    queryset = queryset.filter(
-                        date_range_q("date", start=start)
-                        | date_range_q("start_time", start=start)
-                        | date_range_q("request__date", start=start)
-                    )
-                except (ValueError, AttributeError):
-                    pass
-
-            if filters.end_date:
-                try:
-                    end = datetime.fromisoformat(
-                        filters.end_date.replace('Z', '+00:00')).date()
-                    queryset = queryset.filter(
-                        date_range_q("date", end=end)
-                        | date_range_q("start_time", end=end)
-                        | date_range_q("request__date", end=end)
-                    )
-                except (ValueError, AttributeError):
-                    pass
 
         # RMM assigned user filter
         if filters.rmm_asigned_id:

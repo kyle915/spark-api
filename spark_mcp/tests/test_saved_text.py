@@ -319,6 +319,17 @@ def brand(transactional_db, settings):
     return Brand().build()
 
 
+@pytest.fixture(autouse=True)
+def _no_background_reading():
+    """An edit also starts a reading on a thread of its own, tested in
+    ``test_recap_note_ready``. Here it would answer inside another call's mock."""
+    with (
+        patch("recaps.recap_ai.start_recap_ai"),
+        patch("recaps.mutations.start_recap_ai"),
+    ):
+        yield
+
+
 # ─── Edits and approvals ────────────────────────────────────────────
 
 

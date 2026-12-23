@@ -27,10 +27,12 @@ from datetime import date
 from django.contrib.postgres.search import SearchQuery, SearchRank
 from django.db.models import F, Q
 
+from events.market import tidy_city
 from photo_library.vocabulary import (
     CROWD_LABELS,
     CROWD_SIZES,
     ISSUE_LABELS,
+    POOR_ISSUES,
     SEARCHABLE_SHOWS,
     SETTING_LABELS,
     SETTINGS,
@@ -44,8 +46,6 @@ MAX_PAGE = 120
 MAX_OFFSET = 10_000
 MAX_TEXT = 120
 MAX_STORE = 80
-# Issues a "hide poor photos" filter leaves out.
-POOR_ISSUES = ["blurry", "dark", "overexposed"]
 
 
 @dataclass
@@ -241,7 +241,7 @@ def narrow(qs, filters: Filters):
         qs = qs.filter(library_tag__quality_score__gte=filters.min_quality)
     if filters.hide_issues:
         qs = qs.filter(library_tag__status="tagged").exclude(
-            library_tag__issues__overlap=POOR_ISSUES
+            library_tag__issues__overlap=list(POOR_ISSUES)
         )
     query = None
     if filters.text:
@@ -303,7 +303,7 @@ def _photo(recap_file, *, is_staff: bool) -> dict | None:
         "issues": labels_for(tag.issues, ISSUE_LABELS) if tagged else [],
         "products": list(tag.product_names) if tagged else [],
         "store": store,
-        "city": getattr(getattr(recap, "location", None), "name", None) or "",
+        "city": tidy_city(getattr(getattr(recap, "location", None), "name", None)),
         "state": (getattr(state, "code", "") or "").upper(),
         "event_date": when.date().isoformat() if when else "",
         "recap_uuid": str(recap.uuid),

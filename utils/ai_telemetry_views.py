@@ -2,6 +2,8 @@
 
 Mounted at:
 * ``GET  /api/admin/ai-telemetry?hours=24|168|720`` — rolling spend/cache telemetry.
+* ``POST /api/admin/ai-telemetry/requeue-receipts`` — receipts that used up their
+  tries while OpenAI was failing. Only lists them, unless ``{"apply": true}``.
 * ``POST /api/admin/ai-telemetry/ping`` — live 1-token smoke test against OpenAI
   (frontier reasoning + fast tiers) and Anthropic Claude (when configured) so
   Ignite admins can verify live credentials, model access, and billing from
@@ -14,6 +16,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import datetime as dt
+import json
 import logging
 import re
 import time
@@ -34,6 +37,7 @@ from utils import ai_text, anthropic_text
 from utils.ai_telemetry import (
     _hour_key,
     get_ai_telemetry_snapshot,
+    read_saved_detail,
     record_ai_usage,
 )
 from utils.graphql.permissions import user_grants_ignite_admin
@@ -77,7 +81,9 @@ def _empty_chat_quality_rollup(days: int) -> dict[str, Any]:
         "reasoningTokens": 0,
         "cacheHitPct": 0.0,
         "avgReasoningTokens": 0.0,
-        "thumbsUp": 0,
+        "tokensRecorded": False,
+        # Nothing saves a thumbs up, so this is "not recorded", not 0.
+        "thumbsUp": None,
         "thumbsDown": 0,
         "unsupportedTurns": 0,
         "topThumbsDownClusters": [],
@@ -175,6 +181,35 @@ def _read_ask_spark_cache_tokens(*, days: int, now: dt.datetime) -> tuple[int, i
     return cached_tokens, reasoning_tokens
 
 
+def _read_ask_spark_saved_tokens(*, days: int, now: dt.datetime) -> dict[str, int] | None:
+    """Ask Spark's saved token counts, or ``None`` when none are saved.
+
+    ``turns`` counts from the first saved hour only: turns from before the
+    tokens were saved would pull the average down."""
+    from brand_chat.models import BrandChatTurn
+
+    rows = [
+        row
+        for row in read_saved_detail(hours=min(days * 24, _MAX_CACHE_SCAN_HOURS), now=now) or []
+        if row["feature"] in _ASK_SPARK_FEATURE_KEYS and row["calls"]
+    ]
+    if not rows:
+        return None
+    try:
+        since = max(now - dt.timedelta(days=days), min(row["since"] for row in rows))
+        turns = BrandChatTurn.objects.filter(created_at__gte=since, created_at__lte=now).count()
+    except Exception:  # noqa: BLE001 - fail gracefully so admin telemetry never 500s
+        logger.warning("Ask Spark turn count failed", exc_info=True)
+        return None
+    return {
+        "turns": turns,
+        **{
+            name: sum(row[name] for row in rows)
+            for name in ("input_tokens", "cached_tokens", "reasoning_tokens")
+        },
+    }
+
+
 def _ask_spark_turn_role_qs(cutoff: dt.datetime, ref_now: dt.datetime):
     from brand_chat.models import BrandChatTurn
 
@@ -227,14 +262,14 @@ def build_ask_spark_quality_rollup(
     Zero-migration data sources:
     * ``BrandChatTurn`` — ``turnsTotal``, ``promptTokens``, ``completionTokens``,
       ``unsupportedTurns`` (``status="not_grounded"``), and ``byRole`` breakdown.
-    * ``utils.ai_telemetry`` hourly cache buckets (``by_feature`` scoped strictly to
-      Ask Spark feature keys) — ``cachedTokens`` and per-feature ``reasoningTokens``
-      when present (``0`` today because ``by_feature`` does not record reasoning
-      tokens separately from non-chat reasoning calls).
+    * ``utils.ai_telemetry`` saved rows for Ask Spark — ``cachedTokens``,
+      ``reasoningTokens`` and the two averages, each over the same saved period.
+      Falls back to the hourly cache buckets (``by_feature`` scoped strictly to Ask
+      Spark feature keys). ``tokensRecorded`` is False when neither has any.
     * ``SparkHelpGap`` feedback rows (``reason="not_helpful"`` or
       ``source_surface="feedback"``) — ``thumbsDown`` and PII-redacted
-      ``topThumbsDownClusters``. ``thumbsUp`` is honestly ``0`` because no
-      thumbs-up persistence exists on ``BrandChatTurn``.
+      ``topThumbsDownClusters``. ``thumbsUp`` is ``None`` because nothing
+      saves a thumbs up.
     """
     bounded_days = max(1, min(_MAX_QUALITY_DAYS, int(days or 7)))
     ref_now = _normalize_utc_now(now)
@@ -292,6 +327,17 @@ def build_ask_spark_quality_rollup(
     avg_reasoning_tokens = (
         round(reasoning_tokens / turns_total, 1) if turns_total > 0 else 0.0
     )
+    tokens_recorded = bool(cached_tokens or reasoning_tokens)
+    saved = _read_ask_spark_saved_tokens(days=bounded_days, now=ref_now) if turns_total else None
+    if saved is not None:
+        cached_tokens = saved["cached_tokens"]
+        reasoning_tokens = saved["reasoning_tokens"]
+        tokens_recorded = True
+        input_tokens = saved["input_tokens"]
+        cache_hit_pct = round(100.0 * cached_tokens / input_tokens, 1) if input_tokens else 0.0
+        avg_reasoning_tokens = (
+            round(reasoning_tokens / saved["turns"], 1) if saved["turns"] else 0.0
+        )
 
     thumbs_down = 0
     clusters: dict[str, dict[str, Any]] = {}
@@ -368,7 +414,7 @@ def build_ask_spark_quality_rollup(
             "reasoningTokens": reasoning_tokens,
             "cacheHitPct": cache_hit_pct,
             "avgReasoningTokens": avg_reasoning_tokens,
-            "thumbsUp": 0,
+            "tokensRecorded": tokens_recorded,
             "thumbsDown": thumbs_down,
             "unsupportedTurns": unsupported_turns,
             "topThumbsDownClusters": top_clusters,
@@ -598,7 +644,7 @@ def run_live_ai_diagnostics() -> dict[str, Any]:
             fast_model,
             tier_label="fast_extraction",
             small=True,
-            fallback_model="gpt-4o-mini",
+            fallback_model="gpt-6-luna",
         )
         f_claude = pool.submit(_probe_anthropic_model, claude_model)
         probes = [f_reasoning.result(), f_fast.result(), f_claude.result()]
@@ -613,34 +659,26 @@ def run_live_ai_diagnostics() -> dict[str, Any]:
     }
 
 
+def _deny_unless_ignite_admin(request: HttpRequest) -> JsonResponse | None:
+    user = _authenticated_user(request)
+    if user is None:
+        error, message, status = "authentication_required", "Sign in required.", 401
+    elif not user_grants_ignite_admin(user):
+        error, message, status = "forbidden", "Ignite admin access required.", 403
+    else:
+        return None
+    resp = JsonResponse({"ok": False, "error": error, "message": message}, status=status)
+    resp["Cache-Control"] = "no-store"
+    return resp
+
+
 @csrf_exempt
 @require_GET
 def admin_ai_telemetry_view(request: HttpRequest) -> JsonResponse:
     """Return rolling 24h / 7d / 30d AI spend, cache, and per-feature/model/brand rows."""
-    user = _authenticated_user(request)
-    if user is None:
-        resp = JsonResponse(
-            {
-                "ok": False,
-                "error": "authentication_required",
-                "message": "Sign in required.",
-            },
-            status=401,
-        )
-        resp["Cache-Control"] = "no-store"
-        return resp
-
-    if not user_grants_ignite_admin(user):
-        resp = JsonResponse(
-            {
-                "ok": False,
-                "error": "forbidden",
-                "message": "Ignite admin access required.",
-            },
-            status=403,
-        )
-        resp["Cache-Control"] = "no-store"
-        return resp
+    denied = _deny_unless_ignite_admin(request)
+    if denied is not None:
+        return denied
 
     raw_hours = (request.GET.get("hours") or "24").strip()
     try:
@@ -690,5 +728,29 @@ async def admin_ai_ping_view(request: HttpRequest) -> JsonResponse:
 
     diagnostic = await sync_to_async(run_live_ai_diagnostics, thread_sensitive=False)()
     resp = JsonResponse({"ok": True, "diagnostic": diagnostic})
+    resp["Cache-Control"] = "private, no-store"
+    return resp
+
+
+@csrf_exempt
+@require_POST
+def admin_requeue_receipts_view(request: HttpRequest) -> JsonResponse:
+    """List receipts that used up their tries on failed AI calls, or put them
+    back in line with ``{"apply": true}`` (Ignite admin only)."""
+    denied = _deny_unless_ignite_admin(request)
+    if denied is not None:
+        return denied
+    try:
+        body = json.loads(request.body or b"{}")
+    except ValueError:
+        body = {}
+    apply = isinstance(body, dict) and body.get("apply") is True
+
+    from recaps.receipt_reader import requeue_failed_receipts
+
+    report = requeue_failed_receipts(apply=apply)
+    if apply:
+        logger.info("receipts put back in line from the AI card: %s", report["requeued"])
+    resp = JsonResponse({"ok": True, "receipts": report})
     resp["Cache-Control"] = "private, no-store"
     return resp

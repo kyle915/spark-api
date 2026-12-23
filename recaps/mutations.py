@@ -12,7 +12,7 @@ from django.db.models import Prefetch, Q
 from django.db import transaction
 from django.utils import timezone as django_timezone
 
-from recaps.recap_ai import kick_recap_feedback_extract
+from recaps.recap_ai import kick_recap_feedback_extract, start_recap_ai
 from recaps.saved_text import refresh_saved_text
 from recaps import co_activation
 from recaps import types
@@ -21,6 +21,7 @@ from recaps import inputs
 from recaps.aggregates import client_can_open
 from recaps.signoff import SignoffIncomplete, assert_recap_signoff, stored_signoff_value
 from recaps.spend_amount import SpendAmountNeedsCents, guard_spend_amount
+from recaps.store_numbers import fill_quietly, store_changed
 from recaps import heic_conversion
 from recaps import metric_edits
 from recaps.envelopes import (
@@ -1421,6 +1422,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         if edit_changes:
             await sync_to_async(metric_edits.refresh_after_edit)(recap)
         await sync_to_async(refresh_saved_text)(recap)
+        await sync_to_async(start_recap_ai)(recap.id, False, comments_only=True)
 
         if recap.filling_for_ambassador or recap.late or recap.incomplete:
             await self._apply_time_based_recap_payment_rule(
@@ -2130,7 +2132,14 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                     custom_recap.ambassador = editing_ambassador
                     custom_recap.external_ba_name = None
 
+                # A store number Spark filled in belongs to the store it was
+                # filled for, not to the one staff just moved the recap to.
+                number_fields = store_changed(custom_recap)
+                for field_name, value in number_fields.items():
+                    setattr(custom_recap, field_name, value)
                 custom_recap.save()
+                if number_fields:
+                    transaction.on_commit(lambda: fill_quietly(custom_recap.id))
 
                 if self.input.custom_field_values is not None:
                     final_custom_field_value_ids: list[int] = []
@@ -2651,6 +2660,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         if edit_changes:
             await sync_to_async(metric_edits.refresh_after_edit)(custom_recap)
         await sync_to_async(refresh_saved_text)(custom_recap)
+        await sync_to_async(start_recap_ai)(custom_recap.id, True, comments_only=True)
         try:
             from events.recap_store_geocoder import schedule_event_store_resolution
 
@@ -4328,6 +4338,15 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             await self._accept_retailer_proposal_for_event(custom_recap.event_id)
         slice_ids = [r.id for r in siblings if r.id != custom_recap.id]
 
+        # Out-of-stock and price alerts waited for this approval. Never raises.
+        if self.input.approved:
+            from recaps.shelf_check import send_held_shelf_alerts
+
+            for row in siblings:
+                await sync_to_async(send_held_shelf_alerts, thread_sensitive=True)(
+                    row.id
+                )
+
         # Approving the recap is what LOGS THE HOURS. Walk-ups (mobile code,
         # web check-in, standing link) sit at is_approved=False and stay out of
         # payroll until someone works the Walk-ups queue — which nobody has
@@ -4688,14 +4707,20 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 custom_recap.retailer = retailer
                 custom_recap.store_mapping_status = "mapped"
                 custom_recap.updated_by = self.user
+                number_fields = store_changed(custom_recap)
+                for field_name, value in number_fields.items():
+                    setattr(custom_recap, field_name, value)
                 custom_recap.save(
                     update_fields=[
                         "retailer",
                         "store_mapping_status",
                         "updated_by",
                         "updated_at",
+                        *number_fields,
                     ]
                 )
+                if number_fields:
+                    transaction.on_commit(lambda: fill_quietly(custom_recap.id))
                 event = custom_recap.event
                 if event is not None and event.retailer_id is None:
                     event.retailer = retailer

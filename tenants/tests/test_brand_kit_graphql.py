@@ -11,6 +11,7 @@ from django.utils import timezone
 
 from ambassadors import product_qa
 from ambassadors.checkin_web import build_public_context, build_tenant_context
+from ambassadors.models import PushNotification
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
 from config.schema_client import schema_clients
 from events import models as event_models
@@ -714,6 +715,14 @@ class TestBrandKitGraphQL(AmbassadorsGraphQLTestCase):
         assert client_propose.errors is None, client_propose.errors
         assert client_propose.data["proposeBrandKitUpdate"]["success"] is True
 
+        # The notice about it goes to staff and to the brand's own members.
+        notices = [
+            n async for n in PushNotification.objects.filter(kind="brand_kit_proposal")
+            .values_list("body", flat=True)
+        ]
+        assert any(n.startswith("Alex I. proposed") for n in notices), notices
+        assert "Alex Ignite" not in str(notices)
+
         # Non-admin client viewer must NOT see @igniteproductions.co staff email.
         client_view = await self._execute_query_authenticated(
             BRAND_KIT_QUERY,
@@ -726,7 +735,7 @@ class TestBrandKitGraphQL(AmbassadorsGraphQLTestCase):
         assert len(pending) == 2
         by_notes = {p["proposedTalkingPoints"]: p for p in pending}
         staff_row = by_notes["Staff drafted talking points"]
-        assert staff_row["createdByName"] == "Alex Ignite"
+        assert staff_row["createdByName"] == "Alex I."
         assert staff_row["createdByEmail"] == ""
         client_row = by_notes["Client drafted talking points"]
         assert client_row["createdByName"] == "Maya Brand"
@@ -846,7 +855,7 @@ class TestBrandKitGraphQL(AmbassadorsGraphQLTestCase):
         assert rev_res.errors is None, rev_res.errors
         assert rev_res.data["reviewBrandKitProposal"]["success"] is True
 
-        # Non-admin client viewer must see "Ignite Team", never staff email.
+        # Non-admin client viewer must see "Ignite team", never staff email.
         client_view = await self._execute_query_authenticated(
             BRAND_KIT_QUERY,
             {"tenantId": str(self.tenant.id)},
@@ -856,7 +865,7 @@ class TestBrandKitGraphQL(AmbassadorsGraphQLTestCase):
         assert client_view.errors is None, client_view.errors
         client_recent = client_view.data["brandKit"]["recentProposals"]
         assert len(client_recent) == 1
-        assert client_recent[0]["reviewedByName"] == "Ignite Team"
+        assert client_recent[0]["reviewedByName"] == "Ignite team"
 
         # Admin viewer continues to see the reviewer's email fallback.
         admin_view = await self._execute_query_authenticated(

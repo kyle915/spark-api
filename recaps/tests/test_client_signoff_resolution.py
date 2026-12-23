@@ -160,7 +160,7 @@ class TestClientSignoffResolution(AmbassadorsGraphQLTestCase):
         signoff_pub = await sync_to_async(_signoff_payload)(self.recap)
         assert signoff_pub is not None
         assert signoff_pub["resolutionNote"] == "Coached BA & updated store kit"
-        assert signoff_pub["resolvedBy"] == "Kyle Ops"
+        assert signoff_pub["resolvedBy"] == "Kyle O."
 
         public_comments = await sync_to_async(comments_payload)("custom", self.recap)
         assert len(public_comments) == 1

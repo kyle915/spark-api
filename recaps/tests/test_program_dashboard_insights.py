@@ -191,6 +191,28 @@ def test_store_with_few_samples_is_never_told_to_rebook_or_stop():
     assert by_key["weak"]["bucket"] == "fix_placement_price"
 
 
+@pytest.mark.parametrize("conv,start", [
+    (30.0, "Strong conversion (30%), but "), (10.0, "Below-median conversion and "),
+])
+def test_a_shelf_gap_is_called_repeated_only_when_it_was(conv, start):
+    def reason(oos):
+        store = {
+            **_matrix_store("a", 100, conv, visits=4), "audited_visits": 4,
+            "in_stock_pct": 50.0, "oos_count": oos,
+        }
+        rows = build_store_action_matrix(
+            [store, _matrix_store("b", 100, 20.0), _matrix_store("c", 100, 20.0)]
+        )["rows"]
+        return next(r["reason"] for r in rows if r["store_key"] == "a")
+
+    # No gap was seen: the photos only did not show it clearly.
+    assert reason(0).startswith(start + "no shelf photo that clearly shows it in stock")
+    assert "gap" not in reason(0) and "restock" not in reason(0)
+    assert reason(1).startswith(start + "a shelf gap at 1 visit")
+    assert "repeated" not in reason(1)
+    assert reason(2).startswith(start + "repeated shelf gaps")
+
+
 def test_build_shelf_before_after_computes_facings_delta_and_photos():
     out = build_shelf_before_after(
         [

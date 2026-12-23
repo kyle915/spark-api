@@ -354,6 +354,51 @@ class TestClientRecapDraft(AmbassadorsGraphQLTestCase):
         assert not drafts.text_is_grounded("Roughly 43% of consumers bought.", facts)
         assert not drafts.text_is_grounded("About 1,800 consumers were sampled.", facts)
 
+    @pytest.mark.asyncio
+    async def test_top_stores_are_stores_not_chains(self, settings):
+        """The heading, the bars, the store count and the sentence all mean
+        single stores, however many a chain has."""
+        settings.OPENAI_API_KEY = ""
+
+        def _seed():
+            texas = event_models.State.objects.create(
+                name="Texas", code="TX", created_by=self.sys
+            )
+            for day, name, address, sampled in (
+                (7, "H-E-B 614 Austin", "1 A St, Austin, TX 78701", 100),
+                (8, "H-E-B 22 Dallas", "2 B St, Dallas, TX 75201", 120),
+                (9, "Target T-1045", "3 C St, Waco, TX 76701", 210),
+            ):
+                recap = self._recap(day=day, sampled=sampled, approved=True, feedback="")
+                store = event_models.Retailer.objects.create(
+                    name=name, tenant=self.tenant, created_by=self.sys
+                )
+                event_models.Event.objects.filter(custom_recap=recap).update(
+                    retailer=store, address=address, state=texas
+                )
+
+        await sync_to_async(_seed)()
+        payload, _prompts = await self._create(self.admin)
+        draft = payload["draft"]
+        assert [(s["label"], s["value"]) for s in draft["stores"]] == [
+            ("Target T-1045 — Waco, TX", 210),
+            ("Costco", 200),
+            ("H-E-B 22 Dallas — Dallas, TX", 120),
+            ("H-E-B 614 Austin — Austin, TX", 100),
+        ]
+        top = "Target T-1045 — Waco, TX"
+        assert f"{top} had the most consumers sampled: 210 across 1 recap." in draft["takeaways"]
+        row = await sync_to_async(recap_models.ClientRecapDraft.objects.get)(uuid=draft["uuid"])
+        assert row.facts["store_count"] == len(draft["stores"])
+        # The number in a store's name is a name, not a figure.
+        assert drafts.text_is_grounded(f"{top} had 210 consumers sampled.", row.facts)
+        assert not drafts.text_is_grounded("H-E-B had 614 consumers sampled.", row.facts)
+        html = await sync_to_async(drafts.build_draft_html)(row, [])
+        assert "Top stores by consumers sampled" in html
+        assert "5 demos at 4 stores in 2 states." in html
+        for store in draft["stores"]:
+            assert store["label"] in html
+
     # ── brand users ───────────────────────────────────────────────────
 
     @pytest.mark.asyncio

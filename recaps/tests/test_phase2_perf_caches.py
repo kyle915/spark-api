@@ -113,9 +113,9 @@ class TestPhase2PerfCaches(EventsGraphQLTestCase):
             name="Retail Demo", tenant=self.tenant, created_by=self.sys
         )
         status, _ = RequestStatus.objects.get_or_create(
-            slug="completed",
+            slug="approved",
             tenant=self.tenant,
-            defaults={"name": "Completed", "created_by": self.sys},
+            defaults={"name": "Approved", "created_by": self.sys},
         )
         req = Request.objects.create(
             name="HEB Mueller",

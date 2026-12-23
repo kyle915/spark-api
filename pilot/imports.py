@@ -24,6 +24,7 @@ from events.models import EventType, Product, Retailer, RetailerAlias
 from events.retailer_aliases import (
     accepted_alias_map,
     chain_key as make_chain_key,
+    clear_store_names,
     resolve_store_name,
     split_store_number,
 )
@@ -1131,7 +1132,7 @@ def _analyze_import_rows(
             include_model=True,
             confirmed=False,
         )
-    aliases = accepted_alias_map(tenant.id)
+    aliases = accepted_alias_map(tenant.id, spellings=False)
     store_ai_queue: list[tuple[dict, str, list[dict]]] = []
     product_lookup = build_product_lookup(tenant)
     event_types_by_name = {
@@ -2130,6 +2131,7 @@ def resolve_provider_import_row(
                         "decided_at": timezone.now(),
                     },
                 )
+                clear_store_names(access.tenant.id)
         s_key, s_label, c_key, c_label = store_identity(
             retailer.name,
             confirmed_address or retailer.address or "",
@@ -2149,7 +2151,7 @@ def resolve_provider_import_row(
             "state_code": confirmed_state or rstate,
         }
     elif confirmed_store_number or confirmed_address or confirmed_city:
-        aliases = accepted_alias_map(access.tenant.id)
+        aliases = accepted_alias_map(access.tenant.id, spellings=False)
         store_info, err_code, err_msg, _store_candidates = resolve_canonical_store(
             tenant=access.tenant,
             retailer_name=norm.get("retailer_name") or "",

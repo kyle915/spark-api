@@ -352,7 +352,8 @@ def waiting_tags(tenant_id: int | None = None):
 def make_waiting_tags(*, tenant_id: int | None = None, until: float) -> int:
     """Make the waiting tags, for a scheduled job: one model call for each recap,
     none started after ``until`` (``time.monotonic``). A recap that gives nothing
-    is left alone after a few tries, until someone edits or approves it again. How many recaps got an answer."""
+    is left alone after a few tries, until someone edits or approves it again.
+    How many recaps got an answer."""
     from recaps.models import RecapAiReview
     from recaps.recap_ai import _api_key_configured, extract_recap_feedback
 

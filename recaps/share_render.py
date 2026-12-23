@@ -13,7 +13,10 @@ from typing import Any
 
 from django.db.models import Prefetch
 
+from events.market import tidy_city
+from events.retailer_aliases import accepted_alias_map
 from recaps import models
+from recaps.catalog_hygiene import clean_store_display_name
 from recaps.heic_conversion import display_blob_name
 from recaps.shared_answers import is_left_out_label, shared_answer
 from recaps.signoff import is_signature_type_name, signature_data_url
@@ -243,13 +246,13 @@ def _signoff_payload(recap) -> dict | None:
         "at": at.isoformat() if hasattr(at, "isoformat") else (str(at) if at else None),
     }
     try:
-        from recaps.client_signoff import get_signoff_resolution
+        from recaps.client_signoff import get_signoff_resolution, shown_resolved_by
 
         resolution = get_signoff_resolution(recap)
         if resolution:
             payload["resolutionNote"] = resolution["note"] or ""
             payload["resolvedAt"] = resolution["at"]
-            payload["resolvedBy"] = resolution["by"] or ""
+            payload["resolvedBy"] = shown_resolved_by(resolution["by"])
     except Exception:
         logger.warning(
             "Failed loading signoff resolution for shared recap=%s",
@@ -276,6 +279,11 @@ def recap_to_public_dict(kind: str, recap) -> dict[str, Any]:
         or getattr(req, "retailer_name", None)
     )
     venue = getattr(ev_retailer, "name", None) or getattr(req, "retailer_name", None)
+    aliases = accepted_alias_map(
+        getattr(recap if kind == "custom" else event, "tenant_id", None)
+    )
+    retailer = clean_store_display_name(retailer, aliases) or retailer
+    venue = clean_store_display_name(venue, aliases) or venue
     address = (
         (getattr(event, "address", None) or "").strip()
         or (getattr(ev_retailer, "address", None) or "").strip()
@@ -283,11 +291,11 @@ def recap_to_public_dict(kind: str, recap) -> dict[str, Any]:
         or (getattr(req, "address", None) or "").strip()
         or None
     )
-    city = (
+    city = tidy_city(
         getattr(getattr(event, "location", None), "name", None)
         or getattr(getattr(ev_retailer, "location", None), "name", None)
         or getattr(getattr(recap, "location", None), "name", None)
-    )
+    ) or None
     state = (
         getattr(getattr(event, "state", None), "name", None)
         or getattr(getattr(recap, "state", None), "name", None)

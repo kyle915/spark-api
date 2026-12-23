@@ -4,6 +4,10 @@ Aggregates already-extracted ``RecapAiReview.feedback_extract`` JSON payloads
 across approved, non-archived recaps (both CustomRecap and legacy Recap) by
 SKU, retailer banner, and market (state). Scrubs any ambassador names before
 returning verbatim shopper quotes so the output is 100% brand-safe.
+
+Every count here is recaps, not shoppers, and which way a recap's notes lean is
+the model's reading of them. Payloads carry counts with their base, never a
+share: "leaned toward buying in 8 of 12 recaps", not "67% likely to buy".
 """
 
 from __future__ import annotations
@@ -38,6 +42,18 @@ def _canonical_key(raw: str) -> str:
     return _norm_label(raw).casefold()
 
 
+# Travels with the counts so an AI app reading them does not call them shoppers.
+_INTENT_BASIS = (
+    "AI read the notes on each approved recap and judged which way they lean on "
+    "buying. Counts are recaps, not shoppers. 'unknown' is recaps whose notes do "
+    "not say."
+)
+
+
+def _likely_pct(likely: int, base: int) -> float | None:
+    return round((likely / base) * 100.0, 1) if base > 0 else None
+
+
 @strawberry.type
 class VoiceIntentBreakdown:
     likely: int = 0
@@ -64,6 +80,9 @@ class VoiceDimensionRow:
     label: str
     recaps_count: int
     likely_pct: float | None = None
+    # Recaps whose notes lean toward buying, of the recaps whose notes say.
+    likely_recaps: int | None = None
+    intent_recaps: int | None = None
     top_objections: list[str] = strawberry.field(default_factory=list)
     top_competitors: list[str] = strawberry.field(default_factory=list)
 
@@ -89,6 +108,18 @@ class VoiceQuoteCluster:
 
 
 @strawberry.type
+class VoiceCommentTone:
+    """Approved recaps whose shopper comments hold praise, complaints and
+    requests, of ``recaps_read``. See
+    :func:`recaps.tenant_sentiment.count_comment_tone`."""
+
+    recaps_read: int
+    praise_recaps: int
+    complaint_recaps: int
+    request_recaps: int
+
+
+@strawberry.type
 class TenantVoiceIntelligence:
     tenant_id: strawberry.ID
     start_date: str | None = None
@@ -97,6 +128,7 @@ class TenantVoiceIntelligence:
     purchase_intent: VoiceIntentBreakdown = strawberry.field(
         default_factory=VoiceIntentBreakdown
     )
+    comment_tone: VoiceCommentTone | None = None
     top_objections: list[VoiceSignalItem] = strawberry.field(default_factory=list)
     top_competitors: list[VoiceSignalItem] = strawberry.field(default_factory=list)
     top_themes: list[VoiceSignalItem] = strawberry.field(default_factory=list)
@@ -114,6 +146,9 @@ def aggregate_voice_intelligence_rows(rows: list[dict[str, Any]]) -> dict[str, A
       - ``extract``: dict with ``themes``, ``objections``, ``competitor_products``,
         ``purchase_intent``, ``quotes``
       - ``retailer``: str
+      - ``chain``: str, the chain of that store and "" when none is known. A
+        signal's ``top_retailers`` counts chains; a row without the key counts
+        its ``retailer``
       - ``state_code``: str
       - ``event_date``: str
       - ``skus``: list[str]
@@ -156,6 +191,7 @@ def aggregate_voice_intelligence_rows(rows: list[dict[str, Any]]) -> dict[str, A
         if not isinstance(extract, dict):
             continue
         retailer = _norm_label(row.get("retailer") or "")
+        chain = _norm_label(row.get("chain", retailer) or "")
         state_code = _norm_label(row.get("state_code") or "").upper()
         event_date = str(row.get("event_date") or "")[:10]
         skus = [_norm_label(s) for s in (row.get("skus") or []) if _norm_label(s)]
@@ -198,8 +234,8 @@ def aggregate_voice_intelligence_rows(rows: list[dict[str, Any]]) -> dict[str, A
                 b["count"] += 1
                 if state_code:
                     b["markets"][state_code] += 1
-                if retailer:
-                    b["retailers"][retailer] += 1
+                if chain:
+                    b["retailers"][chain] += 1
                 for s in skus:
                     b["skus"][s] += 1
                 if row_quotes and len(b["quotes"]) < 3:
@@ -248,15 +284,6 @@ def aggregate_voice_intelligence_rows(rows: list[dict[str, Any]]) -> dict[str, A
                 }
             )
 
-    known_intent = (
-        intent_counts["likely"] + intent_counts["mixed"] + intent_counts["unlikely"]
-    )
-    likely_pct = (
-        round((intent_counts["likely"] / known_intent) * 100.0, 1)
-        if known_intent > 0
-        else None
-    )
-
     def _serialize_signals(
         store: dict[str, dict[str, Any]], limit: int = 12
     ) -> list[dict[str, Any]]:
@@ -289,17 +316,13 @@ def aggregate_voice_intelligence_rows(rows: list[dict[str, Any]]) -> dict[str, A
         )[:limit]
         out: list[dict[str, Any]] = []
         for label, d in ranked:
-            lp = (
-                round((d["likely"] / d["known_intent"]) * 100.0, 1)
-                if d["known_intent"] > 0
-                else None
-            )
             out.append(
                 {
                     "dimension": dimension,
                     "label": label,
                     "recaps_count": d["recaps"],
-                    "likely_pct": lp,
+                    "likely_recaps": d["likely"],
+                    "intent_recaps": d["known_intent"],
                     "top_objections": [k for k, _ in d["objections"].most_common(3)],
                     "top_competitors": [k for k, _ in d["competitors"].most_common(3)],
                 }
@@ -317,7 +340,7 @@ def aggregate_voice_intelligence_rows(rows: list[dict[str, Any]]) -> dict[str, A
             "mixed": intent_counts["mixed"],
             "unlikely": intent_counts["unlikely"],
             "unknown": intent_counts["unknown"],
-            "likely_pct": likely_pct,
+            "basis": _INTENT_BASIS,
         },
         "top_objections": _serialize_signals(obj_buckets, limit=12),
         "top_competitors": _serialize_signals(comp_buckets, limit=12),
@@ -497,6 +520,9 @@ def build_voice_intelligence(
     norm_chains = sorted(normalize_chains(chains), key=str.casefold)
     norm_dist = sorted(distributor_ids) if distributor_ids is not None else None
     cache_params: dict[str, Any] = {
+        # Bump when the payload's keys change: the cache is shared with the
+        # version still running during a release.
+        "v": 3,
         "start": start.isoformat() if start else None,
         "end": end.isoformat() if end else None,
     }
@@ -545,9 +571,13 @@ def _build_voice_intelligence_uncached(
         Recap,
         RecapAiReview,
     )
+    from events.retailer_aliases import accepted_alias_map
+    from recaps.catalog_hygiene import clean_store_display_name
+    from recaps.consumer_breakdown import place_from_walkin_title
     from recaps.feedback_themes import _client_visible
     from recaps.recap_ai import client_extracts
     from recaps.tenant_overview import _inclusive_dates_to_window
+    from recaps.tenant_sentiment import count_comment_tone
     from utils.graphql.territory import recap_chains_q, recap_states_q
     from spark_mcp.privacy import Scrubber
 
@@ -640,6 +670,17 @@ def _build_voice_intelligence_uncached(
             if pname and pname not in legacy_skus[int(rid)]:
                 legacy_skus[int(rid)].append(str(pname))
 
+    aliases = accepted_alias_map(tenant_id)
+
+    def _chain(name: str | None, title: str | None, state: str) -> str:
+        if not name:
+            name, kind = place_from_walkin_title(title, "")
+            if kind == "venue":
+                return ""
+        return clean_store_display_name(
+            name, aliases, strip_store_number=True, address=f", {state}"
+        )
+
     scrubber = Scrubber(tenant_id)
 
     def _scrub_extract(ext: dict[str, Any]) -> dict[str, Any]:
@@ -675,6 +716,11 @@ def _build_voice_intelligence_uncached(
             {
                 "extract": _scrub_extract(ext),
                 "retailer": retailer,
+                "chain": _chain(
+                    r.get("event__retailer__name") or r.get("typed_store_name"),
+                    r.get("event__name"),
+                    state,
+                ),
                 "state_code": state,
                 "event_date": ev_date.isoformat()[:10] if ev_date else "",
                 "skus": custom_skus.get(rid, []),
@@ -693,6 +739,9 @@ def _build_voice_intelligence_uncached(
             {
                 "extract": _scrub_extract(ext),
                 "retailer": retailer,
+                "chain": _chain(
+                    r.get("event__retailer__name"), r.get("event__name"), state
+                ),
                 "state_code": state,
                 "event_date": ev_date.isoformat()[:10] if ev_date else "",
                 "skus": legacy_skus.get(rid, []),
@@ -702,23 +751,51 @@ def _build_voice_intelligence_uncached(
     agg = aggregate_voice_intelligence_rows(rows)
     agg["start_date"] = start.isoformat() if start else None
     agg["end_date"] = end.isoformat() if end else None
+    try:
+        agg["comment_tone"] = count_comment_tone(
+            tenant_id,
+            start,
+            end,
+            states=states,
+            chains=chains,
+            distributor_ids=distributor_ids,
+        )
+    except Exception:  # noqa: BLE001 - the rest of the panel stands without it
+        logger.exception("voice comment tone failed tenant=%s", tenant_id)
+        agg["comment_tone"] = None
     return agg
 
 
 def _to_gql(tenant_id: strawberry.ID, payload: dict[str, Any]) -> TenantVoiceIntelligence:
     pi = payload.get("purchase_intent") or {}
+    likely, mixed, unlikely = (
+        int(pi.get(key) or 0) for key in ("likely", "mixed", "unlikely")
+    )
+    tone = payload.get("comment_tone")
+
+    def _dims(key: str) -> list[VoiceDimensionRow]:
+        return [
+            VoiceDimensionRow(
+                **item,
+                likely_pct=_likely_pct(item["likely_recaps"], item["intent_recaps"]),
+            )
+            for item in (payload.get(key) or [])
+        ]
+
     return TenantVoiceIntelligence(
         tenant_id=tenant_id,
         start_date=payload.get("start_date"),
         end_date=payload.get("end_date"),
         recaps_analyzed=int(payload.get("recaps_analyzed") or 0),
         purchase_intent=VoiceIntentBreakdown(
-            likely=int(pi.get("likely") or 0),
-            mixed=int(pi.get("mixed") or 0),
-            unlikely=int(pi.get("unlikely") or 0),
+            likely=likely,
+            mixed=mixed,
+            unlikely=unlikely,
             unknown=int(pi.get("unknown") or 0),
-            likely_pct=pi.get("likely_pct"),
+            # Read by the page that is live until the counts page ships.
+            likely_pct=_likely_pct(likely, likely + mixed + unlikely),
         ),
+        comment_tone=VoiceCommentTone(**tone) if tone else None,
         top_objections=[
             VoiceSignalItem(**item) for item in (payload.get("top_objections") or [])
         ],
@@ -728,13 +805,9 @@ def _to_gql(tenant_id: strawberry.ID, payload: dict[str, Any]) -> TenantVoiceInt
         top_themes=[
             VoiceSignalItem(**item) for item in (payload.get("top_themes") or [])
         ],
-        by_sku=[VoiceDimensionRow(**item) for item in (payload.get("by_sku") or [])],
-        by_retailer=[
-            VoiceDimensionRow(**item) for item in (payload.get("by_retailer") or [])
-        ],
-        by_market=[
-            VoiceDimensionRow(**item) for item in (payload.get("by_market") or [])
-        ],
+        by_sku=_dims("by_sku"),
+        by_retailer=_dims("by_retailer"),
+        by_market=_dims("by_market"),
         verbatim_quotes=[
             VoiceQuoteItem(**item) for item in (payload.get("verbatim_quotes") or [])
         ],

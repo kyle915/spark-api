@@ -348,3 +348,39 @@ class TestRequestTrackerFilters(EventsGraphQLTestCase):
         assert by_slug["pending"] == 3  # 1 from fixture + 2 added
         assert by_slug["done"] == 1
         assert data["total"] == 8 == sum(by_slug.values())
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("first", ["distributor", "brand"])
+    async def test_tracker_status_counts_are_never_shared_between_logins(self, first):
+        """A distributor's login and the brand's keep their own counts, whoever asks first."""
+
+        @sync_to_async
+        def _seed():
+            distributor = em.Distributor.objects.create(
+                name="North", tenant=self.tenant, created_by=self.sys
+            )
+            em.Request.objects.filter(pk=self.done_req.pk).update(distributor=distributor)
+            users = {}
+            for who in ("brand", "distributor"):
+                users[who] = self.create_user(
+                    username=f"tracker-{who}",
+                    email=f"{who}@brand.example.com",
+                    role=self.roles["client"],
+                )
+                self.create_tenanted_user(user=users[who], tenant=self.tenant)
+            em.UserDistributor.objects.create(
+                user=users["distributor"], distributor=distributor, created_by=self.sys
+            )
+            return users
+
+        users = await _seed()
+        totals = {}
+        for who in sorted(users, key=lambda w: w != first):
+            res = await self._execute_mutation(
+                TRACKER_COUNTS_Q,
+                {"filters": {"tenantId": str(self.tenant.id)}},
+                user=users[who],
+            )
+            assert res.errors is None, res.errors
+            totals[who] = res.data["trackerStatusCounts"]["total"]
+        assert totals == {"brand": 2, "distributor": 1}

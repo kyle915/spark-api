@@ -34,13 +34,18 @@ from tenants.models import (
     normalize_checkin_resources,
     normalize_shopper_faqs,
 )
+from utils.graphql.ba_privacy import (
+    BaViewer,
+    is_short_named,
+    shown_user_contact,
+    viewer_for,
+)
 from utils.graphql.inputs import SparkGraphQLInput
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import (
     IsClientOrSparkAdmin,
     IsSparkAdminAccess,
     _is_admin_access,
-    is_ignite_domain_email,
     resolve_request_user_access,
 )
 from utils.stored_links import (
@@ -85,7 +90,15 @@ def _notify_brand_kit_proposal_submitted(
     from tenants.models import User
 
     brand_name = (getattr(tenant, "name", "") or "Workspace").strip()
-    author_name = _user_display_name(actor) or "A teammate"
+    # One text for staff and for the brand's own members.
+    try:
+        author_name = _person(viewer_for(staff=False), actor)[0]
+    except Exception:  # noqa: BLE001 — the notice still goes out
+        logger.warning(
+            "brand kit proposal author failed proposal=%s", proposal.id, exc_info=True
+        )
+        author_name = ""
+    author_name = author_name or "A teammate"
     fields_changed = _brand_kit_proposal_fields_changed(proposal)
     fields_label = ", ".join(fields_changed)
     title_text = f"Brand Kit update proposed · {brand_name}"[:255]
@@ -439,17 +452,6 @@ def _validate_prep_links(items: list[BrandKitPrepLinkInput] | None) -> list[dict
     return cleaned
 
 
-def _is_staff_or_admin_user(user) -> bool:
-    if user is None:
-        return False
-    if getattr(user, "is_staff", False) or getattr(user, "is_superuser", False):
-        return True
-    role_slug = (getattr(getattr(user, "role", None), "slug", "") or "").lower()
-    if role_slug == "spark-admin":
-        return True
-    return is_ignite_domain_email(getattr(user, "email", "") or "")
-
-
 def _user_display_name(user) -> str:
     if user is None:
         return ""
@@ -476,8 +478,18 @@ def _prep_link_types(raw) -> list[BrandKitPrepLinkType]:
     ]
 
 
+def _person(viewer: BaViewer, user) -> tuple[str, str]:
+    """The name and the email of a proposer or reviewer as ``viewer`` may read
+    them: staff by short name and without an address outside Ignite."""
+    if user is None:
+        return "", ""
+    if is_short_named(viewer, user):
+        return shown_user_contact(viewer, user), ""
+    return _user_display_name(user), user.email or ""
+
+
 def _serialize_proposal(
-    proposal: BrandKitProposal, *, can_review: bool = True
+    proposal: BrandKitProposal, viewer: BaViewer
 ) -> BrandKitProposalType:
     faqs = (
         _faq_types(proposal.proposed_shopper_faqs)
@@ -489,27 +501,8 @@ def _serialize_proposal(
         if proposal.proposed_prep_links is not None
         else None
     )
-    creator = proposal.created_by
-    hide_staff_email = (not can_review) and _is_staff_or_admin_user(creator)
-    if hide_staff_email:
-        full_name = (
-            f"{getattr(creator, 'first_name', '') or ''} {getattr(creator, 'last_name', '') or ''}"
-        ).strip()
-        created_by_name = full_name or "Ignite Team"
-        created_by_email = ""
-    else:
-        created_by_name = _user_display_name(creator)
-        created_by_email = (
-            (getattr(creator, "email", "") or "") if creator is not None else ""
-        )
-    reviewer = proposal.reviewed_by
-    if (not can_review) and _is_staff_or_admin_user(reviewer):
-        reviewer_full_name = (
-            f"{getattr(reviewer, 'first_name', '') or ''} {getattr(reviewer, 'last_name', '') or ''}"
-        ).strip()
-        reviewed_by_name = reviewer_full_name or "Ignite Team"
-    else:
-        reviewed_by_name = _user_display_name(reviewer)
+    created_by_name, created_by_email = _person(viewer, proposal.created_by)
+    reviewed_by_name, _ = _person(viewer, proposal.reviewed_by)
     return BrandKitProposalType(
         id=strawberry.ID(str(proposal.id)),
         uuid=str(proposal.uuid),
@@ -593,6 +586,7 @@ def _build_brand_kit_sync(tenant: Tenant, *, can_review: bool) -> BrandKitType:
         .order_by("-created_at", "-id")[:20]
     )
 
+    viewer = viewer_for(staff=can_review)
     return BrandKitType(
         tenant_id=strawberry.ID(str(tenant.id)),
         tenant_name=tenant.name or "",
@@ -603,10 +597,10 @@ def _build_brand_kit_sync(tenant: Tenant, *, can_review: bool) -> BrandKitType:
         prep_links=prep_links,
         training_url=_public_training_url(tenant),
         pending_proposals=[
-            _serialize_proposal(row, can_review=can_review) for row in pending_qs
+            _serialize_proposal(row, viewer) for row in pending_qs
         ],
         recent_proposals=[
-            _serialize_proposal(row, can_review=can_review) for row in recent_qs
+            _serialize_proposal(row, viewer) for row in recent_qs
         ],
         can_review=bool(can_review),
     )
@@ -864,7 +858,8 @@ class BrandKitMutations:
                 "created_by", "created_by__role", "reviewed_by", "reviewed_by__role"
             ).get(pk=proposal.pk)
             kit = _build_brand_kit_sync(tenant, can_review=is_admin)
-            return proposal, _serialize_proposal(proposal, can_review=is_admin), kit
+            viewer = viewer_for(staff=is_admin)
+            return proposal, _serialize_proposal(proposal, viewer), kit
 
         proposal_obj, proposal_dto, kit_dto = await sync_to_async(
             _create, thread_sensitive=True
@@ -953,7 +948,7 @@ class BrandKitMutations:
                         False,
                         f"Proposal has already been {proposal.status}.",
                         None,
-                        _serialize_proposal(proposal),
+                        _serialize_proposal(proposal, viewer_for(staff=True)),
                         None,
                     )
 
@@ -976,7 +971,7 @@ class BrandKitMutations:
                         True,
                         "Proposal declined.",
                         proposal,
-                        _serialize_proposal(proposal),
+                        _serialize_proposal(proposal, viewer_for(staff=True)),
                         kit,
                     )
 
@@ -1049,7 +1044,7 @@ class BrandKitMutations:
                     True,
                     "Brand Kit proposal approved and published.",
                     proposal,
-                    _serialize_proposal(proposal),
+                    _serialize_proposal(proposal, viewer_for(staff=True)),
                     kit,
                 )
 

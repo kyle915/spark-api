@@ -857,7 +857,7 @@ class TestRecapStoreGeocoderContract(SimpleTestCase):
             cfv_pairs=[("Store Name", "New Seasons Market Division")],
         )
 
-        # Flagship chain tries OPENAI_STORE_GEOCODE_MODEL -> OPENAI_MODEL -> gpt-6.2-sol -> gpt-5.4 -> gpt-4.1
+        # Flagship chain tries OPENAI_STORE_GEOCODE_MODEL -> OPENAI_MODEL -> gpt-6.2-sol -> gpt-5.4
         # and NEVER uses small=True, gpt-5-mini, gpt-4o-mini, or legacy gpt-4o.
         seen_models: list[str] = []
         seen_payloads: list[dict] = []
@@ -867,7 +867,7 @@ class TestRecapStoreGeocoderContract(SimpleTestCase):
             seen_models.append(payload["model"])
             seen_payloads.append(payload)
             seen_timeouts.append(timeout)
-            if payload["model"] != "gpt-4.1":
+            if payload["model"] != "gpt-5.4":
                 raise ai_text.AiUnavailable("model unavailable on probe")
             return {
                 "choices": [
@@ -900,7 +900,7 @@ class TestRecapStoreGeocoderContract(SimpleTestCase):
 
         self.assertEqual(
             seen_models,
-            ["gpt-5.4-override", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-5.4", "gpt-4.1"],
+            ["gpt-5.4-override", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-5.4"],
         )
         for m in seen_models:
             self.assertNotIn("mini", m.lower())
@@ -2945,6 +2945,7 @@ class TestTerritoryPreferencesAndFiltersE2EDB(AmbassadorsGraphQLTestCase):
         when = datetime(today.year, today.month, today.day, 12, 0, tzinfo=_tz.utc)
 
         def _seed():
+            booked = self.create_request_status("Approved", self.tenant)
             for idx, (label, ret, st, loc, sold, eng, img) in enumerate(
                 [
                     ("WF TX", self.wf, self.tx, self.loc_tx, 12, 40, "recaps/r10-wf.jpg"),
@@ -2961,7 +2962,7 @@ class TestTerritoryPreferencesAndFiltersE2EDB(AmbassadorsGraphQLTestCase):
                     retailer=ret,
                     request_type=self.rt,
                     tenant=self.tenant,
-                    status=self.st_done,
+                    status=booked,
                     state=st,
                 )
                 ev = em.Event.objects.create(
@@ -3569,7 +3570,7 @@ class TestTenantSkuScorecardE2EDB(AmbassadorsGraphQLTestCase):
         assert trop["unitsSold"] == 24
         assert trop["unitsPerDemo"] == 8.0
         assert trop["conversionPct"] == 36.2
-        assert trop["firstTimePct"] == 50.0
+        assert trop["firstTimePct"] is None
         assert trop["themesSource"] == "deterministic"
         assert trop["topRetailers"][0]["retailerName"] == "HEB"
         assert trop["topRetailers"][0]["demosCount"] == 2
@@ -3918,7 +3919,7 @@ class TestRecapAccountStoresE2EDB(AmbassadorsGraphQLTestCase):
         assert r_ok.resolved_address == "2302 NE 117th St, Vancouver, WA 98686, USA"
 
         tried_models = [c["payload"]["model"] for c in ai_calls]
-        assert tried_models == ["gpt-5.4-flagship", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-5.4", "gpt-4.1"]
+        assert tried_models == ["gpt-5.4-flagship", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-5.4"]
         assert "gpt-5-mini" not in tried_models
         assert "gpt-4o-mini" not in tried_models
         assert "gpt-4o" not in tried_models

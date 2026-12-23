@@ -727,7 +727,6 @@ def test_consumer_mentions_batch_helpers_roundtrip():
         [
             {
                 "tenant_id": 7,
-                "batch_index": 0,
                 "comments": comments,
                 "themes": themes,
                 "brand": "Spark Soda",
@@ -737,7 +736,7 @@ def test_consumer_mentions_batch_helpers_roundtrip():
         model="gpt-6.1-terra",
     )
     cid = reqs[0]["custom_id"]
-    assert cid == "cm:7:0"
+    assert cid == cm_tagging.batch_item_id(7, comments)
     jsonl = _batch_jsonl_line(
         cid,
         {

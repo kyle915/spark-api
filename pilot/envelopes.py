@@ -376,7 +376,8 @@ class ExecutiveSnapshotMailer(Mailer):
 
 
 class RegionalShelfAlertMailer(Mailer):
-    """Instant territory-scoped shelf alert email for brand regional managers."""
+    """Shelf alert email for a brand's regional managers, for their own territory.
+    Sent when the recap is approved."""
 
     def __init__(
         self,

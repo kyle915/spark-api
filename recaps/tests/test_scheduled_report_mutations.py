@@ -27,6 +27,7 @@ from asgiref.sync import sync_to_async
 from django.contrib.auth import get_user_model
 
 from config.schema_client import schema_clients
+from events.models import Distributor, UserDistributor
 from tenants.models import Tenant
 from tenants.tests.base import BaseGraphQLTestCase
 
@@ -287,6 +288,37 @@ class TestScheduledReportMutations(BaseGraphQLTestCase):
         assert result.data["sendTestClientReport"]["success"] is True
         assert mock_pdf.call_count == 1
         assert MockMailer.call_args.kwargs["recipients"] == ["me@girlbeer.com"]
+
+    @pytest.mark.asyncio
+    async def test_send_test_is_refused_for_a_distributor(self):
+        """The PDF covers the whole brand, which a distributor login may not see."""
+        user = await self._client_user_for("sr-dist", "dist@north.test", self.tenant)
+
+        def _limit():
+            system = self.get_system_user()
+            UserDistributor.objects.create(
+                name="north", user=user, created_by=system,
+                distributor=Distributor.objects.create(
+                    name="North", tenant=self.tenant, created_by=system
+                ),
+            )
+
+        await sync_to_async(_limit)()
+        with mock.patch(PDF_BUILDER_PATH, return_value=b"%PDF") as mock_pdf, \
+             mock.patch(MAILER_PATH) as MockMailer:
+            result = await self._execute_mutation(
+                SEND_TEST_MUTATION,
+                {"input": {"tenantId": str(self.tenant.id)}},
+                self.endpoint_path,
+                user=user,
+            )
+
+        assert [e.message for e in result.errors] == [
+            "Distributor accounts have read-only access."
+        ]
+        assert not result.data
+        mock_pdf.assert_not_called()
+        MockMailer.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_send_test_client_cannot_preview_another_tenant(self):

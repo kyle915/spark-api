@@ -46,6 +46,14 @@ query TenantStoreInsightsQuery($tenantId: ID!) {
 }
 """
 
+OWNERS = """
+query Owners($tenantId: ID!) {
+  tenantStoreInsights(tenantId: $tenantId) { recommendations { currentActionOwner } }
+  storeRecommendationActions { ownerEmail }
+  buyerPitchDecks(tenantId: $tenantId) { title createdByEmail }
+}
+"""
+
 REVIEW = """
 query BrandInsightReviewQuery {
   brandInsightReview {
@@ -500,6 +508,90 @@ class TestBrandInsightsSchema(AmbassadorsGraphQLTestCase):
         rows = await self._rows()
         assert all(r.source == "template" and r.body == r.template for r in rows)
         assert {r.reviewed_by_id for r in rows} == {self.admin.id}
+
+    @pytest.mark.asyncio
+    async def test_a_title_saved_with_an_at_sign_is_read_in_words(self):
+        from brand_insights.models import BrandInsight
+
+        await sync_to_async(BrandInsight.objects.create)(
+            tenant=self.tenant, kind=BrandInsight.KIND_RECOMMENDATION,
+            code="sku_retailer_mismatch", scope_key="sku:1",
+            subject="Peach Basil @ Harlow Market", body="It sold the most there.",
+            template="It sold the most there.", status=BrandInsight.STATUS_PUBLISHED,
+            period_start=self.today - timedelta(days=self.today.weekday()),
+            period_end=self.today, generated_at=timezone.now(),
+        )
+        cards = await self._cards(self.client_user, self.tenant)
+        assert [c["subject"] for c in cards["recommendations"]] == [
+            "Peach Basil at Harlow Market"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_the_brand_does_not_read_a_staff_owners_address(self):
+        from brand_insights.models import BuyerPitchDeck
+        from pilot.actions import (
+            build_weekly_buyer_store_report,
+            create_store_recommendation_action,
+        )
+        from pilot.buyer_digest import build_buyer_digest_payload
+        from pilot.models import StoreRecommendationAction, UserActiveWorkspaceContext
+        from pilot.permissions import resolve_workspace_access
+        from pilot.pos import system_workspace_access
+
+        await self._generate()
+        await self._run(PUBLISH, {"tenantId": str(self.tenant.id)}, self.admin)
+        top = next(r for r in await self._rows() if r.code == "top_store")
+
+        def _assign():
+            UserActiveWorkspaceContext.objects.create(user=self.admin, tenant=self.tenant)
+            for title, maker in (("By us", self.admin), ("By them", self.client_user)):
+                BuyerPitchDeck.objects.create(
+                    tenant=self.tenant, title=title, token=title, created_by=maker,
+                    period_start=self.today, period_end=self.today,
+                )
+            self.admin.first_name, self.admin.last_name = "Sam", "Stafferson"
+            self.admin.save()
+            StoreRecommendationAction.objects.filter(
+                pk=create_store_recommendation_action(
+                    resolve_workspace_access(self.admin, tenant=self.tenant),
+                    finding_id=f"BrandInsight:{top.pk}",
+                    action_type=StoreRecommendationAction.ACTION_RESTOCK,
+                    due_date=date(2027, 12, 1),
+                ).pk
+            ).update(owner=self.admin)
+
+        def _report_owners(user):
+            rows = build_weekly_buyer_store_report(
+                resolve_workspace_access(user, tenant=self.tenant),
+                period_start=self.today - timedelta(days=60),
+                period_end=self.today,
+            )["rows"]
+            return {r["current_action_owner"] for r in rows} - {None}
+
+        await sync_to_async(_assign)()
+        ask = {"tenantId": str(self.tenant.id)}
+        for user, shown in ((self.client_user, "Sam S."), (self.admin, self.admin.email)):
+            data = await self._run(OWNERS, ask, user)
+            cards = data["tenantStoreInsights"]["recommendations"]
+            assert {c["currentActionOwner"] for c in cards} - {None} == {shown}
+            assert data["storeRecommendationActions"] == [{"ownerEmail": shown}]
+            assert {d["title"]: d["createdByEmail"] for d in data["buyerPitchDecks"]} == {
+                "By us": self.admin.email if user is self.admin else None,
+                "By them": self.client_user.email,
+            }
+            assert await sync_to_async(_report_owners)(user) == {shown}
+
+        def _emailed():
+            access = system_workspace_access(self.tenant, for_brand_readers=True)
+            return build_buyer_digest_payload(
+                access,
+                period_start=self.today - timedelta(days=60),
+                period_end=self.today,
+            )["csv_text"]
+
+        # The report that goes to the brand by email is built with staff access.
+        emailed = await sync_to_async(_emailed)()
+        assert "Sam S." in emailed and self.admin.email not in emailed
 
     @pytest.mark.asyncio
     async def test_hidden_findings_stay_hidden_and_a_rerun_keeps_reviewed_ones(self):

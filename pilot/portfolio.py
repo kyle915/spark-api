@@ -31,6 +31,7 @@ from pilot.models import (
 from pilot.permissions import is_ignite_staff_user
 from pilot.visible_rows import cost_lines_counted, visits_counted
 from recaps.models import CustomRecap, Recap
+from recaps.period_change import percent_change, point_change, previous_window
 from recaps.report_cache import cached_tenant_report
 from recaps.tenant_overview import (
     _inclusive_dates_to_window,
@@ -327,14 +328,16 @@ def _portfolio_tenant_rollup(
         kpis = _tenant_kpi_totals_window(tid, window)
         counts = _tenant_event_recap_counts_window(tid, window)
         conv = conversion_window_totals(tid, eff_start, eff_end)
+        events_approved = recaps_approved = 0
         if isinstance(counts, tuple) and len(counts) >= 2:
+            events_approved = int(counts[0] or 0)
             recaps_approved = int(counts[1] or 0)
         elif isinstance(counts, dict):
+            events_approved = int(counts.get("events_approved", 0) or 0)
             recaps_approved = int(counts.get("recaps_approved", 0) or 0)
-        else:
-            recaps_approved = 0
         conv_dict = conv if isinstance(conv, dict) else {}
         return {
+            "events_approved": events_approved,
             "recaps_approved": recaps_approved,
             "consumers_sampled": int(kpis.consumers_reached or 0),
             "units_sold": int(kpis.products_sold or 0),
@@ -347,7 +350,8 @@ def _portfolio_tenant_rollup(
         }
 
     return cached_tenant_report(
-        "portfolio_tenant_rollup",
+        # v2: adds events_approved.
+        "portfolio_tenant_rollup_v2",
         tid,
         cache_params,
         _compute,
@@ -373,9 +377,7 @@ def build_multi_brand_portfolio(
         user, requested_tenant_ids=requested_tenant_ids
     )
     window = _inclusive_dates_to_window(eff_start, eff_end)
-    span_days = (eff_end - eff_start).days + 1
-    prior_end = eff_start - timedelta(days=1)
-    prior_start = prior_end - timedelta(days=max(span_days - 1, 0))
+    prior_start, prior_end = previous_window(eff_start, eff_end)
     prior_window = _inclusive_dates_to_window(prior_start, prior_end)
     month_start = date(eff_end.year, eff_end.month, 1)
     upcoming_end = today + timedelta(days=30)
@@ -390,6 +392,7 @@ def build_multi_brand_portfolio(
     pos_by_tenant = _bulk_pos_active_imports(tenant_ids)
 
     brand_rows: list[dict[str, Any]] = []
+    tot_events = 0
     tot_recaps = 0
     tot_sampled = 0
     tot_sold = 0
@@ -399,6 +402,7 @@ def build_multi_brand_portfolio(
     tot_pending = 0
     conv_sampled = 0
     conv_sold = 0
+    prior_tot_events = 0
     prior_tot_recaps = 0
     prior_tot_sampled = 0
     prior_tot_sold = 0
@@ -413,6 +417,7 @@ def build_multi_brand_portfolio(
             logger.warning("portfolio KPI lookup skipped tenant=%s", tid, exc_info=True)
             continue
 
+        events_approved = int(rollup.get("events_approved", 0) or 0)
         recaps_approved = int(rollup.get("recaps_approved", 0) or 0)
         sampled = int(rollup.get("consumers_sampled", 0) or 0)
         sold = int(rollup.get("units_sold", 0) or 0)
@@ -447,6 +452,7 @@ def build_multi_brand_portfolio(
         ):
             continue
 
+        tot_events += events_approved
         tot_recaps += recaps_approved
         tot_sampled += sampled
         tot_sold += sold
@@ -461,6 +467,7 @@ def build_multi_brand_portfolio(
             prior_rollup = _portfolio_tenant_rollup(
                 tid, prior_start, prior_end, prior_window
             )
+            prior_tot_events += int(prior_rollup.get("events_approved", 0) or 0)
             prior_tot_recaps += int(prior_rollup.get("recaps_approved", 0) or 0)
             prior_tot_sampled += int(prior_rollup.get("consumers_sampled", 0) or 0)
             prior_tot_sold += int(prior_rollup.get("units_sold", 0) or 0)
@@ -474,10 +481,13 @@ def build_multi_brand_portfolio(
                 "tenant_id": str(tid),
                 "tenant_uuid": str(tenant.uuid),
                 "tenant_name": tenant.name or "",
+                "events_approved": events_approved,
                 "recaps_approved": recaps_approved,
                 "consumers_sampled": sampled,
                 "units_sold": sold,
                 "conversion_pct": conv_pct,
+                "conversion_sold": c_sold,
+                "conversion_base": c_sampled,
                 "spend_amount": float(spend_amt),
                 "budget_target": float(budget_amt),
                 "pacing_pct": pacing_pct,
@@ -507,20 +517,10 @@ def build_multi_brand_portfolio(
     )
 
     def _pct_delta(cur: int, prev: int) -> float | None:
-        if prev <= 0:
-            return None
-        return round(((cur - prev) / float(prev)) * 100.0, 1)
+        return percent_change(
+            cur, prev, current_count=tot_recaps, previous_count=prior_tot_recaps
+        ).shown_value
 
-    conv_delta_pp = (
-        round(overall_conv - prior_overall_conv, 1)
-        if (
-            overall_conv is not None
-            and prior_overall_conv is not None
-            and conv_sampled >= 10
-            and prior_conv_sampled >= 10
-        )
-        else None
-    )
     overall_pacing = (
         round(float(tot_spend / tot_budget) * 100.0, 1)
         if tot_budget > 0
@@ -532,15 +532,19 @@ def build_multi_brand_portfolio(
         "brand_count": len(brand_rows),
         "start_date": eff_start.isoformat(),
         "end_date": eff_end.isoformat(),
+        "total_events_approved": tot_events,
         "total_recaps_approved": tot_recaps,
         "total_consumers_sampled": tot_sampled,
         "total_units_sold": tot_sold,
         "overall_conversion_pct": overall_conv,
+        "total_conversion_sold": conv_sold,
+        "total_conversion_base": conv_sampled,
         "total_spend_amount": float(tot_spend),
         "total_budget_target": float(tot_budget),
         "overall_pacing_pct": overall_pacing,
         "total_upcoming_shifts": tot_upcoming,
         "total_pending_recaps": tot_pending,
+        "prior_total_events_approved": prior_tot_events,
         "prior_total_recaps_approved": prior_tot_recaps,
         "prior_total_consumers_sampled": prior_tot_sampled,
         "prior_total_units_sold": prior_tot_sold,
@@ -548,7 +552,14 @@ def build_multi_brand_portfolio(
         "recaps_delta_pct": _pct_delta(tot_recaps, prior_tot_recaps),
         "consumers_sampled_delta_pct": _pct_delta(tot_sampled, prior_tot_sampled),
         "units_sold_delta_pct": _pct_delta(tot_sold, prior_tot_sold),
-        "conversion_delta_pp": conv_delta_pp,
+        "conversion_delta_pp": point_change(
+            overall_conv,
+            prior_overall_conv,
+            current_count=tot_recaps,
+            previous_count=prior_tot_recaps,
+            current_base=conv_sampled,
+            previous_base=prior_conv_sampled,
+        ).shown_value,
         "brands": brand_rows,
         "caveat": (
             "Co-activated multi-brand events share shopper foot traffic; compare "

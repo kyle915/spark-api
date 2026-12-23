@@ -93,11 +93,17 @@ class TestDashboardEvents(ClientAccessCase):
 
     @pytest.mark.asyncio
     async def test_home(self):
-        for user, demos, shoppers, before in self._readers():
+        """Every login counts the same demos. The demo kept off the dashboard is
+        only in the list that staff work from."""
+        for user, demos, shoppers, before, listed in (
+            (self.client_a, 2, 101, 202, False),
+            (self.distributor_user, 1, 1, 2, False),
+            (self.staff, 2, 101, 202, True),
+        ):
             data = await self.ask(user, HOME, filters=self.filters)
-            self._home_is(data["eventDashboard"], demos, shoppers, before)
+            self._home_is(data["eventDashboard"], demos, shoppers, before, listed)
 
-    def _home_is(self, page, demos, shoppers, before):
+    def _home_is(self, page, demos, shoppers, before, listed):
         assert page["metrics"]["totalEvents"] == demos
         assert page["metrics"]["consumersSampled"] == shoppers
         assert page["metrics"]["comparisonValues"] == {
@@ -107,14 +113,14 @@ class TestDashboardEvents(ClientAccessCase):
         months = page["monthlyTrends"]["dataPoints"]
         assert sum(m["consumersSampled"] for m in months) == shoppers
         assert sum(m["eventsCount"] for m in months) == demos
-        assert ("Store Off" in json.dumps(page["recentEvents"])) is (demos == 3)
+        assert ("Store Off" in json.dumps(page["recentEvents"])) is listed
 
     @pytest.mark.asyncio
     async def test_staff_can_look_at_the_page_of_the_brand(self):
         data = await self.ask(
             self.staff, HOME, filters={**self.filters, "clientView": True}
         )
-        self._home_is(data["eventDashboard"], 2, 101, 202)
+        self._home_is(data["eventDashboard"], 2, 101, 202, listed=False)
 
     @pytest.mark.asyncio
     async def test_recaps(self):

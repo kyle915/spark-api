@@ -1808,6 +1808,21 @@ def real_store_number(value) -> str:
     return "" if _PLACEHOLDER_STORE_NUMBER.match(number) else number
 
 
+def _typed_store_number_fields(event, recap, typed: str | None, shown: str) -> dict:
+    """The store number the BA left on the form, as recap fields to save."""
+    from recaps.store_numbers import ba_number_fields, clean_number, event_store
+
+    if typed is None:
+        return {}
+    return ba_number_fields(
+        typed,
+        known=clean_number(shown),
+        number=recap.store_number if recap is not None else "",
+        fill=recap.location_fill if recap is not None else None,
+        **event_store(event),
+    )
+
+
 def known_store_name(tenant_id, address: str) -> str:
     """A store name another request or event of the brand already uses for this address."""
     from events.models import Event, Request
@@ -1993,7 +2008,8 @@ def submit_checkin_recap(
     shift_label: str | None = None,
     used_corpo_card: bool | None = None,
     store_name: str = "",
-    store_number: str = "",
+    store_number: str | None = None,
+    store_number_shown: str = "",
     source_label: str = "",
     co_brands: list[dict] | None = None,
 ):
@@ -2002,6 +2018,8 @@ def submit_checkin_recap(
     ``recaps/mutations.create_custom_recap`` (retailer/location/state/timezone
     derived from the event) so the recap is indistinguishable from an app-filed
     one, then runs the data-quality guard + admin notification off-thread.
+    ``store_number``: what the BA left in the store number box (None: the form
+    had no such box); ``store_number_shown``: what it was filled in with.
     Returns the created recap."""
     from recaps import heic_conversion
     from recaps import models as rmodels
@@ -2026,7 +2044,7 @@ def submit_checkin_recap(
         co_brands = None
     name = (event.name or "Recap").strip() or "Recap"
     if (store_name or "").strip():
-        name = compose_store_recap_name(store_name, store_number)
+        name = compose_store_recap_name(store_name, store_number or "")
 
     # Feel Free payable mileage: require the itinerary claim, then write the
     # computed miles into the template's Mileage field so the BA never re-types.
@@ -2252,6 +2270,9 @@ def submit_checkin_recap(
             getattr(event, "name", "") or "", getattr(event, "address", "") or ""
         )
         typed_addr = (getattr(event, "address", "") or "").strip()
+        number_fields = _typed_store_number_fields(
+            event, recap, store_number, store_number_shown
+        )
         exclude_aggregates = bool(third_party) and bool(
             getattr(getattr(event, "tenant", None), "checkin_recap_excludes_aggregates", False)
         )
@@ -2293,6 +2314,7 @@ def submit_checkin_recap(
                     else []
                 ),
                 used_corpo_card=bool(used_corpo_card),
+                **number_fields,
             )
         else:
             # Staff approved this recap: the public link can no longer rewrite
@@ -2323,13 +2345,15 @@ def submit_checkin_recap(
             # force_new reusing an empty stub still needs the second-shift
             # title — otherwise admin sees two rows both named the market.
             # A re-filed store recap takes the corrected store name/number.
-            # A re-filed store recap takes the corrected store name/number.
             if (resolved_shift_label or (store_name or "").strip()) and recap.name != name:
                 recap.name = name
                 update_fields.append("name")
             if used_corpo_card is not None:
                 recap.used_corpo_card = used_corpo_card
                 update_fields.append("used_corpo_card")
+            for field_name, value in number_fields.items():
+                setattr(recap, field_name, value)
+                update_fields.append(field_name)
             recap.save(update_fields=update_fields)
             rmodels.CustomFieldValue.objects.filter(custom_recap=recap).delete()
             clear_saved_text(recap)
@@ -3003,6 +3027,20 @@ def build_public_context(event, ambassador=None) -> dict:
             logger.exception("brandReadiness failed event=%s", getattr(event, "id", None))
     if requires_store_identity(tenant, event) and not payload["timesheetOnly"] and not payload["photosOnly"]:
         payload["storeIdentity"] = store_identity_prefill(event)
+    elif (
+        ambassador is not None
+        and not is_torch_tenant(tenant)
+        and not payload["timesheetOnly"]
+        and not payload["photosOnly"]
+    ):
+        try:
+            from recaps.store_numbers import store_number_ask
+
+            ask = store_number_ask(event)
+            if ask is not None:
+                payload["storeNumberAsk"] = ask
+        except Exception:  # noqa: BLE001 — an optional box must never block check-in
+            logger.exception("storeNumberAsk failed event=%s", getattr(event, "id", None))
     # Which program this event is — so a BA who picked one can see the page
     # agreed with them before they start filling in a 15-field form.
     etype = getattr(event, "event_type", None)
@@ -5462,6 +5500,7 @@ def strip_for_photos_only(payload: dict) -> dict:
         payload["sourceLabel"] = ""
     payload.pop("productQa", None)
     payload.pop("storeIdentity", None)
+    payload.pop("storeNumberAsk", None)
     payload.pop("storePrepKit", None)
     payload.pop("brandReadiness", None)
 
@@ -5551,6 +5590,7 @@ def strip_for_timesheet_only(payload: dict) -> dict:
             payload[key] = [] if key == "photoBuckets" else None
     payload.pop("productQa", None)
     payload.pop("storeIdentity", None)
+    payload.pop("storeNumberAsk", None)
     payload.pop("storePrepKit", None)
     # A time clock keys the event on where the phone is (GPS → address), so
     # it never asks for a roaming market.

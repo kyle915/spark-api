@@ -15,6 +15,7 @@ from asgiref.sync import sync_to_async
 from tenants.types import SparkUserType, TenantType
 from utils.graphql.ba_privacy import (
     BaViewer,
+    StaffEmailPrivate,
     resolve_ba_viewer,
     short_ba_name,
     short_ba_user_name,
@@ -246,7 +247,7 @@ class LocationDetailResponse:
 class Client(Node):
     uuid: str
     name: str
-    email: str
+    email: str = strawberry_django.field(extensions=[StaffEmailPrivate("email", "")])
     tenant_id: strawberry.ID
     created_at: str
     updated_at: str
@@ -264,7 +265,9 @@ class ClientDetailResponse:
 class Distributor(Node):
     uuid: str
     name: str
-    email: str | None
+    email: str | None = strawberry_django.field(
+        extensions=[StaffEmailPrivate("email")]
+    )
     tenant_id: strawberry.ID
     location: Location | None = None
     state: State | None = None
@@ -519,11 +522,17 @@ class Request(Node):
     ba_count: int | None = None
     notes: str | None = None
     coordinates: List[float]
-    requestor_email: str | None = None
+    requestor_email: str | None = strawberry_django.field(
+        extensions=[StaffEmailPrivate("requestor_email")]
+    )
     client_name: str | None = None
-    client_email: str | None = None
+    client_email: str | None = strawberry_django.field(
+        extensions=[StaffEmailPrivate("client_email")]
+    )
     distributor_name: str | None = None
-    distributor_email: str | None = None
+    distributor_email: str | None = strawberry_django.field(
+        extensions=[StaffEmailPrivate("distributor_email")]
+    )
     retailer_name: str | None = None
     retailer_address: str | None = None
     retailer_store_contact: str | None = None

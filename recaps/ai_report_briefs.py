@@ -22,6 +22,13 @@ import strawberry
 from django.utils import timezone
 
 from recaps.explain_text import unsupported_numbers
+from recaps.period_change import (
+    Change,
+    percent_change,
+    point_change,
+    previous_window,
+    whole_period,
+)
 from recaps.report_cache import cached_tenant_report
 from utils.ai_text import AiUnavailable, generate_json, repair_utf8_mojibake
 from utils.graphql.territory import normalize_chains, normalize_states
@@ -227,12 +234,38 @@ def _generate_grounded_brief(
     return fallback
 
 
-def _pct_delta_str(cur: int, prev: int) -> str | None:
-    if prev <= 0:
+def _recaps(n: int) -> str:
+    return "1 recap" if int(n) == 1 else f"{int(n)} recaps"
+
+
+def _signals(items: list[dict[str, Any]]) -> str:
+    return "; ".join(f"{i['label']} ({_recaps(i['count'])})" for i in items[:3])
+
+
+def _buying_line(voice: dict[str, Any]) -> str | None:
+    """Which way the notes lean on buying, as recaps with their base."""
+    pi = voice.get("purchase_intent") or {}
+    likely, mixed, unlikely = (
+        int(pi.get(key) or 0) for key in ("likely", "mixed", "unlikely")
+    )
+    base = likely + mixed + unlikely
+    if base <= 0:
         return None
-    delta = round(((cur - prev) / float(prev)) * 100.0, 1)
-    sign = "+" if delta > 0 else ""
-    return f"{sign}{delta:.1f}%"
+    return (
+        f"Notes leaned toward buying in {likely} of {_recaps(base)} "
+        "(recaps, not shoppers; recaps whose notes do not say are left out)"
+    )
+
+
+def _change_fact(label: str, change: Change) -> str | None:
+    """The FACTS line for a change, or the line telling the model not to work
+    one out itself: it is given both raw numbers and would."""
+    if change.kind == "none":
+        return None
+    if change.shown_value is not None:
+        return f"{label} change vs prior period: {change.label}"
+    reason = change.note or f'say "{change.label}" instead.'
+    return f"Do not state a percent change in {label.lower()} for this period: {reason}"
 
 
 def generate_program_executive_brief(
@@ -281,8 +314,7 @@ def generate_program_executive_brief(
 
         window = _inclusive_dates_to_window(eff_start, eff_end)
         span_days = (eff_end - eff_start).days + 1
-        prior_end = eff_start - timedelta(days=1)
-        prior_start = prior_end - timedelta(days=max(span_days - 1, 0))
+        prior_start, prior_end = previous_window(eff_start, eff_end)
         prior_window = _inclusive_dates_to_window(prior_start, prior_end)
 
         kpis = _tenant_kpi_totals_window(int(tenant_id), window, **scope_kw)
@@ -339,21 +371,34 @@ def generate_program_executive_brief(
             f"Consumers sampled: {sampled:,} (prior period: {prior_sampled:,})",
             f"Units sold: {sold:,} (prior period: {prior_sold:,})",
         ]
-        sampled_delta = _pct_delta_str(sampled, prior_sampled)
-        if sampled_delta:
-            lines.append(f"Consumers sampled change vs prior period: {sampled_delta}")
-        sold_delta = _pct_delta_str(sold, prior_sold)
-        if sold_delta:
-            lines.append(f"Units sold change vs prior period: {sold_delta}")
+        cur_n, prior_n = int(recap_count or 0), int(prior_recaps or 0)
+        sampled_change = percent_change(
+            sampled, prior_sampled, current_count=cur_n, previous_count=prior_n
+        )
+        sold_change = percent_change(
+            sold, prior_sold, current_count=cur_n, previous_count=prior_n
+        )
+        for fact in (
+            _change_fact("Consumers sampled", sampled_change),
+            _change_fact("Units sold", sold_change),
+        ):
+            if fact:
+                lines.append(fact)
         if conv_pct is not None:
             lines.append(
                 f"Conversion rate: {conv_pct:.1f}% ({conv_sold:,} units from {conv_base:,} conversion-eligible samples)"
             )
-            if p_conv_pct is not None and conv_base >= 10 and p_conv_base >= 10:
-                pp = round(conv_pct - p_conv_pct, 1)
-                sign = "+" if pp > 0 else ""
+            conv_change = point_change(
+                conv_pct,
+                p_conv_pct,
+                current_count=cur_n,
+                previous_count=prior_n,
+                current_base=conv_base,
+                previous_base=p_conv_base,
+            )
+            if conv_change.shown_value is not None:
                 lines.append(
-                    f"Prior conversion rate: {p_conv_pct:.1f}% (change: {sign}{pp:.1f} percentage points)"
+                    f"Prior conversion rate: {p_conv_pct:.1f}% (change: {conv_change.label})"
                 )
 
         sku_items = (sku_pulse or {}).get("items") or []
@@ -366,31 +411,29 @@ def generate_program_executive_brief(
             if sku_parts:
                 lines.append("Top sampled SKUs: " + "; ".join(sku_parts))
 
-        pi = (voice or {}).get("purchase_intent") or {}
-        if pi.get("likely_pct") is not None:
-            lines.append(f"Shopper purchase intent (likely): {pi['likely_pct']}%")
+        buying = _buying_line(voice or {})
+        if buying:
+            lines.append(buying)
         top_themes = (voice or {}).get("top_themes") or []
         if top_themes:
-            lines.append(
-                "Top shopper praise themes: "
-                + "; ".join(f"{t['label']} ({t['mentions']} mentions)" for t in top_themes[:3])
-            )
+            lines.append("Top shopper comment themes: " + _signals(top_themes))
         top_objections = (voice or {}).get("top_objections") or []
         if top_objections:
-            lines.append(
-                "Top shopper objections: "
-                + "; ".join(f"{o['label']} ({o['mentions']} mentions)" for o in top_objections[:3])
-            )
+            lines.append("Top shopper objections: " + _signals(top_objections))
         top_markets = (voice or {}).get("by_market") or []
         if top_markets:
             lines.append(
-                "Active markets: "
+                "Markets in the shopper comments: "
                 + "; ".join(
-                    f"{m['label']} ({m['recaps']} recaps)" for m in top_markets[:3]
+                    f"{m['label']} ({_recaps(m['recaps_count'])})"
+                    for m in top_markets[:3]
                 )
             )
 
         facts_block = "\n".join(lines)
+
+        whole = whole_period(eff_start, eff_end)
+        prior_name = f"the {whole} before" if whole else f"the prior {span_days}-day window"
 
         def _fallback() -> dict[str, Any]:
             conv_clause = (
@@ -399,8 +442,8 @@ def generate_program_executive_brief(
                 else ""
             )
             delta_clause = (
-                f" Units sold moved {sold_delta} versus the prior {span_days}-day window."
-                if sold_delta
+                f" Units sold moved {sold_change.label} versus {prior_name}."
+                if sold_change.kind == "change"
                 else ""
             )
             summary = (
@@ -417,12 +460,12 @@ def generate_program_executive_brief(
             if top_objections:
                 top_obj = top_objections[0]
                 fb_bullets.append(
-                    f"Address the top shopper objection — {top_obj['label']} ({top_obj['mentions']} mentions) — in upcoming demo talking points."
+                    f"Address the top shopper objection — {top_obj['label']} ({_recaps(top_obj['count'])}) — in upcoming demo talking points."
                 )
             if top_themes:
                 top_th = top_themes[0]
                 fb_bullets.append(
-                    f"Reinforce {top_th['label']} ({top_th['mentions']} mentions) across shelf signage and buyer follow-ups."
+                    f"Shoppers commented on {top_th['label']} in {_recaps(top_th['count'])}; plan talking points and buyer follow-ups around it."
                 )
             if not fb_bullets:
                 fb_bullets.append(
@@ -444,7 +487,7 @@ def generate_program_executive_brief(
         )
 
     return cached_tenant_report(
-        "tenant_program_ai_brief",
+        "tenant_program_ai_brief_v2",
         int(tenant_id),
         cache_params,
         _compute,
@@ -464,11 +507,22 @@ def generate_shelf_merchandising_brief(
     chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
 ) -> dict[str, Any]:
-    """Build (and cache) a grounded Shelf + Shopper Voice merchandising action brief."""
+    """Build (and cache) a grounded Shelf + Shopper Voice merchandising action brief.
+
+    Shelf readings can't be limited to a distributor yet, so a distributor
+    login gets no brief rather than the whole brand's stores."""
+    if distributor_ids:
+        return {
+            "ok": False,
+            "headline": "",
+            "summary": "",
+            "bullets": [],
+            "generated_at": timezone.now().isoformat(),
+            "reason": "Shelf results are not available for distributor accounts yet.",
+        }
     eff_start, eff_end = _resolve_date_span(start_date, end_date, default_days=90)
     norm_states = sorted(normalize_states(states))
     norm_chains = sorted(normalize_chains(chains), key=str.casefold)
-    norm_dist = sorted(distributor_ids) if distributor_ids is not None else None
 
     cache_params: dict[str, Any] = {
         "start": eff_start.isoformat(),
@@ -478,8 +532,6 @@ def generate_shelf_merchandising_brief(
         cache_params["states"] = norm_states
     if norm_chains:
         cache_params["chains"] = norm_chains
-    if norm_dist is not None:
-        cache_params["dist"] = norm_dist
 
     def _compute() -> dict[str, Any]:
         from recaps.shelf_voice_hub import build_shelf_voice_hub
@@ -493,8 +545,6 @@ def generate_shelf_merchandising_brief(
         if norm_chains:
             hub_kwargs["chains"] = norm_chains
             voice_kwargs["chains"] = norm_chains
-        if norm_dist is not None:
-            voice_kwargs["distributor_ids"] = norm_dist
 
         hub = build_shelf_voice_hub(int(tenant_id), eff_start, eff_end, **hub_kwargs)
         voice = build_voice_intelligence(
@@ -531,8 +581,7 @@ def generate_shelf_merchandising_brief(
         if osa_pct is not None:
             lines.append(f"On-shelf availability (OSA): {osa_pct}%")
         if hub.get("osa_delta_pp") is not None:
-            sign = "+" if float(hub["osa_delta_pp"]) > 0 else ""
-            lines.append(f"OSA change vs prior window: {sign}{hub['osa_delta_pp']} pp")
+            lines.append(f"OSA change vs prior window: {float(hub['osa_delta_pp']):+.1f} pts")
         if tag_pct is not None:
             lines.append(f"Price tag visibility: {tag_pct}% ({missing_tags} visits missing price tags)")
         if oos_gaps > 0:
@@ -581,16 +630,10 @@ def generate_shelf_merchandising_brief(
 
         top_objections = (voice or {}).get("top_objections") or []
         if top_objections:
-            lines.append(
-                "Shopper objections in same window: "
-                + "; ".join(f"{o['label']} ({o['mentions']} mentions)" for o in top_objections[:3])
-            )
+            lines.append("Shopper objections in same window: " + _signals(top_objections))
         top_competitors = (voice or {}).get("top_competitors") or []
         if top_competitors:
-            lines.append(
-                "Competitors named by shoppers: "
-                + "; ".join(f"{c['label']} ({c['mentions']} mentions)" for c in top_competitors[:3])
-            )
+            lines.append("Competitors named by shoppers: " + _signals(top_competitors))
 
         facts_block = "\n".join(lines)
 
@@ -615,7 +658,7 @@ def generate_shelf_merchandising_brief(
             if top_objections:
                 top_obj = top_objections[0]
                 fb_bullets.append(
-                    f"Pair shelf fixes with messaging that counters {top_obj['label']} ({top_obj['mentions']} mentions)."
+                    f"Pair shelf fixes with messaging that counters {top_obj['label']} ({_recaps(top_obj['count'])})."
                 )
             elif promos:
                 p0 = promos[0]
@@ -638,7 +681,7 @@ def generate_shelf_merchandising_brief(
         )
 
     return cached_tenant_report(
-        "shelf_voice_ai_brief",
+        "shelf_voice_ai_brief_v2",
         int(tenant_id),
         cache_params,
         _compute,
@@ -762,10 +805,12 @@ def generate_retailer_pitch_note(
                 hub_kw["states"] = market_states
             if banner_chains:
                 hub_kw["chains"] = banner_chains
-            hub = (
-                build_shelf_voice_hub(int(tenant_id), eff_start, eff_end, **hub_kw)
-                or {}
-            )
+            # Shelf readings can't be limited to a distributor yet.
+            if not norm_dist:
+                hub = (
+                    build_shelf_voice_hub(int(tenant_id), eff_start, eff_end, **hub_kw)
+                    or {}
+                )
         except Exception:  # noqa: BLE001
             logger.debug(
                 "retailer_pitch_ai_note shelf hub skipped tenant=%s",
@@ -789,6 +834,7 @@ def generate_retailer_pitch_note(
                     period_end=eff_end,
                     retailer_filter=clean_banner,
                     market_filter=clean_market,
+                    distributor_ids=norm_dist,
                     every_recap=every_recap,
                 )
                 pos_halo = (
@@ -943,17 +989,12 @@ def generate_retailer_pitch_note(
             if halo_bits:
                 lines.append("Matched POS halo: " + "; ".join(halo_bits))
 
-        pi = voice.get("purchase_intent") or {}
-        if pi.get("likely_pct") is not None:
-            lines.append(f"Shopper purchase intent (likely): {pi['likely_pct']}%")
+        buying = _buying_line(voice)
+        if buying:
+            lines.append(buying)
         top_themes = voice.get("top_themes") or []
         if top_themes:
-            lines.append(
-                "Top shopper praise themes: "
-                + "; ".join(
-                    f"{t['label']} ({t['mentions']} mentions)" for t in top_themes[:3]
-                )
-            )
+            lines.append("Top shopper comment themes: " + _signals(top_themes))
 
         facts_block = "\n".join(lines)
 
@@ -995,7 +1036,7 @@ def generate_retailer_pitch_note(
             if top_themes:
                 th0 = top_themes[0]
                 fb_bullets.append(
-                    f"Shopper feedback highlighted {th0['label']} ({th0['mentions']} mentions)."
+                    f"Shoppers commented on {th0['label']} in {_recaps(th0['count'])}."
                 )
             elif rows:
                 r0 = rows[0]

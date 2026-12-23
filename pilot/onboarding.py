@@ -1067,6 +1067,8 @@ def approve_canonical_visit_recap(
       already-conducted fieldwork always completes with zero automatic charge!).
     - Mints or returns a shareable recap link (`wsl_...`) and marks onboarding
       complete on the brand's first approved visit."""
+    from recaps.shelf_check import send_held_shelf_alerts
+
     if not access.can_approve_recaps:
         raise PermissionError(
             "You do not have recap approval permission in this workspace."
@@ -1107,6 +1109,10 @@ def approve_canonical_visit_recap(
             sub.custom_recap.approved_at = now
             sub.custom_recap.save(
                 update_fields=["approved", "approved_by", "approved_at", "updated_at"]
+            )
+            # Shelf alerts waited for this approval; send once it is saved.
+            transaction.on_commit(
+                partial(send_held_shelf_alerts, sub.custom_recap.id), robust=True
             )
             transaction.on_commit(partial(refresh_saved_text, sub.custom_recap))
 

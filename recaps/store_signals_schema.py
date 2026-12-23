@@ -7,6 +7,7 @@ import strawberry
 from graphql import GraphQLError
 
 from events.distributor_scope import caller_distributor_ids
+from events.retailer_aliases import accepted_alias_map
 from events.staffing_board import _accessible_tenants
 from recaps.store_signals import (
     compute_client_signal_counts,
@@ -103,6 +104,9 @@ class StoreSignalQueries:
                 limit=fetch_limit,
                 distributor_ids=distributor_ids,
             )
+            aliases = (
+                await run_offthread(accepted_alias_map, resolved_tenant_id) if chains else None
+            )
         except Exception:  # noqa: BLE001
             logger.exception("account_map_store_signals failed tenant=%s", resolved_tenant_id)
             return []
@@ -114,6 +118,7 @@ class StoreSignalQueries:
             states=states,
             chains=chains,
             limit=limit,
+            aliases=aliases,
         )
         return [StoreSignalItem(**row) for row in filtered]
 

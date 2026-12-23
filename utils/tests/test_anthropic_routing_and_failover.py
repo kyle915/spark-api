@@ -450,11 +450,11 @@ def test_gpt_6_3_astra_guardrails_pricing_and_fallback_chain(settings, monkeypat
     from brand_chat import conf as brand_chat_conf
 
     settings.OPENAI_MODEL_REASONING = "gpt-6.3-astra"
-    assert ai_text._model_candidates(reasoning=True) == [
+    assert ai_text._model_candidates(reasoning=True)[:4] == [
         "gpt-6.3-astra",
         "gpt-6.2-sol",
         "gpt-6.1-terra",
-        "gpt-4o-mini",
+        "gpt-6-luna",
     ]
     assert ai_text._resolve_service_tier("flex", "gpt-6.3-astra") is None
     assert ai_text._resolve_prompt_cache_retention("gpt-6.3-astra") is None
@@ -510,6 +510,24 @@ def test_live_ai_diagnostic_probes_openai_frontier_fast_and_claude(settings, mon
     assert by_tier["fast_extraction"]["resolvedModel"] == "gpt-6.1-terra"
     assert by_tier["prose_and_chat"]["status"] == "standby"
     assert by_tier["prose_and_chat"]["configured"] is False
+
+
+def test_live_ai_diagnostic_never_falls_back_to_a_closing_model(settings, monkeypatch):
+    from utils import ai_telemetry_views
+
+    settings.OPENAI_API_KEY = "sk-proj-1234567890abcd"
+    settings.OPENAI_MODEL = "gpt-6.1-terra"
+    settings.ANTHROPIC_API_KEY = ""
+    tried: list[str] = []
+
+    def fake_post(url, payload, headers, *, timeout):
+        tried.append(payload["model"])
+        raise ai_text.AiUnavailable("no", status_code=404)
+
+    monkeypatch.setattr(ai_text, "_post_json", fake_post)
+    ai_telemetry_views.run_live_ai_diagnostics()
+    assert "gpt-6-luna" in tried
+    assert not set(tried) & set(ai_text.MODEL_CLOSING_DATES)
 
 
 def test_ai_telemetry_and_ping_urls_resolve_cleanly():
@@ -606,7 +624,9 @@ def test_default_frontier_reasoning_model_is_gpt_6_2_sol():
     assert raw_settings.OPENAI_MODEL_REASONING == "gpt-6.2-sol"
     summary = anthropic_text.provider_routing_summary()
     assert summary["openaiReasoningModel"] == "gpt-6.2-sol"
-    assert ai_text._resolve_service_tier("flex", "gpt-6.2-sol") == "flex"
+    # OpenAI doesn't offer Flex on the GPT-6.2 models.
+    assert ai_text._resolve_service_tier("flex", "gpt-6.2-sol") is None
+    assert ai_text._resolve_service_tier("flex", "gpt-6.1-terra") == "flex"
     assert ai_text._resolve_prompt_cache_retention("gpt-6.2-sol") == "24h"
 
 

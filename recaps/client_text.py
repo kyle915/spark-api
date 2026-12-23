@@ -191,7 +191,7 @@ _BREAK_RE = re.compile(
 )
 
 
-def _sentences(line: str) -> list[str]:
+def sentences(line: str) -> list[str]:
     """``line`` in sentences, each keeping the space that follows it, so the
     pieces join back to exactly ``line``."""
     out: list[str] = []
@@ -240,7 +240,7 @@ def _hold_back(
         label = _LABEL_RE.match(block)
         for line in block.split("\n"):
             kept: list[str] = []
-            for sentence in _sentences(line):
+            for sentence in sentences(line):
                 in_note = in_note or _LABEL_RE.match(sentence) is not None
                 if in_note or _is_staff_note(sentence) or (also and also(sentence)):
                     held.append(sentence.strip())
@@ -287,11 +287,15 @@ def person_check(tenant_id: int) -> Callable[[str], bool]:
     return check
 
 
+def _stored_text(row) -> str:
+    """Staff's edited text wins over the generated one."""
+    return (row.edited_body or "").strip() or row.body or ""
+
+
 def usable_summaries(tenant_id: int, rows, limit: int) -> list[tuple[Any, str]]:
     """``(row, client text)`` for the first ``limit`` of one brand's stored
     summaries that have text left for the brand, so a week that was only a
-    note gives way to the next one instead of showing a blank. Staff's edited
-    text wins over the generated one."""
+    note gives way to the next one instead of showing a blank."""
     check = person_check(tenant_id)
     out: list[tuple[Any, str]] = []
     for row in rows:
@@ -311,8 +315,7 @@ def split_client_text(text: str, check: Callable[[str], bool]) -> tuple[str, lis
 
 def split_summary(row, check: Callable[[str], bool] | None = None) -> tuple[str, list[str]]:
     """The same for one stored weekly or monthly summary."""
-    raw = (row.edited_body or "").strip() or row.body or ""
-    return split_client_text(raw, check or person_check(row.tenant_id))
+    return split_client_text(_stored_text(row), check or person_check(row.tenant_id))
 
 
 def client_summary_text(row) -> str:

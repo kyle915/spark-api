@@ -69,6 +69,7 @@ def _setup_dry_run_stubs(monkeypatch):
     )
     monkeypatch.setattr(cm_tagging, "recap_comments", lambda _tid: {"C1": [cm_comment]})
     monkeypatch.setattr(cm_tagging, "pending", lambda _tid, _c: ["C1"])
+    monkeypatch.setattr(cm_tagging, "left_for_later", lambda _tid, _keys: set())
     monkeypatch.setattr(
         cm_tagging, "tenant_names", lambda _tid: ("Spark Soda", [(1, "Citrus Burst")])
     )
@@ -364,7 +365,7 @@ def test_legacy_model_fallbacks_remain_behind_current_models():
     from tenants import brand_kit_studio as studio
     from utils import ai_text
 
-    assert geocoder._FLAGSHIP_FALLBACK_MODELS == ("gpt-6.2-sol", "gpt-5.4", "gpt-4.1")
+    assert geocoder._FLAGSHIP_FALLBACK_MODELS == ("gpt-6.2-sol", "gpt-5.4")
     with override_settings(
         OPENAI_MODEL="gpt-6.1-terra",
         OPENAI_MODEL_SMALL="gpt-6.1-terra",
@@ -372,7 +373,7 @@ def test_legacy_model_fallbacks_remain_behind_current_models():
         OPENAI_IMAGE_MODEL="gpt-image-2.6-sunburst",
         OPENAI_IMAGE_FALLBACK_MODEL="gpt-image-2.6-flare",
     ):
-        assert studio._candidate_models()[:2] == [
+        assert studio._candidate_models() == [
             "gpt-image-2.6-sunburst",
             "gpt-image-2.6-flare",
         ]

@@ -25,6 +25,7 @@ ALLOWED = {LOOKS_GOOD, HAS_FEEDBACK, NEED_MORE_PHOTOS}
 # public Q&A comment thread (`recaps.recap_comments.comments_payload`).
 OPS_RESOLUTION_AUTHOR_EMAIL = "ops-signoff-resolution@ignite.internal"
 DEFAULT_RESOLUTION_NOTE = "Reviewed & resolved by Ignite Ops"
+OPS_NAME = "Ignite Ops"
 
 
 def _recap_kind(recap, kind: str | None = None) -> str:
@@ -80,6 +81,16 @@ def _clear_signoff_resolution(recap, *, kind: str | None = None) -> None:
         logger.debug("skipping signoff resolution clear", exc_info=True)
 
 
+def shown_resolved_by(name: str | None) -> str:
+    """Who resolved the feedback, for a reader outside Ignite: "Ana A."."""
+    from utils.graphql.ba_privacy import short_ba_name
+
+    name = (name or "").strip()
+    if not name or name == OPS_NAME:
+        return name
+    return short_ba_name(name) or OPS_NAME
+
+
 def get_signoff_resolution(
     recap, *, kind: str | None = None
 ) -> dict[str, str | None] | None:
@@ -104,7 +115,7 @@ def get_signoff_resolution(
                 result = {
                     "note": (row.body or "").strip(),
                     "at": row.created_at.isoformat() if row.created_at else None,
-                    "by": (row.author_name or "").strip() or "Ignite Ops",
+                    "by": (row.author_name or "").strip() or OPS_NAME,
                 }
     except Exception:
         result = None
@@ -146,7 +157,7 @@ def resolve_client_signoff(
             author_name = f"{first} {last}".strip()
         if not author_name:
             author_name = (getattr(actor, "email", None) or "").strip()
-    author_name = (author_name or "Ignite Ops")[:120]
+    author_name = (author_name or OPS_NAME)[:120]
 
     from recaps.models import RecapComment
 

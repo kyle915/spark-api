@@ -126,7 +126,6 @@ def test_dashboard_filters_reject_cross_tenant_id():
         Event.objects.all(),
         fake_filters,
         allowed_tenant_ids={1, 2},
-        apply_date_filters=False,
     )
     assert ev_qs.query.is_empty()
 
@@ -144,7 +143,6 @@ def test_dashboard_filters_reject_cross_tenant_id():
         Event.objects.all(),
         ok_filters,
         allowed_tenant_ids={1, 2},
-        apply_date_filters=False,
     )
     sql, _params = ev_ok.query.get_compiler("default").as_sql()
     assert "events_event" in sql

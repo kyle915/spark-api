@@ -54,8 +54,14 @@ query TenantKpisQuery($tenantId: ID!, $year: Int) {
 
 # The web client's TenantKpiExplanationQuery, field for field.
 EXPLAIN = """
-query TenantKpiExplanationQuery($tenantId: ID!, $metric: String!, $year: Int) {
-  tenantKpiExplanation(tenantId: $tenantId, metric: $metric, year: $year) {
+query TenantKpiExplanationQuery(
+  $tenantId: ID!, $metric: String!, $year: Int, $startDate: String,
+  $endDate: String, $states: [String!], $chains: [String!]
+) {
+  tenantKpiExplanation(
+    tenantId: $tenantId, metric: $metric, year: $year, startDate: $startDate,
+    endDate: $endDate, states: $states, chains: $chains
+  ) {
     metric label total program summary recapsCounted recapsInScope
     recapsWithoutValue
     sources { templateId templateUuid templateName recaps value fields { label how value } }
@@ -209,10 +215,10 @@ class TestKpiExplain(AmbassadorsGraphQLTestCase):
         )
         return data["tenantKpis"]
 
-    async def _explain(self, metric, user=None, year=None):
+    async def _explain(self, metric, user=None, year=None, **scope):
         data = await self._run(
             EXPLAIN,
-            {"tenantId": str(self.tenant.id), "metric": metric, "year": year},
+            {"tenantId": str(self.tenant.id), "metric": metric, "year": year, **scope},
             user or self.admin,
         )
         return data["tenantKpiExplanation"]
@@ -365,6 +371,13 @@ class TestKpiExplain(AmbassadorsGraphQLTestCase):
         assert pending["products_sold"] == {"metric": "products_sold", "recaps": 3, "wouldAdd": 10}
         assert pending["brand_aware_consumers"]["recaps"] == 1
 
+    @pytest.mark.asyncio
+    async def test_only_staff_read_what_pending_recaps_would_add(self):
+        staff = (await self._status())["pending"]
+        brand = (await self._status(user=self.client_user))["pending"]
+        assert any(p["wouldAdd"] for p in staff)
+        assert brand == [{**p, "wouldAdd": None} for p in staff]
+
     # ── who sees what ─────────────────────────────────────────────────
 
     @pytest.mark.asyncio
@@ -374,6 +387,28 @@ class TestKpiExplain(AmbassadorsGraphQLTestCase):
         assert as_client["total"] == 16
         as_staff = await self._explain("products_sold")
         assert as_staff["canFixMapping"] is True
+
+    @pytest.mark.asyncio
+    async def test_a_client_never_reads_what_unapproved_recaps_would_add(self):
+        as_client = await self._explain("products_sold", user=self.client_user)
+        assert [b["key"] for b in as_client["excluded"]] == ["excluded_from_totals"]
+        assert "waiting for approval" not in as_client["summary"]
+
+    # ── the tile's own dates and filters ─────────────────────────────
+
+    @pytest.mark.asyncio
+    async def test_explanation_follows_the_dates_and_the_states(self):
+        today = timezone.now().date()
+        inside = {"startDate": today.isoformat(), "endDate": today.isoformat()}
+        before = today - timedelta(days=30)
+        outside = {"startDate": before.isoformat(), "endDate": before.isoformat()}
+        for metric in TILE_FIELDS:
+            everything = await self._explain(metric)
+            assert (await self._explain(metric, **inside))["total"] == everything["total"]
+            assert (await self._explain(metric, **outside))["total"] == 0
+            nowhere = await self._explain(metric, states=["TX"], **inside)
+            assert (nowhere["total"], nowhere["recapsInScope"]) == (0, 0), metric
+            assert nowhere["excluded"] == [], metric
 
     @pytest.mark.asyncio
     async def test_unknown_metric_reads_null(self):

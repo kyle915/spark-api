@@ -23,6 +23,7 @@ from ambassadors.walkup import approve_booking_for_recap
 from recaps.filed import custom_filed_q
 from recaps.models import CustomRecap, CustomRecapFile
 from recaps.saved_text import refresh_saved_text
+from recaps.shelf_check import send_held_shelf_alerts
 from tenants.models import Tenant
 
 
@@ -124,6 +125,7 @@ class Command(BaseCommand):
                     "updated_at",
                 ]
             )
+            send_held_shelf_alerts(recap.id)
             refresh_saved_text(recap)
             if recap.ambassador_id and recap.event_id:
                 try:

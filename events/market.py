@@ -65,6 +65,66 @@ def _tidy_city(raw: str) -> str:
     return city
 
 
+# Place names whose capitals a plain title-case loses.
+_PLACE_WORDS = {
+    word.casefold(): word
+    for word in (
+        "DeKalb", "DeSoto", "DeLand", "DeBary", "DeWitt", "LaGrange", "LaPlace",
+        "LaVergne", "LaBelle", "LaPorte", "DuBois", "DuPage",
+    )
+}
+_CITY_INITIALS = frozenset({"LA", "NYC", "SF", "DC", "SLC"})
+_PLACE_CONNECTORS = frozenset({"of", "the", "and", "on", "in", "at", "de", "del"})
+
+
+def case_place_word(word: str) -> str:
+    """One word of a place or store name with its usual capitals: "mcallen"
+    -> "McAllen", "O'FALLON" -> "O'Fallon", "dekalb" -> "DeKalb"."""
+    low = word.casefold()
+    known = _PLACE_WORDS.get(low)
+    if known:
+        return known
+    if re.fullmatch(r"mc[a-z]{3,}", low):
+        return f"Mc{low[2:].capitalize()}"
+    m = re.fullmatch(r"([od])(['’])([a-z]{3,})", low)
+    if m:
+        return f"{m.group(1).upper()}{m.group(2)}{m.group(3).capitalize()}"
+    return low.capitalize()
+
+
+def tidy_city(raw: str | None) -> str:
+    """A city name as reports print it. Display only: what is stored, and what
+    :func:`parse_address_geo` looks Locations up by, is never changed.
+
+    "POMONA" and "pomona" are both "Pomona"; "MCALLEN" is "McAllen". A name
+    already typed in mixed case is kept, apart from the capitals a title-case
+    is known to lose ("Mcallen", "O'fallon").
+    """
+    city = re.sub(r"\s+", " ", raw or "").strip(" ,.")
+    if city in _CITY_INITIALS or city in US_STATE_CODES:
+        return city
+    shouting = city.isupper() or city.islower()
+    words = []
+    for i, word in enumerate(city.split(" ") if city else []):
+        if i and shouting and word.casefold() in _PLACE_CONNECTORS:
+            words.append(word.casefold())
+            continue
+        parts = [
+            case_place_word(part) if shouting or part == part.capitalize() else part
+            for part in word.split("-")
+        ]
+        words.append("-".join(parts))
+    return " ".join(words)
+
+
+def place_key(city: str | None, state_code: str | None) -> str:
+    """The key two spellings of one town share ("St Louis" / "ST. LOUIS").
+    The state is part of it, so Pomona, CA and Pomona, NY stay two places."""
+    town = re.sub(r"['’.]", "", city or "").casefold()
+    town = " ".join(re.sub(r"[^\w]+", " ", town).split())
+    return f"{town}|{(state_code or '').strip().upper()}"
+
+
 def _city_or_tail(text: str) -> tuple[str | None, str | None]:
     """``(city, street_tail)`` for the text before the state. A venue prefix
     ("Center Parc Stadium - Atlanta") is dropped; text with digits is a street
@@ -213,9 +273,9 @@ def market_for(obj) -> Market:
         same_state = location is not None and _loc_state_code(location) == geo.state_code
         if same_state and (not city or (location.name or "").lower() == city.lower()):
             city = location.name
-        return Market(city, geo.state_code)
+        return Market(tidy_city(city) or None, geo.state_code)
     if location is not None:
-        return Market(location.name or None, _loc_state_code(location))
+        return Market(tidy_city(location.name) or None, _loc_state_code(location))
     state = getattr(obj, "state", None)
     code = getattr(state, "code", None)
     return Market(None, code.upper() if code else None)

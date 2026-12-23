@@ -11,6 +11,7 @@ Guards against mocked-key drift:
 
 from __future__ import annotations
 
+import re
 from datetime import date, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -21,7 +22,20 @@ from recaps.explain_text import unsupported_numbers, wrong_direction
 from recaps.sku_scorecard import SkuRetailerPerformance, SkuScorecardItem, TenantSkuScorecard
 
 
+JARGON = re.compile(
+    r"\b(sku|banners?|cadence|breakout|under-indexed|rebook\w*|doors?|fatigued?|"
+    r"compound\w*|audited|msrp|median|est|avg|pts|wks)\b",
+    re.I,
+)
+
+
+def _assert_plain(finding):
+    for text in (finding.template, finding.facts_text, finding.subject):
+        assert JARGON.search(text) is None, text
+
+
 def _assert_finding_numbers_valid(finding):
+    _assert_plain(finding)
     assert unsupported_numbers(finding.template, finding.facts_text) == []
     assert wrong_direction(finding.template, finding.directions) is False
     assert ".." not in finding.template
@@ -69,8 +83,13 @@ def test_store_fatigue_rebook_handles_real_repeat_visit_curve_shape_fatigue_and_
     assert (s_d, e_d) == (rec_start, rec_end)
     assert finding.code == insight_detectors.CODE_STORE_FATIGUE_REBOOK
     assert finding.directions == {"conversion": "down"}
-    assert "Best rebook cadence:" in finding.template
-    assert "Best repeat cadence so far: Best rebook cadence:" not in finding.template
+    assert finding.template == (
+        "Repeat visits convert less: 18.0% on the fourth visit or later (5 demos), "
+        "against 40.0% on the first (5 demos). Sprouts #101 fell the most, from 34.0% "
+        "on its first two visits to 23.0% on its last two: "
+        "book other stores before it. Go back to a store after 3–5 weeks: return visits "
+        "then converted best, at 24.7% over 15 visits."
+    )
     _assert_finding_numbers_valid(finding)
 
     # Compounding lift case (Visit #4+ >= 1.15x Visit #1)
@@ -104,8 +123,29 @@ def test_store_fatigue_rebook_handles_real_repeat_visit_curve_shape_fatigue_and_
     assert len(lift_findings) == 1
     lift_finding = lift_findings[0][0]
     assert lift_finding.directions == {"conversion": "up"}
-    assert "Sweet spot cadence: Best rebook cadence:" not in lift_finding.template
+    assert lift_finding.template == (
+        "Repeat visits convert more: 38.0% on the fourth visit or later (5 demos), "
+        "against 25.0% on the first (5 demos). Book another visit at the stores that "
+        "sold the most. Go back to a store after 3–5 weeks: return "
+        "visits then converted best, at 32.7% over 15 visits."
+    )
     _assert_finding_numbers_valid(lift_finding)
+
+    # A store with one good visit is named, with its town.
+    compounding_rows.append(
+        {**compounding_rows[0], "store_key": "heb:300", "store": "H-E-B #300",
+         "city": "Waco", "state": "TX", "day": today, "units": 45}
+    )
+    with patch(
+        "recaps.cohort_analytics.build_repeat_visit_curve",
+        return_value=compute_repeat_visit_curve_from_rows(compounding_rows),
+    ):
+        named = weekly_detectors.detect_store_fatigue_rebook(1, today, rec_start, rec_end)[0][0]
+    assert (
+        "H-E-B #300 — Waco, TX has had one visit, at 45.0% conversion: book it again."
+        in named.template
+    )
+    _assert_finding_numbers_valid(named)
 
 
 def test_msrp_price_drift_handles_string_median_price_and_store_name():
@@ -147,8 +187,40 @@ def test_msrp_price_drift_handles_string_median_price_and_store_name():
     assert len(findings) == 1
     finding = findings[0][0]
     assert finding.subject == "Whole Foods Lamar"
-    assert "Whole Foods Lamar was audited at $4.29" in finding.template
-    assert "brand median ($3.49)" in finding.template
+    assert finding.template == (
+        "The shelf price at Whole Foods Lamar was $4.29, 22.9% above the middle price "
+        "across your stores ($3.49). Ask the store to check it."
+    )
+    _assert_finding_numbers_valid(finding)
+
+
+def test_stock_runway_says_what_is_left_and_what_to_do():
+    item = SimpleNamespace(
+        id=7, market="Austin", sku_label="Classic Lemon", quantity_on_hand=6, unit_type="cases"
+    )
+    runway = {
+        7: {
+            "upcoming_demos_in_market": 1,
+            "estimated_cases_needed": 8,
+            "estimated_weeks_of_supply": 1.5,
+            "projected_runout_date": "2026-12-19",
+        }
+    }
+    with (
+        patch("tenants.models.Tenant.objects.filter"),
+        patch("inventory.models.StorageStockItem.objects.filter") as stock,
+        patch("inventory.service.compute_stock_runway", return_value=runway),
+    ):
+        stock.return_value.select_related.return_value.order_by.return_value = [item]
+        found = weekly_detectors.detect_market_stock_runway(
+            1, date(2026, 12, 8), date(2026, 11, 30), date(2026, 12, 6)
+        )
+    finding = found[0][0]
+    assert finding.template == (
+        "Austin has 6 cases of Classic Lemon left, about 1.5 weeks of supply. 1 demo "
+        "coming up there will need about 8.0 cases. Send more before Dec 19, when it is "
+        "due to run out."
+    )
     _assert_finding_numbers_valid(finding)
 
 
@@ -213,6 +285,10 @@ def test_sku_retailer_mismatch_reads_sku_retailer_performance_retailer_name():
     assert len(findings) == 1
     finding = findings[0][0]
     assert finding.facts["lead_banner"] == "Total Wine & More"
-    assert "led by Total Wine & More" in finding.template
-    assert finding.subject == "Blood Orange @ Total Wine & More"
+    assert finding.template == (
+        "Blood Orange converted 40.0% over 8 demos, against an average of 30.0% for your "
+        "products with 3 or more demos. It sold the most at Total Wine & More. Demo it "
+        "at more of your retailers."
+    )
+    assert finding.subject == "Blood Orange at Total Wine & More"
     _assert_finding_numbers_valid(finding)

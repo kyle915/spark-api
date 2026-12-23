@@ -48,6 +48,7 @@ from events import models
 from events.ba_count import ba_count_from_request
 from tenants.models import Tenant
 from utils import security_log
+from utils.graphql.permissions import is_ignite_domain_email
 from utils.sheets_mirror import upsert_request_row
 
 logger = logging.getLogger(__name__)
@@ -174,10 +175,16 @@ def _serialize_request_for_public(req: models.Request) -> dict[str, Any]:
         "products": _public_product_names(req),
         "baCount": _public_ba_count(req),
         "requestorName": getattr(req, "client_name", "") or "",
-        "requestorEmail": (
-            getattr(req, "requestor_email", "")
-            or getattr(req, "client_email", "")
-            or ""
+        "requestorEmail": next(
+            (
+                email
+                for email in (
+                    getattr(req, "requestor_email", ""),
+                    getattr(req, "client_email", ""),
+                )
+                if email and not is_ignite_domain_email(email)
+            ),
+            "",
         ),
         "status": {"slug": status_slug, "name": status_name},
         "declineReason": getattr(req, "decline_reason", "") or "",

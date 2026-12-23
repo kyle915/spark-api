@@ -237,6 +237,27 @@ query E($tid: ID!) {
   }
 }
 """
+STORE_NAMES_Q = """
+query N($tid: ID!) {
+  tenantFieldEfficiency(tenantId: $tid) { topStores { label } }
+  tenantConsumerBreakdown(tenantId: $tid) { byStore { label kind } }
+  tenantProgramDashboardInsights(tenantId: $tid) {
+    storeActionMatrix { rows { storeName state } }
+  }
+}
+"""
+TWO_RATES_Q = """
+query R($tid: ID!) {
+  tenantFieldEfficiency(tenantId: $tid, startDate: "2026-10-01", endDate: "2026-10-31") {
+    total { sampled sold conversionSold conversionBase conversionPct }
+    topStores { sold conversionSold conversionBase }
+    heatmap { conversionSold conversionBase }
+  }
+  tenantConversionKpis(tenantId: $tid, startDate: "2026-10-01", endDate: "2026-10-31") {
+    sold engagements pct
+  }
+}
+"""
 
 
 @pytest.mark.django_db(transaction=True)
@@ -413,9 +434,117 @@ class TestInsightsBatchSchema(AmbassadorsGraphQLTestCase):
         # Nobody clocked in, so there is no per-hour rate to show.
         assert eff["total"]["samplesPerHour"] is None
         assert eff["recapsWithoutHours"] == 3
-        assert eff["topStores"][0]["label"] == "Jungle Jim's"
+        assert eff["topStores"][0]["label"] == "Jungle Jim's — Fairfield, OH"
         assert eff["topStores"][0]["sold"] == 60
         assert eff["topStores"][1]["sold"] == 40
+
+    @pytest.mark.asyncio
+    async def test_efficiency_and_conversion_print_one_rate(self):
+        """Festival sampling and sales without a sampled number are in the
+        totals, but not in the program's conversion, so not in this one."""
+
+        def _seed():
+            self._recap(day=5, sampled="400", sold="40")
+            self._recap(day=6, sampled="0", sold="30")
+            festival = event_models.EventType.objects.create(
+                name="Event Activation", slug="gallery-festival", tenant=self.tenant,
+                created_by=self.sys,
+            )
+            outdoors = self._recap(day=7, sampled="500", sold="8")
+            event_models.Event.objects.filter(pk=outdoors.event.pk).update(
+                event_type=festival
+            )
+            return self._client_user()
+
+        me = await sync_to_async(_seed)()
+        res = await self._execute_mutation(
+            TWO_RATES_Q, {"tid": str(self.tenant.id)}, self.endpoint_path, user=me
+        )
+        assert res.errors is None, res.errors
+        eff = res.data["tenantFieldEfficiency"]
+        kpis = res.data["tenantConversionKpis"]
+        assert eff["total"]["sold"] == 78
+        assert kpis["pct"] is not None
+        assert eff["total"]["conversionPct"] == kpis["pct"]
+        assert eff["total"]["conversionSold"] == kpis["sold"]
+        assert eff["total"]["conversionBase"] == kpis["engagements"]
+        for part in ("topStores", "heatmap"):
+            assert sum(r["conversionSold"] for r in eff[part]) <= kpis["sold"]
+            assert sum(r["conversionBase"] for r in eff[part]) <= kpis["engagements"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("who", ["client", "staff"])
+    async def test_top_stores_keeps_stores_that_share_a_name_apart(self, who):
+        """One row per physical store, told apart by its town, and by its
+        street when two in one town share a name."""
+
+        def _seed():
+            kind = event_models.RequestType.objects.create(
+                name="Retail Sampling", tenant=self.tenant, created_by=self.sys
+            )
+            joes = event_models.Retailer.objects.create(
+                name="Joe's Liquor", tenant=self.tenant, created_by=self.sys
+            )
+            for day, address, sold in (
+                (5, "12 Oak St, Austin, TX 78701", "5"),
+                (6, "12 Oak St, Austin, TX 78701", "4"),
+                (7, "Joe's Liquor, 900 Elm St, Austin, TX 78702", "3"),
+                (8, "5 Pine St, Reno, NV 89501", "2"),
+            ):
+                recap = self._recap(day=day, sampled="30", sold=sold)
+                request = event_models.Request.objects.create(
+                    name="Joe's Liquor", retailer=joes, address=address,
+                    tenant=self.tenant, request_type=kind, created_by=self.sys,
+                )
+                event_models.Event.objects.filter(pk=recap.event.pk).update(
+                    request=request, retailer=joes, address=address
+                )
+            # A place that is not a store keeps its own name.
+            fair = self._recap(day=9, sampled="30", sold="1")
+            event_models.Event.objects.filter(pk=fair.event.pk).update(
+                name="10/9/2026 - 1 Fair Way, Austin, TX 78704 (BBQ Fest) · Event Activation",
+                address="1 Fair Way, Austin, TX 78704",
+            )
+            if who == "client":
+                return self._client_user()
+            return self.create_user(
+                username="s@gallery.com", email="s@gallery.com",
+                role=self.roles["spark_admin"], is_staff=True,
+            )
+
+        me = await sync_to_async(_seed)()
+        res = await self._execute_mutation(
+            EFF_Q, {"tid": str(self.tenant.id)}, self.endpoint_path, user=me
+        )
+        assert res.errors is None, res.errors
+        assert res.data["tenantFieldEfficiency"]["topStores"] == [
+            {"label": "Joe's Liquor — 12 Oak St, Austin, TX", "sold": 9},
+            {"label": "Joe's Liquor — 900 Elm St, Austin, TX", "sold": 3},
+            {"label": "Joe's Liquor — Reno, NV", "sold": 2},
+            {"label": "BBQ Fest", "sold": 1},
+        ]
+
+        # The other two store lists tell the same stores apart.
+        res = await self._execute_mutation(
+            STORE_NAMES_Q, {"tid": str(self.tenant.id)}, self.endpoint_path, user=me
+        )
+        assert res.errors is None, res.errors
+        joes = {
+            "Joe's Liquor — 12 Oak St, Austin, TX",
+            "Joe's Liquor — 900 Elm St, Austin, TX",
+            "Joe's Liquor — Reno, NV",
+        }
+        ranked = [r["label"] for r in res.data["tenantFieldEfficiency"]["topStores"]]
+        sampled = [r["label"] for r in res.data["tenantConsumerBreakdown"]["byStore"]]
+        for labels in (ranked, sampled):
+            assert joes <= set(labels)
+            assert len(labels) == len(set(labels))
+        matrix = res.data["tenantProgramDashboardInsights"]["storeActionMatrix"]["rows"]
+        assert {(r["storeName"], r["state"]) for r in matrix} >= {
+            ("Joe's Liquor — 12 Oak St, Austin", "TX"),
+            ("Joe's Liquor — 900 Elm St, Austin", "TX"),
+            ("Joe's Liquor", "NV"),
+        }
 
 
 ISSUE_M = """

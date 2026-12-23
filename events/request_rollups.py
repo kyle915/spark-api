@@ -7,6 +7,7 @@ request-type mix, or top upcoming retailers.
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import date, timezone as dt_timezone
 import uuid as uuid_mod
 
@@ -18,6 +19,8 @@ from django.db.models.functions import Coalesce, NullIf, Trim, TruncDate
 from events.distributor_scope import caller_distributor_ids
 from events.models import Request
 from events.queries import RequestQueriesService
+from events.retailer_aliases import accepted_alias_map
+from recaps.catalog_hygiene import clean_store_display_name
 from tenants.models import Tenant
 from utils.graphql.mixins import SELECTED_TENANT_HEADER
 from utils.graphql.permissions import IsClientOrSparkAdmin
@@ -26,6 +29,9 @@ from utils.graphql.territory import request_chains_q, request_states_q
 DATE_FIELD_SCHEDULED = "date"
 DATE_FIELD_CREATED = "created_at"
 TOP_RETAILERS_LIMIT = 10
+# The statuses of the request list's own "Active" filter, which a count of
+# what is coming up opens. Declined, cancelled and finished requests are not.
+ACTIVE_REQUEST_SLUGS = ("pending", "queue", "approved", "scheduled")
 
 
 @strawberry.type
@@ -89,6 +95,10 @@ def _compute_tenant_requests_rollup_uncached(
         deleted_at__isnull=True,
         **{f"{col}__isnull": False},
     )
+    if col == DATE_FIELD_SCHEDULED:
+        qs = qs.filter(status__slug__in=ACTIVE_REQUEST_SLUGS)
+    if distributor_ids:
+        qs = qs.filter(distributor_id__in=distributor_ids)
     if start_date is not None:
         qs = qs.filter(**{f"{col}__date__gte": start_date})
     if end_date is not None:
@@ -146,14 +156,25 @@ def _compute_tenant_requests_rollup_uncached(
             )
         )
         .exclude(_ret__isnull=True)
-        .values("_ret")
+        .values("_ret", "address")
         .annotate(c=Count("pk"))
-        .order_by("-c", "_ret")[:TOP_RETAILERS_LIMIT]
+        .order_by()
     )
+    # One row per chain, as the report's retailers are. Merged before the cut,
+    # or a chain typed five ways would lose its place to one typed once.
+    aliases = accepted_alias_map(tenant_id)
+    by_retailer: Counter[str] = Counter()
+    for row in retailer_rows:
+        typed = str(row["_ret"]).strip()
+        name = clean_store_display_name(
+            typed, aliases, strip_store_number=True, address=row["address"]
+        )
+        by_retailer[name or typed] += int(row["c"] or 0)
     top_retailers = [
-        RequestNamedBucket(name=str(row["_ret"]).strip(), count=int(row["c"] or 0))
-        for row in retailer_rows
-        if row.get("_ret") and int(row["c"] or 0) > 0
+        RequestNamedBucket(name=name, count=count)
+        for name, count in sorted(
+            by_retailer.items(), key=lambda kv: (-kv[1], kv[0].casefold())
+        )[:TOP_RETAILERS_LIMIT]
     ]
 
     return TenantRequestsRollup(
@@ -174,7 +195,14 @@ def compute_tenant_requests_rollup(
     chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
 ) -> TenantRequestsRollup:
-    """Aggregate live requests for one tenant in SQL without hydrating rows."""
+    """Aggregate live requests for one tenant in SQL without hydrating rows.
+
+    By scheduled date it counts what is still on the schedule, the same rows
+    as the request list's Active filter. By created date it counts every
+    request received.
+
+    ``distributor_ids`` keeps a distributor's login to its own requests, as
+    the request list does."""
     use_created = (date_field or "").strip().lower() in {
         "created_at",
         "createdat",
@@ -186,7 +214,8 @@ def compute_tenant_requests_rollup(
     norm_states = sorted({(s or "").strip().upper() for s in (states or []) if (s or "").strip()})
     norm_chains = sorted({(c or "").strip().casefold() for c in (chains or []) if (c or "").strip()})
     return cached_tenant_report(
-        "tenantRequestsRollup",
+        # v2: the scheduled counts leave out declined and cancelled requests.
+        "tenantRequestsRollup_v2",
         int(tenant_id),
         {
             "s": start_date.isoformat() if start_date else None,
@@ -223,7 +252,8 @@ class RequestRollupQueries:
         states: list[str] | None = None,
         chains: list[str] | None = None,
     ) -> TenantRequestsRollup:
-        """Server-computed request counts by day, type, and top retailers."""
+        """Request counts by day, type, and top retailers. By scheduled date
+        only active requests count; by created date, every request."""
         service = RequestQueriesService()
         try:
             resolved_tenant_id = await service.resolve_tenant_id(
@@ -237,7 +267,6 @@ class RequestRollupQueries:
         if resolved_tenant_id is None:
             return _empty_rollup()
         distributor_ids = await caller_distributor_ids(info, resolved_tenant_id)
-
         return await sync_to_async(
             lambda: compute_tenant_requests_rollup(
                 tenant_id=int(resolved_tenant_id),

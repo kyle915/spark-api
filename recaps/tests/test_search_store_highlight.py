@@ -759,7 +759,7 @@ class TestSearchStoreHighlight(AmbassadorsGraphQLTestCase):
         assert page["summary"] == (
             "Kroger has 4 approved recaps between October 5, 2026 and November 3, 2026. "
             "Those recaps recorded 400 consumers sampled and 65 units sold, "
-            "a conversion rate of 16.2%."
+            "a conversion rate of 16.2% (65 sold of 400 counted for conversion)."
         )
         for hidden in ("7,777", "7777", "8,888", "9,999", "6,666"):
             assert hidden not in page["summary"]
@@ -947,7 +947,8 @@ class TestSearchStoreHighlight(AmbassadorsGraphQLTestCase):
         assert brand["captionSource"] == "template"
         assert brand["caption"] == (
             "Kroger in Dallas, TX had 2 approved recaps in October 2026, "
-            "200 consumers sampled and 80 units sold, a 40% conversion. "
+            "200 consumers sampled and 80 units sold, "
+            "a 40% conversion on 200 counted for conversion. "
             "The recap this opens sampled 100 and sold 40."
         )
         # The whole comment from the recap the link opens, not a comment

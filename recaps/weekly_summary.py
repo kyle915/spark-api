@@ -1,16 +1,18 @@
-"""A written summary of a brand's week, drafted for Ignite staff.
+"""A written summary of a brand's week, for the brand to read.
 
 Each brand gets a few short paragraphs about the last finished week,
 Monday to Sunday by event date: what ran, the headline numbers, what
-consumers said, and anything the brand should look at. Staff read the
-draft, edit it, mark it reviewed, and can email the branded HTML to brand
-recipients via ``send_weekly_client_summary`` (stamps ``sent_at`` /
-``sent_by`` / ``sent_to``).
+consumers said, and anything the brand should look at. A weekly one is
+published to the brand's dashboard as soon as it is written; staff can edit
+it, put it back to draft, and email the branded HTML to brand recipients via
+``send_weekly_client_summary`` (stamps ``sent_at`` / ``sent_by`` /
+``sent_to``). A monthly one stays a draft until staff review it.
 
 How it differs from :mod:`recaps.weekly_narration` (the ops paragraph on the
 dashboard): that one is written for Ignite, about FILED recaps, from the
 insight buckets. This one is written to be passed on to the brand, so it is
-built only from what the brand is shown:
+built only from what the brand is shown (and read back through
+:mod:`recaps.client_text`, which keeps notes to staff away from the brand):
 
 * the numbers are the dashboard's own roll-ups over the week
   (:func:`recaps.tenant_overview._tenant_kpi_totals_window`,
@@ -22,6 +24,9 @@ built only from what the brand is shown:
 * the comments are those of approved, unarchived recaps under a live
   request, with ambassador names, emails and phone numbers taken out
   (:func:`recaps.feedback_themes.gather_comments`).
+
+Each figure is handed over once, under one label, so the text cannot print
+the same number twice as if it were two results.
 
 When the model cannot be reached no draft is stored and the caller is told
 it is not available.
@@ -44,6 +49,7 @@ from django.db import connection, transaction
 from django.db.models import Count, Max
 from django.utils import timezone
 
+from recaps.client_text import sentences, split_staff_notes
 from recaps.consumer_breakdown import (
     KIND_NAMED,
     KIND_VENUE,
@@ -66,6 +72,7 @@ from recaps.tenant_overview import (
     _tenant_event_recap_counts_window,
     _tenant_kpi_totals_window,
     tenant_conversion_kpis,
+    thin_period,
 )
 from recaps.weekly_narration import (
     numbers_are_grounded,
@@ -100,11 +107,26 @@ REASON_SEND_FAILED = "Could not send the summary email. Try again."
 MAX_SEND_RECIPIENTS = 20
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
+_TO_THE_BRAND = (
+    "The brand reads exactly what you write. Write to the brand in plain, "
+    "short sentences. Never address or mention Ignite staff, and never add a "
+    "note, instruction, reminder or comment about FACTS or this request. "
+    "State each figure once: do not repeat a total in a later sentence. Name "
+    "each store or chain once, exactly as FACTS spells it. A row of stores is "
+    "one retailer with all of its stores added together, so call it a "
+    "retailer, not a store; store_count is the number of stores. "
+    "conversion_counted_on is not always people, so call it 'counted for "
+    "conversion', never consumers or samples, and give the conversion percent "
+    "only with the counts listed beside it. When FACTS has comparison_note, "
+    "do not call anything a rise, a drop or a trend. "
+)
+
 _SYSTEM = (
     "You write a short summary of one week of a brand's in-store sampling "
-    "program. Ignite staff will check it and pass it on to the brand, so "
-    "write to the brand in plain, short sentences. Use ONLY what is in "
-    "FACTS. Copy every number exactly as given, with the label it has; never "
+    "program. "
+    + _TO_THE_BRAND
+    + "Use ONLY what is in FACTS. Copy "
+    "every number exactly as given, with the label it has; never "
     "add, subtract, average, round or estimate, and never write a number "
     "that is not in FACTS. Write three or four short paragraphs separated by "
     "a blank line, in this order: what ran (events and where), the headline "
@@ -117,15 +139,26 @@ _SYSTEM = (
 )
 
 
+# Saved beside a summary's facts (the model never sees it). Change it when
+# ``week_facts`` renames a key or groups a list differently, so that weeks
+# already published are not rewritten for it.
+FACTS_FORMAT_KEY = "facts_format"
+FACTS_FORMAT = "one-row-per-chain"
+
+_DATE_RE = re.compile(
+    r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}\b(?:,\s*\d{4})?"
+)
+
 PERIOD_WEEK = "week"
 PERIOD_MONTH = "month"
 PERIODS = (PERIOD_WEEK, PERIOD_MONTH)
 
 _SYSTEM_MONTH = (
     "You draft a short monthly email from Ignite to a brand about its "
-    "in-store sampling program. Ignite staff will check it before anyone "
-    "sees it, so write to the brand in plain, short sentences. Use ONLY "
-    "what is in FACTS. Copy every number exactly as given, with the label "
+    "in-store sampling program. "
+    + _TO_THE_BRAND
+    + "Use ONLY what is in FACTS. Copy "
+    "every number exactly as given, with the label "
     "it has; never add, subtract, average, round or estimate, and never "
     "write a number that is not in FACTS. Start with the line 'Hi team,' "
     "then three or four short paragraphs separated by a blank line, in this "
@@ -209,6 +242,16 @@ def _week_label(start: date, end: date) -> str:
     return f"{start.strftime('%b %-d')} to {end.strftime('%b %-d, %Y')}"
 
 
+def samples_handed_out(kpis, sampled: int) -> int | None:
+    """Samples handed out, only when that is a figure of its own. A program
+    that records consumers sampled counts one sample per person, so there it
+    is ``consumers_sampled`` again under a second name."""
+    samples = int(kpis.samples_distributed or 0)
+    if int(kpis.consumers_reached or 0) or samples == sampled:
+        return None
+    return samples or None
+
+
 def week_facts(
     tenant_id: int, start: date, end: date, period: str = PERIOD_WEEK
 ) -> dict:
@@ -220,6 +263,7 @@ def week_facts(
     events, recaps = _tenant_event_recap_counts_window(tenant_id, window)
     kpis = _tenant_kpi_totals_window(tenant_id, window)
     breakdown = tenant_consumer_breakdown(tenant_id, start, end)
+    sampled = int(breakdown["total"])
 
     facts: dict = {
         "brand": Tenant.objects.filter(id=tenant_id).values_list("name", flat=True).first()
@@ -227,24 +271,17 @@ def week_facts(
         period: _period_label(period, start, end),
         "events_run": events,
         "approved_recaps": recaps,
-        "consumers_sampled": int(breakdown["total"]),
     }
     for label, value in (
-        ("samples_handed_out", kpis.samples_distributed),
+        # Left out when no recap recorded it: "sampled 0 consumers" is wrong
+        # for a program that only counts samples handed out.
+        ("consumers_sampled", sampled),
+        ("samples_handed_out", samples_handed_out(kpis, sampled)),
         ("units_sold", kpis.products_sold),
         ("first_time_consumers", kpis.first_time_consumers),
     ):
         if value:
             facts[label] = int(value)
-
-    conversion = tenant_conversion_kpis(tenant_id, start, end)
-    if conversion.get("pct") is not None and conversion.get("sold"):
-        facts["conversion"] = {
-            "conversion_percent": conversion["pct"],
-            "units_sold": conversion["sold"],
-            "sampled_at_those_events": conversion["engagements"],
-            "note": "Conversion counts retail and on-premise events only.",
-        }
 
     try:
         from recaps.tenant_overview import tenant_channel_split
@@ -257,8 +294,6 @@ def week_facts(
                 "in_store_and_on_premise": {
                     "events": ch_split["store_events"],
                     "consumers_sampled": ch_split["store_sampled"],
-                    "units_sold": ch_split["store_units_sold"],
-                    "conversion_percent": ch_split["store_conversion_pct"],
                     **(
                         {"account_spend": ch_split["onprem_account_spend"]}
                         if ch_split["onprem_account_spend"] > 0
@@ -270,7 +305,11 @@ def week_facts(
                     "consumers_sampled": ch_split["field_sampled"],
                     "people_engaged": ch_split["field_people_engaged"],
                     **(
-                        {"samples_per_hour": ch_split["field_samples_per_hour"]}
+                        {
+                            "samples_per_scheduled_or_clocked_hour": ch_split[
+                                "field_samples_per_hour"
+                            ]
+                        }
                         if ch_split["field_samples_per_hour"] is not None
                         else {}
                     ),
@@ -279,6 +318,24 @@ def week_facts(
     except Exception:  # noqa: BLE001
         pass
 
+    conversion = tenant_conversion_kpis(tenant_id, start, end)
+    if conversion.get("pct") is not None and conversion.get("sold"):
+        facts["conversion"] = {
+            "conversion_percent": conversion["pct"],
+            "covers": "retail and on-premise events only",
+        }
+        # A count already stated above is not listed a second time.
+        in_store = (facts.get("channel_split") or {}).get("in_store_and_on_premise") or {}
+        if conversion["sold"] != facts.get("units_sold"):
+            facts["conversion"]["units_sold"] = conversion["sold"]
+        if conversion["engagements"] not in (
+            facts.get("consumers_sampled"),
+            facts.get("samples_handed_out"),
+            in_store.get("consumers_sampled"),
+        ):
+            facts["conversion"]["conversion_counted_on"] = conversion["engagements"]
+
+    # One row per chain, as the dashboard lists them.
     stores = [r for r in breakdown["by_retailer"] if r["kind"] in LABELED_KINDS][:MAX_STORES]
     if stores:
         facts["stores"] = [
@@ -299,17 +356,27 @@ def week_facts(
         facts["state_count"] = len(states)
 
     prev_start, prev_end = _previous_period(period, start, end)
-    prev_events, _prev_recaps = _tenant_event_recap_counts_window(
+    prev_events, prev_recaps = _tenant_event_recap_counts_window(
         tenant_id, _inclusive_dates_to_window(prev_start, prev_end)
     )
     if prev_events:
-        facts[f"previous_{period}"] = {
+        previous = facts[f"previous_{period}"] = {
             period: _period_label(period, prev_start, prev_end),
             "events_run": prev_events,
-            "consumers_sampled": int(
-                tenant_consumer_breakdown(tenant_id, prev_start, prev_end)["total"]
-            ),
         }
+        prev_sampled = int(tenant_consumer_breakdown(tenant_id, prev_start, prev_end)["total"])
+        if prev_sampled:
+            previous["consumers_sampled"] = prev_sampled
+        thin = thin_period(
+            (_period_label(period, start, end), recaps),
+            (_period_label(period, prev_start, prev_end), prev_recaps),
+        )
+        if thin is not None:
+            label, count = thin
+            facts["comparison_note"] = (
+                f"{label} had only {count} approved {'recap' if count == 1 else 'recaps'}, "
+                "too few to compare."
+            )
 
     comments, _cut = gather_comments(tenant_id, start, end)
     kinds = {KIND_DECLINE: "reason given for not buying", KIND_QUESTION: "question asked"}
@@ -363,11 +430,9 @@ def fallback_weekly_summary(facts: dict, period: str = PERIOD_WEEK) -> str:
         for s in (facts.get("states") or [])
         if isinstance(s, dict) and s.get("state")
     ]
-    store_names = [
-        str(s.get("store")).strip()
-        for s in (facts.get("stores") or [])
-        if isinstance(s, dict) and s.get("store")
-    ]
+    stores = [
+        s for s in (facts.get("stores") or []) if isinstance(s, dict) and s.get("store")
+    ][:3]
 
     p1 = f"{brand} ran {events_run} {event_word}"
     if span:
@@ -376,16 +441,21 @@ def fallback_weekly_summary(facts: dict, period: str = PERIOD_WEEK) -> str:
         p1 += f" across {', '.join(state_codes)}."
     else:
         p1 += "."
-    if store_names:
-        p1 += f" Listed locations included {', '.join(store_names[:3])}."
+    if stores:
+        # A row is a chain with all of its stores.
+        kind = "Locations" if any(s.get("event_venue") for s in stores) else "Retailers"
+        p1 += f" {kind} included {', '.join(str(s['store']).strip() for s in stores)}."
 
-    sampled = int(facts.get("consumers_sampled") or 0)
-    metric_parts = [f"sampled {sampled} consumers"]
+    metric_parts = []
+    if int(facts.get("consumers_sampled") or 0):
+        metric_parts.append(f"sampled {int(facts['consumers_sampled'])} consumers")
     if "samples_handed_out" in facts:
         metric_parts.append(f"handed out {facts['samples_handed_out']} samples")
     if "units_sold" in facts:
         metric_parts.append(f"sold {facts['units_sold']} units")
-    if len(metric_parts) == 1:
+    if not metric_parts:
+        p2 = "The approved recaps show no consumers sampled and no units sold."
+    elif len(metric_parts) == 1:
         p2 = f"The program {metric_parts[0]}."
     elif len(metric_parts) == 2:
         p2 = f"The program {metric_parts[0]} and {metric_parts[1]}."
@@ -395,12 +465,15 @@ def fallback_weekly_summary(facts: dict, period: str = PERIOD_WEEK) -> str:
         p2 += f" First-time consumers totaled {facts['first_time_consumers']}."
     conv = facts.get("conversion")
     if isinstance(conv, dict) and conv.get("conversion_percent") is not None:
-        p2 += (
-            f" Conversion was {conv['conversion_percent']}%, based on "
-            f"{conv['units_sold']} units sold across "
-            f"{conv['sampled_at_those_events']} consumers sampled at retail and "
-            "on-premise events."
-        )
+        p2 += f" Conversion was {conv['conversion_percent']}% at retail and on-premise events"
+        sold, counted = conv.get("units_sold"), conv.get("conversion_counted_on")
+        if sold and counted:
+            p2 += f", {sold} sold of {counted} counted for conversion"
+        elif sold:
+            p2 += f", on {sold} units sold there"
+        elif counted:
+            p2 += f", on {counted} counted for conversion"
+        p2 += "."
     ch_split = facts.get("channel_split")
     if isinstance(ch_split, dict):
         store_lane = ch_split.get("in_store_and_on_premise") or {}
@@ -410,11 +483,13 @@ def fallback_weekly_summary(facts: dict, period: str = PERIOD_WEEK) -> str:
             f_ev = int(field_lane["events"])
             s_sm = int(store_lane.get("consumers_sampled") or 0)
             f_sm = int(field_lane.get("consumers_sampled") or 0)
-            field_rate = field_lane.get("samples_per_hour")
-            rate_txt = f" ({field_rate} samples/hr)" if field_rate else ""
+            field_rate = field_lane.get("samples_per_scheduled_or_clocked_hour")
+            rate_txt = (
+                f" ({field_rate} samples per scheduled or clocked hour)" if field_rate else ""
+            )
             p2 += (
                 f" By channel, in-store and on-premise samplings accounted for "
-                f"{s_sm} sampled across {s_ev} {'demo' if s_ev == 1 else 'demos'}, "
+                f"{s_sm} sampled across {s_ev} {'event' if s_ev == 1 else 'events'}, "
                 f"while field events reached {f_sm} sampled across {f_ev} "
                 f"{'event' if f_ev == 1 else 'events'}{rate_txt}."
             )
@@ -429,47 +504,82 @@ def fallback_weekly_summary(facts: dict, period: str = PERIOD_WEEK) -> str:
         prev_word = "event" if prev_events == 1 else "events"
         prev_span = prev.get(period) or f"the previous {period}"
         prep = "From" if period == PERIOD_WEEK else "In"
-        paragraphs.append(
-            f"{prep} {prev_span}, the program ran {prev_events} {prev_word} and "
-            f"sampled {prev['consumers_sampled']} consumers."
-        )
+        before = f"{prep} {prev_span}, the program ran {prev_events} {prev_word}"
+        if prev.get("consumers_sampled"):
+            before += f" and sampled {prev['consumers_sampled']} consumers"
+        paragraphs.append(f"{before}.")
 
     return "\n\n".join(paragraphs)
+
+
+def _repeated_totals(body: str, facts: dict) -> list[str]:
+    """Headline totals that ``body`` states in more than one sentence, which
+    reads as two results. Small numbers are left alone: they also turn up as
+    dates and other counts."""
+    pieces = [_DATE_RE.sub("", s) for line in body.split("\n") for s in sentences(line)]
+    repeated = []
+    for key in ("consumers_sampled", "samples_handed_out", "units_sold"):
+        value = int(facts.get(key) or 0)
+        if value < 10:
+            continue
+        shown = re.compile(rf"(?<![\d.,])(?:{value}|{value:,})(?![\d%]|[.,]\d)")
+        if sum(1 for piece in pieces if shown.search(piece)) > 1:
+            repeated.append(str(value))
+    return repeated
 
 
 def compose_summary(
     facts: dict, period: str = PERIOD_WEEK
 ) -> tuple[str | None, str | None]:
-    """``(body, None)``, or ``(None, reason)`` when no draft can be kept."""
+    """``(body, None)``, or ``(None, reason)`` when no draft can be kept.
+
+    A draft with a number that is not in the facts is never kept. One that
+    holds a note to staff, or states a total twice, gets one more try; after
+    that it is kept without the note."""
     if not int(facts.get("approved_recaps") or 0):
         return None, REASON_NO_RECAPS
     system = _SYSTEM_MONTH if period == PERIOD_MONTH else _SYSTEM
     base_user = "FACTS:\n" + json.dumps(facts, indent=2, ensure_ascii=False)
     user = base_user
-    # One more try when a draft holds a number that is not in the facts,
-    # naming the exact offending tokens so the model can strip them.
+    usable: str | None = None
+    # One more try, naming exactly what was wrong so the model can fix it.
     for _attempt in range(2):
         try:
             text = generate_summary(system, user, service_tier="flex")
         except AiUnavailable:
-            return None, REASON_UNAVAILABLE
+            return (usable, None) if usable else (None, REASON_UNAVAILABLE)
         except Exception:  # noqa: BLE001
             logger.exception("weekly summary: model call failed")
-            return None, REASON_UNAVAILABLE
-        body = _tidy(text or "")
-        if not body:
-            return None, REASON_UNAVAILABLE
+            return (usable, None) if usable else (None, REASON_UNAVAILABLE)
+        body, notes = split_staff_notes(_tidy(text or ""))
+        if not body and not notes:
+            return (usable, None) if usable else (None, REASON_UNAVAILABLE)
+        problems = []
         offenders = ungrounded_tokens(body, facts)
-        if not offenders:
-            return body, None
-        user = (
-            base_user
-            + "\n\nIMPORTANT: Your previous draft included numbers or terms not "
-            f"present in FACTS ({', '.join(offenders)}). Rewrite the summary "
-            "using ONLY exact numbers that appear verbatim in FACTS. Never count "
-            "items, derive new percentages, or write any number not in FACTS."
-        )
-    return None, REASON_UNGROUNDED
+        if offenders:
+            problems.append(
+                "Your previous draft included numbers or terms not "
+                f"present in FACTS ({', '.join(offenders)}). Rewrite the summary "
+                "using ONLY exact numbers that appear verbatim in FACTS. Never count "
+                "items, derive new percentages, or write any number not in FACTS."
+            )
+        if notes:
+            problems.append(
+                "Your previous draft held a note to staff "
+                f"({' '.join(notes)}). The brand reads this text. Leave the note out."
+            )
+        repeated = _repeated_totals(body, facts)
+        if repeated:
+            problems.append(
+                "Your previous draft stated the same total in more than one "
+                f"sentence ({', '.join(repeated)}). State each total once."
+            )
+        if body and not offenders:
+            usable = body
+        if not problems:
+            break
+        user = f"{base_user}\n\nIMPORTANT: {' '.join(problems)}"
+    return (usable, None) if usable else (None, REASON_UNGROUNDED)
 
 
 def generate_summary_draft(
@@ -524,13 +634,29 @@ def generate_summary_draft(
                 if auto_publish
                 else TenantWeeklySummary.STATUS_DRAFT
             ),
-            "facts": facts,
+            "facts": {**facts, FACTS_FORMAT_KEY: FACTS_FORMAT},
             "generated_at": now,
             "reviewed_by": None,
             "reviewed_at": now if auto_publish else None,
         },
     )
     return row, None
+
+
+def _facts_changed(stored: dict, fresh: dict) -> bool:
+    """True when the week's results moved since its summary was published.
+
+    A row stored under another ``FACTS_FORMAT`` differs from ``fresh`` in key
+    names and in how stores are grouped even when nothing happened, and a
+    published week must not be rewritten for that. Only the results that mean
+    the same in every format are compared there."""
+    stored = dict(stored)
+    if stored.pop(FACTS_FORMAT_KEY, None) == FACTS_FORMAT:
+        return stored != fresh
+    return any(
+        int(stored.get(key) or 0) != int(fresh.get(key) or 0)
+        for key in ("approved_recaps", "events_run", "consumers_sampled", "units_sold")
+    )
 
 
 def _is_auto_refreshable_summary(row) -> bool:
@@ -697,7 +823,7 @@ def generate_week_drafts(
                 continue
 
             new_facts = week_facts(tenant.id, start, end, period)
-            if new_facts == (existing_row.facts or {}):
+            if not _facts_changed(existing_row.facts or {}, new_facts):
                 entry["result"] = "exists"
                 results.append(entry)
                 continue
@@ -922,14 +1048,22 @@ class WeeklyClientSummary:
             logger.exception("weekly summary brand text failed id=%s", self.id)
             return None
 
-    @strawberry.field
-    async def held_back(self) -> list[str]:
-        """The sentences of ``text`` the brand is not given."""
+    async def _held_back(self) -> list[str]:
         try:
             return (await sync_to_async(self._split, thread_sensitive=True)())[1]
         except Exception:  # noqa: BLE001
             logger.exception("weekly summary held-back lines failed id=%s", self.id)
             return []
+
+    @strawberry.field
+    async def held_back(self) -> list[str]:
+        """The sentences of ``text`` the brand is not given."""
+        return await self._held_back()
+
+    @strawberry.field
+    async def staff_notes(self) -> list[str]:
+        """``heldBack`` under the name the staff page reads."""
+        return await self._held_back()
 
 
 @strawberry.type

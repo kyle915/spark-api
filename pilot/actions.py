@@ -17,7 +17,7 @@ import openpyxl
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 
-from brand_insights.facts import store_identity
+from brand_insights.facts import SavedKeys, store_identity
 from brand_insights.models import BrandInsight
 from events.models import (
     Event,
@@ -28,7 +28,7 @@ from events.models import (
     Retailer,
     SchedulingStatus,
 )
-from events.retailer_aliases import chain_key as make_chain_key
+from events.retailer_aliases import accepted_alias_map, chain_key as make_chain_key
 from utils.csv_safety import safe_csv_row
 from pilot.costs import compute_visit_cost_summary, quantize_money
 from pilot.entitlements import (
@@ -40,6 +40,7 @@ from pilot.models import (
     CanonicalVisit,
     ProviderAssignment,
     ProviderOrganization,
+    RetailerSalesRow,
     StoreRecommendationAction,
     WorkspaceMembership,
 )
@@ -58,8 +59,11 @@ from pilot.visible_rows import (
     visits_listed,
 )
 from pilot.workspaces import _mint_submission_code
+from recaps.catalog_hygiene import clean_store_display_name
+from recaps.chain_names import chain_label, in_chains
 from recaps.models import CustomRecap, CustomRecapFile
 from tenants.models import Tenant, User
+from utils.graphql.ba_privacy import shown_contacts, shown_user_contact, viewer_for
 
 
 def parse_brand_insight_id(raw_id: str | int | None) -> int | None:
@@ -74,13 +78,19 @@ def parse_brand_insight_id(raw_id: str | int | None) -> int | None:
 
 
 def _compute_known_stores_map(tenant_id: int) -> dict[str, dict[str, Any]]:
-    """Preload canonical store metadata once for a tenant workspace using scalar rows."""
+    """Preload canonical store metadata once for a tenant workspace using scalar rows.
+
+    Keyed by today's key; ``store_key`` is the one the store was first saved
+    under, so an action taken twice is still found by its key."""
     known_stores: dict[str, dict[str, Any]] = {}
+    aliases = accepted_alias_map(tenant_id)
+    keys = SavedKeys(accepted_alias_map(tenant_id, spellings=False))
 
     for (
-        store_key,
+        saved_key,
         store_label,
-        chain_key,
+        saved_chain_key,
+        saved_chain,
         retailer_id,
         address,
         market,
@@ -89,10 +99,12 @@ def _compute_known_stores_map(tenant_id: int) -> dict[str, dict[str, Any]]:
     ) in (
         CanonicalVisit.objects.filter(tenant_id=tenant_id)
         .exclude(store_key="")
+        .order_by("id")
         .values_list(
             "store_key",
             "store_label",
             "chain_key",
+            "chain_label",
             "retailer_id",
             "address",
             "market",
@@ -101,17 +113,29 @@ def _compute_known_stores_map(tenant_id: int) -> dict[str, dict[str, Any]]:
         )
         .iterator(chunk_size=2000)
     ):
-        known_stores.setdefault(
+        store_key = keys.store(saved_key, saved_chain or store_label)
+        store = known_stores.setdefault(
             store_key,
             {
-                "store_key": store_key,
-                "store_label": store_label or address or store_key,
-                "chain_key": chain_key or make_chain_key(store_label),
+                "store_key": saved_key,
+                "store_label": clean_store_display_name(store_label, aliases)
+                or address
+                or saved_key,
+                "chain_key": keys.chain(saved_chain_key, saved_chain)
+                or make_chain_key(store_label),
                 "retailer_id": retailer_id,
                 "address": address or "",
                 "market": market or city or state_code or "",
+                # Every key the store goes by, today's first, and what its
+                # chain is saved under.
+                "all_keys": [store_key],
+                "saved_chain_keys": [],
             },
         )
+        if saved_key not in store["all_keys"]:
+            store["all_keys"].append(saved_key)
+        if saved_chain_key and saved_chain_key not in store["saved_chain_keys"]:
+            store["saved_chain_keys"].append(saved_chain_key)
 
     for r_id, r_name, r_address, loc_name, state_code in (
         Retailer.objects.filter(tenant_id=tenant_id)
@@ -124,17 +148,34 @@ def _compute_known_stores_map(tenant_id: int) -> dict[str, dict[str, Any]]:
             r_name, r_address or "", rcity, rstate
         )
         if s_key:
-            known_stores.setdefault(
-                s_key,
+            store_key = keys.store(s_key, r_name)
+            store = known_stores.setdefault(
+                store_key,
                 {
                     "store_key": s_key,
-                    "store_label": s_label or r_name,
-                    "chain_key": c_key or make_chain_key(r_name),
+                    "store_label": clean_store_display_name(s_label, aliases) or r_name,
+                    "chain_key": keys.chain(c_key, r_name) or make_chain_key(r_name),
                     "retailer_id": r_id,
                     "address": r_address or "",
                     "market": rcity or rstate or "",
+                    "all_keys": [store_key],
+                    "saved_chain_keys": [],
                 },
             )
+            if s_key not in store["all_keys"]:
+                store["all_keys"].append(s_key)
+            if c_key and c_key not in store["saved_chain_keys"]:
+                store["saved_chain_keys"].append(c_key)
+
+    for saved_key, store_label in (
+        RetailerSalesRow.objects.filter(tenant_id=tenant_id)
+        .exclude(store_key="")
+        .values_list("store_key", "store_label")
+        .distinct()
+    ):
+        store = known_stores.get(keys.store(saved_key, store_label))
+        if store is not None and saved_key not in store["all_keys"]:
+            store["all_keys"].append(saved_key)
 
     return known_stores
 
@@ -144,7 +185,7 @@ def build_known_stores_map(tenant: Tenant) -> dict[str, dict[str, Any]]:
     from recaps.report_cache import cached_tenant_report
 
     return cached_tenant_report(
-        "known_stores_map",
+        "known_stores_map_v2",
         int(tenant.id),
         {},
         lambda: _compute_known_stores_map(int(tenant.id)),
@@ -152,6 +193,26 @@ def build_known_stores_map(tenant: Tenant) -> dict[str, dict[str, Any]]:
         deepcopy_result=False,
         domain="pilot_pos",
     )
+
+
+def known_store(
+    known_stores: dict[str, dict[str, Any]], key: str
+) -> dict[str, Any] | None:
+    """A store by its key today, or by one it was saved under before."""
+    return known_stores.get(key) or next(
+        (s for s in known_stores.values() if is_store(s, key)), None
+    )
+
+
+def is_store(store: dict[str, Any], key: str) -> bool:
+    """Is ``key`` one this store goes by today or was saved under before?"""
+    return key == store["store_key"] or key in store.get("all_keys", ())
+
+
+def saved_store_keys(known_stores: dict[str, dict[str, Any]], key: str) -> list[str]:
+    """Every key one store's visits and sales rows may be saved under."""
+    store = known_store(known_stores, key)
+    return store["all_keys"] if store else [key]
 
 
 def eligible_stores_for_insight(
@@ -171,8 +232,9 @@ def eligible_stores_for_insight(
 
     if scope.startswith("store:"):
         target_key = scope[len("store:") :]
-        if target_key in known_stores:
-            return [known_stores[target_key]]
+        store = known_store(known_stores, target_key)
+        if store is not None:
+            return [store]
         return [
             {
                 "store_key": target_key,
@@ -189,7 +251,7 @@ def eligible_stores_for_insight(
         matches = [
             s
             for s in known_stores.values()
-            if s["chain_key"] == target_chain
+            if s["chain_key"] == target_chain or target_chain in s["saved_chain_keys"]
         ]
         matches.sort(key=lambda item: item["store_label"])
         return matches
@@ -210,7 +272,7 @@ def build_store_evidence_batch(
 ) -> dict[int, dict[str, Any]]:
     """Batch-assemble store cost + POS + visit count snapshots for a list of
     insights in O(1) queries instead of scanning visits/POS per insight."""
-    from pilot.models import CrewPurchaseAdjustment, RetailerSalesImport, RetailerSalesRow
+    from pilot.models import CrewPurchaseAdjustment, RetailerSalesImport
 
     store_insights = [
         ins
@@ -223,7 +285,15 @@ def build_store_evidence_batch(
     if not access.can_view_brand_consolidated:
         return {}
 
-    store_keys = {ins.scope_key[len("store:") :] for ins in store_insights}
+    # Visits and sales rows of one store may be saved under several keys.
+    known_stores = build_known_stores_map(access.tenant)
+    saved_keys = {
+        ins.scope_key[len("store:") :]: saved_store_keys(
+            known_stores, ins.scope_key[len("store:") :]
+        )
+        for ins in store_insights
+    }
+    store_keys = {key for keys in saved_keys.values() for key in keys}
     min_visit_start = min(
         ins.period_start - timedelta(days=60) for ins in store_insights
     )
@@ -287,7 +357,7 @@ def build_store_evidence_batch(
         incomplete_cost = False
         rep_units = 0
         matched_visits = 0
-        for v, csum in visits_by_store.get(sk, []):
+        for v, csum in (pair for key in saved_keys[sk] for pair in visits_by_store.get(key, [])):
             if v_start <= v.visit_date <= v_end:
                 matched_visits += 1
                 supported_cost += csum.supported_cost
@@ -299,19 +369,19 @@ def build_store_evidence_batch(
         if has_active_pos:
             p_start = ins.period_start - timedelta(days=28)
             p_end = ins.period_end
-            cell_map: dict[tuple[int, date], RetailerSalesRow] = {}
-            for r in pos_rows_by_store.get(sk, []):
+            cell_map: dict[tuple[str, int, date], RetailerSalesRow] = {}
+            for r in (r for key in saved_keys[sk] for r in pos_rows_by_store.get(key, [])):
                 if r.week_start is not None and p_start <= r.week_start <= p_end:
                     assert r.product_id is not None
-                    cell_map[(r.product_id, r.week_start)] = r
+                    cell_map[(r.store_key, r.product_id, r.week_start)] = r
             if cell_map:
                 adj_pos_units = sum(
                     max(
                         int(r.register_units or 0)
-                        - crew_map.get((sk, pid, wk), 0),
+                        - crew_map.get((key, pid, wk), 0),
                         0,
                     )
-                    for (pid, wk), r in cell_map.items()
+                    for (key, pid, wk), r in cell_map.items()
                 )
 
         result[ins.id] = {
@@ -339,7 +409,9 @@ def build_store_evidence_for_insight(
         )
         .prefetch_related(cost_lines_prefetch(every_recap=access.sees_every_recap))
         .filter(
-            store_key=store_key,
+            store_key__in=saved_store_keys(
+                build_known_stores_map(access.tenant), store_key
+            ),
             visit_date__gte=insight.period_start - timedelta(days=60),
             visit_date__lte=insight.period_end,
         )
@@ -481,16 +553,18 @@ def create_store_recommendation_action(
             raise ValueError(
                 "Chain-scoped findings require selecting an eligible store before acting."
             )
-        chosen = next(
-            (s for s in eligible if s["store_key"] == selected_store_key), None
-        )
+        chosen = next((s for s in eligible if is_store(s, selected_store_key)), None)
         if chosen is None:
             raise ValueError(
                 f"Store '{selected_store_key}' is not an eligible store for finding {insight.scope_key}."
             )
     else:
         chosen = eligible[0]
-        if selected_store_key and selected_store_key != chosen["store_key"]:
+        if (
+            selected_store_key
+            and selected_store_key != insight.scope_key.partition(":")[2]
+            and not is_store(chosen, selected_store_key)
+        ):
             raise ValueError(
                 f"Store '{selected_store_key}' does not match finding store '{chosen['store_key']}'."
             )
@@ -1145,7 +1219,7 @@ def saved_action_records(
     Ignite staff read what was saved. The evidence of a decision was added up
     from every visit of the store with the access of whoever decided, so the
     others read the decision without it. They keep the numbers of a return
-    visit that they may open.
+    visit that they may open, and read who did what as they read the owner.
     """
     if access.sees_every_recap:
         return {
@@ -1155,6 +1229,10 @@ def saved_action_records(
             for a in actions
         }
     visits = _open_return_visits(access, actions)
+    named = shown_contacts(
+        viewer_for(staff=False),
+        [v for a in actions for e in a.history_log or [] for v in e.values()],
+    )
     return {
         a.id: SavedRecord(
             {
@@ -1163,7 +1241,10 @@ def saved_action_records(
                 if k != "evidence_at_decision"
             },
             _with_open_numbers(a.outcome_summary or {}, visits.get(a.id)),
-            [_with_open_numbers(e, visits.get(a.id)) for e in a.history_log or []],
+            [
+                {k: named(v) for k, v in _with_open_numbers(e, visits.get(a.id)).items()}
+                for e in a.history_log or []
+            ],
         )
         for a in actions
     }
@@ -1197,6 +1278,8 @@ def build_weekly_buyer_store_report(
     )
     from utils.graphql.territory import normalize_chains, normalize_states
 
+    # A report that is emailed to the brand is built with staff access.
+    viewer = viewer_for(staff=access.sees_every_recap)
     norm_states = normalize_states(states)
     norm_chains = normalize_chains(chains)
 
@@ -1225,6 +1308,11 @@ def build_weekly_buyer_store_report(
         )
     drop_hidden_numbers(visits_qs)
     fill_visit_outcomes(visits_qs, outcomes)
+    # Visits, sales, findings and actions were saved under the name each was
+    # typed with; all of them meet under today's keys.
+    aliases = accepted_alias_map(access.tenant.id)
+    keys = SavedKeys(accepted_alias_map(access.tenant.id, spellings=False))
+    keys.restate(visits_qs)
     if market_filter:
         mf = market_filter.strip().lower()
         visits_qs = [
@@ -1238,13 +1326,12 @@ def build_weekly_buyer_store_report(
         visits_qs = list(visits_qs)
 
     if retailer_filter:
-        rf = retailer_filter.strip().lower()
         visits_qs = [
             v
             for v in visits_qs
-            if rf in (v.chain_label or "").lower()
-            or rf in (v.store_label or "").lower()
-            or rf == (v.chain_key or "").lower()
+            if in_chains(
+                v.chain_label or v.store_label, [retailer_filter], aliases, v.address
+            )
         ]
 
     if norm_states:
@@ -1259,16 +1346,10 @@ def build_weekly_buyer_store_report(
             in st_set
         ]
     if norm_chains:
-        ch_low = [c.casefold() for c in norm_chains]
         visits_qs = [
             v
             for v in visits_qs
-            if any(
-                ch in (v.chain_label or "").casefold()
-                or ch in (v.store_label or "").casefold()
-                or ch in (v.chain_key or "").casefold()
-                for ch in ch_low
-            )
+            if in_chains(v.chain_label or v.store_label, norm_chains, aliases, v.address)
         ]
 
     pos_data = build_retailer_pos_measurement(
@@ -1281,7 +1362,7 @@ def build_weekly_buyer_store_report(
     pos_by_store: dict[str, dict[str, Any]] = {}
     if pos_data["available"]:
         for sw in pos_data["store_weeks"]:
-            sk = sw["store_key"]
+            sk = keys.store(sw["store_key"], sw.get("store_label"))
             b = pos_by_store.setdefault(
                 sk,
                 {
@@ -1310,17 +1391,17 @@ def build_weekly_buyer_store_report(
     chain_insights: dict[str, BrandInsight] = {}
     for ins in published_insights:
         if ins.scope_key.startswith("store:"):
-            sk = ins.scope_key[len("store:") :]
+            sk = keys.store(ins.scope_key[len("store:") :], ins.subject)
             insight_by_store.setdefault(sk, ins)
         elif ins.scope_key.startswith("chain:"):
-            ck = ins.scope_key[len("chain:") :]
+            ck = keys.chain(ins.scope_key[len("chain:") :], ins.subject)
             chain_insights.setdefault(ck, ins)
 
     latest_actions: dict[str, StoreRecommendationAction] = {}
     for act in StoreRecommendationAction.objects.select_related(
         "owner", "provider"
     ).filter(tenant=access.tenant).order_by("-created_at", "-id"):
-        latest_actions.setdefault(act.store_key, act)
+        latest_actions.setdefault(keys.store(act.store_key, act.store_label), act)
 
     store_buckets: dict[str, dict[str, Any]] = {}
     for v in visits_qs:
@@ -1331,8 +1412,15 @@ def build_weekly_buyer_store_report(
             sk,
             {
                 "store_key": sk,
-                "store_label": v.store_label or v.address or "Store",
-                "retailer_banner": v.chain_label or v.store_label or "",
+                "store_label": clean_store_display_name(v.store_label, aliases)
+                or v.address
+                or "Store",
+                "retailer_banner": clean_store_display_name(
+                    v.chain_label or v.store_label,
+                    aliases,
+                    strip_store_number=True,
+                    address=v.address,
+                ),
                 "chain_key": v.chain_key or "",
                 "market": v.market or v.city or v.state_code or "",
                 "visit_count": 0,
@@ -1367,14 +1455,18 @@ def build_weekly_buyer_store_report(
             not act.provider or str(act.provider.uuid) != provider_uuid
         ):
             continue
-        if retailer_filter and retailer_filter.strip().lower() not in act.store_label.lower():
+        if retailer_filter and not in_chains(
+            act.store_label, [retailer_filter], aliases
+        ):
+            continue
+        if not in_chains(act.store_label, norm_chains, aliases):
             continue
         if market_filter:
             continue
         store_buckets[sk] = {
             "store_key": sk,
             "store_label": act.store_label,
-            "retailer_banner": act.store_label,
+            "retailer_banner": chain_label(act.store_label, aliases),
             "chain_key": make_chain_key(act.store_label),
             "market": "",
             "visit_count": 0,
@@ -1445,7 +1537,7 @@ def build_weekly_buyer_store_report(
                 "current_action_type": act.action_type if act else None,
                 "current_action_status": act.status if act else None,
                 "current_action_owner": (
-                    act.owner.email
+                    shown_user_contact(viewer, act.owner)
                     if act and act.owner
                     else (act.provider.name if act and act.provider else None)
                 ),

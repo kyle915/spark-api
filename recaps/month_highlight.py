@@ -81,6 +81,8 @@ class HighlightStore:
     name: str
     market: str
     conversion: float
+    # What conversion divides by: units_sold of this many people or samples.
+    conversion_base: int
     consumers: int
     units_sold: int
     recaps: int
@@ -211,20 +213,24 @@ def _pick_photo(
     chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
 ):
-    """Staff pins first, then the scorer's picks by score, then the first
-    photo in a sampling or table bucket. Within each step the best store's
-    recaps come before the rest of the month. Never paperwork, never a
-    photo the scorer read as a receipt, never one staff unpinned."""
-    from django.db.models import F
+    """Staff pins first, then the scorer's picks by score, then the best
+    ranked photo in a sampling or table bucket, oldest first. A blurry, dark
+    or tiny one only when the month has nothing better. Within each step the
+    best store's recaps come before the rest of the month. Never a photo that
+    must not be featured (``recaps/photo_rank.py``), never one staff
+    unpinned."""
+    from django.db.models import F, Q
 
     from recaps.photo_gallery import _base_queryset, _image_url
-    from recaps.photo_picks import effective_pick_q
-    from recaps.types import _PAPERWORK_CATEGORY_RE
+    from recaps.photo_rank import (
+        RANK_LAST_RESORT,
+        RANK_PICK,
+        RANK_PINNED,
+        with_feature_rank,
+    )
 
     base = (
-        _base_queryset(tenant_id, start, end)
-        .exclude(file_recap_category__name__iregex=_PAPERWORK_CATEGORY_RE.pattern)
-        .exclude(photo_score__kind="receipt")
+        with_feature_rank(_base_queryset(tenant_id, start, end))
         .exclude(staff_pick__choice="unpinned")
         .select_related("file_recap_category", "custom_recap")
     )
@@ -255,12 +261,15 @@ def _pick_photo(
             )
     oldest = ("custom_recap__event__date", "custom_recap_id", "id")
     by_score = (F("photo_score__score").desc(nulls_last=True), *oldest)
-    picks = base.filter(effective_pick_q())
+    sampling = Q(file_recap_category__name__iregex=_SAMPLING_PHOTO_RE.pattern)
     steps = (
-        picks.filter(staff_pick__choice="pinned").order_by(*by_score),
-        picks.order_by(*by_score),
+        base.filter(_feature_rank=RANK_PINNED).order_by(*by_score),
+        base.filter(_feature_rank=RANK_PICK).order_by(*by_score),
+        base.filter(sampling, _feature_rank__lt=RANK_LAST_RESORT).order_by(
+            "_feature_rank", *oldest
+        ),
         base.filter(
-            file_recap_category__name__iregex=_SAMPLING_PHOTO_RE.pattern
+            sampling | Q(photo_score__model_pick=True), _feature_rank=RANK_LAST_RESORT
         ).order_by(*oldest),
     )
     for step in steps:
@@ -308,7 +317,8 @@ def caption_draft(label: str, store: dict | None, recaps: int):
     template = (
         f"{place} had {plural(store['recaps'], 'approved recap')} in {label}, "
         f"{n(store['consumers'])} consumers sampled and {n(store['units'])} units sold, "
-        f"a {pct(store['conversion'])}% conversion. "
+        f"a {pct(store['conversion'])}% conversion on {n(store['base'])} "
+        "counted for conversion. "
         f"The recap this opens sampled {n(linked_consumers)} and sold {n(linked_units)}."
     )
     facts = "\n".join(
@@ -317,6 +327,7 @@ def caption_draft(label: str, store: dict | None, recaps: int):
             f"Store: {place}.",
             f"Approved recaps at that store: {n(store['recaps'])}.",
             f"Its conversion rate: {pct(store['conversion'])}%.",
+            f"Counted for its conversion rate: {n(store['base'])}.",
             f"Consumers sampled there: {n(store['consumers'])}.",
             f"Units sold there: {n(store['units'])}.",
             f"Consumers sampled on the recap this opens: {n(linked_consumers)}.",
@@ -380,7 +391,8 @@ def build_month_highlight(
         cache_params["dist"] = norm_dist
 
     return cached_tenant_report(
-        "month_highlight",
+        # v2: adds the store's conversion_base.
+        "month_highlight_v2",
         tenant_id,
         cache_params,
         lambda: _build_month_highlight_uncached(
@@ -472,6 +484,7 @@ def _build_month_highlight_uncached(
             name=store["name"],
             market=store["market"],
             conversion=store["conversion"],
+            conversion_base=store["base"],
             consumers=store["consumers"],
             units_sold=store["units"],
             recaps=store["recaps"],

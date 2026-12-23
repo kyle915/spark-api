@@ -4,6 +4,7 @@ Goals service.
 Centralizes logic for user goals: persistence, current-value computation from
 events and ConsumerEngagements, and progress calculation for the dashboard.
 """
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date
 from typing import Any
@@ -13,7 +14,8 @@ from django.db.models import Q, Sum
 from events.models import Event
 from recaps.models import ConsumerEngagements
 from tenants.models import Goal, Tenant, TenantedUser
-from utils.graphql.validation import clamp_percentage
+
+from .rates import rate, rate_sums
 
 
 # ---------------------------------------------------------------------------
@@ -183,17 +185,11 @@ def get_current_values_for_user(
         recap__event__in=events_qs,
     ).aggregate(
         total_consumers=Sum("total_consumer", default=0),
-        brand_aware=Sum("brand_aware_consumers", default=0),
-        willing=Sum("willing_to_purchase_consumers", default=0),
         first_time=Sum("first_time_consumers", default=0),
+        **rate_sums(
+            brand="brand_aware_consumers", willing="willing_to_purchase_consumers"
+        ),
     )
-
-    custom_consumers = 0
-    custom_audience = {
-        "first_time_consumers": 0,
-        "brand_aware_consumers": 0,
-        "willing_to_purchase": 0,
-    }
     tagged_by_fid = kpi_field_map_for_templates(tenant_id)
     if tagged_by_fid:
         cfv_rows = (
@@ -215,29 +211,28 @@ def get_current_values_for_user(
                 (tagged_by_fid.get(int(field_id)), value)
             )
         for pairs in per_recap.values():
-            _add_audience_from_pairs(pairs, custom_audience)
+            # Holds only the answers this recap recorded, a recorded 0 included.
+            answered: defaultdict[str, int] = defaultdict(int)
+            _add_audience_from_pairs(pairs, answered)
+            agg["first_time"] += answered["first_time_consumers"]
             cs = _consumers_sampled_from_fields(pairs)
-            if cs is not None:
-                custom_consumers += int(cs)
-
-    total_consumers = (agg["total_consumers"] or 0) + custom_consumers
-    brand_aware = (agg["brand_aware"] or 0) + custom_audience["brand_aware_consumers"]
-    willing = (agg["willing"] or 0) + custom_audience["willing_to_purchase"]
-    first_time = (agg["first_time"] or 0) + custom_audience["first_time_consumers"]
-
-    brand_awareness_pct = clamp_percentage(
-        (brand_aware / total_consumers * 100) if total_consumers else 0.0
-    )
-    purchase_intent_pct = clamp_percentage(
-        (willing / total_consumers * 100) if total_consumers else 0.0
-    )
+            if cs is None:
+                continue
+            agg["total_consumers"] += int(cs)
+            for name, key in (
+                ("brand", "brand_aware_consumers"),
+                ("willing", "willing_to_purchase"),
+            ):
+                if key in answered:
+                    agg[f"{name}_in_base"] += answered[key]
+                    agg[f"{name}_base"] += int(cs)
 
     return {
         "current_events_count": current_events_count,
-        "current_consumer_sampling": total_consumers,
-        "current_brand_awareness": brand_awareness_pct,
-        "current_purchase_intent": purchase_intent_pct,
-        "current_first_time_buyers": first_time,
+        "current_consumer_sampling": agg["total_consumers"],
+        "current_brand_awareness": rate(agg, "brand") or 0.0,
+        "current_purchase_intent": rate(agg, "willing") or 0.0,
+        "current_first_time_buyers": agg["first_time"],
         "current_female_participation": None,
     }
 

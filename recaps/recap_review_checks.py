@@ -44,6 +44,7 @@ import logging
 import math
 import re
 from collections import Counter
+from datetime import datetime
 
 logger = logging.getLogger(__name__)
 
@@ -1685,3 +1686,133 @@ def flagged_review_checks_for_ids(
         except Exception:
             out[rid] = []
     return out
+
+
+# ---------------------------------------------------------------------------
+# "Not seen in photos" — a line on the staff review note, not a review check.
+# ---------------------------------------------------------------------------
+
+NOT_SEEN_IN_PHOTOS = "not_seen_in_photos"
+_UNITS_SOLD_RE = re.compile(r"^units sold:\s*(.+)$", re.IGNORECASE)
+
+
+def _product_key(name: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", (name or "").lower()))
+
+
+def _seen_product_ids(recap_id: int) -> tuple[set[int], datetime | None]:
+    """Products the saved tags found in this recap's photos, and when the
+    first of those photos was tagged.
+
+    Empty unless every photo has a tag for the file it holds now. Receipts and
+    screenshots were looked at and set aside, so they count as done; a photo
+    that could not be read or was held back does not.
+    """
+    from photo_library.models import RecapPhotoTag
+    from photo_library.tagging import source_of
+    from recaps.models import CustomRecapFile
+    from recaps.photo_picks import _related
+
+    seen: set[int] = set()
+    first_tagged = None
+    files = CustomRecapFile.objects.filter(custom_recap_id=recap_id)
+    for photo in files.select_related("library_tag"):
+        path, sha = source_of(photo)
+        if not _IMAGE_EXT_RE.search(path):
+            continue
+        tag = _related(photo, "library_tag")
+        if tag is None or (tag.source_path, tag.source_sha) != (path, sha):
+            return set(), None
+        if tag.status == RecapPhotoTag.STATUS_TAGGED:
+            seen.update(tag.product_ids)
+            first_tagged = min(first_tagged or tag.tagged_at, tag.tagged_at)
+        elif tag.excluded_reason not in ("receipt", "screenshot"):
+            return set(), None
+    return seen, first_tagged
+
+
+def _reported_product_names(recap_id: int) -> list[str]:
+    """Products the recap says were sampled or sold: sample rows, ticked
+    Products Sampled choices, and "Units sold: …" answers above zero."""
+    from recaps.models import CustomFieldValue, CustomRecapProductSample
+    from recaps.products_sampled import is_products_sampled_field
+
+    names = list(
+        CustomRecapProductSample.objects.filter(custom_recap_id=recap_id, quantity__gt=0)
+        .order_by("id")
+        .values_list("product__name", flat=True)
+    )
+    answers = (
+        CustomFieldValue.objects.filter(custom_recap_id=recap_id)
+        .order_by("id")
+        .values_list("custom_field__name", "custom_field__custom_field_type__name", "value")
+    )
+    for label, kind, value in answers:
+        sold = _UNITS_SOLD_RE.match((label or "").strip())
+        if sold:
+            try:
+                if float(value or 0) > 0:
+                    names.append(sold.group(1))
+            except ValueError:
+                pass
+        elif is_products_sampled_field(label) and "select" in (kind or "").lower():
+            names.extend(_parse_choice_selection(value or "", kind))
+    return names
+
+
+def not_seen_in_photos(recap_id) -> dict | None:
+    """Staff note when a product reported on a web recap is in none of its
+    photos: ``{"code", "label", "severity"}``, or None. Never raises.
+
+    Rules over saved photo tags, no model call. It speaks up only when every
+    photo is tagged and at least one product was seen, and only about products
+    the tagger was given to look for: on its list, and in the catalog before
+    the photos were tagged. The same name in another size or pack counts as seen.
+
+    Kept out of :func:`recap_review_checks`: those feed the list badges, triage
+    and bulk approve, and a product that is not in a photo may still have been
+    there. This must not hold a recap back.
+    """
+    try:
+        seen, first_tagged = _seen_product_ids(int(recap_id))
+        if not seen:
+            return None
+        reported = _reported_product_names(int(recap_id))
+        if not reported:
+            return None
+        from events.models import Product
+        from photo_library.vision import catalog_labels
+        from recaps.models import CustomRecap
+
+        tenant_id = CustomRecap.objects.values_list("tenant_id", flat=True).get(id=recap_id)
+        listed = dict(
+            Product.objects.filter(
+                id__in=[pid for pid, _label in catalog_labels(tenant_id)],
+                created_at__lte=first_tagged,
+            ).values_list("id", "name")
+        )
+        names = {_product_key(name): name for name in listed.values()}
+        seen_keys = {_product_key(name) for pid, name in listed.items() if pid in seen}
+        missing: list[str] = []
+        for raw in reported:
+            # A choice reads "Type — Name"; the tag knows the product's name.
+            key = _product_key(raw)
+            if key not in names:
+                key = _product_key(_norm_sku_option(raw).split(" — ", 1)[-1])
+            name = names.get(key)
+            if name and key not in seen_keys and name not in missing:
+                missing.append(name)
+        # Nothing recognised in common: a product seen that left the catalog.
+        if not missing or not seen_keys:
+            return None
+        shown = ", ".join(missing[:3])
+        if len(missing) > 3:
+            shown += f" and {len(missing) - 3} more"
+        return {
+            "code": NOT_SEEN_IN_PHOTOS,
+            "label": f"Not seen in photos: {shown}",
+            "severity": "low",
+        }
+    except Exception:  # noqa: BLE001 — advisory note, never breaks the page
+        logger.warning("not-seen-in-photos note skipped recap=%s", recap_id, exc_info=True)
+        return None

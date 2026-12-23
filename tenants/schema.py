@@ -26,6 +26,7 @@ from utils.graphql.ba_privacy import (
     ba_user_last_name,
     fits_short_ba_name,
     resolve_ba_viewer,
+    short_named_q,
     shown_brand_work,
 )
 from utils.graphql.permissions import (
@@ -425,7 +426,7 @@ class AiTelemetryType:
     cache_hit_rate_pct: float = 0.0
     avg_latency_ms: int = 0
     daily_spend_usd: float = 0.0
-    daily_cap_usd: float = 50.0
+    daily_cap_usd: float = 0.0
     cap_exceeded: bool = False
     prompt_cache_retention: str = "24h"
     store_disabled: bool = True
@@ -618,7 +619,7 @@ def _build_system_health_sync() -> dict:
         cache_hit_rate_pct=float(snap.get("cacheHitRatePct") or 0.0),
         avg_latency_ms=int(snap.get("avgLatencyMs") or 0),
         daily_spend_usd=float(snap.get("dailySpendUsd") or 0.0),
-        daily_cap_usd=float(snap.get("dailyCapUsd") or 50.0),
+        daily_cap_usd=float(snap.get("dailyCapUsd") or 0.0),
         cap_exceeded=bool(snap.get("capExceeded")),
         prompt_cache_retention=str(snap.get("promptCacheRetention") or "24h"),
         store_disabled=bool(snap.get("storeDisabled", True)),
@@ -937,7 +938,8 @@ def _users_shown_to(user, queryset, tenant_ids):
 
 async def _filter_users_by_text(queryset, filters, info):
     """The name, email and search filters of ``users``. Whoever is shown an
-    ambassador as "First L." finds them by that, and not by email."""
+    ambassador or a staff member as "First L." finds them by that, and not by
+    email."""
     name = filters.name
     email = filters.email
     search = (getattr(filters, "search", None) or "").strip()
@@ -953,21 +955,22 @@ async def _filter_users_by_text(queryset, filters, info):
     )
     viewer = await resolve_ba_viewer(info)
     if not viewer.sees_all:
-        in_full = ~Q(role_id__in=viewer.ba_role_ids) | Q(pk=viewer.user_id)
+        short_named = short_named_q(viewer)
+        in_full = ~short_named
 
-        def _ambassadors():
+        def _by_short_name():
             if not (name or search):
                 return []
-            found = queryset.exclude(in_full)
+            found = queryset.filter(short_named)
             return list(found.values_list("pk", "first_name", "last_name"))
 
-        ambassadors = await sync_to_async(_ambassadors)()
+        short_rows = await sync_to_async(_by_short_name)()
 
         def _shown_as(typed):
             return Q(
                 pk__in=[
                     pk
-                    for pk, first, last in ambassadors
+                    for pk, first, last in short_rows
                     if fits_short_ba_name(typed, first, last)
                 ]
             )

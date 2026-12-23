@@ -16,7 +16,7 @@ from __future__ import annotations
 import time
 from datetime import timedelta
 
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 
 # Stop starting calls with less than this left of the budget: one call can
 # take up to the model timeout, and Cloud Run cuts a request at 300 s.
@@ -37,6 +37,13 @@ class Command(BaseCommand):
             help="Most model calls in this run, across all brands.",
         )
         parser.add_argument("--max-seconds", type=int, default=200)
+        parser.add_argument(
+            "--include-older", action="store_true",
+            help=(
+                "Also read recaps filed before COMMENT_TAGS_FROM (December 22, 2026 "
+                "unless it is set)."
+            ),
+        )
         parser.add_argument(
             "--apply", action="store_true",
             help="Call the model and store tags. Without it nothing is called or stored.",
@@ -65,7 +72,8 @@ class Command(BaseCommand):
             )
             tenant_ids = sorted(i for i in ids if i)
 
-        calls = tagged = chars = 0
+        calls = tagged = chars = worked = 0
+        failed: list[int] = []
         self.stdout.write(f"{'DRY RUN: ' if dry_run else ''}{len(tenant_ids)} brands")
         for tenant_id in tenant_ids:
             if calls >= budget:
@@ -80,13 +88,16 @@ class Command(BaseCommand):
                     dry_run=dry_run,
                     max_calls=budget - calls,
                     deadline=deadline,
+                    include_older=opts["include_older"],
                 )
             except AiUnavailable as exc:
                 self.stderr.write(f"model not available: {exc}")
                 break
             except Exception as exc:  # noqa: BLE001 — one brand must not stop the run
                 self.stderr.write(f"tenant {tenant_id} failed: {exc}")
+                failed.append(tenant_id)
                 continue
+            worked += 1
             calls += result.calls
             tagged += result.tagged
             chars += result.prompt_chars
@@ -96,3 +107,5 @@ class Command(BaseCommand):
             f"consumer mentions: {'planned' if dry_run else 'made'} {calls} calls, "
             f"tagged {tagged} recaps, ~{chars // 4} input tokens"
         )
+        if failed and not worked:
+            raise CommandError(f"every brand failed ({len(failed)})")

@@ -501,7 +501,7 @@ class TestDistributorReads(ClientAccessCase):
             for store, _request, event, _point in self.demos:
                 event.rmm_asigned = self.create_user(
                     username=f"m{event.id}", email=f"m{event.id}@test.com",
-                    role=self.roles["spark_admin"], first_name=store,
+                    role=self.roles["client"], first_name=store,
                 )
                 event.save()
                 rm.Recap.objects.create(

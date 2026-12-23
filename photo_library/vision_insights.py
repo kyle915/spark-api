@@ -313,17 +313,21 @@ def build_vision_telemetry(
     from recaps.models import CustomRecapProductSample, CustomRecapSalePerformance
 
     clean_states = {s.strip().upper() for s in (states or []) if s and s.strip()}
-    chains_low = [c.strip().casefold() for c in (chains or []) if c and c.strip()]
-    aliases = accepted_alias_map(tenant_id) if (clean_states or chains_low) else {}
+    clean_chains = [c.strip() for c in (chains or []) if c and c.strip()]
+    aliases = accepted_alias_map(tenant_id) if (clean_states or clean_chains) else {}
 
     recap_metrics: dict[int, dict[str, Any]] = {}
     for fact in recap_facts(tenant_id, start_d, end_d):
         if fact.get("kind") != "custom":
             continue
-        if clean_states or chains_low:
+        if clean_states or clean_chains:
             banner = _banner_for_fact(fact, aliases)
             if not _matches_territory(
-                fact, states_set=clean_states, chains_low=chains_low, banner=banner
+                fact,
+                states_set=clean_states,
+                chains=clean_chains,
+                aliases=aliases,
+                banner=banner,
             ):
                 continue
         rid = int(fact["id"])

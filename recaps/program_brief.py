@@ -12,8 +12,8 @@ Reading a brief never calls the model. Staff ask for a new draft. A preset
 of the last 30 or 90 days is published once the numbers check out, the same
 way a weekly summary is. A 6-month, year-to-date or custom range stays a
 draft until Ignite staff mark it reviewed, and a brand user is never given
-a draft or a brief whose approved-recap count has since changed. Nothing
-here sends email.
+a draft or a brief whose approved-recap count has since changed, nor a note
+to staff inside one (:mod:`recaps.client_text`). Nothing here sends email.
 """
 
 from __future__ import annotations
@@ -21,12 +21,13 @@ from __future__ import annotations
 import json
 import logging
 import re
-from datetime import date, timedelta
+from datetime import date
 
 import strawberry
 from asgiref.sync import sync_to_async
 from django.utils import timezone
 
+from recaps.client_text import split_staff_notes
 from recaps.consumer_breakdown import (
     KIND_NAMED,
     KIND_VENUE,
@@ -34,6 +35,7 @@ from recaps.consumer_breakdown import (
     tenant_consumer_breakdown,
 )
 from recaps.feedback_themes import MIN_COMMENTS, gather_comments, source_hash
+from recaps.period_change import previous_window
 from recaps.tenant_overview import (
     _inclusive_dates_to_window,
     _tenant_event_recap_counts_window,
@@ -41,7 +43,9 @@ from recaps.tenant_overview import (
     tenant_conversion_kpis,
 )
 from recaps.weekly_narration import numbers_are_grounded
+from recaps.weekly_summary import samples_handed_out
 from utils.ai_text import AiUnavailable, generate_json
+from utils.graphql.ba_privacy import shown_user_name, viewer_for
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import StrictIsAuthenticated
 
@@ -84,15 +88,21 @@ _SECTIONS = {
 
 _SYSTEM = (
     "You draft a short program brief for a brand about its field program. "
-    "Ignite staff check longer ranges before a brand sees them. Write to the "
-    "brand in plain, short sentences. Use ONLY what is in FACTS. Copy every "
+    "The brand reads exactly what you write. Write to the brand in plain, "
+    "short sentences. Never address or mention Ignite staff, and never add a "
+    "note, instruction or comment about FACTS or this request. State each "
+    "figure once. Use ONLY what is in FACTS. Copy every "
     "number exactly as given, with the label it already has. Never add, "
     "subtract, average, round or estimate, and never write a number or a "
     "percent that is not in FACTS. consumers_sampled is people sampled. Do "
     "not call it reach or samples handed out. Mention samples handed out "
     "only when FACTS has samples_handed_out. Mention conversion only when "
-    "FACTS has conversion, and keep the note that it is retail and "
-    "on-premise only. Put each number immediately beside the words for that "
+    "FACTS has conversion, and say that it covers retail and on-premise only. "
+    "conversion_counted_on is not always people, so call it 'counted for "
+    "conversion', never consumers or samples. A row of stores is one retailer "
+    "with all of its stores added together, so call it a retailer, not a "
+    "store; store_count is the number of stores. "
+    "Put each number immediately beside the words for that "
     "figure. Do not use a year or a calendar date as a count. "
     "paragraph: one short paragraph on what ran and what worked. "
     "bullets: two or three short bullets. Use a feedback theme when FACTS "
@@ -290,6 +300,9 @@ def _metric_figures(facts: dict) -> list[tuple[str, bool, tuple[tuple[str, ...],
     conversion = facts.get("conversion") if isinstance(facts.get("conversion"), dict) else {}
     _add_figure(figures, conversion.get("conversion_percent"), ("conversion",), percent=True)
     _add_figure(figures, conversion.get("units_sold"), ("unit", "sold"), ("sold",))
+    _add_figure(figures, conversion.get("conversion_counted_on"), ("counted", "conversion"))
+    # The name and wording of that count in briefs written before it changed,
+    # so staff can still edit one.
     _add_figure(
         figures,
         conversion.get("sampled_at_those_events"),
@@ -418,6 +431,11 @@ def _ask_model(system: str, user: str):
     return generate_json(system, user, schema=BRIEF_SCHEMA, service_tier="flex")
 
 
+def _without_staff_notes(paragraph: str, bullets: list[str]) -> tuple[str, list[str]]:
+    kept = [split_staff_notes(line)[0] for line in bullets]
+    return split_staff_notes(paragraph)[0], [line for line in kept if line]
+
+
 def _from_model(raw, facts: dict) -> dict | None:
     if not isinstance(raw, dict):
         return None
@@ -431,6 +449,7 @@ def _from_model(raw, facts: dict) -> dict | None:
         bullets.append(line)
         if len(bullets) == MAX_BULLETS:
             break
+    paragraph, bullets = _without_staff_notes(paragraph, bullets)
     quote = _plain(raw.get("quote") or "")
     if quote and not quote_in_facts(quote, facts):
         quote = ""
@@ -598,10 +617,8 @@ def brief_facts(tenant_id: int, start: date, end: date) -> dict:
         "approved_recaps": recaps,
         "consumers_sampled": sampled,
     }
-    samples = int(kpis.samples_distributed or 0)
-    if samples and samples != sampled:
-        facts["samples_handed_out"] = samples
     for label, value in (
+        ("samples_handed_out", samples_handed_out(kpis, sampled)),
         ("units_sold", kpis.products_sold),
         ("first_time_consumers", kpis.first_time_consumers),
         ("brand_aware_consumers", kpis.brand_aware_consumers),
@@ -614,16 +631,20 @@ def brief_facts(tenant_id: int, start: date, end: date) -> dict:
     pct = conversion.get("pct")
     sold = int(conversion.get("sold") or 0)
     if pct is not None and sold:
+        counted = int(conversion.get("engagements") or 0)
+        # A count already stated above is not listed a second time.
         facts["conversion"] = {
             "conversion_percent": f"{pct:g}%",
-            "units_sold": sold,
-            "sampled_at_those_events": int(conversion.get("engagements") or 0),
-            "note": (
-                "Conversion counts retail and on-premise events only. "
-                "Event and Event Activation are not included."
+            "covers": "retail and on-premise events only",
+            **({"units_sold": sold} if sold != facts.get("units_sold") else {}),
+            **(
+                {"conversion_counted_on": counted}
+                if counted not in (sampled, facts.get("samples_handed_out"))
+                else {}
             ),
         }
 
+    # One row per chain, as in the weekly summary.
     stores = [row for row in breakdown["by_retailer"] if row["kind"] in LABELED_KINDS][:MAX_STORES]
     if stores:
         facts["stores"] = [
@@ -641,9 +662,7 @@ def brief_facts(tenant_id: int, start: date, end: date) -> dict:
             {"state": row["label"], "consumers_sampled": row["consumers"]} for row in states[:8]
         ]
 
-    span = (end - start).days + 1
-    prev_end = start - timedelta(days=1)
-    prev_start = prev_end - timedelta(days=span - 1)
+    prev_start, prev_end = previous_window(start, end)
     prev_events, _prev_recaps = _counts(tenant_id, prev_start, prev_end)
     prev_sampled = int(tenant_consumer_breakdown(tenant_id, prev_start, prev_end)["total"])
     if prev_events or prev_sampled:
@@ -747,17 +766,6 @@ def _row_id(raw) -> int | None:
     return int(text) if text.isdigit() else None
 
 
-def _person(user) -> str | None:
-    if user is None:
-        return None
-    name = " ".join(
-        part
-        for part in (getattr(user, "first_name", ""), getattr(user, "last_name", ""))
-        if part
-    ).strip()
-    return name or (getattr(user, "email", None) or None)
-
-
 # ─── GraphQL ────────────────────────────────────────────────────────
 
 
@@ -820,7 +828,9 @@ def _brief_type(row, approved: int, *, staff: bool = True) -> ProgramBrief:
         stale=_is_stale(row, approved),
         auto_reviewed=reviewed and row.reviewed_by_id is None,
         generated_at=row.generated_at.isoformat(),
-        reviewed_by_name=_person(row.reviewed_by),
+        reviewed_by_name=(
+            shown_user_name(viewer_for(staff=staff), row.reviewed_by) or None
+        ),
         reviewed_at=row.reviewed_at.isoformat() if row.reviewed_at else None,
     )
 

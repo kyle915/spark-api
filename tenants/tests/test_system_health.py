@@ -68,6 +68,12 @@ class TestSystemHealth(EventsGraphQLTestCase):
         assert health.sheet_sync_error_tenant_count >= 0
         assert isinstance(health.sheet_sync_errors, list)
 
+    def test_a_daily_stop_that_is_off_is_not_shown_as_fifty_dollars(self):
+        from django.test import override_settings
+
+        with override_settings(OPENAI_DAILY_SPEND_CAP_USD=0):
+            assert self._health(self.admin).ai_telemetry.daily_cap_usd == 0
+
     def test_client_gets_null(self):
         assert self._health(self.client_user) is None
 

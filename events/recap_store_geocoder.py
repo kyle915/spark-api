@@ -3,7 +3,7 @@
 Strict Google Maps Platform ToS & privacy posture:
   - Flow is strictly 1-way:
     Spark internal DB strings -> OpenAI query normalization (flagship model tier:
-    ``OPENAI_STORE_GEOCODE_MODEL`` / ``OPENAI_MODEL`` -> ``gpt-6.2-sol`` -> ``gpt-5.4`` -> ``gpt-4.1``
+    ``OPENAI_STORE_GEOCODE_MODEL`` / ``OPENAI_MODEL`` -> ``gpt-6.2-sol`` -> ``gpt-5.4``
     with deterministic fallback) -> Google Places API (New) ``places:searchText``
     -> deterministic Python US-state guardrail -> ``EventMapPoint`` / ``RequestMapPoint``.
   - NEVER pass any Google Maps / Places response (``displayName``,
@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 PLACES_TEXT_URL = "https://places.googleapis.com/v1/places:searchText"
 PLACES_TIMEOUT_SECONDS = 6.0
 OPENAI_TIMEOUT_SECONDS = 20.0
-_FLAGSHIP_FALLBACK_MODELS = ("gpt-6.2-sol", "gpt-5.4", "gpt-4.1")
+_FLAGSHIP_FALLBACK_MODELS = ("gpt-6.2-sol", "gpt-5.4")
 
 _MARKET_FIELD_RE = re.compile(r"\bmarket\b", re.I)
 
@@ -1185,6 +1185,16 @@ def resolve_request_store_location(
     return res
 
 
+def resolve_after_recap(event_id: int) -> StoreResolutionResult:
+    """The background step after a recap is saved: the event's store, then the
+    store number of its recaps that have none (the address may be new)."""
+    from recaps.store_numbers import fill_event_store_numbers
+
+    result = resolve_event_store_location(event_id)
+    fill_event_store_numbers(event_id)
+    return result
+
+
 def schedule_event_store_resolution(event_id: int | None) -> None:
     """Best-effort, non-blocking store resolution after a recap is saved/approved."""
     if not event_id:
@@ -1198,7 +1208,7 @@ def schedule_event_store_resolution(event_id: int | None) -> None:
 
         close_thread_connections()
         try:
-            fresh_db_connection(resolve_event_store_location)(eid)
+            fresh_db_connection(resolve_after_recap)(eid)
         except Exception:  # noqa: BLE001 — non-blocking enrichment
             logger.debug(
                 "recap_store_geocoder: async resolution skipped event_id=%s",
@@ -1215,7 +1225,7 @@ def schedule_event_store_resolution(event_id: int | None) -> None:
             return
         if "pytest" in sys.modules:
             try:
-                resolve_event_store_location(eid)
+                resolve_after_recap(eid)
             except Exception:  # noqa: BLE001
                 logger.debug(
                     "recap_store_geocoder: inline pytest resolution skipped event_id=%s",

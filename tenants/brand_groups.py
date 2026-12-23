@@ -28,6 +28,7 @@ from events.cancelled import active_event_q
 from events.market import market_for
 from events.models import Event, Request
 from recaps.models import CustomRecap, CustomRecapFile, Recap
+from recaps.photo_rank import featured, with_feature_rank
 from recaps.tenant_overview import (
     _approved_only,
     _filter_event_window,
@@ -738,9 +739,10 @@ def build_brand_group_portfolio(
     )
     map_stores = map_stores[:_PORTFOLIO_MAP_STORES_LIMIT]
 
-    # 5. Recent approved non-paperwork field photos across member brands (max 24)
-    photo_candidates = list(
-        _portfolio_photos_qs(member_ids, window, co_activations_only)
+    # 5. The best of the recent approved field photos across member brands
+    # (max 24). A blurry, dark or tiny one only when there is no other.
+    photo_candidates = featured(
+        with_feature_rank(_portfolio_photos_qs(member_ids, window, co_activations_only))
         .select_related(
             "file_recap_category",
             "custom_recap",

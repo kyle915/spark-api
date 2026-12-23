@@ -77,7 +77,7 @@ mutation Refresh($tenantId: ID!, $startDate: String, $endDate: String) {
 
 SUMMARY_FIELDS = """
   id period weekStart weekEnd body editedBody text status generatedAt
-  reviewedByName reviewedAt sentAt sentByName sentTo
+  reviewedByName reviewedAt sentAt sentByName sentTo staffNotes
 """
 
 WEEK = (
@@ -716,6 +716,8 @@ class TestSummaryAndThemes(AmbassadorsGraphQLTestCase):
 
         breakdown_total, kpi_total = await sync_to_async(_dashboard)()
         assert facts["consumers_sampled"] == breakdown_total == kpi_total == 105
+        # One sample per person: the same figure is not handed over twice.
+        assert "samples_handed_out" not in facts
         assert facts["events_run"] == 3
         assert facts["brand"] == "Alpha Brand"
         texts = [c["text"] for c in facts["consumer_comments"]]
@@ -739,7 +741,121 @@ class TestSummaryAndThemes(AmbassadorsGraphQLTestCase):
         rows = await self._summaries()
         assert len(rows) == 1 and rows[0].tenant_id == self.tenant.id
         assert rows[0].week_start == self.week_start
+        assert "facts_format" in rows[0].facts and "facts_format" not in facts
         assert len(mail.outbox) == 0
+
+    def _facts(self, tenant=None):
+        from recaps.weekly_summary import week_facts
+
+        return week_facts((tenant or self.tenant).id, self.week_start, self.week_end)
+
+    def _at_store(self, event, name):
+        retailer = event_models.Retailer.objects.create(
+            name=name, tenant=event.tenant, created_by=self.system_user
+        )
+        event_models.Event.objects.filter(id=event.id).update(retailer=retailer)
+
+    def test_facts_name_a_chain_once_as_the_report_does(self):
+        from recaps.consumer_breakdown import tenant_consumer_breakdown
+
+        # 40, 25 + 30 and 10 consumers.
+        self._at_store(self.store_one, "H-E-B #614")
+        self._at_store(self.store_two, "HEB #725")
+        self._at_store(self.store_three, "Kroger #12")
+        facts = self._facts()
+        assert facts["stores"] == [
+            {"store": "H-E-B", "consumers_sampled": 95},
+            {"store": "Kroger", "consumers_sampled": 10},
+        ]
+
+        report = tenant_consumer_breakdown(self.tenant.id, self.week_start, self.week_end)
+        assert facts["store_count"] == report["store_count"] == 3
+        assert [r["label"] for r in report["by_retailer"]] == ["H-E-B", "Kroger"]
+
+    def test_facts_for_a_program_that_only_counts_samples(self):
+        recap = recap_models.Recap.objects.get(event=self.event_b)
+        recap_models.ConsumerEngagements.objects.filter(recap=recap).update(total_consumer=0)
+        kind = event_models.ProductType.objects.create(
+            name="Can", tenant=self.other, created_by=self.system_user
+        )
+        product = event_models.Product.objects.create(
+            name="Beta Can", product_type=kind, tenant=self.other, created_by=self.system_user
+        )
+        recap_models.ProductSamples.objects.create(
+            recap=recap,
+            product=product,
+            quantity=240,
+            created_by=self.system_user,
+            updated_by=self.system_user,
+        )
+        facts = self._facts(self.other)
+        assert facts["samples_handed_out"] == 240
+        assert "consumers_sampled" not in facts
+
+    def test_facts_name_the_conversion_base_and_skip_counts_already_given(self):
+        base = {"pct": 20.7, "sold": 701, "engagements": 3393}
+        with patch("recaps.weekly_summary.tenant_conversion_kpis", return_value=base):
+            assert self._facts()["conversion"] == {
+                "conversion_percent": 20.7,
+                "covers": "retail and on-premise events only",
+                "units_sold": 701,
+                "conversion_counted_on": 3393,
+            }
+        # 105 consumers sampled is in the facts already.
+        base = {**base, "engagements": 105}
+        with patch("recaps.weekly_summary.tenant_conversion_kpis", return_value=base):
+            assert "conversion_counted_on" not in self._facts()["conversion"]
+
+    def test_facts_say_when_there_are_too_few_recaps_to_compare(self):
+        assert "comparison_note" not in self._facts()  # no week before to compare
+        before = self._event(self.tenant, "Alpha Week Before", self.request_a, -5)
+        self._recap(before, consumers=20)
+        facts = self._facts()
+        assert facts["previous_week"]["consumers_sampled"] == 20
+        assert facts["comparison_note"].endswith(
+            "had only 4 approved recaps, too few to compare."
+        )
+        with patch("recaps.tenant_overview.SPARSE_BASE_MIN_RECAPS", 1):
+            assert "comparison_note" not in self._facts()
+
+    @pytest.mark.asyncio
+    async def test_a_published_week_is_not_rewritten_for_a_new_facts_format(self):
+        """A row stored before the facts were renamed, with later activity on
+        an approved recap. Only results that moved may rewrite it."""
+        from recaps.weekly_summary import generate_week_drafts
+        from tenants.models import TenantWeeklySummary
+
+        def _run(**changes):
+            facts = self._facts()
+            facts.pop("stores", None)
+            row, _made = TenantWeeklySummary.objects.update_or_create(
+                tenant=self.tenant,
+                period="week",
+                week_start=self.week_start,
+                defaults={
+                    "week_end": self.week_end,
+                    "body": "As published.",
+                    "status": "reviewed",
+                    "facts": {
+                        **facts,
+                        "samples_handed_out": facts["consumers_sampled"],
+                        **changes,
+                    },
+                    # Before the recaps' last change, so the week is looked at again.
+                    "generated_at": timezone.now() - timedelta(days=30),
+                },
+            )
+            report = generate_week_drafts(
+                self.week_start, self.week_end, tenant_id=self.tenant.id, apply=True
+            )
+            row.refresh_from_db()
+            return report["tenants"][0]["result"], row.body
+
+        self._model_writes("Rewritten.")
+        assert await sync_to_async(_run)() == ("exists", "As published.")
+        assert self.post.call_count == 0
+        assert await sync_to_async(_run)(approved_recaps=3) == ("refreshed", "Rewritten.")
+        assert await sync_to_async(_run)(consumers_sampled=90) == ("refreshed", "Rewritten.")
 
     @pytest.mark.asyncio
     async def test_a_draft_with_a_number_that_was_not_handed_over_is_not_kept(self):
@@ -1021,6 +1137,34 @@ class TestSummaryAndThemes(AmbassadorsGraphQLTestCase):
         assert archive["tenantWeeklySummaries"] == [{"text": self.NOTED}]
         await sync_to_async(row.refresh_from_db)()
         assert (row.edited_body or row.body) == self.NOTED
+
+    @pytest.mark.asyncio
+    async def test_staff_see_what_the_brand_is_not_shown(self):
+        await self._store(self.NOTED)
+        await self._store("One event ran.", tenant=self.other)
+
+        data = await self._run(WEEK, {"weekStart": self.start}, self.admin)
+        rows = {r["tenantName"]: r["summary"] for r in data["weeklyClientSummaries"]["rows"]}
+        assert rows["Alpha Brand"]["text"] == self.NOTED
+        assert rows["Alpha Brand"]["staffNotes"] == [
+            "Please verify the Omaha count before sending.",
+            "Jordan Rivera ran the last stop.",
+            "Call 555-123-4567 with questions.",
+            "Internal note: Omaha looks high.",
+            "Fix it.",
+        ]
+        assert rows["Beta Brand"]["staffNotes"] == []
+
+        data = await self._run(WEEK, {"weekStart": self.start}, self.client_user)
+        assert data["weeklyClientSummaries"] is None
+        # The type a brand reads has no such field.
+        result = await self._execute_query_authenticated(
+            "query($t: ID!) { tenantWeeklySummary(tenantId: $t) { staffNotes } }",
+            {"t": str(self.tenant.id)},
+            self.client_user,
+            self.endpoint_path,
+        )
+        assert result.errors and "staffNotes" in str(result.errors[0])
 
     @pytest.mark.asyncio
     async def test_a_week_that_is_only_a_note_gives_way_to_the_one_before(self):

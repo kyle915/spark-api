@@ -16,8 +16,8 @@ from utils import ai_telemetry
 
 
 def test_brand_chat_rate_card_matches_ai_telemetry():
-    assert chat_conf._model_default_prices("gpt-6.2-sol") == (2.00, 0.20, 8.00)
-    assert chat_conf._model_default_prices("gpt-6.1-terra") == (1.00, 0.10, 4.00)
+    assert chat_conf._model_default_prices("gpt-6.2-sol") == (2.00, 0.10, 10.00)
+    assert chat_conf._model_default_prices("gpt-6.1-terra") == (1.00, 0.05, 5.00)
     assert (
         chat_conf._model_default_prices("gpt-6.2-sol")
         == ai_telemetry._MODEL_PRICING_PER_M["gpt-6.2-sol"]

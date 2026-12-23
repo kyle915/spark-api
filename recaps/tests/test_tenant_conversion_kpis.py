@@ -735,7 +735,7 @@ class TestTenantConversionSampledBase(AmbassadorsGraphQLTestCase):
         )
         by = {b["key"]: b for b in items}
         assert by["reach"]["metric"] == "65"
-        assert "across 2 demos" in by["reach"]["detail"]
+        assert "across 2 events counted for conversion" in by["reach"]["detail"]
         assert "counted by people engaged (25)" in by["reach"]["detail"]
         assert by["sales"]["title"] == "Units sold"
         assert by["sales"]["metric"] == "11"
@@ -796,10 +796,11 @@ class TestTenantConversionSampledBase(AmbassadorsGraphQLTestCase):
             ],
         )
         b = _sales_momentum_bucket(self.tenant.id, today=today)
+        assert b is not None
         prev = today.replace(day=1) - timedelta(days=1)
         assert b["metric"].startswith("n/a vs ")
         assert "month to date" in b["detail"]
-        assert "% hidden" in b["detail"]
+        assert "No approved recaps in " in b["detail"]
         assert "engagement" not in b["detail"].lower()
         assert prev.strftime("%b") in b["metric"]
 
@@ -823,10 +824,13 @@ class TestTenantConversionSampledBase(AmbassadorsGraphQLTestCase):
                 ],
             )
         b = tenant_insights._sales_momentum_bucket(self.tenant.id, today=today)
+        assert b is not None
         assert b["metric"].startswith("▲ 25% vs ")
         assert "10 units sold" in b["detail"]
         assert "vs 8 " in b["detail"]
-        assert "conversion 20.0% vs 20.0% (+0.0 pts)" in b["detail"]
+        # Under 100 people on a side: both rates, and no change between them.
+        assert "conversion 20.0% vs 20.0%" in b["detail"]
+        assert "pts" not in b["detail"]
 
     def test_conversion_kpis_sparse_note_names_thin_window(self, monkeypatch):
         from recaps import tenant_overview

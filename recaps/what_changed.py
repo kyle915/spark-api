@@ -12,13 +12,9 @@ from __future__ import annotations
 
 from datetime import date
 
-from recaps.explain_facts import (
-    previous_window,
-    product_facts,
-    recap_facts,
-    state_names,
-)
+from recaps.explain_facts import product_facts, recap_facts, state_names
 from recaps.explain_text import Draft, n, pct, plural
+from recaps.period_change import previous_window
 from recaps.tenant_overview import SPARSE_BASE_MIN_RECAPS
 
 # Fewer approved recaps than this in either window: say nothing.
@@ -257,12 +253,11 @@ def _structured_drivers(
             )
         )
 
-    # 1. Sampled drivers by Retailer Banner ("chain")
-    cur_chain = _sum_by(cur, lambda r: r["store"].casefold())
-    prev_chain = _sum_by(prev, lambda r: r["store"].casefold())
-    chain_labels = {
-        r["store"].casefold(): r["store"] for r in prev + cur if r.get("store")
-    }
+    # 1. Sampled drivers by Retailer Banner ("chain"): one per row of the
+    # retailer list, so the key filters to what the driver counts.
+    cur_chain = _sum_by(cur, lambda r: r["chain"].casefold())
+    prev_chain = _sum_by(prev, lambda r: r["chain"].casefold())
+    chain_labels = {r["chain"].casefold(): r["chain"] for r in prev + cur if r["chain"]}
     for ck, lbl in chain_labels.items():
         _add_sampled(
             "chain",
@@ -369,13 +364,13 @@ def _structured_drivers(
         "chain",
         _conv_buckets(
             cur_c,
-            lambda r: r["store"].casefold() if r.get("store") else "",
-            lambda r: r["store"],
+            lambda r: r["chain"].casefold(),
+            lambda r: r["chain"],
         ),
         _conv_buckets(
             prev_c,
-            lambda r: r["store"].casefold() if r.get("store") else "",
-            lambda r: r["store"],
+            lambda r: r["chain"].casefold(),
+            lambda r: r["chain"],
         ),
         lambda _bk, c: c["label"],
     )
@@ -559,6 +554,7 @@ def _driver_phrase(driver: dict, names: dict[str, str], up: bool) -> tuple[str, 
 def draft_what_changed(facts: dict) -> Draft:
     """The template sentence(s) and the fact lines for ``facts``."""
     days = facts["days"]
+    before_days = (facts["previous_end"] - facts["previous_start"]).days + 1
     now, before = facts["consumers"], facts["consumers_before"]
     change = facts["pct"]
     up = change > 0
@@ -568,7 +564,7 @@ def draft_what_changed(facts: dict) -> Draft:
         names = state_names([driver["state"]])
 
     lines = [
-        f"This period is {days} days. It is compared with the {days} days before it.",
+        f"This period is {days} days. It is compared with the {before_days} days before it.",
         f"Consumers sampled: {n(now)} this period, {n(before)} before.",
     ]
     directions: dict[str, str] = {}

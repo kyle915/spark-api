@@ -12,7 +12,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from events.models import Product, Retailer, RetailerAlias
-from events.retailer_aliases import alias_key as retailer_alias_key
+from events.retailer_aliases import alias_key as retailer_alias_key, clear_store_names
 from pilot.imports import normalize_product_key, store_identity
 from pilot.models import ProductAlias, RetailerSalesImport, RetailerSalesRow
 from pilot.permissions import ResolvedWorkspaceAccess, log_workspace_audit
@@ -451,6 +451,7 @@ def bulk_apply_pos_alias_resolutions(
                         },
                     )
                     aliases_saved += 1
+                    clear_store_names(access.tenant.id)
 
             loc = ret.location if getattr(ret, "location_id", None) else None
             rcity = loc.name if loc else ""

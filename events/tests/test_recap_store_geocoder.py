@@ -501,7 +501,7 @@ class TestRecapStoreGeocoderAndRecapStores(EventsGraphQLTestCase):
             res = resolve_event_store_location(ev.pk)
 
         assert res.outcome == geocoding.OK
-        assert seen_models == ["gpt-6.1-terra", "gpt-6.2-sol", "gpt-5.4", "gpt-4.1"]
+        assert seen_models == ["gpt-6.1-terra", "gpt-6.2-sol", "gpt-5.4"]
         assert "gpt-5-mini" not in seen_models
         assert "gpt-4o-mini" not in seen_models
         assert "gpt-4o" not in seen_models

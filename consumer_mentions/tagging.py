@@ -21,7 +21,8 @@ in the comment is dropped, the brand itself and its products are never
 another brand. Counting happens later, from these tags, in
 :mod:`consumer_mentions.trends`.
 
-A recap is read again only when its comments change (``source_hash``).
+A recap is read again only when its comments change (``source_hash``). What was
+filed before ``settings.COMMENT_TAGS_FROM`` waits: see :func:`left_for_later`.
 """
 
 from __future__ import annotations
@@ -31,7 +32,12 @@ import json
 import logging
 import re
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+from django.conf import settings
+from django.db.models import Q
 
 from recaps.comment_insights import (
     _clean_brand,
@@ -46,8 +52,10 @@ from recaps.feedback_themes import (
     KIND_GENERAL,
     Comment,
     _client_visible,
+    _comment_field_names,
     _custom_rows,
     _field_kind,
+    _flatten,
     _full_name,
     _legacy_rows,
     clean_comment,
@@ -64,6 +72,9 @@ from consumer_mentions.vocabulary import (
     clean_label,
     find_theme,
 )
+
+if TYPE_CHECKING:
+    from consumer_mentions.models import RecapMentionTag
 
 logger = logging.getLogger(__name__)
 
@@ -167,20 +178,36 @@ def _competitor_rows(tenant_id: int):
     )
 
 
-def recap_comments(tenant_id: int) -> dict[str, list[Comment]]:
+def recap_comments(
+    tenant_id: int, keys: list[str] | None = None
+) -> dict[str, list[Comment]]:
     """Every approved recap's consumer comments, newest event first, keyed
     ``L<id>`` / ``C<id>``. No size cap: each recap is tagged on its own
-    comments. Recaps with nothing to read are left out."""
+    comments. Recaps with nothing to read are left out. ``keys`` limits it to
+    those recaps; their text is the same either way."""
     raw: list[tuple[str, str, object]] = []
     names: set[str] = set()
+
+    def _only(rows, letter: str, field: str):
+        if keys is None:
+            return rows.iterator()
+        # An ambassador of any of the brand's recaps may be named in these.
+        recap = field.removesuffix("id")
+        user = f"{recap}_ambassador__user__"
+        for who in rows.order_by().values_list(
+            f"{user}first_name", f"{user}last_name", f"{recap}_external_ba_name"
+        ).distinct():
+            _note(*who)
+        ids = [int(key[1:]) for key in keys if key.startswith(letter)]
+        return rows.filter(**{f"{field}__in": ids}).iterator() if ids else ()
 
     def _note(first, last, external) -> None:
         for name in (_full_name(first, last), (external or "").strip()):
             if name:
                 names.add(name)
 
-    for recap_id, quotes, stories, feedback, decline, first, last, external in (
-        _legacy_rows(tenant_id, None).iterator()
+    for recap_id, quotes, stories, feedback, decline, first, last, external in _only(
+        _legacy_rows(tenant_id, None), "L", "recap_id"
     ):
         _note(first, last, external)
         key = f"L{recap_id}"
@@ -188,19 +215,30 @@ def recap_comments(tenant_id: int) -> dict[str, list[Comment]]:
             raw.append((key, KIND_GENERAL, value))
         raw.append((key, KIND_DECLINE, decline))
 
-    for recap_id, name, value, first, last, external in _competitor_rows(tenant_id).iterator():
+    for recap_id, name, value, first, last, external in _only(
+        _competitor_rows(tenant_id), "C", "custom_recap_id"
+    ):
         _note(first, last, external)
         if _BA_NAME_FIELD_RE.search(name or "") or is_private_label(name):
             continue
         raw.append((f"C{recap_id}", KIND_COMPETITOR, value))
 
-    for recap_id, name, value, first, last, external in _custom_rows(tenant_id, None).iterator():
+    # These rows carry the question's id; its name decides how the answer is read.
+    question = _comment_field_names(tenant_id)
+    for recap_id, field_id, value, first, last, external in _only(
+        _custom_rows(tenant_id, None, field_ids=list(question)), "C", "custom_recap_id"
+    ):
         _note(first, last, external)
+        name = question.get(field_id, "")
         if _BA_NAME_FIELD_RE.search(name or ""):
             continue
         raw.append((f"C{recap_id}", _field_kind(name), value))
 
-    ordered = sorted(names, key=len, reverse=True)
+    # Looking for a name costs a search of every comment, so leave out the
+    # names whose words are in none of them.
+    said = " ".join(_flatten(value) for _key, _kind, value in raw).casefold()
+    named = (n for n in names if all(word.casefold() in said for word in n.split()))
+    ordered = sorted(named, key=len, reverse=True)
     out: dict[str, list[Comment]] = {}
     seen: set[tuple[str, str]] = set()
     for recap, kind, value in raw:
@@ -229,6 +267,67 @@ def pending(tenant_id: int, comments: dict[str, list[Comment]]) -> list[str]:
         )
     )
     return [key for key, rows in comments.items() if stored.get(key) != source_hash(rows)]
+
+
+def current_tags(tenant_id: int, keys: Iterable[str]) -> list[RecapMentionTag]:
+    """The saved tags of ``keys`` that were read from the recaps' comments as
+    they are now. Tags of a comment staff removed or corrected are left out."""
+    from consumer_mentions.models import RecapMentionTag
+
+    rows = list(RecapMentionTag.objects.filter(tenant_id=tenant_id, recap_key__in=list(keys)))
+    now = recap_comments(tenant_id, [row.recap_key for row in rows]) if rows else {}
+    return [row for row in rows if row.source_hash == source_hash(now.get(row.recap_key, []))]
+
+
+def with_shopper_comment(tenant_id: int, keys: list[str]) -> set[str]:
+    """Of ``keys``, the recaps that hold a shopper comment now. An answer about
+    other brands is not one."""
+    return {
+        key
+        for key, rows in recap_comments(tenant_id, keys).items()
+        if any(comment.kind != KIND_COMPETITOR for comment in rows)
+    }
+
+
+def drop_empty_tags(tenant_id: int, comments: dict[str, list[Comment]]) -> None:
+    """Delete the tags of recaps a brand still sees that have no comment left,
+    so a comment staff removed is not counted or quoted. A recap that is only
+    out of sight, such as one waiting for approval, keeps its tags."""
+    from consumer_mentions.models import RecapMentionTag
+    from consumer_mentions.trends import visible_recaps
+
+    tags = RecapMentionTag.objects.filter(tenant_id=tenant_id)
+    empty = set(tags.values_list("recap_key", flat=True)) - set(comments)
+    if empty:
+        empty &= set(visible_recaps(tenant_id, None, None))
+        tags.filter(recap_key__in=empty).delete()
+
+
+def left_for_later(tenant_id: int, keys: list[str]) -> set[str]:
+    """Of ``keys``, the recaps filed before ``settings.COMMENT_TAGS_FROM`` that
+    were never read, or were read and not edited since that date."""
+    from consumer_mentions.models import RecapMentionTag
+    from recaps.models import CustomRecap, Recap
+
+    start = settings.COMMENT_TAGS_FROM
+    read = set(
+        RecapMentionTag.objects.filter(tenant_id=tenant_id).values_list(
+            "recap_key", flat=True
+        )
+    )
+    ready: set[str] = set()
+    for letter, model, brand, answers in (
+        ("L", Recap, "event__tenant_id", "consumer_feedback"),
+        ("C", CustomRecap, "tenant_id", "custom_field_value"),
+    ):
+        recaps = model.objects.filter(**{brand: tenant_id})
+        # Taking an answer out leaves its mark on the recap only.
+        edited = recaps.filter(
+            id__in=[int(k[1:]) for k in keys if k in read and k.startswith(letter)]
+        ).filter(Q(updated_at__gte=start) | Q(**{f"{answers}__updated_at__gte": start}))
+        for rows in (recaps.filter(created_at__gte=start), edited):
+            ready |= {f"{letter}{pk}" for pk in rows.values_list("id", flat=True)}
+    return set(keys) - ready
 
 
 def batches(keys: list[str], comments: dict[str, list[Comment]]) -> list[list[str]]:
@@ -411,6 +510,7 @@ class RunResult:
     tenant_id: int
     recaps_with_comments: int = 0
     pending: int = 0
+    older: int = 0
     tagged: int = 0
     calls: int = 0
     failed_calls: int = 0
@@ -423,11 +523,12 @@ class RunResult:
         count = self.pending if dry_run else self.tagged
         extra = f", stopped: {self.stopped}" if self.stopped else ""
         promoted = f", new themes: {', '.join(self.promoted)}" if self.promoted else ""
+        older = f", {self.older} older not read" if self.older else ""
         return (
             f"tenant {self.tenant_id}: {self.recaps_with_comments} recaps with comments, "
             f"{self.pending} to read, {verb} {count}, calls {self.calls}"
             f" (failed {self.failed_calls}), ~{self.prompt_chars // 4} input tokens"
-            f"{promoted}{extra}"
+            f"{older}{promoted}{extra}"
         )
 
 
@@ -437,8 +538,12 @@ def tag_tenant(
     dry_run: bool = True,
     max_calls: int = 20,
     deadline: float | None = None,
+    include_older: bool = False,
 ) -> RunResult:
     """Tag a brand's recaps whose comments are new or changed.
+
+    Recaps :func:`left_for_later` names are counted but left alone unless
+    ``include_older``.
 
     ``dry_run`` reads and plans only: no model call, nothing stored (not
     even a new theme list). ``max_calls`` caps the model calls; the recaps
@@ -452,7 +557,13 @@ def tag_tenant(
     result = RunResult(tenant_id=tenant_id)
     comments = recap_comments(tenant_id)
     result.recaps_with_comments = len(comments)
+    if not dry_run:
+        drop_empty_tags(tenant_id, comments)
     todo = pending(tenant_id, comments)
+    if not include_older:
+        older = left_for_later(tenant_id, todo)
+        result.older = len(older)
+        todo = [key for key in todo if key not in older]
     result.pending = len(todo)
     if not todo:
         return result
@@ -501,6 +612,15 @@ def tag_tenant(
 # ─── Overnight OpenAI Batch API (/v1/batches) helpers ────────────────
 
 
+def batch_item_id(tenant_id: int, comments: list[Comment]) -> str:
+    """The name of one batch item: its brand, and a digest of the recaps and
+    comments in it. An answer is only used for comments that give the same name."""
+    blob = json.dumps(
+        [PROMPT_VERSION, [(c.recap, c.kind, c.text) for c in comments]], ensure_ascii=False
+    )
+    return f"cm:{tenant_id}:{hashlib.sha256(blob.encode('utf-8')).hexdigest()[:32]}"
+
+
 def build_consumer_mentions_batch_requests(
     items: list[dict],
     *,
@@ -509,8 +629,8 @@ def build_consumer_mentions_batch_requests(
 ) -> list[dict]:
     """Build ``/v1/chat/completions`` Batch API envelopes for consumer mentions tagging.
 
-    Each item must provide ``tenant_id``, ``batch_index`` (default 0), ``comments``
-    (numbered :class:`Comment` list), ``themes``, ``brand``, and ``product_names``.
+    Each item must provide ``tenant_id``, ``comments`` (numbered :class:`Comment`
+    list), ``themes``, ``brand``, and ``product_names``.
     Compatible with :func:`utils.batch_jobs.submit_overnight_json_batch`
     (job ``"consumer_mentions"``).
     """
@@ -524,12 +644,11 @@ def build_consumer_mentions_batch_requests(
     chosen_model = (model or _small_model()).strip()
     effort = _resolve_model_effort(chosen_model, explicit_effort=None, small=True)
     requests_list: list[dict] = []
-    for idx, item in enumerate(items or ()):
+    for item in items or ():
         numbered = list(item.get("comments") or ())
         if not numbered:
             continue
         tenant_id = int(item["tenant_id"])
-        batch_index = int(item.get("batch_index", idx))
         sys_text = system_prompt(
             str(item.get("brand") or ""),
             list(item.get("product_names") or ()),
@@ -555,10 +674,9 @@ def build_consumer_mentions_batch_requests(
         }
         if effort and _supports_reasoning_effort(chosen_model):
             body["reasoning_effort"] = effort
-        custom_id = str(item.get("custom_id") or f"cm:{tenant_id}:{batch_index}")
         requests_list.append(
             {
-                "custom_id": custom_id,
+                "custom_id": batch_item_id(tenant_id, numbered),
                 "method": "POST",
                 "url": "/v1/chat/completions",
                 "body": body,
@@ -573,7 +691,10 @@ def apply_consumer_mentions_batch_results(
     context_by_custom_id: dict[str, dict],
     apply: bool = False,
 ) -> dict:
-    """Validate (and optionally persist) completed ``consumer_mentions`` Batch outputs."""
+    """Validate (and optionally persist) completed ``consumer_mentions`` Batch outputs.
+
+    An answer is skipped when nothing is known about its item, or when the
+    item's comments are not the ones it was sent with."""
     from consumer_mentions.models import RecapMentionTag
 
     tagged = 0
@@ -584,14 +705,14 @@ def apply_consumer_mentions_batch_results(
     for rec in records or ():
         custom_id = str(rec.get("custom_id") or "")
         ctx = context_by_custom_id.get(custom_id)
-        if ctx is None:
+        numbered = list((ctx or {}).get("comments") or ())
+        if ctx is None or batch_item_id(int(ctx["tenant_id"]), numbered) != custom_id:
             skipped += 1
             continue
         raw = rec.get("parsed")
         if not rec.get("ok") or not isinstance(raw, dict) or not isinstance(raw.get("comments"), list):
             failed += 1
             continue
-        numbered = list(ctx.get("comments") or ())
         tags = read_tags(
             raw,
             numbered,

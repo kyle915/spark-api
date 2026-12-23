@@ -1448,6 +1448,32 @@ def _build_program_health(
 
 
 @strawberry.type
+class ConversionWeek:
+    """One Monday-to-Sunday week of a conversion window. ``pct`` is null when
+    nothing was sold or nothing was counted that week, never 0%."""
+
+    week_start: str
+    sold: int
+    base: int
+    recaps: int
+    events: int
+    pct: float | None
+
+
+@strawberry.type
+class ConversionMonth:
+    """One calendar month of a conversion window, by event date. Counted from
+    the recaps, not from the weeks: a week can cross two months."""
+
+    month_start: str
+    sold: int
+    base: int
+    recaps: int
+    events: int
+    pct: float | None
+
+
+@strawberry.type
 class TenantConversionKpis:
     """Retail + On-Premise conversion for Insights (sold ÷ sampled).
 
@@ -1456,8 +1482,8 @@ class TenantConversionKpis:
     engaged, and never raw engagements when a sampled count exists). A
     dry demo's denominator is people engaged only. Event / Seeding /
     unclassified activations are excluded. ``pct`` is null when either
-    side is zero — never invent a rate. ``previous_*`` is the equal-length
-    window immediately before ``start_date``/``end_date``. ``engagements``
+    side is zero — never invent a rate. ``previous_*`` is the window
+    before ``start_date``/``end_date`` (``period_change.previous_window``). ``engagements``
     is the blended CONV denominator kept under that GraphQL name.
     """
 
@@ -1483,6 +1509,14 @@ class TenantConversionKpis:
     recaps: int = 0
     previous_recaps: int = 0
     sparse_note: str | None = None
+    # Distinct events behind those recaps, and each window by event week: the
+    # weeks add up to sold / engagements / recaps / events exactly.
+    events: int = 0
+    previous_events: int = 0
+    by_week: list[ConversionWeek] = strawberry.field(default_factory=list)
+    previous_by_week: list[ConversionWeek] = strawberry.field(default_factory=list)
+    by_month: list[ConversionMonth] = strawberry.field(default_factory=list)
+    previous_by_month: list[ConversionMonth] = strawberry.field(default_factory=list)
 
 
 @strawberry.type
@@ -1547,6 +1581,12 @@ def _build_conversion_kpis(
         recaps=int(data.get("recaps") or 0),
         previous_recaps=int(data.get("previous_recaps") or 0),
         sparse_note=data.get("sparse_note"),
+        events=int(data.get("events") or 0),
+        previous_events=int(data.get("previous_events") or 0),
+        by_week=[ConversionWeek(**w) for w in data.get("by_week") or []],
+        previous_by_week=[ConversionWeek(**w) for w in data.get("previous_by_week") or []],
+        by_month=[ConversionMonth(**m) for m in data.get("by_month") or []],
+        previous_by_month=[ConversionMonth(**m) for m in data.get("previous_by_month") or []],
     )
 
 
@@ -1829,6 +1869,9 @@ class TenantKpiComparison:
     fully ELAPSED — never the in-progress month/quarter/year, which would
     manufacture a false drop — and ``previous`` is the complete period before
     it (see :func:`recaps.tenant_overview.tenant_kpi_comparison`).
+
+    Asked with ``start_date`` and ``end_date``, ``current`` is exactly those
+    dates, ``previous`` the window before them and ``period`` ``"dates"``.
     """
 
     period: str
@@ -1837,6 +1880,8 @@ class TenantKpiComparison:
     current: TenantKpiTotals
     previous: TenantKpiTotals
     sparse_note: str | None = None
+    # The current dates by calendar month; empty for a ``period`` read.
+    months: list[TenantKpiMonth] = strawberry.field(default_factory=list)
 
 
 def _kpi_totals_from_dict(data: dict) -> TenantKpiTotals:
@@ -1867,6 +1912,8 @@ def _build_tenant_kpi_comparison(
     tenant_id: int,
     period: str,
     *,
+    start: date | None = None,
+    end: date | None = None,
     states: list[str] | None = None,
     chains: list[str] | None = None,
     distributor_ids: list[int] | None = None,
@@ -1878,6 +1925,9 @@ def _build_tenant_kpi_comparison(
         states, chains, distributor_ids
     )
     cache_params: dict = {"period": period}
+    if start is not None and end is not None:
+        cache_params = {"start": start.isoformat(), "end": end.isoformat()}
+        scope_kw = {**scope_kw, "start": start, "end": end}
     if norm_states:
         cache_params["states"] = norm_states
     if norm_chains:
@@ -1901,6 +1951,7 @@ def _build_tenant_kpi_comparison(
         current=_kpi_totals_from_dict(data["current"]),
         previous=_kpi_totals_from_dict(data["previous"]),
         sparse_note=data.get("sparse_note"),
+        months=[TenantKpiMonth(**m) for m in data.get("months") or []],
     )
 
 
@@ -1917,6 +1968,8 @@ class MarketPerformance:
     :class:`TenantKpis`, aggregated across BOTH recap shapes but GROUPED BY
     the event's state (see
     :func:`recaps.tenant_overview.tenant_market_performance`).
+    ``event_count`` is events with an approved recap; a state with only
+    booked events is listed with 0.
     """
 
     state: str
@@ -1956,7 +2009,8 @@ def _build_market_performance(
         cache_params["dist"] = norm_dist
     dist_kw = {"distributor_ids": norm_dist} if norm_dist else {}
     rows = cached_tenant_report(
-        "tenant_market_performance",
+        # v2: event_count is events with an approved recap, not every event.
+        "tenant_market_performance_v2",
         tenant_id,
         cache_params,
         lambda: tenant_market_performance(
@@ -2608,7 +2662,9 @@ class TenantSentiment:
     ``TenantSentiment`` always reflects real data.
 
     * ``overallSentiment`` — ``"positive"`` / ``"mixed"`` / ``"negative"``.
-    * ``positivePct`` — estimated share of positive feedback (0-100).
+    * ``positivePct`` — retired: it was the model's guess. A query that still
+      selects it gets no card at all (see the resolver). Counts are on
+      ``tenantVoiceIntelligence.commentTone``.
     * ``summary`` — a 1-2 sentence plain-language summary.
     * ``themes`` — up to five recurring themes (label + tone).
     * ``quotes`` — up to three verbatim consumer quotes (text + tone).
@@ -2617,12 +2673,15 @@ class TenantSentiment:
     """
 
     overall_sentiment: str
-    positive_pct: int
     summary: str
     themes: list[SentimentTheme]
     quotes: list[SentimentQuote]
     sample_size: int
     generated_at: datetime | None
+    positive_pct: int | None = strawberry.field(
+        default=None,
+        deprecation_reason="Was an AI guess. Use tenantVoiceIntelligence.commentTone.",
+    )
 
 
 def _build_tenant_sentiment_type(
@@ -2631,27 +2690,21 @@ def _build_tenant_sentiment_type(
     """Map a cleaned sentiment payload + metadata onto the Strawberry type.
 
     Defensive even though :func:`recaps.tenant_sentiment.build_tenant_sentiment`
-    already cleans the payload: a non-dict payload or one missing a string
-    ``summary`` yields ``None`` (so the query resolves to null rather than a
-    half-built object). ``themes`` / ``quotes`` are filtered to well-formed
-    entries and each tone falls back to ``"neutral"``; ``overallSentiment``
-    falls back to ``"mixed"`` and ``positivePct`` is clamped 0-100.
+    already cleans the payload: a non-dict payload, or one whose summary is
+    empty once sentences stating a share are dropped, yields ``None`` (so the
+    query resolves to null rather than a half-built object). ``themes`` /
+    ``quotes`` are filtered to well-formed entries and each tone falls back to
+    ``"neutral"``; ``overallSentiment`` falls back to ``"mixed"``.
     """
-    if not isinstance(payload, dict):
-        return None
-    summary = payload.get("summary")
-    if not isinstance(summary, str) or not summary.strip():
+    from recaps.tenant_sentiment import summary_text
+
+    summary = summary_text(payload)
+    if not summary:
         return None
 
     overall = payload.get("overall_sentiment")
     if not isinstance(overall, str) or overall not in ("positive", "mixed", "negative"):
         overall = "mixed"
-
-    try:
-        pct = int(payload.get("positive_pct"))
-    except (TypeError, ValueError):
-        pct = 0
-    pct = max(0, min(100, pct))
 
     def _tone(value) -> str:
         if isinstance(value, str) and value in ("positive", "neutral", "negative"):
@@ -2678,8 +2731,7 @@ def _build_tenant_sentiment_type(
 
     return TenantSentiment(
         overall_sentiment=overall,
-        positive_pct=pct,
-        summary=summary.strip(),
+        summary=summary,
         themes=themes,
         quotes=quotes,
         sample_size=int(sample_size or 0),
@@ -3945,14 +3997,19 @@ class CampaignReportQueries:
         tenant_id: strawberry.ID,
         metric: str,
         year: int | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        states: list[str] | None = None,
+        chains: list[str] | None = None,
     ) -> TenantKpiExplanation | None:
         """Why one ``tenantKpis`` tile shows its number. Lazy: the dashboard
         asks only when a tile is opened.
 
         Same tenant scoping as ``tenantKpis``. ``metric`` is the snake_case
-        tile key (``products_sold``, ``consumers_reached``, …). Null for an
-        unknown metric, an out-of-scope tenant, a distributor login, or any
-        error.
+        tile key (``products_sold``, ``consumers_reached``, …). The dates
+        (inclusive, instead of ``year``), states and chains are the tile's own.
+        Null for an unknown metric, an out-of-scope tenant, a distributor
+        login, or any error.
         """
         from recaps import kpi_explain
         from recaps.metric_mapping_schema import _is_staff
@@ -3963,15 +4020,26 @@ class CampaignReportQueries:
             return None
         can_fix = await _is_staff(info)
 
+        tenant_pk = target_tenant_id
+
         def _build():
             from tenants.models import Tenant
 
-            if not Tenant.objects.filter(id=target_tenant_id).exists():
+            if not Tenant.objects.filter(id=tenant_pk).exists():
                 return None
-            # Added up over the whole brand, so not for a distributor login.
-            if _caller_distributor_ids(info, target_tenant_id):
+            # For whole-brand logins only.
+            if _caller_distributor_ids(info, tenant_pk, is_admin=can_fix):
                 return None
-            return kpi_explain.explain_tenant_kpi(target_tenant_id, metric, year)
+            _s, _c, _d, filters = _normalize_scope_filters(states, chains, None)
+            return kpi_explain.explain_tenant_kpi(
+                tenant_pk,
+                metric,
+                year,
+                start=_iso_date(start_date),
+                end=_iso_date(end_date),
+                filters=filters,
+                include_pending=can_fix,
+            )
 
         try:
             data = await run_offthread(_build)
@@ -3993,18 +4061,21 @@ class CampaignReportQueries:
         year: int | None = None,
     ) -> TenantKpiStatus:
         """Untracked metrics and recaps waiting for approval, per tile.
+        ``wouldAdd`` is for Ignite staff and null for everyone else.
 
         Fetched separately from ``tenantKpis`` so it never slows the tiles.
         Same tenant scoping; never raises (an empty status on any error, and
         for a distributor login).
         """
         from recaps import kpi_explain
+        from recaps.metric_mapping_schema import _is_staff
 
         empty = TenantKpiStatus(untracked_metrics=[], pending=[])
         service = _CampaignReportService()
         target_tenant_id = await service.resolve_target_tenant_id(info, tenant_id)
         if target_tenant_id is None:
             return empty
+        staff = await _is_staff(info)
 
         def _build():
             from tenants.models import Tenant
@@ -4013,7 +4084,9 @@ class CampaignReportQueries:
                 return None
             if _caller_distributor_ids(info, target_tenant_id):
                 return None
-            return kpi_explain.tenant_kpi_status(target_tenant_id, year)
+            return kpi_explain.tenant_kpi_status(
+                target_tenant_id, year, include_pending=staff
+            )
 
         try:
             data = await run_offthread(_build)
@@ -4209,7 +4282,7 @@ class CampaignReportQueries:
     ) -> TenantConversionKpis:
         """Retail + On-Premise conversion (sold ÷ engagements) for a date window.
 
-        Returns current + previous equal-length windows. Tenant scoping matches
+        Returns the window and the one before it. Tenant scoping matches
         :meth:`tenant_kpis`. Never raises — degrades to zeros.
         """
         empty = _empty_conversion_kpis(start_date, end_date)
@@ -4401,12 +4474,16 @@ class CampaignReportQueries:
         period: str = "month",
         states: list[str] | None = None,
         chains: list[str] | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
     ) -> TenantKpiComparison | None:
-        """"This period vs last" KPI deltas for one tenant — both periods."""
+        """"This period vs last" KPI deltas for one tenant — both periods.
+        ``start_date`` / ``end_date`` (both, inclusive) replace ``period``."""
         service = _CampaignReportService()
         target_tenant_id = await service.resolve_target_tenant_id(info, tenant_id)
         if target_tenant_id is None:
             return None
+        start_d, end_d = _iso_date(start_date), _iso_date(end_date)
 
         def _build():
             from tenants.models import Tenant
@@ -4417,6 +4494,8 @@ class CampaignReportQueries:
             return _build_tenant_kpi_comparison(
                 target_tenant_id,
                 period,
+                start=start_d,
+                end=end_d,
                 states=states,
                 chains=chains,
                 distributor_ids=dids,
@@ -4906,7 +4985,7 @@ class CampaignReportQueries:
         """"What people are saying" — AI-summarized consumer sentiment.
 
         Returns a compact read on how CONSUMERS reacted across the tenant's
-        activations (overall sentiment, positive %, a one-line summary,
+        activations (overall sentiment, a one-line summary,
         recurring themes, and a few verbatim quotes), distilled by OpenAI from
         the free-text feedback on the tenant's recaps. Because the read costs an
         AI call it is served from a daily-refreshed cache (see
@@ -4927,11 +5006,18 @@ class CampaignReportQueries:
         argument is overridden to their own; admins (spark-admin / staff /
         superuser / ``@igniteproductions.co``) may target any tenant.
 
-        Returns ``null`` (not an error) when the tenant is missing/out-of-scope,
+        Returns ``null`` (not an error) when the query asks for the retired
+        ``positivePct`` (a page that prints it would show "% positive" with no
+        number), when the tenant is missing/out-of-scope,
         when there is too little feedback to summarize, when the AI service is
         unconfigured/failed, or on any other error — so the frontend can simply
         hide the card. Never raises.
         """
+        from recaps.queries import _selection_requests_node_field
+
+        if _selection_requests_node_field(info, "positivePct"):
+            return None
+
         service = _CampaignReportService()
         target_tenant_id = await service.resolve_target_tenant_id(info, tenant_id)
         if target_tenant_id is None:
@@ -5595,12 +5681,14 @@ class FieldSamplingReportMutations:
                 except Exception:
                     et_id = None
 
+        brand_id: int = target_tenant_id
+
         def _build() -> str | None:
             from tenants.models import Tenant
             from recaps.field_sampling_report import field_callouts, samples_per_hour
             from spark_mcp.privacy import Scrubber
 
-            tenant = Tenant.objects.filter(id=target_tenant_id).first()
+            tenant = Tenant.objects.filter(id=brand_id).first()
             if tenant is None:
                 return None
             anchor = timezone.now().replace(
@@ -5792,7 +5880,9 @@ class RecapFieldTotalSection:
 class EfficiencyRow:
     """Samples and units per staffed hour for one slice (a weekday, a part
     of the day, a store, or the whole window). Rates are null when the slice
-    has no clocked hours."""
+    has no clocked hours. ``conversion_pct`` is ``conversion_sold`` over
+    ``conversion_base``, counted from the recaps in the program's conversion
+    rate, so slices add up to the window's own rate."""
 
     label: str
     recaps: int
@@ -5801,6 +5891,8 @@ class EfficiencyRow:
     hours: float
     samples_per_hour: float | None
     units_per_hour: float | None
+    conversion_sold: int = 0
+    conversion_base: int = 0
     conversion_pct: float | None = None
     avg_units_per_visit: float | None = None
     avg_consumers_per_visit: float | None = None
@@ -5816,6 +5908,8 @@ class EfficiencyHeatmapCell:
     hours: float
     samples_per_hour: float | None = None
     units_per_hour: float | None = None
+    conversion_sold: int = 0
+    conversion_base: int = 0
     conversion_pct: float | None = None
     avg_units_per_visit: float | None = None
     avg_consumers_per_visit: float | None = None
@@ -5852,6 +5946,9 @@ class GalleryPhoto:
     # setup, product and setting ("" when the photo has not been scored).
     is_pick: bool = False
     caption: str = ""
+    # True when this photo belongs after the others (blurry, dark, washed out
+    # or too small). Nothing is said about who decided what.
+    lead_last: bool = False
 
 
 @strawberry.type
@@ -5864,11 +5961,30 @@ class PhotoGalleryPage:
 
 @strawberry.type
 class ConsumerWeek:
-    """Consumers sampled in one Monday-to-Sunday week."""
+    """Consumers sampled in one Monday-to-Sunday week.
+
+    ``recaps`` / ``events`` recorded a sampled number (the base for "per
+    demo"); ``approved_recaps`` / ``approved_events`` are all of them."""
 
     week_start: str
     consumers: int
     recaps: int
+    events: int = 0
+    approved_recaps: int = 0
+    approved_events: int = 0
+
+
+@strawberry.type
+class ConsumerMonth:
+    """Consumers sampled in one calendar month, by event date. Counted from
+    the recaps, not from the weeks: a week can cross two months."""
+
+    month_start: str
+    consumers: int
+    recaps: int
+    events: int = 0
+    approved_recaps: int = 0
+    approved_events: int = 0
 
 
 @strawberry.type
@@ -5879,7 +5995,10 @@ class ConsumerBreakdownRow:
     or event activation named only by its walk-in event title (store split
     only), ``other`` for the folded tail of a long list, and ``missing`` for
     recaps whose event has no store or no state recorded (``label`` is blank
-    for the last two)."""
+    for the last two).
+
+    A place where nobody was sampled has no row, so ``approved_events`` over
+    the rows can be less than the breakdown's own."""
 
     label: str
     kind: str
@@ -5888,6 +6007,9 @@ class ConsumerBreakdownRow:
     # The Account Map store this row is, when it can be placed (store split
     # only): opens /store/<key>.
     store_key: str | None = None
+    events: int = 0
+    approved_recaps: int = 0
+    approved_events: int = 0
 
 
 @strawberry.type
@@ -5896,8 +6018,9 @@ class ConsumerBreakdown:
     up to ``total``."""
 
     total: int
+    # Approved recaps that recorded a sampled number, and the distinct events
+    # they were filed on: the base for "per demo".
     recaps: int
-    # Distinct events those recaps were filed on.
     events: int
     by_week: list[ConsumerWeek]
     # Physical stores ("Total Wine & More — Omaha, NE"); ``store_count`` is
@@ -5908,6 +6031,11 @@ class ConsumerBreakdown:
     state_count: int
     by_retailer: list[ConsumerBreakdownRow] = strawberry.field(default_factory=list)
     retailer_count: int = 0
+    # Every approved recap and its distinct events, sampled number or not:
+    # what a page prints as "Events" for the same filters and channel.
+    approved_recaps: int = 0
+    approved_events: int = 0
+    by_month: list[ConsumerMonth] = strawberry.field(default_factory=list)
 
 
 @strawberry.type
@@ -5944,6 +6072,9 @@ class TenantChannelSplit:
     field_avg_per_event: float | None
     field_purchase_intent_pct: float | None
     field_venues_hit: int
+    # Distinct events across every channel. An event with recaps in two
+    # channels is in both of theirs and once here; seeding is only here.
+    total_events: int = 0
 
 
 def _iso_date(raw):
@@ -6189,14 +6320,17 @@ class ReportSubscriptionQueries:
         return ConsumerBreakdown(
             total=data["total"],
             recaps=data["recaps"],
-            events=data.get("events", 0),
+            events=data["events"],
             by_week=[ConsumerWeek(**w) for w in data["by_week"]],
+            by_month=[ConsumerMonth(**m) for m in data["by_month"]],
             by_store=[ConsumerBreakdownRow(**r) for r in data["by_store"]],
             by_retailer=[ConsumerBreakdownRow(**r) for r in data["by_retailer"]],
             retailer_count=data["retailer_count"],
             by_state=[ConsumerBreakdownRow(**r) for r in data["by_state"]],
             store_count=data["store_count"],
             state_count=data["state_count"],
+            approved_recaps=data["approved_recaps"],
+            approved_events=data["approved_events"],
         )
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
@@ -6258,7 +6392,7 @@ class ReportSubscriptionQueries:
         with the filter choices available in the window. Receipts and other
         paperwork are excluded unless ``includePaperwork`` — and only staff
         may ask for them. ``picksOnly`` keeps the best photos only (never a
-        receipt). Never raises; degrades to an empty page."""
+        receipt), strongest first. Never raises; degrades to an empty page."""
         empty = PhotoGalleryPage(total=0, photos=[], categories=[], states=[])
         service = _CampaignReportService()
         try:
@@ -6993,7 +7127,8 @@ class ScheduledReportMutations:
         PDF builder so a preview never triggers a fresh (paid) AI sentiment call.
 
         Never raises. Returns ``success=False`` + a clear message when: the
-        tenant is out of scope, the requesting user has no email on file, or PDF
+        tenant is out of scope, the login is limited to distributors, the
+        requesting user has no email on file, or PDF
         generation / send fails (wrapped in try/except + ``logger.exception``).
         """
         # The ONLY recipient — the requesting user's own email. Resolved up
@@ -7022,6 +7157,16 @@ class ScheduledReportMutations:
             return SendTestClientReportResponse(
                 success=False,
                 message="You do not have access to this brand.",
+                client_mutation_id=input.client_mutation_id,
+            )
+
+        from events.distributor_scope import is_distributor_scoped_user
+
+        # The PDF covers the whole brand.
+        if await sync_to_async(is_distributor_scoped_user)(user, target_tenant_id):
+            return SendTestClientReportResponse(
+                success=False,
+                message="This report is not available for distributor accounts.",
                 client_mutation_id=input.client_mutation_id,
             )
 

@@ -296,7 +296,8 @@ def build_facts(
             }
             for w in breakdown.get("by_week") or []
         ],
-        "top_stores": _named(breakdown.get("by_retailer") or [], MAX_STORES),
+        # Stores, like ``store_count``; ``by_retailer`` adds a chain's together.
+        "top_stores": _named(breakdown.get("by_store") or [], MAX_STORES),
         "states": _named(breakdown.get("by_state") or [], MAX_STATES),
         "store_count": store_count,
         "state_count": state_count,
@@ -402,7 +403,7 @@ def text_is_grounded(text: str, facts: dict) -> bool:
     checks digits, number words and ratio words against the counted values,
     the period label and the consumer comments only. The weekly dates are
     left out of that list on purpose: "12%" must not pass because a week
-    began on the 12th.
+    began on the 12th. The number in a store's name is not a figure.
     """
     from recaps.explain_text import unsupported_numbers
 
@@ -420,6 +421,10 @@ def text_is_grounded(text: str, facts: dict) -> bool:
     supplied = " ; ".join(
         [str(facts.get("period") or ""), *values, *(facts.get("comments") or [])]
     )
+    for row in facts.get("top_stores") or []:
+        name = str(row.get("label") or "")
+        for part in filter(None, (name, *re.findall(r"#\d+\b", name))):
+            text = text.replace(part, " ")
     return not unsupported_numbers(text, supplied)
 
 
@@ -583,19 +588,19 @@ def default_photo_ids(
     """Photos for a new draft: staff pins first, then the scorer's picks by
     score, at most two per recap. Topped up with one field photo per recap
     when few have been picked. Never an unusable photo or one from a
-    no-product visit (:func:`photo_is_usable`)."""
+    no-product visit (:func:`photo_is_usable`). A blurry, dark or tiny photo
+    is used only when there is no other (``recaps/photo_rank.py``)."""
     from recaps.photo_gallery import _base_queryset
     from recaps.photo_picks import (
         _related,
         category_kind,
         effective_pick_q,
-        is_receipt,
     )
-    from recaps.types import _PAPERWORK_CATEGORY_RE
+    from recaps.photo_rank import RANK_NEVER, leads_last, with_feature_rank
 
     base = (
-        _base_queryset(tenant_id, start, end)
-        .exclude(file_recap_category__name__iregex=_PAPERWORK_CATEGORY_RE.pattern)
+        with_feature_rank(_base_queryset(tenant_id, start, end))
+        .filter(_feature_rank__lt=RANK_NEVER)
         .select_related("file_recap_category", "photo_score", "staff_pick", "receipt_reading")
     )
     picks = list(base.filter(effective_pick_q()).order_by("-custom_recap__event__date", "id")[:200])
@@ -611,7 +616,7 @@ def default_photo_ids(
     for f in sorted(picks, key=_rank):
         if len(chosen) >= limit:
             break
-        if not photo_is_usable(f, skip_recaps):
+        if leads_last(f) or not photo_is_usable(f, skip_recaps):
             continue
         if per_recap.get(f.custom_recap_id, 0) >= MAX_PHOTOS_PER_RECAP:
             continue
@@ -625,7 +630,7 @@ def default_photo_ids(
     order = {"sampling": 0, "table_setup": 1, "shelf": 2, "other": 3}
     best: dict[int, tuple] = {}
     for f in base.order_by("-custom_recap__event__date", "-custom_recap_id", "id")[:400]:
-        if f.id in chosen or f.custom_recap_id in per_recap or is_receipt(f):
+        if f.id in chosen or f.custom_recap_id in per_recap:
             continue
         if not photo_is_usable(f, skip_recaps):
             continue
@@ -635,15 +640,15 @@ def default_photo_ids(
             continue
         if score is not None and score.status != "scored":
             continue
-        rank = order.get(category_kind(getattr(f.file_recap_category, "name", "")), 3)
+        rank = (
+            leads_last(f),
+            order.get(category_kind(getattr(f.file_recap_category, "name", "")), 3),
+        )
         current = best.get(f.custom_recap_id)
         if current is None or rank < current[0]:
             best[f.custom_recap_id] = (rank, f.id)
-    for _rank_value, file_id in best.values():
-        if len(chosen) >= limit:
-            break
-        chosen.append(file_id)
-    return chosen
+    chosen += [file_id for (poor, _bucket), file_id in best.values() if not poor]
+    return (chosen or [file_id for _rank_value, file_id in best.values()])[:limit]
 
 
 def clean_photo_ids(tenant_id: int, raw_ids, *, skip_recaps: set[int] | None = None) -> list[int]:

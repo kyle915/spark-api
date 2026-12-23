@@ -2,15 +2,17 @@
 
 Two jobs, both off the page-view path for the model:
 
-* :func:`extract_recap_feedback` runs when a recap is submitted (walk-up or
-  ops). It reads the verbatim consumer-feedback / notes already stored on
-  the recap and, when there is enough text and an API key, stores structured
+* :func:`extract_recap_feedback` runs when a recap is submitted (ops, or
+  walk-up in the check-in finishing job). It reads the verbatim
+  consumer-feedback / notes already stored on the recap and, when there is
+  enough text and an API key, stores structured
   tags. It never rewrites the BA's fields. Quotes and competitor names that
   are not in the source text are dropped. Thin text stores nothing.
 
-* :func:`reviewer_summary` is the admin recap-detail read. A cached model
-  summary is returned as-is. Opening a Needs-review recap (or an explicit
-  Summarize) generates once and caches it. Rule-check labels come from
+* :func:`reviewer_summary` is the admin recap-detail read. The note is
+  prepared after filing (:func:`prepare_recap_ai`) and saved with a hash of
+  what was filed; while that matches it is returned as-is. Once the recap
+  changes, the note is written again. Rule-check labels come from
   :func:`recaps.recap_quality.deterministic_quality_flags` — no score is
   produced here. Numbers in model prose that were not filed are replaced
   with a fact-sheet sentence.
@@ -26,12 +28,16 @@ A missing ``OPENAI_API_KEY`` skips the model quietly.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
+import threading
 from datetime import datetime
 
 import strawberry
 from django.conf import settings
+from django.core.cache import cache
+from django.db import transaction
 from django.utils import timezone
 
 from recaps.recap_quality import (
@@ -64,6 +70,7 @@ MAX_QUOTES = 3
 MAX_NOTE_CHARS = 240
 MAX_SUMMARY_CHARS = 700
 MAX_QUESTION_CHARS = 280
+REDO_WAIT_SECONDS = 600
 
 _PURCHASE_INTENT = ("likely", "unlikely", "mixed", "not_stated")
 _INTENT_CUES = re.compile(
@@ -294,6 +301,15 @@ def _source_hash(snippets: list[str]) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
+def comment_hashes(recap_ids: list[int], is_custom: bool) -> dict[int, str]:
+    """The hash of each recap's comments as they are now. A saved read whose
+    ``feedback_source_hash`` differs is of comments that were since changed."""
+    return {
+        recap_id: _source_hash(snippets)
+        for recap_id, snippets in _snippets_by_recap(recap_ids, is_custom).items()
+    }
+
+
 def _clean_extract(raw: dict | None, source: str) -> dict | None:
     if not isinstance(raw, dict):
         return None
@@ -389,6 +405,8 @@ def client_extracts(
         ]
         for key in ("themes", "objections"):
             kept[key] = [label for label in kept[key] if _said(label, sentences)]
+        # A single word for the whole comment: no text can show it still holds.
+        kept["purchase_intent"] = None
         if any(kept.values()):
             out[recap_id] = kept
     return out
@@ -409,30 +427,59 @@ def _save_extract(recap_id: int, is_custom: bool, digest: str, payload: dict | N
     )
 
 
-def extract_recap_feedback(recap_id: int, is_custom: bool) -> None:
-    """Extract tags for one submitted recap. Never raises. Never edits metrics."""
-    try:
-        snippets = _feedback_snippets(int(recap_id), bool(is_custom))
-    except Exception:
-        logger.warning("recap feedback extract failed to load recap=%s", recap_id)
+def drop_outdated_read(recap_id: int, is_custom: bool, digest: str) -> None:
+    """Forget what was read from comments that were since removed or changed.
+    ``digest`` is the current comments' hash, ``""`` when too short to read."""
+    row = _load_summary_row(recap_id, is_custom)
+    if row is None or row.feedback_extract is None:
         return
+    if not digest or row.feedback_source_hash != digest:
+        _save_extract(recap_id, is_custom, "", None)
+
+
+def feedback_state(recap_id: int, is_custom: bool) -> tuple[str, str, str]:
+    """``(state, notes, hash)`` for one recap's comments. No model call.
+
+    * ``thin`` — too little text to read
+    * ``unchanged`` — these exact notes were read and tags were saved
+    * ``empty`` — these exact notes were read and nothing was saved from them
+    * ``waiting`` — never read, or changed since they were
+    """
+    from recaps.models import RecapAiReview
+
+    snippets = _feedback_snippets(int(recap_id), bool(is_custom))
     source = _collapse(" ".join(snippets))
     if len(source) < MIN_FEEDBACK_CHARS:
-        return
-    if not _api_key_configured():
-        return
+        return "thin", source, ""
     digest = _source_hash(snippets)
-    try:
-        from recaps.models import RecapAiReview
+    row = RecapAiReview.objects.filter(recap_id=recap_id, is_custom=is_custom).first()
+    if row is None or not row.extracted_at or row.feedback_source_hash != digest:
+        return "waiting", source, digest
+    return ("empty" if row.feedback_extract is None else "unchanged"), source, digest
 
-        existing = RecapAiReview.objects.filter(
-            recap_id=recap_id, is_custom=is_custom
-        ).first()
-        if existing and existing.feedback_source_hash == digest and existing.extracted_at:
-            return
+
+def extract_recap_feedback(
+    recap_id: int, is_custom: bool, *, retry_empty: bool = False
+) -> str:
+    """Extract tags for one submitted recap. Never raises. Never edits metrics.
+
+    Returns what happened: ``saved``, ``changed`` (someone edited the notes
+    during the call, so the new ones are read next time), ``unavailable`` (the
+    AI service gave no answer, so nothing is stored and the notes are read next
+    time), or why nothing was sent (``thin``, ``unchanged``, ``empty``, ``off``, ``held``,
+    ``failed``). ``retry_empty`` reads notes again that gave nothing before.
+    """
+    try:
+        state, source, digest = feedback_state(recap_id, is_custom)
+        if state in ("thin", "waiting"):
+            drop_outdated_read(int(recap_id), bool(is_custom), digest)
     except Exception:
-        logger.warning("recap feedback extract cache read failed recap=%s", recap_id)
-        return
+        logger.warning("recap feedback extract failed to load recap=%s", recap_id)
+        return "failed"
+    if state != "waiting" and not (retry_empty and state == "empty"):
+        return state
+    if not _api_key_configured():
+        return "off"
 
     try:
         mod = moderate_content(text=source[:4000])
@@ -442,7 +489,7 @@ def extract_recap_feedback(recap_id: int, is_custom: bool) -> None:
                 recap_id,
                 mod.get("categories"),
             )
-            return
+            return "held"
     except Exception:  # noqa: BLE001 — fail open
         pass
 
@@ -455,18 +502,28 @@ def extract_recap_feedback(recap_id: int, is_custom: bool) -> None:
             service_tier="flex",
         )
     except AiUnavailable:
-        return
+        return "unavailable"
     except Exception:
         logger.warning("recap feedback extract model failed recap=%s", recap_id)
-        return
+        return "unavailable"
+    if raw is None:
+        # generate_json answers None when the call itself failed (no credit,
+        # timeout). Saving that as "read, nothing found" would skip these
+        # notes for good.
+        return "unavailable"
     payload = _clean_extract(raw, source)
     try:
-        if _source_hash(_feedback_snippets(int(recap_id), bool(is_custom))) != digest:
-            tags_wait(int(recap_id), bool(is_custom))
-            return
+        now, _notes, now_digest = feedback_state(int(recap_id), bool(is_custom))
+        if now_digest != digest:
+            # The edit starts a reading of its own, which can finish first.
+            if now not in ("unchanged", "empty"):
+                tags_wait(int(recap_id), bool(is_custom))
+            return "changed"
         _save_extract(int(recap_id), bool(is_custom), digest, payload)
     except Exception:
         logger.warning("recap feedback extract save failed recap=%s", recap_id)
+        return "failed"
+    return "saved"
 
 
 def schedule_recap_feedback_extract(recap_id: int, is_custom: bool) -> None:
@@ -489,15 +546,58 @@ def kick_recap_feedback_extract(recap_id: int, is_custom: bool) -> None:
         schedule_recap_feedback_extract(recap_id, is_custom)
     except Exception:
         logger.warning("recap feedback extract kick failed recap=%s", recap_id)
+    start_recap_ai(recap_id, is_custom)
 
 
-def _image_count(files, attr: str) -> int:
-    count = 0
-    for row in files:
-        blob = str(getattr(row, attr, "") or "")
-        if _IMAGE_EXT_RE.search(blob):
-            count += 1
-    return count
+def prepare_recap_ai(recap_id: int, is_custom: bool) -> None:
+    """Read the comments, then have the review note ready. Never raises.
+
+    Background work. The note is written only for a recap still waiting on
+    review. Comments and a note that still match the recap are left alone, so
+    running this again costs nothing.
+    """
+    extract_recap_feedback(recap_id, is_custom)
+    try:
+        if _api_key_configured() and _needs_review(int(recap_id), bool(is_custom)):
+            reviewer_summary(recap_id, is_custom, generate=True, background=True)
+    except Exception:
+        logger.warning("recap review note prepare failed recap=%s", recap_id)
+
+
+def start_recap_ai(recap_id: int, is_custom: bool, *, comments_only: bool = False) -> None:
+    """:func:`prepare_recap_ai` on a thread nobody waits for. Never raises.
+    ``comments_only`` skips the review note, for an edit by staff."""
+    job = extract_recap_feedback if comments_only else prepare_recap_ai
+
+    def _go() -> None:
+        from utils.db import fresh_db_connection
+
+        threading.Thread(
+            target=fresh_db_connection(job),
+            args=(int(recap_id), bool(is_custom)),
+            daemon=True,
+        ).start()
+
+    try:
+        if _api_key_configured():
+            transaction.on_commit(_go)
+    except Exception:
+        logger.warning("recap review note start failed recap=%s", recap_id)
+
+
+def _redo_note_soon(recap_id: int, is_custom: bool) -> None:
+    """Staff opened a waiting recap whose saved note is out of date. At most
+    one try every ten minutes, so an AI outage is not hit on every open."""
+    if cache.add(f"recap-note-redo:{int(is_custom)}:{recap_id}", 1, REDO_WAIT_SECONDS):
+        start_recap_ai(recap_id, is_custom)
+
+
+def _image_ids(files, attr: str) -> list[int]:
+    return [
+        row.id
+        for row in files
+        if _IMAGE_EXT_RE.search(str(getattr(row, attr, "") or ""))
+    ]
 
 
 def _person_name(user) -> str:
@@ -532,6 +632,24 @@ class _ReviewFacts:
         self.model_notes = ""
         self.field_lines: list[str] = []
         self.extra_flags: list[dict] = []
+        # Changes when what was filed changes: numbers, answers, comments,
+        # store, date, ambassador, photos. Not on approval or a new flag.
+        self.source_hash = ""
+
+
+def _filed_hash(facts: _ReviewFacts, notes: list[str], photo_ids: list[int]) -> str:
+    # Sorted, because the rows come back in no fixed order.
+    filed = [
+        facts.name,
+        facts.venue,
+        facts.when,
+        facts.ba,
+        sorted(facts.metrics),
+        sorted(facts.field_lines),
+        sorted(notes),
+        sorted(photo_ids),
+    ]
+    return hashlib.sha256(json.dumps(filed).encode("utf-8")).hexdigest()
 
 
 def _add_metric(facts: _ReviewFacts, label: str, value) -> None:
@@ -569,8 +687,9 @@ def _load_review_facts(recap_id: int, is_custom: bool) -> _ReviewFacts:
             getattr(recap.ambassador, "user", None) if recap.ambassador_id else None
         )
         _add_metric(facts, "Engagements", recap.total_engagements)
-        facts.photo_count = _image_count(recap.custom_recap_files.all(), "url")
-        from recaps.models import CustomFieldValue, CustomRecapProductSample
+        from recaps.models import CustomFieldValue, CustomRecapFile, CustomRecapProductSample
+
+        photo_ids = _image_ids(CustomRecapFile.objects.filter(custom_recap=recap), "url")
 
         for name, value in CustomFieldValue.objects.filter(
             custom_recap=recap
@@ -619,9 +738,9 @@ def _load_review_facts(recap_id: int, is_custom: bool) -> _ReviewFacts:
         _add_metric(facts, "Packs sold", recap.total_packs_sold)
         if recap.account_spend_amount is not None:
             _add_metric(facts, "Account spend", recap.account_spend_amount)
-        facts.photo_count = _image_count(recap.recap_files.all(), "file")
-        from recaps.models import ConsumerEngagements, ProductSamples
+        from recaps.models import ConsumerEngagements, ProductSamples, RecapFile
 
+        photo_ids = _image_ids(RecapFile.objects.filter(recap=recap), "file")
         for row in ConsumerEngagements.objects.filter(recap=recap):
             _add_metric(facts, "Consumers reached", row.total_consumer)
             _add_metric(facts, "Willing to purchase", row.willing_to_purchase_consumers)
@@ -635,12 +754,15 @@ def _load_review_facts(recap_id: int, is_custom: bool) -> _ReviewFacts:
                 f"Competitive presence: {_collapse(recap.competitive_presence)}"
             )
 
-    def preview(**kwargs) -> str:
-        snippets = _feedback_snippets(recap_id, is_custom, **kwargs)
-        return _collapse(" ".join(snippets))[:MAX_NOTE_CHARS]
-
-    facts.notes_preview = preview(include_private=True)
-    facts.model_notes = preview() if is_custom else facts.notes_preview
+    facts.photo_count = len(photo_ids)
+    snippets = _feedback_snippets(recap_id, is_custom, include_private=True)
+    facts.notes_preview = _collapse(" ".join(snippets))[:MAX_NOTE_CHARS]
+    facts.model_notes = (
+        _collapse(" ".join(_feedback_snippets(recap_id, is_custom)))[:MAX_NOTE_CHARS]
+        if is_custom
+        else facts.notes_preview
+    )
+    facts.source_hash = _filed_hash(facts, snippets, photo_ids)
     return facts
 
 
@@ -916,8 +1038,41 @@ def _run_holistic_visual_qa_and_moderation(
     return visual_notes[:4], mod_flags[:6], safety_warning
 
 
-def _compose_summary(recap_id: int, is_custom: bool, *, generate: bool) -> dict | None:
-    """Build the reviewer payload. ``generate`` may call the model once."""
+def _note_state(saved: dict | None, source_hash: str, waiting: bool) -> str:
+    """``none``, ``current`` or ``stale`` for a saved note.
+
+    Notes saved before the hash existed can't be compared. While the recap is
+    ``waiting`` for review the model's own prose counts as stale, so it is
+    written again once; after review it stays. The plain facts saved after a
+    failed call count as no note, so it can be written now.
+    """
+    if not saved or not _collapse(str(saved.get("what_happened") or "")):
+        return "none"
+    saved_hash = saved.get("source_hash")
+    if not saved_hash:
+        if saved.get("source") != "model":
+            return "none"
+        return "stale" if waiting else "current"
+    return "current" if saved_hash == source_hash else "stale"
+
+
+def _photo_notes(recap_id: int, is_custom: bool) -> list[dict]:
+    """"Not seen in photos", for the reviewer only. Read live, because photos
+    are tagged after the note is written. Never sent to the model."""
+    from recaps.recap_review_checks import not_seen_in_photos
+
+    note = not_seen_in_photos(recap_id) if is_custom else None
+    return [note] if note else []
+
+
+def _compose_summary(
+    recap_id: int, is_custom: bool, *, generate: bool, background: bool = False
+) -> dict | None:
+    """Build the reviewer payload. ``generate`` may call the model once.
+
+    A note that no longer matches the recap is never shown: the filed facts
+    are, until a new note is written.
+    """
     facts = _load_review_facts(recap_id, is_custom)
     if not facts.exists:
         return None
@@ -925,10 +1080,13 @@ def _compose_summary(recap_id: int, is_custom: bool, *, generate: bool) -> dict 
     extract = _load_extract(recap_id, is_custom)
     row = _load_summary_row(recap_id, is_custom)
     cached = row.summary if row is not None and isinstance(row.summary, dict) else None
+    source_hash = getattr(facts, "source_hash", "")
+    waiting = not facts.approved and not facts.archived
+    state = _note_state(cached, source_hash, waiting)
     rules_q = _rules_question(flags)
-    # Any saved summary — model prose or the rules fallback written after a
-    # bad model call — is final. Reopening and Summarize both read it.
-    if cached and _collapse(str(cached.get("what_happened") or "")):
+    sheet_flags = flags
+    flags = flags + _photo_notes(recap_id, is_custom)
+    if cached and state == "current":
         return _payload(
             what_happened=str(cached.get("what_happened") or ""),
             follow_up=str(cached.get("follow_up_question") or "") or rules_q,
@@ -942,7 +1100,10 @@ def _compose_summary(recap_id: int, is_custom: bool, *, generate: bool) -> dict 
         )
 
     rules_what = _rules_what_happened(facts)
-    if not generate:
+    # A safety warning stays up until a new note replaces it.
+    old_flags = list((cached or {}).get("moderation_flags") or [])
+    old_warning = str((cached or {}).get("safety_warning") or "")
+    if not generate or not _api_key_configured():
         return _payload(
             what_happened=rules_what,
             follow_up=rules_q,
@@ -950,19 +1111,12 @@ def _compose_summary(recap_id: int, is_custom: bool, *, generate: bool) -> dict 
             extract=extract,
             cached=False,
             source="rules",
+            moderation_flags=old_flags,
+            safety_warning=old_warning,
+            stale=state == "stale",
         )
 
-    if not _api_key_configured():
-        return _payload(
-            what_happened=rules_what,
-            follow_up=rules_q,
-            flags=flags,
-            extract=extract,
-            cached=False,
-            source="rules",
-        )
-
-    sheet = _fact_sheet(facts, flags)
+    sheet = _fact_sheet(facts, sheet_flags)
     allowed = _numbers_in(sheet)
     what = rules_what
     question = rules_q
@@ -988,6 +1142,7 @@ def _compose_summary(recap_id: int, is_custom: bool, *, generate: bool) -> dict 
                 "FILED FACTS:\n" + sheet,
                 schema=_SUMMARY_SCHEMA,
                 max_tokens=500,
+                service_tier="flex" if background else None,
             )
         except AiUnavailable:
             raw = None
@@ -1020,6 +1175,7 @@ def _compose_summary(recap_id: int, is_custom: bool, *, generate: bool) -> dict 
                         "what_happened": what,
                         "follow_up_question": question,
                         "source": "model",
+                        "source_hash": source_hash,
                         "visual_qa_notes": visual_qa_notes,
                         "moderation_flags": moderation_flags,
                         "safety_warning": safety_warning,
@@ -1038,8 +1194,37 @@ def _compose_summary(recap_id: int, is_custom: bool, *, generate: bool) -> dict 
                 moderation_flags=moderation_flags,
                 safety_warning=safety_warning,
             )
-    # Model failed or invented numbers. Remember the safe rules text so the
-    # next open does not call the model again.
+    if not isinstance(raw, dict):
+        # No answer (no credit, timeout, daily cap). Nothing is saved as the
+        # note, so the button and the next background run can still write it.
+        # Only a safety warning is kept.
+        if safety_warning:
+            try:
+                _save_summary(
+                    recap_id,
+                    is_custom,
+                    {
+                        **(cached or {}),
+                        "moderation_flags": moderation_flags,
+                        "safety_warning": safety_warning,
+                    },
+                )
+            except Exception:
+                logger.warning("recap safety warning save failed recap=%s", recap_id)
+        return _payload(
+            what_happened=rules_what,
+            follow_up=rules_q,
+            flags=flags,
+            extract=extract,
+            cached=False,
+            source="rules",
+            visual_qa_notes=visual_qa_notes,
+            moderation_flags=moderation_flags if safety_warning else old_flags,
+            safety_warning=safety_warning or old_warning,
+            stale=state == "stale",
+        )
+    # The model invented numbers. Remember the safe rules text so the next
+    # open does not call the model again.
     try:
         _save_summary(
             recap_id,
@@ -1048,6 +1233,7 @@ def _compose_summary(recap_id: int, is_custom: bool, *, generate: bool) -> dict 
                 "what_happened": rules_what,
                 "follow_up_question": rules_q,
                 "source": "rules",
+                "source_hash": source_hash,
                 "visual_qa_notes": visual_qa_notes,
                 "moderation_flags": moderation_flags,
                 "safety_warning": safety_warning,
@@ -1090,6 +1276,7 @@ def _payload(
     visual_qa_notes: list[str] | None = None,
     moderation_flags: list[str] | None = None,
     safety_warning: str = "",
+    stale: bool = False,
 ) -> dict:
     return {
         "what_happened": what_happened,
@@ -1101,13 +1288,21 @@ def _payload(
         "visual_qa_notes": list(visual_qa_notes or []),
         "moderation_flags": list(moderation_flags or []),
         "safety_warning": safety_warning or "",
+        # The recap changed after its note was saved. Not sent to the page.
+        "stale": stale,
     }
 
 
-def reviewer_summary(recap_id: int, is_custom: bool, *, generate: bool) -> dict | None:
-    """Ops summary for one recap. Never raises. Never writes approval state."""
+def reviewer_summary(
+    recap_id: int, is_custom: bool, *, generate: bool, background: bool = False
+) -> dict | None:
+    """Ops summary for one recap. Never raises. Never writes approval state.
+
+    ``background`` uses the half-price, slower tier: nobody is waiting."""
     try:
-        return _compose_summary(int(recap_id), bool(is_custom), generate=generate)
+        return _compose_summary(
+            int(recap_id), bool(is_custom), generate=generate, background=background
+        )
     except Exception:
         logger.warning("recap reviewer summary failed recap=%s", recap_id)
         return None
@@ -1229,7 +1424,9 @@ class RecapAiQueries:
 
         Clients receive null. ``generateIfMissing`` calls the model only when
         the recap is Needs review (approved false, not archived) and no
-        summary is cached. The recap list must not query this field.
+        current summary is cached. When a saved note is out of date on such a
+        recap, the filed facts are returned and a new note is written in the
+        background. The recap list must not query this field.
         """
         if not await _ops_caller(info):
             return None
@@ -1237,9 +1434,14 @@ class RecapAiQueries:
         if rid is None:
             return None
 
-        def _build():
-            generate = bool(generate_if_missing) and _needs_review(rid, is_custom)
-            return reviewer_summary(rid, is_custom, generate=generate)
+        def _build(rid: int = rid):
+            waiting = _needs_review(rid, is_custom)
+            payload = reviewer_summary(
+                rid, is_custom, generate=bool(generate_if_missing) and waiting
+            )
+            if payload and payload["stale"] and waiting:
+                _redo_note_soon(rid, is_custom)
+            return payload
 
         from utils.db import run_offthread
 
@@ -1261,7 +1463,7 @@ class RecapAiMutations:
         recap_id: strawberry.ID,
         is_custom: bool = False,
     ) -> RecapReviewerSummaryType | None:
-        """Explicit Summarize. Returns the cache when one already exists.
+        """Explicit Summarize. Returns the cache when it still matches the recap.
 
         Does not approve, reject, archive, or edit the recap.
         """

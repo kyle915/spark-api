@@ -703,7 +703,7 @@ def test_p2_1_resolve_deck_photos_honors_max_photos_48():
         def order_by(self, *_a):
             return []
 
-    def _fake_meta(rf, _pin_map):
+    def _fake_meta(rf, _pin_map, _aliases):
         return {
             "id": str(rf.id),
             "url": f"https://storage.googleapis.com/spark-test-bucket/recap_files/p{rf.id}.jpg",

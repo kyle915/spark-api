@@ -4,7 +4,7 @@ field-issue beacon."""
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from unittest.mock import patch
 
@@ -17,13 +17,23 @@ from events import models as event_models
 from recaps import models as recap_models
 from recaps.checkin_issue_schema import summarize_issues
 from recaps.receipt_reader import (
+    ERROR_NO_ANSWER,
+    ERROR_READING_FAILED,
     compare_spend_to_receipts,
     READER_VERSION,
     interpret_reading,
     parse_store_number,
     parse_total,
+    pending_receipt_files,
     read_pending_receipts,
+    requeue_failed_receipts,
 )
+from utils.ai_telemetry import (
+    _brand_of_call,
+    is_daily_spend_cap_exceeded,
+    record_ai_event,
+)
+from utils.ai_text import AiUnavailable
 
 
 # ─── Pure ───────────────────────────────────────────────────────────
@@ -46,6 +56,9 @@ def _model(total="38.11", lines=None, **extra):
         "merchant": "H-E-B", "storeNumber": "", "date": "2026-10-10",
         "lines": lines if lines is not None else [], **extra,
     }
+
+
+RECEIPT_ANSWER = _model("41.43", [{"amount": "41.43", "kind": "charge"}])
 
 
 def test_store_number_is_digits_only():
@@ -267,6 +280,187 @@ class TestReceiptReadingDb(AmbassadorsGraphQLTestCase):
         assert row.store_number == "291"
         assert row.charges == ["9.96"]
         assert row.reader_version == READER_VERSION
+
+    def _run(self, answers, **kwargs):
+        """One run where the model gives ``answers`` in turn. A string is a
+        failure of that kind, recorded the way utils.ai_text records it."""
+        left = iter(answers)
+
+        def vision(*args, **kw):
+            answer = next(left)
+            if not isinstance(answer, str):
+                return answer
+            try:
+                raise type("Failed", (AiUnavailable,), {"kind": answer})("down")
+            except AiUnavailable:
+                record_ai_event(model="gpt-6.1-terra", error=True)
+            return None
+
+        with patch("utils.gcs.download_blob_bytes", return_value=b"img"), patch(
+            "utils.gcs.extract_blob_name_from_url", side_effect=lambda u: u
+        ), patch("recaps.pdf.downscale_image_bytes", side_effect=lambda b, **k: b), patch(
+            "recaps.receipt_reader.generate_vision_json", side_effect=vision
+        ) as model:
+            report = read_pending_receipts(limit=10, **kwargs)
+        report["calls"] = model.call_count
+        return report
+
+    def _rows(self):
+        return list(
+            recap_models.ReceiptReading.objects.order_by("custom_recap_file_id").values_list(
+                "status", "attempts"
+            )
+        )
+
+    def test_an_outage_uses_no_tries_and_ends_the_run(self):
+        for n in range(5):
+            self._file(f"r{n}.jpg", self.receipts)
+        for kind in ("quota", "access", "outage"):
+            report = self._run([kind] * 5)
+            assert report["calls"] == 3
+            assert report["stopped"] == "failures"
+            assert report["kept_waiting"] == 3 and report["failed"] == 0
+            assert report["ai_unavailable"] is True
+            # Still unread, so a later run tries them.
+            assert self._rows() == ([("pending", 0)] * 3 if kind == "outage" else [])
+            assert report["model_calls_today"] == 0
+        after = self._run([RECEIPT_ANSWER] * 5)
+        assert after["read"] == 5 and after["stopped"] == ""
+
+    def test_receipts_that_get_no_answer_in_time_let_the_others_go_first(self):
+        self._file("old.jpg", self.receipts)
+        slow = [self._file(f"slow{n}.jpg", self.receipts).id for n in range(3)]
+        recap_models.ReceiptReading.objects.create(
+            custom_recap_file_id=slow[0], status="failed", attempts=2
+        )
+        first = self._run(["outage"] * 3)
+        assert (first["calls"], first["stopped"]) == (3, "failures")
+        # The next run reads the older one, then tries each slow one once.
+        second = self._run([RECEIPT_ANSWER] + ["outage"] * 3)
+        assert (second["read"], second["calls"], second["kept_waiting"]) == (1, 4, 3)
+        assert self._rows() == [("read", 1), ("failed", 2), ("pending", 0), ("pending", 0)]
+        assert second["recap_ids"] == [self.recap.id]
+        # The one that has waited longest is first among them.
+        assert [f.id for f in pending_receipt_files()] == slow[::-1]
+        done = self._run([RECEIPT_ANSWER] * 3)
+        assert done["read"] == 3
+        assert not recap_models.ReceiptReading.objects.exclude(error="").exists()
+
+    def test_an_outage_during_a_recheck_keeps_the_reading_there_was(self):
+        r1 = self._file("r1.jpg", self.receipts)
+        recap_models.ReceiptReading.objects.create(
+            custom_recap_file=r1, status="read", total=Decimal("9.96"), attempts=1,
+        )
+        report = self._run(["outage"], file_ids=[r1.id])
+        assert report["ai_unavailable"] is True and report["kept_waiting"] == 1
+        row = recap_models.ReceiptReading.objects.get(custom_recap_file=r1)
+        assert (row.status, row.total, row.attempts) == ("read", Decimal("9.96"), 1)
+
+    def test_a_photo_the_model_refuses_uses_a_try(self):
+        self._file("r1.jpg", self.receipts)
+        self._file("r2.jpg", self.receipts)
+        report = self._run([RECEIPT_ANSWER, "refused"])
+        assert report["failed"] == 1 and report["kept_waiting"] == 0
+        assert report["ai_unavailable"] is False
+        assert self._rows() == [("failed", 1), ("read", 1)]
+
+    def test_a_run_where_nothing_works_stops_after_three(self):
+        for n in range(5):
+            self._file(f"r{n}.jpg", self.receipts)
+        report = self._run(["other"] * 5)
+        assert report["calls"] == 3 and report["stopped"] == "failures"
+        assert self._rows() == [("failed", 1)] * 3
+
+    def test_the_hourly_run_waits_at_the_warning_and_a_recheck_does_not(self):
+        r1 = self._file("r1.jpg", self.receipts)
+        seen = []
+
+        def vision(*args, **kwargs):
+            seen.append((is_daily_spend_cap_exceeded(), _brand_of_call()))
+            return RECEIPT_ANSWER
+
+        with patch("utils.gcs.download_blob_bytes", return_value=b"img"), patch(
+            "utils.gcs.extract_blob_name_from_url", side_effect=lambda u: u
+        ), patch("recaps.pdf.downscale_image_bytes", side_effect=lambda b, **k: b), patch(
+            "recaps.receipt_reader.generate_vision_json", side_effect=vision
+        ), patch("utils.ai_telemetry._daily_state", return_value="warn"):
+            read_pending_receipts(limit=10)
+            read_pending_receipts(limit=10, file_ids=[r1.id])
+        assert seen == [(True, self.tenant.id), (False, self.tenant.id)]
+
+    def test_requeue_lists_first_and_only_touches_failed_ai_calls(self):
+        def failed(name, error, **extra):
+            return recap_models.ReceiptReading.objects.create(
+                custom_recap_file=self._file(name, self.receipts),
+                **{"status": "failed", "attempts": 3, "error": error, **extra},
+            )
+
+        lost = [failed("a.jpg", ERROR_NO_ANSWER), failed("b.jpg", ERROR_READING_FAILED)]
+        others = [
+            failed("c.jpg", "Photo could not be downloaded"),
+            failed("d.jpg", ERROR_NO_ANSWER, attempts=2),  # still has a try left
+            failed("e.jpg", "", status="unreadable"),
+        ]
+        old = recap_models.CustomRecap.objects.create(
+            name="old", approved=True, event=self.event, tenant=self.tenant,
+            custom_recap_template=self.template, created_by=self.sys,
+        )
+        recap_models.CustomRecap.objects.filter(id=old.id).update(
+            created_at=timezone.now() - timedelta(days=60)
+        )
+        too_old = failed("f.jpg", ERROR_NO_ANSWER)
+        recap_models.CustomRecapFile.objects.filter(
+            id=too_old.custom_recap_file.pk
+        ).update(custom_recap=old)
+        everything = recap_models.ReceiptReading.objects.order_by("id")
+        before = list(everything.values_list("id", "status", "attempts", "error"))
+
+        dry = requeue_failed_receipts()
+        assert dry == {
+            "dryRun": True, "sinceDays": 45, "found": 2, "tooOld": 1,
+            "byBrand": [{"brand": "Receipt Brand", "count": 2}], "requeued": 0,
+        }
+        assert list(everything.values_list("id", "status", "attempts", "error")) == before
+
+        assert requeue_failed_receipts(apply=True)["requeued"] == 2
+        for row in lost:
+            row.refresh_from_db()
+            assert (row.status, row.attempts, row.error) == ("pending", 0, "")
+        for row in [*others, too_old]:
+            old_error = row.error
+            row.refresh_from_db()
+            assert row.status != "pending" and row.error == old_error
+        assert requeue_failed_receipts(apply=True)["requeued"] == 0
+
+    def test_requeue_endpoint_is_for_ignite_admins_and_lists_by_default(self):
+        reading = recap_models.ReceiptReading.objects.create(
+            custom_recap_file=self._file("a.jpg", self.receipts),
+            status="failed", attempts=3, error=ERROR_NO_ANSWER,
+        )
+        url = "/api/admin/ai-telemetry/requeue-receipts"
+        who = "utils.ai_telemetry_views._authenticated_user"
+        allowed = "utils.ai_telemetry_views.user_grants_ignite_admin"
+
+        def post(body=None):
+            return Client(enforce_csrf_checks=True).post(
+                url, json.dumps(body or {}), content_type="application/json"
+            )
+
+        def status():
+            reading.refresh_from_db()
+            return reading.status
+
+        assert post({"apply": True}).status_code == 401
+        with patch(who, return_value=self.sys), patch(allowed, return_value=False):
+            assert post({"apply": True}).status_code == 403
+        assert status() == "failed"
+        with patch(who, return_value=self.sys), patch(allowed, return_value=True):
+            assert Client().get(url).status_code == 405
+            for body in ({}, {"apply": "true"}, {"apply": 1}):
+                assert post(body).json()["receipts"]["dryRun"] is True
+            assert status() == "failed"
+            assert post({"apply": True}).json()["receipts"]["requeued"] == 1
+        assert status() == "pending"
 
     def test_field_issue_beacon_stores_known_kinds_only(self):
         self.tenant.checkin_code = "RB-TEST12"

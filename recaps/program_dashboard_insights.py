@@ -19,6 +19,7 @@ READ-ONLY. Strictly tenant-scoped; never exposes BA names or BA payroll.
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from datetime import date, timedelta
 import logging
 from statistics import median
@@ -26,6 +27,7 @@ from typing import Any
 
 import strawberry
 
+from recaps.chain_names import in_chains
 from recaps.report_cache import REPORT_CACHE_TTL_SECONDS, cached_tenant_report
 from utils.db import run_offthread
 from utils.graphql.permissions import StrictIsAuthenticated
@@ -342,6 +344,31 @@ def load_ntb_by_recap(
     return out
 
 
+def visit_shelf(photo_answers: list[dict[str, Any]]) -> tuple[bool | None, bool]:
+    """One visit's shelf as ``(in_stock, empty_spot)``. Pure.
+
+    Not in stock: the product was not on the shelf, or a photo shows an empty
+    spot. None: the photos do not say. ``empty_spot`` tells the second case
+    from the first.
+    """
+    from recaps.shelf_check import NO, YES, visit_answer
+
+    on_shelf = visit_answer(photo_answers)["product_on_shelf"]
+    if on_shelf == NO:
+        return False, False
+    if any(a.get("out_of_stock_gap") == YES for a in photo_answers):
+        return False, True
+    return (True if on_shelf == YES else None), False
+
+
+def _shelf_gaps(visits: int) -> str:
+    if visits >= 2:
+        return "repeated shelf gaps"
+    if visits == 1:
+        return "a shelf gap at 1 visit"
+    return "no shelf photo that clearly shows it in stock"
+
+
 def build_store_action_matrix(store_buckets: list[dict[str, Any]]) -> dict[str, Any]:
     """Bucket stores by Shelf Readiness x Demo Conversion into 4 action cohorts,
     plus ``needs_data`` for stores whose conversion rests on fewer than
@@ -409,9 +436,8 @@ def build_store_action_matrix(store_buckets: list[dict[str, Any]]) -> dict[str, 
             elif high_conv and not shelf_ready:
                 bucket = "restock_first"
                 reason = (
-                    f"Strong conversion ({conv:.0f}%), but shelf gaps spotted — confirm restock before rebooking."
-                    if conv is not None
-                    else "Strong conversion, but shelf gaps spotted — confirm restock before rebooking."
+                    f"Strong conversion ({conv:.0f}%), but {_shelf_gaps(oos)} — "
+                    f"{'confirm restock' if oos else 'check the shelf'} before rebooking."
                 )
             elif (not high_conv) and shelf_ready:
                 bucket = "fix_placement_price"
@@ -422,7 +448,10 @@ def build_store_action_matrix(store_buckets: list[dict[str, Any]]) -> dict[str, 
                 )
             else:
                 bucket = "deprioritize"
-                reason = "Below-median conversion and repeated shelf gaps — pause until stock stabilizes."
+                reason = (
+                    f"Below-median conversion and {_shelf_gaps(oos)} — pause until "
+                    f"{'stock stabilizes' if oos >= 2 else 'the shelf is checked'}."
+                )
         else:
             if high_conv:
                 bucket = "scale_rebook"
@@ -1069,6 +1098,42 @@ def build_pos_halo_curve(
 # ─── DB aggregation ──────────────────────────────────────────────────────────
 
 
+def tell_stores_apart(stores: list[dict[str, Any]]) -> None:
+    """Give stores that share a name in one state their town, then their
+    street, by the rule the store rankings use
+    (:func:`recaps.consumer_breakdown.label_stores`). The state is its own
+    column, so a name leaves it out."""
+    from events.models import Event
+    from recaps.consumer_breakdown import label_stores, spellings
+
+    spelled = spellings(sb["store_name"] for sb in stores)
+    alike: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for sb in sorted(stores, key=lambda s: s["store_key"]):
+        sb["store_name"] = spelled.get(sb["store_name"].casefold(), sb["store_name"])
+        alike.setdefault((sb["store_name"].casefold(), sb["state"]), []).append(sb)
+    groups = [group for group in alike.values() if len(group) > 1]
+    if not groups:
+        return
+    addresses = dict(
+        Event.objects.filter(
+            pk__in={sb["event_id"] for group in groups for sb in group if sb["event_id"]}
+        ).values_list("pk", "address")
+    )
+    for group in groups:
+        labels = label_stores(
+            [
+                {
+                    "name": sb["store_name"],
+                    "where": sb["city"],
+                    "address": (addresses.get(sb["event_id"]) or "").strip(),
+                }
+                for sb in group
+            ]
+        )
+        for sb, label in zip(group, labels):
+            sb["store_name"] = label
+
+
 def compute_program_dashboard_insights(
     tenant_id: int,
     start: date | None,
@@ -1087,9 +1152,11 @@ def compute_program_dashboard_insights(
     from pilot.models import BrandCostLine, CanonicalVisit, RetailerSalesRow
     from pilot.visible_rows import supported_cost_counted, visits_counted
     from recaps.cohort_analytics import _banner_for_fact, _matches_territory
+    from recaps.consumer_breakdown import store_name
     from recaps.explain_facts import recap_facts
     from recaps.models import CustomRecapFile, ReceiptReading
     from recaps.photo_gallery import _image_url
+    from recaps.photo_rank import lead_photo_urls, with_feature_rank
     from recaps.shelf_check import (
         NO,
         SHELF_CATEGORY_IREGEX,
@@ -1112,7 +1179,6 @@ def compute_program_dashboard_insights(
     clean_states = [s.strip().upper() for s in (states or []) if s and s.strip()]
     clean_chains = [c.strip() for c in (chains or []) if c and c.strip()]
     states_set = set(clean_states)
-    chains_low = [c.casefold() for c in clean_chains]
 
     aliases = accepted_alias_map(tenant_id)
     if distributor_ids:
@@ -1124,7 +1190,7 @@ def compute_program_dashboard_insights(
     for fact in facts:
         banner = _banner_for_fact(fact, aliases)
         if not _matches_territory(
-            fact, states_set=states_set, chains_low=chains_low, banner=banner
+            fact, states_set=states_set, chains=clean_chains, aliases=aliases, banner=banner
         ):
             continue
         filtered.append((fact, banner))
@@ -1141,6 +1207,7 @@ def compute_program_dashboard_insights(
 
     custom_recap_meta: dict[int, dict[str, Any]] = {}
     stores: dict[str, dict[str, Any]] = {}
+    store_names: dict[str, Counter] = defaultdict(Counter)
     chain_prices: dict[str, dict[str, Any]] = {}
     weekly_buckets: dict[str, dict[str, Any]] = {}
     store_demo_weeks: dict[str, set[date]] = {}
@@ -1171,6 +1238,8 @@ def compute_program_dashboard_insights(
                 "store_name": display_store,
                 "chain": banner,
                 "state": state,
+                "city": "",
+                "event_id": None,
                 "visits_count": 0,
                 "consumers_sampled": 0,
                 "units_sold": 0,
@@ -1184,7 +1253,10 @@ def compute_program_dashboard_insights(
                 "snapshots": [],
             },
         )
+        store_names[store_key][display_store] += 1
         sb["visits_count"] += 1
+        sb["city"] = sb["city"] or (fact.get("city") or "")
+        sb["event_id"] = sb["event_id"] or fact.get("event_id")
         fact_consumers = 0
         fact_units = 0
         fact_conv_u = 0
@@ -1252,15 +1324,18 @@ def compute_program_dashboard_insights(
     # Shelf readings, visual telemetry & shelf photos across filtered custom recaps.
     if custom_recap_meta:
         shelf_files_list = list(
-            CustomRecapFile.objects.filter(
-                custom_recap_id__in=list(custom_recap_meta.keys()),
-                file_recap_category__name__iregex=SHELF_CATEGORY_IREGEX,
+            with_feature_rank(
+                CustomRecapFile.objects.filter(
+                    custom_recap_id__in=list(custom_recap_meta.keys()),
+                    file_recap_category__name__iregex=SHELF_CATEGORY_IREGEX,
+                )
             )
             .filter(_image_q())
             .select_related("shelf_reading", "shelf_correction")
             .order_by("id")
         )
         telemetry_map = load_shelf_telemetry_map([rf.id for rf in shelf_files_list])
+        photo_urls = lead_photo_urls(shelf_files_list, _image_url)
 
         by_recap_shelf: dict[
             int, list[tuple[dict[str, Any] | None, str | None, dict[str, Any] | None]]
@@ -1295,7 +1370,7 @@ def compute_program_dashboard_insights(
             sb = stores.get(skey)
 
             known_answers = [ans for ans, _, _ in entries if ans is not None]
-            first_photo_url = next((url for _, url, _ in entries if url), None)
+            first_photo_url = photo_urls.get(rid)
             known_tels = [tel for _, _, tel in entries if isinstance(tel, dict)]
             recap_facings: list[int] = []
             recap_prices: list[float] = []
@@ -1353,18 +1428,15 @@ def compute_program_dashboard_insights(
                 )
 
             in_stock_visit: bool | None = None
+            empty_spot = False
             if known_answers and sb is not None:
-                visit = visit_answer(known_answers)
+                in_stock_visit, empty_spot = visit_shelf(known_answers)
                 sb["audited_visits"] += 1
-                if visit["product_on_shelf"] == YES:
+                # On the shelf at all: a visit with an empty spot counts here
+                # and in oos_count.
+                if visit_answer(known_answers)["product_on_shelf"] == YES:
                     sb["in_stock_visits"] += 1
-                    in_stock_visit = True
-                elif visit["product_on_shelf"] == NO:
-                    in_stock_visit = False
-                if (
-                    visit["product_on_shelf"] == NO
-                    or visit["out_of_stock_gap"] == YES
-                ):
+                if in_stock_visit is False:
                     sb["oos_count"] += 1
                 sb["missing_price_tag_count"] += recap_missing_tags
                 if recap_facings:
@@ -1377,6 +1449,7 @@ def compute_program_dashboard_insights(
                         "visit_date": meta["day"],
                         "facings": max(recap_facings) if recap_facings else None,
                         "in_stock": in_stock_visit,
+                        "empty_spot": empty_spot,
                         "price": _round2(median(recap_prices)) if recap_prices else None,
                         "photo_url": first_photo_url,
                     }
@@ -1473,14 +1546,12 @@ def compute_program_dashboard_insights(
                 amount__isnull=False,
             )
         )
-        for cost, chain_lbl, store_lbl, fee in cv_qs.annotate(
+        for cost, chain_lbl, store_lbl, address, fee in cv_qs.annotate(
             _has_fee=has_fee,
             _cost=supported_cost_counted(every_recap=every_recap),
-        ).values_list("_cost", "chain_label", "store_label", "_has_fee"):
-            if chains_low:
-                hay = f"{chain_lbl or ''} {store_lbl or ''}".casefold()
-                if not any(ch in hay for ch in chains_low):
-                    continue
+        ).values_list("_cost", "chain_label", "store_label", "address", "_has_fee"):
+            if not in_chains(chain_lbl or store_lbl, clean_chains, aliases, address):
+                continue
             labor_missing = labor_missing or not fee
             if cost is None or float(cost) <= 0:
                 continue
@@ -1581,6 +1652,9 @@ def compute_program_dashboard_insights(
     )
     top_ntb_retailers = build_top_ntb_retailers(retailer_ntb_buckets)
 
+    for store_key, sb in stores.items():
+        sb["store_name"] = store_name(store_names[store_key])
+    tell_stores_apart(list(stores.values()))
     store_buckets_for_matrix: list[dict[str, Any]] = []
     store_timelines: list[dict[str, Any]] = []
     for sb in stores.values():
@@ -1659,6 +1733,7 @@ def compute_program_dashboard_insights(
             "samples_poured": samples_poured,
             "units_sold": tot_units,
             "conversion_pct": overall_conv,
+            "conversion_base": tot_conv_base,
             "samples_per_consumer": samples_per_consumer,
             "brand_spend": spend_out,
             "cost_per_trial": cost_per_trial,
@@ -1729,6 +1804,9 @@ class TrialToSaleFunnel:
     samples_poured: int = 0
     units_sold: int = 0
     conversion_pct: float | None = None
+    # What conversion_pct divides by: people or samples counted for conversion
+    # on retail and on-premise recaps. consumers_sampled covers every recap.
+    conversion_base: int = 0
     samples_per_consumer: float | None = None
     brand_spend: float | None = None
     cost_per_trial: float | None = None
@@ -1799,7 +1877,11 @@ class ShelfVisitSnapshot:
     recap_id: strawberry.ID
     visit_date: str
     facings: int | None = None
+    # False also when the photos show an empty spot; ``empty_spot`` then says
+    # that it was the spot, not the product missing. The store action matrix
+    # counts the same visits.
     in_stock: bool | None = None
+    empty_spot: bool = False
     price: float | None = None
     photo_url: str | None = None
 
@@ -2077,6 +2159,7 @@ def _hydrate_result(data: dict[str, Any]) -> ProgramDashboardInsightsResult:
                         visit_date=t["visit_date"],
                         facings=t["facings"],
                         in_stock=t["in_stock"],
+                        empty_spot=t.get("empty_spot", False),
                         price=t["price"],
                         photo_url=t["photo_url"],
                     )
@@ -2217,7 +2300,8 @@ class ProgramDashboardInsightsQueries:
             if hide_spend:
                 extra_kw["hide_spend"] = True
             data = cached_tenant_report(
-                "tenant_program_dashboard_insights_v3",
+                # v4: adds the funnel's conversion_base.
+                "tenant_program_dashboard_insights_v4",
                 target,
                 cache_params,
                 lambda: compute_program_dashboard_insights(

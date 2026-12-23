@@ -804,7 +804,7 @@ def list_account_map_pins(
         is_lookup_worthy,
         request_map_point_details,
     )
-    from events.market import parse_address_geo
+    from events.market import parse_address_geo, tidy_city
     from events.retailer_aliases import (
         accepted_alias_map,
         accepted_alias_maps,
@@ -974,7 +974,9 @@ def list_account_map_pins(
             request_label = clean_store_label(row.name)
             if is_date_only(request_label):
                 request_label = ""
-            res_label = clean_store_label(resolved_name)
+            res_label = clean_store_label(
+                resolve_store_name(resolved_name, aliases) if resolved_name else ""
+            )
             if is_date_only(res_label):
                 res_label = ""
             effective_address = (
@@ -994,8 +996,8 @@ def list_account_map_pins(
             else:
                 name = street or "—"
             geo = parse_address_geo(effective_address) if effective_address else None
-            location_name = (
-                (loc.name if loc else None) or (geo.city if geo else "") or ""
+            location_name = tidy_city(
+                (loc.name if loc else None) or (geo.city if geo else "")
             )
             state_code = (
                 (state.code if state else None) or (geo.state_code if geo else "") or ""
@@ -1064,8 +1066,8 @@ def list_account_map_pins(
             else:
                 name = ev_label or street or "—"
             geo = parse_address_geo(effective_address) if effective_address else None
-            location_name = (
-                (loc.name if loc else None) or r_loc or (geo.city if geo else "") or ""
+            location_name = tidy_city(
+                (loc.name if loc else None) or r_loc or (geo.city if geo else "")
             )
             state_code = (
                 (state.code if state else None)

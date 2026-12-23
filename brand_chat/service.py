@@ -47,6 +47,7 @@ import time
 import uuid as uuid_lib
 from collections import deque
 from datetime import date, datetime, time as dtime, timedelta
+from typing import Any
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
@@ -1240,6 +1241,7 @@ def ask_stream(
     from spark_mcp.tools import ToolContext
     from utils.ai_text import (
         AiUnavailable,
+        ChatResult,
         chat_with_tools,
         iter_responses_chat_with_tools,
     )
@@ -1444,7 +1446,35 @@ def ask_stream(
     raw_stream_buf = ""
     emitted_scrubbed_len = 0
     _PII_HOLDBACK_CHARS = 36
-    stream_result = None
+    stream_result: Any = None
+    # What the stream was paid for, filled in as it goes, so an answer that
+    # was stopped or cut off still counts.
+    paid = ChatResult()
+    finished = False
+
+    def _count_usage() -> None:
+        """Put the model, tokens and estimated cost on the turn."""
+        turn.model = (model or paid.model)[:80]
+        turn.prompt_tokens = paid.prompt_tokens + prompt_tokens
+        turn.completion_tokens = paid.completion_tokens + completion_tokens
+        ci_sessions = int(
+            getattr(stream_result or paid, "code_interpreter_sessions", 0) or 0
+        )
+        if ci_sessions > 0:
+            record_code_interpreter_usage(tenant.id, ci_sessions)
+        turn.cost_micro_usd = (
+            cost_micro_usd(
+                paid.prompt_tokens,
+                paid.completion_tokens,
+                cached_tokens=paid.cached_tokens,
+                model=paid.model,
+            )
+            + cost_micro_usd(
+                prompt_tokens, completion_tokens, cached_tokens=cached_tokens, model=model
+            )
+            + 30_000 * ci_sessions
+        )
+        turn.duration_ms = int((time.monotonic() - started) * 1000)
 
     iter_kwargs: dict = {
         "max_tool_calls": conf.max_tool_calls(),
@@ -1466,6 +1496,8 @@ def ask_stream(
         iter_responses_chat_with_tools, "cancel_event"
     ):
         iter_kwargs["cancel_event"] = cancel_event
+    if _fn_accepts_kwarg(iter_responses_chat_with_tools, "paid"):
+        iter_kwargs["paid"] = paid
 
     try:
         try:
@@ -1517,6 +1549,8 @@ def ask_stream(
                 elif kind == "result":
                     if _is_cancelled() or getattr(value, "stopped", None) == "cancelled":
                         return
+                    if getattr(value, "stopped", None) == "error" and not emitted_delta:
+                        raise AiUnavailable("AI stream failed after a tool call.")
                     if not admin_ops and raw_stream_buf:
                         scrubbed_full = scrubber.text(raw_stream_buf)
                         tail = scrubbed_full[emitted_scrubbed_len:]
@@ -1530,7 +1564,8 @@ def ask_stream(
                 return
             if emitted_delta:
                 raise
-            # Seamless fallback to Chat Completions when Responses API is unavailable.
+            # The stream failed before any text: ask once more without streaming.
+            # chat_with_tools picks the API each model takes tools on.
             fallback_messages = [
                 {"role": "system", "content": base_system},
                 *stream_input_items,
@@ -1573,15 +1608,16 @@ def ask_stream(
                     if "code_interpreter" not in used:
                         used.append("code_interpreter")
 
+        if stream_result is not None:
+            model = stream_result.model
+            if stream_result is not paid:
+                prompt_tokens = stream_result.prompt_tokens
+                completion_tokens = stream_result.completion_tokens
+                cached_tokens = stream_result.cached_tokens
+                reasoning_tokens = stream_result.reasoning_tokens
+
         if _is_cancelled():
             return
-
-        if stream_result is not None:
-            prompt_tokens = stream_result.prompt_tokens
-            completion_tokens = stream_result.completion_tokens
-            cached_tokens = stream_result.cached_tokens
-            reasoning_tokens = stream_result.reasoning_tokens
-            model = stream_result.model
 
         status = BrandChatTurn.STATUS_ANSWERED if answer else BrandChatTurn.STATUS_FAILED
 
@@ -1635,23 +1671,31 @@ def ask_stream(
                 bad = ["(retry failed)"]
             if bad:
                 status, answer = BrandChatTurn.STATUS_NOT_GROUNDED, NOT_GROUNDED
+        finished = not _is_cancelled()
     except AiUnavailable as exc:
         if _is_cancelled():
             return
         logger.info("brand chat stream unavailable tenant=%s: %s", tenant.id, exc)
         status, answer = BrandChatTurn.STATUS_FAILED, FAILED
+        finished = True
     except Exception:  # noqa: BLE001
         if _is_cancelled():
             return
         logger.exception("brand chat stream failed tenant=%s", tenant.id)
         status, answer = BrandChatTurn.STATUS_FAILED, FAILED
+        finished = True
+    finally:
+        # Stopped, closed or left. The person's own screen keeps what it
+        # showed, so only what counts toward the limits is saved.
+        if not finished:
+            _count_usage()
+            if turn.prompt_tokens:
+                turn.status = BrandChatTurn.STATUS_STOPPED
+                turn.question, turn.cleared_at = "", timezone.now()
+                turn.save()
+            logger.info("brand chat stream stopped tenant=%s user=%s", tenant.id, user.pk)
 
-    if _is_cancelled():
-        logger.info(
-            "brand chat stream cancelled before persist tenant=%s user=%s",
-            tenant.id,
-            user.pk,
-        )
+    if not finished:
         return
 
     if status == BrandChatTurn.STATUS_FAILED and not answer:
@@ -1669,19 +1713,7 @@ def ask_stream(
         {"name": r["name"], "args": _log_args(r["args"]), "ok": r["ok"], "rows": r["rows"]} for r in runs
     ]
     turn.tool_calls = len(runs)
-    turn.model = model[:80]
-    turn.prompt_tokens = prompt_tokens
-    turn.completion_tokens = completion_tokens
-    ci_sessions = int(
-        (getattr(stream_result, "code_interpreter_sessions", 0) if stream_result is not None else 0)
-        or 0
-    )
-    if ci_sessions > 0:
-        record_code_interpreter_usage(tenant.id, ci_sessions)
-    turn.cost_micro_usd = cost_micro_usd(
-        prompt_tokens, completion_tokens, cached_tokens=cached_tokens, model=model
-    ) + (30_000 * ci_sessions)
-    turn.duration_ms = int((time.monotonic() - started) * 1000)
+    _count_usage()
     turn.save()
     turn.cached = False  # type: ignore[attr-defined]
     if (
@@ -1706,12 +1738,12 @@ def ask_stream(
         tenant.id,
         user.pk,
         status,
-        model or "-",
+        turn.model or "-",
         ",".join(r["name"] for r in runs) or "-",
-        prompt_tokens,
-        completion_tokens,
-        cached_tokens,
-        reasoning_tokens,
+        turn.prompt_tokens,
+        turn.completion_tokens,
+        paid.cached_tokens + cached_tokens,
+        paid.reasoning_tokens + reasoning_tokens,
         turn.cost_micro_usd,
     )
     yield (

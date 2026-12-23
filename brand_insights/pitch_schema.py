@@ -11,6 +11,7 @@ from datetime import date
 import strawberry
 
 from pilot.schema import _access_for_info, _opt_date
+from utils.graphql.ba_privacy import BaViewer, is_short_named, viewer_for
 from utils.graphql.permissions import StrictIsAuthenticated
 
 
@@ -131,12 +132,14 @@ class BuyerPitchDeckRevokeResult:
 
 def _deck_summary(
     deck,
+    viewer: BaViewer,
     *,
     inquiry_stats: dict[str, tuple[int, str | None]] | None = None,
 ) -> BuyerPitchDeckSummary:
     photos = deck.pinned_photo_ids or []
     uuid_str = str(deck.uuid)
     inq_count, last_inq = (inquiry_stats or {}).get(uuid_str, (0, None))
+    maker = deck.created_by
     return BuyerPitchDeckSummary(
         uuid=uuid_str,
         token=deck.token,
@@ -158,7 +161,7 @@ def _deck_summary(
         ),
         created_at=deck.created_at.isoformat(),
         created_by_email=(
-            deck.created_by.email if getattr(deck, "created_by", None) else None
+            maker.email if maker and not is_short_named(viewer, maker) else None
         ),
         deck_type=str((deck.snapshot_payload or {}).get("deckType") or "qbr"),
         inquiry_count=int(inq_count or 0),
@@ -281,7 +284,8 @@ class PitchDeckQueries:
             access = _access_for_info(info, tenant_id=tenant_id)
             decks = list_buyer_pitch_decks(access)
             stats = inquiry_stats_by_deck_uuid(access.tenant.id) if decks else {}
-            return [_deck_summary(d, inquiry_stats=stats) for d in decks]
+            viewer = viewer_for(staff=access.is_ignite_admin)
+            return [_deck_summary(d, viewer, inquiry_stats=stats) for d in decks]
 
         from utils.db import run_offthread
 
@@ -393,7 +397,8 @@ class PitchDeckMutations:
                     slide_config=slide_cfg,
                     deck_type=deck_type or "qbr",
                 )
-                return BuyerPitchDeckCreateResult(ok=True, deck=_deck_summary(deck))
+                viewer = viewer_for(staff=access.is_ignite_admin)
+                return BuyerPitchDeckCreateResult(ok=True, deck=_deck_summary(deck, viewer))
             except PermissionError as exc:
                 return BuyerPitchDeckCreateResult(ok=False, error=str(exc))
             except ValueError as exc:
@@ -440,7 +445,8 @@ class PitchDeckMutations:
                     include_costs=bool(include_costs),
                     slide_config=slide_cfg,
                 )
-                return BuyerPitchDeckCreateResult(ok=True, deck=_deck_summary(deck))
+                viewer = viewer_for(staff=access.is_ignite_admin)
+                return BuyerPitchDeckCreateResult(ok=True, deck=_deck_summary(deck, viewer))
             except PermissionError as exc:
                 return BuyerPitchDeckCreateResult(ok=False, error=str(exc))
             except ValueError as exc:
@@ -465,7 +471,8 @@ class PitchDeckMutations:
             try:
                 access = _access_for_info(info, tenant_id=tenant_id)
                 deck = revoke_buyer_pitch_deck(access, deck_uuid=deck_uuid)
-                return BuyerPitchDeckRevokeResult(ok=True, deck=_deck_summary(deck))
+                viewer = viewer_for(staff=access.is_ignite_admin)
+                return BuyerPitchDeckRevokeResult(ok=True, deck=_deck_summary(deck, viewer))
             except PermissionError as exc:
                 return BuyerPitchDeckRevokeResult(ok=False, error=str(exc))
             except ValueError as exc:

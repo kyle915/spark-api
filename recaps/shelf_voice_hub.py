@@ -48,7 +48,7 @@ def classify_price_drift_pct(
 
 
 def classify_mention_trend(current: int, prior: int) -> str:
-    """Classify competitor mention trajectory vs prior equal-length window."""
+    """Classify competitor mention trajectory vs the window before."""
     if current <= 0:
         return "steady"
     if prior <= 0:
@@ -111,8 +111,8 @@ def _extract_event_geo(
     header: dict[str, Any],
     aliases: dict[str, str],
 ) -> tuple[str, str, str, str]:
-    from events.market import parse_address_geo
-    from events.retailer_aliases import resolve_store_name
+    from events.market import parse_address_geo, tidy_city
+    from recaps.catalog_hygiene import clean_store_display_name
 
     req = getattr(ev, "request", None) if ev else None
     raw_name = (
@@ -124,7 +124,7 @@ def _extract_event_geo(
         or getattr(recap, "name", None)
         or ""
     ).strip()
-    store_name = resolve_store_name(raw_name, aliases) if raw_name else "Retail Store"
+    store_name = clean_store_display_name(raw_name, aliases) or raw_name or "Retail Store"
 
     address = (
         header.get("address")
@@ -133,12 +133,11 @@ def _extract_event_geo(
     ).strip()
     geo = parse_address_geo(address) if address else None
     loc = getattr(ev, "location", None) if ev else None
-    city = (
+    city = tidy_city(
         header.get("city")
         or (getattr(loc, "name", None) if loc else "")
         or (geo.city if geo else "")
-        or ""
-    ).strip()
+    )
     state_code = (
         header.get("state")
         or getattr(getattr(loc, "state", None), "code", None)
@@ -224,6 +223,7 @@ def _build_shelf_voice_hub_uncached(
     )
     from recaps.feedback_themes import _short_quote, gather_comments
     from recaps.models import CustomRecap, CustomRecapFile, Recap
+    from recaps.period_change import point_change, previous_window
     from recaps.photo_gallery import _image_url
     from recaps.saved_text import read_signals
     from recaps.shelf_check import (
@@ -256,11 +256,9 @@ def _build_shelf_voice_hub_uncached(
     else:
         eff_end = end or timezone.now().date()
         eff_start = start or (eff_end - timedelta(days=89))
-        window_days = max(1, (eff_end - eff_start).days + 1)
         trend_cur_start = eff_start
         trend_cur_end = eff_end
-        prior_end = eff_start - timedelta(days=1)
-        prior_start = prior_end - timedelta(days=window_days - 1)
+        prior_start, prior_end = previous_window(eff_start, eff_end)
 
     window = _inclusive_dates_to_window(eff_start, eff_end)
     base_qs = _approved_only(
@@ -975,6 +973,7 @@ def _build_shelf_voice_hub_uncached(
     # Prior-window OSA & price-tag compliance comparison
     prior_osa_rate_pct: float | None = None
     prior_price_tag_rate_pct: float | None = None
+    prior_audited_visits = 0
     try:
         prior_window = _inclusive_dates_to_window(prior_start, prior_end)
         prior_qs = _approved_only(
@@ -1007,7 +1006,7 @@ def _build_shelf_voice_hub_uncached(
                 if ans is not None:
                     p_by_recap.setdefault(rf.custom_recap_id, []).append(ans)
             if p_by_recap:
-                p_aud = len(p_by_recap)
+                prior_audited_visits = len(p_by_recap)
                 p_osa = sum(
                     1
                     for known in p_by_recap.values()
@@ -1018,8 +1017,8 @@ def _build_shelf_voice_hub_uncached(
                     for known in p_by_recap.values()
                     if visit_answer(known)["price_tag_visible"] == YES
                 )
-                prior_osa_rate_pct = _round1((p_osa / p_aud) * 100.0)
-                prior_price_tag_rate_pct = _round1((p_tag / p_aud) * 100.0)
+                prior_osa_rate_pct = _round1((p_osa / prior_audited_visits) * 100.0)
+                prior_price_tag_rate_pct = _round1((p_tag / prior_audited_visits) * 100.0)
     except Exception:  # noqa: BLE001
         prior_osa_rate_pct = None
         prior_price_tag_rate_pct = None
@@ -1034,15 +1033,19 @@ def _build_shelf_voice_hub_uncached(
         if audited_visits
         else None
     )
-    osa_delta_pp = (
-        _round1(cur_osa_pct - prior_osa_rate_pct)
-        if cur_osa_pct is not None and prior_osa_rate_pct is not None
-        else None
-    )
-    price_tag_delta_pp = (
-        _round1(cur_tag_pct - prior_price_tag_rate_pct)
-        if cur_tag_pct is not None and prior_price_tag_rate_pct is not None
-        else None
+    # With 3 audited visits one shelf moves the rate 33 points, so both windows
+    # need as many audited visits as a period comparison needs recaps.
+    osa_delta_pp, price_tag_delta_pp = (
+        point_change(
+            cur_pct,
+            prior_pct,
+            current_count=audited_visits,
+            previous_count=prior_audited_visits,
+        ).shown_value
+        for cur_pct, prior_pct in (
+            (cur_osa_pct, prior_osa_rate_pct),
+            (cur_tag_pct, prior_price_tag_rate_pct),
+        )
     )
 
     has_any = bool(

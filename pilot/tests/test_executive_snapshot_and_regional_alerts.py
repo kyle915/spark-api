@@ -8,7 +8,6 @@ import pytest
 
 from pilot.executive_snapshot import (
     compute_conversion_pct,
-    compute_mom_delta,
     month_bounds_inclusive,
     rank_top_converting_doors,
     render_executive_snapshot_html,
@@ -29,23 +28,7 @@ def test_resolve_snapshot_month_defaults_to_prior_complete_month():
     assert month_bounds_inclusive(2026, 2) == (date(2026, 2, 1), date(2026, 2, 28))
 
 
-def test_compute_mom_delta_handles_pct_pp_and_zero_prior():
-    up = compute_mom_delta(120, 100)
-    assert up["direction"] == "up"
-    assert up["label"] == "+20.0%"
-
-    down = compute_mom_delta(80, 100)
-    assert down["direction"] == "down"
-    assert down["label"] == "-20.0%"
-
-    pp = compute_mom_delta(34.5, 31.0, is_percent_points=True)
-    assert pp["direction"] == "up"
-    assert pp["label"] == "+3.5 pp"
-
-    zero_prior = compute_mom_delta(42, 0)
-    assert zero_prior["direction"] == "up"
-    assert zero_prior["label"] == "+42"
-
+def test_conversion_pct_needs_someone_sampled():
     assert compute_conversion_pct(25, 100) == 25.0
     assert compute_conversion_pct(10, 0) is None
 
@@ -75,8 +58,9 @@ def test_render_executive_snapshot_html_escapes_and_includes_all_sections():
             "month_label": "October 2026",
             "prior_month_label": "September 2026",
             "kpis": [
-                {"label": "Consumers Sampled", "formatted_value": "1,420", "delta_label": "+14.2%", "direction": "up"}
+                {"label": "Consumers Sampled", "formatted_value": "1,420", "delta_label": "+14%", "direction": "up"}
             ],
+            "change_note": "No change shown: 0 in September 2026.",
             "top_doors": [
                 {"store_name": "H-E-B #104", "market": "Austin, TX", "recaps": 3, "consumers_sampled": 120, "units_sold": 54, "conversion_label": "45.0%"}
             ],
@@ -100,6 +84,7 @@ def test_render_executive_snapshot_html_escapes_and_includes_all_sections():
     assert "92.5%" in html
     assert "Refreshing citrus taste" in html
     assert "https://cdn.example.com/p1.jpg" in html
+    assert html.count("No change shown: 0 in September 2026.") == 1
 
 
 def test_regional_alert_normalizers_and_matching_logic():

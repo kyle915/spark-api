@@ -1,13 +1,14 @@
-"""Thin OpenAI Chat Completions client for short generated copy.
+"""Spark's OpenAI client: plain REST calls, no SDK.
 
-A single helper — :func:`generate_summary` — that POSTs a system+user
-prompt to the OpenAI Chat Completions REST endpoint and returns the
-assistant's text. It is deliberately tiny: no streaming, no SDK.
-:func:`chat_with_tools` adds function tools with strict schemas, a cap on
-tool calls per turn and a deadline (brand chat, ``brand_chat.service``). The only consumer today is the on-demand campaign-report
-executive summary (``recaps.report_types.campaignReportAiSummary``), but
-the signature is generic so other "write me a paragraph" features can
-reuse it.
+* Writing and sorting: :func:`generate_summary`, :func:`generate_json`.
+* Photos and receipts: :func:`generate_vision_json`,
+  :func:`generate_multi_vision_json`. Only the configured model reads them.
+* Ask Spark: :func:`iter_responses_chat_with_tools` streams the answer and
+  :func:`chat_with_tools` is its backup without streaming.
+* Voice: :func:`transcribe_audio`, :func:`create_realtime_client_secret`,
+  :func:`generate_speech_audio`.
+
+:data:`MODEL_CLOSING_DATES` lists when OpenAI turns each older model off.
 
 Design rules:
 
@@ -32,6 +33,7 @@ from __future__ import annotations
 import base64
 import concurrent.futures
 import contextvars
+import datetime as dt
 import hashlib
 import inspect
 import json
@@ -44,6 +46,7 @@ from collections.abc import Iterator, Sequence
 from typing import Callable, TypeVar
 
 from django.conf import settings
+from django.utils import timezone
 
 logger = logging.getLogger(__name__)
 
@@ -59,19 +62,39 @@ DEFAULT_EMBEDDING_MODEL = "text-embedding-3-small"
 DEFAULT_MODERATION_MODEL = "omni-moderation-latest"
 DEFAULT_TTS_MODEL = "gpt-4o-mini-tts"
 DEFAULT_TTS_VOICE = "coral"
-DEFAULT_REALTIME_MODEL = "gpt-realtime-mini"
+DEFAULT_REALTIME_MODEL = "gpt-realtime-2.1-mini"
+_LEGACY_REALTIME_MODEL = "gpt-realtime-mini"
 
 # Generous enough for the model to "think" + return 2–3 short paragraphs,
 # tight enough that a hung upstream can't wedge the request loop.
 DEFAULT_TIMEOUT_SECONDS = 30.0
 
-# Known-good fallback model: a standard chat model available on essentially
-# every account, used when the configured model is unavailable OR doesn't
-# support a requested feature (e.g. structured outputs).
-_FALLBACK_MODEL = "gpt-4o-mini"
+# Fallback for writing and sorting when the configured model is unavailable
+# OR refuses a requested feature (e.g. structured outputs). It is OpenAI's
+# named replacement for gpt-4o-mini, which stays behind it until it closes.
+_FALLBACK_MODEL = "gpt-6-luna"
+_LEGACY_FALLBACK_MODEL = "gpt-4o-mini"
+
+# The day OpenAI turns each model off (UTC), from
+# https://developers.openai.com/api/docs/deprecations, read 2026-12-21.
+# :func:`_open_models` stops using a model on its day, so an old fallback or
+# an old name left in an environment setting never reaches a closed model.
+MODEL_CLOSING_DATES: dict[str, dt.date] = {
+    "gpt-4o-mini-tts": dt.date(2027, 1, 6),
+    "tts-1": dt.date(2027, 1, 6),
+    "tts-1-hd": dt.date(2027, 1, 6),
+    "gpt-4o-mini": dt.date(2027, 1, 14),
+    "gpt-4.1": dt.date(2027, 1, 14),
+    "gpt-4.1-mini": dt.date(2027, 1, 14),
+    "gpt-realtime-mini": dt.date(2027, 1, 20),
+    "gpt-4o-transcribe": dt.date(2027, 2, 26),
+    "gpt-4o-mini-transcribe": dt.date(2027, 2, 26),
+    "whisper-1": dt.date(2027, 2, 26),
+}
+_DATED_SNAPSHOT_RE = re.compile(r"-\d{4}-\d{2}-\d{2}$")
 
 # Transient HTTP errors retried with exponential backoff on the SAME model
-# (instead of silently downgrading GPT-6 to gpt-4o-mini on transient blips).
+# (instead of silently downgrading to the fallback model on transient blips).
 # Includes 529 (Anthropic overloaded) for shared transport retry behavior.
 _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504, 529})
 _MAX_HTTP_RETRIES = 2
@@ -110,6 +133,29 @@ _MIN_COMPLETION_TOKENS = 4000
 _T = TypeVar("_T")
 
 
+def _today() -> dt.date:
+    """Today in UTC. Its own function so tests can move the date."""
+    return timezone.now().date()
+
+
+def _model_is_closed(model_name: str) -> bool:
+    """True from the day OpenAI turns ``model_name`` (or a dated snapshot of
+    it, such as ``gpt-4o-mini-2024-07-18``) off."""
+    base = _DATED_SNAPSHOT_RE.sub("", (model_name or "").strip().lower())
+    closes = MODEL_CLOSING_DATES.get(base)
+    return closes is not None and _today() >= closes
+
+
+def _open_models(names: Sequence[str | None]) -> list[str]:
+    """``names`` in order, without blanks, repeats or models that have closed."""
+    out: list[str] = []
+    for name in names:
+        clean = (name or "").strip()
+        if clean and clean not in out and not _model_is_closed(clean):
+            out.append(clean)
+    return out
+
+
 def _http_session():
     """Return a shared connection-pooled ``requests.Session`` for OpenAI calls."""
     global _HTTP_SESSION
@@ -144,13 +190,13 @@ def _supports_reasoning_effort(model_name: str) -> bool:
 def _supports_none_reasoning(model_name: str) -> bool:
     """True when the target reasoning model accepts ``reasoning_effort='none'``."""
     m = (model_name or "").strip().lower()
-    return m.startswith("gpt-6.1")
+    return m.startswith(("gpt-6.1-terra", "gpt-6-luna", "gpt-6-sol"))
 
 
 def _resolve_model_effort(
     model_name: str, *, explicit_effort: str | None, small: bool
 ) -> str | None:
-    """Choose reasoning effort per candidate model (``none`` for fast small jobs on gpt-6.1)."""
+    """Choose reasoning effort per candidate model (``none`` for fast small jobs where allowed)."""
     if explicit_effort:
         if explicit_effort == "none" and not _supports_none_reasoning(model_name):
             return "low"
@@ -209,9 +255,11 @@ def _apply_cache_and_privacy(
 
 
 def _supports_service_tier(model_name: str) -> bool:
-    """True when the target OpenAI model supports ``service_tier='flex'``."""
+    """True when the target OpenAI model supports ``service_tier='flex'``.
+
+    The GPT-6.2 models don't, so asking them for it only costs a refusal."""
     m = (model_name or "").strip().lower()
-    if m.startswith("gpt-6.3"):
+    if m.startswith(("gpt-6.2", "gpt-6.3")):
         return False
     return m.startswith(("gpt-6", "gpt-5", "o3", "o4"))
 
@@ -289,6 +337,18 @@ def _extract_usage_details(body: dict | None) -> dict[str, int]:
     }
 
 
+def _estimate_usage_details(sent: object, received: str) -> dict[str, int]:
+    """Tokens of a paid call whose usage never arrived, at about four
+    characters a token, from what was sent and what had come back."""
+    size = len(json.dumps(sent, default=str, ensure_ascii=False))
+    return {
+        "prompt_tokens": size // 4,
+        "completion_tokens": len(received) // 4,
+        "cached_tokens": 0,
+        "reasoning_tokens": 0,
+    }
+
+
 def _log_usage(
     kind: str,
     model_name: str,
@@ -296,6 +356,7 @@ def _log_usage(
     *,
     service_tier: str | None = None,
     latency_ms: int = 0,
+    cost_override_usd: float | None = None,
 ) -> None:
     if details["prompt_tokens"] or details["completion_tokens"]:
         logger.debug(
@@ -320,6 +381,7 @@ def _log_usage(
             reasoning_tokens=details["reasoning_tokens"],
             service_tier=service_tier,
             latency_ms=latency_ms,
+            cost_override_usd=cost_override_usd,
         )
     except Exception:  # noqa: BLE001
         pass
@@ -332,7 +394,8 @@ class AiUnavailable(Exception):
     for surfacing straight to the client as a degradation reason.
     ``allow_fallback=False`` marks transient rate-limit / 5xx / timeout /
     auth errors so :func:`_with_model_fallback` does not silently downgrade
-    a configured flagship model to ``gpt-4o-mini``.
+    a configured flagship model to :data:`_FALLBACK_MODEL`. ``code`` is the
+    provider's own error code or type, when it sent one.
     """
 
     def __init__(
@@ -342,11 +405,102 @@ class AiUnavailable(Exception):
         retryable: bool = False,
         status_code: int | None = None,
         allow_fallback: bool = True,
+        code: str = "",
     ):
         super().__init__(message)
         self.retryable = retryable
         self.status_code = status_code
         self.allow_fallback = allow_fallback
+        self.code = (code or "").strip().lower()
+
+    @property
+    def kind(self) -> str:
+        """Why the call failed, for callers that wait and retry.
+
+        ``quota``: the credits ran out or a billing limit was reached.
+        ``outage``: timeout, connection error, 5xx or rate limiting.
+        ``cap``: Spark's own daily stop. ``access``: the key was rejected, has
+        no access, or the model does not exist. ``refused``: this request was
+        turned down (400/404). ``other``: anything else.
+        """
+        text = str(self).lower()
+        if "daily ai spend cap" in text:
+            return "cap"
+        if (
+            self.status_code == 402
+            or self.code in _QUOTA_ERROR_CODES
+            or any(phrase in text for phrase in _QUOTA_ERROR_PHRASES)
+        ):
+            return "quota"
+        status = self.status_code
+        if self.retryable or self.code in _OUTAGE_ERROR_CODES or (
+            status is not None and (status in _RETRYABLE_STATUS_CODES or status >= 500)
+        ):
+            return "outage"
+        if status in (401, 403) or self.code in _ACCESS_ERROR_CODES:
+            return "access"
+        if status in (400, 404, 422) or self.code in _REFUSED_ERROR_CODES:
+            return "refused"
+        return "other"
+
+
+# Error codes and types from https://developers.openai.com/api/docs/guides/error-codes.
+# The phrases cover a reply with no code (Claude reports empty credits as a 400).
+_QUOTA_ERROR_CODES = frozenset(
+    {
+        "insufficient_quota",
+        "billing_error",
+        "billing_not_active",
+        "billing_hard_limit_reached",
+        "credit_balance_exhausted",
+        "organization_spend_limit_exceeded",
+        "organization_usage_limit_exceeded",
+        "project_spend_limit_exceeded",
+        "api_key_spend_limit_exceeded",
+    }
+)
+_QUOTA_ERROR_PHRASES = ("exceeded your current quota", "credit balance is too low")
+_OUTAGE_ERROR_CODES = frozenset(
+    {"rate_limit_exceeded", "slow_down", "server_error", "server_is_overloaded", "overloaded_error"}
+)
+# Claude calls a missing model "not_found_error".
+_ACCESS_ERROR_CODES = frozenset({"invalid_api_key", "model_not_found", "not_found_error"})
+_REFUSED_ERROR_CODES = frozenset({"invalid_request_error"})
+
+
+def _error_code(err: object) -> str:
+    """The provider's error code from an ``error`` object. ``type`` stands in
+    when there is no code, or when only the type says the credits ran out."""
+    if not isinstance(err, dict):
+        return ""
+    code = str(err.get("code") or "").strip().lower()
+    kind = str(err.get("type") or "").strip().lower()
+    return kind if kind in _QUOTA_ERROR_CODES or not code else code
+
+
+def _http_error(
+    status_code: int, raw_body: str, *, allow_fallback: bool = True, retryable: bool = False
+) -> AiUnavailable:
+    """An :class:`AiUnavailable` for an HTTP error reply."""
+    try:
+        body = json.loads(raw_body) if raw_body else {}
+    except (TypeError, ValueError):
+        body = {}
+    return AiUnavailable(
+        _http_error_reason(status_code, raw_body),
+        retryable=retryable,
+        status_code=status_code,
+        allow_fallback=allow_fallback,
+        code=_error_code(body.get("error") if isinstance(body, dict) else None),
+    )
+
+
+def _body_error(err: object) -> AiUnavailable:
+    """An :class:`AiUnavailable` for an ``error`` inside a 200 reply or stream."""
+    message = err.get("message") if isinstance(err, dict) else str(err)
+    return AiUnavailable(
+        f"AI service error: {message or 'unknown error'}", code=_error_code(err)
+    )
 
 
 def _enforce_daily_spend_cap() -> None:
@@ -392,7 +546,7 @@ def _auth_headers(*, bypass_cap: bool = False) -> dict:
 
 
 def _configured_model() -> str:
-    """The configured chat model, defaulting to the known-good fallback."""
+    """The configured chat model, defaulting to :data:`_FALLBACK_MODEL`."""
     return (getattr(settings, "OPENAI_MODEL", "") or "").strip() or _FALLBACK_MODEL
 
 
@@ -420,24 +574,29 @@ def _model_candidates(
     reasoning: bool = False,
     model: str | None = None,
 ) -> list[str]:
-    """Ordered, deduplicated model chain for fallback resolution."""
-    override = (model or "").strip()
+    """Ordered, deduplicated chain of open models for fallback resolution."""
     if reasoning:
-        raw = [_reasoning_model(), "gpt-6.2-sol", _configured_model(), _FALLBACK_MODEL]
+        raw = [_reasoning_model(), "gpt-6.2-sol", _configured_model()]
     elif small:
-        raw = [_small_model(), _FALLBACK_MODEL]
+        raw = [_small_model()]
     else:
-        raw = [_configured_model(), _FALLBACK_MODEL]
-    if override:
-        raw = [override, *raw]
-    seen: set[str] = set()
-    out: list[str] = []
-    for m in raw:
-        clean = (m or "").strip()
-        if clean and clean not in seen:
-            seen.add(clean)
-            out.append(clean)
-    return out
+        raw = [_configured_model()]
+    return _open_models([model, *raw, _FALLBACK_MODEL, _LEGACY_FALLBACK_MODEL])
+
+
+def _record_model_failure(
+    model_name: str, *, can_next: bool = False, kind: str = "openai"
+) -> None:
+    """Count a failed OpenAI call, and email staff when the credits ran out or
+    OpenAI does not accept the key or the model.
+
+    Call it inside the ``except`` block: the reason is read from the error."""
+    try:
+        from utils.ai_telemetry import record_ai_event
+
+        record_ai_event(kind=kind, model=model_name, error=not can_next, fallback=can_next)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _with_model_fallback(
@@ -445,8 +604,13 @@ def _with_model_fallback(
     *,
     small: bool = False,
     reasoning: bool = False,
+    same_model_only: bool = False,
 ) -> _T:
     """Run ``ask(model)`` down the candidate chain until one succeeds.
+
+    ``same_model_only`` stops after the first model. Photo and receipt
+    reading uses it: a refused photo must come back as unread, not as an
+    answer from a weaker model that nobody knows was used.
 
     Transient HTTP errors (429/5xx/timeouts with ``allow_fallback=False``)
     are retried inside :func:`_post_json` on the SAME model and propagated
@@ -456,6 +620,8 @@ def _with_model_fallback(
     completion) walk the chain cleanly.
     """
     candidates = _model_candidates(small=small, reasoning=reasoning)
+    if same_model_only:
+        candidates = candidates[:1]
     last_exc: AiUnavailable | None = None
     for idx, model_name in enumerate(candidates):
         try:
@@ -463,16 +629,7 @@ def _with_model_fallback(
         except AiUnavailable as exc:
             last_exc = exc
             can_next = getattr(exc, "allow_fallback", True) and idx < len(candidates) - 1
-            try:
-                from utils.ai_telemetry import record_ai_event
-
-                record_ai_event(
-                    model=model_name,
-                    error=not can_next,
-                    fallback=can_next,
-                )
-            except Exception:  # noqa: BLE001
-                pass
+            _record_model_failure(model_name, can_next=can_next)
             if not can_next:
                 raise
     assert last_exc is not None
@@ -497,7 +654,7 @@ def _post_json_with_tier(
         status = getattr(exc, "status_code", None)
         has_flex = payload.get("service_tier") == "flex"
         has_ret = "prompt_cache_retention" in payload
-        strip_flex = has_flex and (
+        strip_flex = has_flex and exc.kind != "quota" and (
             status in (400, 404, 422, 429, 503) or "service_tier" in msg or "flex" in msg
         )
         strip_ret = has_ret and (
@@ -571,10 +728,9 @@ def generate_summary(
 ) -> str:
     """Generate a short piece of text from a system + user prompt.
 
-    Routes to Anthropic Claude when ``ANTHROPIC_API_KEY`` is configured (and
-    ``AI_PROSE_PROVIDER != "openai"``), with transparent bidirectional
-    OpenAI <-> Claude failover when ``AI_CROSS_PROVIDER_FAILOVER`` is enabled.
-    When ``ANTHROPIC_API_KEY`` is unset, uses OpenAI identically to before.
+    OpenAI answers first unless ``AI_PROSE_PROVIDER`` is ``"anthropic"``. With
+    ``ANTHROPIC_API_KEY`` set and ``AI_CROSS_PROVIDER_FAILOVER`` on, the other
+    provider answers when the first one cannot.
 
     Raises:
         AiUnavailable: If no configured provider succeeds or the daily spend
@@ -1024,14 +1180,7 @@ def generate_json(
 
     try:
         if models is not None:
-            candidates: list[str] = []
-            seen_models: set[str] = set()
-            for m in models:
-                clean_m = (m or "").strip()
-                if clean_m and clean_m not in seen_models:
-                    seen_models.add(clean_m)
-                    candidates.append(clean_m)
-            for candidate in candidates:
+            for candidate in _open_models(models):
                 try:
                     return _ask(candidate)
                 except AiUnavailable as exc:
@@ -1144,6 +1293,31 @@ def _normalize_vision_image(
     return raw, mime
 
 
+def _read_photo(
+    ask: Callable[[str], dict], *, small: bool, meta: dict | None, what: str
+) -> dict | None:
+    """Run one photo read on the configured model only, or return ``None``.
+
+    There is no step down to a weaker model: its misreads would sit next to
+    good readings with nothing to tell them apart. The reason goes in the log
+    and in ``meta["error_kind"]`` (see :attr:`AiUnavailable.kind`), so a
+    caller can tell an outage, which is worth retrying, from a refused photo.
+    """
+    try:
+        return _with_model_fallback(ask, small=small, same_model_only=True)
+    except Exception as exc:
+        kind = exc.kind if isinstance(exc, AiUnavailable) else "other"
+        logger.warning(
+            "AI %s read failed kind=%s status=%s",
+            what,
+            kind,
+            getattr(exc, "status_code", None),
+        )
+        if meta is not None:
+            meta["error_kind"] = kind
+        return None
+
+
 def generate_vision_json(
     system: str,
     user: str,
@@ -1164,18 +1338,20 @@ def generate_vision_json(
 ) -> dict | None:
     """Classify one image with a strict JSON schema.
 
-    Same auth and model-fallback path as :func:`generate_json`. The image is
-    sent as a data URL on the user message. Callers must not ask the model
+    Same auth path as :func:`generate_json`, but only the configured model is
+    asked (see :func:`_read_photo`). The image is sent as a data URL on the
+    user message. Callers must not ask the model
     to identify people — this helper does not add a face feature of its own.
     ``timeout`` is seconds per HTTP attempt (default
     :data:`DEFAULT_TIMEOUT_SECONDS`), for a caller someone is waiting on.
-    ``deadline``, when given as a ``time.monotonic()`` timestamp, bounds all
-    model attempts combined so fallback retries stop once the budget expires.
+    ``deadline``, when given as a ``time.monotonic()`` timestamp, bounds the
+    whole read, so no request starts once the budget expires.
     ``detail`` sets OpenAI vision resolution (``"high"``, ``"low"``, or
     ``"auto"``) on the ``image_url`` block.
     ``meta``, when given, is filled with the model that answered and its
     token usage (``model``, ``input_tokens``, ``output_tokens``,
-    ``cached_tokens``, ``reasoning_tokens``).
+    ``cached_tokens``, ``reasoning_tokens``), or with ``error_kind`` when the
+    read failed.
 
     Raises:
         AiUnavailable: When ``OPENAI_API_KEY`` is unset or the daily AI spend
@@ -1266,15 +1442,20 @@ def generate_vision_json(
             raise ValueError("vision JSON was not an object")
         return parsed
 
-    try:
-        return _with_model_fallback(_ask, small=small)
-    except Exception:
-        return None
+    return _read_photo(_ask, small=small, meta=meta, what="photo")
 
 
 OPENAI_TRANSCRIPTIONS_URL = "https://api.openai.com/v1/audio/transcriptions"
-# Speech-to-text. The configured model first, then the long-standing one.
-_TRANSCRIBE_FALLBACK_MODEL = "whisper-1"
+# Speech-to-text. The configured model first, then the one before it until
+# that closes.
+DEFAULT_TRANSCRIBE_MODEL = "gpt-transcribe"
+_LEGACY_TRANSCRIBE_MODEL = "gpt-4o-transcribe"
+# gpt-transcribe is billed by the minute, not by the token
+# (https://developers.openai.com/api/docs/pricing, read 2026-12-21).
+_TRANSCRIBE_USD_PER_MINUTE = {"gpt-transcribe": 0.0045}
+# What the check-in page records at. Only used to work out the length of a
+# recording when OpenAI's reply doesn't give it.
+_RECORDING_BYTES_PER_SECOND = 32_000 / 8
 # OpenAI refuses files over 25 MB; callers cap well under that.
 _TRANSCRIBE_MAX_BYTES = 25 * 1024 * 1024
 _TRANSCRIBE_EXTENSIONS = {
@@ -1300,10 +1481,27 @@ def transcription_extension(content_type: str) -> str | None:
     return _TRANSCRIBE_EXTENSIONS.get(base)
 
 
-def _transcribe_model() -> str:
-    return (
-        getattr(settings, "OPENAI_TRANSCRIBE_MODEL", "") or ""
-    ).strip() or _TRANSCRIBE_FALLBACK_MODEL
+def _transcribe_models() -> list[str]:
+    """Open speech-to-text models, in the order to try them."""
+    return _open_models(
+        [
+            getattr(settings, "OPENAI_TRANSCRIBE_MODEL", "") or "",
+            DEFAULT_TRANSCRIBE_MODEL,
+            _LEGACY_TRANSCRIBE_MODEL,
+        ]
+    )
+
+
+def _transcribe_cost_usd(model_name: str, body: dict, audio_bytes: int) -> float | None:
+    """The cost of a recording on a model billed by the minute, else ``None``."""
+    per_minute = _TRANSCRIBE_USD_PER_MINUTE.get(model_name)
+    if per_minute is None:
+        return None
+    usage = body.get("usage")
+    seconds = usage.get("seconds") if isinstance(usage, dict) else None
+    if not isinstance(seconds, (int, float)) or seconds <= 0:
+        seconds = audio_bytes / _RECORDING_BYTES_PER_SECOND
+    return per_minute * seconds / 60
 
 
 def transcribe_audio(
@@ -1335,9 +1533,13 @@ def transcribe_audio(
     base_type = content_type.split(";", 1)[0].strip().lower()
 
     def _ask(model_name: str) -> str:
-        fields = {"model": model_name, "response_format": "json"}
+        fields: dict = {"model": model_name, "response_format": "json"}
         if language:
-            fields["language"] = language
+            # gpt-transcribe takes a list and refuses the older single field.
+            if model_name.startswith("gpt-transcribe"):
+                fields["languages[]"] = [language]
+            else:
+                fields["language"] = language
         if prompt:
             fields["prompt"] = prompt[:800]
         t0 = time.perf_counter()
@@ -1358,7 +1560,11 @@ def transcribe_audio(
             raise AiUnavailable("Speech service returned no text.")
         clean_text = text.strip()
         usage = _extract_usage_details(body)
-        if usage["prompt_tokens"] == 0 and usage["completion_tokens"] == 0:
+        if (
+            usage["prompt_tokens"] == 0
+            and usage["completion_tokens"] == 0
+            and model_name not in _TRANSCRIBE_USD_PER_MINUTE
+        ):
             usage = {
                 "prompt_tokens": max(25, len(audio) // 320),
                 "completion_tokens": max(1, len(clean_text) // 4),
@@ -1370,16 +1576,21 @@ def transcribe_audio(
             model_name,
             usage,
             latency_ms=int((time.perf_counter() - t0) * 1000),
+            cost_override_usd=_transcribe_cost_usd(model_name, body, len(audio)),
         )
         return clean_text
 
-    configured = _transcribe_model()
-    try:
-        return _ask(configured)
-    except AiUnavailable as exc:
-        if not getattr(exc, "allow_fallback", True) or configured == _TRANSCRIBE_FALLBACK_MODEL:
-            raise
-        return _ask(_TRANSCRIBE_FALLBACK_MODEL)
+    models = _transcribe_models()
+    for model_name in models[:-1]:
+        try:
+            return _ask(model_name)
+        except AiUnavailable as exc:
+            if not exc.allow_fallback:
+                raise
+            logger.warning(
+                "speech model %s failed (kind=%s); trying the next one", model_name, exc.kind
+            )
+    return _ask(models[-1])
 
 
 def _post_multipart(
@@ -1433,15 +1644,16 @@ def _post_multipart(
                 continue
             raise last_exc from exc
         except requests.exceptions.RequestException as exc:
-            raise AiUnavailable("Speech service request failed.", allow_fallback=False) from exc
+            raise AiUnavailable(
+                "Speech service request failed.", retryable=True, allow_fallback=False
+            ) from exc
 
         if response.status_code in _RETRYABLE_STATUS_CODES:
-            last_exc = AiUnavailable(
-                _http_error_reason(response.status_code, response.text),
-                retryable=True,
-                status_code=response.status_code,
-                allow_fallback=False,
+            last_exc = _http_error(
+                response.status_code, response.text, retryable=True, allow_fallback=False
             )
+            if last_exc.kind == "quota":
+                raise last_exc  # asking again can't bring credits back
             retry_after = _parse_retry_after(response.headers.get("Retry-After"))
             delay = _retry_delay(attempt, retry_after, budget_end - time.monotonic())
             if attempt < _MAX_HTTP_RETRIES and delay is not None:
@@ -1450,9 +1662,9 @@ def _post_multipart(
             raise last_exc
 
         if response.status_code >= 400:
-            raise AiUnavailable(
-                _http_error_reason(response.status_code, response.text),
-                status_code=response.status_code,
+            raise _http_error(
+                response.status_code,
+                response.text,
                 allow_fallback=response.status_code not in (401, 403),
             )
         try:
@@ -1501,6 +1713,15 @@ class ChatResult:
         # Stdout/logs produced by OpenAI Responses code_interpreter calls.
         self.code_interpreter_outputs: list[str] = []
         self.code_interpreter_sessions: int = 0
+
+    def add_usage(self, model_name: str, details: dict[str, int]) -> None:
+        """Count one paid request."""
+        self.requests += 1
+        self.model = model_name
+        self.prompt_tokens += details["prompt_tokens"]
+        self.completion_tokens += details["completion_tokens"]
+        self.cached_tokens += details["cached_tokens"]
+        self.reasoning_tokens += details["reasoning_tokens"]
 
 
 def strict_function_tool(name: str, description: str, parameters: dict) -> dict:
@@ -1622,6 +1843,67 @@ def _run_tool_batch(
         return [f.result() for f in futures]
 
 
+def _tools_need_responses(model_name: str) -> bool:
+    """True for models that only take tools on the Responses API.
+
+    OpenAI refuses tools on Chat Completions for GPT-6.1 and GPT-6.2, and
+    takes them for gpt-6-luna only with reasoning off.
+    """
+    return (model_name or "").strip().lower().startswith("gpt-6")
+
+
+def _responses_input(messages: list[dict]) -> tuple[str, list[dict]]:
+    """Split a Chat Completions conversation into Responses API
+    ``(instructions, input items)``."""
+    instructions: list[str] = []
+    items: list[dict] = []
+    for msg in messages:
+        role = msg.get("role")
+        content = msg.get("content")
+        if role == "system":
+            instructions.append(str(content or ""))
+        elif role == "tool":
+            items.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": msg.get("tool_call_id") or "",
+                    "output": content or "",
+                }
+            )
+        else:
+            if content:
+                items.append({"role": role, "content": content})
+            for call in msg.get("tool_calls") or []:
+                fn = (call or {}).get("function") or {}
+                items.append(
+                    {
+                        "type": "function_call",
+                        "call_id": (call or {}).get("id") or "",
+                        "name": str(fn.get("name") or ""),
+                        "arguments": str(fn.get("arguments") or "{}"),
+                    }
+                )
+    return "\n\n".join(p for p in instructions if p), items
+
+
+def _responses_message(body: dict) -> dict:
+    """A Responses API reply in the shape of a Chat Completions message."""
+    text, calls, _citations = _extract_responses_output(body)
+    if not text and not isinstance(body.get("output"), list):
+        raise AiUnavailable("AI service returned no completion.")
+    return {
+        "content": text,
+        "tool_calls": [
+            {
+                "id": call["call_id"],
+                "type": "function",
+                "function": {"name": call["name"], "arguments": call["arguments"]},
+            }
+            for call in calls
+        ],
+    }
+
+
 def chat_with_tools(
     messages: list[dict],
     tools: list[dict],
@@ -1643,9 +1925,12 @@ def chat_with_tools(
     bypass_cap: bool = False,
     parallel_tools: bool | None = None,
 ) -> ChatResult:
-    """Run a Chat Completions conversation with function tools.
+    """Run a conversation with function tools, one reply at a time.
 
-    The model may call tools for up to ``max_rounds`` rounds and
+    Sent to the Responses API for models that only take tools there (see
+    :func:`_tools_need_responses`) and to Chat Completions for the rest.
+    ``messages`` and ``ChatResult.messages`` are Chat Completions messages
+    either way. The model may call tools for up to ``max_rounds`` rounds and
     ``max_tool_calls`` calls in all. ``run_tool(name, args)`` runs one and
     returns ``(text for the model, ok)``; it must never raise. Calls past
     the cap are answered with a "limit reached" note and the model is then
@@ -1713,20 +1998,31 @@ def chat_with_tools(
     per_request = timeout or DEFAULT_TIMEOUT_SECONDS
 
     def _payload(model: str, *, allow_tools: bool, is_initial_tool_round: bool) -> dict:
-        payload = {
+        answer_format = {"name": "chat_answer", "strict": True, "schema": response_schema}
+        payload: dict = {
             "model": model,
-            "messages": convo,
-            "max_completion_tokens": _completion_cap(max_tokens),
-            "tools": tools,
             "tool_choice": "auto" if allow_tools else "none",
         }
+        use_responses = bool(tools) and _tools_need_responses(model)
+        if use_responses:
+            instructions, items = _responses_input(convo)
+            payload["instructions"] = instructions
+            payload["input"] = items
+            payload["max_output_tokens"] = _completion_cap(max_tokens)
+            payload["tools"] = _responses_tools(tools)
+            if response_schema is not None:
+                payload["text"] = {"format": {"type": "json_schema", **answer_format}}
+        else:
+            payload["messages"] = convo
+            payload["max_completion_tokens"] = _completion_cap(max_tokens)
+            payload["tools"] = tools
+            if response_schema is not None:
+                payload["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": answer_format,
+                }
         if allow_tools:
             payload["parallel_tool_calls"] = True
-        if response_schema is not None:
-            payload["response_format"] = {
-                "type": "json_schema",
-                "json_schema": {"name": "chat_answer", "strict": True, "schema": response_schema},
-            }
         raw_effort = (
             tool_reasoning_effort
             if (is_initial_tool_round and allow_tools and tool_reasoning_effort)
@@ -1734,7 +2030,10 @@ def chat_with_tools(
         )
         effort = _resolve_model_effort(model, explicit_effort=raw_effort, small=False)
         if effort and _supports_reasoning_effort(model):
-            payload["reasoning_effort"] = effort
+            if use_responses:
+                payload["reasoning"] = {"effort": effort}
+            else:
+                payload["reasoning_effort"] = effort
         sys_seed = str((convo[0].get("content") if convo else "") or "")
         _apply_cache_and_privacy(
             payload,
@@ -1754,21 +2053,24 @@ def chat_with_tools(
         )
         t0 = time.perf_counter()
         _LAST_EFFECTIVE_TIER.set(_UNSET)
+        use_responses = "input" in payload
         body = _post_json_with_tier(
-            OPENAI_CHAT_COMPLETIONS_URL,
+            OPENAI_RESPONSES_URL if use_responses else OPENAI_CHAT_COMPLETIONS_URL,
             payload,
             headers,
             timeout=per_request,
         )
         if not isinstance(body, dict):
             raise AiUnavailable("AI service returned an unexpected response.")
-        err = body.get("error")
-        if err:
-            message = err.get("message") if isinstance(err, dict) else str(err)
-            raise AiUnavailable(f"AI service error: {message or 'unknown error'}")
-        choices = body.get("choices")
-        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-            raise AiUnavailable("AI service returned no completion.")
+        if use_responses:
+            reply = _responses_message(body)
+        else:
+            if body.get("error"):
+                raise _body_error(body["error"])
+            choices = body.get("choices")
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                raise AiUnavailable("AI service returned no completion.")
+            reply = choices[0].get("message") or {}
         result.requests += 1
         details = _extract_usage_details(body)
         result.prompt_tokens += details["prompt_tokens"]
@@ -1782,7 +2084,7 @@ def chat_with_tools(
             service_tier=_effective_service_tier(body, payload.get("service_tier")),
             latency_ms=int((time.perf_counter() - t0) * 1000),
         )
-        return choices[0].get("message") or {}
+        return reply
 
     # First request walks the candidate chain (reasoning -> configured -> fallback),
     # stopping immediately if a transient error exhausted retries (allow_fallback=False).
@@ -1799,7 +2101,9 @@ def chat_with_tools(
             )
             break
         except AiUnavailable as exc:
-            if not getattr(exc, "allow_fallback", True) or idx == len(candidates) - 1:
+            can_next = getattr(exc, "allow_fallback", True) and idx < len(candidates) - 1
+            _record_model_failure(model, can_next=can_next, kind="chat_tools")
+            if not can_next:
                 if (
                     not use_claude_chat
                     and not anthropic_text.is_spend_cap_error(exc)
@@ -1876,6 +2180,7 @@ def chat_with_tools(
         try:
             message = _send(model, allow_tools=not last_round, is_initial_tool_round=False)
         except AiUnavailable:
+            _record_model_failure(model, kind="chat_tools")
             result.text = ""
             result.stopped = "error"
             return result
@@ -1895,8 +2200,7 @@ def _extract_responses_output(body: dict) -> tuple[str, list[dict], list[str]]:
         raise AiUnavailable("AI service returned an unexpected response.")
     err = body.get("error")
     if err:
-        message = err.get("message") if isinstance(err, dict) else str(err)
-        raise AiUnavailable(f"AI service error: {message or 'unknown error'}")
+        raise _body_error(err)
 
     text_parts: list[str] = []
     function_calls: list[dict] = []
@@ -1937,6 +2241,28 @@ def _extract_responses_output(body: dict) -> tuple[str, list[dict], list[str]]:
     else:
         output_text = "\n".join(p for p in text_parts if p).strip()
     return output_text, function_calls, citations
+
+
+def _web_search_cost_usd(
+    body: object, model_name: str, details: dict[str, int], tier: str | None
+) -> float:
+    """Tokens plus OpenAI's fee for each search. Opening or reading a page the
+    search found is a ``web_search_call`` too, but only searches are billed."""
+    from utils.ai_telemetry import WEB_SEARCH_USD_PER_CALL, estimate_cost_usd
+
+    searches = 0
+    for item in (body.get("output") if isinstance(body, dict) else None) or []:
+        if isinstance(item, dict) and item.get("type") == "web_search_call":
+            action = item.get("action")
+            kind = action.get("type") if isinstance(action, dict) else None
+            searches += kind in (None, "search")
+    return searches * WEB_SEARCH_USD_PER_CALL + estimate_cost_usd(
+        model_name,
+        input_tokens=details["prompt_tokens"],
+        cached_tokens=details["cached_tokens"],
+        output_tokens=details["completion_tokens"],
+        service_tier=tier,
+    )
 
 
 def generate_web_search_json(
@@ -1997,12 +2323,15 @@ def generate_web_search_json(
             headers,
             timeout=timeout,
         )
+        details = _extract_usage_details(body)
+        used_tier = _effective_service_tier(body, tier)
         _log_usage(
             "web_search",
             model_name,
-            _extract_usage_details(body),
-            service_tier=_effective_service_tier(body, tier),
+            details,
+            service_tier=used_tier,
             latency_ms=int((time.perf_counter() - t0) * 1000),
+            cost_override_usd=_web_search_cost_usd(body, model_name, details, used_tier),
         )
         output_text, _calls, citations = _extract_responses_output(body)
         if not output_text:
@@ -2067,8 +2396,12 @@ def _post_sse_events(
     *,
     timeout: float,
     cancel_event: threading.Event | None = None,
+    on_open: Callable[[], None] | None = None,
 ) -> Iterator[tuple[str, dict]]:
-    """POST ``payload`` with ``stream: True`` and yield ``(event_name, json_data)``."""
+    """POST ``payload`` with ``stream: True`` and yield ``(event_name, json_data)``.
+
+    ``on_open`` runs once the service accepts the request, which is when it
+    starts to cost money."""
     import requests  # noqa: PLC0415
 
     if cancel_event is not None and cancel_event.is_set():
@@ -2127,12 +2460,11 @@ def _post_sse_events(
             retry_after = _parse_retry_after(response.headers.get("Retry-After"))
             response.close()
             response = None
-            last_exc = AiUnavailable(
-                _http_error_reason(status_code, body_text),
-                retryable=True,
-                status_code=status_code,
-                allow_fallback=False,
+            last_exc = _http_error(
+                status_code, body_text, retryable=True, allow_fallback=False
             )
+            if last_exc.kind == "quota":
+                raise last_exc
             delay = _retry_delay(attempt, retry_after, budget_end - time.monotonic())
             if attempt < _MAX_HTTP_RETRIES and delay is not None:
                 if cancel_event is not None:
@@ -2148,6 +2480,8 @@ def _post_sse_events(
         raise last_exc or AiUnavailable("AI service request failed.", retryable=True, allow_fallback=False)
 
     try:
+        if on_open is not None and response.status_code < 400:
+            on_open()
         if cancel_event is not None and cancel_event.is_set():
             response.close()
             return
@@ -2157,10 +2491,10 @@ def _post_sse_events(
                 body_text = response.text
             except Exception:
                 body_text = ""
-            raise AiUnavailable(
-                _http_error_reason(response.status_code, body_text),
+            raise _http_error(
+                response.status_code,
+                body_text,
                 retryable=response.status_code in _RETRYABLE_STATUS_CODES,
-                status_code=response.status_code,
                 allow_fallback=response.status_code not in (*_RETRYABLE_STATUS_CODES, 401, 403),
             )
         response.encoding = "utf-8"
@@ -2203,6 +2537,11 @@ def _post_sse_events(
                         yield (event_name or str(parsed.get("type") or "")), parsed
                 except ValueError:
                     pass
+    except requests.exceptions.RequestException as exc:
+        # It went silent or dropped the connection after it accepted.
+        raise AiUnavailable(
+            "AI service stopped answering.", retryable=True, allow_fallback=False
+        ) from exc
     finally:
         response.close()
 
@@ -2228,6 +2567,7 @@ def iter_responses_chat_with_tools(
     store: bool | None = None,
     bypass_cap: bool = False,
     parallel_tools: bool | None = None,
+    paid: ChatResult | None = None,
 ) -> Iterator[tuple[str, object]]:
     """Same-thread streaming generator over OpenAI's Responses API with tools.
 
@@ -2237,8 +2577,13 @@ def iter_responses_chat_with_tools(
     ``previous_response_id`` when ``allow_tools`` is True (automatically
     falling back to stateless ``store=False`` chaining if ``store=False`` is
     requested or OpenAI rejects ``previous_response_id`` with HTTP 400).
+
+    Pass ``paid`` to see what was paid for when the stream ends early: its
+    token counts are kept up to date even if no ``("result", ...)`` follows.
     """
     from utils import anthropic_text
+
+    result = paid or ChatResult()
 
     def _iter_claude_stream() -> Iterator[tuple[str, object]]:
         claude_kwargs: dict = {
@@ -2255,6 +2600,8 @@ def iter_responses_chat_with_tools(
             anthropic_text.iter_anthropic_chat_with_tools, "parallel_tools"
         ):
             claude_kwargs["parallel_tools"] = parallel_tools
+        if _accepts_kwarg(anthropic_text.iter_anthropic_chat_with_tools, "paid"):
+            claude_kwargs["paid"] = result
         yield from anthropic_text.iter_anthropic_chat_with_tools(
             instructions,
             input_items,
@@ -2286,7 +2633,6 @@ def iter_responses_chat_with_tools(
             _record_provider_failover("anthropic", "openai", "stream_chat")
 
     headers = _auth_headers(bypass_cap=bypass_cap)
-    result = ChatResult()
     started = time.monotonic()
     per_request = timeout or DEFAULT_TIMEOUT_SECONDS
     resp_tools = _responses_tools(tools)
@@ -2372,17 +2718,29 @@ def iter_responses_chat_with_tools(
                     payload["prompt_cache_retention"] = retention
 
         completed_resp: dict | None = None
+        last_resp: dict | None = None
+        opened = refused = False
         streamed_chunks: list[str] = []
         notified_ci = False
         round_t0 = time.perf_counter()
+
+        def _on_open() -> None:
+            nonlocal opened
+            opened = True
+
         try:
             sse_kwargs: dict = {"timeout": per_request}
             if cancel_event is not None and _accepts_kwarg(_post_sse_events, "cancel_event"):
                 sse_kwargs["cancel_event"] = cancel_event
+            if _accepts_kwarg(_post_sse_events, "on_open"):
+                sse_kwargs["on_open"] = _on_open
             sse_iter = _post_sse_events(
                 OPENAI_RESPONSES_URL, payload, headers, **sse_kwargs
             )
             for event_name, data in sse_iter:
+                opened = True
+                if isinstance(data.get("response"), dict):
+                    last_resp = data["response"]
                 if _is_cancelled():
                     return
                 ev = event_name or str(data.get("type") or "")
@@ -2402,10 +2760,14 @@ def iter_responses_chat_with_tools(
                     if isinstance(resp_obj, dict):
                         completed_resp = resp_obj
                 elif ev in ("response.failed", "error"):
-                    err = data.get("error") or (data.get("response") or {}).get("error")
-                    msg = err.get("message") if isinstance(err, dict) else str(err or "stream error")
-                    raise AiUnavailable(f"AI service error: {msg}")
+                    err = (
+                        data.get("error")
+                        or (data.get("response") or {}).get("error")
+                        or (data if data.get("message") else None)
+                    )
+                    raise _body_error(err or "stream error")
         except AiUnavailable as exc:
+            refused = not streamed_chunks and exc.kind in ("quota", "access", "refused")
             if _is_cancelled():
                 return
             exc_msg = str(exc).lower()
@@ -2477,6 +2839,25 @@ def iter_responses_chat_with_tools(
                 )
                 return
             raise
+        finally:
+            # However the stream ended, count it: OpenAI charges for an answer
+            # that was stopped, cut short or dropped too.
+            details = _extract_usage_details(last_resp)
+            known = completed_resp is not None or details["prompt_tokens"] > 0
+            if opened and (known or not refused):
+                if not known:
+                    # A chained request is charged for the whole conversation.
+                    sent = (fallback_input if effective_prev_id else None) or effective_input
+                    details = _estimate_usage_details(
+                        [instructions, sent, active_tools], "".join(streamed_chunks)
+                    )
+                result.add_usage(model_name, details)
+                _log_usage(
+                    "responses_stream",
+                    model_name,
+                    details,
+                    latency_ms=int((time.perf_counter() - round_t0) * 1000),
+                )
 
         if _is_cancelled():
             return
@@ -2507,18 +2888,6 @@ def iter_responses_chat_with_tools(
             except Exception:  # noqa: BLE001
                 pass
 
-        result.requests += 1
-        details = _extract_usage_details(completed_resp)
-        result.prompt_tokens += details["prompt_tokens"]
-        result.completion_tokens += details["completion_tokens"]
-        result.cached_tokens += details["cached_tokens"]
-        result.reasoning_tokens += details["reasoning_tokens"]
-        _log_usage(
-            "responses_stream",
-            model_name,
-            details,
-            latency_ms=int((time.perf_counter() - round_t0) * 1000),
-        )
         output_text, fn_calls, _cites = _extract_responses_output(completed_resp)
         if not output_text and streamed_chunks:
             output_text = "".join(streamed_chunks).strip()
@@ -2564,11 +2933,13 @@ def iter_responses_chat_with_tools(
                 return
             break
         except AiUnavailable as exc:
-            if (
-                emitted_delta
-                or not getattr(exc, "allow_fallback", True)
-                or idx == len(candidates) - 1
-            ):
+            can_next = (
+                not emitted_delta
+                and getattr(exc, "allow_fallback", True)
+                and idx < len(candidates) - 1
+            )
+            _record_model_failure(model, can_next=can_next, kind="stream_chat")
+            if not can_next:
                 if (
                     not use_claude_stream
                     and not emitted_delta
@@ -2705,6 +3076,7 @@ def iter_responses_chat_with_tools(
             if _is_cancelled():
                 result.stopped = "cancelled"
             else:
+                _record_model_failure(model, kind="stream_chat")
                 result.text = ""
                 result.stopped = "error"
             yield ("result", result)
@@ -2786,8 +3158,7 @@ def _extract_message_text(body: dict) -> str:
     # message (which is safe — it describes the request, not the key).
     err = body.get("error")
     if err:
-        message = err.get("message") if isinstance(err, dict) else str(err)
-        raise AiUnavailable(f"AI service error: {message or 'unknown error'}")
+        raise _body_error(err)
 
     choices = body.get("choices")
     if not isinstance(choices, list) or not choices:
@@ -2874,16 +3245,15 @@ def _post_json(url: str, payload: dict, headers: dict, *, timeout: float) -> dic
             raise last_exc from exc
         except requests.exceptions.RequestException as exc:
             raise AiUnavailable(
-                "AI service request failed.", allow_fallback=False
+                "AI service request failed.", retryable=True, allow_fallback=False
             ) from exc
 
         if response.status_code in _RETRYABLE_STATUS_CODES:
-            last_exc = AiUnavailable(
-                _http_error_reason(response.status_code, response.text),
-                retryable=True,
-                status_code=response.status_code,
-                allow_fallback=False,
+            last_exc = _http_error(
+                response.status_code, response.text, retryable=True, allow_fallback=False
             )
+            if last_exc.kind == "quota":
+                raise last_exc  # asking again can't bring credits back
             retry_after = _parse_retry_after(response.headers.get("Retry-After"))
             delay = _retry_delay(attempt, retry_after, budget_end - time.monotonic())
             if attempt < _MAX_HTTP_RETRIES and delay is not None:
@@ -2892,16 +3262,19 @@ def _post_json(url: str, payload: dict, headers: dict, *, timeout: float) -> dic
             raise last_exc
 
         if response.status_code >= 400:
-            raise AiUnavailable(
-                _http_error_reason(response.status_code, response.text),
-                status_code=response.status_code,
+            raise _http_error(
+                response.status_code,
+                response.text,
                 allow_fallback=response.status_code not in (401, 403),
             )
 
         try:
             return response.json()
         except ValueError as exc:
-            raise AiUnavailable("AI service returned invalid JSON.") from exc
+            # A web page in place of an answer: the service is not well.
+            raise AiUnavailable(
+                "AI service returned invalid JSON.", code="server_error"
+            ) from exc
 
     assert last_exc is not None
     raise last_exc
@@ -2926,16 +3299,20 @@ def _post_json_urllib(
             detail = exc.read().decode("utf-8")
         except Exception:
             detail = ""
-        raise AiUnavailable(_http_error_reason(exc.code, detail)) from exc
+        raise _http_error(
+            exc.code, detail, retryable=exc.code in _RETRYABLE_STATUS_CODES
+        ) from exc
     except urllib.error.URLError as exc:
         # Covers timeouts (reason is a socket.timeout) and DNS/connection
         # failures. Don't echo the reason verbatim — keep it generic.
-        raise AiUnavailable("AI service request failed.") from exc
+        raise AiUnavailable("AI service request failed.", retryable=True) from exc
 
     try:
         return json.loads(raw)
     except ValueError as exc:
-        raise AiUnavailable("AI service returned invalid JSON.") from exc
+        raise AiUnavailable(
+            "AI service returned invalid JSON.", code="server_error"
+        ) from exc
 
 
 def _http_error_reason(status_code: int, raw_body: str) -> str:
@@ -3160,10 +3537,14 @@ def generate_multi_vision_json(
     prompt_cache_key: str | None = None,
     timeout: float = 35.0,
     max_images: int = 6,
+    meta: dict | None = None,
     bypass_cap: bool = False,
 ) -> dict | None:
     """Analyze multiple images together in ONE OpenAI Responses API call
-    (multi-page receipts, holistic recap QA, cross-photo consistency)."""
+    (multi-page receipts, holistic recap QA, cross-photo consistency).
+
+    Only the configured model is asked (see :func:`_read_photo`). ``meta``,
+    when given, gets ``error_kind`` when the read failed."""
     headers = _auth_headers(bypass_cap=bypass_cap)
     valid_images = [
         _normalize_vision_image(raw, ct)
@@ -3235,10 +3616,7 @@ def generate_multi_vision_json(
             raise ValueError("multi-vision JSON was not an object")
         return parsed
 
-    try:
-        return _with_model_fallback(_ask, small=small)
-    except Exception:
-        return None
+    return _read_photo(_ask, small=small, meta=meta, what="multi-photo")
 
 
 def generate_document_json(
@@ -3607,6 +3985,24 @@ _ALLOWED_TTS_VOICES = frozenset(
 )
 
 
+def _speech_models() -> list[str]:
+    """Open models that return an audio file, in the order to try them.
+
+    Empty from January 6, 2027. OpenAI's named replacement
+    (gpt-realtime-2.1-mini) only talks over a live connection, so nothing
+    takes over making the file. ``OPENAI_TTS_MODEL`` is the way to name one
+    if OpenAI adds it to ``/v1/audio/speech``.
+    """
+    return _open_models(
+        [getattr(settings, "OPENAI_TTS_MODEL", "") or "", DEFAULT_TTS_MODEL, "tts-1"]
+    )
+
+
+def speech_audio_available() -> bool:
+    """True while Spark can make a spoken clip, so a page can hide its button."""
+    return bool((getattr(settings, "OPENAI_API_KEY", "") or "").strip() and _speech_models())
+
+
 def generate_speech_audio(
     text: str,
     *,
@@ -3617,16 +4013,18 @@ def generate_speech_audio(
     timeout: float = 30.0,
     bypass_cap: bool = False,
 ) -> bytes:
-    """Synthesize spoken MP3 audio via OpenAI ``POST /v1/audio/speech``."""
+    """Synthesize spoken MP3 audio via OpenAI ``POST /v1/audio/speech``.
+
+    Raises :class:`AiUnavailable` without a request once no model that makes
+    audio files is open (see :func:`_speech_models`)."""
     clean = " ".join((text or "").split())[:4000]
     if not clean:
         raise AiUnavailable("No script text provided for speech synthesis.")
     headers = _auth_headers(bypass_cap=bypass_cap)
-    chosen_model = (
-        model
-        or getattr(settings, "OPENAI_TTS_MODEL", "")
-        or DEFAULT_TTS_MODEL
-    ).strip()
+    models = _open_models([model, *_speech_models()])
+    if not models:
+        raise AiUnavailable("Audio briefs are no longer available.", allow_fallback=False)
+    chosen_model = models[0]
     raw_voice = (voice or DEFAULT_TTS_VOICE or "coral").strip().lower()
     chosen_voice = raw_voice if raw_voice in _ALLOWED_TTS_VOICES else DEFAULT_TTS_VOICE
     payload: dict = {
@@ -3651,7 +4049,7 @@ def generate_speech_audio(
         raise AiUnavailable("Audio brief generation failed.", retryable=True) from exc
     if resp.status_code >= 400:
         # Retry once on tts-1 if gpt-4o-mini-tts is unavailable on the account
-        if chosen_model != "tts-1" and resp.status_code in (400, 404):
+        if "tts-1" in models[1:] and resp.status_code in (400, 404):
             fallback_payload = {
                 "model": "tts-1",
                 "voice": chosen_voice if chosen_voice in {"alloy", "echo", "fable", "onyx", "nova", "shimmer"} else "nova",
@@ -3666,10 +4064,7 @@ def generate_speech_audio(
             )
             chosen_model = "tts-1"
     if resp.status_code >= 400:
-        raise AiUnavailable(
-            _http_error_reason(resp.status_code, resp.text),
-            status_code=resp.status_code,
-        )
+        raise _http_error(resp.status_code, resp.text)
     audio_bytes = resp.content or b""
     if not audio_bytes:
         raise AiUnavailable("Speech synthesis returned empty audio.")
@@ -3696,45 +4091,69 @@ def create_realtime_client_secret(
     instructions: str,
     model: str | None = None,
     voice: str | None = None,
+    language: str = "en",
     tools: list[dict] | None = None,
     timeout: float = 15.0,
     bypass_cap: bool = False,
 ) -> dict:
     """Mint a short-lived ephemeral client secret for browser WebRTC Realtime audio.
 
-    Never exposes the server's ``OPENAI_API_KEY`` to the client.
+    Never exposes the server's ``OPENAI_API_KEY`` to the client. ``language``
+    is the language the person will speak. A second model writes out what they
+    say. When OpenAI refuses the new pair, the older writer and then the older
+    live model are tried until they close.
     """
     headers = _auth_headers(bypass_cap=bypass_cap)
-    chosen_model = (
-        model
-        or getattr(settings, "OPENAI_REALTIME_MODEL", "")
-        or DEFAULT_REALTIME_MODEL
-    ).strip()
+    models = _open_models(
+        [
+            model,
+            getattr(settings, "OPENAI_REALTIME_MODEL", "") or "",
+            DEFAULT_REALTIME_MODEL,
+            _LEGACY_REALTIME_MODEL,
+        ]
+    )
     raw_voice = (voice or DEFAULT_TTS_VOICE or "coral").strip().lower()
     chosen_voice = raw_voice if raw_voice in _ALLOWED_TTS_VOICES else DEFAULT_TTS_VOICE
 
-    session_cfg: dict = {
-        "type": "realtime",
-        "model": chosen_model,
-        "instructions": (instructions or "").strip()[:6000],
-        "audio": {
-            "input": {
-                "transcription": {"model": "gpt-4o-mini-transcribe"},
-                "turn_detection": {"type": "server_vad", "create_response": True},
+    def _mint(model_name: str, writer: str) -> dict:
+        transcription: dict = {"model": writer}
+        if writer == DEFAULT_TRANSCRIBE_MODEL:
+            transcription["languages"] = [language]
+        session_cfg: dict = {
+            "type": "realtime",
+            "model": model_name,
+            "instructions": (instructions or "").strip()[:6000],
+            "audio": {
+                "input": {
+                    "transcription": transcription,
+                    "turn_detection": {"type": "server_vad", "create_response": True},
+                },
+                "output": {"voice": chosen_voice},
             },
-            "output": {"voice": chosen_voice},
-        },
-    }
-    if tools:
-        session_cfg["tools"] = tools
+        }
+        if tools:
+            session_cfg["tools"] = tools
+        return _post_json(
+            OPENAI_REALTIME_CLIENT_SECRETS_URL,
+            {"session": session_cfg},
+            headers,
+            timeout=timeout,
+        )
 
     t0 = time.perf_counter()
-    body = _post_json(
-        OPENAI_REALTIME_CLIENT_SECRETS_URL,
-        {"session": session_cfg},
-        headers,
-        timeout=timeout,
-    )
+    writers = _open_models([DEFAULT_TRANSCRIBE_MODEL, "gpt-4o-mini-transcribe"])
+    pairs = [(name, writer) for name in models for writer in writers]
+    body: dict = {}
+    chosen_model = ""
+    for idx, (chosen_model, writer) in enumerate(pairs):
+        try:
+            body = _mint(chosen_model, writer)
+            break
+        except AiUnavailable as exc:
+            turned_down = exc.kind in ("access", "refused") and exc.allow_fallback
+            if not turned_down or idx == len(pairs) - 1:
+                raise
+            logger.warning("live voice refused model=%s writer=%s: %s", chosen_model, writer, exc)
     _log_usage(
         "realtime_token",
         chosen_model,

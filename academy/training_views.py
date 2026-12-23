@@ -563,10 +563,13 @@ def public_training_realtime_token(request: HttpRequest, code: str) -> JsonRespo
             token_info = create_realtime_client_secret(
                 instructions=instructions,
                 voice=voice,
+                language=lang,
             )
     except AiUnavailable as exc:
+        # The page shows this message, so the technical reason stays in the log.
+        logger.warning("training realtime-token unavailable kind=%s: %s", exc.kind, exc)
         return JsonResponse(
-            {"available": False, "message": str(exc) or "Live Pitch Coach is unavailable right now."},
+            {"available": False, "message": "Live Pitch Coach is unavailable right now."},
             status=503,
         )
     except Exception:  # noqa: BLE001

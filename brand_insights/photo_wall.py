@@ -22,9 +22,12 @@ from django.db.models import Prefetch, Q
 
 from brand_insights.models import PhotoWallPin
 from events.models import Event
-from events.retailer_aliases import split_store_number
+from events.market import tidy_city
+from events.retailer_aliases import accepted_alias_map
 from pilot.permissions import ResolvedWorkspaceAccess, log_workspace_audit
 from recaps.aggregates import client_open_q
+from recaps.catalog_hygiene import clean_store_display_name
+from recaps.chain_names import in_chains
 from recaps.models import (
     CustomRecapFile,
     CustomRecapProductSample,
@@ -32,6 +35,7 @@ from recaps.models import (
 )
 from recaps.photo_gallery import MAX_PAGE, _IMAGE_SUFFIXES, _image_url
 from recaps.photo_picks import _related
+from recaps.photo_rank import RANK_NEVER, leads_last, with_feature_rank
 from recaps.tenant_overview import (
     _filter_event_window,
     _inclusive_dates_to_window,
@@ -84,6 +88,7 @@ def _base_photo_wall_queryset(
 def _extract_photo_metadata(
     recap_file: CustomRecapFile,
     pin_map: dict[int, PhotoWallPin],
+    aliases: dict[str, str],
 ) -> dict[str, Any] | None:
     url = _image_url(recap_file)
     if not url:
@@ -107,14 +112,22 @@ def _extract_photo_metadata(
         or getattr(recap, "name", None)
         or ""
     ).strip()
-    banner_base, _store_num, _marked = split_store_number(store_name)
-    retailer_banner = (banner_base or store_name).strip()
+    store_name = clean_store_display_name(store_name, aliases) or store_name
+    # The menu lists chains as the report does: one entry each.
+    retailer_banner = (
+        clean_store_display_name(
+            store_name,
+            aliases,
+            strip_store_number=True,
+            address=getattr(event, "address", None),
+        )
+        or store_name
+    )
 
-    city = (
+    city = tidy_city(
         getattr(getattr(event, "location", None), "name", None)
         or getattr(getattr(recap, "location", None), "name", None)
-        or ""
-    ).strip()
+    )
     state_code = (
         getattr(getattr(event, "state", None), "code", None)
         or getattr(getattr(recap, "state", None), "code", None)
@@ -243,6 +256,7 @@ def get_photo_wall(
         )[:600]
     )
 
+    aliases = accepted_alias_map(tenant_id) if rows else {}
     all_items: list[dict[str, Any]] = []
     retailers_set: set[str] = set()
     markets_set: set[str] = set()
@@ -250,7 +264,7 @@ def get_photo_wall(
     categories_set: set[str] = set()
 
     for rf in rows:
-        item = _extract_photo_metadata(rf, pin_map)
+        item = _extract_photo_metadata(rf, pin_map, aliases)
         if item is None:
             continue
         all_items.append(item)
@@ -269,11 +283,8 @@ def get_photo_wall(
     if pinned_only:
         filtered = [it for it in filtered if it["is_pinned"]]
     if retailer and retailer.strip():
-        needle = retailer.strip().lower()
         filtered = [
-            it
-            for it in filtered
-            if needle in it["retailer"].lower() or needle in it["store"].lower()
+            it for it in filtered if in_chains(it["retailer"], [retailer.strip()], aliases)
         ]
     if market and market.strip():
         needle = market.strip().lower()
@@ -442,19 +453,12 @@ def _photo_matches_scope(
     market_filter: str,
     aliases: dict[str, str],
 ) -> bool:
-    from brand_insights.pitch_qbr_data import (
-        matches_market_scope,
-        matches_retailer_banner,
-    )
+    from brand_insights.pitch_qbr_data import matches_market_scope
 
-    if retailer_filter:
-        ret = str(meta.get("retailer") or "")
-        store = str(meta.get("store") or "")
-        if not (
-            matches_retailer_banner(ret, retailer_filter, aliases)
-            or matches_retailer_banner(store, retailer_filter, aliases)
-        ):
-            return False
+    if retailer_filter and not in_chains(
+        str(meta.get("retailer") or ""), [retailer_filter], aliases
+    ):
+        return False
     if market_filter and not matches_market_scope(
         market_filter=market_filter,
         state_code=str(meta.get("state") or ""),
@@ -496,8 +500,7 @@ def resolve_deck_photos(
     photos first and auto-curates approved booth/shelf field photos when fewer
     than 6 matching pinned photos exist for the requested scope.
     """
-    from events.retailer_aliases import accepted_alias_map
-
+    aliases = accepted_alias_map(tenant_id)
     pins = list(
         PhotoWallPin.objects.filter(tenant_id=tenant_id).order_by(
             "display_order", "-created_at"
@@ -533,7 +536,6 @@ def resolve_deck_photos(
             )
         ordered_rows = [by_id[pid] for pid in parsed_ids if pid in by_id]
     else:
-        aliases = accepted_alias_map(tenant_id) if scoped else {}
         pin_ids = [p.custom_recap_file_id for p in pins[:cap]]
         ordered_rows = []
         if pin_ids:
@@ -548,7 +550,7 @@ def resolve_deck_photos(
                 ordered_rows = [
                     r
                     for r in ordered_rows
-                    if (meta := _extract_photo_metadata(r, pin_map)) is not None
+                    if (meta := _extract_photo_metadata(r, pin_map, aliases)) is not None
                     and _photo_matches_scope(
                         meta,
                         retailer_filter=rf_clean,
@@ -559,27 +561,30 @@ def resolve_deck_photos(
 
         # Auto-curate top booth/shelf photos when no pins exist (or scoped filter
         # has fewer than 6 pinned photos) so 1-click Buyer Readouts always include
-        # authentic visual field proof without manual pre-pinning.
+        # authentic visual field proof without manual pre-pinning. A blurry, dark
+        # or tiny photo is used only when there is no other.
         target_auto_count = 8
         need_auto = (not ordered_rows) or (scoped and len(ordered_rows) < 6)
         if need_auto:
             chosen_ids = {r.id for r in ordered_rows}
+            poor: dict[int, CustomRecapFile] = {}
             windows: list[tuple[date | None, date | None]] = []
             if period_start is not None or period_end is not None:
                 windows.append((period_start, period_end))
             windows.append((None, None))
-            if not aliases and (rf_clean or mf_clean):
-                aliases = accepted_alias_map(tenant_id)
 
             for w_start, w_end in windows:
                 if len(ordered_rows) >= target_auto_count:
                     break
                 candidates_qs = (
-                    _hydrated_queryset(
-                        _base_photo_wall_queryset(
-                            tenant_id, start_date=w_start, end_date=w_end
+                    with_feature_rank(
+                        _hydrated_queryset(
+                            _base_photo_wall_queryset(
+                                tenant_id, start_date=w_start, end_date=w_end
+                            )
                         )
                     )
+                    .filter(_feature_rank__lt=RANK_NEVER)
                     .exclude(id__in=chosen_ids)
                     .order_by("-custom_recap__event__date", "-id")[:120]
                 )
@@ -587,7 +592,7 @@ def resolve_deck_photos(
                 scored_extra: list[tuple[int, int, CustomRecapFile]] = []
                 seen_recaps = {r.custom_recap_id for r in ordered_rows}
                 for idx, cand in enumerate(candidates_qs):
-                    meta = _extract_photo_metadata(cand, pin_map)
+                    meta = _extract_photo_metadata(cand, pin_map, aliases)
                     if meta is None:
                         continue
                     if scoped and not _photo_matches_scope(
@@ -596,6 +601,9 @@ def resolve_deck_photos(
                         market_filter=mf_clean,
                         aliases=aliases,
                     ):
+                        continue
+                    if leads_last(cand):
+                        poor.setdefault(cand.id, cand)
                         continue
                     prio = _photo_category_priority(meta.get("category"))
                     if cand.custom_recap_id not in seen_recaps:
@@ -611,11 +619,13 @@ def resolve_deck_photos(
                     if cand.id not in chosen_ids:
                         chosen_ids.add(cand.id)
                         ordered_rows.append(cand)
+            if not ordered_rows:
+                ordered_rows = list(poor.values())[:target_auto_count]
 
     validated_ids: list[int] = []
     photos_out: list[dict[str, Any]] = []
     for rf in ordered_rows:
-        meta = _extract_photo_metadata(rf, pin_map)
+        meta = _extract_photo_metadata(rf, pin_map, aliases)
         if meta is None:
             continue
         validated_ids.append(rf.id)
