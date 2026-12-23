@@ -2841,10 +2841,8 @@ Bytes are stored in GCS via the SAME flow recap photos use: the
 client gets a signed upload URL (`getUploadUrl`), PUTs the file
 straight to the bucket, then hands the resulting blob path back to
 `sendChatMessage` / `broadcastChatMessage`. We persist only the blob
-name in `file` and expose a NON-signed public URL through
-`utils.gcs.public_url` (the recap-photo serving path) — this avoids
-the "you need a private key to sign credentials" failure that
-`generate_signed_url()` hits on Cloud Run workload-identity SAs.
+name in `file`; the link is made on read
+(`utils.stored_links.saved_file_url`).
 
 `kind` is a coarse render hint (image renders inline, pdf/file render
 as a tappable chip). `content_type`, `original_filename`, and
