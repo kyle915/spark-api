@@ -799,8 +799,10 @@ class TestRecapContradictions(_RecapCheckForm):
 
         item = self._item(res, "far_above_usual")
         assert item["severity"] == "warning"
-        # The ambassador never sees the brand's usual number.
-        assert "30" not in json.dumps(item)
+        # The ambassador never sees the brand's usual number. Record ids are left
+        # out: one can contain "30" by chance.
+        shown = {k: v for k, v in item.items() if k not in ("fieldId", "fieldIds")}
+        assert "30" not in json.dumps(shown)
         assert item["message"] == (
             "“Total number of consumers sampled” is 400, much higher than "
             "usual for this program. Can you check for an extra zero?"
