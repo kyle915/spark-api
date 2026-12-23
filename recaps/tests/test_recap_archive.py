@@ -120,6 +120,7 @@ class TestRecapArchive(AmbassadorsGraphQLTestCase):
             name=name,
             approved=approved,
             event=self.event,
+            total_engagements=12,  # filed, not an empty check-out stub
             created_by=self.system_user,
             updated_by=self.system_user,
         )

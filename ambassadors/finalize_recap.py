@@ -50,11 +50,16 @@ def _read_comments_and_write_note(recap_id: int) -> None:
         close_thread_connections()
 
 
-def run_finalize_recap(recap_id: int, *, with_ai: bool = True) -> bool:
+def run_finalize_recap(
+    recap_id: int, *, with_ai: bool = True, notify: bool = True
+) -> bool:
     """Run DQ + notify steps with fresh DB connections. Returns True on full ok.
 
     ``with_ai`` then reads the shopper comments and prepares the review note.
     Off when a person is waiting on this call.
+
+    ``notify`` is off when photos were added to a recap already filed: people
+    were told when it was filed. Every other step still runs.
     """
     from asgiref.sync import async_to_sync
 
@@ -62,6 +67,7 @@ def run_finalize_recap(recap_id: int, *, with_ai: bool = True) -> bool:
     from events.walkin_link import try_link_orphan_event
     from recaps import models as rmodels
     from recaps.mutations import (
+        _compute_recap_data_quality_flags,
         _guard_recap_data_quality,
         _notify_recap_ready_for_review_to_admins,
     )
@@ -85,23 +91,29 @@ def run_finalize_recap(recap_id: int, *, with_ai: bool = True) -> bool:
         ).get(id=recap_id)
         created_by = recap.created_by
         try:
-            async_to_sync(_guard_recap_data_quality)(recap)
+            if notify:
+                async_to_sync(_guard_recap_data_quality)(recap)
+            else:
+                # The same check and stored flags, without the alert email.
+                _compute_recap_data_quality_flags(recap)
         except Exception as exc:  # noqa: BLE001
             logger.exception(
                 "checkin recap: data-quality guard failed id=%s", recap_id
             )
             errors.append(f"dq:{exc}")
         try:
-            async_to_sync(_notify_recap_ready_for_review_to_admins)(
-                recap, created_by
-            )
+            if notify:
+                async_to_sync(_notify_recap_ready_for_review_to_admins)(
+                    recap, created_by
+                )
         except Exception as exc:  # noqa: BLE001
             logger.exception(
                 "checkin recap: notify-admins failed id=%s", recap_id
             )
             errors.append(f"notify:{exc}")
         try:
-            notify_checkin_recap_submitted(recap)
+            if notify:
+                notify_checkin_recap_submitted(recap)
         except Exception as exc:  # noqa: BLE001
             logger.exception(
                 "checkin recap: crew notify failed id=%s", recap_id
@@ -180,22 +192,28 @@ def run_finalize_recap(recap_id: int, *, with_ai: bool = True) -> bool:
     return not errors
 
 
-def enqueue_finalize_recap(recap_id: int) -> None:
-    """Enqueue finalize via Cloud Tasks, else run on a worker thread."""
+def enqueue_finalize_recap(recap_id: int, *, notify: bool = True) -> None:
+    """Enqueue finalize via Cloud Tasks, else run on a worker thread.
+
+    ``notify``: see :func:`run_finalize_recap`."""
     import concurrent.futures
 
     from recaps.recap_ai import start_recap_ai
     from utils.cloud_tasks import enqueue_or_background
 
     path = "/api/tasks/checkin-recap-finalize"
-    payload = {"recap_id": int(recap_id)}
+    payload: dict[str, object] = {"recap_id": int(recap_id)}
+    if not notify:
+        payload["notify"] = False
 
     def _fallback() -> None:
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
                 # This can run inside the filing request, so the AI steps wait
                 # for their own thread below.
-                ex.submit(run_finalize_recap, recap_id, with_ai=False).result(timeout=90)
+                ex.submit(
+                    run_finalize_recap, recap_id, with_ai=False, notify=notify
+                ).result(timeout=90)
         except Exception:  # noqa: BLE001
             logger.exception(
                 "%s checkin recap: finalize thread failed id=%s",

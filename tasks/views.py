@@ -176,6 +176,7 @@ async def checkin_recap_finalize_view(request: HttpRequest) -> HttpResponse:
     """POST `/api/tasks/checkin-recap-finalize`.
 
     Body JSON: ``{"recap_id": int}``. Runs DQ + notify + walk-up auto-link.
+    ``"notify": false`` (photos added to a filed recap) sends no email.
     Returns 200 after attempt. On failure Cloud Tasks may retry (status
     stays ``failed`` until a later attempt succeeds).
     """
@@ -196,7 +197,9 @@ async def checkin_recap_finalize_view(request: HttpRequest) -> HttpResponse:
         return JsonResponse({"ok": False, "error": "bad-payload"}, status=200)
 
     try:
-        ok = await run_offthread(run_finalize_recap, recap_id)
+        ok = await run_offthread(
+            run_finalize_recap, recap_id, notify=body.get("notify") is not False
+        )
     except Exception:
         logger.exception("checkin-recap-finalize failed recap=%s", recap_id)
         # Non-200 so Cloud Tasks retries transient failures.

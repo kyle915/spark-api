@@ -4803,6 +4803,14 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
 
                 try:
                     pk = resolve_id_to_int(rid)
+                    # Waiting recaps only, like bulk_approve_clean_recaps: one
+                    # approved or archived since the page loaded stays as it is.
+                    model = models.CustomRecap if is_custom else models.Recap
+                    if not await model.objects.filter(
+                        pk=pk, approved=False, archived_at__isnull=True
+                    ).aexists():
+                        skipped += 1
+                        continue
                     triage = await sync_to_async(
                         recap_review_triage, thread_sensitive=True
                     )(pk, is_custom=is_custom)

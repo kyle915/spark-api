@@ -2080,22 +2080,75 @@ def _receipt_spend(data: dict) -> dict | None:
 RECAP_CLAIM_STALE_SECONDS = 120
 
 
-def _claim_recap_submission(*, key: str, ambassador, event, force_new: bool):
+def _recap_already_holds(recap_id: int, field_values: list, files: list) -> bool:
+    """True when recap ``recap_id`` has these answers and one of these photos."""
+    from recaps.models import CustomFieldValue, CustomRecapFile
+    from utils.gcs import extract_blob_name_from_url
+
+    raw_names = [
+        f.get("blobName") or f.get("blob_name") or f.get("file")
+        for f in files
+        if isinstance(f, dict)
+    ]
+    blobs = [extract_blob_name_from_url(raw) for raw in raw_names if isinstance(raw, str)]
+    if not CustomRecapFile.objects.filter(
+        custom_recap_id=recap_id, url__in=[b for b in blobs if b]
+    ).exists():
+        return False
+    saved = {
+        str(field_id): value
+        for field_id, value in CustomFieldValue.objects.filter(
+            custom_recap_id=recap_id
+        ).values_list("custom_field_id", "value")
+    }
+    return all(
+        saved.get(str(fv.get("customFieldId") or fv.get("custom_field_id")))
+        == str(fv.get("value"))
+        for fv in field_values
+        if isinstance(fv, dict) and fv.get("value") is not None
+    )
+
+
+def _claim_recap_submission(
+    *, key: str, ambassador, event, file_another: bool, field_values: list, files: list,
+    own_key: bool = False,
+):
     """Record that recap submit ``key`` is being processed.
 
-    Returns ``(claim, early_response)``. ``early_response`` is set when this
-    request must not run: the same key already filed a NEW recap (a retried
-    "file another" whose first answer was lost — re-running it files a
-    duplicate), or the first request with this key is still in flight (503, so
-    the phone keeps the recap queued and asks again). A retry of the default
-    update-my-recap submit runs again on purpose: it updates the same recap
-    and is how photos left behind on a slow upload join it.
+    Returns ``(claim, early_response)``. A key that already filed a recap runs
+    again: ``submit_checkin_recap`` updates ``claim.recap``, which is how a
+    re-send, a late photo or a reopened "File another" joins the recap it
+    belongs to. ``early_response`` is set when the first request with this key
+    is still in flight (503, so the phone keeps the recap queued and asks again).
+
+    ``file_another``: what the PAGE asked for, not what the link forces.
+    ``own_key``: the page says that no other recap ever had this key, so the one
+    it filed is this recap, whatever its answers are by now.
     """
     from datetime import timedelta
 
     from django.db import IntegrityError, transaction
 
     from recaps.models import CheckinRecapSubmission
+
+    another_key = f"new:{key}"[:80]
+    mine = CheckinRecapSubmission.objects.filter(ambassador=ambassador)
+    earlier = mine.filter(key=key).first()
+    another = mine.filter(key=another_key).first() if own_key or file_another else None
+    found = earlier or another
+    if own_key and found is not None and (earlier is None or another is None):
+        key = found.key
+    elif file_another:
+        # A page saved before Dec 2026 sends "File another" with the key of the
+        # recap still waiting on the phone. That is a second recap, so it gets
+        # its own claim: neither can overwrite the other, and each re-send finds
+        # its own. The row has no column for this, hence the prefix. A row from
+        # before the prefix is the same recap only if it holds the same content.
+        filed_id = getattr(earlier, "recap_id", None)
+        if earlier is None or (
+            filed_id and not _recap_already_holds(filed_id, field_values, files)
+        ):
+            key = another_key
 
     try:
         with transaction.atomic():
@@ -2111,19 +2164,6 @@ def _claim_recap_submission(*, key: str, ambassador, event, force_new: bool):
     if prior is None:
         return None, None
     if prior.recap_id:
-        if force_new:
-            logger.info(
-                "checkin recap replay ignored (already filed) recap=%s", prior.recap_id
-            )
-            return prior, JsonResponse(
-                {
-                    "success": True,
-                    "already": True,
-                    "replayed": True,
-                    "message": "Recap submitted. Thanks!",
-                    "pendingReview": not bool(getattr(ambassador, "is_active", False)),
-                }
-            )
         return prior, None
     if prior.created_at < dj_tz.now() - timedelta(seconds=RECAP_CLAIM_STALE_SECONDS):
         CheckinRecapSubmission.objects.filter(pk=prior.pk).update(created_at=dj_tz.now())
@@ -2195,7 +2235,9 @@ def public_checkin_recap(request: HttpRequest, code: str) -> HttpResponse:
     field_values = data.get("fieldValues") or data.get("field_values") or []
     files = data.get("files") or []
     product_samples = data.get("productSamples") or data.get("product_samples") or []
-    product_sales = data.get("productSales") or data.get("product_sales") or []
+    # None: the page sent no units sold at all, which a re-send must not read
+    # as "sold none".
+    product_sales = data.get("productSales", data.get("product_sales"))
     total_engagements = data.get("totalEngagements")
     if total_engagements is not None:
         try:
@@ -2212,7 +2254,8 @@ def public_checkin_recap(request: HttpRequest, code: str) -> HttpResponse:
     force_new = bool(data.get("forceNew") or data.get("asNew"))
     if kind != "tenant":
         force_new = False
-    elif checkin_web.is_recap_only_code(code, _target):
+    file_another = force_new
+    if kind == "tenant" and checkin_web.is_recap_only_code(code, _target):
         # Agency filers submit many recaps on the same store/day without a
         # clock; never overwrite the previous filing.
         force_new = True
@@ -2234,7 +2277,8 @@ def public_checkin_recap(request: HttpRequest, code: str) -> HttpResponse:
     claim = None
     if idem:
         claim, early = _claim_recap_submission(
-            key=idem, ambassador=ambassador, event=event, force_new=force_new
+            key=idem, ambassador=ambassador, event=event, file_another=file_another,
+            field_values=field_values, files=files, own_key=data.get("ownKey") is True,
         )
         if early is not None:
             return early
@@ -2246,7 +2290,7 @@ def public_checkin_recap(request: HttpRequest, code: str) -> HttpResponse:
         total_engagements=total_engagements, force_new=force_new,
         shift_label=shift_label, claim=claim,
     )
-    if claim is not None and claim.recap_id is None and response.status_code != 200:
+    if claim is not None and response.status_code != 200:
         # Nothing was filed: free the key so the phone's retry is not
         # answered "in progress" for the next two minutes.
         from recaps.models import CheckinRecapSubmission
@@ -2269,7 +2313,7 @@ def _submit_recap_and_respond(
             files=files,
             total_engagements=total_engagements,
             product_samples=product_samples if isinstance(product_samples, list) else [],
-            product_sales=product_sales if isinstance(product_sales, list) else [],
+            product_sales=product_sales if isinstance(product_sales, list) else None,
             force_new=force_new,
             third_party=kind == "tenant" and checkin_web.is_third_party_code(code, _target),
             source_label=(
@@ -2294,6 +2338,9 @@ def _submit_recap_and_respond(
                 if isinstance(data.get("coBrands"), list)
                 else None
             ),
+            submission=claim,
+            late_photos=data.get("latePhotos") is True,
+            late_photo_blobs=data.get("latePhotoBlobs"),
         )
     except checkin_web.RecapNeedsAPhoto as exc:
         # The BA's to fix, not a server fault — so a 400 carrying the SAME
@@ -2359,16 +2406,13 @@ def _submit_recap_and_respond(
     except Exception:  # noqa: BLE001
         logger.exception("checkin recap submit failed code=%s", code)
         return _err("Couldn't submit your recap. Try again.", status=500, code="server")
-    if claim is not None and getattr(recap, "pk", None):
-        if claim.recap_id != recap.pk:
-            claim.recap = recap
-            claim.save(update_fields=["recap"])
     recap_only = kind == "tenant" and checkin_web.is_recap_only_code(code, _target)
     _record_submit_checks(
         recap, data, event, ambassador,
         field_values=field_values, files=files,
         total_engagements=total_engagements,
         recap_only=recap_only,
+        keep_hours=data.get("latePhotos") is True,
     )
     photos_only = checkin_web.is_unbranded_photos_only_checkin(
         getattr(event, "tenant", None)
@@ -2378,6 +2422,14 @@ def _submit_recap_and_respond(
             "success": True,
             "message": "Photos saved. Thanks!" if photos_only else "Recap submitted. Thanks!",
             "pendingReview": not bool(getattr(ambassador, "is_active", False)),
+            # "File another" sent again: this updated the recap it filed before.
+            # ``updated`` tells the page so: a server that only remembers the
+            # key also says "replayed", and has saved nothing.
+            **(
+                {"already": True, "replayed": True, "updated": True}
+                if force_new and claim is not None and claim.recap_id == recap.pk
+                else {}
+            ),
         }
     )
 
@@ -2422,11 +2474,19 @@ def _record_submit_checks(
     files,
     total_engagements,
     recap_only: bool = False,
+    keep_hours: bool = False,
 ) -> None:
     """Keep what the answer check finds on the filed recap, with the codes
     the ambassador confirmed ("This is correct") and the ones on screen when
-    they submitted. A note for the reviewer: never changes the response."""
+    they submitted. A note for the reviewer: never changes the response.
+
+    ``keep_hours``: photos that follow a filed recap leave the hours the
+    ambassador reported since then as they are."""
     try:
+        before = getattr(recap, "submit_checks", None)
+        kept = (
+            before.get("clockAtSubmit") if keep_hours and isinstance(before, dict) else None
+        )
         payload = record_submit_checks(
             recap,
             template_fields=_template_fields_for_check(event),
@@ -2472,10 +2532,10 @@ def _record_submit_checks(
             clock = checkin_web.clock_state(
                 ambassador_id=ambassador.id, event_id=event.id
             )
-            if clock.get("state") == "not_started" or r_start or r_end or r_note:
+            if kept or clock.get("state") == "not_started" or r_start or r_end or r_note:
                 merged = {
                     **payload,
-                    "clockAtSubmit": {
+                    "clockAtSubmit": kept or {
                         "state": clock.get("state") or "not_started",
                         "reportedStart": r_start,
                         "reportedEnd": r_end,

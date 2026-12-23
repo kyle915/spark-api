@@ -1927,6 +1927,7 @@ def resolve_force_new_shift_label(
     ambassador,
     force_new: bool,
     shift_label: str | None,
+    resent_recap=None,
 ) -> str:
     """Pick the durable shift label for a force_new standing filing.
 
@@ -1935,6 +1936,7 @@ def resolve_force_new_shift_label(
     so a BA filing a second same-day recap lands a distinguishable admin title.
     Other standing brands without an explicit label stay unlabeled — legacy
     one-per-store paths must not suddenly grow "Second shift" titles.
+    ``resent_recap``: the recap being sent again, so it keeps its own number.
     """
     explicit = (shift_label or "").strip()
     auto_requested = explicit.lower() == "auto"
@@ -1947,12 +1949,12 @@ def resolve_force_new_shift_label(
     from recaps import models as rmodels
     from recaps.filed import custom_filed_q
 
-    filed_count = (
-        rmodels.CustomRecap.objects.filter(event=event, ambassador=ambassador)
-        .filter(custom_filed_q())
-        .count()
-    )
-    return standing_multi_shift_label(filed_count=filed_count)
+    filed = rmodels.CustomRecap.objects.filter(
+        event=event, ambassador=ambassador
+    ).filter(custom_filed_q())
+    if resent_recap is not None:
+        filed = filed.filter(id__lt=resent_recap.id)
+    return standing_multi_shift_label(filed_count=filed.count())
 
 
 def parse_used_corpo_card(raw) -> bool | None:
@@ -1993,6 +1995,46 @@ RECAP_ALREADY_APPROVED_MESSAGE = (
 )
 
 
+def _recap_filed_by(submission, own_recaps):
+    """The recap this submit key already filed, or None. ``own_recaps`` is this
+    person's recaps on this event: a key never reaches a recap outside it."""
+    if submission is None or submission.recap_id is None:
+        return None
+    return own_recaps.filter(id=submission.recap_id).first()
+
+
+def _only_late_photos(files, co_brands, late_photo_blobs) -> tuple[list, list]:
+    """``files`` and ``co_brands`` with only the photos in ``late_photo_blobs``.
+
+    Both as sent when the page gave no such list, or one that names a photo it
+    did not send: a photo too many can be removed, one left out is lost."""
+    from utils.gcs import extract_blob_name_from_url
+
+    def blob(f):
+        if not isinstance(f, dict):
+            return None
+        return extract_blob_name_from_url(
+            f.get("blobName") or f.get("blob_name") or f.get("file")
+        )
+
+    files = files or []
+    entries = [entry for entry in co_brands or [] if isinstance(entry, dict)]
+    late = set()
+    if isinstance(late_photo_blobs, list):
+        late = {extract_blob_name_from_url(b) for b in late_photo_blobs if isinstance(b, str)}
+    sent = {blob(f) for f in files}
+    sent.update(blob(f) for entry in entries for f in entry.get("files") or [])
+    if not late or not late <= sent:
+        return files, entries
+    return (
+        [f for f in files if blob(f) in late],
+        [
+            {**entry, "files": [f for f in entry.get("files") or [] if blob(f) in late]}
+            for entry in entries
+        ],
+    )
+
+
 def submit_checkin_recap(
     *,
     event,
@@ -2012,6 +2054,9 @@ def submit_checkin_recap(
     store_number_shown: str = "",
     source_label: str = "",
     co_brands: list[dict] | None = None,
+    submission=None,
+    late_photos: bool = False,
+    late_photo_blobs: list | None = None,
 ):
     """Create a ``CustomRecap`` (+ field values, photos, product samples) for a
     walk-up BA, attributed to their own user. Replicates the write path in
@@ -2020,6 +2065,13 @@ def submit_checkin_recap(
     one, then runs the data-quality guard + admin notification off-thread.
     ``store_number``: what the BA left in the store number box (None: the form
     had no such box); ``store_number_shown``: what it was filled in with.
+    ``product_sales``: None when the page sent none at all.
+    ``submission``: the ``CheckinRecapSubmission`` of the page's submit key. When
+    that key already filed a recap, that recap is updated, ``force_new`` or not.
+    ``late_photos``: the photos follow a recap that key already filed. Only they
+    are added, so a correction made since then stays, and nobody is told again.
+    ``late_photo_blobs``: the photos that were still missing when it was filed.
+    With it, a filed photo that was removed since is not added back.
     Returns the created recap."""
     from recaps import heic_conversion
     from recaps import models as rmodels
@@ -2034,6 +2086,7 @@ def submit_checkin_recap(
     from utils.stored_links import answer_file_key
 
     actor = ambassador.user
+    own_recaps = rmodels.CustomRecap.objects.filter(event=event, ambassador=ambassador)
     tenant_for_mode = getattr(event, "tenant", None)
     if is_unbranded_photos_only_checkin(tenant_for_mode):
         field_values = []
@@ -2063,6 +2116,7 @@ def submit_checkin_recap(
             ambassador=ambassador,
             force_new=True,
             shift_label=shift_label,
+            resent_recap=_recap_filed_by(submission, own_recaps),
         ) or ""
     if payable_mileage_enabled(getattr(event, "tenant", None)):
         claim = get_claim_for_submit(
@@ -2241,12 +2295,27 @@ def submit_checkin_recap(
         # overwriting the first. An empty clock-out stub is still reused so
         # we don't leave a blank row next to a real one. Per-event codes
         # never pass force_new — Liquid Death activations stay one-per-event.
-        recap = (
-            rmodels.CustomRecap.objects.filter(event=event, ambassador=ambassador)
-            .order_by("-id")
-            .first()
+        #
+        # A submit key that already filed a recap updates THAT recap, never the
+        # newest one. The lock makes two copies of one submit take turns, so the
+        # second finds the recap the first just filed.
+        if submission is not None:
+            submission = (
+                rmodels.CheckinRecapSubmission.objects.select_for_update()
+                .filter(pk=submission.pk)
+                .first()
+            )
+        resent_recap = _recap_filed_by(submission, own_recaps)
+        # Late photos never go to another recap: when theirs is gone, it is filed
+        # again.
+        recap = resent_recap or (
+            None if late_photos else own_recaps.order_by("-id").first()
         )
-        if recap is not None and force_new:
+        photos_follow = late_photos and resent_recap is not None
+        if photos_follow:
+            field_values = product_samples = product_sales = []
+            files, co_brands = _only_late_photos(files, co_brands, late_photo_blobs)
+        if recap is not None and force_new and resent_recap is None:
             from recaps.filed import custom_filed_q
 
             if (
@@ -2263,6 +2332,7 @@ def submit_checkin_recap(
                 ambassador=ambassador,
                 force_new=True,
                 shift_label=shift_label,
+                resent_recap=resent_recap,
             )
             if resolved_shift_label:
                 name = compose_shift_recap_name(name, resolved_shift_label)
@@ -2316,10 +2386,13 @@ def submit_checkin_recap(
                 used_corpo_card=bool(used_corpo_card),
                 **number_fields,
             )
+        elif photos_follow:
+            if recap.approved:
+                raise RecapAlreadyApproved(RECAP_ALREADY_APPROVED_MESSAGE)
         else:
             # Staff approved this recap: the public link can no longer rewrite
-            # it. (A standing link's force_new never lands here for a filed
-            # recap — it files a new row above instead of touching this one.)
+            # it. (A standing link's force_new only lands here for a filed
+            # recap when its own key filed it; otherwise it files a new row.)
             if recap.approved:
                 raise RecapAlreadyApproved(RECAP_ALREADY_APPROVED_MESSAGE)
             recap.submitted_at = dj_tz.now()
@@ -2355,7 +2428,25 @@ def submit_checkin_recap(
                 setattr(recap, field_name, value)
                 update_fields.append(field_name)
             recap.save(update_fields=update_fields)
-            rmodels.CustomFieldValue.objects.filter(custom_recap=recap).delete()
+            old_answers = rmodels.CustomFieldValue.objects.filter(custom_recap=recap)
+            if resent_recap is not None and product_sales is None:
+                # The page leaves units sold out when it has none to send, and
+                # an older page leaves them out of a copy that had to wait. On
+                # a re-send that means "not sent", so the filed ones stay.
+                sent_ids = {
+                    str(fv.get("customFieldId") or fv.get("custom_field_id"))
+                    for fv in field_values or []
+                }
+                kept = [
+                    pk
+                    for pk, field_id in old_answers.filter(
+                        custom_field__custom_recap_template=template,
+                        custom_field__name__istartswith="Units sold: ",
+                    ).values_list("id", "custom_field_id")
+                    if str(field_id) not in sent_ids
+                ]
+                old_answers = old_answers.exclude(id__in=kept)
+            old_answers.delete()
             clear_saved_text(recap)
             rmodels.CustomRecapProductSample.objects.filter(
                 custom_recap=recap
@@ -2416,8 +2507,10 @@ def submit_checkin_recap(
 
         # Famus clerk sign-off, when the template asks for it. Other brands
         # have no such fields, so this returns without changing them. Clock-out
-        # does not come through here.
-        assert_recap_signoff(template, recap)
+        # does not come through here. Photos that follow a filed recap bring no
+        # answers, so what staff changed there since then does not stop them.
+        if not photos_follow:
+            assert_recap_signoff(template, recap)
 
         # Torch (and most retail templates) already ask "total number of
         # consumers sampled". That IS Spark's engagements metric — copy it
@@ -2708,8 +2801,13 @@ def submit_checkin_recap(
         #    so re-submitting it carrying none is legitimate. The page happens to
         #    block that today (`photos` state starts empty, so a BA must re-add
         #    one to edit), but that is a page-side quirk worth fixing, and this
-        #    must not be the thing standing in the way when it is.
-        if not rmodels.CustomRecapFile.objects.filter(custom_recap=recap).exists():
+        #    must not be the thing standing in the way when it is;
+        #  - photos that follow a filed recap may all be another brand's, with
+        #    none left on this one because staff removed them.
+        if (
+            not photos_follow
+            and not rmodels.CustomRecapFile.objects.filter(custom_recap=recap).exists()
+        ):
             raise RecapNeedsAPhoto(
                 f"recap for event {event.uuid} would have no photo; refusing"
             )
@@ -2722,12 +2820,24 @@ def submit_checkin_recap(
         # refs, so this never blocks an upload, only the filing.
         from recaps.receipt_gate import assert_custom_recap_has_receipt
 
-        assert_custom_recap_has_receipt(
-            recap, offers_receipt_bucket=offers_receipt_bucket
-        )
+        # Photos that follow a filed recap only add to it: a receipt staff took
+        # off since then is not a reason to turn them away.
+        if not photos_follow:
+            assert_custom_recap_has_receipt(
+                recap, offers_receipt_bucket=offers_receipt_bucket
+            )
 
-        # None = a page that predates multi-brand recaps: leave any slices.
-        if co_brands is not None:
+        if photos_follow:
+            # The other brands' recaps get the photos too. Their answers stay.
+            co_activation.add_late_photos(
+                host_recap=recap,
+                new_host_files=files_to_create,
+                co_brands=co_brands,
+                actor=actor,
+                allowed_blob_prefix=expected_blob_prefix,
+            )
+        elif co_brands is not None:
+            # None = a page that predates multi-brand recaps: leave any slices.
             co_activation.write_co_brand_slices(
                 host_recap=recap,
                 host_event=event,
@@ -2736,6 +2846,12 @@ def submit_checkin_recap(
                 co_brands=co_brands,
                 allowed_blob_prefix=expected_blob_prefix,
             )
+
+        # Saved together with the recap, so a request that dies right after
+        # this still leaves the key pointing at what it filed.
+        if submission is not None and getattr(submission, "recap_id", None) != recap.id:
+            submission.recap = recap
+            submission.save(update_fields=["recap"])
 
     if recap.approved:
         from ambassadors.walkup import approve_booking_for_recap
@@ -2755,7 +2871,11 @@ def submit_checkin_recap(
     # already-committed CustomRecap — status lives on finalize_* columns.
     from ambassadors.finalize_recap import enqueue_finalize_recap
 
-    enqueue_finalize_recap(recap.id)
+    # Photos that follow a filed recap: people were told when it was filed, and a
+    # saved draft is by now one of another recap or of an edit not sent yet.
+    enqueue_finalize_recap(recap.id, notify=not photos_follow)
+    if photos_follow:
+        return recap
     try:
         from ambassadors.walkup_draft import clear_walkup_recap_draft
 

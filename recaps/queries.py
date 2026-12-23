@@ -1562,7 +1562,11 @@ async def _assert_caller_authorized_to_read_recap_tenant(
 
 # Defined beside the shared "recap due" queryset; re-exported here because
 # callers and tests import it from this module.
-from recaps.filed import WALKIN_WRAP_GRACE_HOURS  # noqa: E402,F401
+from recaps.filed import (  # noqa: E402,F401
+    WALKIN_WRAP_GRACE_HOURS,
+    custom_filed_q,
+    legacy_filed_q,
+)
 
 
 def _missing_recap_ba_name(user, *, unnamed: str = "(unnamed)") -> str:
@@ -1584,6 +1588,17 @@ def _missing_recap_ba_name(user, *, unnamed: str = "(unnamed)") -> str:
 
 def _id_or_none(raw) -> int | None:
     return resolve_id_to_int(raw) if raw not in (None, "") else None
+
+
+def _is_needs_review(filters, client_only: bool) -> bool:
+    """Staff asking for the recaps that wait for review. The list, its total and
+    the count beside it then leave out check-out stubs nobody has filed."""
+    return (
+        not client_only
+        and filters is not None
+        and filters.approved is False
+        and filters.archived is False
+    )
 
 
 async def _legacy_recaps_list_queryset(
@@ -1635,6 +1650,8 @@ async def _legacy_recaps_list_queryset(
         queryset = queryset.filter(client_open_q())
     elif filters and filters.archived is not None:
         queryset = queryset.filter(archived_at__isnull=not filters.archived)
+    if _is_needs_review(filters, client_only):
+        queryset = queryset.filter(legacy_filed_q())
     if filters and filters.has_client_feedback is not None:
         if filters.has_client_feedback:
             queryset = queryset.exclude(client_signoff_status="").order_by(
@@ -1762,6 +1779,8 @@ async def _custom_recaps_list_queryset(
         queryset = queryset.filter(client_open_q())
     elif filters and filters.archived is not None:
         queryset = queryset.filter(archived_at__isnull=not filters.archived)
+    if _is_needs_review(filters, client_only):
+        queryset = queryset.filter(custom_filed_q())
     if filters and filters.needs_store_map and not client_only:
         queryset = queryset.filter(
             is_third_party=True, store_mapping_status="unmatched"
@@ -3055,7 +3074,6 @@ class RecapQueries:
             from django.db.models import Exists, OuterRef
 
             from recaps.dismissals import active_dismissals, reason_label
-            from recaps.filed import custom_filed_q, legacy_filed_q
 
             qs = (
                 active_dismissals()

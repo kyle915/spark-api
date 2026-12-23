@@ -290,12 +290,32 @@ class TestRequests(Base):
         assert not lines.named("graphql.refused")
 
     def test_what_people_type_is_left_out(self, lines):
+        words = "Jordan Sample 555-0100"
+        # One the server turns away and one it answers.
         gql(
             "query Q($s: String) { tenants(first: 2, search: $s) { edges { node { id } } } }",
-            {"s": "Jordan Sample 555-0100"},
+            {"s": words},
             user=self.admin,
         )
-        assert lines.rows and "Jordan" not in lines.text and "555" not in lines.text
+        gql(
+            "query Q($s: String, $b: ID) { recaps(first: 2, q: $s, filters: {tenantId: $b}) "
+            "{ edges { node { id } } } }",
+            {"s": words, "b": str(self.brand.pk)},
+            user=self.admin,
+        )
+        assert [r["event"] for r in lines.rows] == ["graphql.refused", "graphql.read"]
+        assert lines.rows[1]["args"] == {
+            "recaps": {"first": 2, "filters": {"tenantId": self.brand.pk}}
+        }
+        for typed in ("Jordan", "Sample 555", "555-0100", "5550100"):
+            assert typed not in lines.text
+        # Counters, clocks and random codes can hold any three digits by chance.
+        # Every other field is looked through for the short piece too.
+        by_chance = {
+            "user_id", "tenant_id", "ms", "trace", "logging.googleapis.com/trace", "args",
+        }  # fmt: skip
+        for row in lines.rows:
+            assert "555" not in json.dumps({k: v for k, v in row.items() if k not in by_chance})
 
     def test_an_export(self, lines, monkeypatch, settings):
         settings.GS_BUCKET_NAME = "sample-bucket"
@@ -347,7 +367,8 @@ class TestPages(Base):
         token = make_program_token(self.brand.pk)
         lines.rows.clear()
         assert Client().get(f"/api/public/program/{token}", **PLACE).status_code == 200
-        Client().get(f"/api/public/program/{token[:-3]}xyz", **PLACE)
+        # Cut short, so it can never happen to be the real link.
+        Client().get(f"/api/public/program/{token[:-3]}", **PLACE)
         opened = lines.one("download.link")
         assert opened["tenant_id"] == self.brand.pk and opened["source"] == "program"
         assert opened["ip"] == "203.0.113.9" and opened["link_ref"] == security_log.ref(token)
