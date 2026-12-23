@@ -9,7 +9,7 @@ https://docs.google.com/spreadsheets/d/1P1k5bpGuce_qAeh1qg9kNI4QjzRYLZhHTDm2vnQQ
 **ID:** `1P1k5bpGuce_qAeh1qg9kNI4QjzRYLZhHTDm2vnQQKi0` (gid **0**)  
 **Tenant:** `liquid-death` (alias `ighn-liquid-death`) · walk-up `/checkin/LD-TNBJ8K` (do not remint)  
 **Endpoint:** `POST https://spark-api-new-490085168610.us-central1.run.app/internal/liquid-death-sheet-event-confirmation`  
-**Auth:** `X-Cron-Secret: <INTERNAL_CRON_SECRET>`
+**Auth:** `X-Sheet-Key: <this sheet's own key>`. The key is made inside the sheet by `createSheetKey` and works only for this sheet at this endpoint (`events/sheet_keys.py`). `X-Cron-Secret` still works while `SHEET_MASTER_KEY_ACCEPTED` is on.
 
 This is the Torch sheet-confirmation pattern for LD Retail Samplings only
 (LD also has Event / Product Seeding — this sheet automation always labels
@@ -92,8 +92,13 @@ Tomorrow’s samplings are allowed — there is no “must be 2+ days out” gat
 1. Open the LD sheet → **Extensions → Apps Script**.
 2. Paste [`scripts/liquid_death_sheet_event_confirmations.gs`](../scripts/liquid_death_sheet_event_confirmations.gs).
 3. **Project Settings → Script properties:**
-   - `SPARK_CRON_SECRET` = Cloud Run `INTERNAL_CRON_SECRET`
    - `SPARK_API_BASE` = `https://spark-api-new-490085168610.us-central1.run.app` (optional)
+
+   Then run `createSheetKey` once. It makes this sheet's key and logs only its
+   fingerprint. Add that fingerprint to `SHEET_KEYS` in `events/sheet_keys.py`,
+   release the server, and run `testSheetKey` (no email). A sheet that still has
+   `SPARK_CRON_SECRET` runs `removeOldKey` after a day of normal use. From then
+   on a server version without the fingerprint refuses the sheet.
 4. Run `ensureConfirmationColumns` (appends **Resend Confirmation** if it is missing; does not overwrite existing headers), then `installTriggers` if this is a first install. Re-pasting updates `onConfirmationEdit` — the trigger name does not change — but you must run `ensureConfirmationColumns` once so the new header exists. The script already installed on the live sheet does not update until you paste.
 5. Reload the sheet; **Spark Confirmations** menu appears.
 
@@ -109,7 +114,7 @@ Open the Liquid Death retail sheet
 https://docs.google.com/spreadsheets/d/1P1k5bpGuce_qAeh1qg9kNI4QjzRYLZhHTDm2vnQQKi0
 → Extensions → Apps Script. Replace Code.gs with the contents of
 spark-api/scripts/liquid_death_sheet_event_confirmations.gs.
-Set script property SPARK_CRON_SECRET to Cloud Run INTERNAL_CRON_SECRET.
+Run createSheetKey and report the fingerprint it logs. Never print the key.
 Run ensureConfirmationColumns (appends header "Resend Confirmation"), then installTriggers if not already installed. Do not email real BAs.
 ```
 
@@ -181,6 +186,6 @@ Same as Torch (`docs/torch-sheet-event-confirmations.md`):
 ## Kyle-only checklist
 
 1. Share the sheet with `spark-api-new-sa@spark-479222.iam.gserviceaccount.com` as **Editor** (if not already).
-2. Paste Apps Script + set `SPARK_CRON_SECRET`.
+2. Paste Apps Script + run `createSheetKey`.
 3. Run `ensureConfirmationColumns` + `installTriggers`.
 4. Dry-run one row; optional live test to kyle@ only.

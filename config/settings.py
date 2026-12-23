@@ -703,6 +703,13 @@ EXPO_PUSH_TIMEOUT_SECONDS = env.float("EXPO_PUSH_TIMEOUT_SECONDS", default=10.0)
 # endpoint fails closed with 503 when unset rather than running
 # unauthed.
 INTERNAL_CRON_SECRET = env("INTERNAL_CRON_SECRET", default="")
+# The retail sheets' confirmation endpoints also take that key until every sheet
+# sends its own (events/sheet_keys.py). Set to False to refuse it there.
+SHEET_MASTER_KEY_ACCEPTED = env.bool("SHEET_MASTER_KEY_ACCEPTED", default=True)
+# Requests one sheet's own key may make in a day (UTC). A ceiling for misuse, set
+# well above two weeks of bookings confirmed in one day. 0 turns it off. One send
+# can lead to three emails: the confirmation and its two reminders.
+SHEET_KEY_DAILY_LIMIT = env.int("SHEET_KEY_DAILY_LIMIT", default=1000)
 # The jobs are started from public job logs, so their full answers go to our own
 # logs and the caller only gets counts (utils/job_answers.py).
 JOB_ANSWERS_PRIVATE = env.bool("JOB_ANSWERS_PRIVATE", default=True)

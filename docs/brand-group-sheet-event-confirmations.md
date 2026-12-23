@@ -8,7 +8,7 @@ stay on (`send_reminders`): the day-before note and the few-hours note
 ("…scheduled for a {brand} retail sampling in a few hours").
 
 **Endpoint:** `POST https://spark-api-new-490085168610.us-central1.run.app/internal/brand-group-sheet-event-confirmation`
-**Auth:** `X-Cron-Secret: <INTERNAL_CRON_SECRET>`
+**Auth:** `X-Sheet-Key: <this workbook's own key>`. The Famus group and Pivot workbooks each have their own. The key is made inside the workbook by `createSheetKey` and works only for that workbook at this endpoint (`events/sheet_keys.py`). `X-Cron-Secret` still works while `SHEET_MASTER_KEY_ACCEPTED` is on.
 
 `sheetId` picks the workbook. Omitting it stays the Famus group sheet.
 
@@ -119,8 +119,13 @@ Force Resend, or a BA email change.
 1. Open the sheet → **Extensions → Apps Script**.
 2. Paste [`scripts/brand_group_sheet_event_confirmations.gs`](../scripts/brand_group_sheet_event_confirmations.gs).
 3. **Project Settings → Script properties:**
-   - `SPARK_CRON_SECRET` = Cloud Run `INTERNAL_CRON_SECRET`
    - `SPARK_API_BASE` = `https://spark-api-new-490085168610.us-central1.run.app` (optional)
+
+   Then run `createSheetKey` once. It makes this sheet's key and logs only its
+   fingerprint. Add that fingerprint to `SHEET_KEYS` in `events/sheet_keys.py`,
+   release the server, and run `testSheetKey` (no email). A sheet that still has
+   `SPARK_CRON_SECRET` runs `removeOldKey` after a day of normal use. From then
+   on a server version without the fingerprint refuses the sheet.
 4. Share the sheet with `spark-api-new-sa@spark-479222.iam.gserviceaccount.com` as **Editor**.
 5. Run `ensureConfirmationColumns`, then `installTriggers` on a first install.
 6. Reload the sheet. **Spark Confirmations** menu appears.
