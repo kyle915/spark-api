@@ -31,9 +31,12 @@ from events.models import (
 )
 from recaps import co_activation
 from recaps.models import (
+    CheckinRecapSubmission,
     CustomField,
     CustomFieldValue,
     CustomRecap,
+    CustomRecapFile,
+    CustomRecapProductSample,
     CustomRecapTemplate,
     FileType,
 )
@@ -112,7 +115,7 @@ class _CoActivationBase(AmbassadorsGraphQLTestCase):
             co_brands=co_brands,
         )
 
-    def _famus_entry(self):
+    def _famus_entry(self) -> dict[str, Any]:
         product = Product.objects.filter(tenant=self.famus).order_by("id").first()
         return {
             "tenantId": str(self.famus.id),
@@ -240,6 +243,142 @@ class TestCoActivation(_CoActivationBase):
         assert not CustomRecap.objects.filter(co_activation_parent=host).exists()
         assert not Event.objects.filter(id=copy_event_id).exists()
         assert host.co_activation_key is None
+
+    # -- photos that follow a filed recap -----------------------------------
+
+    def _late(self, host, host_photos, co_brands, late=None):
+        """Photos sent after ``host`` was filed, with the answers it was filed with."""
+        claim, _ = CheckinRecapSubmission.objects.get_or_create(
+            key="late-1",
+            ambassador=self.ba,
+            event=self.event,
+            defaults={"recap": host},
+        )
+        return checkin_web.submit_checkin_recap(
+            event=self.event,
+            ambassador=self.ba,
+            template=self.ww_tpl,
+            field_values=[
+                {"customFieldId": str(_field(self.ww_tpl, "consumers sampled").id), "value": "60"},
+            ],
+            files=[{"blobName": self._blob(name)} for name in host_photos],
+            total_engagements=None,
+            co_brands=co_brands,
+            submission=claim,
+            late_photos=True,
+            late_photo_blobs=late and [self._blob(name) for name in late],
+        )
+
+    def _photos(self, recap):
+        return sorted(
+            url.rsplit("/", 1)[-1].removesuffix(".jpg")
+            for url in recap.custom_recap_files.values_list("url", flat=True)
+        )
+
+    def test_late_photos_leave_the_sister_brands_answers(self):
+        host = self._submit([self._famus_entry()])
+        host.refresh_from_db()
+        slice_recap = CustomRecap.objects.get(co_activation_parent=host)
+        # Staff corrected both since then, on the sister brand's recap too.
+        CustomFieldValue.objects.filter(
+            custom_recap=slice_recap, custom_field=_field(self.fm_tpl, "single cans")
+        ).update(value="4")
+        CustomRecapProductSample.objects.filter(custom_recap=slice_recap).update(quantity=26)
+        CustomRecap.objects.filter(pk=slice_recap.pk).update(total_engagements=26)
+        slice_recap.refresh_from_db()
+        answers = self._values(slice_recap)
+        rows = set(slice_recap.custom_field_value.values_list("id", flat=True))
+
+        entry = self._famus_entry()
+        entry["files"].append({"blobName": self._blob("famus-late")})
+        entry["files"].append({"blobName": "recap_files/checkin/another-shift/x.jpg"})
+        for _ in range(2):  # its answer was lost once
+            again = self._late(host, ["host", "host-late"], [entry])
+            assert again.pk == host.pk
+        assert self._photos(host) == ["host", "host-late"]
+        assert self._photos(slice_recap) == ["famus", "famus-late", "host", "host-late"]
+        filed = slice_recap.submitted_at
+        slice_recap = CustomRecap.objects.get(co_activation_parent=host)
+        assert (slice_recap.submitted_at, slice_recap.total_engagements) == (filed, 26)
+        assert self._values(slice_recap) == answers and answers[
+            _field(self.fm_tpl, "single cans").name
+        ] == "4"
+        assert set(slice_recap.custom_field_value.values_list("id", flat=True)) == rows
+        assert slice_recap.custom_recap_product_sample.get().quantity == 26
+        late = slice_recap.custom_recap_files.get(url=self._blob("famus-late"))
+        assert late.approved is False
+        assert late.file_recap_category.tenant_id == self.famus.id
+
+    @pytest.mark.parametrize("sent", [None, [], "other", "unreadable"])
+    def test_late_photos_never_drop_or_add_a_sister_brand(self, sent):
+        host = self._submit([self._famus_entry()])
+        slice_recap = CustomRecap.objects.get(co_activation_parent=host)
+        if sent == "other":
+            sent = [{"tenantId": str(self.aa.id), "fieldValues": [], "files": []}]
+        elif sent == "unreadable":
+            sent = [{"tenantId": str(self.famus.id), "files": ["famus-late", None]}]
+        self._late(host, ["host", "host-late"], sent)
+        assert CustomRecap.objects.get(co_activation_parent=host).pk == slice_recap.pk
+        assert self._photos(slice_recap) == ["famus", "host", "host-late"]
+
+    def test_late_photos_do_not_bring_back_what_staff_removed(self):
+        host = self._submit([self._famus_entry()])
+        slice_recap = CustomRecap.objects.get(co_activation_parent=host)
+        CustomRecapFile.objects.filter(
+            custom_recap=slice_recap, url=self._blob("famus")
+        ).delete()
+        entry = self._famus_entry()
+        entry["files"].append({"blobName": self._blob("famus-late")})
+        self._late(host, ["host"], [entry], late=["famus-late"])
+        assert self._photos(host) == ["host"]
+        assert self._photos(slice_recap) == ["famus-late", "host"]
+
+    def test_late_photo_of_a_sister_brand_when_the_host_has_none_left(self):
+        host = self._submit([self._famus_entry()])
+        slice_recap = CustomRecap.objects.get(co_activation_parent=host)
+        CustomRecapFile.objects.filter(custom_recap=host).delete()
+        entry = self._famus_entry()
+        entry["files"].append({"blobName": self._blob("famus-late")})
+        self._late(host, ["host"], [entry], late=["famus-late"])
+        assert self._photos(host) == []
+        assert self._photos(slice_recap) == ["famus", "famus-late", "host"]
+
+    def test_late_photo_is_taken_when_staff_cleared_the_sign_off(self):
+        event = self.create_event(
+            name="Publix #1202",
+            tenant=self.famus,
+            address="200 Main St, Charlotte, NC 28202",
+            event_type=self.fm_tpl.event_type,
+            date=timezone.now(),
+        )
+        claim = CheckinRecapSubmission.objects.create(
+            key="signed-1", ambassador=self.ba, event=event
+        )
+
+        def send(*names, **extra):
+            return checkin_web.submit_checkin_recap(
+                event=event,
+                ambassador=self.ba,
+                template=self.fm_tpl,
+                field_values=self._famus_entry()["fieldValues"],
+                files=[
+                    {"blobName": f"recap_files/checkin/{event.uuid}/{name}.jpg"}
+                    for name in names
+                ],
+                total_engagements=None,
+                submission=claim,
+                **extra,
+            )
+
+        recap = send("a")
+        initial = CustomFieldValue.objects.get(
+            custom_recap=recap, custom_field=_field(self.fm_tpl, "Last initial")
+        )
+        CustomFieldValue.objects.filter(pk=initial.pk).update(value="")
+        assert send("a", "late", late_photos=True).pk == recap.pk
+        assert self._photos(recap) == ["a", "late"]
+        initial.refresh_from_db()
+        assert initial.value == ""
 
     def test_recap_pdf_labels_co_activation_and_keeps_host_store(self):
         location = Location.objects.create(

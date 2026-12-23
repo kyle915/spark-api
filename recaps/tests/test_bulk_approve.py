@@ -1,6 +1,8 @@
 """Bulk approve + mark-shared — same tenant gate as single-row approve."""
 
 from datetime import datetime, timedelta, timezone as _tz
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 from asgiref.sync import sync_to_async
@@ -10,15 +12,19 @@ from ambassadors.tests.base import AmbassadorsGraphQLTestCase
 from recaps import models as recap_models
 
 BULK_APPROVE = """
-mutation BulkApprove($recapIds: [ID!], $customIds: [ID!], $approved: Boolean!) {
+mutation BulkApprove(
+  $recapIds: [ID!], $customIds: [ID!], $approved: Boolean!, $onlyClean: Boolean! = false
+) {
   bulkApproveRecaps(input: {
     recapIds: $recapIds
     customRecapIds: $customIds
     approved: $approved
+    onlyClean: $onlyClean
   }) {
     success
     message
     updatedCount
+    skippedCount
   }
 }
 """
@@ -192,3 +198,84 @@ class TestBulkApproveRecaps(AmbassadorsGraphQLTestCase):
         assert payload["success"] is True, payload
         refreshed = await sync_to_async(recap_models.Recap.objects.get)(id=recap.id)
         assert refreshed.shared_at is not None
+
+    def _three_of_each(self):
+        """Waiting, approved and archived, for both recap kinds."""
+        now = datetime.now(_tz.utc)
+        template = recap_models.CustomRecapTemplate.objects.create(
+            name="Bulk template",
+            event_type=self.create_event_type(name="Sampling", tenant=self.tenant),
+            tenant=self.tenant,
+            created_by=self.system_user,
+        )
+        found = {}
+        states: dict[str, dict[str, Any]] = {
+            "waiting": {},
+            "approved": {"approved": True},
+            "archived": {"archived_at": now, "archive_reason": "parked"},
+        }
+        for state, fields in states.items():
+            legacy = self._make_recap(self.event)
+            custom = recap_models.CustomRecap.objects.create(
+                name="Custom recap",
+                event=self.event,
+                tenant=self.tenant,
+                custom_recap_template=template,
+                created_by=self.system_user,
+                updated_by=self.system_user,
+            )
+            for recap in (legacy, custom):
+                type(recap).objects.filter(pk=recap.pk).update(**fields)
+            found[state] = (legacy, custom)
+        return found
+
+    async def _approve(self, found, *, only_clean):
+        with (
+            patch(
+                "recaps.review_triage.recap_review_triage",
+                return_value={"label": "clean"},
+            ),
+            patch("recaps.mutations._kick_recap_approved_notify") as told,
+        ):
+            result = await self._execute_mutation_authenticated(
+                BULK_APPROVE,
+                {
+                    "recapIds": [str(legacy.id) for legacy, _ in found.values()],
+                    "customIds": [str(custom.id) for _, custom in found.values()],
+                    "approved": True,
+                    "onlyClean": only_clean,
+                },
+                self.spark_admin,
+                self.endpoint_path,
+            )
+        assert result.errors is None, result.errors
+        payload = result.data["bulkApproveRecaps"]
+        assert payload["success"] is True, payload
+        return payload, told
+
+    async def _now(self, recap):
+        return await type(recap).objects.aget(pk=recap.pk)
+
+    @pytest.mark.asyncio
+    async def test_approve_clean_leaves_approved_and_archived_recaps(self):
+        found = await sync_to_async(self._three_of_each)()
+        payload, told = await self._approve(found, only_clean=True)
+        assert (payload["updatedCount"], payload["skippedCount"]) == (2, 4)
+        assert told.call_count == 2
+        for kind in (0, 1):
+            assert (await self._now(found["waiting"][kind])).approved is True
+            approved = found["approved"][kind]
+            assert (await self._now(approved)).updated_at == approved.updated_at
+            archived = await self._now(found["archived"][kind])
+            assert archived.approved is False
+            assert archived.archived_at is not None and archived.archive_reason == "parked"
+
+    @pytest.mark.asyncio
+    async def test_approve_selected_still_takes_every_recap_picked(self):
+        found = await sync_to_async(self._three_of_each)()
+        payload, _told = await self._approve(found, only_clean=False)
+        assert (payload["updatedCount"], payload["skippedCount"]) == (6, 0)
+        for pair in found.values():
+            for recap in pair:
+                recap = await self._now(recap)
+                assert recap.approved is True and recap.archived_at is None

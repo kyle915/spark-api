@@ -11,7 +11,7 @@ from asgiref.sync import async_to_sync
 from django.test import RequestFactory, override_settings
 
 from recaps import models
-from tasks.views import recap_approved_notify_view
+from tasks.views import checkin_recap_finalize_view, recap_approved_notify_view
 
 SECRET = "tasks-test-secret"
 
@@ -61,3 +61,27 @@ def test_garbage_retry_header_is_treated_as_first_attempt():
     _, ensure_pdf, _ = _call("abc")
 
     ensure_pdf.assert_awaited_once()
+
+
+@pytest.mark.parametrize("notify", [True, False])
+def test_a_queued_recap_job_keeps_whether_to_email(notify):
+    """Photos added to a filed recap queue the same job without the emails."""
+    from ambassadors.finalize_recap import enqueue_finalize_recap
+
+    with patch("utils.cloud_tasks.enqueue_or_background") as queue:
+        enqueue_finalize_recap(1443, **({} if notify else {"notify": False}))
+    path, payload, _fallback = queue.call_args.args
+    # Unchanged for a recap that is filed, so jobs already queued mean the same.
+    assert payload == ({"recap_id": 1443} if notify else {"recap_id": 1443, "notify": False})
+
+    request = RequestFactory().post(
+        path, data=json.dumps(payload), content_type="application/json",
+        HTTP_X_TASKS_SECRET=SECRET,
+    )
+    with override_settings(CLOUD_TASKS_SECRET=SECRET), patch(
+        "ambassadors.finalize_recap.run_finalize_recap", return_value=True
+    ) as run:
+        response = async_to_sync(checkin_recap_finalize_view)(request)
+    assert response.status_code == 200
+    assert run.call_args.args == (1443,)
+    assert run.call_args.kwargs.get("notify", True) is notify

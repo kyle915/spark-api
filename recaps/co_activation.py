@@ -24,10 +24,14 @@ from __future__ import annotations
 
 import logging
 import uuid
+from functools import partial
+
+from django.db import transaction
 
 from events.models import Event, EventStatus, EventType, Product, RequestCoBrand
 from recaps import models as rmodels
 from recaps.photo_reuse import normalize_content_sha256
+from recaps.report_cache import bump_tenant_report_cache
 from recaps.saved_text import clear_saved_text
 from recaps.mutation_parts.file_categories import (
     _resolve_explicit_file_recap_category,
@@ -325,6 +329,38 @@ def write_co_brand_slices(
     return slices
 
 
+def add_late_photos(
+    *, host_recap, new_host_files: list, co_brands: list[dict] | None, actor,
+    allowed_blob_prefix: str,
+) -> None:
+    """Add photos that follow a filed recap to the slices it already has.
+
+    ``new_host_files``: the ``CustomRecapFile`` rows this request put on the
+    host. ``co_brands``: entries as in :func:`write_co_brand_slices`; only their
+    ``files`` are read. Each slice keeps its answers, samples and totals, and no
+    slice is made or dropped.
+    """
+    sent: dict[str, dict] = {}
+    for entry in co_brands or []:
+        if isinstance(entry, dict):
+            sent.setdefault(str(entry.get("tenantId") or entry.get("tenant_id")), entry)
+    for slice_recap in rmodels.CustomRecap.objects.filter(
+        co_activation_parent=host_recap
+    ).select_related("tenant"):
+        added = _add_slice_files(
+            slice_recap=slice_recap,
+            host_files=new_host_files,
+            files=(sent.get(str(slice_recap.tenant.id)) or {}).get("files"),
+            actor=actor,
+            allowed_blob_prefix=allowed_blob_prefix,
+        )
+        if added:
+            # The slice itself is not saved here, so its reports are told.
+            transaction.on_commit(
+                partial(bump_tenant_report_cache, slice_recap.tenant.id)
+            )
+
+
 # Host-recap facts every slice repeats (who/where/when, 3rd-party flags).
 _MIRRORED_FIELDS = (
     "name",
@@ -465,11 +501,29 @@ def _write_slice(
             created_by=actor,
         )
 
+    _add_slice_files(
+        slice_recap=slice_recap,
+        host_files=host_files,
+        files=entry.get("files"),
+        actor=actor,
+        allowed_blob_prefix=allowed_blob_prefix,
+    )
+    return slice_recap
+
+
+def _add_slice_files(
+    *, slice_recap, host_files: list, files: list | None, actor,
+    allowed_blob_prefix: str,
+) -> int:
+    """Put the host's photos and the brand's own ``files`` on a slice, leaving
+    out the ones it has. Returns how many were added."""
+    sibling = slice_recap.tenant
     have = set(
         rmodels.CustomRecapFile.objects.filter(custom_recap=slice_recap).values_list(
             "url", flat=True
         )
     )
+    had = len(have)
     category_cache: dict = {}
     for host_file in host_files:
         blob = host_file.url.name if host_file.url else ""
@@ -497,7 +551,7 @@ def _write_slice(
     if default_file_type is None:
         default_file_type = rmodels.FileType.objects.first()
     thumb_blobs: list[str] = []
-    for file_input in entry.get("files") or []:
+    for file_input in files or []:
         if not isinstance(file_input, dict) or default_file_type is None:
             continue
         raw = file_input.get("blobName") or file_input.get("blob_name")
@@ -512,7 +566,7 @@ def _write_slice(
                 raw_category, tenant_id=sibling.id
             )
         rmodels.CustomRecapFile.objects.create(
-            name=f"{sibling.name} photo for {host_recap.name}",
+            name=f"{sibling.name} photo for {slice_recap.name}",
             url=blob,
             file_type=default_file_type,
             file_recap_category=category
@@ -534,5 +588,5 @@ def _write_slice(
         from utils.thumb_views import schedule_photo_thumbs
 
         schedule_photo_thumbs(thumb_blobs)
-    return slice_recap
+    return len(have) - had
 

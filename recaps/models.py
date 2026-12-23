@@ -1470,7 +1470,9 @@ class CheckinRecapSubmission(models.Model):
     process cache is per instance and cannot answer that on Cloud Run.
 
     ``recap`` is null while the first request is still being processed (the
-    claim); a stale claim is retaken (see ``events.checkin_views``).
+    claim); a stale claim is retaken (see ``events.checkin_views``). A key that
+    already filed a recap updates that recap. A "file another" is kept under
+    ``new:<key>``, because older pages send it with the first recap's key.
     """
 
     id = models.BigAutoField(primary_key=True)

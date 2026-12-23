@@ -8,6 +8,7 @@ unknown is retail. The SQL annotation must agree with the Python helper.
 from datetime import datetime, timedelta, timezone as _tz
 
 import pytest
+from asgiref.sync import sync_to_async
 
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
 from recaps import models as recap_models
@@ -305,3 +306,81 @@ class TestRecapTypeFilter(AmbassadorsGraphQLTestCase):
             COUNTS_QUERY, {"filters": {"tenantId": str(self.other_tenant.id)}}
         )
         assert data["recapTypeCounts"] == {"total": 0, "types": []}
+
+    def _waiting(self, kind, name, *, days_ago, filed):
+        """A recap that waits for review; not filed = a check-out stub."""
+        when = datetime.now(_tz.utc) - timedelta(days=days_ago)
+        extra = {}
+        if kind == "custom":
+            model = recap_models.CustomRecap
+            extra = {
+                "tenant": self.tenant,
+                "custom_recap_template": recap_models.CustomRecapTemplate.objects.get(
+                    name="Mystery Recap", tenant=self.tenant
+                ),
+            }
+        else:
+            model = recap_models.Recap
+        model.objects.create(
+            name=name,
+            approved=False,
+            event=self.create_event(
+                name=name, tenant=self.tenant, date=when,
+                start_time=when, end_time=when + timedelta(hours=2),
+            ),
+            total_engagements=12 if filed else None,
+            created_by=self.system_user,
+            updated_by=self.system_user,
+            **extra,
+        )
+        self.expected[name] = "retail"
+
+    @pytest.mark.asyncio
+    async def test_needs_review_leaves_out_check_out_stubs(self):
+        """The count, the list and its total agree, so what the page says is
+        older than the last 30 days is really there."""
+        add = sync_to_async(self._waiting)
+        for kind in ("custom", "legacy"):
+            await add(kind, f"{kind} old stub", days_ago=90, filed=False)
+            await add(kind, f"{kind} new stub", days_ago=2, filed=False)
+            await add(kind, f"{kind} old", days_ago=90, filed=True)
+            await add(kind, f"{kind} new", days_ago=2, filed=True)
+        waiting = {"approved": False, "archived": False}
+        month = {"startDate": (datetime.now(_tz.utc) - timedelta(days=30)).date().isoformat()}
+        for query, kind in ((CUSTOM_RECAPS_QUERY, "custom"), (RECAPS_QUERY, "legacy")):
+            assert await self._names(query, None, **waiting) == {f"{kind} old", f"{kind} new"}
+            assert await self._names(query, None, **waiting, **month) == {f"{kind} new"}
+            # Every other view of the list still has them.
+            stubs = {f"{kind} old stub", f"{kind} new stub"}
+            assert stubs <= await self._names(query, None)
+            assert stubs <= await self._names(query, None, approved=False)
+
+        async def _total(**filters):
+            data = await self._run(
+                COUNTS_QUERY, {"filters": {"tenantId": str(self.tenant.id), **filters}}
+            )
+            return data["recapTypeCounts"]["total"]
+
+        assert await _total(**waiting) == 4
+        assert await _total(**waiting, **month) == 2
+        assert await _total() == len(self.expected)
+
+    @pytest.mark.asyncio
+    async def test_a_client_counts_and_lists_what_they_did_before(self):
+        client = await sync_to_async(self.create_user)(
+            username="client-recap-type",
+            email="client-recap-type@test.com",
+            role=self.roles["client"],
+        )
+        await sync_to_async(self.create_tenanted_user)(client, self.tenant)
+        self.spark_admin = client  # who ``_run`` signs in as
+        shown = {name for name in self.expected if name != "c-guerilla"}
+        waiting = {"approved": False, "archived": False}
+        assert (
+            await self._names(CUSTOM_RECAPS_QUERY, None, **waiting)
+            | await self._names(RECAPS_QUERY, None, **waiting)
+        ) == shown
+        data = await self._run(
+            COUNTS_QUERY, {"filters": {"tenantId": str(self.tenant.id), **waiting}}
+        )
+        assert data["recapTypeCounts"]["total"] == len(shown)
