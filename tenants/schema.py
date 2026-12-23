@@ -9,13 +9,28 @@ from django.contrib.auth import get_user_model
 from asgiref.sync import sync_to_async
 from gqlauth.core.constants import Messages as GqlAuthMessages
 from gqlauth.core.mixins import RelayMixin
-from gqlauth.jwt.types_ import ObtainJSONWebTokenType, TokenType
+from gqlauth.jwt.types_ import (
+    ObtainJSONWebTokenInput,
+    ObtainJSONWebTokenType,
+    TokenType,
+    VerifyTokenInput,
+    VerifyTokenType,
+)
 from gqlauth.models import RefreshToken as GqlRefreshToken
 from gqlauth.user import relay as mutations
-from gqlauth.user.resolvers import RefreshTokenMixin
+from gqlauth.user.resolvers import (
+    ObtainJSONWebTokenMixin,
+    RefreshTokenMixin,
+    VerifyTokenMixin,
+)
 from django.core.exceptions import PermissionDenied
 from django.db.models import Exists, OuterRef, Q
 from utils import security_log
+from utils.ambassador_sign_in import (
+    password_sign_in_refused,
+    sign_in_off_errors,
+    sign_in_refused,
+)
 from utils.stored_links import USER_PICTURE_FOLDERS, saved_file_url
 from utils.graphql.ba_privacy import (
     BA_USER_COLUMNS,
@@ -1223,8 +1238,39 @@ class QuerySpark(
 # Import dashboard queries (moved to top after imports)
 
 
+class SparkTokenAuth(ObtainJSONWebTokenMixin, RelayMixin):
+    """gqlauth's tokenAuth, which also says so when the password was right but
+    ambassador sign-in is off (tenants/auth_backends.py refuses it)."""
+
+    __doc__ = ObtainJSONWebTokenMixin.__doc__
+
+    @classmethod
+    def resolve_mutation(
+        cls, info, input_: ObtainJSONWebTokenInput
+    ) -> ObtainJSONWebTokenType:
+        res = super().resolve_mutation(info, input_)
+        if not res.success and password_sign_in_refused(info.context.request):
+            return ObtainJSONWebTokenType(success=False, errors=sign_in_off_errors())
+        return res
+
+
+class SparkVerifyToken(VerifyTokenMixin, RelayMixin):
+    """gqlauth's verifyToken. It reads the token from its input, so the JWT
+    middleware never sees it."""
+
+    __doc__ = VerifyTokenMixin.__doc__
+
+    @classmethod
+    def resolve_mutation(cls, _, input_: VerifyTokenInput) -> VerifyTokenType:
+        res = super().resolve_mutation(_, input_)
+        if res.success and sign_in_refused(res.user):
+            return VerifyTokenType(success=False, errors=sign_in_off_errors())
+        return res
+
+
 class ActiveUserRefreshToken(RefreshTokenMixin, RelayMixin):
-    """Wrap gqlauth's refreshToken mutation to refuse deactivated accounts.
+    """Wrap gqlauth's refreshToken mutation to refuse deactivated accounts, and
+    ambassador logins while their sign-in is off.
 
     Preserves the exact ``RefreshTokenInput`` -> ``ObtainJSONWebTokenType``
     GraphQL contract while blocking token refresh/rotation after offboarding.
@@ -1237,7 +1283,7 @@ class ActiveUserRefreshToken(RefreshTokenMixin, RelayMixin):
         cls, info, input_: RefreshTokenMixin.RefreshTokenInput
     ) -> ObtainJSONWebTokenType:
         try:
-            res = GqlRefreshToken.objects.select_related("user").get(
+            res = GqlRefreshToken.objects.select_related("user__role").get(
                 token=input_.refresh_token
             )
         except GqlRefreshToken.DoesNotExist:
@@ -1261,6 +1307,10 @@ class ActiveUserRefreshToken(RefreshTokenMixin, RelayMixin):
             return ObtainJSONWebTokenType(
                 success=False, errors=GqlAuthMessages.EXPIRED_TOKEN
             )
+        if sign_in_refused(user):
+            # Not revoked: it works again when the setting is turned back on.
+            security_log.sign_in("refresh", False, user=user, reason="ambassador_off")
+            return ObtainJSONWebTokenType(success=False, errors=sign_in_off_errors())
         ret = ObtainJSONWebTokenType(
             success=True,
             token=TokenType.from_user(user),  # type: ignore[arg-type]
@@ -1283,8 +1333,8 @@ class MutationSpark(
     TenantLaunchMutations,
     SystemHealthMutations,
 ):
-    verify_token = mutations.VerifyToken.field
-    token_auth = mutations.ObtainJSONWebToken.field
+    verify_token = SparkVerifyToken.field
+    token_auth = SparkTokenAuth.field
     refresh_token = ActiveUserRefreshToken.field
     verify_account = mutations.VerifyAccount.field
 
@@ -1312,8 +1362,8 @@ class MutationAmbassadors(
     AmbassadorUserMutations,
     GoogleCalendarMutations,
 ):
-    verify_token = mutations.VerifyToken.field
-    token_auth = mutations.ObtainJSONWebToken.field
+    verify_token = SparkVerifyToken.field
+    token_auth = SparkTokenAuth.field
     refresh_token = ActiveUserRefreshToken.field
     verify_account = mutations.VerifyAccount.field
 
@@ -1585,8 +1635,8 @@ class MutationClients(
     # System Health ops mutations (unsuppressEmail). Strictly Ignite-admin only.
     SystemHealthMutations,
 ):
-    verify_token = mutations.VerifyToken.field
-    token_auth = mutations.ObtainJSONWebToken.field
+    verify_token = SparkVerifyToken.field
+    token_auth = SparkTokenAuth.field
     refresh_token = ActiveUserRefreshToken.field
     verify_account = mutations.VerifyAccount.field
 
@@ -1657,7 +1707,7 @@ class MutationMobile(
     AmbassadorUserMutations,
     SparkUserMutations,
 ):
-    verify_token = mutations.VerifyToken.field
-    token_auth = mutations.ObtainJSONWebToken.field
+    verify_token = SparkVerifyToken.field
+    token_auth = SparkTokenAuth.field
     refresh_token = ActiveUserRefreshToken.field
     verify_account = mutations.VerifyAccount.field

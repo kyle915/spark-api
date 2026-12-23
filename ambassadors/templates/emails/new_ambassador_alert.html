@@ -9,8 +9,8 @@
     <td style="font-size: 16px; color: #555555; line-height: 1.6;">
       <p style="margin: 0 0 20px 0;">
         Someone just created an account on Spark BA. Their profile is
-        sitting pending approval — they can sign in and browse, but
-        they can't pick up shifts until you flip them active.
+        sitting pending approval — {% if can_sign_in %}they can sign in and browse, but
+        {% endif %}they can't pick up shifts until you flip them active.
       </p>
 
       <table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%" style="background-color: #f9f9f9; border-radius: 5px; margin: 20px 0;">

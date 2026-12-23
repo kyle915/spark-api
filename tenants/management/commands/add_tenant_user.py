@@ -45,6 +45,7 @@ from django.db import transaction
 from django.utils.crypto import get_random_string
 
 from tenants.models import Tenant, TenantedUser
+from utils.ambassador_sign_in import NO_SIGN_IN_EMAIL_MESSAGE, sign_in_refused
 
 User = get_user_model()
 
@@ -181,7 +182,9 @@ class Command(BaseCommand):
                 )
             )
             self.stdout.write(
-                "No email sent. They cannot sign in until one is — re-run with "
+                NO_SIGN_IN_EMAIL_MESSAGE
+                if sign_in_refused(user)
+                else "No email sent. They cannot sign in until one is — re-run with "
                 "--send-invite, or use the Invite button in the admin UI."
             )
             self.stdout.write("=" * 72)
@@ -285,6 +288,10 @@ class Command(BaseCommand):
                 "sign-in on client.igniteproductions.co."
             )
             self.stdout.write("=" * 72)
+            return
+
+        if sign_in_refused(user):
+            self.stdout.write(NO_SIGN_IN_EMAIL_MESSAGE)
             return
 
         from tenants.envelopes import MagicLinkMailer

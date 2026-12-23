@@ -685,6 +685,10 @@ ONESIGNAL_TIMEOUT_SECONDS = env.float("ONESIGNAL_TIMEOUT_SECONDS", default=10.0)
 # Off: the mobile GraphQL URLs answer with a message only, no push reaches a
 # phone, and nobody is emailed to sign in to the app. See utils/mobile_app.py.
 MOBILE_APP_ENABLED = env.bool("MOBILE_APP_ENABLED", default=False)
+# Sign-in for people who are only brand ambassadors; they work on the no-login
+# link for their event. Off: every way in turns them away and none of our emails
+# asks them to sign in. No account changes. See utils/ambassador_sign_in.py.
+AMBASSADOR_SIGN_IN_ENABLED = env.bool("AMBASSADOR_SIGN_IN_ENABLED", default=False)
 # EXPO_PUSH_ACCESS_TOKEN is optional — recommended in production so
 # Expo can throttle/identify the sender. Without it, requests still
 # succeed but are subject to anonymous rate limits.

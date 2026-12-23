@@ -47,6 +47,7 @@ from gqlauth.core.middlewares import (
 from gqlauth.core.types_ import GQLAuthError, GQLAuthErrors
 from gqlauth.core.utils import app_settings
 from gqlauth.settings_type import token_finder as default_token_finder
+from utils.ambassador_sign_in import AmbassadorSignInOff, sign_in_refused
 from utils.db import run_offthread
 
 logger = logging.getLogger(__name__)
@@ -155,7 +156,8 @@ def _release_ephemeral_connections() -> None:
 
 
 def _enforce_active_user(user_or_error: UserOrError) -> UserOrError:
-    """Reject deactivated accounts even if their 24h JWT has not expired yet."""
+    """Reject deactivated accounts, and people who are only ambassadors while
+    their sign-in is off, even if their 24h JWT has not expired yet."""
     user = getattr(user_or_error, "user", None)
     if (
         user is not None
@@ -166,6 +168,10 @@ def _enforce_active_user(user_or_error: UserOrError) -> UserOrError:
             user=anon_user,
             error=GQLAuthError(code=GQLAuthErrors.INVALID_TOKEN),
         )
+    if sign_in_refused(user):
+        # The token is good, so say why. Signed out, not blocked: the public
+        # pages in the same browser keep working.
+        return UserOrError(user=anon_user, error=AmbassadorSignInOff())
     return user_or_error
 
 

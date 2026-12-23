@@ -1,4 +1,5 @@
-"""Cross-brand Client Stakeholders & Access directory for Ignite admins.
+"""Cross-brand Client Stakeholders & Access directory for Ignite admins, and
+which ambassador logins still sign in.
 
 Powers the `/clients` -> `All Stakeholders & Access` view and per-brand
 stakeholder / awaiting-sign-in badges on `/clients` in 2 constant-count SQL
@@ -12,6 +13,7 @@ from asgiref.sync import sync_to_async
 from graphql import GraphQLError
 from strawberry.relay import to_base64
 
+from utils.ambassador_sign_in import ambassadors_who_sign_in
 from utils.graphql.permissions import (
     StrictIsAuthenticated,
     email_grants_ignite_admin,
@@ -239,27 +241,42 @@ def _load_admin_client_directory_sync() -> AdminClientDirectoryPayload:
     )
 
 
+async def _require_ignite_admin(info: strawberry.Info) -> None:
+    from tenants.models import Role
+
+    role_slug, is_staff, is_super, email = await resolve_request_user_access(
+        info.context.request.user
+    )
+    allowed = bool(
+        is_staff
+        or is_super
+        or role_slug == Role.SPARK_ADMIN_SLUG
+        or email_grants_ignite_admin(email)
+    )
+    if not allowed:
+        raise GraphQLError("You do not have permission to perform this action.")
+
+
 @strawberry.type
 class AdminClientDirectoryQueries:
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     async def admin_client_directory(
         self, info: strawberry.Info
     ) -> AdminClientDirectoryPayload:
-        user = info.context.request.user
-        role_slug, is_staff, is_super, email = await resolve_request_user_access(
-            user
-        )
-        from tenants.models import Role
-
-        allowed = bool(
-            is_staff
-            or is_super
-            or role_slug == Role.SPARK_ADMIN_SLUG
-            or email_grants_ignite_admin(email)
-        )
-        if not allowed:
-            raise GraphQLError("You do not have permission to perform this action.")
-
+        await _require_ignite_admin(info)
         return await sync_to_async(
             _load_admin_client_directory_sync, thread_sensitive=True
+        )()
+
+    @strawberry.field(permission_classes=[StrictIsAuthenticated])
+    async def ambassadors_who_sign_in(self, info: strawberry.Info) -> list[str]:
+        """The uuids of people whose role is ambassador but who have another
+        reason to sign in, so staff can still send them a sign-in link."""
+        await _require_ignite_admin(info)
+        return await sync_to_async(
+            lambda: [
+                str(uuid)
+                for uuid in ambassadors_who_sign_in().values_list("uuid", flat=True)
+            ],
+            thread_sensitive=True,
         )()

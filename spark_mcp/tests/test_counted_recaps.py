@@ -388,7 +388,10 @@ def test_a_visit_of_a_recap_that_was_removed_is_not_counted(shops):
     assert _money(staff["totals"]["known_total_cost"]) == 15
 
 
-def test_more_visits_do_not_mean_more_queries(shops):
+def test_more_visits_do_not_mean_more_queries(shops, monkeypatch):
+    # One call in a hundred also clears out old rows, picked at random.
+    monkeypatch.setattr("spark_mcp.throttle.random.random", lambda: 0.5)
+
     def queries(tool, **args):
         cache.clear()
         with CaptureQueriesContext(connection) as seen:

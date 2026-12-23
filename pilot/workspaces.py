@@ -36,6 +36,7 @@ from pilot.permissions import (
     log_workspace_audit,
 )
 from tenants.models import ARCHIVED_NAME_PREFIX, Role, Tenant, TenantedUser, User
+from utils.ambassador_sign_in import memberships_that_count
 
 _CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 
@@ -98,6 +99,19 @@ def _validate_role_and_provider(
         raise ValueError(
             "Internal brand roles cannot be scoped to an external provider."
         )
+
+
+def place_given_by(tenant: Tenant, user: User, scope: str, giver: User | None):
+    """Who to put a place in a workspace down to when it is saved again.
+
+    Who gave it can be what lets an ambassador sign in, so a place that does
+    keeps that name when somebody else edits it.
+    """
+    held = memberships_that_count().filter(
+        tenant=tenant, user=user, membership_scope=scope
+    )
+    kept = held.select_related("created_by").first()
+    return kept.created_by if kept is not None else giver
 
 
 def _sync_tenanted_user_for_brand(tenant: Tenant, user: User) -> None:
@@ -263,7 +277,9 @@ def upsert_workspace_membership(
             "status": WorkspaceMembership.STATUS_ACTIVE,
             "revoked_at": None,
             "revoked_by": None,
-            "created_by": access.user,
+            "created_by": place_given_by(
+                access.tenant, target_user, scope, access.user
+            ),
         },
     )
     if provider is not None:
@@ -456,7 +472,9 @@ def accept_workspace_invitation(
             "status": WorkspaceMembership.STATUS_ACTIVE,
             "revoked_at": None,
             "revoked_by": None,
-            "created_by": invitation.invited_by,
+            "created_by": place_given_by(
+                invitation.tenant, user, scope, invitation.invited_by
+            ),
         },
     )
     invitation.status = WorkspaceInvitation.STATUS_ACCEPTED

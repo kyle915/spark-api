@@ -50,6 +50,7 @@ from pilot.workspaces import (
     _sync_tenanted_user_for_brand,
     create_workspace_shared_link,
     ensure_workspace_profile,
+    place_given_by,
 )
 from recaps.models import (
     CustomField,
@@ -65,6 +66,7 @@ from sales_assist.marketing_lead import (
 )
 from tenants.models import Role, Tenant, TenantedUser, User
 from utils import security_log
+from utils.ambassador_sign_in import AMBASSADOR_SIGN_IN_OFF_MESSAGE, sign_in_refused
 
 logger = logging.getLogger(__name__)
 
@@ -251,6 +253,8 @@ def start_or_resume_self_serve_onboarding(
         if authenticated_user and getattr(authenticated_user, "is_authenticated", False)
         else None
     )
+    if user is not None and sign_in_refused(user):
+        raise PermissionError(AMBASSADOR_SIGN_IN_OFF_MESSAGE)
     clean_inv_token = (invitation_token or "").strip()
     now = timezone.now()
     can_auto_accept_pending_invitation = False
@@ -279,6 +283,8 @@ def start_or_resume_self_serve_onboarding(
                 raise PermissionError(
                     "Invalid password for existing Spark account. Sign in or reset your password."
                 )
+            if sign_in_refused(existing_user):
+                raise PermissionError(AMBASSADOR_SIGN_IN_OFF_MESSAGE)
             user = existing_user
             can_auto_accept_pending_invitation = (
                 UserStatus.objects.filter(user=existing_user, verified=True).exists()
@@ -408,7 +414,9 @@ def start_or_resume_self_serve_onboarding(
                 "can_approve_finance": pending_inv.can_approve_finance,
                 "can_approve_spend": pending_inv.can_approve_spend,
                 "status": WorkspaceMembership.STATUS_ACTIVE,
-                "created_by": pending_inv.invited_by,
+                "created_by": place_given_by(
+                    pending_inv.tenant, user, scope, pending_inv.invited_by
+                ),
             },
         )
         pending_inv.status = WorkspaceInvitation.STATUS_ACCEPTED
@@ -499,12 +507,15 @@ def start_or_resume_self_serve_onboarding(
         .first()
     )
     if legacy_tu is not None and not force_new_workspace:
-        if user.role.slug == Role.AMBASSADOR_SLUG:
-            # Being booked leaves the same row, and is no reason to change the
-            # plan the brand is on.
-            ensure_workspace_profile(legacy_tu.tenant)
+        profile = WorkspaceProfile.objects.filter(tenant=legacy_tu.tenant).first()
+        if user.role.slug == Role.AMBASSADOR_SLUG or (
+            profile is not None and profile.mode == WorkspaceProfile.MODE_SELF_SERVE
+        ):
+            # Being booked leaves the same row, and so does signing up for a free
+            # brand's own team. Neither changes the plan the brand is on.
+            profile = ensure_workspace_profile(legacy_tu.tenant)
         else:
-            ensure_workspace_profile(
+            profile = ensure_workspace_profile(
                 legacy_tu.tenant,
                 mode=WorkspaceProfile.MODE_MANAGED,
                 plan_tier=WorkspaceProfile.PLAN_MANAGED_SOW,
@@ -520,7 +531,7 @@ def start_or_resume_self_serve_onboarding(
             "tenant": legacy_tu.tenant,
             "membership": None,
             "resumed_existing": True,
-            "resolved_managed": True,
+            "resolved_managed": profile.mode == WorkspaceProfile.MODE_MANAGED,
             "joined_invitation": False,
             "token": jwt_tok,
             "refresh_token": ref_tok,
@@ -920,7 +931,9 @@ def onboarding_invite_contributor(
                 "provider": provider,
                 "workspace_role": workspace_role,
                 "status": WorkspaceMembership.STATUS_ACTIVE,
-                "created_by": access.user,
+                "created_by": place_given_by(
+                    access.tenant, existing_user, scope, access.user
+                ),
             },
         )
         _sync_tenanted_user_for_brand(access.tenant, existing_user)

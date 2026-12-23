@@ -2,6 +2,7 @@ import datetime
 
 from django.conf import settings
 
+from utils.ambassador_sign_in import ambassador_sign_in_enabled
 from utils.mailer import Envelope, Mailer
 from ambassadors.models import AmbassadorEvent, AmbassadorInvitation
 from tenants.models import User
@@ -69,6 +70,7 @@ class NewAmbassadorAlertMailer(Mailer):
                 "user": user,
                 "full_name": full_name,
                 "provider": self.provider,
+                "can_sign_in": ambassador_sign_in_enabled(),
                 "admin_url": (
                     getattr(settings, "ADMIN_FRONTEND_URL", "")
                     + "/people/pending"

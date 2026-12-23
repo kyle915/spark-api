@@ -32,6 +32,14 @@ from utils.graphql.permissions import (
 )
 from utils import security_log
 from utils.abuse.limiter import hit
+from utils.ambassador_sign_in import (
+    AMBASSADOR_SAVED_MESSAGE,
+    AMBASSADOR_SIGN_IN_OFF_MESSAGE,
+    NO_SIGN_IN_EMAIL_MESSAGE,
+    memberships_that_count,
+    sign_in_refused,
+    sign_in_refused_async,
+)
 from utils.utils import ROLE_ID
 from utils.gcs import delete_blob
 from utils.stored_links import CATALOG_PICTURE_FOLDERS, USER_PICTURE_FOLDERS
@@ -525,6 +533,13 @@ async def register_user_with_role(
         await sync_to_async(UserStatus.objects.update_or_create)(
             user=user, defaults={"verified": True, "archived": False}
         )
+    elif await sign_in_refused_async(user):
+        # The email's only purpose is to let them sign in.
+        return RegisterResponse(
+            success=True,
+            message=AMBASSADOR_SAVED_MESSAGE,
+            client_mutation_id=client_mutation_id,
+        )
     else:
         activation_token = await sync_to_async(get_token)(user, "activation")
         frontend_url = {
@@ -898,14 +913,20 @@ def _ensure_brand_client(user, tenant, invited_by=None) -> None:
     A login has one role on every brand, and being booked leaves the same
     brand link a client has, so the link cannot say that this person is a
     client here. A brand membership can, with what any client of the brand may
-    do. One they already hold is left as it is.
+    do. One they already hold keeps what it allows; if it was no reason to sign
+    in, it is from now on, because staff gave it.
     """
     from events.distributor_scope import brand_memberships
     from pilot.models import WorkspaceMembership
 
     if getattr(user.role, "slug", None) != Role.AMBASSADOR_SLUG:
         return
-    if brand_memberships(user).filter(tenant=tenant).exists():
+    held = brand_memberships(user).filter(tenant=tenant)
+    if held.exists():
+        if invited_by is not None:
+            held.exclude(pk__in=memberships_that_count().values("pk")).update(
+                created_by=invited_by
+            )
         return
     WorkspaceMembership.objects.update_or_create(
         tenant=tenant,
@@ -949,9 +970,11 @@ class SparkUserMutations:
         user = await sync_to_async(
             lambda: User.objects.filter(email__iexact=email).first()
         )()
-        if not user:
+        off = await sign_in_refused_async(user)
+        if not user or off:
             # Generic response — never confirm/deny membership.
-            _link_asked("signin.link_asked", email, None, False, "unknown_account")
+            why = "ambassador_off" if off else "unknown_account"
+            _link_asked("signin.link_asked", email, user, False, why)
             return generic
 
         token = signing.dumps(
@@ -1029,6 +1052,11 @@ class SparkUserMutations:
         if not user.is_active:
             security_log.attempt(reason="turned_off")
             return MagicLinkLoginResponse(success=False, message="Account is inactive.")
+        if await sign_in_refused_async(user):
+            security_log.attempt(reason="ambassador_off")
+            return MagicLinkLoginResponse(
+                success=False, message=AMBASSADOR_SIGN_IN_OFF_MESSAGE
+            )
         # Same gate as tokenAuth (gqlauth UserStatus.verified). Consuming the
         # link deliberately does NOT verify the account: someone can register
         # an address they don't own with their own password, and if the real
@@ -1090,8 +1118,11 @@ class SparkUserMutations:
         user = await sync_to_async(
             lambda: User.objects.filter(email__iexact=email).first()
         )()
-        if not user or not user.is_active:
-            why = "turned_off" if user else "unknown_account"
+        off = bool(user and user.is_active) and await sign_in_refused_async(user)
+        if not user or not user.is_active or off:
+            why = (
+                "ambassador_off" if off else "turned_off" if user else "unknown_account"
+            )
             _link_asked("password.reset_asked", email, user, False, why)
             return generic
 
@@ -1197,6 +1228,13 @@ class SparkUserMutations:
                     message="Reset link has already been used. Request a new one.",
                     client_mutation_id=input.client_mutation_id,
                 )
+        if await sign_in_refused_async(user):
+            _password_line("reset_link", user.pk, "ambassador_off")
+            return UpdateUserResponse(
+                success=False,
+                message=AMBASSADOR_SIGN_IN_OFF_MESSAGE,
+                client_mutation_id=input.client_mutation_id,
+            )
 
         try:
             await sync_to_async(validate_password)(input.password1, user=user)
@@ -1382,6 +1420,17 @@ class SparkUserMutations:
                         f"User exists — re-sent workspace invite with sign-in "
                         f"options to {email}."
                     )
+                ),
+                client_mutation_id=input.client_mutation_id,
+            )
+
+        if await sign_in_refused_async(user):
+            return UpdateUserResponse(
+                success=True,
+                message=(
+                    f"{email} was added. {NO_SIGN_IN_EMAIL_MESSAGE}"
+                    if created
+                    else f"{email} already has an account. {NO_SIGN_IN_EMAIL_MESSAGE}"
                 ),
                 client_mutation_id=input.client_mutation_id,
             )
@@ -1743,8 +1792,10 @@ class SparkUserMutations:
             .select_related("role")
             .first()
         )()
-        if not user:
-            _link_asked("password.reset_asked", email, None, False, "unknown_account")
+        off = await sign_in_refused_async(user)
+        if not user or off:
+            why = "ambassador_off" if off else "unknown_account"
+            _link_asked("password.reset_asked", email, user, False, why)
             return UpdateUserResponse(
                 success=True,
                 message=generic_message,
@@ -1817,11 +1868,13 @@ class SparkUserMutations:
             )
 
         @sync_to_async
-        def reset_password():
+        def reset_password() -> str | None:
+            """What went wrong, or None once the password is changed."""
+            invalid = "Invalid code or email."
             user = User.objects.filter(email__iexact=email).first()
             if not user:
                 _password_line("reset_code", None, "unknown_account")
-                return False
+                return invalid
 
             live = PasswordResetCode.objects.filter(
                 user=user, is_used=False, expires_at__gt=timezone.now()
@@ -1829,7 +1882,7 @@ class SparkUserMutations:
             latest = live.order_by("-created_at").first()
             if not latest:
                 _password_line("reset_code", user.pk, "no_live_code")
-                return False
+                return invalid
             # Count each try first. Past the limit the code no longer works and
             # the person asks for a new one.
             tries = [
@@ -1839,11 +1892,14 @@ class SparkUserMutations:
             if any(t.degraded or not t.allowed for t in tries):
                 live.update(is_used=True, used_at=timezone.now())
                 _password_line("reset_code", user.pk, "too_many")
-                return False
+                return invalid
             reset_code = live.filter(code=code).order_by("-created_at").first()
             if not reset_code:
                 _password_line("reset_code", user.pk, "wrong_code")
-                return False
+                return invalid
+            if sign_in_refused(user):
+                _password_line("reset_code", user.pk, "ambassador_off")
+                return AMBASSADOR_SIGN_IN_OFF_MESSAGE
 
             with transaction.atomic():
                 user.set_password(input.password1)
@@ -1855,13 +1911,13 @@ class SparkUserMutations:
                     pk=reset_code.pk
                 ).update(is_used=True, used_at=timezone.now())
             _password_line("reset_code", user.pk)
-            return True
+            return None
 
-        was_reset = await reset_password()
-        if not was_reset:
+        problem = await reset_password()
+        if problem:
             return UpdateUserResponse(
                 success=False,
-                message="Invalid code or email.",
+                message=problem,
                 client_mutation_id=input.client_mutation_id,
             )
 

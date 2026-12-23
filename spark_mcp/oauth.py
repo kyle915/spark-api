@@ -45,6 +45,11 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
 from utils import security_log
+from utils.ambassador_sign_in import (
+    AMBASSADOR_SIGN_IN_OFF_MESSAGE,
+    password_sign_in_refused,
+    sign_in_refused,
+)
 
 from . import conf, throttle
 from .access import eligible_tenants, is_verified
@@ -482,8 +487,9 @@ def _session_user(request):
         _sign_out(request)
         return None
     user = get_user_model().objects.filter(pk=uid, is_active=True).first()
-    if user is None:
+    if user is None or sign_in_refused(user):
         _sign_out(request)
+        return None
     return user
 
 
@@ -630,6 +636,8 @@ def _do_login(request, req):
             status=429,
         )
     user = authenticate(request, username=email, password=password) if email and password else None
+    if user is None and password_sign_in_refused(request):
+        return _render_step(request, req, error=AMBASSADOR_SIGN_IN_OFF_MESSAGE, status=400)
     if user is None:
         return _render_step(request, req, error="That email and password didn't match a Spark account.", status=400)
     if not is_verified(user):
@@ -647,17 +655,19 @@ def _do_email_link(request, req):
         return _render_step(request, req, notice=notice)
     user = get_user_model().objects.filter(email__iexact=email, is_active=True).first()
     known = user is not None and is_verified(user)
+    off = known and sign_in_refused(user)
     security_log.emit(
         "signin.link_asked",
-        severity="NOTICE" if known else "WARNING",
+        severity="NOTICE" if known and not off else "WARNING",
         place=True,
-        result="sent" if known else "failed",
-        reason=None if known else "not_verified" if user else "unknown_account",
+        result="sent" if known and not off else "failed",
+        reason="ambassador_off" if off else None if known
+        else "not_verified" if user else "unknown_account",
         who_ref=security_log.who_ref(email),
         target_user_id=getattr(user, "pk", None),
         via=security_log.through(),
     )
-    if user is not None and known:
+    if user is not None and known and not off:
         # The link only works in the browser that asked for it: the session
         # holds a nonce the link must match. A link forwarded to (or phished
         # out of) someone else's inbox can't finish someone else's connection.
@@ -704,6 +714,9 @@ def signin_link_view(request: HttpRequest) -> HttpResponse:
     if user is None or user.email != data.get("e"):
         security_log.attempt(reason="unknown_account")
         return _page(request, "message", status=400, message="This sign-in link isn't valid.")
+    if sign_in_refused(user):
+        security_log.attempt(reason="ambassador_off")
+        return _page(request, "message", status=400, message=AMBASSADOR_SIGN_IN_OFF_MESSAGE)
     if not is_verified(user):
         security_log.attempt(reason="not_verified")
         return _page(request, "message", status=400, message=NOT_VERIFIED)

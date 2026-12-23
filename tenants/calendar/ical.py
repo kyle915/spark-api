@@ -38,6 +38,7 @@ from events.market import market_for
 from events.models import Event
 from tenants.models import Tenant, TenantedUser, User, UserPreference
 from utils import security_log
+from utils.ambassador_sign_in import sign_in_refused
 from utils.graphql.permissions import user_grants_ignite_admin
 
 logger = logging.getLogger(__name__)
@@ -420,6 +421,10 @@ def user_authorized_for_tenant_feed(user: User, tenant_id: int) -> bool:
         tenant_id=tenant_id,
         status=WorkspaceMembership.STATUS_REVOKED,
     ).exists():
+        return False
+    # A saved feed address keeps working after someone signs out. An
+    # ambassador's own shift feed does not come through here.
+    if sign_in_refused(user):
         return False
     return TenantedUser.objects.filter(
         user_id=user.pk,
