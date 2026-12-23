@@ -17,6 +17,7 @@ from django.utils import timezone
 
 from ambassadors.models import FileType
 from brand_insights.photo_wall import _photo_matches_scope
+from brand_insights.pitch_decks import create_buyer_pitch_deck
 from brand_insights.pitch_qbr_data import (
     build_native_recap_buyer_rollup,
     build_pitch_pos_halo,
@@ -37,6 +38,7 @@ from pilot.models import (
 from pilot.tests.test_milestone1_workspaces_and_isolation import _gql_exec
 from recaps import models as recap_models
 from recaps.program_dashboard_insights import compute_program_dashboard_insights
+from recaps.tenant_overview import conversion_window_totals
 
 START, END = date(2026, 11, 1), date(2026, 11, 30)
 DAY = date(2026, 11, 4)
@@ -262,6 +264,108 @@ class TestDeckScope(_Seeded):
         # The filter returns exactly what the chain's own row counted.
         assert (rollup["totalVisits"], rollup["repObservedUnits"]) == whole["Target"]
         assert [r["retailerBanner"] for r in rollup["retailerBreakdown"]] == ["Target"]
+
+    def test_a_deck_rate_leaves_out_units_with_nobody_sampled(self):
+        """The rate counts units only from demos that sampled someone, whether
+        the deck is made from recaps or from visit rows. Totals keep them all."""
+        self._recaps()
+        # 24 sold to 200 people; now 9 of those units have nobody sampled.
+        recap_models.ConsumerEngagements.objects.filter(
+            recap__products_sold=9
+        ).delete()
+        cache.clear()
+        rollup = build_native_recap_buyer_rollup(
+            self.tenant.id, period_start=START, period_end=END
+        )
+        assert rollup["repObservedUnits"] == 24
+        assert rollup["totalSamplesDistributed"] == 150
+        assert rollup["conversionPct"] == 10.0  # 15 of 150, not 24 of 150
+        assert rollup["conversionBase"] == 150
+
+        # Two imported visits: 30 of 50, then 20 sold with no samples given.
+        for n, (samples, units) in enumerate(((50, 30), (None, 20))):
+            visit = self._visit(f"heb#{n}", f"HEB #{n}", "HEB", units)
+            type(visit).objects.filter(pk=visit.pk).update(samples_distributed=samples)
+        cache.clear()
+        kpis = create_buyer_pitch_deck(
+            self.access,
+            title="Buyer review",
+            retailer_filter="HEB",
+            period_start=START,
+            period_end=END,
+        ).snapshot_payload["kpis"]
+        assert kpis["repObservedUnits"] == 50
+        assert kpis["totalSamplesDistributed"] == 50
+        assert kpis["conversionPct"] == 60.0  # 30 of 50, not 50 of 50
+        assert kpis["conversionBase"] == 50
+
+        # No rate, so nothing to say it was divided by.
+        CanonicalVisit.objects.filter(rep_observed_units=30).update(rep_observed_units=0)
+        cache.clear()
+        kpis = create_buyer_pitch_deck(
+            self.access,
+            title="Buyer review",
+            retailer_filter="HEB",
+            period_start=START,
+            period_end=END,
+        ).snapshot_payload["kpis"]
+        assert (kpis["conversionPct"], kpis["conversionBase"]) == (None, None)
+
+    def test_a_deck_rate_reads_the_recap_form_as_the_dashboard_does(self):
+        """A dry demo counts against people engaged, and a typed 0 samples
+        leaves that demo's units out of the rate. Totals keep them all."""
+        self._recaps()
+        template = recap_models.CustomRecapTemplate.objects.create(
+            name="Demo", tenant=self.tenant, created_by=self.sys,
+            event_type=em.EventType.objects.create(
+                name="Retail", tenant=self.tenant, created_by=self.sys
+            ),
+        )
+        section = recap_models.RecapSection.objects.create(
+            name="Main", tenant=self.tenant, created_by=self.sys
+        )
+        kind = recap_models.CustomRecapFieldType.objects.create(
+            name="Text", created_by=self.sys
+        )
+        first = em.Event.objects.filter(tenant=self.tenant).first()
+        for answers in (
+            {"Total cans sold": "10", "Dry demo?": "Yes", "People engaged": "50"},
+            {"Total cans sold": "7", "Dry demo?": "Yes"},
+            {"Total cans sold": "8", "Total samples given out": "0"},
+        ):
+            recap = recap_models.CustomRecap.objects.create(
+                name="Demo", event=first, tenant=self.tenant, approved=True,
+                custom_recap_template=template, total_engagements=30,
+                created_by=self.sys,
+            )
+            for name, value in answers.items():
+                field, _ = recap_models.CustomField.objects.get_or_create(
+                    name=name, custom_recap_template=template,
+                    defaults={
+                        "custom_field_type": kind,
+                        "recap_section": section,
+                        "created_by": self.sys,
+                    },
+                )
+                recap_models.CustomFieldValue.objects.create(
+                    custom_recap=recap, custom_field=field, value=value,
+                    created_by=self.sys,
+                )
+        cache.clear()
+        main = conversion_window_totals(self.tenant.id, START, END)
+        rollup = build_native_recap_buyer_rollup(
+            self.tenant.id, period_start=START, period_end=END
+        )
+        # 24 sold to 200 people, and 10 to the 50 engaged at the dry demo.
+        assert (main["sold"], main["base"]) == (34, 250)
+        assert (rollup["conversionPct"], rollup["conversionBase"]) == (13.6, 250)
+        assert rollup["repObservedUnits"] == 49
+        assert rollup["totalSamplesDistributed"] == 290
+        # A saved deck reads recaps as visits, and gives the same rate.
+        kpis = create_buyer_pitch_deck(
+            self.access, title="Buyer review", period_start=START, period_end=END
+        ).snapshot_payload["kpis"]
+        assert (kpis["conversionPct"], kpis["conversionBase"]) == (13.6, 250)
 
     def test_a_deck_never_quotes_another_chains_shoppers(self):
         self._recaps()

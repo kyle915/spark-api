@@ -20,9 +20,10 @@ from pilot.visible_rows import (
 
 
 def recap_outcomes_by_event(tenant_id: int, start: date, end: date) -> dict[int, dict]:
-    """``{event id: {day, store, city, state, units, sampled}}`` from approved
-    recaps, on the same basis as the program report (``recap_facts``).
-    ``units`` / ``sampled`` are None when no recap recorded them."""
+    """``{event id: {day, store, city, state, units, sampled, base}}`` from
+    approved recaps, on the same basis as the program report (``recap_facts``).
+    ``units`` / ``sampled`` are None when no recap recorded them. ``base`` is
+    what the main dashboard divides ``units`` by (people engaged at a dry demo)."""
     from recaps.explain_facts import recap_facts
 
     out: dict[int, dict] = {}
@@ -39,8 +40,10 @@ def recap_outcomes_by_event(tenant_id: int, start: date, end: date) -> dict[int,
                 "state": f.get("state") or "",
                 "units": None,
                 "sampled": None,
+                "base": 0,
             },
         )
+        row["base"] += int(f.get("base") or 0)
         for target, source in (("units", "units"), ("sampled", "consumers")):
             if f.get(source) is not None:
                 row[target] = (row[target] or 0) + int(f[source])
@@ -52,7 +55,18 @@ def fill_visit_outcomes(visits: list[Any], outcomes: dict[int, dict]) -> None:
 
     A number already on any visit of the event wins, and an event with
     several visit rows is filled once, so nothing is counted twice.
+    ``recap_rate_base`` is set where no visit row logged samples: a rate
+    divides that event's units by it, not by the samples filled in.
     """
+    logged = {
+        v.event_id
+        for v in visits
+        if v.event_id and v.samples_distributed is not None
+    }
+    for v in visits:
+        if v.event_id in outcomes and v.event_id not in logged:
+            v.recap_rate_base = outcomes[v.event_id]["base"]
+            logged.add(v.event_id)
     for field, source in (
         ("rep_observed_units", "units"),
         ("samples_distributed", "sampled"),

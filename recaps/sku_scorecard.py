@@ -8,6 +8,10 @@ and optional R10 territory filters (``states``, ``chains``):
   lines first; single-SKU recap fallback only — never splitting multi-SKU totals),
   ``unitsPerDemo``, ``conversionPct``. ``firstTimePct`` is always null: a recap
   asks how many people were new per demo, not per product.
+* Every conversion rate is the main dashboard's, split by product: the same
+  demos (retail and on-premise), units and base
+  (``recaps.tenant_overview.recap_conversion_rows``), see :func:`_rate_parts`.
+  Demos, samples and units sold count every demo.
 * ``topRetailers`` — top 5 retail chains by the shared chain rule
   (``recaps.chain_names``).
 * ``feedbackThemes`` — AI-grouped via ``OPENAI_MODEL_SMALL`` with 900s Django
@@ -84,6 +88,7 @@ from recaps.tenant_overview import (
     _confirmed_metrics_for,
     _conversion_sample_base_from_fields,
     _inclusive_dates_to_window,
+    recap_conversion_rows,
 )
 from recaps.types import (
     _SOLD_EXCLUDE_RE,
@@ -303,6 +308,45 @@ def _float_conversion_pct(sold: float, sampled: float) -> float | None:
     if sold <= 0 or sampled <= 0 or sold > sampled + 1e-6:
         return None
     return round((sold / sampled) * 100.0, 1)
+
+
+def _rate_parts(
+    counted: dict | None,
+    *,
+    real: set[int],
+    poured: dict[int, int],
+    picked: set[int],
+    sold: dict[int, int],
+) -> dict[int, tuple[float, float]]:
+    """``{product_id: (units, base)}``: one demo's part in each product's rate.
+
+    ``counted`` is what the main dashboard's rate counts at the demo
+    (``recap_conversion_rows``), None when it leaves the demo out. Its products
+    share that base in proportion to the samples logged for each (``poured``),
+    so together they divide by exactly what the dashboard divides by. Without
+    counts by product, the ones the form names as sampled (``picked``) share it
+    equally, or else the ones with a sold line (``sold``). A placeholder such
+    as "Nonactive" (not in ``real``) takes a share only where nothing else is
+    named.
+
+    A product sold there without samples of its own is not in the result: it
+    has nothing to divide its units by, and the people sampled belong to the
+    products they tried. A combined units total is shared like the base.
+    """
+    if not counted:
+        return {}
+    weights = (
+        {pid: qty for pid, qty in poured.items() if pid in real}
+        or dict.fromkeys(picked or sold, 1)
+        or poured
+    )
+    total = sum(weights.values())
+    parts: dict[int, tuple[float, float]] = {}
+    for pid, weight in weights.items():
+        share = weight / total
+        units = sold.get(pid, 0) if sold else counted["units"] * share
+        parts[pid] = (float(units), counted["base"] * share)
+    return parts
 
 
 def _is_sampled_sku_field(
@@ -754,6 +798,15 @@ class SkuScorecardItem:
     weekly_trend: list[SkuTrendPoint] = strawberry.field(default_factory=list)
     # The ``source_hash`` of themes made from exactly the comments counted here.
     themes_key: strawberry.Private[str] = ""
+    # What ``conversion_pct`` divides, and the demos behind it. Field events and
+    # demos with nothing to divide by are in ``demos_count`` only.
+    rated_units: strawberry.Private[float] = 0.0
+    rated_base: strawberry.Private[float] = 0.0
+    rated_demos: strawberry.Private[int | None] = None
+    # For ``audit_sku_conversion``: demos whose units the rate leaves out, and
+    # the rate with every demo in and only logged samples to divide by.
+    unrated_demos: strawberry.Private[int] = 0
+    conversion_pct_all_demos: strawberry.Private[float | None] = None
 
 
 @strawberry.type
@@ -1136,7 +1189,7 @@ def _compute_scorecard_sync(
         cache_params["dist"] = norm_dist
     cache_state = {"ai_failed": False}
     return cached_tenant_report(
-        "tenant_sku_scorecard_v2",
+        "tenant_sku_scorecard_v3",  # v3: the main dashboard's rate
         tenant_id,
         cache_params,
         lambda: _compute_scorecard_uncached(
@@ -1437,6 +1490,7 @@ def _compute_scorecard_uncached(
     recap_sold_total: dict[str, int] = {}
     recap_unmatched_sold: dict[str, int] = {}
     recap_sample_base: dict[str, int] = {}
+    form_answers: list[tuple[int, int, str | None]] = []
     staged_custom_comments: list[tuple[int, str]] = []
     staged_legacy_comments: list[tuple[int, tuple[str | None, ...]]] = []
 
@@ -1485,6 +1539,7 @@ def _compute_scorecard_uncached(
                 ).values_list("id", "custom_recap_id", "custom_field_id", "value")
             )
             cfv_rows.sort(key=lambda r: r[0])
+            form_answers = [row[1:] for row in cfv_rows]
             for _cfv_id, rid, fid, val in cfv_rows:
                 rid_int = int(rid)
                 fid_int = int(fid)
@@ -1619,6 +1674,24 @@ def _compute_scorecard_uncached(
         for pid in cset:
             recap_skus.setdefault(rkey, set()).add(pid)
 
+    real_pids = {
+        pid for pid, p in product_by_id.items() if not _is_placeholder_sku_name(p.name)
+    }
+    # What the main dashboard's rate counts at each demo, split by product.
+    # Every product poured takes its share, on this page or not, so a product
+    # has the same rate with and without a product filter.
+    rate_rows = recap_conversion_rows(legacy_qs, custom_qs, form_answers)
+    rate_parts = {
+        rkey: _rate_parts(
+            rate_rows.get(rkey),
+            real=real_pids,
+            poured=recap_sku_samples.get(rkey, {}),
+            picked=recap_choice_skus.get(rkey, set()),
+            sold=recap_sku_sold.get(rkey, {}),
+        )
+        for rkey in recap_skus
+    }
+
     legacy_ids_with_skus = [rid for rid in legacy_ids if f"L{rid}" in recap_skus]
     if legacy_ids_with_skus:
         fb_rows = list(
@@ -1710,6 +1783,10 @@ def _compute_scorecard_uncached(
             "sold": 0,
             "conv_sold": 0.0,
             "conv_base": 0.0,
+            "rated_event_ids": set(),
+            "all_sold": 0.0,  # every demo's units and base, before the rule below
+            "all_base": 0.0,
+            "unrated_event_ids": set(),
             "retailers": {},  # chain_key -> {name, event_ids, samples, sold, conv_sold, conv_base}
             "comments": [],
             "weeks": {},  # week_start_iso -> {event_ids, samples, sold, conv_sold, conv_base}
@@ -1766,7 +1843,8 @@ def _compute_scorecard_uncached(
                 sold_qty = 0
             st["sold"] += sold_qty
 
-            # Conversion rate numerator & denominator:
+            # The rate before it followed the main dashboard, kept only for
+            # ``audit_sku_conversion`` to show next to the new one:
             # - Single-SKU demos: take max(samples_qty, r_base) so shelf-can counts
             #   never inflate conversion above 100%.
             # - Multi-SKU demos with explicit per-SKU sold lines: use structured
@@ -1776,22 +1854,22 @@ def _compute_scorecard_uncached(
             #   sales and sample base by each SKU's sample share so every active SKU
             #   gets an honest conversion rate instead of dropping or corrupting
             #   denominators on solo+multi SKUs.
-            conv_sold_add = 0.0
-            conv_base_add = 0.0
+            old_sold = 0.0
+            old_base = 0.0
             if single_sku:
-                conv_sold_add = float(sold_qty)
-                conv_base_add = float(max(samples_qty, r_base))
+                old_sold = float(sold_qty)
+                old_base = float(max(samples_qty, r_base))
             elif has_explicit_sold:
-                conv_sold_add = float(sold_qty)
+                old_sold = float(sold_qty)
                 if has_structured_samples:
                     if sum_structured_samples < explicit_active_sold and r_base >= explicit_active_sold:
-                        conv_base_add = float(r_base) * (
+                        old_base = float(r_base) * (
                             raw_samples_map.get(pid, 0) / float(sum_structured_samples)
                         )
                     else:
-                        conv_base_add = float(raw_samples_map.get(pid, 0))
+                        old_base = float(raw_samples_map.get(pid, 0))
                 elif r_base > 0:
-                    conv_base_add = float(r_base) / float(n_active)
+                    old_base = float(r_base) / float(n_active)
             else:
                 eff_base = max(r_base, sum_structured_samples)
                 if eff_base > 0:
@@ -1800,9 +1878,18 @@ def _compute_scorecard_uncached(
                         if has_structured_samples
                         else (1.0 / float(n_active))
                     )
-                    conv_sold_add = float(r_sold) * share
-                    conv_base_add = float(eff_base) * share
+                    old_sold = float(r_sold) * share
+                    old_base = float(eff_base) * share
 
+            st["all_sold"] += old_sold
+            st["all_base"] += old_base
+
+            conv_sold_add, conv_base_add = 0.0, 0.0
+            if pid in rate_parts[rkey]:
+                conv_sold_add, conv_base_add = rate_parts[rkey][pid]
+                st["rated_event_ids"].add(eid)
+            elif old_sold > 0:
+                st["unrated_event_ids"].add(eid)
             st["conv_sold"] += conv_sold_add
             st["conv_base"] += conv_base_add
 
@@ -2002,9 +2089,16 @@ def _compute_scorecard_uncached(
         wr["event_ids"].add(rmeta["event_id"])
         wr["samples"] += rec_samples
         wr["sold"] += rec_sold
-        if rec_samples > 0:
-            wr["conv_sold"] += float(rec_sold)
-            wr["conv_base"] += float(rec_samples)
+        if product_ids is None:
+            # The whole demo, as the main dashboard counts this retailer.
+            if rkey in rate_rows:
+                wr["conv_sold"] += rate_rows[rkey]["units"]
+                wr["conv_base"] += rate_rows[rkey]["base"]
+        else:
+            for pid, (part_sold, part_base) in rate_parts.get(rkey, {}).items():
+                if pid in active_pid_set:
+                    wr["conv_sold"] += part_sold
+                    wr["conv_base"] += part_base
 
     window_retailer_rows = sorted(
         window_retailers.values(),
@@ -2203,6 +2297,7 @@ def _compute_scorecard_uncached(
                 p_choice_skus: dict[str, set[int]] = {}
                 p_sold_tot: dict[str, int] = {}
                 p_base: dict[str, int] = {}
+                p_answers: list[tuple[int, int, str | None]] = []
                 if prev_c_ids:
                     p_tids = {int(r[3]) for r in prev_c_rows if r[3]}
                     confirmed_p = _confirmed_metrics_for(tenant_id)
@@ -2233,10 +2328,13 @@ def _compute_scorecard_uncached(
                     wanted_p_fids = set(kpi_map_p) | sampled_fids_p
                     pairs_p: dict[int, list[tuple[str | None, str | None]]] = {}
                     if wanted_p_fids:
-                        for rid, fid, val in CustomFieldValue.objects.filter(
-                            custom_recap_id__in=prev_c_ids,
-                            custom_field_id__in=list(wanted_p_fids),
-                        ).values_list("custom_recap_id", "custom_field_id", "value"):
+                        p_answers = list(
+                            CustomFieldValue.objects.filter(
+                                custom_recap_id__in=prev_c_ids,
+                                custom_field_id__in=list(wanted_p_fids),
+                            ).values_list("custom_recap_id", "custom_field_id", "value")
+                        )
+                        for rid, fid, val in p_answers:
                             rid_i = int(rid)
                             fid_i = int(fid)
                             if fid_i in kpi_map_p:
@@ -2325,9 +2423,11 @@ def _compute_scorecard_uncached(
                             ),
                         )
 
+                p_rate_rows = recap_conversion_rows(prev_l_qs, prev_c_qs, p_answers)
                 p_acc: dict[int, dict] = {
                     pid: {
                         "eids": set(),
+                        "rated_eids": set(),
                         "samples": 0,
                         "sold": 0,
                         "conv_sold": 0.0,
@@ -2357,8 +2457,14 @@ def _compute_scorecard_uncached(
                     has_ps = sum_ps > 0
                     rb = p_base.get(rk, 0)
                     rs = p_sold_tot.get(rk, 0)
-                    exp_sum_p = sum(exp_sold.get(p, 0) for p in active_p)
                     n_ap = len(active_p)
+                    parts_p = _rate_parts(
+                        p_rate_rows.get(rk),
+                        real=real_pids,
+                        poured=raw_ps,
+                        picked=p_choice_skus.get(rk, set()),
+                        sold=exp_sold,
+                    )
                     for idx, pid in enumerate(active_p):
                         a = p_acc[pid]
                         a["eids"].add(prev_meta[rk]["eid"])
@@ -2372,30 +2478,10 @@ def _compute_scorecard_uncached(
                         a["samples"] += sq
                         uq = exp_sold.get(pid, 0) if has_exp else (rs if single else 0)
                         a["sold"] += uq
-                        if single:
-                            a["conv_sold"] += float(uq)
-                            a["conv_base"] += float(max(sq, rb))
-                        elif has_exp:
-                            a["conv_sold"] += float(uq)
-                            if has_ps:
-                                if sum_ps < exp_sum_p and rb >= exp_sum_p:
-                                    a["conv_base"] += float(rb) * (
-                                        raw_ps.get(pid, 0) / float(sum_ps)
-                                    )
-                                else:
-                                    a["conv_base"] += float(raw_ps.get(pid, 0))
-                            elif rb > 0:
-                                a["conv_base"] += float(rb) / float(n_ap)
-                        else:
-                            eff_b = max(rb, sum_ps)
-                            if eff_b > 0:
-                                sh = (
-                                    raw_ps.get(pid, 0) / float(sum_ps)
-                                    if has_ps
-                                    else (1.0 / float(n_ap))
-                                )
-                                a["conv_sold"] += float(rs) * sh
-                                a["conv_base"] += float(eff_b) * sh
+                        if pid in parts_p:
+                            a["rated_eids"].add(prev_meta[rk]["eid"])
+                            a["conv_sold"] += parts_p[pid][0]
+                            a["conv_base"] += parts_p[pid][1]
                 for pid, a in p_acc.items():
                     if a["eids"] or a["samples"] > 0 or a["sold"] > 0:
                         p_conv = _float_conversion_pct(a["conv_sold"], a["conv_base"])
@@ -2405,6 +2491,7 @@ def _compute_scorecard_uncached(
                             "sold": a["sold"],
                             "conv": p_conv,
                             "conv_base": int(round(a["conv_base"])),
+                            "rated_demos": len(a["rated_eids"]),
                         }
         except Exception:  # noqa: BLE001
             prior_by_pid = {}
@@ -2492,8 +2579,9 @@ def _compute_scorecard_uncached(
         conv_delta_pp = point_change(
             conversion_pct,
             prior_conv,
-            current_count=demos_count,
-            previous_count=prior_demos or 0,
+            # Demos in the rate, so a change never rests on a few of many.
+            current_count=len(st["rated_event_ids"]),
+            previous_count=int(p_info["rated_demos"] or 0) if p_info else 0,
             current_base=cur_conv_base,
             previous_base=prior_conv_base,
         ).shown_value
@@ -2524,6 +2612,13 @@ def _compute_scorecard_uncached(
                 conversion_delta_pp=conv_delta_pp,
                 weekly_trend=weekly_trend,
                 themes_key=themes_keys.get(pid, ""),
+                rated_units=st["conv_sold"],
+                rated_base=st["conv_base"],
+                rated_demos=len(st["rated_event_ids"]),
+                unrated_demos=len(st["unrated_event_ids"]),
+                conversion_pct_all_demos=_float_conversion_pct(
+                    st["all_sold"], st["all_base"]
+                ),
             )
         )
 

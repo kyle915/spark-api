@@ -27,13 +27,16 @@ was skipped as empty.
     so this email cannot disagree with them. A custom template that asks
     no such question adds its recaps to the count and nothing to reach.
   - Samples = legacy product samples + custom recap product samples.
+  - Conversion is the main dashboard's own rate in both builds (see
+    ``_conversion``): the demos the dashboard counts, over whole days, so it is
+    not units over consumers.
 
 Anyone who is not Ignite staff gets the ``approved_only`` build instead: the
 recaps the brand's dashboard counts (approved, live, not kept out of totals),
 placed by the date of the EVENT, over whole days, with no ambassador list.
-Photos and field leads follow the same recaps and dates, and conversion is the
-dashboard's own figure for those dates. While recaps from either week are still
-in review it carries a note and no change against the prior week.
+Photos and field leads follow the same recaps and dates. While recaps from
+either week are still in review it carries a note and no change against the
+prior week.
 ``distributor_ids`` narrows that build to one distributor's events.
 
 The aggregation runs sync (Django ORM) — cheap for typical tenant
@@ -122,8 +125,8 @@ class ExecutiveSummary:
     conversion_pct_delta: float | None = None
     # True for the build a brand gets: approved recaps only, by event date.
     approved_only: bool = False
-    # What ``conversion_pct`` was made from. Only the approved build sets it:
-    # conversion leaves out field events, so it is not units over consumers.
+    # What ``conversion_pct`` was made from: it leaves out field events and
+    # recaps still in review, so it is not units over consumers.
     conversion_basis: str | None = None
     # Said to a brand when its latest demos are not all approved yet.
     note: str | None = None
@@ -659,6 +662,22 @@ def _window_stats(
     return stats
 
 
+def _conversion(
+    tenant_id: int, start: datetime, end: datetime, distributor_ids: list[int] | None
+) -> tuple[float | None, dict]:
+    """The main dashboard's conversion rate for events in [start, end), and the
+    ``conversion_window_totals`` it was made from."""
+    from recaps.tenant_overview import _conversion_pct, conversion_window_totals
+
+    totals = conversion_window_totals(
+        tenant_id,
+        start.date(),
+        (end - timedelta(days=1)).date(),
+        distributor_ids=distributor_ids,
+    )
+    return _conversion_pct(totals["sold"], totals["base"]), totals
+
+
 def build_executive_summary(
     tenant: Tenant,
     *,
@@ -696,15 +715,12 @@ def build_executive_summary(
         top_n=3,
     )
 
-    conv_cur = (
-        round((stats.units_sold / stats.consumer_reach) * 100.0, 1)
-        if stats.consumer_reach > 0 and stats.units_sold > 0
-        else None
-    )
-    conv_prev = (
-        round((prev.units_sold / prev.consumer_reach) * 100.0, 1)
-        if prev.consumer_reach > 0 and prev.units_sold > 0
-        else None
+    # Both builds show the same rate: the dashboard's, over the same whole days.
+    rate_start, rate_end = _event_days(now, days=window_days)
+    rate_distributors = distributor_ids if approved_only else None
+    conv_cur, rated = _conversion(tenant.id, rate_start, rate_end, rate_distributors)
+    conv_prev, prev_rated = _conversion(
+        tenant.id, rate_start - timedelta(days=window_days), rate_start, rate_distributors
     )
 
     photo_thumbnails = _weekly_photo_thumbnails(
@@ -760,10 +776,17 @@ def build_executive_summary(
             if conv_cur is not None and conv_prev is not None
             else None
         ),
+        conversion_basis=(
+            f"{rated['sold']:,} sold of {rated['base']:,} counted for conversion"
+            if conv_cur is not None
+            else None
+        ),
     )
     if not approved_only:
         return summary
-    return _for_brand(summary, start, end, stats, prev, distributor_ids)
+    return _for_brand(
+        summary, start, end, stats, prev, (rated["n"], prev_rated["n"]), distributor_ids
+    )
 
 
 def _for_brand(
@@ -772,27 +795,14 @@ def _for_brand(
     end: datetime,
     stats: _WindowStats,
     prev: _WindowStats,
+    rated_recaps: tuple[int, int],
     distributor_ids: list[int] | None,
 ) -> ExecutiveSummary:
-    """The parts of the approved-only build that differ from the staff one."""
-    from recaps.tenant_overview import (
-        _conversion_pct,
-        conversion_window_totals,
-        thin_period,
-    )
+    """The parts of the approved-only build that differ from the staff one.
+    ``rated_recaps`` is how many recaps each week's conversion counts."""
+    from recaps.tenant_overview import thin_period
 
-    def conversion(first: datetime, after: datetime) -> tuple[float | None, dict]:
-        totals = conversion_window_totals(
-            summary.tenant_id,
-            first.date(),
-            (after - timedelta(days=1)).date(),
-            distributor_ids=distributor_ids,
-        )
-        return _conversion_pct(totals["sold"], totals["base"]), totals
-
-    pct, totals = conversion(start, end)
     prev_start = start - (end - start)
-    prev_pct, prev_totals = conversion(prev_start, start)
     # A week that is still being approved reads as a drop, or the one before
     # it as a rise.
     in_review = _any_in_review(summary.tenant_id, prev_start, end, distributor_ids)
@@ -802,7 +812,7 @@ def _for_brand(
         thin_period(("now", stats.recap_count), ("before", prev.recap_count)) is not None
     )
     thin_conversion = in_review or (
-        thin_period(("now", totals["n"]), ("before", prev_totals["n"])) is not None
+        thin_period(("now", rated_recaps[0]), ("before", rated_recaps[1])) is not None
     )
     return replace(
         summary,
@@ -822,17 +832,7 @@ def _for_brand(
             for lead in summary.field_leads
             if not names_someone(f"{lead.store} {lead.detail}")
         ],
-        conversion_pct=pct,
-        conversion_pct_delta=(
-            round(pct - prev_pct, 1)
-            if pct is not None and prev_pct is not None and not thin_conversion
-            else None
-        ),
-        conversion_basis=(
-            f"{totals['sold']:,} sold of {totals['base']:,} counted for conversion"
-            if pct is not None
-            else None
-        ),
+        conversion_pct_delta=None if thin_conversion else summary.conversion_pct_delta,
         recap_count_delta=None if thin else summary.recap_count_delta,
         consumer_reach_delta=None if thin else summary.consumer_reach_delta,
         samples_distributed_delta=None if thin else summary.samples_distributed_delta,

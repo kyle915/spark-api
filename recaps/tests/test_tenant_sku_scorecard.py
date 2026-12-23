@@ -591,7 +591,9 @@ class TestTenantSkuScorecard(AmbassadorsGraphQLTestCase):
         assert trop["samplesCount"] == 140
         assert trop["unitsSold"] == 40
         assert trop["unitsPerDemo"] == 5.7
-        assert trop["conversionPct"] == 32.1  # (40 + 5 weighted from r2) / 140 * 100
+        # (20 + 10 + 5 weighted from r2) / (70 + 40). The legacy demo has no activation
+        # type, so like the main dashboard no rate counts it.
+        assert trop["conversionPct"] == 31.8
         # r1 poured two products and has one answer for both (40 of 80 new to
         # the brand), so neither product gets a share, nor does one poured alone.
         assert [i["firstTimePct"] for i in sc["items"]] == [None, None]
@@ -1674,3 +1676,289 @@ class TestTenantSkuScorecard(AmbassadorsGraphQLTestCase):
         assert web.most_open == 2
         assert set(self._view().values()) == {"ai"}
         assert self._view(self.other_tenant) == {"Kiwi Rush": "ai"}
+
+    RATES_QUERY = """
+        query Rates($tenantId: ID!, $startDate: String!, $endDate: String!) {
+          tenantSkuScorecard(
+            tenantId: $tenantId, startDate: $startDate, endDate: $endDate
+          ) {
+            totalUnitsSold
+            totalSamples
+            retailers { unitsSold samplesCount conversionPct }
+            items {
+              productId demosCount samplesCount unitsSold unitsPerDemo
+              conversionPct conversionSampledBase
+              priorUnitsSold priorSamplesCount priorConversionPct
+              topRetailers { retailerName unitsSold samplesCount conversionPct }
+              weeklyTrend { demos unitsSold samples conversionPct }
+            }
+          }
+          tenantConversionKpis(
+            tenantId: $tenantId, startDate: $startDate, endDate: $endDate
+          ) { pct sold engagements }
+        }
+    """
+
+    def _demo(self, retailer, day_offset, *, sold, samples=None):
+        """An approved demo of Tropical Punch; ``samples`` None logs no count."""
+        _event, recap = self._make_event_and_custom_recap(
+            retailer=retailer, state=self.tx_state, day_offset=day_offset
+        )
+        self._add_cfv(recap, self.f_sold_tropical, str(sold))
+        if samples:
+            recap_models.CustomRecapProductSample.objects.create(
+                custom_recap=recap,
+                product=self.tropical,
+                quantity=samples,
+                created_by=self.sys,
+            )
+        return recap
+
+    async def _rates(self):
+        res = await self._execute_query_authenticated(
+            self.RATES_QUERY,
+            {
+                "tenantId": str(self.tenant.id),
+                "startDate": self.start,
+                "endDate": self.end,
+            },
+            self.client_user,
+            self.endpoint,
+        )
+        assert res.errors is None, res.errors
+        card = res.data["tenantSkuScorecard"]
+        items = {int(i["productId"]): i for i in card["items"]}
+        return card, items, res.data["tenantConversionKpis"]
+
+    @pytest.mark.asyncio
+    async def test_conversion_leaves_out_units_from_demos_with_no_samples(self):
+        """Units count toward the rate only at demos that logged samples, the
+        main dashboard's rule. Units sold and samples still count every demo."""
+
+        def _seed():
+            heb = self._retailer("HEB #101")
+            kroger = self._retailer("Kroger")
+            self._demo(heb, 3, sold=10, samples=50)
+            self._demo(kroger, 3, sold=25)
+            # The window before this one.
+            self._demo(heb, 40, sold=20, samples=50)
+            self._demo(heb, 40, sold=15)
+
+        await sync_to_async(_seed)()
+        card, items, main = await self._rates()
+        tropical = items[self.tropical.id]
+
+        # Totals keep both demos.
+        assert (card["totalUnitsSold"], card["totalSamples"]) == (35, 50)
+        assert tropical["demosCount"] == 2
+        assert (tropical["unitsSold"], tropical["samplesCount"]) == (35, 50)
+        assert tropical["unitsPerDemo"] == 17.5
+        assert (tropical["priorUnitsSold"], tropical["priorSamplesCount"]) == (35, 50)
+
+        # 10 of 50, not 35 of 50. Same as the main dashboard.
+        assert tropical["conversionPct"] == 20.0
+        assert tropical["conversionSampledBase"] == 50
+        assert (main["sold"], main["engagements"], main["pct"]) == (10, 50, 20.0)
+        # 20 of 50 before, not 35 of 50.
+        assert tropical["priorConversionPct"] == 40.0
+
+        [week] = tropical["weeklyTrend"]
+        assert (week["demos"], week["unitsSold"], week["samples"]) == (2, 35, 50)
+        assert week["conversionPct"] == 20.0
+
+        stores = {r["retailerName"]: r for r in tropical["topRetailers"]}
+        assert stores["Kroger"]["unitsSold"] == 25
+        assert stores["Kroger"]["conversionPct"] is None
+
+    @pytest.mark.asyncio
+    async def test_conversion_leaves_out_a_flavour_not_sampled_at_a_shared_demo(self):
+        """Two flavours sold at one demo, only one of them sampled there."""
+
+        def _seed():
+            heb = self._retailer("HEB #101")
+            for day_offset in (3, 40):
+                shared = self._demo(heb, day_offset, sold=10, samples=50)
+                self._add_cfv(shared, self.f_sold_lime, "8")
+                solo = self._make_event_and_custom_recap(
+                    retailer=heb, state=self.tx_state, day_offset=day_offset
+                )[1]
+                self._add_cfv(solo, self.f_sold_lime, "4")
+                recap_models.CustomRecapProductSample.objects.create(
+                    custom_recap=solo,
+                    product=self.lime,
+                    quantity=40,
+                    created_by=self.sys,
+                )
+
+        await sync_to_async(_seed)()
+        _card, items, _main = await self._rates()
+        lime = items[self.lime.id]
+        assert (lime["unitsSold"], lime["samplesCount"]) == (12, 40)
+        # 4 of 40, not 12 of 40, in this window and the one before.
+        assert lime["conversionPct"] == 10.0
+        assert lime["priorConversionPct"] == 10.0
+        assert items[self.tropical.id]["conversionPct"] == 20.0
+
+    def _form_field(self, name, field_type=None):
+        return recap_models.CustomField.objects.create(
+            name=name,
+            custom_recap_template=self.template,
+            custom_field_type=field_type or self.num_field_type,
+            recap_section=self.section,
+            created_by=self.sys,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("answers", "samples", "rate"),
+        [
+            # A dry demo counts against people engaged, and only them.
+            ({"Dry demo?": "Yes", "People engaged": "40"}, None, 38.9),
+            ({"Dry demo?": "Yes"}, None, 20.0),
+            ({"Dry demo?": "Yes", "Total consumers sampled": "30"}, None, 20.0),
+            ({"Dry demo?": "No", "People engaged": "40"}, None, 20.0),
+            # A typed 0 is an answer; a blank is not.
+            ({"Total samples given out": "0"}, 30, 20.0),
+            ({"Total samples given out": ""}, 30, 43.8),
+        ],
+    )
+    async def test_conversion_reads_the_form_as_the_main_dashboard_does(
+        self, answers, samples, rate
+    ):
+        """What the recap form says about who was sampled decides whether its
+        units count, in this window and the one before, and moves no total."""
+
+        def _seed():
+            fields = {
+                "Dry demo?": self._form_field("Dry demo?", self.text_field_type),
+                "People engaged": self._form_field("People engaged"),
+                "Total samples given out": self._form_field("Total samples given out"),
+                "Total consumers sampled": self.f_sampled,
+            }
+            heb = self._retailer("HEB #101")
+            for day_offset in (3, 40):
+                self._demo(heb, day_offset, sold=10, samples=50)
+                recap = self._demo(heb, day_offset, sold=25, samples=samples)
+                for name, value in answers.items():
+                    self._add_cfv(recap, fields[name], value)
+
+        await sync_to_async(_seed)()
+        card, items, main = await self._rates()
+        tropical = items[self.tropical.id]
+        assert main["pct"] == rate
+        assert card["retailers"][0]["conversionPct"] == rate
+        assert tropical["conversionPct"] == rate
+        assert tropical["priorConversionPct"] == rate
+        assert tropical["weeklyTrend"][0]["conversionPct"] == rate
+        assert tropical["topRetailers"][0]["conversionPct"] == rate
+        assert (tropical["unitsSold"], tropical["priorUnitsSold"]) == (35, 35)
+        sampled = 50 + (samples or int(answers.get("Total consumers sampled") or 0))
+        assert (tropical["samplesCount"], tropical["priorSamplesCount"]) == (
+            sampled,
+            sampled,
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_dry_demo_of_two_flavours_shares_its_people_engaged(self):
+        """One combined sold total at a dry demo: each flavour takes its share
+        of the units and of the people engaged."""
+
+        def _seed():
+            dry = self._form_field("Dry demo?", self.text_field_type)
+            engaged = self._form_field("People engaged")
+            heb = self._retailer("HEB #101")
+            for day_offset in (3, 40):
+                recap = self._make_event_and_custom_recap(
+                    retailer=heb, state=self.tx_state, day_offset=day_offset
+                )[1]
+                self._add_cfv(recap, dry, "Yes")
+                self._add_cfv(recap, engaged, "80")
+                self._add_cfv(recap, self.f_sold_total, "20")
+                for product in (self.tropical, self.lime):
+                    recap_models.CustomRecapProductSample.objects.create(
+                        custom_recap=recap,
+                        product=product,
+                        quantity=5,
+                        created_by=self.sys,
+                    )
+
+        await sync_to_async(_seed)()
+        _card, items, main = await self._rates()
+        assert (main["sold"], main["engagements"], main["pct"]) == (20, 80, 25.0)
+        for product in (self.tropical, self.lime):
+            item = items[product.id]
+            assert (item["samplesCount"], item["conversionSampledBase"]) == (5, 40)
+            assert item["conversionPct"] == 25.0
+            assert item["priorConversionPct"] == 25.0
+
+    def test_audit_command_old_rate_is_the_rate_before_the_samples_rule(self):
+        """The old rate divides by what was logged then, dry demos included."""
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        dry = self._form_field("Dry demo?", self.text_field_type)
+        engaged = self._form_field("People engaged")
+        heb = self._retailer("HEB #101")
+        self._demo(heb, 3, sold=10, samples=50)
+        self._add_cfv(self._demo(heb, 4, sold=5, samples=50), dry, "Yes")
+        counted = self._demo(heb, 5, sold=20)
+        self._add_cfv(counted, dry, "Yes")
+        self._add_cfv(counted, engaged, "50")
+
+        out = StringIO()
+        call_command("audit_sku_conversion", stdout=out)
+        # 35 of 100 before. Now 10 of 50 and 20 of 50 engaged, one demo out.
+        assert "Tropical Punch | 35.0% | 30.0% | 1" in out.getvalue()
+
+    def test_audit_command_lists_old_and_new_rates_without_writing(self):
+        from io import StringIO
+
+        from django.core.management import call_command
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        heb = self._retailer("HEB #101")
+        self._demo(heb, 3, sold=10, samples=50)
+        self._demo(heb, 4, sold=25)
+        # Over 100% with every demo in, so the old rate was blank.
+        lime_solo = self._make_event_and_custom_recap(
+            retailer=heb, state=self.tx_state, day_offset=3
+        )[1]
+        self._add_cfv(lime_solo, self.f_sold_lime, "4")
+        recap_models.CustomRecapProductSample.objects.create(
+            custom_recap=lime_solo, product=self.lime, quantity=40, created_by=self.sys
+        )
+        lime_dry = self._make_event_and_custom_recap(
+            retailer=heb, state=self.tx_state, day_offset=5, ambassador=self.ba
+        )[1]
+        self._add_cfv(lime_dry, self.f_sold_lime, "60")
+
+        out = StringIO()
+        with CaptureQueriesContext(connection) as queries:
+            call_command("audit_sku_conversion", stdout=out)
+        text = out.getvalue()
+        assert "Scorecard Beverage | Tropical Punch | 70.0% | 20.0% | 1" in text
+        assert "Scorecard Beverage | Classic Lime | no rate | 10.0% | 1" in text
+        assert "Other Brand" not in text
+        assert "1 affected, 2 products" in text
+        assert "Jordan" not in text and "Rivera" not in text
+        statements = [q["sql"].lstrip().upper() for q in queries.captured_queries]
+        assert "SET TRANSACTION READ ONLY" in statements
+        assert not [
+            q for q in statements if q.startswith(("INSERT", "UPDATE", "DELETE"))
+        ]
+
+        # A window with nothing left out lists nothing.
+        out = StringIO()
+        call_command(
+            "audit_sku_conversion",
+            "--tenant",
+            str(self.tenant.id),
+            "--start",
+            (self.today - timedelta(days=3)).isoformat(),
+            "--end",
+            self.end,
+            stdout=out,
+        )
+        assert "1 brands checked, 0 affected, 0 products" in out.getvalue()

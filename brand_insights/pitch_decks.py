@@ -318,6 +318,7 @@ def _build_deck_snapshot(
     stores_activated = sum(1 for r in rows if int(r["visit_count"]) > 0)
     total_samples = sum(int(r["samples_distributed"] or 0) for r in rows)
     total_rep_units = sum(int(r["rep_observed_units"] or 0) for r in rows)
+    rated_units, rate_base = int(report["rated_units"]), int(report["rate_base"])
 
     adj_values = [
         int(r["adjusted_register_units"])
@@ -457,12 +458,12 @@ def _build_deck_snapshot(
         float(
             min(
                 Decimal("100.0"),
-                ((Decimal(total_rep_units) / Decimal(total_samples)) * Decimal("100")).quantize(
+                ((Decimal(rated_units) / Decimal(rate_base)) * Decimal("100")).quantize(
                     Decimal("0.1"), rounding=ROUND_HALF_UP
                 ),
             )
         )
-        if total_samples > 0 and total_rep_units > 0
+        if rate_base > 0 and rated_units > 0
         else None
     )
 
@@ -473,6 +474,8 @@ def _build_deck_snapshot(
         "repObservedUnits": total_rep_units,
         "unitsPerDemo": units_per_demo,
         "conversionPct": conversion_pct,
+        # What the rate divides by; a deck saved before this has no such key.
+        "conversionBase": rate_base if conversion_pct is not None else None,
         "adjustedRegisterUnits": total_adj_units,
         "incrementalLiftUnits": (
             str(quantize_money(total_lift)) if has_lift else None
@@ -526,6 +529,7 @@ def _build_deck_snapshot(
             kpis["repObservedUnits"] = native["repObservedUnits"]
             kpis["unitsPerDemo"] = native["unitsPerDemo"]
             kpis["conversionPct"] = native["conversionPct"]
+            kpis["conversionBase"] = native["conversionBase"]
             retailer_breakdown = native["retailerBreakdown"]
             top_store_wins = native["topStoreWins"]
             footprint = native["footprint"]

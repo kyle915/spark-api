@@ -5165,7 +5165,8 @@ TOOLS: dict[str, Tool] = {
             "SKU scorecard",
             "Per-SKU performance for the connected brand over a date range (default "
             "last 90 days): demos run, samples handed out, units sold, units per demo, "
-            "conversion %, conversion_sampled_base, period-over-period conversion_delta_pp "
+            "conversion % (the program's own rate by product: retail and on-premise demos "
+            "only), conversion_sampled_base, period-over-period conversion_delta_pp "
             "and units_delta_pct, first-time shopper %, cached shopper feedback themes, "
             "and top performing retailers per SKU.",
             {

@@ -334,6 +334,8 @@ def product_facts(
     """Per catalog product: ``label``, ``samples`` handed out, the number of
     ``recaps`` that logged it, and, only where recaps carry a per-product
     "Units sold: <product>" line for it, ``sold`` and ``sold_recaps``.
+    ``unrated_sold`` is the part of ``sold`` from recaps that logged no
+    samples of it, which a rate leaves out.
 
     Most templates log purchases as one total, not per product. For those
     ``sold`` is None: a per-product sales figure is never derived from a
@@ -360,6 +362,7 @@ def product_facts(
                     "recap_ids": set(),
                     "sold": None,
                     "sold_recaps": 0,
+                    "unrated_sold": 0,
                 },
             )
             bucket["samples"] += qty
@@ -468,10 +471,10 @@ def product_facts(
                 chains=chains,
                 distributor_ids=distributor_ids,
             )
-            .values_list("custom_field__name", "value")
+            .values_list("custom_recap_id", "custom_field__name", "value")
             .iterator()
         )
-        for name, value in lines:
+        for recap_id, name, value in lines:
             label = _SOLD_SKU_LINE_RE.split(name or "", maxsplit=1)[-1]
             product = by_name.get(" ".join(label.split()).casefold())
             parsed = _parse_recap_int(value)
@@ -479,6 +482,8 @@ def product_facts(
                 continue
             product["sold"] = (product["sold"] or 0) + max(0, parsed)
             product["sold_recaps"] += 1
+            if ("custom_recap_id", recap_id) not in product["recap_ids"]:
+                product["unrated_sold"] += max(0, parsed)
 
     out = []
     for product in products.values():
@@ -489,6 +494,7 @@ def product_facts(
                 "recaps": len(product["recap_ids"]),
                 "sold": product["sold"],
                 "sold_recaps": product["sold_recaps"],
+                "unrated_sold": product["unrated_sold"],
             }
         )
     out.sort(key=lambda p: (-p["samples"], p["label"].casefold()))

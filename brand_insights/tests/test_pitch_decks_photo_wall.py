@@ -223,6 +223,8 @@ class PitchDeckPhotoWallTests(TransactionTestCase):
             "pos_available": False,
             "total_visits": 2,
             "total_supported_cost": cost,
+            "rated_units": 12,
+            "rate_base": 40,
             "rows": [
                 {
                     "store_key": "sprouts:101",
@@ -312,6 +314,9 @@ class PitchDeckPhotoWallTests(TransactionTestCase):
         self.assertEqual(payload["title"], "Sprouts Line Review")
         self.assertNotIn("totalSupportedCost", payload["kpis"])
         self.assertFalse(payload["kpis"]["includeCosts"])
+        self.assertEqual(
+            (payload["kpis"]["conversionPct"], payload["kpis"]["conversionBase"]), (30.0, 40)
+        )
         for row in payload["retailerBreakdown"]:
             self.assertNotIn("supportedCost", row)
         self.assertGreaterEqual(len(payload["photos"]), 1)
@@ -757,6 +762,14 @@ class PitchDeckPhotoWallTests(TransactionTestCase):
         self.assertEqual(payload["kpis"]["repObservedUnits"], 28)
         self.assertEqual(payload["kpis"]["unitsPerDemo"], 28.0)
         self.assertEqual(payload["kpis"]["conversionPct"], 35.0)
+        self.assertEqual(payload["kpis"]["conversionBase"], 80)
+        # A deck saved before the base was kept shows its numbers as saved.
+        del deck.snapshot_payload["kpis"]["conversionBase"]
+        deck.save(update_fields=["snapshot_payload"])
+        deck.refresh_from_db()
+        saved = unlocked_pitch_deck_payload(deck)["kpis"]
+        self.assertEqual(saved["conversionPct"], 35.0)
+        self.assertNotIn("conversionBase", saved)
 
         sku_names = [s["skuName"] for s in payload["winningSkus"]]
         self.assertEqual(sku_names, ["Severed Lime"])

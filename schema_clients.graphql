@@ -270,6 +270,7 @@ type ActivationPlanMarketRow {
   verified: Int!
   samples: Int!
   unitsSold: Int!
+  conversionPct: Float
 }
 
 type ActivationPlanOutcomeSummary {
@@ -281,6 +282,8 @@ type ActivationPlanOutcomeSummary {
   actualSpend: Float!
   pendingApprovalCount: Int!
   channelCounts: [ActivationPlanChannelCount!]!
+  conversionUnits: Int!
+  conversionBase: Int!
 }
 
 type ActivationPlanPhotoRow {

@@ -708,6 +708,271 @@ class TestPlanResults(EventsGraphQLTestCase):
         assert theirs.errors
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("who", ["marketer", "admin"])
+    async def test_plan_conversion_leaves_out_units_with_nobody_sampled(self, who):
+        """Units count toward the rate only on recaps that sampled someone.
+        Units sold and consumers sampled still add up every recap."""
+
+        def _seed():
+            activation = em.ActivationPlan.objects.create(
+                tenant=self.tenant, name="Fall demos", created_by=self.sys
+            )
+            request = self._plan().request
+            em.Request.objects.filter(pk=request.pk).update(activation_plan=activation)
+            event = self._event(request=request)
+            for sampled, sold in (("50", "10"), (None, "25")):
+                recap = rm.CustomRecap.objects.create(
+                    name="Demo", event=event, tenant=self.tenant,
+                    custom_recap_template=self.template, ambassador=self.ba,
+                    approved=True, created_by=self.sys,
+                )
+                if sampled:
+                    self._field(recap, "How many TOTAL consumers did you sample?", sampled)
+                self._field(recap, "Total cans sold", sold)
+            return str(activation.uuid)
+
+        plan_uuid = await sync_to_async(_seed)()
+        res = await self._execute_mutation(
+            """
+            query Plan($uuid: String!) {
+              activationPlan(uuid: $uuid) {
+                outcomes { consumersSampled unitsSold conversionPct }
+              }
+              activationPlanResults(uuid: $uuid) {
+                kpis { consumersSampled unitsSold conversionPct }
+                topVenues { consumersSampled unitsSold conversionPct }
+              }
+            }
+            """,
+            {"uuid": plan_uuid},
+            user=getattr(self, who),
+        )
+        assert res.errors is None, res.errors
+        results = res.data["activationPlanResults"]
+        shown = [
+            res.data["activationPlan"]["outcomes"],
+            results["kpis"],
+            *results["topVenues"],
+        ]
+        # 10 of 50, not 35 of 50.
+        assert shown == [
+            {"consumersSampled": 50, "unitsSold": 35, "conversionPct": 20.0}
+        ] * 3
+
+    @pytest.mark.asyncio
+    async def test_plan_conversion_reads_the_recap_form_as_the_dashboard_does(self):
+        """A dry demo counts against people engaged, and a typed 0 leaves that
+        recap's units out of the rate. The totals add up every recap."""
+
+        def _seed():
+            activation = em.ActivationPlan.objects.create(
+                tenant=self.tenant, name="Fall demos", created_by=self.sys
+            )
+            request = self._plan().request
+            em.Request.objects.filter(pk=request.pk).update(activation_plan=activation)
+            event = self._event(request=request)
+            product = em.Product.objects.filter(tenant=self.tenant).first()
+            sampled = "How many TOTAL consumers did you sample?"
+            for answers, samples in (
+                ({sampled: "50", "Total cans sold": "10"}, 0),
+                (
+                    {
+                        "Dry demo?": "Yes",
+                        "People engaged": "50",
+                        "Total cans sold": "25",
+                    },
+                    0,
+                ),
+                ({"Dry demo?": "Yes", "Total cans sold": "7"}, 20),
+                ({sampled: "0", "Total cans sold": "8"}, 20),
+            ):
+                recap = rm.CustomRecap.objects.create(
+                    name="Demo", event=event, tenant=self.tenant,
+                    custom_recap_template=self.template, ambassador=self.ba,
+                    approved=True, created_by=self.sys,
+                )
+                for name, value in answers.items():
+                    self._field(recap, name, value)
+                if samples:
+                    rm.CustomRecapProductSample.objects.create(
+                        custom_recap=recap, product=product,
+                        quantity=samples, created_by=self.sys,
+                    )
+            return str(activation.uuid)
+
+        plan_uuid = await sync_to_async(_seed)()
+        res = await self._execute_mutation(
+            """
+            query Plan($uuid: String!) {
+              activationPlan(uuid: $uuid) {
+                outcomes { consumersSampled unitsSold conversionPct }
+              }
+              activationPlanResults(uuid: $uuid) {
+                kpis { consumersSampled unitsSold conversionPct }
+                topVenues { consumersSampled unitsSold conversionPct }
+              }
+            }
+            """,
+            {"uuid": plan_uuid},
+            user=self.marketer,
+        )
+        assert res.errors is None, res.errors
+        results = res.data["activationPlanResults"]
+        shown = [
+            res.data["activationPlan"]["outcomes"],
+            results["kpis"],
+            *results["topVenues"],
+        ]
+        # 35 of 100: 10 of 50 sampled, and 25 of the 50 engaged at a dry demo.
+        assert shown == [
+            {"consumersSampled": 50, "unitsSold": 50, "conversionPct": 35.0}
+        ] * 3
+
+    def test_plan_conversion_divides_by_what_the_dashboard_divides_by(self):
+        """Samples given out come before people sampled, and total engagements
+        are the last resort, on both kinds of recap."""
+        from events.activation_plans import (
+            _build_plan_results_uncached,
+            _outcomes_by_plan_ids,
+        )
+        from recaps.tenant_overview import custom_conversion_rows
+
+        activation = em.ActivationPlan.objects.create(
+            tenant=self.tenant, name="Fall demos", created_by=self.sys
+        )
+        request = self._plan().request
+        em.Request.objects.filter(pk=request.pk).update(activation_plan=activation)
+        event = self._event(request=request)
+        ids = []
+        for answers, engaged in (
+            (
+                {
+                    "Total samples given out": "80",
+                    "How many TOTAL consumers did you sample?": "40",
+                    "Total cans sold": "10",
+                },
+                0,
+            ),
+            ({"Total cans sold": "10"}, 40),
+        ):
+            recap = rm.CustomRecap.objects.create(
+                name="Demo", event=event, tenant=self.tenant,
+                custom_recap_template=self.template, ambassador=self.ba,
+                approved=True, total_engagements=engaged, created_by=self.sys,
+            )
+            for name, value in answers.items():
+                self._field(recap, name, value)
+            ids.append(recap.id)
+        assert [r["base"] for r in custom_conversion_rows(ids)] == [80, 40]
+        rm.Recap.objects.create(
+            name="Demo", event=event, approved=True, products_sold=10,
+            total_engagements=30, created_by=self.sys,
+        )
+
+        listed = _outcomes_by_plan_ids([activation.id], approved_only=True)[activation.id]
+        page = _build_plan_results_uncached(activation, approved_only=True)
+        # 30 of 150.
+        assert [
+            r.conversion_pct for r in (listed, page.kpis, *page.top_venues)
+        ] == [20.0] * 3
+        assert (listed.consumers_sampled, listed.units_sold) == (40, 30)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("who", ["marketer", "admin"])
+    async def test_plan_list_and_markets_say_what_the_rate_divides_by(self, who):
+        """Each plan sends its counted units and what they are divided by, so
+        several plans add up. The market rows add up to the plan's own rate."""
+        sampled = "How many TOTAL consumers did you sample?"
+        dry = {"Dry demo?": "Yes", "People engaged": "50", "Total cans sold": "25"}
+
+        def _seed():
+            states = {
+                code: em.State.objects.create(name=code, code=code, created_by=self.sys)
+                for code in ("AA", "BB", "CC", "DD")
+            }
+            uuids = {}
+            for name, stops in (
+                (
+                    "Fall demos",
+                    (
+                        ("AA", {sampled: "50", "Total cans sold": "10"}),
+                        ("AA", dry),
+                        ("BB", {sampled: "100", "Total cans sold": "20"}),
+                        # A typed 0 and a stop with no recap: nothing to divide by.
+                        ("CC", {sampled: "0", "Total cans sold": "8"}),
+                        ("DD", None),
+                    ),
+                ),
+                ("Spring demos", (("AA", {sampled: "40", "Total cans sold": "4"}),)),
+                ("Nothing filed", ()),
+            ):
+                activation = em.ActivationPlan.objects.create(
+                    tenant=self.tenant, name=name, created_by=self.sys
+                )
+                uuids[name] = str(activation.uuid)
+                for n, (state, answers) in enumerate(stops):
+                    request = self._plan(name=f"{name} {n}").request
+                    em.Request.objects.filter(pk=request.pk).update(
+                        activation_plan=activation, state=states[state]
+                    )
+                    if answers is None:
+                        continue
+                    recap = rm.CustomRecap.objects.create(
+                        name="Demo", event=self._event(request=request),
+                        tenant=self.tenant, custom_recap_template=self.template,
+                        ambassador=self.ba, approved=True, created_by=self.sys,
+                    )
+                    for question, value in answers.items():
+                        self._field(recap, question, value)
+            return uuids
+
+        uuids = await sync_to_async(_seed)()
+        res = await self._execute_mutation(
+            """
+            query Plans($tenantId: ID, $uuid: String!) {
+              activationPlans(tenantId: $tenantId) {
+                name
+                outcomes { unitsSold conversionPct conversionUnits conversionBase }
+              }
+              activationPlanResults(uuid: $uuid) {
+                kpis { unitsSold conversionPct }
+                byMarket { market planned unitsSold conversionPct }
+              }
+            }
+            """,
+            {"tenantId": str(self.tenant.id), "uuid": uuids["Fall demos"]},
+            user=getattr(self, who),
+        )
+        assert res.errors is None, res.errors
+        listed = {p["name"]: p["outcomes"] for p in res.data["activationPlans"]}
+        assert listed == {
+            "Fall demos": {
+                "unitsSold": 63, "conversionPct": 27.5,
+                "conversionUnits": 55, "conversionBase": 200,
+            },
+            "Spring demos": {
+                "unitsSold": 4, "conversionPct": 10.0,
+                "conversionUnits": 4, "conversionBase": 40,
+            },
+            "Nothing filed": {
+                "unitsSold": 0, "conversionPct": None,
+                "conversionUnits": 0, "conversionBase": 0,
+            },
+        }
+        results = res.data["activationPlanResults"]
+        assert results["kpis"] == {"unitsSold": 63, "conversionPct": 27.5}
+        # 35 of 100 and 20 of 100 are the plan's 55 of 200.
+        assert {
+            m["market"]: (m["planned"], m["unitsSold"], m["conversionPct"])
+            for m in results["byMarket"]
+        } == {
+            "AA": (2, 35, 35.0),
+            "BB": (1, 20, 20.0),
+            "CC": (1, 8, None),
+            "DD": (1, 0, None),
+        }
+
+    @pytest.mark.asyncio
     async def test_approve_mutation_auto_attaches_without_extra_mail(self):
         plan = await sync_to_async(self._plan)()
         event = await sync_to_async(self._event)(request=plan.request)

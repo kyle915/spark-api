@@ -321,6 +321,10 @@ jobs:
       # from the previous deploy would otherwise leave the new
       # revision at 0%.
       #
+      # Two processors since Dec 23, 2026: one for each Hypercorn worker. One
+      # dashboard sends about 54 requests, and with one processor they waited
+      # for each other. The notes below are from when it had one.
+      #
       # Right-sized to 1 vCPU / 2 GiB with --min-instances 1 (keeps one warm
       # container to eliminate cold-start & DB pool spin-up latency)
       # and --cpu-boost: 1 vCPU captures ~90% of the compute savings while
@@ -355,7 +359,7 @@ jobs:
               --source . \
               --region "$GCP_REGION" \
               --project "$GCP_PROJECT_ID" \
-              --cpu 1 \
+              --cpu 2 \
               --memory 2Gi \
               --min-instances 1 \
               --max-instances 10 \
