@@ -31,6 +31,7 @@ from brand_insights.pitch_decks import (
     unlocked_pitch_deck_payload,
     verify_passcode,
 )
+from utils import security_log
 from utils.abuse.identity import client_ip
 from utils.abuse.limiter import hit
 
@@ -166,15 +167,18 @@ def _public_pitch_deck_sync(request: HttpRequest, token: str) -> JsonResponse:
             status,
         )
 
+    security_log.note_record(deck)
     try:
         if deck.has_passcode:
             supplied = _read_passcode(request)
             if not supplied:
+                security_log.note(result="locked")
                 return _json_ok(locked_pitch_deck_preview(deck), locked=True)
             throttled = _passcode_throttled(request, token)
             if throttled is not None:
                 return throttled
             if not verify_passcode(supplied, deck.passcode_hash):
+                security_log.note(reason="wrong_passcode")
                 return _json_error(
                     "passcode_required",
                     "Incorrect passcode.",
@@ -186,7 +190,7 @@ def _public_pitch_deck_sync(request: HttpRequest, token: str) -> JsonResponse:
         )
         return _json_ok(payload, locked=False)
     except Exception:  # noqa: BLE001
-        logger.exception("public pitch deck failed token=%s", token[:12])
+        logger.exception("public pitch deck failed deck=%s", deck.pk)
         return _json_error(
             "server_error",
             "Could not load this Buyer Pitch Deck right now.",
@@ -290,7 +294,7 @@ def send_public_buyer_inquiry(
         _BuyerInquiryMailer().send()
         return True
     except Exception:  # noqa: BLE001
-        logger.exception("buyer inquiry email failed brand=%s", brand_name)
+        logger.exception("buyer inquiry email failed")
         return False
 
 
@@ -334,6 +338,7 @@ def public_pitch_inquiry_view(request: HttpRequest, token: str) -> JsonResponse:
             "This Buyer Pitch Deck link is no longer active.",
             status,
         )
+    security_log.note_record(deck)
     ip = client_ip(request)
     ip_lim = hit(f"pitch_inquiry_ip:{ip}", limit=10, window_seconds=3600)
     tok_lim = hit(f"pitch_inquiry_tok:{token[:24]}", limit=20, window_seconds=3600)

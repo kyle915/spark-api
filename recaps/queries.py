@@ -20,6 +20,7 @@ from django.db.models.functions import Coalesce, Concat
 
 from recaps import types
 from recaps import models
+from recaps.aggregates import client_can_open, client_open_q
 from events import types as event_types
 from events.distributor_scope import (
     caller_distributor_ids,
@@ -42,6 +43,7 @@ from recaps.inputs import (
     RecapFiltersInput,
     TypeOfGoodFiltersInput,
 )
+from utils import security_log
 from utils.db import run_offthread
 from utils.graphql.ba_privacy import fits_short_ba_name, resolve_ba_viewer
 from utils.graphql.permissions import (
@@ -1529,6 +1531,7 @@ async def _assert_caller_authorized_to_read_recap_tenant(
     login also has to have the recap's event."""
     if user is None:
         raise GraphQLError("Authentication required.")
+    security_log.note_brand(tenant_id)
 
     role_slug, is_staff, is_super, email = await resolve_request_user_access(
         user, request=request
@@ -1542,6 +1545,7 @@ async def _assert_caller_authorized_to_read_recap_tenant(
     try:
         await run_offthread(user.get_tenant, tenant_id=tenant_id)
     except Exception:
+        security_log.note_no()
         raise GraphQLError("Recap not found.")
 
     def _own_event() -> bool:
@@ -1549,6 +1553,7 @@ async def _assert_caller_authorized_to_read_recap_tenant(
         return distributor_has_event(distributor_ids, event_id)
 
     if not await run_offthread(_own_event):
+        security_log.note_no()
         raise GraphQLError("Recap not found.")
 
 
@@ -1624,7 +1629,7 @@ async def _legacy_recaps_list_queryset(
     if filters and filters.shared is not None and not client_only:
         queryset = queryset.filter(shared_at__isnull=not filters.shared)
     if client_only:
-        queryset = queryset.filter(archived_at__isnull=True)
+        queryset = queryset.filter(client_open_q())
     elif filters and filters.archived is not None:
         queryset = queryset.filter(archived_at__isnull=not filters.archived)
     if filters and filters.has_client_feedback is not None:
@@ -1751,7 +1756,7 @@ async def _custom_recaps_list_queryset(
     if filters and filters.shared is not None and not client_only:
         queryset = queryset.filter(shared_at__isnull=not filters.shared)
     if client_only:
-        queryset = queryset.filter(archived_at__isnull=True)
+        queryset = queryset.filter(client_open_q())
     elif filters and filters.archived is not None:
         queryset = queryset.filter(archived_at__isnull=not filters.archived)
     if filters and filters.needs_store_map and not client_only:
@@ -2054,12 +2059,11 @@ class RecapQueries:
             # Client-only users never see unapproved drafts. Return None
             # rather than raising — same posture as the tenant mismatch
             # above, so we don't leak the existence of in-flight work.
-            # Archived is the same gate (parked, not client-visible).
-            if await _is_client_only_user(info):
-                if not getattr(recap, "approved", False):
-                    return None
-                if getattr(recap, "archived_at", None) is not None:
-                    return None
+            # Archived, or on a deleted request, is the same gate.
+            if await _is_client_only_user(info) and not await run_offthread(
+                client_can_open, recap
+            ):
+                return None
             return recap
         except GraphQLError:
             return None
@@ -2269,13 +2273,12 @@ class RecapQueries:
                 request=getattr(getattr(info, "context", None), "request", None),
             )
             # Hide unapproved drafts from client-only users — same
-            # posture as the legacy Recap resolver above. Archived is
-            # the same gate (parked, not client-visible).
-            if await _is_client_only_user(info):
-                if not getattr(record, "approved", False):
-                    return None
-                if getattr(record, "archived_at", None) is not None:
-                    return None
+            # posture as the legacy Recap resolver above. Archived, or
+            # on a deleted request, is the same gate.
+            if await _is_client_only_user(info) and not await run_offthread(
+                client_can_open, record
+            ):
+                return None
             return record
         except GraphQLError:
             return None

@@ -1457,16 +1457,14 @@ class WeeklySummaryMutations:
                     ok = mailer.send()
                 except Exception:  # noqa: BLE001
                     logger.exception(
-                        "send_weekly_client_summary failed to=%s id=%s",
-                        recipient,
+                        "send_weekly_client_summary failed id=%s",
                         rid,
                     )
                     continue
                 # False = provider rejected; None = nothing to send (skip).
                 if ok is False:
                     logger.error(
-                        "send_weekly_client_summary provider rejected to=%s id=%s",
-                        recipient,
+                        "send_weekly_client_summary provider rejected id=%s",
                         rid,
                     )
                     continue

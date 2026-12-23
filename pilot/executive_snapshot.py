@@ -24,10 +24,12 @@ from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
 
+from django.db.models import Sum
 from django.utils import timezone
 
 from pilot.models import ExecutiveSnapshotConfig
 from pilot.permissions import ResolvedWorkspaceAccess, log_workspace_audit
+from pilot.report_mail import over_daily_limit
 from tenants.models import Tenant, parse_recipient_emails
 
 logger = logging.getLogger(__name__)
@@ -266,16 +268,11 @@ def _top_converting_doors_for_window(
             (row["custom_field__name"] or "", str(row["value"] or ""))
         )
 
-    sample_totals: dict[int, tuple[int, int]] = {}
-    for row in CustomRecapProductSample.objects.filter(
-        custom_recap_id__in=recap_ids
-    ).values("custom_recap_id", "samples_given", "units_sold"):
-        rid = row["custom_recap_id"]
-        prev_s, prev_u = sample_totals.get(rid, (0, 0))
-        sample_totals[rid] = (
-            prev_s + int(row["samples_given"] or 0),
-            prev_u + int(row["units_sold"] or 0),
-        )
+    samples_given: dict[int, int] = dict(
+        CustomRecapProductSample.objects.filter(custom_recap_id__in=recap_ids)
+        .values_list("custom_recap_id")
+        .annotate(total=Sum("quantity"))
+    )
 
     aliases = accepted_alias_map(tenant_id)
     by_store: dict[str, dict[str, Any]] = {}
@@ -307,11 +304,11 @@ def _top_converting_doors_for_window(
         market = f"{city}, {state_code}" if city and state_code else (city or state_code or "")
 
         pairs = field_map.get(recap.id, [])
-        sampled_from_fields = int(_consumers_sampled_from_fields(pairs) or 0)
-        sold_from_fields = int(_sold_units_from_fields(pairs) or 0)
-        prod_samples, prod_sold = sample_totals.get(recap.id, (0, 0))
-        sampled = max(sampled_from_fields, prod_samples)
-        sold = max(sold_from_fields, prod_sold)
+        # People sampled, or else the samples handed out, like the headline.
+        sampled = int(_consumers_sampled_from_fields(pairs) or 0) or (
+            samples_given.get(recap.id) or 0
+        )
+        sold = int(_sold_units_from_fields(pairs) or 0)
 
         key = f"{store_name.lower()}|{state_code}"
         bucket = by_store.setdefault(
@@ -974,6 +971,20 @@ def send_executive_snapshot_email(
             "month_label": data["month_label"],
         }
 
+    refusal = over_daily_limit(tenant, recipients)
+    if refusal:
+        if not override_email:
+            cfg.last_send_status = "failed"
+            cfg.last_send_error = refusal
+            cfg.save(update_fields=["last_send_status", "last_send_error", "updated_at"])
+        return {
+            "status": "skipped_limit",
+            "reason": refusal,
+            "recipients": [],
+            "month_key": month_key,
+            "month_label": data["month_label"],
+        }
+
     pdf_bytes: bytes | None = None
     try:
         pdf_bytes = render_executive_snapshot_pdf(data)
@@ -1040,7 +1051,11 @@ def run_monthly_executive_snapshots(
     year: int | None = None,
     month: int | None = None,
 ) -> dict[str, Any]:
-    """Run the 1st-of-month Executive Snapshot job across all opted-in active brands."""
+    """Run the 1st-of-month Executive Snapshot job across all opted-in active brands.
+
+    A brand whose snapshot cannot be built is marked failed and the rest still
+    go out. Its month is not marked sent, so the next run tries it again.
+    """
     qs = ExecutiveSnapshotConfig.objects.select_related("tenant").filter(
         enabled=True,
         tenant__in=Tenant.active(),
@@ -1057,13 +1072,23 @@ def run_monthly_executive_snapshots(
     }
     for cfg in qs.iterator():
         summary["checked"] += 1
-        res = send_executive_snapshot_email(
-            cfg.tenant,
-            year=year,
-            month=month,
-            force=force,
-            dry_run=dry_run,
-        )
+        try:
+            res = send_executive_snapshot_email(
+                cfg.tenant,
+                year=year,
+                month=month,
+                force=force,
+                dry_run=dry_run,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Executive Snapshot failed for tenant=%s", cfg.tenant.id)
+            res = {"status": "failed", "error": str(exc)[:240]}
+            if not dry_run:
+                cfg.last_send_status = "failed"
+                cfg.last_send_error = "The snapshot could not be built."
+                cfg.save(
+                    update_fields=["last_send_status", "last_send_error", "updated_at"]
+                )
         st = res.get("status", "failed")
         if st in {"sent", "dry_run"}:
             summary["sent"] += 1

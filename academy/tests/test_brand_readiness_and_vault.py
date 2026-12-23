@@ -12,6 +12,7 @@ import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db.models import Exists, OuterRef, Q
 from django.test import Client
+from gqlauth.jwt.types_ import TokenType
 
 from academy.models import (
     BrandCertification,
@@ -299,7 +300,7 @@ class TestBrandReadinessAndCredentialVault(AmbassadorsGraphQLTestCase):
         assert self.ambassador.id in cert_ids
         assert not recert_ids
 
-        # 4. Missing required alcohol_cert until uploaded via public endpoint
+        # 4. Missing required alcohol_cert until the ambassador adds it
         assert missing_required_credentials(
             self.tenant.id, ambassador=self.ambassador
         ) == [DocumentType.ALCOHOL_CERT]
@@ -314,11 +315,9 @@ class TestBrandReadinessAndCredentialVault(AmbassadorsGraphQLTestCase):
                     "docType": "alcohol_cert",
                     "title": "TX TABC Certificate",
                     "expiresOn": (date.today() + timedelta(days=180)).isoformat(),
-                    "name": "Alex Rivera",
-                    "email": "ready-ba@test.com",
-                    "phone": "5125550199",
                     "file": fake_pdf,
                 },
+                HTTP_AUTHORIZATION=f"JWT {TokenType.from_user(self.ba_user).token}",
             )
         assert up_res.status_code == 200, up_res.content
         assert mock_upload.called

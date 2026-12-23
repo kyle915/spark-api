@@ -826,11 +826,10 @@ def change_checkin_store(
         )
 
     logger.info(
-        "checkin store change event=%s ambassador=%s %r -> %r km=%s override=%s created_retailer=%s",
+        "checkin store change event=%s ambassador=%s change=%s km=%s override=%s created_retailer=%s",
         event.id,
         ambassador.id,
-        from_address,
-        address,
+        change.id,
         change.distance_km,
         change.far_override,
         change.created_retailer,

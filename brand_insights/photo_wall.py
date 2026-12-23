@@ -7,7 +7,7 @@ Pitch Deck" toggle that feeds directly into shareable Buyer Pitch Decks.
 Strict multi-tenant isolation:
 - Non-staff callers are bound to their authorized workspace tenant via
   ``ResolvedWorkspaceAccess``.
-- Only photos attached to approved, non-archived recaps of that tenant are
+- Only photos attached to recaps the brand can open (``client_open_q``) are
   eligible; receipt / paperwork categories are always excluded.
 - Provider-scoped users see only photos from their assigned events and
   cannot mutate brand-wide pitch deck pins.
@@ -24,6 +24,7 @@ from brand_insights.models import PhotoWallPin
 from events.models import Event
 from events.retailer_aliases import split_store_number
 from pilot.permissions import ResolvedWorkspaceAccess, log_workspace_audit
+from recaps.aggregates import client_open_q
 from recaps.models import (
     CustomRecapFile,
     CustomRecapProductSample,
@@ -32,7 +33,6 @@ from recaps.models import (
 from recaps.photo_gallery import MAX_PAGE, _IMAGE_SUFFIXES, _image_url
 from recaps.photo_picks import _related
 from recaps.tenant_overview import (
-    _approved_only,
     _filter_event_window,
     _inclusive_dates_to_window,
 )
@@ -58,10 +58,8 @@ def _base_photo_wall_queryset(
     access: ResolvedWorkspaceAccess | None = None,
 ):
     qs = CustomRecapFile.objects.filter(
-        custom_recap__tenant_id=tenant_id,
-        custom_recap__archived_at__isnull=True,
+        client_open_q("custom_recap__"), custom_recap__tenant_id=tenant_id
     ).exclude(library_tag__status="excluded")
-    qs = _approved_only(qs, "custom_recap__")
     qs = qs.exclude(
         file_recap_category__name__iregex=_PAPERWORK_CATEGORY_RE.pattern
     )
@@ -327,9 +325,8 @@ def list_pinned_photo_refs(access: ResolvedWorkspaceAccess) -> list[dict[str, st
     """Return slim pinned photo refs for this brand in 1 indexed query."""
     qs = (
         PhotoWallPin.objects.filter(
+            client_open_q("custom_recap_file__custom_recap__"),
             tenant_id=access.tenant.id,
-            custom_recap_file__custom_recap__approved=True,
-            custom_recap_file__custom_recap__archived_at__isnull=True,
         )
         .select_related("custom_recap_file__custom_recap")
         .order_by("display_order", "-created_at")
@@ -487,12 +484,14 @@ def resolve_deck_photos(
     period_start: date | None = None,
     period_end: date | None = None,
     max_photos: int = MAX_PINNED_PHOTOS_PER_DECK,
+    skip_missing: bool = False,
 ) -> tuple[list[int], list[dict[str, Any]]]:
     """Validate and resolve the buyer-safe photo list for a BuyerPitchDeck.
 
     When ``requested_photo_ids`` is provided, every ID is strictly validated to
     belong to ``tenant_id`` (approved, non-archived, non-paperwork); any cross-
-    tenant or unapproved ID raises ``PermissionError``.
+    tenant or unapproved ID raises ``PermissionError``. ``skip_missing`` leaves
+    those out instead, for a deck or album saved before a recap was taken down.
     When ``requested_photo_ids`` is ``None``, uses matching pinned ``PhotoWallPin``
     photos first and auto-curates approved booth/shelf field photos when fewer
     than 6 matching pinned photos exist for the requested scope.
@@ -528,11 +527,11 @@ def resolve_deck_photos(
             )
         )
         by_id = {r.id: r for r in eligible_rows}
-        if len(by_id) != len(parsed_ids):
+        if len(by_id) != len(parsed_ids) and not skip_missing:
             raise PermissionError(
                 "One or more selected photos do not belong to this brand or are not approved."
             )
-        ordered_rows = [by_id[pid] for pid in parsed_ids]
+        ordered_rows = [by_id[pid] for pid in parsed_ids if pid in by_id]
     else:
         aliases = accepted_alias_map(tenant_id) if scoped else {}
         pin_ids = [p.custom_recap_file_id for p in pins[:cap]]

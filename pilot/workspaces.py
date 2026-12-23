@@ -311,6 +311,9 @@ def invite_workspace_member(
     can_approve_finance: bool = False,
     can_approve_spend: bool = False,
 ) -> WorkspaceInvitation:
+    from tenants.invited_logins import start_over_if_unconfirmed
+    from tenants.mutations import _client_invite_mailer, _ensure_verified
+
     if not access.is_brand_admin:
         raise PermissionError(
             "Only brand administrators can invite users or agencies."
@@ -319,7 +322,7 @@ def invite_workspace_member(
     if not clean_email or "@" not in clean_email:
         raise ValueError("A valid email address is required.")
     _validate_role_and_provider(workspace_role, provider)
-    ensure_workspace_profile(access.tenant)
+    profile = ensure_workspace_profile(access.tenant)
 
     if workspace_role in WorkspaceMembership.PROVIDER_ROLES or (
         workspace_role == WorkspaceMembership.ROLE_VIEWER
@@ -351,6 +354,7 @@ def invite_workspace_member(
     # as well so they can switch into the workspace immediately upon next login.
     existing_user = User.objects.filter(email__iexact=clean_email).first()
     if existing_user is not None:
+        started_over = start_over_if_unconfirmed(existing_user)
         upsert_workspace_membership(
             access,
             target_user=existing_user,
@@ -366,6 +370,17 @@ def invite_workspace_member(
         invitation.save(
             update_fields=["status", "accepted_by", "accepted_at", "updated_at"]
         )
+        if started_over:
+            # They have no password yet, so they get the email a new client gets.
+            # The name of a self-started workspace stays out of it: anyone can
+            # type one.
+            _ensure_verified(existing_user)
+            self_started = profile.mode == WorkspaceProfile.MODE_SELF_SERVE
+            mailer = _client_invite_mailer(
+                existing_user,
+                tenant_name=None if self_started else access.tenant.name,
+            )
+            transaction.on_commit(mailer.send, robust=True)
 
     log_workspace_audit(
         tenant=access.tenant,

@@ -21,6 +21,7 @@ from tenants.envelopes import EmailVerificationMailer
 from gqlauth.core.utils import get_token
 from gqlauth.models import UserStatus
 from events.models import Location
+from utils import security_log
 from utils.utils import ROLE_ID, build_mutation_response
 from utils.graphql.inputs import SparkGraphQLInput
 from utils.graphql.mixins import (
@@ -3956,6 +3957,7 @@ class OAuthSignInService(BaseAmbassadorService):
         return user, True
 
     @classmethod
+    @security_log.signs_in("apple")
     async def sign_in_with_apple(
         cls,
         input: "inputs.AppleSignInInput",
@@ -3975,6 +3977,7 @@ class OAuthSignInService(BaseAmbassadorService):
                 },
             )
         except OAuthVerificationError as exc:
+            security_log.attempt(reason="bad_proof")
             return build_mutation_response(
                 OAuthSignInResponse,
                 success=False,
@@ -3985,6 +3988,7 @@ class OAuthSignInService(BaseAmbassadorService):
         return await cls._finish(input, identity)
 
     @classmethod
+    @security_log.signs_in("google")
     async def sign_in_with_google(
         cls,
         input: "inputs.GoogleSignInInput",
@@ -3998,6 +4002,7 @@ class OAuthSignInService(BaseAmbassadorService):
         try:
             identity = await sync_to_async(verify_google_id_token)(input.id_token)
         except OAuthVerificationError as exc:
+            security_log.attempt(reason="bad_proof")
             return build_mutation_response(
                 OAuthSignInResponse,
                 success=False,
@@ -4012,11 +4017,13 @@ class OAuthSignInService(BaseAmbassadorService):
         from utils.graphql.permissions import is_ignite_domain_email
 
         allow_create = getattr(input, "create_if_missing", None) is not False
+        security_log.attempt(who=identity.email)
         if is_ignite_domain_email(identity.email):
             # Staff accounts are provisioned by an admin, never auto-created
             # by a mobile SSO sign-in, and an Ignite address must come with
             # the provider's own proof that the signer owns it.
             if not identity.email_verified:
+                security_log.attempt(reason="not_verified")
                 return build_mutation_response(
                     OAuthSignInResponse,
                     success=False,
@@ -4040,7 +4047,9 @@ class OAuthSignInService(BaseAmbassadorService):
                 input_obj=input,
             )
 
+        security_log.attempt(user=user, kind="new_account" if is_new else None)
         if user is None:
+            security_log.attempt(reason="unknown_account")
             # Guarded miss: no account matches this SSO email and the
             # client asked us not to auto-create. Apple Hide-My-Email
             # relays deserve an explicit call-out — the user usually
@@ -4064,6 +4073,7 @@ class OAuthSignInService(BaseAmbassadorService):
             )
 
         if not user.is_active:
+            security_log.attempt(reason="turned_off")
             return build_mutation_response(
                 OAuthSignInResponse,
                 success=False,

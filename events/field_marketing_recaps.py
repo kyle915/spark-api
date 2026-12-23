@@ -41,6 +41,7 @@ from events.torch_retail_routing import (
     torch_recap_execution_type,
 )
 from recaps import plan_metrics as pm
+from recaps.aggregates import client_counted_q, client_open_q
 from recaps.models import CustomRecap, Recap
 from recaps.recap_types import with_recap_type
 from utils.graphql.ba_privacy import short_ba_name
@@ -124,19 +125,21 @@ def _recaps(
     hi: date,
     types: set[str],
     distributor_ids: list[int] | None = None,
+    brand_view: bool = False,
 ):
+    """``brand_view`` keeps to the recaps a brand's own people can open."""
     start = timezone.make_aware(datetime.combine(lo - timedelta(days=1), datetime.min.time()))
     end = timezone.make_aware(datetime.combine(hi + timedelta(days=2), datetime.min.time()))
-    common = {"approved": True, "archived_at__isnull": True}
+    shown = client_open_q() if brand_view else client_counted_q()
     custom = CustomRecap.objects.filter(
-        tenant=tenant, exclude_from_aggregates=False, **common
+        shown, tenant=tenant, exclude_from_aggregates=False
     ).select_related(
         *RECAP_RELATED,
         "custom_recap_template",
         "custom_recap_template__event_type",
         "plan_link__plan",
     )
-    legacy = Recap.objects.filter(event__tenant=tenant, **common).select_related(
+    legacy = Recap.objects.filter(shown, event__tenant=tenant).select_related(
         *RECAP_RELATED, "plan_link__plan"
     )
     for kind, qs in ((pm.KIND_CUSTOM, custom), (pm.KIND_LEGACY, legacy)):
@@ -210,6 +213,7 @@ def list_event_recaps(
     types: list[str] | None = None,
     attached: str | None = None,
     distributor_ids: list[int] | None = None,
+    brand_view: bool = False,
 ) -> dict:
     lo, hi = _window(month, start, end)
     market_map = _markets(tenant)
@@ -220,7 +224,9 @@ def list_event_recaps(
         raise FieldMarketingError("Pick attached or not attached.")
 
     rows: list[EventRecapRow] = []
-    for kind, recap in _recaps(tenant, lo, hi, picked_types, distributor_ids):
+    for kind, recap in _recaps(
+        tenant, lo, hi, picked_types, distributor_ids, brand_view
+    ):
         if not lo <= recap_day(recap) <= hi:
             continue
         row = _row(kind, recap, market_map, tenant=tenant)
@@ -293,6 +299,7 @@ class FieldMarketingRecapQueries:
         attached: str | None = None,
     ) -> FieldMarketingEventRecapsType:
         user = await SparkGraphQLMixin().get_user(info)
+        is_admin = await _is_admin(user)
         try:
             tenant = await sync_to_async(_require_torch_user)(user, tenant_id)
             payload = await sync_to_async(list_event_recaps)(
@@ -304,10 +311,10 @@ class FieldMarketingRecapQueries:
                 types=types,
                 attached=attached,
                 distributor_ids=await caller_distributor_ids(info, tenant.id),
+                brand_view=not is_admin,
             )
         except FieldMarketingError as exc:
             raise GraphQLError(str(exc)) from exc
-        is_admin = await _is_admin(user)
         rows = [FieldMarketingEventRecapType(**vars(row)) for row in payload["rows"]]
         if not is_admin:
             for row in rows:

@@ -73,6 +73,8 @@ from recaps.shelf_coach import (
 from recaps.signoff import SignoffIncomplete
 from recaps.spend_amount import SpendAmountNeedsCents
 from recaps.voice_draft import structure_transcript
+from utils import security_log
+from utils.log_cleanup import link_ref
 from events.checkin_tokens import (
     BadSignature,
     CHECKIN_SESSION_MAX_AGE_SECONDS,
@@ -428,6 +430,8 @@ def _load_session(code: str, token: str):
     )
     if ambassador is None:
         return None, _err("Couldn't find your check-in profile.", status=404, code="no_profile")
+    security_log.note_person(ambassador.user, source="checkin")
+    security_log.note_record(event)
     return (event, ambassador), None
 
 
@@ -549,19 +553,25 @@ def public_checkin_recap_preview(request: HttpRequest, code: str) -> HttpRespons
 @csrf_exempt
 @require_http_methods(["POST"])
 @_offthread_view
+@security_log.signs_in("checkin")
 def public_checkin_identify(request: HttpRequest, code: str) -> HttpResponse:
     ip = _client_ip(request)
+    security_log.attempt(link_ref=link_ref(code), reason="too_many")
     # Per-IP burst guard first — it's the real flood defence and costs nothing.
     # A crew on one store's Wi-Fi shares an address, and resuming a session
     # on page load spends identify calls too: 10 per 5 minutes locked out
     # the 3rd or 4th ambassador at a busy store. 60 still stops a flood.
     if _over_limit("identify-ip", ip, limit=60, window=300):
-        logger.warning("checkin identify rate-limited ip=%s code=%s", ip, code)
+        logger.warning("checkin identify rate-limited code=%s", code)
         return _rate_limited()
 
     kind, target = checkin_web.resolve_checkin_target(code)
     if kind is None:
+        security_log.attempt(reason="bad_link")
         return _err("This check-in link isn't active.", status=404, code="not_found")
+    brand = getattr(target, "id" if kind == "tenant" else "tenant_id", None)
+    security_log.attempt(tenant_id=brand)
+    security_log.note(tenant_id=brand)
 
     # Then a per-code cap on how many stub accounts one link can spawn (the
     # account-creating endpoint is the worst vector). The ceiling has to depend
@@ -573,6 +583,7 @@ def public_checkin_identify(request: HttpRequest, code: str) -> HttpResponse:
     code_cap = 500 if kind == "tenant" else 50
     if _over_limit("identify-code", code, limit=code_cap, window=3600):
         return _rate_limited()
+    security_log.attempt(reason="not_complete")
 
     data = _body(request)
     first_name = (data.get("firstName") or data.get("first_name") or "").strip()
@@ -704,6 +715,7 @@ def public_checkin_identify(request: HttpRequest, code: str) -> HttpResponse:
             phone=phone,
         )
         if hint:
+            security_log.attempt(reason="asked_to_confirm")
             logger.info("checkin identify asked to confirm identity code=%s", code)
             return JsonResponse(
                 {
@@ -726,6 +738,7 @@ def public_checkin_identify(request: HttpRequest, code: str) -> HttpResponse:
             logger.exception("checkin identify failed code=%s", code)
             return _err("Couldn't start your check-in. Try again.", status=500, code="server")
 
+    security_log.attempt(user=ambassador.user)
     if kind == "tenant" and event is None and not recap_only:
         event = booked_event_for(
             ambassador=ambassador,
@@ -765,7 +778,7 @@ def public_checkin_identify(request: HttpRequest, code: str) -> HttpResponse:
         ):
             logger.info(
                 "checkin identify: no valid event type on a multi-program link "
-                "code=%s raw=%r — using the tenant default",
+                "code=%s raw=%.80r — using the tenant default",
                 code, data.get("eventTypeId"),
             )
 
@@ -931,6 +944,7 @@ def public_checkin_identify(request: HttpRequest, code: str) -> HttpResponse:
         return _err("Couldn't start your check-in. Try again.", status=500, code="server")
 
     token = make_checkin_session_token(event.id, ambassador.id)
+    security_log.attempt(ok=True, target_type="events.Event", target_id=getattr(event, "pk", None))
     payload = checkin_web.build_public_context(event, ambassador)
     if kind == "tenant":
         payload["mode"] = "tenant"
@@ -1296,6 +1310,8 @@ def public_checkin_upload_url(request: HttpRequest, code: str) -> HttpResponse:
     except Exception:  # noqa: BLE001
         logger.exception("checkin upload-url failed code=%s", code)
         return _err("Couldn't prepare the photo upload. Try again.", status=500, code="server")
+    security_log.note(event="file.upload_link")
+    security_log.note_file(blob_name)
     return JsonResponse({"uploadUrl": upload_url, "blobName": blob_name})
 
 
@@ -2119,7 +2135,7 @@ def _stale_template_error(data: dict, template) -> JsonResponse | None:
     if not sent or template is None or sent == str(template.id):
         return None
     logger.warning(
-        "checkin recap refused, stale form sent=%s current=%s", sent, template.id
+        "checkin recap refused, stale form sent=%.80s current=%s", sent, template.id
     )
     return _err(
         "Your program was changed, so this page has the old questions. "
@@ -2827,7 +2843,7 @@ def public_checkin_where(request: HttpRequest, code: str) -> HttpResponse:
     try:
         hit = photon_reverse(lat, lng)
     except Exception:  # noqa: BLE001 — belt and braces; photon_reverse
-        logger.exception("reverse geocode blew up lat=%s lng=%s", lat, lng)
+        logger.exception("reverse geocode did not finish")
         hit = None
 
     if (

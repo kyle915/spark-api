@@ -564,13 +564,9 @@ def upload_public_credential_document(
     doc_type: str,
     title: str = "",
     expires_on_raw: str = "",
-    ba_name: str = "",
-    ba_email: str = "",
-    ba_phone: str = "",
-    ambassador=None,
+    ambassador,
 ) -> dict:
     """Validate and upload a BA compliance credential to GCS and record AmbassadorDocument."""
-    from ambassadors.checkin_web import get_or_create_checkin_ambassador
     from utils.gcs import public_url, upload_bytes
 
     clean_type = (doc_type or "").strip().lower()
@@ -614,34 +610,6 @@ def upload_public_credential_document(
             expires_on = date.fromisoformat(str(expires_on_raw).strip()[:10])
         except ValueError:
             return {"ok": False, "error": "Expiration date must be YYYY-MM-DD."}
-
-    clean_email = normalize_email(ba_email)
-    digits = normalize_phone_digits(ba_phone)
-    clean_name = " ".join((ba_name or "").split())[:160]
-
-    if ambassador is None:
-        ambassador = resolve_ambassador_by_identity(email=clean_email, phone=digits)
-    if ambassador is None:
-        if not (clean_email or digits):
-            return {
-                "ok": False,
-                "error": "Enter your name plus email or cell number so we can attach this credential to your profile.",
-            }
-        # Reuse Spark's existing walkup ambassador creator so new web BAs get
-        # a real Ambassador profile their credential hangs off of.
-        name_parts = (clean_name or clean_email.split("@")[0] or "Ambassador").split(None, 1)
-        first_n = name_parts[0][:100]
-        last_n = (name_parts[1] if len(name_parts) > 1 else "")[:100]
-        try:
-            ambassador, _created = get_or_create_checkin_ambassador(
-                first_name=first_n,
-                last_name=last_n,
-                phone=digits,
-                email=clean_email or None,
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("credential upload ambassador create failed")
-            return {"ok": False, "error": str(exc) or "Could not resolve your profile."}
 
     data = uploaded_file.read()
     if len(data) > MAX_CREDENTIAL_UPLOAD_BYTES:

@@ -10,6 +10,7 @@ from django.conf import settings
 from django.db.models import QuerySet
 from django.utils import timezone
 
+from recaps.aggregates import client_open_q
 from recaps.models import ConsumerFeedback
 from tenants.models import Insights, InsightReport, Tenant
 from utils.ai_text import AiUnavailable, generate_json
@@ -80,10 +81,9 @@ class InsightsService:
             QuerySet of ConsumerFeedback records
         """
         queryset = ConsumerFeedback.objects.filter(
+            # Clients read the result, so it uses only recaps they can open.
+            client_open_q("recap__"),
             recap__event__tenant_id=self.tenant.id,
-            # Clients read the result, so drafts and archived recaps stay out.
-            recap__approved=True,
-            recap__archived_at__isnull=True,
         ).select_related("recap", "recap__event")
 
         if from_date:

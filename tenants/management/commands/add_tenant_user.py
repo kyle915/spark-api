@@ -193,6 +193,7 @@ class Command(BaseCommand):
 
     def _create_or_get(self, email, first_name, last_name, role_id, tenant):
         """Create the user (or reuse an existing one) and ensure the link."""
+        from tenants.invited_logins import start_over_if_unconfirmed
         from tenants.mutations import _ensure_brand_client, _ensure_verified
 
         with transaction.atomic():
@@ -212,6 +213,12 @@ class Command(BaseCommand):
                     is_staff=False,
                     is_superuser=False,
                     role_id=role_id,
+                )
+                created = True
+            elif start_over_if_unconfirmed(user, first_name, last_name):
+                self.stdout.write(
+                    "  ~ this sign-up was never confirmed: started again as a "
+                    "new account"
                 )
                 created = True
             else:

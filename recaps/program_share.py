@@ -11,7 +11,7 @@ from __future__ import annotations
 from django.db.models import Exists, Max, Min, OuterRef
 from django.utils import timezone
 
-from recaps.aggregates import exclude_non_aggregate_recaps
+from recaps.aggregates import client_open_q, exclude_non_aggregate_recaps
 from recaps.heic_conversion import display_blob_name, is_heic_blob
 from recaps.models import CustomRecap, CustomRecapFile, Recap, RecapFile
 from recaps.public_share_extras import _brand_header
@@ -95,9 +95,8 @@ def _build_program_photo_item(recap_file, recap, url: str) -> dict:
 def _custom_program_photos_queryset(tenant_id: int):
     return (
         CustomRecapFile.objects.filter(
+            client_open_q("custom_recap__"),
             custom_recap__tenant_id=tenant_id,
-            custom_recap__approved=True,
-            custom_recap__archived_at__isnull=True,
         )
         .select_related(
             "file_recap_category",
@@ -118,9 +117,8 @@ def _custom_program_photos_queryset(tenant_id: int):
 def _legacy_program_photos_queryset(tenant_id: int):
     return (
         RecapFile.objects.filter(
+            client_open_q("recap__"),
             recap__event__tenant_id=tenant_id,
-            recap__approved=True,
-            recap__archived_at__isnull=True,
         )
         .select_related(
             "file_recap_category",
@@ -139,7 +137,7 @@ def _legacy_program_photos_queryset(tenant_id: int):
 
 
 def program_photos(tenant_id: int, limit: int = MAX_PHOTOS) -> list[dict]:
-    """Recent field photos from approved, non-archived recaps — at most one
+    """Recent field photos from recaps the brand can open — at most one
     per recap first, so one photo-heavy activation cannot fill the page.
 
     Falls back to legacy ``RecapFile`` photos when ``CustomRecapFile`` photos
@@ -190,18 +188,16 @@ def _program_period_events_queryset(tenant_id: int):
     custom_exists = Exists(
         exclude_non_aggregate_recaps(
             CustomRecap.objects.filter(
+                client_open_q(),
                 event_id=OuterRef("pk"),
                 tenant_id=tenant_id,
-                approved=True,
-                archived_at__isnull=True,
             )
         )
     )
     legacy_exists = Exists(
         Recap.objects.filter(
+            client_open_q(),
             event_id=OuterRef("pk"),
-            approved=True,
-            archived_at__isnull=True,
         )
     )
     return Event.objects.filter(tenant_id=tenant_id, date__isnull=False).filter(

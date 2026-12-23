@@ -103,6 +103,9 @@ class Limits:
     downloads_per_hour: int
     login_ip_per_15m: int
     login_identifier_per_15m: int
+    public_request_per_10m: int
+    public_request_per_hour: int
+    free_workspace_mail_per_day: int
     client_page_cap: int
     account_map_client_page_cap: int
     max_depth: int
@@ -133,6 +136,9 @@ def limits() -> Limits:
         downloads_per_hour=_s("ABUSE_DOWNLOADS_PER_HOUR", 600),
         login_ip_per_15m=_s("ABUSE_LOGIN_IP_PER_15M", 50),
         login_identifier_per_15m=_s("ABUSE_LOGIN_IDENTIFIER_PER_15M", 10),
+        public_request_per_10m=_s("ABUSE_PUBLIC_REQUEST_PER_10M", 100),
+        public_request_per_hour=_s("ABUSE_PUBLIC_REQUEST_PER_HOUR", 300),
+        free_workspace_mail_per_day=_s("ABUSE_FREE_WORKSPACE_MAIL_PER_DAY", 50),
         client_page_cap=_s("ABUSE_CLIENT_PAGE_CAP", 200),
         account_map_client_page_cap=_s("ABUSE_ACCOUNT_MAP_CLIENT_PAGE_CAP", 1000),
         max_depth=_s("ABUSE_GQL_MAX_DEPTH", 12),

@@ -26,6 +26,7 @@ from asgiref.sync import sync_to_async
 from django.utils import timezone as dj_tz
 
 from events.models import Event
+from utils import security_log
 from utils.graphql.permissions import (
     StrictIsAuthenticated,
     IsClientOrSparkAdmin,
@@ -198,6 +199,7 @@ class WalkupMobileQueries:
 @strawberry.type
 class WalkupMobileMutations:
     @relay.mutation
+    @security_log.signs_in("signup")
     async def walkup_sign_up(
         self, info: strawberry.Info, input: amb_inputs.CreatePublicAmbassadorInput
     ) -> WalkupSignUpResponse:
@@ -216,6 +218,7 @@ class WalkupMobileMutations:
                 message=resp.message or "Couldn't create your account.",
             )
         user = await sync_to_async(lambda: resp.ambassador.user)()
+        security_log.attempt(user=user, kind="new_account")
         try:
             from gqlauth.jwt.types_ import TokenType
             from gqlauth.models import RefreshToken

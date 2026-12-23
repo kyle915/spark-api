@@ -30,6 +30,7 @@ from utils.graphql.permissions import (
     _is_admin_access,
     resolve_request_user_access,
 )
+from utils import security_log
 from utils.abuse.limiter import hit
 from utils.utils import ROLE_ID
 from utils.gcs import delete_blob
@@ -38,6 +39,7 @@ from utils.uploaded_files import file_sender, spare_file_key
 from .models import Role, TenantedUser, Tenant, TenantTheme, PasswordResetCode
 from .types import TenantType, TenantThemeType
 from .inputs import CreateOrUpdateTenantThemeInput
+from .invited_logins import start_over_if_unconfirmed
 from .social_auth import BaseSocialAuthMutations, SocialAuthResponse
 from .envelopes import (
     ClientInviteMailer,
@@ -818,6 +820,45 @@ def _revoke_user_sessions(user_id: int, *, reason: str = "session_revoked") -> N
             ).update(revoked_at=now)
     except Exception:  # noqa: BLE001 — optional app / SQLite unit-test safety
         pass
+    security_log.emit(
+        "sessions.ended",
+        place=True,
+        target_user_id=user_id,
+        reason=reason,
+        via=security_log.through(),
+        **(security_log.signed_in_person() or {}),
+    )
+
+
+def _link_asked(event: str, email: str, user, sent: bool = True, reason: str | None = None) -> None:
+    """Somebody asked for a sign-in or password email. The answer they see never
+    says whether the account exists; this line does."""
+    security_log.emit(
+        event,
+        severity="NOTICE" if sent else "WARNING",
+        place=True,
+        result="sent" if sent else "failed",
+        reason=reason,
+        who_ref=security_log.who_ref(email),
+        target_user_id=getattr(user, "pk", None),
+        via=security_log.through(),
+        **(security_log.signed_in_person() or {}),
+    )
+
+
+def _password_line(source: str, user_id, reason: str | None = None) -> None:
+    """A password was changed, or a try that did not work."""
+    security_log.emit(
+        "password.changed" if reason is None else "password.refused",
+        severity="NOTICE" if reason is None else "WARNING",
+        place=True,
+        result="ok" if reason is None else "failed",
+        reason=reason,
+        source=source,
+        target_user_id=user_id,
+        via=security_log.through(),
+        **(security_log.signed_in_person() or {}),
+    )
 
 
 def _ensure_verified(user) -> None:
@@ -832,6 +873,22 @@ def _ensure_verified(user) -> None:
     """
     UserStatus.objects.update_or_create(
         user=user, defaults={"verified": True, "archived": False}
+    )
+
+
+def _invited(user, tenant_id, created: bool, *, sent: bool = True) -> None:
+    """An invite with a way in was emailed (or could not be)."""
+    security_log.emit(
+        "invite.sent",
+        severity="NOTICE" if sent else "WARNING",
+        place=True,
+        result="sent" if sent else "failed",
+        reason=None if sent else "email_failed",
+        kind="new_account" if created else "existing_account",
+        target_user_id=user.pk,
+        tenant_id=tenant_id,
+        via=security_log.through(),
+        **(security_log.signed_in_person() or {}),
     )
 
 
@@ -894,6 +951,7 @@ class SparkUserMutations:
         )()
         if not user:
             # Generic response — never confirm/deny membership.
+            _link_asked("signin.link_asked", email, None, False, "unknown_account")
             return generic
 
         token = signing.dumps(
@@ -909,11 +967,12 @@ class SparkUserMutations:
                 mailer = _client_invite_mailer(user, tenant_name=tenant_name)
                 await mailer.send_async_now()
             except Exception:
-                import logging
                 logging.getLogger(__name__).exception(
-                    "Client workspace invite email failed for %s", email,
+                    "Client workspace invite email failed for user=%s", user.pk,
                 )
+                _link_asked("signin.link_asked", email, user, False, "email_failed")
                 return generic
+            _link_asked("signin.link_asked", email, user)
             return generic
 
         try:
@@ -927,14 +986,16 @@ class SparkUserMutations:
             # synchronously via the Resend driver.
             await mailer.send_async_now()
         except Exception:
-            import logging
             logging.getLogger(__name__).exception(
-                "Magic-link email failed for %s", email,
+                "Magic-link email failed for user=%s", user.pk,
             )
+            _link_asked("signin.link_asked", email, user, False, "email_failed")
             return generic
+        _link_asked("signin.link_asked", email, user)
         return generic
 
     @relay.mutation
+    @security_log.signs_in("email_link")
     async def login_with_magic_token(
         self,
         info: strawberry.Info,
@@ -952,7 +1013,9 @@ class SparkUserMutations:
                 (CLIENT_INVITE_SALT, CLIENT_INVITE_TTL_SECONDS),
             ],
         )
+        security_log.attempt(link_ref=security_log.ref(input.token), reason="bad_link")
         if error_kind == "expired":
+            security_log.attempt(reason="expired")
             return MagicLinkLoginResponse(success=False, message="Link expired. Request a new one.")
         if payload is None:
             return MagicLinkLoginResponse(success=False, message="Invalid sign-in link.")
@@ -960,9 +1023,11 @@ class SparkUserMutations:
         user = await sync_to_async(
             lambda: User.objects.filter(id=payload["u"]).first()
         )()
+        security_log.attempt(user=user, reason="unknown_account")
         if not user or user.email != payload.get("e"):
             return MagicLinkLoginResponse(success=False, message="Account not found.")
         if not user.is_active:
+            security_log.attempt(reason="turned_off")
             return MagicLinkLoginResponse(success=False, message="Account is inactive.")
         # Same gate as tokenAuth (gqlauth UserStatus.verified). Consuming the
         # link deliberately does NOT verify the account: someone can register
@@ -975,6 +1040,7 @@ class SparkUserMutations:
             lambda: UserStatus.objects.filter(user_id=user.id, verified=True).exists()
         )()
         if not verified:
+            security_log.attempt(reason="not_verified")
             return MagicLinkLoginResponse(
                 success=False,
                 message="Please verify your account first. Use the verification email we sent, or ask your Ignite contact.",
@@ -1025,6 +1091,8 @@ class SparkUserMutations:
             lambda: User.objects.filter(email__iexact=email).first()
         )()
         if not user or not user.is_active:
+            why = "turned_off" if user else "unknown_account"
+            _link_asked("password.reset_asked", email, user, False, why)
             return generic
 
         token = signing.dumps(
@@ -1049,11 +1117,12 @@ class SparkUserMutations:
             )
             await mailer.send_async_now()
         except Exception:
-            import logging
             logging.getLogger(__name__).exception(
-                "Password-reset email failed for %s", email,
+                "Password-reset email failed for user=%s", user.pk,
             )
+            _link_asked("password.reset_asked", email, user, False, "email_failed")
             return generic
+        _link_asked("password.reset_asked", email, user)
         return generic
 
     @relay.mutation
@@ -1086,12 +1155,14 @@ class SparkUserMutations:
             ],
         )
         if error_kind == "expired":
+            _password_line("reset_link", None, "expired")
             return UpdateUserResponse(
                 success=False,
                 message="Reset link expired. Request a new one.",
                 client_mutation_id=input.client_mutation_id,
             )
         if payload is None:
+            _password_line("reset_link", None, "bad_link")
             return UpdateUserResponse(
                 success=False,
                 message="Invalid reset link.",
@@ -1104,12 +1175,14 @@ class SparkUserMutations:
         # "pwd" = requestPasswordReset token; "invite" = client-invite token.
         # Both prove inbox ownership, so both may set a password.
         if not user or user.email != payload.get("e") or payload.get("k") not in ("pwd", "invite"):
+            _password_line("reset_link", getattr(user, "pk", None), "unknown_account")
             return UpdateUserResponse(
                 success=False,
                 message="Account not found.",
                 client_mutation_id=input.client_mutation_id,
             )
         if not user.is_active:
+            _password_line("reset_link", user.pk, "turned_off")
             return UpdateUserResponse(
                 success=False,
                 message="Account is inactive.",
@@ -1118,6 +1191,7 @@ class SparkUserMutations:
         if payload.get("k") == "pwd" and "p" in payload:
             expected_fp = _password_fingerprint(user)
             if not hmac.compare_digest(str(payload.get("p") or ""), expected_fp):
+                _password_line("reset_link", user.pk, "used_already")
                 return UpdateUserResponse(
                     success=False,
                     message="Reset link has already been used. Request a new one.",
@@ -1140,6 +1214,7 @@ class SparkUserMutations:
             _revoke_user_sessions(user.id, reason="password_reset")
 
         await _save()
+        _password_line("reset_link", user.pk)
         return UpdateUserResponse(
             success=True,
             message="Password updated.",
@@ -1240,12 +1315,15 @@ class SparkUserMutations:
                 # "Account is inactive". Without this, re-inviting a
                 # previously-removed user looked successful (email sent)
                 # but the magic link landed in a "you can't log in" wall.
+                started_over = start_over_if_unconfirmed(
+                    existing, input.first_name, input.last_name
+                )
                 if not existing.is_active:
                     existing.is_active = True
                     existing.save(update_fields=["is_active"])
                 _ensure_tenant_links(existing, existing.role_id or role_id)
                 _ensure_verified(existing)
-                return existing, False
+                return existing, started_over
             # Match the seed script: unusable password marker so the
             # user is forced through magic-link / password-reset to set
             # their own creds.
@@ -1267,9 +1345,7 @@ class SparkUserMutations:
         try:
             user, created = await _create_or_get()
         except Exception as exc:
-            logging.getLogger(__name__).exception(
-                "inviteUser failed for %s", email,
-            )
+            logging.getLogger(__name__).exception("inviteUser failed")
             return UpdateUserResponse(
                 success=False,
                 message=f"Couldn't create user: {exc}",
@@ -1291,8 +1367,11 @@ class SparkUserMutations:
                 await mailer.send_async_now()
             except Exception:
                 logging.getLogger(__name__).exception(
-                    "Client invite email failed for %s", email,
+                    "Client invite email failed for user=%s", user.pk,
                 )
+                _invited(user, tenant_id, created, sent=False)
+            else:
+                _invited(user, tenant_id, created)
 
             return UpdateUserResponse(
                 success=True,
@@ -1322,8 +1401,11 @@ class SparkUserMutations:
             await mailer.send_async_now()
         except Exception:
             logging.getLogger(__name__).exception(
-                "Invite email failed for %s; link=%s", email, link,
+                "Invite email failed for user=%s", user.pk,
             )
+            _invited(user, None, created, sent=False)
+        else:
+            _invited(user, None, created)
 
         return UpdateUserResponse(
             success=True,
@@ -1437,11 +1519,13 @@ class SparkUserMutations:
                         role_id=ROLE_ID.Client,
                     )
                     created = True
-                elif not user.is_active:
-                    # Re-inviting a soft-deleted account must actually
-                    # restore it — magic-link login hard-rejects inactive.
-                    user.is_active = True
-                    user.save(update_fields=["is_active"])
+                else:
+                    created = start_over_if_unconfirmed(user, first, last)
+                    if not user.is_active:
+                        # Re-inviting a soft-deleted account must actually
+                        # restore it — magic-link login hard-rejects inactive.
+                        user.is_active = True
+                        user.save(update_fields=["is_active"])
                 # Password login gates on gqlauth's verified flag — without
                 # this the invitee sets a password and hits "Please verify
                 # your account" (see _ensure_verified).
@@ -1485,9 +1569,7 @@ class SparkUserMutations:
             try:
                 user, created = await _create_client(email, first, last)
             except Exception as exc:
-                logging.getLogger(__name__).exception(
-                    "inviteClientUsers: create failed for %s", email,
-                )
+                logging.getLogger(__name__).exception("inviteClientUsers: create failed")
                 invalid += 1
                 results.append(ClientInviteRowResult(
                     email=raw_email,
@@ -1524,8 +1606,9 @@ class SparkUserMutations:
                 await mailer.send_async_now()
             except Exception:
                 logging.getLogger(__name__).exception(
-                    "inviteClientUsers: invite email failed for %s", email,
+                    "inviteClientUsers: invite email failed for user=%s", user.pk,
                 )
+                _invited(user, tenant.pk, True, sent=False)
                 invited += 1
                 results.append(ClientInviteRowResult(
                     email=raw_email,
@@ -1537,6 +1620,7 @@ class SparkUserMutations:
                 ))
                 continue
 
+            _invited(user, tenant.pk, True)
             invited += 1
             results.append(ClientInviteRowResult(
                 email=raw_email,
@@ -1660,6 +1744,7 @@ class SparkUserMutations:
             .first()
         )()
         if not user:
+            _link_asked("password.reset_asked", email, None, False, "unknown_account")
             return UpdateUserResponse(
                 success=True,
                 message=generic_message,
@@ -1695,11 +1780,13 @@ class SparkUserMutations:
             )
             await forgot_password_mailer.send_async()
         except Exception:
+            _link_asked("password.reset_asked", email, user, False, "email_failed")
             return UpdateUserResponse(
                 success=False,
                 message="Unable to send verification code. Please try again.",
                 client_mutation_id=input.client_mutation_id,
             )
+        _link_asked("password.reset_asked", email, user)
 
         return UpdateUserResponse(
             success=True,
@@ -1733,6 +1820,7 @@ class SparkUserMutations:
         def reset_password():
             user = User.objects.filter(email__iexact=email).first()
             if not user:
+                _password_line("reset_code", None, "unknown_account")
                 return False
 
             live = PasswordResetCode.objects.filter(
@@ -1740,6 +1828,7 @@ class SparkUserMutations:
             )
             latest = live.order_by("-created_at").first()
             if not latest:
+                _password_line("reset_code", user.pk, "no_live_code")
                 return False
             # Count each try first. Past the limit the code no longer works and
             # the person asks for a new one.
@@ -1749,9 +1838,11 @@ class SparkUserMutations:
             ]
             if any(t.degraded or not t.allowed for t in tries):
                 live.update(is_used=True, used_at=timezone.now())
+                _password_line("reset_code", user.pk, "too_many")
                 return False
             reset_code = live.filter(code=code).order_by("-created_at").first()
             if not reset_code:
+                _password_line("reset_code", user.pk, "wrong_code")
                 return False
 
             with transaction.atomic():
@@ -1763,6 +1854,7 @@ class SparkUserMutations:
                 PasswordResetCode.objects.filter(user=user, is_used=False).exclude(
                     pk=reset_code.pk
                 ).update(is_used=True, used_at=timezone.now())
+            _password_line("reset_code", user.pk)
             return True
 
         was_reset = await reset_password()
@@ -2194,6 +2286,7 @@ class SparkUserMutations:
             if not _is_admin_access(role_slug, is_staff, is_super, email):
                 # Same message whether or not the target exists, so a
                 # non-admin can't probe for user ids.
+                _password_line("other_person", getattr(target_user, "pk", None), "not_allowed")
                 return UpdateUserResponse(
                     success=False,
                     message="You can only change your own password.",
@@ -2224,6 +2317,9 @@ class SparkUserMutations:
                 _revoke_user_sessions(target_user.id, reason="password_changed")
 
             await persist_password()
+            _password_line(
+                "own" if is_self else "other_person", getattr(target_user, "pk", None)
+            )
 
             return UpdateUserResponse(
                 success=True,
@@ -2293,6 +2389,7 @@ class AmbassadorUserMutations:
                 _revoke_user_sessions(requester.id, reason="password_changed")
 
             await persist_password()
+            _password_line("own", requester.pk)
 
             return UpdateUserResponse(
                 success=True,

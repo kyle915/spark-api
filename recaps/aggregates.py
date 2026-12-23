@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from django.db.models import Exists, OuterRef, Q
 
+from events.cancelled import live_event_q
+
 
 def exclude_non_aggregate_recaps(queryset, prefix: str = ""):
     """Drop rows that belong to recaps kept out of aggregates.
@@ -77,3 +79,31 @@ def client_counted_q(prefix: str = "") -> Q:
             f"{prefix}archived_at__isnull": True,
         }
     )
+
+
+def client_open_q(prefix: str = "") -> Q:
+    """``Q`` keeping recaps a brand's own people may open: approved, not
+    archived, and their request was not deleted. A recap with no request
+    behind it stays.
+
+    For lists, pages, files, emails and links, where ``client_counted_q`` is
+    for totals. Events kept off the dashboard are left out of totals only, so
+    their recaps stay here. ``prefix`` is the ORM path to the recap.
+    """
+    return client_counted_q(prefix) & live_event_q(f"{prefix}event__")
+
+
+def put_away(recap) -> bool:
+    """Whether a loaded recap was archived or its request was deleted, so its
+    brand does not open it or hear about it. Reads ``event.request``, so call
+    it from sync code unless both are already loaded."""
+    if getattr(recap, "archived_at", None) is not None:
+        return True
+    request = getattr(getattr(recap, "event", None), "request", None)
+    return getattr(request, "deleted_at", None) is not None
+
+
+def client_can_open(recap) -> bool:
+    """``client_open_q`` for one loaded recap. Sync code only, like
+    ``put_away``."""
+    return bool(getattr(recap, "approved", False)) and not put_away(recap)

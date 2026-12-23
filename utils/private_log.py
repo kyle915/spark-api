@@ -4,6 +4,7 @@ Cloud Run turns a JSON line on standard output into a log entry whose fields
 can be searched. Only people with access to the Google project can read it.
 """
 
+import contextlib
 import json
 import logging
 
@@ -18,4 +19,5 @@ def write(event: str, **fields) -> None:
         )
         logger.info(line)
     except Exception:
-        logging.getLogger(__name__).exception("private log entry %s was not written", event)
+        with contextlib.suppress(Exception):
+            logging.getLogger(__name__).exception("private log entry %s was not written", event)

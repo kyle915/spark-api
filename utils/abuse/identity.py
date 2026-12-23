@@ -53,6 +53,7 @@ class Identity:
     tenant_id: int | None
     is_admin: bool
     role_slug: str | None
+    brands: tuple[int, ...] = ()  # every brand they are an active member of
 
     @property
     def is_authenticated(self) -> bool:
@@ -94,18 +95,19 @@ def _load_identity(user) -> Identity:
         role_slug, bool(db_user.is_staff), bool(db_user.is_superuser),
         (db_user.email or "").lower(),
     )
-    tenant_id = (
+    brands = tuple(
         TenantedUser.objects.filter(user_id=pk, is_active=True)
         .order_by("tenant_id")
         .values_list("tenant_id", flat=True)
-        .first()
+        .distinct()
     )
     return Identity(
         user_id=pk,
         email=email,
-        tenant_id=tenant_id,
+        tenant_id=brands[0] if brands else None,
         is_admin=_is_admin_access(role_slug, is_staff, is_super, email),
         role_slug=role_slug,
+        brands=brands,
     )
 
 

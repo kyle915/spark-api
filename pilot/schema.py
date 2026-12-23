@@ -5213,7 +5213,7 @@ class PilotMutations:
                     error=(
                         None
                         if res.get("status") == "sent"
-                        else f"Digest status: {res.get('status')}"
+                        else res.get("reason") or f"Digest status: {res.get('status')}"
                     ),
                 )
             except Exception as exc:  # noqa: BLE001
@@ -5460,7 +5460,8 @@ class PilotMutations:
                     error=(
                         None
                         if res.get("status") == "sent"
-                        else f"Snapshot send status: {res.get('status')}"
+                        else res.get("reason")
+                        or f"Snapshot send status: {res.get('status')}"
                     ),
                 )
             except Exception as exc:  # noqa: BLE001

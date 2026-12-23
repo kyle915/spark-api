@@ -60,6 +60,7 @@ from events.inputs import (
     DistanceUnit,
 )
 
+from utils import security_log
 from utils.graphql.mixins import SparkGraphQLMixin, resolve_id_to_int
 from utils.graphql.relay import (
     CountableConnection,
@@ -416,6 +417,7 @@ class BaseEventQueriesService(SparkGraphQLMixin):
                 info, user=user
             ) and not await run_offthread(user_on_tenant, user.pk, tenant.id):
                 raise GraphQLError("Tenant access denied.")
+            security_log.note(tenant_id=tenant.id)
             return tenant.id
 
         try:
@@ -460,6 +462,7 @@ class BaseEventQueriesService(SparkGraphQLMixin):
             record_tenant_id = getattr(record, "tenant_id", None)
             if record_tenant_id is None:
                 raise scoped_error
+            security_log.note_brand(record_tenant_id)
 
             def _is_member() -> bool:
                 return TenantedUser.objects.filter(
@@ -467,12 +470,15 @@ class BaseEventQueriesService(SparkGraphQLMixin):
                 ).exists()
 
             if not await run_offthread(_is_member):
+                security_log.note_no()
                 raise scoped_error
         scope = await self.caller_scope(info, getattr(record, "tenant_id", None))
         if scope is not None:
             pk = getattr(record, "pk", None)
             visible = self.get_model().objects.filter(scope, pk=pk)
             if not await run_offthread(visible.exists):
+                security_log.note_brand_of(record)
+                security_log.note_no()
                 raise GraphQLError("Record not found.")
         return record
 

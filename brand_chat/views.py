@@ -27,6 +27,7 @@ from django.http import HttpRequest, JsonResponse, StreamingHttpResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 
+from utils import security_log
 from utils.db import close_thread_connections, fresh_db_connection
 
 from . import service
@@ -220,6 +221,8 @@ async def brand_chat_stream(request: HttpRequest):
             {"ok": False, "reason": "Brand chat is not available for this account."},
             status=403,
         )
+    security_log.note_person(user, tenant_id=tenant.id)
+    security_log.note(event="assistant.asked")
 
     conversation_id = body.get("conversationId") or body.get("conversation_id")
     current_path = body.get("currentPath") or body.get("current_path")

@@ -37,6 +37,7 @@ from events.distributor_scope import event_distributor_q, user_distributor_ids
 from events.market import market_for
 from events.models import Event
 from tenants.models import Tenant, TenantedUser, User, UserPreference
+from utils import security_log
 from utils.graphql.permissions import user_grants_ignite_admin
 
 logger = logging.getLogger(__name__)
@@ -570,6 +571,7 @@ def calendar_feed_view(request: HttpRequest, token: str) -> HttpResponse:
     if user is None:
         return HttpResponse(status=404)
 
+    security_log.note_person(user, tenant_id=tenant_id)
     if get_user_ical_token_version(user.pk) != token_version:
         return HttpResponse(status=404)
 
@@ -588,6 +590,7 @@ def calendar_feed_view(request: HttpRequest, token: str) -> HttpResponse:
             events = list(build_ba_feed_queryset(ambassador.pk)[:MAX_FEED_EVENTS])
         cal_name = "My Spark Shifts"
 
+    security_log.note(rows=len(events))
     ics_text = build_ics_calendar(cal_name, events)
     resp = HttpResponse(ics_text, content_type="text/calendar; charset=utf-8")
     resp["Content-Disposition"] = 'inline; filename="spark-schedule.ics"'

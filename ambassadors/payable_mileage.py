@@ -347,7 +347,7 @@ def ensure_storage_coords(unit: dict) -> dict:
 
         coords = photon_geocode(address)
     except Exception:  # noqa: BLE001
-        logger.exception("storage geocode failed for %r", address)
+        logger.exception("storage geocode failed")
         return unit
     if not coords or len(coords) < 2:
         return unit

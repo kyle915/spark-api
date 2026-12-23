@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 
 from pilot.executive_snapshot import run_monthly_executive_snapshots
 
@@ -56,3 +56,7 @@ class Command(BaseCommand):
             month=month,
         )
         self.stdout.write(json.dumps(result, indent=2, default=str))
+        broken = [row["tenant_id"] for row in result["details"] if row.get("error")]
+        if broken:
+            # After the others were sent, so the job still shows as failed.
+            raise CommandError(f"No snapshot could be built for tenants {broken}")

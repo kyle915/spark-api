@@ -24,6 +24,7 @@ from recaps.pdf import (
 from recaps.products_sampled import is_products_sampled_field
 from recaps.shared_answers import is_left_out_label, shared_answer
 from recaps.signoff import signature_data_url
+from utils import security_log
 
 INVALID_SHEET_CHARS = set(r'[]:*?/\\')
 
@@ -306,6 +307,7 @@ def build_recaps_xlsx(
     are cleaned from SKU names.
     """
     recaps_list = list(recaps)
+    security_log.note(rows=len(recaps_list))
     wb = Workbook()
     has_standard_recaps = any(
         hasattr(recap, "consumer_engagements") for recap in recaps_list

@@ -131,7 +131,7 @@ def _send_email_fail_open(
             "at": now_iso,
         }
     except Exception as exc:  # noqa: BLE001 — fail open with audit log
-        logger.warning("noshow cascade email failed to=%s: %s", to_email, exc)
+        logger.warning("noshow cascade email failed: %s", exc)
         return {
             "channel": "email",
             "recipient": to_email,

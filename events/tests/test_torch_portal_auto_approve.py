@@ -125,20 +125,24 @@ class TestTorchPortalAutoApprove(EventsGraphQLTestCase):
         payload = result.data["createRequestByUrl"]
         assert payload["success"] is True, payload["message"]
         assert payload["request"]["status"]["slug"] == "approved"
-        assert payload["request"]["requestorEmail"] == "buyer@store.com"
+        assert payload["request"]["requestorEmail"] is None
 
         request_uuid = payload["request"]["uuid"]
         row = await em.Request.objects.select_related("status").aget(uuid=request_uuid)
         assert row.status.slug == "approved"
+        assert row.requestor_email == "buyer@store.com"
         event = await em.Event.objects.filter(request_id=row.id).afirst()
         assert event is not None, "Torch auto-approve must materialize an Event"
 
-        kwargs = MailerCls.call_args.kwargs
-        assert kwargs["to_emails"] == ["buyer@store.com"]
-        cc_lower = {e.lower() for e in kwargs["cc_emails"]}
+        team, requestor = (call.kwargs for call in MailerCls.call_args_list)
+        assert requestor["to_emails"] == ["buyer@store.com"]
+        assert requestor["cc_emails"] == []
+        assert requestor["listed_only"] is True
+        team_lower = {e.lower() for e in team["to_emails"] + team["cc_emails"]}
         for expected in TORCH_REQUEST_APPROVED_CC:
-            assert expected.lower() in cc_lower
-        assert kwargs["auto_approved"] is True
+            assert expected.lower() in team_lower
+        assert team["listed_only"] is False
+        assert team["auto_approved"] is requestor["auto_approved"] is True
         mailer.send.assert_called()
         sheet_append.assert_called_once()
         assert sheet_append.call_args.args[1] == "keee-torch-thc"
@@ -209,8 +213,8 @@ class TestTorchPortalAutoApprove(EventsGraphQLTestCase):
         assert sheet_append.call_args.args[1] == "ighn-liquid-death"
 
     @pytest.mark.asyncio
-    async def test_torch_url_against_other_tenant_stays_pending(self):
-        """Tampered tenant_id on the Torch URL must not auto-approve LD."""
+    async def test_form_name_wins_over_a_sent_tenant_id(self):
+        """The Torch form files for Torch, and takes no other brand's rows."""
         with (
             patch("events.mutations.RequestorRequestApprovedMailer.send") as approved,
             patch("events.mutations.RequestorRequestCreatedMailer.send"),
@@ -231,8 +235,10 @@ class TestTorchPortalAutoApprove(EventsGraphQLTestCase):
             )
         assert result.errors is None, result.errors
         payload = result.data["createRequestByUrl"]
-        assert payload["success"] is True, payload["message"]
-        assert payload["request"]["status"]["slug"] == "pending"
+        assert payload["success"] is False
+        assert payload["message"] == "Request type not found."
+        assert payload["request"] is None
+        assert await em.Request.objects.acount() == 0
         approved.assert_not_called()
 
 

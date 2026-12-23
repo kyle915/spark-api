@@ -10,6 +10,7 @@ from graphql import GraphQLError
 
 from events.models import Event
 from tenants.models import Tenant, TenantedUser
+from utils import security_log
 from utils.graphql.mixins import SparkGraphQLMixin, resolve_id_to_int
 from utils.graphql.permissions import StrictIsAuthenticated
 
@@ -114,6 +115,7 @@ def _build_feed_info(
     tid: int | None = None
     if scope == SCOPE_TENANT:
         tid = _resolve_tenant_id_for_user(user, raw_tenant_id)
+        security_log.note_brand(tid)
     else:
         assert scope == SCOPE_BA
 
@@ -178,7 +180,9 @@ class CalendarFeedQueries:
             event = _resolve_event(event_id)
             if event is None:
                 return None
+            security_log.note_brand_of(event)
             if not user_can_access_event_ics(user, event):
+                security_log.note_no()
                 return None
             return build_event_ics_url(event.pk, request=request)
 

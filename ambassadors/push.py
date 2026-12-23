@@ -281,9 +281,9 @@ async def send_push_to_user(
             invalid_ids.append(device.id)
         else:
             logger.warning(
-                "expo push ticket error user_id=%s token=%s code=%s message=%s",
+                "expo push ticket error user_id=%s device=%s code=%s message=%s",
                 user_id,
-                device.token[:12],
+                device.id,
                 ticket.error_code,
                 ticket.message,
             )
@@ -381,8 +381,8 @@ async def send_silent_update_check_push(
             invalid_ids.append(device.id)
         else:
             logger.warning(
-                "expo push ticket error (update-check broadcast) token=%s code=%s message=%s",
-                device.token[:12],
+                "expo push ticket error (update-check broadcast) device=%s code=%s message=%s",
+                device.id,
                 ticket.error_code,
                 ticket.message,
             )

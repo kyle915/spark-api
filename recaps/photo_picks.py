@@ -43,9 +43,10 @@ from io import BytesIO
 from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
+from events.cancelled import live_event_q
 from photo_library import vision as shared_vision
 from recaps.photo_check import _KIND_WORDS
-from recaps.scoped_ai import _ba_names, _hide_names, _live_request_q
+from recaps.scoped_ai import _ba_names, _hide_names
 from utils.ai_text import AiUnavailable, generate_vision_json
 
 logger = logging.getLogger(__name__)
@@ -497,7 +498,7 @@ def pending_recaps(*, tenant_id: int | None = None, since_days: int = DEFAULT_SI
     ).filter(_image_q())
     qs = (
         CustomRecap.objects.filter(approved=True, archived_at__isnull=True)
-        .filter(_live_request_q("event__"))
+        .filter(live_event_q())
         .filter(Exists(unscored))
     )
     if tenant_id:

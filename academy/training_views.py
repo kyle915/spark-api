@@ -2,13 +2,14 @@
 
 * ``GET  /api/public/training/<code>``                    — full Brand Hub (resources, Brand Kit, FAQs, SKUs, quiz)
 * ``POST /api/public/training/<code>/question``           — pre-shift AI Brand Coach Q&A (grounded strictly in brand sources)
-* ``POST /api/public/training/<code>/status``             — check BA's certification & uploaded compliance credential status
+* ``POST /api/public/training/<code>/status``             — the signed-in ambassador's own certification & credential status
 * ``POST /api/public/training/<code>/quiz-submit``        — submit readiness check + attestation, return explanations & cert
-* ``POST /api/public/training/<code>/credentials/upload`` — upload compliance credential (TABC/food handler/ID) to GCS vault
+* ``POST /api/public/training/<code>/credentials/upload`` — the signed-in ambassador adds a certificate to their own record
 
 Possession of the ``code`` in the URL is the credential, same as the web
-check-in link and job board. Write endpoints are rate-limited through the
-shared Postgres-backed ``utils.abuse.limiter`` for multi-instance parity.
+check-in link and job board. A person's own record also takes a sign-in.
+Write endpoints are rate-limited through the shared Postgres-backed
+``utils.abuse.limiter`` for multi-instance parity.
 """
 
 from __future__ import annotations
@@ -102,6 +103,22 @@ def _rate_limited(bucket: str, key: str, *, limit: int, window_seconds: int) -> 
         ).allowed
     except Exception:  # noqa: BLE001 — never block training on limiter glitch
         return False
+
+
+def _own_ambassador(request: HttpRequest):
+    """The signed-in person's own ambassador profile, or None. Who the post
+    says it is about does not count."""
+    from ambassadors.models import Ambassador
+    from tenants.brand_kit_studio import _authenticated_user
+
+    user = _authenticated_user(request)
+    if user is None:
+        return None
+    return Ambassador.objects.select_related("user").filter(user_id=user.pk).first()
+
+
+def _sign_in_first(message: str) -> JsonResponse:
+    return JsonResponse({"error": "sign_in_required", "message": message}, status=401)
 
 
 def _json_body(request: HttpRequest) -> dict:
@@ -323,7 +340,7 @@ def public_training_question(request: HttpRequest, code: str) -> JsonResponse:
 @require_http_methods(["POST"])
 @_offthread_view
 def public_training_status(request: HttpRequest, code: str) -> JsonResponse:
-    """Look up a BA's certification + uploaded compliance doc statuses (no PII leaked)."""
+    """The signed-in ambassador's own certification and certificates."""
     ip = _client_ip(request)
     if _rate_limited("status-ip", ip, limit=40, window_seconds=300):
         return JsonResponse(
@@ -338,38 +355,27 @@ def public_training_status(request: HttpRequest, code: str) -> JsonResponse:
             status=404,
         )
 
-    data = _json_body(request)
-    email = normalize_email(str(data.get("email") or ""))
-    phone = normalize_phone_digits(str(data.get("phone") or ""))
-    if not email and not phone:
-        return JsonResponse(
-            {"error": "identity_required", "message": "Enter your email or cell number to check status."},
-            status=400,
+    amb = _own_ambassador(request)
+    if amb is None:
+        return _sign_in_first("Sign in to see your certification and certificates.")
+    status = cert_status_for_ba(hub.tenant_id, ambassador=amb, hub=hub)
+
+    docs_summary = [
+        {
+            "id": str(doc.id),
+            "docType": doc.doc_type,
+            "docTypeLabel": credential_label(doc.doc_type),
+            "title": doc.title or credential_label(doc.doc_type),
+            "expiresOn": doc.expires_on.isoformat() if doc.expires_on else None,
+            "expiryState": credential_expiry_state(doc.expires_on),
+            "verificationStatus": doc.verification_status,
+        }
+        for doc in AmbassadorDocument.objects.filter(
+            ambassador_id=amb.id, status=DocumentStatus.ACTIVE
         )
-
-    amb = resolve_ambassador_by_identity(email=email, phone=phone)
-    status = cert_status_for_ba(hub.tenant_id, ambassador=amb, email=email, phone=phone, hub=hub)
-
-    docs_summary: list[dict] = []
-    if amb is not None:
-        for doc in (
-            AmbassadorDocument.objects.filter(
-                ambassador_id=amb.id, status=DocumentStatus.ACTIVE
-            )
-            .only("id", "doc_type", "title", "expires_on", "verification_status")
-            .order_by("-created_at")[:20]
-        ):
-            docs_summary.append(
-                {
-                    "id": str(doc.id),
-                    "docType": doc.doc_type,
-                    "docTypeLabel": credential_label(doc.doc_type),
-                    "title": doc.title or credential_label(doc.doc_type),
-                    "expiresOn": doc.expires_on.isoformat() if doc.expires_on else None,
-                    "expiryState": credential_expiry_state(doc.expires_on),
-                    "verificationStatus": doc.verification_status,
-                }
-            )
+        .only("id", "doc_type", "title", "expires_on", "verification_status")
+        .order_by("-created_at")[:20]
+    ]
 
     return JsonResponse(
         {
@@ -450,7 +456,7 @@ def public_training_quiz_submit(request: HttpRequest, code: str) -> JsonResponse
 @require_http_methods(["POST"])
 @_offthread_view
 def public_training_credential_upload(request: HttpRequest, code: str) -> JsonResponse:
-    """Public multipart credential upload (TABC, food handler, ID) onto AmbassadorDocument."""
+    """The signed-in ambassador adds a certificate to their own record."""
     ip = _client_ip(request)
     if _rate_limited("cred-upload-ip", ip, limit=15, window_seconds=600):
         return JsonResponse(
@@ -465,15 +471,18 @@ def public_training_credential_upload(request: HttpRequest, code: str) -> JsonRe
             status=404,
         )
 
-    uploaded = request.FILES.get("file")
+    amb = _own_ambassador(request)
+    if amb is None:
+        return _sign_in_first(
+            "Certificates are added from your shift check-in page now. "
+            "Open your check-in link, or ask your Ignite contact for help."
+        )
     result = upload_public_credential_document(
-        uploaded_file=uploaded,
+        uploaded_file=request.FILES.get("file"),
         doc_type=request.POST.get("docType") or request.POST.get("doc_type") or "",
         title=request.POST.get("title") or "",
         expires_on_raw=request.POST.get("expiresOn") or request.POST.get("expires_on") or "",
-        ba_name=request.POST.get("name") or "",
-        ba_email=request.POST.get("email") or "",
-        ba_phone=request.POST.get("phone") or "",
+        ambassador=amb,
     )
     if not result.get("ok"):
         return JsonResponse(

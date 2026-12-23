@@ -54,6 +54,13 @@ from .routing import (
     suppress_cc,
 )
 from .co_brands import replace_request_co_brands
+from .public_request_form import (
+    check_pace,
+    form_answer,
+    refuse_closed_brand,
+    refuse_unlisted_rows,
+    typed_address,
+)
 from .demo_cancel import DemoCancelError, request_demo_cancellation
 from .plan_event_types import event_type_for_request
 from .request_auto_approve import (
@@ -330,13 +337,17 @@ class BaseMutationService(SparkGraphQLMixin):
     def _refuse_other_brands_rows(self, model: Model, params: dict[str, Any]) -> None:
         """A non-admin links rows of brands they are on. A link the saved row,
         or the request a new event is made from, already has may stay."""
+        if self.is_public:
+            picks = getattr(self.input, "products", None) or []
+            refuse_unlisted_rows(
+                type(model),
+                resolve_id_to_int(self.tenant_id),
+                params,
+                [item.product_id for item in picks],
+            )
+            return
         user = self.user
-        if (
-            self.is_spark_schema
-            or self.is_public
-            or not user
-            or isinstance(user, AnonymousUser)
-        ):
+        if self.is_spark_schema or not user or isinstance(user, AnonymousUser):
             return
         saved = [model]
         if request_id := params.get("request_id"):
@@ -3136,13 +3147,15 @@ class PublicRequestMutations:
                 RequestWithDependenciesMutationService.with_input(input=input)
             )
             service.set_is_public(True)
-            if not getattr(input, "tenant_id", None):
-                await service.set_tenant_from_request_url_name(
-                    request_url_name=request_url_name
-                )
+            await check_pace(info)
+            # The form's web name decides the brand, whatever the input says.
+            await service.set_tenant_from_request_url_name(
+                request_url_name=request_url_name
+            )
             tenant_for_gate = await sync_to_async(
                 lambda: Tenant.objects.filter(id=service.tenant_id).first()
             )()
+            refuse_closed_brand(tenant_for_gate)
             # Torch's public spark-form, plus brands with auto_approve_requests
             # on. Everyone else stays pending until a human approves.
             if should_auto_approve_public_request(
@@ -3193,14 +3206,14 @@ class PublicRequestMutations:
                 except Exception:  # noqa: BLE001
                     logger.warning("events.mutations: non-fatal side-effect failed near line 3078", exc_info=True)
                 await _notify_torch_portal_request_approved(
-                    request_with_relations, location, delay_seconds=1
+                    request_with_relations, location, delay_seconds=1, public_form=True
                 )
                 return build_mutation_response(
                     types.RequestDetailResponse,
                     success=True,
                     message="Request created successfully.",
                     input_obj=input,
-                    request=request_with_relations,
+                    request=await sync_to_async(form_answer)(request_with_relations),
                 )
             if tenant_auto_approves_requests(request_with_relations.tenant):
                 # Same side effects as an Approvals click; no client approver
@@ -3215,14 +3228,14 @@ class PublicRequestMutations:
                     request_with_relations
                 )
                 await _notify_requestor_for_request_auto_approved(
-                    request_with_relations, location, delay_seconds=1
+                    request_with_relations, location, delay_seconds=1, public_form=True
                 )
                 return build_mutation_response(
                     types.RequestDetailResponse,
                     success=True,
                     message="Request created successfully.",
                     input_obj=input,
-                    request=request_with_relations,
+                    request=await sync_to_async(form_answer)(request_with_relations),
                 )
             await _notify_notification_group_users_for_request_created(
                 request_with_relations, location, delay_seconds=0
@@ -3276,7 +3289,7 @@ class PublicRequestMutations:
                 request_with_relations
             )
             await _notify_requestor_for_request_created(
-                request_with_relations, location, delay_seconds=2
+                request_with_relations, location, delay_seconds=2, public_form=True
             )
             try:
                 from pilot.webhooks import dispatch_webhook_event
@@ -3324,7 +3337,7 @@ class PublicRequestMutations:
                 success=True,
                 message="Request created successfully.",
                 input_obj=input,
-                request=request_with_relations,
+                request=await sync_to_async(form_answer)(request_with_relations),
             )
         except GraphQLError as e:
             return build_mutation_response(
@@ -3568,7 +3581,9 @@ class RequestWithDependenciesMutationService(DistributorReadOnlyMixin, BaseMutat
                 except models.RequestStoreManager.DoesNotExist:
                     raise GraphQLError("Request store manager not found.")
 
-                if manager.tenant_id and manager.tenant_id != request.tenant_id:
+                if manager.tenant_id != request.tenant_id and (
+                    manager.tenant_id or self.is_public
+                ):
                     raise GraphQLError(
                         "Request store manager belongs to a different tenant."
                     )
@@ -3861,8 +3876,11 @@ async def _notify_requestor_for_request_created(
     request: models.Request,
     location: models.Location | None,
     delay_seconds: int | float | None = None,
+    public_form: bool = False,
 ) -> None:
     requestor_email = await _resolve_requestor_email(request)
+    if public_form:
+        requestor_email = typed_address(requestor_email)
     if not requestor_email:
         return
 
@@ -3871,6 +3889,7 @@ async def _notify_requestor_for_request_created(
         request=request,
         location=location,
         to_emails=[requestor_email],
+        listed_only=public_form,
     )
     await sync_to_async(mailer.send)(delay_seconds=delay_seconds)
 
@@ -4129,35 +4148,66 @@ async def _push_requestor_for_request_verdict(
         )
 
 
+async def _send_auto_approved_mail(
+    request: models.Request,
+    location: models.Location | None,
+    requestor_email: str,
+    lists: tuple[list[str], list[str]],
+    delay_seconds: int | float | None,
+    public_form: bool,
+    **look: Any,
+) -> None:
+    """The approval mail to ``lists`` (to, cc). After a public form the
+    requestor gets a copy of their own, without the text that was typed, and
+    the brand's list gets the full details."""
+    if requestor_email:
+        request.requestor_email = requestor_email
+    to_emails, cc_emails = lists
+    mails = [(to_emails, cc_emails, False)]
+    if public_form and requestor_email:
+        mails = [(cc_emails[:1], cc_emails[1:], False), (to_emails, [], True)]
+    for to, cc, listed_only in mails:
+        if not to:
+            continue
+        mailer = RequestorRequestApprovedMailer(
+            request=request,
+            location=location,
+            to_emails=to,
+            cc_emails=cc,
+            approver_email_fallback="Spark (auto-approved)",
+            auto_approved=True,
+            listed_only=listed_only,
+            **look,
+        )
+        await sync_to_async(mailer.send)(delay_seconds=delay_seconds)
+
+
 async def _notify_requestor_for_request_auto_approved(
     request: models.Request,
     location: models.Location | None,
     delay_seconds: int | float | None = None,
+    public_form: bool = False,
 ) -> None:
     requestor_email = await _resolve_requestor_email(request)
+    if public_form:
+        requestor_email = typed_address(requestor_email)
     tenant = await sync_to_async(lambda: request.tenant)()
     if is_torch_tenant(tenant):
         await _notify_torch_portal_request_approved(
-            request, location, delay_seconds=delay_seconds
+            request, location, delay_seconds=delay_seconds, public_form=public_form
         )
         return
     if tenant_auto_approves_requests(tenant):
-        if requestor_email:
-            request.requestor_email = requestor_email
-        to_emails, cc_emails = auto_approved_request_lists(tenant, requestor_email)
-        if not to_emails:
-            return
-        mailer = RequestorRequestApprovedMailer(
-            request=request,
-            location=location,
-            to_emails=to_emails,
-            cc_emails=cc_emails,
-            approver_email_fallback="Spark (auto-approved)",
-            auto_approved=True,
+        await _send_auto_approved_mail(
+            request,
+            location,
+            requestor_email,
+            auto_approved_request_lists(tenant, requestor_email),
+            delay_seconds,
+            public_form,
             brand_color=await sync_to_async(brand_accent)(tenant),
             request_again_url=request_form_url(tenant),
         )
-        await sync_to_async(mailer.send)(delay_seconds=delay_seconds)
         return
 
     if not requestor_email:
@@ -4176,6 +4226,7 @@ async def _notify_torch_portal_request_approved(
     request: models.Request,
     location: models.Location | None,
     delay_seconds: int | float | None = None,
+    public_form: bool = False,
 ) -> None:
     """Approved-request mail for the Torch public spark-form only.
 
@@ -4183,20 +4234,16 @@ async def _notify_torch_portal_request_approved(
     Ignite). Does not use the global Ignite CC roll-up.
     """
     requestor_email = await _resolve_requestor_email(request)
-    if requestor_email:
-        request.requestor_email = requestor_email
-    to_emails, cc_emails = torch_request_approved_lists(requestor_email)
-    if not to_emails:
-        return
-    mailer = RequestorRequestApprovedMailer(
-        request=request,
-        location=location,
-        to_emails=to_emails,
-        cc_emails=cc_emails,
-        approver_email_fallback="Spark (auto-approved)",
-        auto_approved=True,
+    if public_form:
+        requestor_email = typed_address(requestor_email)
+    await _send_auto_approved_mail(
+        request,
+        location,
+        requestor_email,
+        torch_request_approved_lists(requestor_email),
+        delay_seconds,
+        public_form,
     )
-    await sync_to_async(mailer.send)(delay_seconds=delay_seconds)
 
 
 async def _resolve_requestor_email(request: models.Request) -> str:

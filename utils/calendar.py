@@ -91,7 +91,7 @@ class GoogleCalendarService:
                 body=event_body,
                 sendUpdates='all',
             ).execute()
-            logger.info(f"Successfully created Google Calendar event: {event.get('htmlLink')}")
+            logger.info("Successfully created Google Calendar event")
             return event
         except HttpError as error:
             logger.error(f"An error occurred creating Google Calendar event: {error}")

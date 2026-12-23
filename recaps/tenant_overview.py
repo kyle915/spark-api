@@ -48,6 +48,7 @@ from django.db.models import Count, Exists, F, Max, Min, OuterRef, Q, Sum, TextF
 from django.db.models.functions import Coalesce, NullIf, TruncMonth
 from django.utils import timezone
 
+from events.cancelled import live_event_q
 from events.distributor_scope import event_distributor_q, recap_distributor_q
 from events.models import Event, Request
 from recaps.models import (
@@ -294,10 +295,7 @@ def _filter_event_window(
     # (`request__isnull=True OR request__deleted_at__isnull=True`). Unconditional
     # (applies to the all-time path too), like the exclude_from_dashboard filter
     # above — a deleted request should never resurface, windowed or not.
-    queryset = queryset.filter(
-        Q(**{f"{prefix}request__isnull": True})
-        | Q(**{f"{prefix}request__deleted_at__isnull": True})
-    )
+    queryset = queryset.filter(live_event_q(prefix))
     # 3rd-party / agency recaps (exclude_from_aggregates) stay in Recaps but
     # never roll into a total — every Insights path funnels through here.
     # ``include_non_aggregate`` is only for the KPI explanation
@@ -1456,9 +1454,8 @@ def tenant_monthly_trend(
         ``exclude_from_dashboard`` events to stay in lockstep with KPI totals.
         """
         queryset = exclude_non_aggregate_recaps(queryset, prefix)
-        queryset = queryset.filter(**{f"{prefix}exclude_from_dashboard": False}).filter(
-            Q(**{f"{prefix}request__isnull": True})
-            | Q(**{f"{prefix}request__deleted_at__isnull": True})
+        queryset = queryset.filter(
+            live_event_q(prefix), **{f"{prefix}exclude_from_dashboard": False}
         )
         queryset = queryset.annotate(_evtdate=_event_date_expr(prefix))
         queryset = queryset.filter(_evtdate__gte=start)

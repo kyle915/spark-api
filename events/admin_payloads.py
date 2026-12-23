@@ -16,6 +16,7 @@ from django.db.models.functions import Coalesce
 from django.utils import timezone
 from strawberry.relay import to_base64
 
+from events.cancelled import live_event_q
 from events.distributor_scope import event_distributor_q, recap_distributor_q
 from events.models import Event, Request, Retailer
 from events.types import _serialize_dt
@@ -246,9 +247,11 @@ class AccountMapCoverageData:
 def _filed_retailer_event_pairs_qs(
     model, filed_q, tenant_id: int | None, distributor_ids: list[int] | None = None
 ):
-    """Distinct SQL (retailer_id, event_id) pairs for filed, non-archived recaps."""
+    """Distinct SQL (retailer_id, event_id) pairs for filed, non-archived recaps
+    whose request was not deleted (the map leaves those pins out too)."""
     qs = model.objects.filter(
         filed_q,
+        live_event_q(),
         archived_at__isnull=True,
         event_id__isnull=False,
     )

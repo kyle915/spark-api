@@ -30,6 +30,7 @@ from receipts.inputs import (
     ReceiptCampaignFiltersInput,
 )
 from receipts.tokens import make_event_receipt_token
+from utils import security_log
 from utils.db import run_offthread
 from utils.graphql.mixins import SparkGraphQLMixin, resolve_id_to_int
 from utils.graphql.permissions import (
@@ -340,6 +341,7 @@ class ReceiptQueries:
             )
         except Event.DoesNotExist:
             raise GraphQLError("Event not found.")
+        security_log.note_brand_of(event)
 
         # Tenant gate: client-role users may only address their own tenant's
         # events. Admins pass through.

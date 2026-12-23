@@ -815,6 +815,7 @@ def _fresh_deck_photos(deck: BuyerPitchDeck) -> list[dict[str, Any]]:
         _validated, photos = resolve_deck_photos(
             deck.tenant_id,
             requested_photo_ids=ids,
+            skip_missing=True,
         )
         return photos
     except (PermissionError, ValueError):

@@ -20,6 +20,7 @@ from asgiref.sync import sync_to_async
 from django.core import signing
 from django.utils import timezone
 
+from utils import security_log
 from utils.graphql.permissions import StrictIsAuthenticated
 
 logger = logging.getLogger(__name__)
@@ -1130,6 +1131,7 @@ class DataPortabilityMutations:
             raw_bytes, counts = build_full_brand_data_pack_xlsx(
                 tenant, start=start_d, end=end_d, states=states, chains=chains
             )
+            security_log.note(rows=sum(counts.values()))
             slug = (tenant.slug or "brand").strip() or "brand"
             stamp = timezone.localdate().isoformat()
             return BrandDataPackExportResult(

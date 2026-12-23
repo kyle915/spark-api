@@ -158,7 +158,7 @@ class Command(BaseCommand):
                 emailed += 1
             except Exception:  # noqa: BLE001 — one BA must not abort the run
                 logger.exception(
-                    "activation autopilot: welcome email failed for %s", user.email
+                    "activation autopilot: welcome email failed for user=%s", user.pk
                 )
 
         if dry:

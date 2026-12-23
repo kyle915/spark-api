@@ -148,3 +148,21 @@ class TestCostProofLinks(ClientAccessCase):
                 for person in (self.client_a, None):
                     assert opens_now(await shown_for(url, person)) == key
         assert opens_now(await shown_for(STORE + self.draft, self.staff)) == self.draft
+
+    @pytest.mark.asyncio
+    async def test_a_photo_does_not_open_once_its_request_is_deleted(self):
+        assert (await self._send(self.client_a, STORE + self.own))["ok"]
+        await CostEvidenceLink.objects.all().adelete()
+        await CostEvidenceLink.objects.acreate(
+            cost_line=self.line, proof_url=STORE + self.own, linked_by=None
+        )
+        (shown,) = await self._shown(self.client_a)
+        assert opens_now(shown) == self.own
+
+        self.request_1.deleted_at = self.now
+        await self.request_1.asave(update_fields=["deleted_at"])
+        # The address as it was saved, which opens nothing.
+        assert all(url == STORE + self.own for url in await self._shown(self.client_a))
+        assert await self._send(self.client_a, STORE + self.own) == {
+            "ok": False, "error": FILE_REFUSED,
+        }

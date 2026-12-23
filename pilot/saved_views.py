@@ -22,6 +22,7 @@ from pilot.actions import (
 from pilot.models import SavedReportView
 from pilot.permissions import ResolvedWorkspaceAccess, log_workspace_audit
 from pilot.pos import system_workspace_access
+from pilot.report_mail import over_daily_limit
 from tenants.models import Tenant, parse_recipient_emails
 from utils.csv_safety import safe_csv_row
 
@@ -736,6 +737,19 @@ def send_saved_report_view_digest(
         return {
             "status": "dry_run",
             "recipients": recipients,
+            "row_count": row_count,
+            "period_label": period_label,
+        }
+
+    refusal = over_daily_limit(tenant, recipients)
+    if refusal:
+        view.last_send_status = "failed"
+        view.last_send_error = refusal
+        view.save(update_fields=["last_send_status", "last_send_error", "updated_at"])
+        return {
+            "status": "skipped_limit",
+            "reason": refusal,
+            "recipients": [],
             "row_count": row_count,
             "period_label": period_label,
         }

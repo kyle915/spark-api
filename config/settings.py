@@ -191,6 +191,8 @@ STRAWBERRY_DJANGO = {
 
 MIDDLEWARE = [
     "corsheaders.middleware.CorsMiddleware",
+    # Before the rate limiter, so the requests it turns away get a line too.
+    "utils.security_log_http.security_log_middleware",
     "utils.abuse.middleware.rate_limit_middleware",
     "django.middleware.gzip.GZipMiddleware",
     "utils.job_answers.JobAnswerMiddleware",
@@ -1009,6 +1011,13 @@ ABUSE_IMPORT_MAX_ROWS = env.int("ABUSE_IMPORT_MAX_ROWS", default=500)
 ABUSE_DOWNLOADS_PER_HOUR = env.int("ABUSE_DOWNLOADS_PER_HOUR", default=600)
 ABUSE_LOGIN_IP_PER_15M = env.int("ABUSE_LOGIN_IP_PER_15M", default=50)
 ABUSE_LOGIN_IDENTIFIER_PER_15M = env.int("ABUSE_LOGIN_IDENTIFIER_PER_15M", default=10)
+# createRequestByUrl posts from one address (one post per visit date).
+ABUSE_PUBLIC_REQUEST_PER_10M = env.int("ABUSE_PUBLIC_REQUEST_PER_10M", default=100)
+ABUSE_PUBLIC_REQUEST_PER_HOUR = env.int("ABUSE_PUBLIC_REQUEST_PER_HOUR", default=300)
+# Addresses a free self-started workspace emails its reports to in a day.
+ABUSE_FREE_WORKSPACE_MAIL_PER_DAY = env.int(
+    "ABUSE_FREE_WORKSPACE_MAIL_PER_DAY", default=50
+)
 ABUSE_CLIENT_PAGE_CAP = env.int("ABUSE_CLIENT_PAGE_CAP", default=200)
 ABUSE_ACCOUNT_MAP_CLIENT_PAGE_CAP = env.int(
     "ABUSE_ACCOUNT_MAP_CLIENT_PAGE_CAP", default=1000
@@ -1045,6 +1054,7 @@ LOGGING = {
     "disable_existing_loggers": False,
     "formatters": {
         "verbose": {
+            "()": "utils.log_cleanup.CleanFormatter",
             "format": "{levelname} {asctime} {module} {process:d} {thread:d} {message}",
             "style": "{",
         },
@@ -1099,8 +1109,23 @@ LOGGING = {
             "level": "INFO",
             "propagate": False,
         },
+        # Warnings only: a line for every outside call is more than we need.
+        "httpx": {
+            "handlers": ["console"],
+            "level": "WARNING",
+            "propagate": False,
+        },
+        "httpcore": {
+            "handlers": ["console"],
+            "level": "WARNING",
+            "propagate": False,
+        },
     },
 }
+
+# The activity log (utils/security_log.py): one JSON line for each sign-in,
+# access change, download, request and edit. False stops the lines, nothing else.
+SECURITY_LOG_ENABLED = env.bool("SECURITY_LOG_ENABLED", default=True)
 
 
 # Feed every configured logger (they set propagate=False) plus the root into

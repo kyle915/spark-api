@@ -859,8 +859,8 @@ def send_confirmation_stage(
         sent_at=timezone.now(), last_error="", updated_at=timezone.now()
     )
     logger.info(
-        "event confirmation sent confirmation=%s stage=%s to=%s",
-        confirmation.id, stage, confirmation.ba_email,
+        "event confirmation sent confirmation=%s stage=%s",
+        confirmation.id, stage,
     )
     return SendResult(stage=stage, sent=True)
 

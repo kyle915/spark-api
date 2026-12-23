@@ -460,6 +460,8 @@ def test_saved_views_forwards_filters_and_handles_retailer_pos_surface():
             return_value=fake_pos_payload,
         ) as mock_pos,
         patch("pilot.saved_views.build_weekly_buyer_store_report") as mock_buyer,
+        # The daily count reads the brand's plan, and this brand is not stored.
+        patch("pilot.saved_views.over_daily_limit", return_value=""),
         patch("pilot.envelopes.SavedViewDigestMailer", _SpyMailer),
     ):
         res = send_saved_report_view_digest(pos_view, dry_run=False)

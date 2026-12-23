@@ -44,6 +44,8 @@ from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
+from utils import security_log
+
 from . import conf, throttle
 from .access import eligible_tenants, is_verified
 from .json_body import read_json
@@ -456,6 +458,16 @@ def _sign_in(request, user) -> None:
     request.session[SESSION_USER_AT] = int(time.time())
 
 
+def _signed_out(request) -> None:
+    """The person chose to leave, rather than being done here."""
+    user_id = request.session.get(SESSION_USER_KEY)
+    if user_id:
+        security_log.emit(
+            "signout", place=True, user_id=user_id, source="connector", via=security_log.through()
+        )
+    _sign_out(request)
+
+
 def _sign_out(request) -> None:
     request.session.pop(SESSION_USER_KEY, None)
     request.session.pop(SESSION_USER_AT, None)
@@ -582,10 +594,10 @@ def authorize_view(request: HttpRequest) -> HttpResponse:
     if action == "google":
         return _do_google_handoff(request, req)
     if action == "switch":
-        _sign_out(request)
+        _signed_out(request)
         return _render_step(request, req)
     if action == "deny":
-        _sign_out(request)
+        _signed_out(request)
         return _redirect_with(
             req["redirect_uri"],
             {"error": "access_denied", "error_description": "The user declined.", "state": req["state"]},
@@ -611,6 +623,7 @@ def _do_login(request, req):
     if _throttled(f"login-acct:{email.lower()}", 10, 900) or _throttled(
         f"login-ip:{_client_ip(request)}", 50, 900
     ):
+        security_log.sign_in("password", False, who=email, reason="too_many")
         return _render_step(
             request, req,
             error="Too many password tries. Use Continue with Google or the email link, or wait 15 minutes.",
@@ -633,7 +646,18 @@ def _do_email_link(request, req):
     ):
         return _render_step(request, req, notice=notice)
     user = get_user_model().objects.filter(email__iexact=email, is_active=True).first()
-    if user is not None and is_verified(user):
+    known = user is not None and is_verified(user)
+    security_log.emit(
+        "signin.link_asked",
+        severity="NOTICE" if known else "WARNING",
+        place=True,
+        result="sent" if known else "failed",
+        reason=None if known else "not_verified" if user else "unknown_account",
+        who_ref=security_log.who_ref(email),
+        target_user_id=getattr(user, "pk", None),
+        via=security_log.through(),
+    )
+    if user is not None and known:
         # The link only works in the browser that asked for it: the session
         # holds a nonce the link must match. A link forwarded to (or phished
         # out of) someone else's inbox can't finish someone else's connection.
@@ -654,17 +678,22 @@ def _do_email_link(request, req):
 
 
 @require_GET
+@security_log.signs_in("email_link")
 def signin_link_view(request: HttpRequest) -> HttpResponse:
     if not conf.enabled():
         return _page(request, "message", status=503, message="AI connections are turned off right now.")
     try:
         data = signing.loads(request.GET.get("t", ""), salt=LINK_SALT, max_age=LINK_MAX_AGE)
     except signing.SignatureExpired:
+        security_log.attempt(reason="expired")
         return _page(request, "message", status=400, message="This sign-in link expired. Start again from your AI app.")
     except signing.BadSignature:
+        security_log.attempt(reason="bad_link")
         return _page(request, "message", status=400, message="This sign-in link isn't valid.")
+    security_log.attempt(user_id=data.get("u"), link_ref=security_log.ref(request.GET.get("t")))
     nonce = request.session.get(SESSION_LINK_NONCE) or ""
     if not nonce or hashlib.sha256(nonce.encode()).hexdigest() != data.get("n"):
+        security_log.attempt(reason="other_browser")
         return _page(
             request,
             "message",
@@ -673,9 +702,12 @@ def signin_link_view(request: HttpRequest) -> HttpResponse:
         )
     user = get_user_model().objects.filter(pk=data.get("u"), is_active=True).first()
     if user is None or user.email != data.get("e"):
+        security_log.attempt(reason="unknown_account")
         return _page(request, "message", status=400, message="This sign-in link isn't valid.")
     if not is_verified(user):
+        security_log.attempt(reason="not_verified")
         return _page(request, "message", status=400, message=NOT_VERIFIED)
+    security_log.attempt(user=user, ok=True)
     request.session.pop(SESSION_LINK_NONCE, None)
     _sign_in(request, user)
     req = data.get("r") or {}
@@ -752,6 +784,9 @@ def approve_handoff(user, start_nonce: str) -> tuple[bool, str, str]:
         else:
             reason, message = "", ""
         if reason:
+            security_log.sign_in(
+                "google", False, user=user, reason=reason.replace(" ", "_"), source="connector"
+            )
             row.used_at = now
             row.refused_reason = reason
             row.user = db_user
@@ -767,12 +802,15 @@ def approve_handoff(user, start_nonce: str) -> tuple[bool, str, str]:
 
 
 @require_GET
+@security_log.signs_in("google")
 def google_return_view(request: HttpRequest) -> HttpResponse:
     """Back from the web app. Only the browser that started, once, in time."""
     if not conf.enabled():
         return _page(request, "message", status=503, message="AI connections are turned off right now.")
     expired = "This sign-in didn't finish. Start again from your AI app."
+    security_log.attempt(source="connector", reason="bad_link")
     if _throttled(f"handoff-return:{_client_ip(request)}", 30, 900):
+        security_log.attempt(reason="too_many")
         return _page(request, "message", status=429, message="Too many tries. Wait 15 minutes and try again.")
     back = request.GET.get("h", "")
     if not back or len(back) > 200:
@@ -794,7 +832,9 @@ def google_return_view(request: HttpRequest) -> HttpResponse:
         if not ok_binding:
             row.refused_reason = "wrong browser"
         row.save(update_fields=["used_at", "refused_reason"])
+    security_log.attempt(user_id=row.user_id)
     if not ok_binding:
+        security_log.attempt(reason="other_browser")
         return _page(
             request,
             "message",
@@ -802,10 +842,13 @@ def google_return_view(request: HttpRequest) -> HttpResponse:
             message="Finish signing in in the same browser where you started connecting your AI app.",
         )
     if row.expires_at <= now or row.approved_at is None:
+        security_log.attempt(reason="expired")
         return _page(request, "message", status=400, message=expired)
     user = row.user
     if user is None or not user.is_active or not is_verified(user):
+        security_log.attempt(reason="not_verified")
         return _page(request, "message", status=400, message=NOT_VERIFIED)
+    security_log.attempt(user=user, ok=True)
     request.session.pop(SESSION_HANDOFF_BINDING, None)
     _sign_in(request, user)
     # A path on this host, never a URL from the request.
@@ -916,6 +959,11 @@ def token_view(request: HttpRequest) -> JsonResponse:
     return _oauth_error("unsupported_grant_type", "Use authorization_code or refresh_token.")
 
 
+def _whose(connection: McpConnection) -> None:
+    security_log.attempt(**security_log.connection(connection), reason="wrong_proof")
+
+
+@security_log.signs_in("connector")
 def _grant_code(data, client_id: str) -> JsonResponse:
     """Everything that proves the caller is the client the code was issued to
     (client_id, redirect_uri, PKCE verifier) is checked before the code is
@@ -933,8 +981,10 @@ def _grant_code(data, client_id: str) -> JsonResponse:
             else None
         )
         if row is None:
+            security_log.attempt(reason="bad_link")
             return _oauth_error("invalid_grant", "Unknown authorization code.")
         connection = row.connection
+        _whose(connection)
         if not client_id or client_id != connection.client.client_id:
             return _oauth_error("invalid_grant", "Code was issued to a different client.")
         if data.get("redirect_uri", "") != row.redirect_uri:
@@ -946,22 +996,27 @@ def _grant_code(data, client_id: str) -> JsonResponse:
                 revoked_at=timezone.now()
             )
             logger.warning("MCP authorization code replayed; its tokens revoked (connection %s)", connection.pk)
+            security_log.attempt(reason="used_already")
             return _oauth_error("invalid_grant", "Authorization code already used.")
         if row.expires_at <= timezone.now():
+            security_log.attempt(reason="expired")
             return _oauth_error("invalid_grant", "Authorization code expired.")
         if not _canonical_resource_ok(data.get("resource")):
             return _oauth_error("invalid_target", f"Unknown resource. Use {conf.resource_url()}.")
         if not connection.is_active or connection.client.disabled:
+            security_log.attempt(reason="turned_off")
             return _oauth_error("invalid_grant", "This connection was revoked.")
         row.used_at = timezone.now()
         row.save(update_fields=["used_at"])
         body = _issue_tokens(connection, resource=row.resource, scope=row.scope, auth_code_id=row.pk)
+    security_log.attempt(ok=True)
     resp = JsonResponse(body)
     resp["Cache-Control"] = "no-store"
     resp["Pragma"] = "no-cache"
     return resp
 
 
+@security_log.signs_in("connector_refresh")
 def _grant_refresh(data, client_id: str) -> JsonResponse:
     raw = data.get("refresh_token", "")
     with transaction.atomic():
@@ -974,8 +1029,10 @@ def _grant_refresh(data, client_id: str) -> JsonResponse:
             else None
         )
         if token is None:
+            security_log.attempt(reason="bad_link")
             return _oauth_error("invalid_grant", "Unknown refresh token.")
         connection = token.connection
+        _whose(connection)
         # client_id is required and checked first: a leaked refresh token
         # without the client's id can't use or burn anything.
         if not client_id or client_id != connection.client.client_id:
@@ -983,10 +1040,13 @@ def _grant_refresh(data, client_id: str) -> JsonResponse:
         if token.used_at is not None:
             connection.revoke(reason="refresh token reused")
             logger.warning("MCP refresh token reuse; connection %s revoked", connection.pk)
+            security_log.attempt(reason="used_already")
             return _oauth_error("invalid_grant", "Refresh token already used.")
         if token.revoked_at is not None or token.expires_at <= timezone.now():
+            security_log.attempt(reason="expired")
             return _oauth_error("invalid_grant", "Refresh token expired or revoked.")
         if not connection.is_active or connection.client.disabled:
+            security_log.attempt(reason="turned_off")
             return _oauth_error("invalid_grant", "This connection was revoked.")
         if not _canonical_resource_ok(data.get("resource")):
             return _oauth_error("invalid_target", f"Unknown resource. Use {conf.resource_url()}.")
@@ -994,6 +1054,7 @@ def _grant_refresh(data, client_id: str) -> JsonResponse:
 
         if not user_may_use(connection):
             connection.revoke(reason="user no longer has access to brand")
+            security_log.attempt(reason="not_allowed")
             return _oauth_error("invalid_grant", "This account no longer has access to this brand.")
         token.used_at = timezone.now()
         token.save(update_fields=["used_at"])
@@ -1002,6 +1063,7 @@ def _grant_refresh(data, client_id: str) -> JsonResponse:
         body = _issue_tokens(
             connection, resource=token.resource, scope=token.scope, auth_code_id=token.auth_code_id
         )
+    security_log.attempt(ok=True)
     resp = JsonResponse(body)
     resp["Cache-Control"] = "no-store"
     resp["Pragma"] = "no-cache"

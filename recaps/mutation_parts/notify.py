@@ -20,6 +20,7 @@ from events.torch_retail_routing import (
     torch_retail_recap_emails,
 )
 from recaps import models
+from recaps.aggregates import put_away
 from recaps.envelopes import (
     RecapApprovedNotificationMailer,
     RecapReadyForReviewAdminMailer,
@@ -131,7 +132,7 @@ def _thread_recap_approved_notify(
         if is_girl_beer_recap(recap):
             stamp_client_notified(recap, reason="girl-beer")
             return
-        if getattr(recap, "client_notified_at", None):
+        if getattr(recap, "client_notified_at", None) or put_away(recap):
             return
         if not html_only:
             async_to_sync(_ensure_recap_pdf_for_notify)(recap)
@@ -149,13 +150,19 @@ def _thread_recap_approved_notify(
 async def _kick_recap_approved_notify(
     recap, recap_kind: str, *, html_only: bool = False
 ) -> None:
-    """Enqueue PDF + client email, or send on this request if the queue is off."""
+    """Enqueue PDF + client email, or send on this request if the queue is off.
+
+    A recap that is put away tells nobody, because the link in the email would
+    not open. It is not stamped, so it can still be sent if it comes back.
+    """
     if await sync_to_async(is_girl_beer_recap)(recap):
         await sync_to_async(stamp_client_notified)(recap, reason="girl-beer")
         logger.info(
             "Girl Beer recap %s: marked client_notified_at, skipped SMTP",
             getattr(recap, "id", None),
         )
+        return
+    if await sync_to_async(put_away)(recap):
         return
     payload = {
         "recap_id": recap.id,
@@ -407,6 +414,8 @@ async def _notify_recap_approved_to_rmm_or_clients(
         return
     if getattr(recap, "client_notified_at", None):
         return
+    if await sync_to_async(put_away)(recap):
+        return
 
     recipients, reply_to_email = await sync_to_async(
         _collect_recap_approved_recipients
@@ -436,8 +445,7 @@ async def _notify_recap_approved_to_rmm_or_clients(
             delivered += 1
         except Exception:
             logger.exception(
-                "Failed to send recap-approved email to %s for recap=%s",
-                email,
+                "Failed to send recap-approved email for recap=%s",
                 getattr(recap, "id", None),
             )
 
@@ -458,6 +466,57 @@ async def _notify_recap_approved_to_rmm_or_clients(
     # Stamp once anyone got it, even if some recipients failed, so a
     # catch-up cannot re-spam the ones that already got mail.
     await sync_to_async(stamp_client_notified)(recap, reason="sent")
+
+
+async def _dispatch_recap_approved_webhooks(
+    recap: models.Recap | models.CustomRecap, recap_kind: str
+) -> None:
+    """Tell the brand's connected systems, unless the recap is put away."""
+
+    def _dispatch() -> None:
+        from pilot.webhooks import dispatch_webhook_event
+
+        if put_away(recap):
+            return
+        event = getattr(recap, "event", None)
+        tenant_id = getattr(recap_tenant(recap), "id", None)
+        store = (
+            getattr(getattr(recap, "retailer", None), "name", None)
+            or getattr(event, "name", None)
+            or recap.name
+            or ""
+        )
+        day = event.date.date().isoformat() if getattr(event, "date", None) else ""
+        approved_at = recap.approved_at.isoformat() if recap.approved_at else ""
+        dispatch_webhook_event(
+            tenant_id=tenant_id,
+            event_type="recap.approved",
+            data={
+                "recapUuid": str(recap.uuid),
+                "kind": recap_kind,
+                "storeName": store,
+                "eventDate": day,
+                "approvedAt": approved_at,
+            },
+        )
+        dispatch_webhook_event(
+            tenant_id=tenant_id,
+            event_type="event.completed",
+            data={
+                "eventUuid": str(event.uuid) if event is not None else "",
+                "recapUuid": str(recap.uuid),
+                "storeName": store,
+                "eventDate": day,
+                "completedAt": approved_at,
+            },
+        )
+
+    try:
+        await sync_to_async(_dispatch, thread_sensitive=True)()
+    except Exception:  # noqa: BLE001
+        logger.debug(
+            "recap.approved webhook skipped %s recap=%s", recap_kind, recap.id
+        )
 
 
 async def _notify_recap_approved_to_ambassador_by_push(

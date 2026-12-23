@@ -181,7 +181,7 @@ def ensure_jpg_sibling(
     heic_bytes = download_blob_bytes(heic_blob_name)
     if not heic_bytes:
         logger.warning(
-            "HEIC sibling: source blob unreadable, skipping: %s", heic_blob_name
+            "HEIC sibling: source blob unreadable, skipping: %.200s", heic_blob_name
         )
         return None
 
@@ -244,7 +244,7 @@ def ensure_jpg_sibling_blob(heic_blob_name: str) -> Optional[str]:
     heic_bytes = download_blob_bytes(heic_blob_name)
     if not heic_bytes:
         logger.warning(
-            "HEIC sibling blob: source unreadable, skipping: %s", heic_blob_name
+            "HEIC sibling blob: source unreadable, skipping: %.200s", heic_blob_name
         )
         return None
 

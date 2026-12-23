@@ -83,6 +83,9 @@ MAX_AI_CONTEXT_NAMES = 80
 # A resolved name is followed through at most this many aliases.
 _MAX_HOPS = 4
 _MIN_NAME = 2
+# No store name is this long. Finding the number at the end of a longer text
+# takes time that grows with the square of its length.
+_MAX_NUMBERED = 300
 _MAX_NAME = 80
 
 # Not store names: what people type when they do not know the store.
@@ -134,6 +137,8 @@ def split_store_number(name: str) -> tuple[str, str, bool]:
     False). A bare trailing number is only a *candidate* store number
     ("Forever 21" has one too); the caller confirms it."""
     cleaned = " ".join((name or "").split())
+    if len(cleaned) > _MAX_NUMBERED:
+        return cleaned, "", False
     m = _MARKED_NUMBER_RE.match(cleaned)
     if m and m.group("base").strip(" ,-#"):
         return m.group("base").strip(" ,-#"), m.group("num"), True

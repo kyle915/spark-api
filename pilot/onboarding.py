@@ -64,6 +64,7 @@ from sales_assist.marketing_lead import (
     sanitize_utm,
 )
 from tenants.models import Role, Tenant, TenantedUser, User
+from utils import security_log
 
 logger = logging.getLogger(__name__)
 
@@ -196,6 +197,7 @@ def ensure_role_by_slug(slug: str, name: str) -> Role:
 
 
 def _issue_auth_tokens(user: User) -> tuple[str, str]:
+    security_log.sign_in("onboarding", True, user=user)
     jwt_token = TokenType.from_user(user).token
     refresh_obj = RefreshToken.from_user(user)
     return jwt_token, refresh_obj.token

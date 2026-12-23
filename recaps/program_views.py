@@ -19,6 +19,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
 from recaps.program_share import build_program_share
+from utils import security_log
 from recaps.program_tokens import (
     BadSignature,
     SignatureExpired,
@@ -57,6 +58,7 @@ def public_program_view(request: HttpRequest, token: str) -> JsonResponse:
 
     from tenants.models import Tenant
 
+    security_log.note(tenant_id=tenant_id)
     tenant = (
         Tenant.objects.prefetch_related("themes")
         .filter(id=tenant_id, program_share_enabled=True)
@@ -124,6 +126,7 @@ def public_program_inquiry_view(request: HttpRequest, token: str) -> JsonRespons
             {"error": "invalid", "message": "This program link is invalid."},
             status=400,
         )
+    security_log.note(tenant_id=tenant_id)
     tenant = Tenant.objects.filter(id=tenant_id, program_share_enabled=True).first()
     if tenant is None:
         return JsonResponse(_NOT_AVAILABLE, status=404)

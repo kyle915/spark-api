@@ -47,6 +47,7 @@ from django.views.decorators.http import require_http_methods
 from events import models
 from events.ba_count import ba_count_from_request
 from tenants.models import Tenant
+from utils import security_log
 from utils.sheets_mirror import upsert_request_row
 
 logger = logging.getLogger(__name__)
@@ -449,6 +450,7 @@ def public_approval_view(request: HttpRequest, token: str) -> HttpResponse:
     if isinstance(loaded, HttpResponse):
         return loaded
     req: models.Request = loaded
+    security_log.note_record(req)
 
     if request.method == "GET":
         return JsonResponse(

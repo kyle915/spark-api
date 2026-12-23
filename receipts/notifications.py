@@ -87,7 +87,7 @@ def _send_shopper_email(*, to_email: str, subject: str, html: str) -> bool:
 
         return bool(_ShopperMailer().send())
     except Exception:  # noqa: BLE001
-        logger.warning("shopper email skipped subject=%r", subject, exc_info=True)
+        logger.warning("shopper email skipped", exc_info=True)
         return False
 
 

@@ -24,6 +24,7 @@ from django.utils import timezone
 
 from events.cancelled import active_event_q
 from events.models import Event, Request
+from recaps.aggregates import client_open_q
 from recaps.tenant_overview import (
     TenantKpiTotals,
     _tenant_event_recap_counts_window,
@@ -227,7 +228,7 @@ def _client_recap_base() -> str:
 
 
 def _shared_recaps_window(tenant_id: int, window) -> list[SharedRecapLink]:
-    """Approved, non-archived recaps whose shared_at lands in the window.
+    """Recaps the brand can open whose shared_at lands in the window.
 
     Each gets its OWN signed /r/:token link — one digest email, many links
     (mirrors bulk share). Unapproved recaps are never linked to clients.
@@ -240,9 +241,8 @@ def _shared_recaps_window(tenant_id: int, window) -> list[SharedRecapLink]:
     out: list[SharedRecapLink] = []
     legacy = (
         recap_models.Recap.objects.filter(
+            client_open_q(),
             event__tenant_id=tenant_id,
-            approved=True,
-            archived_at__isnull=True,
             shared_at__gte=start,
             shared_at__lt=end,
         )
@@ -251,9 +251,8 @@ def _shared_recaps_window(tenant_id: int, window) -> list[SharedRecapLink]:
     )
     custom = (
         recap_models.CustomRecap.objects.filter(
+            client_open_q(),
             event__tenant_id=tenant_id,
-            approved=True,
-            archived_at__isnull=True,
             shared_at__gte=start,
             shared_at__lt=end,
         )
