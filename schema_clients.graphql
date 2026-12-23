@@ -8399,6 +8399,8 @@ type Mutation {
   decideStoreNameGroup(tenantId: ID!, groupKey: String!, action: String!, canonicalName: String = null, aliasUuids: [ID!] = null): StoreNameDecision!
   undoStoreNameAlias(tenantId: ID!, aliasUuid: ID!): StoreNameDecision!
   checkStoreNames(tenantId: ID!): StoreNameCheck!
+  combineRetailerNames(tenantId: ID!, retailer: String!, canonicalName: String!, names: [String!] = null, confirm: Boolean! = false): RetailerNamesSaved!
+  undoRetailerNames(tenantId: ID!, undoId: ID!): RetailerNamesSaved!
   mergeRetailers(sourceRetailerId: ID!, targetRetailerId: ID!): MergeRetailersPayload!
   parseRequestDetails(tenantId: ID!, text: String!): RequestIntakeResult!
   parseBulkSchedulePrompt(tenantId: ID!, prompt: String!): BulkSchedulePromptResult!
@@ -10253,6 +10255,8 @@ type Query {
   accountMapPlaceIntel(storeKey: String!, name: String!, address: String!, lat: Float!, lng: Float!, tenantId: ID = null): AccountMapPlaceIntelType!
   accountMapNearbyProspects(lat: Float!, lng: Float!, radiusMiles: Float! = 8, category: String! = "all", tenantId: ID = null): [AccountMapProspectType!]!
   storeNameSuggestions(tenantId: ID!): StoreNameSuggestions!
+  retailerNames(tenantId: ID!, retailer: String = null): RetailerNames!
+  retailerRenames(tenantId: ID!): [RetailerRename!]!
   eventConfirmationFormOptions(tenantId: ID!): EventConfirmationFormOptions!
   upcomingShiftsForConfirmation(tenantId: ID!): [ConfirmationShiftOption!]!
   eventConfirmations(tenantId: ID!): [EventConfirmationRow!]!
@@ -12428,6 +12432,14 @@ type Retailer implements Node {
   updatedAt: String!
 }
 
+type RetailerCombinedName {
+  uuid: ID!
+  name: String!
+  canonicalName: String!
+  events: Int!
+  recaps: Int!
+}
+
 type RetailerCountableConnection {
   pageInfo: PageInfo!
   edges: [RetailerCountableEdge!]!
@@ -12458,10 +12470,45 @@ input RetailerFiltersInput {
   isNational: Boolean = null
 }
 
+type RetailerNameChoice {
+  name: String!
+  events: Int!
+  recaps: Int!
+}
+
+type RetailerNames {
+  retailer: String!
+  events: Int!
+  recaps: Int!
+  nationalChain: Boolean!
+  movesAsOne: Boolean!
+  typedNames: [RetailerTypedName!]!
+  combined: [RetailerCombinedName!]!
+  retailers: [RetailerNameChoice!]!
+  maxNames: Int!
+}
+
+type RetailerNamesSaved {
+  ok: Boolean!
+  message: String!
+  needsConfirm: Boolean!
+  retailer: String!
+  undoId: String!
+  changed: Int!
+  events: Int!
+  targetEvents: Int!
+}
+
 type RetailerOption {
   id: ID!
   name: String!
   address: String!
+}
+
+type RetailerRename {
+  name: String!
+  retailer: String!
+  wholeChain: Boolean!
 }
 
 type RetailerPosDashboard {
@@ -12508,6 +12555,14 @@ type RetailerProposalType {
   sourceLabel: String!
   reason: String!
   isNewRetailer: Boolean!
+}
+
+type RetailerTypedName {
+  name: String!
+  spellings: [String!]!
+  events: Int!
+  recaps: Int!
+  movesWith: String!
 }
 
 input ReviewBrandKitProposalInput {

@@ -2036,6 +2036,8 @@ class RetailerAlias(models.Model):
 
     SOURCE_RULE = "rule"
     SOURCE_AI = "ai"
+    # A person combined or renamed it (events/retailer_names.py).
+    SOURCE_STAFF = "staff"
 
     id = models.BigAutoField(primary_key=True)
     uuid = models.UUIDField(default=uuid7, unique=True, editable=False)

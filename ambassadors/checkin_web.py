@@ -4775,7 +4775,7 @@ def resolve_walkin_location(tenant, *, store_name: str, address: str, exclude_ev
         if exact is not None:
             out.update(retailer_id=exact, retailer_name=dict(retailers)[exact], retailer_source="tenant_retailer")
         else:
-            chain = index.canonical(resolved)
+            chain = index.canonical(typed)
             number = ""
             if not chain:
                 chain, number = chain_in_text(resolved, index)

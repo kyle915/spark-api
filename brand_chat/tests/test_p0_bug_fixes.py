@@ -295,6 +295,7 @@ def test_report_cache_stamp_memo_caches_within_5s_and_busts_on_invalidation():
 # ─── 4. pilot.saved_views filter forwarding + Retailer POS surface ─
 
 
+@pytest.mark.django_db
 def test_saved_views_forwards_filters_and_handles_retailer_pos_surface():
     cleaned = sanitize_saved_view_filters(
         {

@@ -15,6 +15,8 @@ from typing import Any
 
 from django.utils import timezone
 
+from events.retailer_aliases import accepted_alias_map
+from events.retailer_names import current_retailers
 from pilot.actions import (
     build_weekly_buyer_store_report,
     export_weekly_buyer_report_csv,
@@ -170,7 +172,7 @@ def _extract_state_code(raw: str) -> str | None:
 
 
 def _resolve_territory_filters(
-    filters: dict[str, Any],
+    filters: dict[str, Any], tenant_id: int
 ) -> tuple[list[str] | None, list[str] | None]:
     states: list[str] = []
     seen_states: set[str] = set()
@@ -199,6 +201,10 @@ def _resolve_territory_filters(
         if key not in seen_chains:
             seen_chains.add(key)
             chains.append(retailer_raw)
+
+    if chains:
+        # A saved view keeps the name a retailer had when it was saved.
+        chains = current_retailers(chains, accepted_alias_map(tenant_id))
 
     return (states or None), (chains or None)
 
@@ -519,7 +525,7 @@ def send_saved_report_view_digest(
     if view.surface == SavedReportView.SURFACE_SHELF_VOICE:
         from recaps.shelf_voice_hub import build_shelf_voice_hub
 
-        states, chains = _resolve_territory_filters(filters)
+        states, chains = _resolve_territory_filters(filters, tenant.id)
         hub = build_shelf_voice_hub(
             tenant.id,
             period_start,
@@ -559,7 +565,7 @@ def send_saved_report_view_digest(
     elif view.surface == SURFACE_SKU_SCORECARD:
         from recaps.sku_scorecard import _compute_scorecard_sync
 
-        states, chains = _resolve_territory_filters(filters)
+        states, chains = _resolve_territory_filters(filters, tenant.id)
         product_ids = _parse_product_ids(filters)
         sc = _compute_scorecard_sync(
             tenant_id=tenant.id,

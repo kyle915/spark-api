@@ -232,6 +232,7 @@ def clean_store_display_name(
         return ""
     if strip_store_number:
         return _smart_case_store(chain_label(resolved, aliases, address))
-    if marked and base and not staff_named:
+    # "LOL #4" as staff wrote it is "LOL", not the two words of "TOTAL VINE".
+    if marked and base and (not staff_named or resolved == f"{base} #{number}"):
         return f"{_smart_case_store(base)} #{number}"
     return _smart_case_store(resolved)

@@ -76,6 +76,7 @@ def test_unsupported_numbers_allows_idioms_and_catches_real_ratios():
     assert unsupported_numbers("Three stores ran out of stock.", set()) != []
 
 
+@pytest.mark.django_db
 def test_get_sku_scorecard_unit_serializes_retailer_performance():
     fake_scorecard = TenantSkuScorecard(
         items=[

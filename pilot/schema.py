@@ -1375,9 +1375,14 @@ class PilotQueries:
                     )
                     if not access.is_ignite_admin:
                         # Staff only: a row per shelf photo read, unapproved
-                        # recaps included, and who joined a gig's waitlist.
+                        # recaps included, who joined a gig's waitlist, and
+                        # which store names staff combined.
                         logs = logs.exclude(
-                            category__in=["shelf_telemetry", "jobboard_waitlist"]
+                            category__in=[
+                                "shelf_telemetry",
+                                "jobboard_waitlist",
+                                "store_names",
+                            ]
                         )
                     # An ambassador is not named unless they are a member here too.
                     # Booking one adds a TenantedUser row, so that does not count.

@@ -183,7 +183,10 @@ _PUBLIC_RECAP_PDF_CACHE_TTL_SECONDS = 600
 
 
 def _recap_pdf_cache_key(kind: str, recap_id: int, recap) -> str:
-    """Versioned cache key capturing recap identity, updated_at, approval & files."""
+    """Versioned cache key capturing recap identity, updated_at, approval, files
+    & the store names staff accepted."""
+    from events.retailer_aliases import names_version
+
     updated = getattr(recap, "updated_at", None)
     updated_str = updated.isoformat() if hasattr(updated, "isoformat") else str(updated or "")
     file_sig = ""
@@ -197,6 +200,9 @@ def _recap_pdf_cache_key(kind: str, recap_id: int, recap) -> str:
             file_sig = f"{len(f_ids)}:{f_ids[-1] if f_ids else 0}"
     except Exception:  # noqa: BLE001
         file_sig = ""
+    tenant_id = getattr(recap, "tenant_id", None) or getattr(
+        getattr(recap, "event", None), "tenant_id", None
+    )
     raw = "|".join(
         [
             str(kind),
@@ -205,6 +211,7 @@ def _recap_pdf_cache_key(kind: str, recap_id: int, recap) -> str:
             updated_str,
             "1" if getattr(recap, "approved", False) else "0",
             file_sig,
+            names_version(tenant_id) if isinstance(tenant_id, int) else "",
         ]
     )
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
