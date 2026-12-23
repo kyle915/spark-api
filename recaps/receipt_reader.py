@@ -1097,8 +1097,8 @@ def read_pending_receipts(
     from utils.gcs import (
         BlobTooLargeError,
         download_blob_bytes,
-        extract_blob_name_from_url,
     )
+    from utils.stored_links import recap_file_key
 
     counts = {
         "read": 0, "unreadable": 0, "not_a_receipt": 0, "failed": 0,
@@ -1162,7 +1162,7 @@ def read_pending_receipts(
         hints: dict[int, tuple[str, set[str]]] = {}
         touched: set[int] = set()
         for recap_file in batch:
-            blob = extract_blob_name_from_url(str(recap_file.url)) or ""
+            blob = recap_file_key(str(recap_file.url)) or ""
             if not blob or not _IMAGE_RE.search(blob):
                 counts["skipped"] += 1
                 continue

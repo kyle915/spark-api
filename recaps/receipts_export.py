@@ -82,7 +82,8 @@ def collect_expense_rows(
     are plain dicts (no ORM objects) so the PDF render can run on a
     non-thread-sensitive worker without touching the connection.
     """
-    from utils.gcs import extract_blob_name_from_url, public_url
+    from utils.gcs import public_url
+    from utils.stored_links import recap_file_key
 
     from recaps.models import CustomFieldValue, CustomRecap, Recap
 
@@ -123,7 +124,7 @@ def collect_expense_rows(
                 _RECEIPT_CATEGORY_RE, cat.name or "", re.IGNORECASE
             ):
                 continue
-            blob = extract_blob_name_from_url(str(f.url or ""))
+            blob = recap_file_key(str(f.url or ""))
             if not blob:
                 continue
             files.append(

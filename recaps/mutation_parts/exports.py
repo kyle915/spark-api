@@ -20,11 +20,11 @@ from recaps.excel import build_recaps_xlsx
 from recaps.queries import CustomRecapQueriesService, RecapQueriesService
 from utils.gcs import (
     public_url,
-    extract_blob_name_from_url,
     upload_bytes,
     generate_download_url,  # noqa: F401
     get_gcs_client,  # noqa: F401
 )
+from utils.stored_links import recap_file_key
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import _is_admin_access, resolve_request_user_access
 
@@ -549,7 +549,7 @@ class RecapExportMixin:
         )
 
         file_field = getattr(recap_file, "file", None) or getattr(recap_file, "url", None)
-        blob_name = extract_blob_name_from_url(str(file_field))
+        blob_name = recap_file_key(str(file_field))
         if not blob_name:
             raise GraphQLError("Recap file not found.")
         return public_url(blob_name)

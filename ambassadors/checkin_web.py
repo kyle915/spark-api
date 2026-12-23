@@ -136,7 +136,7 @@ def resolve_template_for_event(event):
 
 def _product_payload(product) -> dict | None:
     """Serialize one Product for the public check-in template payload."""
-    from utils.gcs import extract_blob_name_from_url, public_url
+    from utils.stored_links import CATALOG_PICTURE_FOLDERS, saved_file_url
 
     name = getattr(product, "name", None)
     if not name:
@@ -149,7 +149,7 @@ def _product_payload(product) -> dict | None:
         except Exception:  # noqa: BLE001
             blob = str(field_file)
         try:
-            image_url = public_url(extract_blob_name_from_url(blob))
+            image_url = saved_file_url(blob, CATALOG_PICTURE_FOLDERS)
         except Exception:  # noqa: BLE001
             image_url = None
     product_type = getattr(product, "product_type", None)
@@ -2004,6 +2004,7 @@ def submit_checkin_recap(
     from recaps.signoff import assert_recap_signoff, stored_signoff_value
     from recaps.spend_amount import guard_spend_amount
     from utils.gcs import extract_blob_name_from_url
+    from utils.stored_links import answer_file_key
 
     actor = ambassador.user
     tenant_for_mode = getattr(event, "tenant", None)
@@ -2346,6 +2347,11 @@ def submit_checkin_recap(
                 continue
             value = fv.get("value")
             if value is None:
+                continue
+            # The same rule as for the photos below: only one sent in here.
+            named_file = answer_file_key(value)
+            if named_file and not named_file.startswith(expected_blob_prefix):
+                logger.warning("checkin recap: rejected out-of-scope file in an answer")
                 continue
             value = stored_signoff_value(
                 custom_field,
@@ -2764,9 +2770,9 @@ def _brand_image_url(tenant) -> str | None:
         blob = str(field_file)
     if not blob:
         return None
-    from utils.gcs import extract_blob_name_from_url, public_url
+    from utils.stored_links import CATALOG_PICTURE_FOLDERS, saved_file_url
 
-    return public_url(extract_blob_name_from_url(blob))
+    return saved_file_url(blob, CATALOG_PICTURE_FOLDERS)
 
 
 def _brand_payload(tenant) -> dict:
@@ -2840,21 +2846,22 @@ def _public_resource_urls(
     """Rewrite stored admin/spark hosts onto the BA-facing client origin.
 
     Feel Free PDFs were seeded with admin.igniteproductions.co; field
-    phones have failed DNS on that host. ``absolute_public_url`` is the
-    same rewrite event-confirmation emails already use.
+    phones have failed DNS on that host. ``public_help_url`` is the same
+    rewrite event-confirmation emails already use, and it also swaps one of
+    our own file addresses for a link that does not expire.
 
     Strips the internal ``hideOnRecapOnly`` flag from the public payload
     (and drops those rows entirely when ``recap_only``). Also drops the
     Torch BA Sampling Guide by label/URL when the stored JSON has not yet
     been re-seeded with the flag (deploy-before-apply safe).
     """
-    from events.event_confirmations import absolute_public_url
+    from events.event_confirmations import public_help_url
 
     out: list[dict] = []
     for row in resources:
         if recap_only and _hidden_on_recap_only(row):
             continue
-        url = absolute_public_url(row.get("url") or "")
+        url = public_help_url(row.get("url") or "")
         if not url:
             continue
         public = {
@@ -2886,11 +2893,9 @@ def _hidden_on_recap_only(row: dict) -> bool:
 def _public_training_url(tenant) -> str:
     if tenant is None:
         return ""
-    from events.event_confirmations import absolute_public_url
+    from events.event_confirmations import public_help_url
 
-    return absolute_public_url(
-        getattr(tenant, "checkin_training_url", "") or ""
-    )
+    return public_help_url(getattr(tenant, "checkin_training_url", "") or "")
 
 
 def _training_url_from_resources(resources: list[dict]) -> str:

@@ -35,8 +35,11 @@ from django.views.decorators.http import require_http_methods
 
 from events import models
 from utils.gcs import public_url, upload_bytes
+from utils.stored_links import key_in
 
 logger = logging.getLogger(__name__)
+
+_PHOTO_FOLDER = "case-drops/"
 
 _CASE_DROP_TOKEN_SALT = "events.case_drop_proof.v1"
 DEFAULT_CASE_DROP_TOKEN_MAX_AGE_SECONDS = 180 * 24 * 60 * 60
@@ -212,8 +215,21 @@ def parse_carrier_tracking(
     }
 
 
-def _resolve_proof_photo_url(raw_obj: dict[str, Any]) -> str | None:
-    blob = (raw_obj.get("photoBlob") or "").strip()
+def _proof_photo_key(raw_obj: dict[str, Any], request_id: int) -> str | None:
+    """The file key of a saved proof photo, also for one saved as an address.
+
+    Request notes can be typed by hand, so only a photo that was sent in for
+    this request counts: ``case-drops/<brand>/<request>/<file>``.
+    """
+    blob = str(raw_obj.get("photoBlob") or "").strip()
+    if not blob.startswith(_PHOTO_FOLDER):
+        blob = key_in(raw_obj.get("photoUrl"), (_PHOTO_FOLDER,)) or ""
+    parts = blob.split("/")
+    return blob if len(parts) == 4 and parts[2] == str(request_id) else None
+
+
+def _resolve_proof_photo_url(raw_obj: dict[str, Any], request_id: int) -> str | None:
+    blob = _proof_photo_key(raw_obj, request_id)
     if blob:
         try:
             return public_url(blob)
@@ -223,13 +239,15 @@ def _resolve_proof_photo_url(raw_obj: dict[str, Any]) -> str | None:
                 blob,
                 exc_info=True,
             )
-    url = (raw_obj.get("photoUrl") or "").strip()
+    url = str(raw_obj.get("photoUrl") or "").strip()
     if url.startswith("https://") or url.startswith("http://"):
         return url
     return None
 
 
-def extract_delivery_proof(notes: str | None) -> dict[str, Any] | None:
+def extract_delivery_proof(
+    notes: str | None, request_id: int
+) -> dict[str, Any] | None:
     """Parse structured `[DeliveryProof: {...}]` metadata from Request.notes."""
     if not notes:
         return None
@@ -249,8 +267,8 @@ def extract_delivery_proof(notes: str | None) -> dict[str, Any] | None:
         "confirmedAt": confirmed_at,
         "recipientName": str(raw.get("recipientName") or "").strip(),
         "note": str(raw.get("note") or "").strip(),
-        "photoBlob": str(raw.get("photoBlob") or "").strip() or None,
-        "photoUrl": _resolve_proof_photo_url(raw),
+        "photoBlob": _proof_photo_key(raw, request_id),
+        "photoUrl": _resolve_proof_photo_url(raw, request_id),
     }
 
 
@@ -345,7 +363,7 @@ def _case_drop_payload(req: models.Request) -> dict[str, Any]:
     state_code = getattr(getattr(req, "state", None), "code", None) or ""
     status_slug = (getattr(getattr(req, "status", None), "slug", None) or "pending").lower()
     tracking = parse_carrier_tracking(req.notes)
-    proof = extract_delivery_proof(req.notes)
+    proof = extract_delivery_proof(req.notes, req.id)
     proof_public = (
         {
             "confirmedAt": proof["confirmedAt"],
@@ -503,7 +521,7 @@ def public_case_drop_confirm_view(request: HttpRequest, token: str) -> HttpRespo
         return parsed
     recipient_name, note, photo_bytes, photo_ct = parsed
 
-    existing_proof = extract_delivery_proof(req.notes)
+    existing_proof = extract_delivery_proof(req.notes, req.id)
     photo_blob = existing_proof.get("photoBlob") if existing_proof else None
     photo_url = existing_proof.get("photoUrl") if existing_proof else None
 

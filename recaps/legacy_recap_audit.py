@@ -27,7 +27,8 @@ from datetime import date, datetime
 from django.db.models import Q
 
 from recaps.models import Recap
-from utils.gcs import extract_blob_name_from_url, public_url
+from utils.gcs import public_url
+from utils.stored_links import recap_file_key
 
 
 def _parse_ymd(raw):
@@ -77,7 +78,7 @@ def _file_url(f):
         blob = field_file.name
     except Exception:  # noqa: BLE001
         blob = str(field_file)
-    return public_url(extract_blob_name_from_url(blob))
+    return public_url(recap_file_key(blob))
 
 
 def _queryset(tenant_id: int):

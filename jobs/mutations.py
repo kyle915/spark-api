@@ -2,6 +2,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 import logging
 import math
+from typing import Any
 
 import strawberry
 from asgiref.sync import sync_to_async
@@ -26,6 +27,7 @@ from jobs.envelopes import (
     JobApplicationReceivedMailer,
     JobBookingConfirmationMailer,
 )
+from jobs.file_links import attachments_to_save, copied_attachments, job_file_to_save
 from jobs.notification_rules import should_send_ambassador_event_email
 from ambassadors.models import AmbassadorEvent
 from events.distributor_scope import hears_about_brand
@@ -39,6 +41,7 @@ from utils.graphql.mixins import (
 )
 from utils.graphql.permissions import StrictIsAuthenticated, IsClientOrSparkAdmin
 from utils.graphql.relay import ensure_relay_mutation
+from utils.uploaded_files import file_sender
 from utils.utils import build_mutation_response
 from utils.calendar import GoogleCalendarService
 
@@ -620,8 +623,29 @@ class StatusMutations:
         return await StatusMutationService.update(input, info)
 
 
+class _FileMutationService(BaseMutationService):
+    """For the rows that hold the address of one file."""
+
+    async def validations(self):
+        await super().validations()
+        data: Any = self.input
+        if not data.url:
+            return
+        assert self.info is not None
+        sender = await file_sender(self.info)
+        model = self.get_model()
+
+        def _checked():
+            row_id = getattr(data, "id", None)
+            rows = model.objects.filter(id=resolve_id_to_int(row_id)) if row_id else ()
+            size = model._meta.get_field("url").max_length
+            return job_file_to_save(sender, data.url, rows, size)
+
+        data.url = await sync_to_async(_checked)()
+
+
 # CompanyFile Mutations
-class CompanyFileMutationService(BaseMutationService):
+class CompanyFileMutationService(_FileMutationService):
     """Service for company file mutations."""
 
     response_class = types.CompanyFileDetailResponse
@@ -1202,7 +1226,7 @@ class JobMutations:
 
 
 # JobFile Mutations
-class JobFileMutationService(BaseMutationService):
+class JobFileMutationService(_FileMutationService):
     """Service for job file mutations."""
 
     response_class = types.JobFileDetailResponse
@@ -1295,7 +1319,7 @@ class JobRequirementMutations:
 
 
 # JobRequirementFile Mutations
-class JobRequirementFileMutationService(BaseMutationService):
+class JobRequirementFileMutationService(_FileMutationService):
     """Service for job requirement file mutations."""
 
     response_class = types.JobRequirementFileDetailResponse
@@ -3266,15 +3290,6 @@ def _resolve_actor_tenant_id(info, supplied: object | None) -> int | None:
         return None
 
 
-def _copy_attachment_dict(att) -> dict:
-    return dict(
-        name=att.name,
-        url=att.url,
-        content_type=att.content_type or "",
-        size=att.size,
-    )
-
-
 @strawberry.type
 class BriefingTemplateMutations:
     """CRUD for reusable BA Briefing templates (per-tenant)."""
@@ -3294,11 +3309,14 @@ class BriefingTemplateMutations:
         except Exception:  # noqa: BLE001
             scoped_tenant_id = None
 
+        sender = await file_sender(info)
+
         def _create():
             actor = info.context.request.user
             tenant_id = scoped_tenant_id
             if not tenant_id:
                 return None, "No tenant in scope."
+            files = attachments_to_save(sender, input.attachments or [])
             tpl = models.BriefingTemplate.objects.create(
                 tenant_id=tenant_id,
                 name=input.name.strip(),
@@ -3307,14 +3325,8 @@ class BriefingTemplateMutations:
                 created_by=actor if getattr(actor, "is_authenticated", False) else None,
                 updated_by=actor if getattr(actor, "is_authenticated", False) else None,
             )
-            for att in (input.attachments or []):
-                models.BriefingTemplateAttachment.objects.create(
-                    template=tpl,
-                    name=att.name,
-                    url=att.url,
-                    content_type=att.content_type or "",
-                    size=att.size,
-                )
+            for values in files:
+                models.BriefingTemplateAttachment.objects.create(template=tpl, **values)
             return tpl, "Briefing template created."
 
         tpl, msg = await sync_to_async(_create)()
@@ -3367,10 +3379,10 @@ class BriefingTemplateMutations:
             )
             # Clone the job's briefing attachments into template attachments
             # (same blob paths — they point at the same GCS objects).
-            for att in job.briefing_attachments.all():
-                models.BriefingTemplateAttachment.objects.create(
-                    template=tpl, **_copy_attachment_dict(att),
-                )
+            for values in copied_attachments(
+                models.JobBriefingAttachment.objects.filter(job=job)
+            ):
+                models.BriefingTemplateAttachment.objects.create(template=tpl, **values)
             # Re-fetch with attachments prefetched so the type's (sync)
             # attachments resolver reads the cache instead of issuing a DB
             # query in the async response phase (which would 0-out the list).
@@ -3401,6 +3413,8 @@ class BriefingTemplateMutations:
         except Exception:  # noqa: BLE001
             allowed = set()
 
+        sender = await file_sender(info)
+
         def _update():
             try:
                 tpl_pk = _resolve_id(input.template_id)
@@ -3412,6 +3426,11 @@ class BriefingTemplateMutations:
                 return None, "Template not found."
             if allowed is not None and tpl.tenant_id not in allowed:
                 return None, "Template not found."
+            files = attachments_to_save(
+                sender,
+                input.attachments or [],
+                models.BriefingTemplateAttachment.objects.filter(template=tpl),
+            )
             actor = info.context.request.user
             if input.name is not None:
                 tpl.name = input.name.strip()
@@ -3424,13 +3443,9 @@ class BriefingTemplateMutations:
             if input.attachments is not None:
                 # Replace-all semantics.
                 tpl.attachments.all().delete()
-                for att in input.attachments:
+                for values in files:
                     models.BriefingTemplateAttachment.objects.create(
-                        template=tpl,
-                        name=att.name,
-                        url=att.url,
-                        content_type=att.content_type or "",
-                        size=att.size,
+                        template=tpl, **values
                     )
             return tpl, "Template updated."
 
@@ -3674,6 +3689,8 @@ class JobBriefingMutations:
         except Exception:  # noqa: BLE001
             allowed = set()
 
+        sender = await file_sender(info)
+
         def _set():
             try:
                 job_pk = _resolve_id(input.job_id)
@@ -3685,6 +3702,11 @@ class JobBriefingMutations:
                 return None, "Job not found."
             if allowed is not None and job.tenant_id not in allowed:
                 return None, "Job not found."
+            files = attachments_to_save(
+                sender,
+                input.attachments or [],
+                models.JobBriefingAttachment.objects.filter(job=job),
+            )
             next_title = (
                 input.title.strip()
                 if input.title is not None
@@ -3710,14 +3732,8 @@ class JobBriefingMutations:
             job.save(update_fields=["briefing_title", "briefing_body", "updated_at"])
             if input.attachments is not None:
                 job.briefing_attachments.all().delete()
-                for att in input.attachments:
-                    models.JobBriefingAttachment.objects.create(
-                        job=job,
-                        name=att.name,
-                        url=att.url,
-                        content_type=att.content_type or "",
-                        size=att.size,
-                    )
+                for values in files:
+                    models.JobBriefingAttachment.objects.create(job=job, **values)
             return job, "Briefing updated."
 
         job, msg = await sync_to_async(_set)()
@@ -3780,10 +3796,10 @@ class JobBriefingMutations:
             ])
             # Replace attachments with a fresh clone of the template's.
             job.briefing_attachments.all().delete()
-            for att in tpl.attachments.all():
-                models.JobBriefingAttachment.objects.create(
-                    job=job, **_copy_attachment_dict(att),
-                )
+            for values in copied_attachments(
+                models.BriefingTemplateAttachment.objects.filter(template=tpl)
+            ):
+                models.JobBriefingAttachment.objects.create(job=job, **values)
             return job, "Briefing applied from template."
 
         job, msg = await sync_to_async(_apply)()

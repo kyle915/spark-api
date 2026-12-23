@@ -1,6 +1,6 @@
 """
-Audit: walk every RecapFile + CustomRecapFile path in the DB and HEAD
-each against the GCS bucket. Prints a count of missing blobs plus a
+Audit: walk every RecapFile + CustomRecapFile path in the DB and look each
+one up in the GCS bucket with the service's own login. Prints a count of missing blobs plus a
 sample of paths so we can decide whether the orphan list is bridgeable
 from another bucket or needs recovery from legacy infrastructure.
 
@@ -16,12 +16,13 @@ from __future__ import annotations
 
 import concurrent.futures as cf
 import logging
-import urllib.request
 
 from django.conf import settings
 from django.core.management.base import BaseCommand
 
 from recaps import models as recap_models
+from utils.gcs import blob_status
+from utils.stored_links import own_key
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +53,7 @@ class Command(BaseCommand):
             "--workers",
             type=int,
             default=20,
-            help="Concurrent HEAD requests.",
+            help="Files checked at the same time.",
         )
 
     def handle(self, *args, **opts):
@@ -65,7 +66,6 @@ class Command(BaseCommand):
         if not bucket:
             self.stdout.write(self.style.ERROR("GS_BUCKET_NAME not set."))
             return
-        base = f"https://storage.googleapis.com/{bucket}/"
 
         # Build the union of paths from both file tables. RecapFile.file
         # is a FileField; we coerce to its string form (blob name).
@@ -76,16 +76,8 @@ class Command(BaseCommand):
             s = str(raw).strip()
             if not s:
                 return None
-            # Strip any leading slash + leading bucket prefix if a full
-            # URL was stored.
-            if s.startswith("http://") or s.startswith("https://"):
-                # Pull blob name out of full URL.
-                marker = f"/{bucket}/"
-                idx = s.find(marker)
-                if idx >= 0:
-                    s = s[idx + len(marker):]
-                else:
-                    return None  # different host — caller's problem
+            if "://" in s:
+                return own_key(s)  # None for another website
             return s.lstrip("/")
 
         rf_qs = recap_models.RecapFile.objects.all()
@@ -115,23 +107,15 @@ class Command(BaseCommand):
             f"(tenant_id={tenant_id or 'ALL'}, limit={limit or 'NONE'})…"
         )
 
-        def _head(item):
+        def _check(item):
             rid, path, tbl = item
-            url = base + path
-            req = urllib.request.Request(url, method="HEAD")
-            try:
-                with urllib.request.urlopen(req, timeout=8) as resp:
-                    return (rid, path, tbl, resp.status)
-            except urllib.error.HTTPError as e:
-                return (rid, path, tbl, e.code)
-            except Exception:
-                return (rid, path, tbl, -1)
+            return (rid, path, tbl, blob_status(path)[0])
 
         missing = []
         ok_count = 0
         error_count = 0
         with cf.ThreadPoolExecutor(max_workers=workers) as pool:
-            for rid, path, tbl, status in pool.map(_head, rows):
+            for rid, path, tbl, status in pool.map(_check, rows):
                 if status == 200:
                     ok_count += 1
                 elif status == 404:

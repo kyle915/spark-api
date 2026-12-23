@@ -49,6 +49,7 @@ from pilot.costs import quantize_money
 from pilot.permissions import ResolvedWorkspaceAccess, log_workspace_audit
 from pilot.pos import build_retailer_pos_measurement
 from tenants.models import Tenant
+from utils.stored_links import BRAND_PICTURE_FOLDERS, RECAP_FILE_FOLDERS, healed_link
 
 logger = logging.getLogger(__name__)
 
@@ -855,6 +856,9 @@ def _sanitize_public_deck_payload(deck: BuyerPitchDeck) -> dict[str, Any]:
 
     brand = dict(snap.get("brand") or {})
     brand.setdefault("name", deck.tenant.name)
+    for key in ("pitchCoverImageUrl", "shelfConceptImageUrl"):
+        if brand.get(key):
+            brand[key] = healed_link(brand[key], BRAND_PICTURE_FOLDERS)
     try:
         from tenants.brand_kit_studio import (
             extract_pitch_cover_from_tenant,
@@ -951,7 +955,10 @@ def _sanitize_public_deck_payload(deck: BuyerPitchDeck) -> dict[str, Any]:
         "createdAt": deck.created_at.isoformat(),
         "brand": brand,
         "kpis": kpis,
-        "winningSkus": winning_skus,
+        "winningSkus": [
+            {**s, "imageUrl": healed_link(s.get("imageUrl"), BRAND_PICTURE_FOLDERS)}
+            for s in winning_skus
+        ],
         "retailerBreakdown": retailer_breakdown,
         "topStoreWins": top_store_wins,
         "footprint": footprint,
@@ -1367,6 +1374,11 @@ def build_pitch_merchandising_lift(
     }
 
 
+def _photo_link(saved: Any) -> Any:
+    """A new link for a recap photo whose link was saved with the deck."""
+    return healed_link(saved, RECAP_FILE_FOLDERS)
+
+
 def refresh_pitch_merchandising_lift(
     deck: BuyerPitchDeck,
     *,
@@ -1412,7 +1424,17 @@ def refresh_pitch_merchandising_lift(
         market_filter=deck.market_filter or "",
     )
     if not fresh.get("available") and isinstance(snapshot_lift, dict) and snapshot_lift.get("available"):
-        fresh = dict(snapshot_lift)
+        fresh = {
+            **snapshot_lift,
+            "beforeAfterPairs": [
+                {
+                    **pair,
+                    "beforePhotoUrl": _photo_link(pair.get("beforePhotoUrl")),
+                    "afterPhotoUrl": _photo_link(pair.get("afterPhotoUrl")),
+                }
+                for pair in snapshot_lift.get("beforeAfterPairs") or []
+            ],
+        }
 
     try:
         if cache is not None:

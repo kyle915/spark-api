@@ -86,7 +86,7 @@ class TestSaveJobBriefingAsTemplate(JobsGraphQLTestCase):
         models.JobBriefingAttachment.objects.create(
             job=self.job,
             name="run-of-show.pdf",
-            url="briefings/job/run-of-show.pdf",
+            url="https://example.com/run-of-show.pdf",
             content_type="application/pdf",
             size=2048,
         )
@@ -117,7 +117,7 @@ class TestSaveJobBriefingAsTemplate(JobsGraphQLTestCase):
         # cloned attachment carries over.
         assert len(tpl["attachments"]) == 1
         assert tpl["attachments"][0]["name"] == "run-of-show.pdf"
-        assert tpl["attachments"][0]["url"] == "briefings/job/run-of-show.pdf"
+        assert tpl["attachments"][0]["url"] == "https://example.com/run-of-show.pdf"
 
         # Persisted under the job's tenant.
         tpl_row = await sync_to_async(

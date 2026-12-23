@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from utils.stored_links import BRAND_HELP_FOLDERS, healed_link
+
 logger = logging.getLogger(__name__)
 
 JOB_BOARD_CONFIG_CATEGORY = "jobboard_config"
@@ -114,7 +116,10 @@ def build_generic_job_board_config(
     )
     checkin_code = (getattr(tenant, "checkin_code", None) or "").strip()
     training_url = (
-        str(meta.get("training_url") or meta.get("trainingUrl") or "").strip()
+        healed_link(
+            str(meta.get("training_url") or meta.get("trainingUrl") or "").strip(),
+            BRAND_HELP_FOLDERS,
+        )
         or _resolve_training_url(tenant)
     )
     tagline = (

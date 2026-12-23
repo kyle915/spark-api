@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -20,6 +21,8 @@ from events.case_drop_proof import (
     verify_case_drop_token,
 )
 from events.tests.base import EventsGraphQLTestCase
+from utils.tests.client_access_base import ClientAccessCase
+from utils.tests.media_links import STORE, old_link, opens_now, turn_on
 
 _IS_SQLITE = connection.vendor == "sqlite"
 
@@ -86,11 +89,60 @@ def test_delivery_proof_roundtrip_preserves_tracking_and_notes():
     assert merged is not None
     assert "Leave with receiver" in merged
     assert "[Tracking: UPS 1Z999AA10123456784]" in merged
-    parsed = extract_delivery_proof(merged)
+    parsed = extract_delivery_proof(merged, 2)
     assert parsed is not None
     assert parsed["recipientName"] == "Sam Buyer"
     assert parsed["note"] == "Put cold cases in cooler #2"
     assert parsed["photoUrl"] == "https://storage.googleapis.com/spark/case-drops/1/2/box.jpg"
+
+
+class TestSavedProofPhoto:
+    """Photos saved as an address, and photo values typed into request notes."""
+
+    PHOTO = "case-drops/1/2/box.jpg"
+
+    @pytest.fixture(autouse=True)
+    def private_media(self, settings):
+        turn_on(settings)
+
+    def _read(self, photo: dict[str, Any]) -> dict[str, Any]:
+        saved = {"confirmedAt": "2026-12-06T18:00:00+00:00", **photo}
+        proof = extract_delivery_proof(f"[DeliveryProof: {json.dumps(saved)}]", 2)
+        assert proof is not None
+        return proof
+
+    @pytest.mark.parametrize(
+        "photo",
+        [
+            {"photoBlob": PHOTO},
+            {"photoUrl": STORE + PHOTO},
+            {"photoUrl": old_link},
+            {"photoBlob": "documents/w9.pdf", "photoUrl": STORE + PHOTO},
+        ],
+    )
+    def test_case_drop_photo_opens(self, photo):
+        photo = {k: v(self.PHOTO) if callable(v) else v for k, v in photo.items()}
+        proof = self._read(photo)
+        assert opens_now(proof["photoUrl"]) == self.PHOTO
+        # Saving again keeps the key, never the link that was just made.
+        again = merge_delivery_proof("Note", proof)
+        assert again is not None
+        assert self.PHOTO in again and "media/o/" not in again
+
+    def test_other_files_get_no_link(self):
+        rows: list[tuple[dict[str, Any], str | None]] = [
+            ({"photoBlob": "documents/w9.pdf"}, None),
+            # Sent in for another request.
+            ({"photoBlob": "case-drops/1/3/box.jpg"}, None),
+            ({"photoBlob": "case-drops/2/box.jpg"}, None),
+            ({"photoUrl": STORE + "recap_files/a.jpg"}, STORE + "recap_files/a.jpg"),
+            ({"photoUrl": "https://cdn.example/a.jpg"}, "https://cdn.example/a.jpg"),
+            ({"photoUrl": "case-drops/1/2/box.jpg"}, None),
+            ({"photoUrl": ["x"], "photoBlob": 5}, None),
+            ({}, None),
+        ]
+        for photo, shown in rows:
+            assert self._read(photo)["photoUrl"] == shown
 
 
 def test_case_drop_token_roundtrip_and_tamper_rejected():
@@ -215,3 +267,35 @@ class TestCaseDropPublicQrProof(EventsGraphQLTestCase):
         assert any(
             ph.url == p_body["deliveryProof"]["photoUrl"] for ph in results.photos
         )
+
+
+@pytest.mark.django_db(transaction=True)
+class TestProofPhotoOnTheRequest(ClientAccessCase):
+    PAGE = """{ requests(first: 10) { edges { node {
+      uuid caseDropDeliveryProof { recipientName photoUrl } } } } }"""
+
+    @pytest.mark.asyncio
+    async def test_only_a_photo_sent_in_for_this_request(self, settings):
+        turn_on(settings)
+        own = f"case-drops/{self.brand_a.id}/{self.request_1.id}/box.jpg"
+        other = f"case-drops/{self.brand_b.id}/{self.request_b.id}/box.jpg"
+        for photo, opened in (
+            ({"photoBlob": own}, own),
+            ({"photoUrl": old_link(own)}, own),
+            ({"photoBlob": other}, None),
+            ({"photoUrl": old_link(other)}, None),
+        ):
+            saved = {"confirmedAt": "2026-12-06T18:00:00+00:00", **photo}
+            await em.Request.objects.filter(pk=self.request_1.pk).aupdate(
+                notes=f"[DeliveryProof: {json.dumps(saved)}]"
+            )
+            data = await self.ask(self.client_a, self.PAGE)
+            proof = next(
+                edge["node"]["caseDropDeliveryProof"]
+                for edge in data["requests"]["edges"]
+                if edge["node"]["uuid"] == str(self.request_1.uuid)
+            )
+            if opened:
+                assert opens_now(proof["photoUrl"]) == opened
+            else:
+                assert proof["photoUrl"] == photo.get("photoUrl")  # Not renewed.

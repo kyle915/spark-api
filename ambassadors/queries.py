@@ -17,7 +17,6 @@ from utils.graphql.permissions import (
     _is_admin_access,
     resolve_request_user_access,
 )
-from utils.gcs import public_url, extract_blob_name_from_url
 from events import models as event_models
 from events import types as event_types
 from events.distributor_scope import own_notices
@@ -72,6 +71,11 @@ from utils.graphql.inputs import SparkGraphQLInput
 from utils.graphql.relay import (
     CountableConnection,
     connection_from_queryset_async,
+)
+from utils.stored_links import (
+    CATALOG_PICTURE_FOLDERS,
+    profile_file_url,
+    saved_file_url,
 )
 
 
@@ -1018,16 +1022,14 @@ class AmbassadorEventQueries:
                     continue
 
                 image_url = None
-                # Match the web Product type's image resolution: pull the
-                # FieldFile's blob name and run it through public_url
-                # (non-signed; the bucket grants public object read).
+                # The same picture link as the web Product type.
                 field_file = getattr(product, "image", None)
                 if field_file:
                     try:
                         blob = field_file.name
                     except Exception:
                         blob = str(field_file)
-                    image_url = public_url(extract_blob_name_from_url(blob))
+                    image_url = saved_file_url(blob, CATALOG_PICTURE_FOLDERS)
 
                 products.append(
                     types.ShiftProduct(
@@ -2619,12 +2621,8 @@ class TalentProfileDetailQueries:
             bio=ambassador.bio or (ambassador.about_me or ""),
             college=ambassador.college or "",
             in_college=bool(ambassador.in_college),
-            headshot_url=public_url(ambassador.headshot)
-            if ambassador.headshot
-            else None,
-            resume_url=public_url(ambassador.resume)
-            if ambassador.resume
-            else None,
+            headshot_url=profile_file_url(ambassador.headshot),
+            resume_url=profile_file_url(ambassador.resume),
             photos=photos,
             gig_history=gig_history,
             brand_certifications=brand_certs,

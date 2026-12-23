@@ -11,6 +11,8 @@ but its own record (hours, bookings, recaps and KPIs are left alone).
 
 import io
 from datetime import datetime, timedelta, timezone as _tz
+from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -24,6 +26,7 @@ from recaps import inputs as recap_inputs
 from recaps.dismissals import is_recap_dismissed
 from recaps.models import Recap, RecapDismissal
 from events.tests import fe_documents as fe
+from utils.uploaded_files import upload_name
 
 
 @pytest.mark.django_db(transaction=True)
@@ -599,7 +602,11 @@ class TestRecapDismissals(AmbassadorsGraphQLTestCase):
             recap_inputs.CreateRecapInput(
                 event_id=str(event.uuid),
                 name="Late recap",
-                files=[recap_inputs.RecapFileInput(file="recaps/photos/late.jpg")],
+                files=[
+                    recap_inputs.RecapFileInput(
+                        file=upload_name(self.ba_user.pk, "recaps/photos", ".jpg")
+                    )
+                ],
                 products_sold=4,
                 consumer_engagements=recap_inputs.ConsumerEngagementsInput(
                     total_consumer=20,
@@ -610,6 +617,9 @@ class TestRecapDismissals(AmbassadorsGraphQLTestCase):
             )
         )
         service.user = self.ba_user
+        service.info = cast(Any, SimpleNamespace)(
+            context=SimpleNamespace(request=SimpleNamespace(user=self.ba_user))
+        )
         recap = async_to_sync(service.create_recap)()
         assert recap.id is not None and recap.event_id == event.id
         assert Recap.objects.filter(event=event).filter(legacy_filed_q()).exists()

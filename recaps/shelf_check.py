@@ -38,6 +38,8 @@ from django.utils import timezone
 
 from recaps.photo_check import _KIND_WORDS
 from utils.ai_text import AiUnavailable, generate_vision_json
+from utils.private_media import media_url
+from utils.stored_links import recap_file_key
 
 time = SimpleNamespace(monotonic=_stdlib_time.monotonic)
 
@@ -467,11 +469,7 @@ def _read_files(
     from recaps.heic_conversion import display_blob_name, is_heic_blob
     from recaps.models import ShelfReading
     from recaps.pdf import ImageOversizedError, downscale_image_bytes
-    from utils.gcs import (
-        BlobTooLargeError,
-        download_blob_bytes,
-        extract_blob_name_from_url,
-    )
+    from utils.gcs import BlobTooLargeError, download_blob_bytes
 
     counts = {"read": 0, "unreadable": 0, "failed": 0, "skipped": 0, "errors": 0}
     started = time.monotonic()
@@ -546,7 +544,7 @@ def _read_files(
                     break
                 recap_file = pending_list[idx]
                 idx += 1
-                blob = extract_blob_name_from_url(str(recap_file.url)) or ""
+                blob = recap_file_key(str(recap_file.url)) or ""
                 if not blob:
                     counts["skipped"] += 1
                     continue
@@ -855,7 +853,6 @@ def recap_shelf_photos(recap_id: int) -> list[dict]:
     """Every shelf photo on one recap with its reading and correction, for
     the staff review page."""
     from recaps.heic_conversion import display_blob_name
-    from utils.gcs import extract_blob_name_from_url, public_url
 
     rows = []
     files = (
@@ -871,11 +868,7 @@ def recap_shelf_photos(recap_id: int) -> list[dict]:
     for recap_file in files:
         reading = getattr(recap_file, "shelf_reading", None)
         correction = getattr(recap_file, "shelf_correction", None)
-        blob = extract_blob_name_from_url(str(recap_file.url)) or ""
-        try:
-            url = public_url(display_blob_name(blob)) or ""
-        except Exception:  # noqa: BLE001
-            url = ""
+        url = media_url(display_blob_name(recap_file_key(str(recap_file.url)))) or ""
         rows.append(
             {
                 "file_id": recap_file.id,

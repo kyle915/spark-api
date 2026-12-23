@@ -20,6 +20,7 @@ from utils.graphql.permissions import (
     _is_admin_access,
     resolve_request_user_access,
 )
+from utils.stored_links import BRAND_HELP_FOLDERS, healed_rows
 
 logger = logging.getLogger(__name__)
 
@@ -98,7 +99,7 @@ def _resource_types(raw) -> list[StandingCheckinResourceType]:
     from tenants.models import normalize_checkin_resources
 
     out: list[StandingCheckinResourceType] = []
-    for row in normalize_checkin_resources(raw):
+    for row in healed_rows(normalize_checkin_resources(raw), BRAND_HELP_FOLDERS):
         out.append(
             StandingCheckinResourceType(
                 label=row["label"],

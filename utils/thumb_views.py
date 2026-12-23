@@ -24,9 +24,8 @@ afterwards, so:
      failure on a real photo) → 302 to the ORIGINAL public URL, so the
      UI degrades to exactly today's behavior rather than a broken image.
 
-Unauthenticated by design while the bucket is public-read: a thumb of a
-public object exposes nothing new. With ``PRIVATE_MEDIA_ENABLED`` on, the
-``path`` must be an app media URL carrying a valid token (or a public
+No login is asked for: the link itself is the pass. With
+``PRIVATE_MEDIA_ENABLED`` on, as in production, the ``path`` must be an app media URL carrying a valid token (or a public
 catalog key) and the redirect goes to a short-lived signed URL; a bare
 private key is refused (403). The same resolution backs
 ``/api/public/media/o/<token>?w=`` (utils/media_views.py). Width is
@@ -591,7 +590,7 @@ def redirect_to_blob(blob: str, *, vary_accept: bool = False) -> HttpResponse:
 def resolve_requested_blob(raw_path: str) -> tuple[str | None, int]:
     """Blob for a legacy ``?path=`` argument, or ``(None, status)``.
 
-    Flag off: any key/public URL in this bucket (today's behaviour). Flag on:
+    Flag off (local work, tests): any key/address in this bucket. Flag on:
     an app media URL with a valid, unexpired token, or a raw key under a
     public catalog prefix. A bare private key is refused — otherwise this
     endpoint would re-open the private bucket to anyone holding a key.

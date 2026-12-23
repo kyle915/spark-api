@@ -16,6 +16,7 @@ from recaps import types
 from recaps.mutation_parts.file_categories import _resolve_file_recap_category
 from utils.cloud_tasks import enqueue_or_background
 from utils.gcs import download_blob_bytes, upload_bytes
+from utils.stored_links import answer_file_key
 from utils.utils import build_mutation_response
 
 User = get_user_model()
@@ -166,7 +167,7 @@ async def execute_connecteam_import_from_bytes(
             for mr in match_results:
                 if mr.field_id is None:
                     continue
-                if not mr.pdf_value:
+                if not mr.pdf_value or answer_file_key(mr.pdf_value):
                     continue
                 models.CustomFieldValue.objects.create(
                     custom_recap=recap,

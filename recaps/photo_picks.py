@@ -394,7 +394,8 @@ def recap_photo_picks(recap_id: int) -> list[dict]:
     For the staff recap view; the caller has checked who is asking."""
     from recaps.heic_conversion import display_blob_name, is_heic_blob
     from recaps.models import CustomRecapFile
-    from utils.gcs import extract_blob_name_from_url, public_url
+    from utils.gcs import public_url
+    from utils.stored_links import recap_file_key
 
     files = (
         CustomRecapFile.objects.filter(custom_recap_id=recap_id)
@@ -404,7 +405,7 @@ def recap_photo_picks(recap_id: int) -> list[dict]:
     )
     items: list[dict] = []
     for f in files:
-        blob = extract_blob_name_from_url(_stored_path(f)) or ""
+        blob = recap_file_key(_stored_path(f)) or ""
         if not blob:
             continue
         shown = display_blob_name(blob) if is_heic_blob(blob) else blob
@@ -603,9 +604,10 @@ def _open(recap_file):
     from PIL import Image, ImageOps
 
     from recaps.heic_conversion import display_blob_name, is_heic_blob
-    from utils.gcs import download_blob_bytes, extract_blob_name_from_url
+    from utils.gcs import download_blob_bytes
+    from utils.stored_links import recap_file_key
 
-    blob = extract_blob_name_from_url(_stored_path(recap_file)) or ""
+    blob = recap_file_key(_stored_path(recap_file)) or ""
     if not blob:
         return None, None
     source = display_blob_name(blob) if is_heic_blob(blob) else blob

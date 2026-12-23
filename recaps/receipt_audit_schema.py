@@ -257,7 +257,8 @@ def build_recap_audit(recap_id: int) -> RecapReceiptAudit | None:
     from recaps.receipt_flags import flags_enabled
     from recaps.receipt_reader import _receipt_file_q
     from recaps.receipt_spend import recap_spend
-    from utils.gcs import extract_blob_name_from_url, public_url
+    from utils.gcs import public_url
+    from utils.stored_links import recap_file_key
 
     if not CustomRecap.objects.filter(id=recap_id).exists():
         return None
@@ -277,7 +278,7 @@ def build_recap_audit(recap_id: int) -> RecapReceiptAudit | None:
     )
     for r in rows:
         try:
-            blob = extract_blob_name_from_url(str(getattr(r.custom_recap_file.url, "name", "") or ""))
+            blob = recap_file_key(str(getattr(r.custom_recap_file.url, "name", "") or ""))
             url = public_url(display_blob_name(blob)) if blob else None
         except Exception:  # noqa: BLE001
             url = None

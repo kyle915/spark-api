@@ -19,6 +19,7 @@ from strawberry.relay import to_base64
 from ambassadors.models import AmbassadorEvent
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
 from recaps import models as recap_models
+from utils.uploaded_files import upload_name
 
 MESSAGE = "Add a photo of your receipt — you entered $65.00 in product spend."
 
@@ -128,9 +129,10 @@ class TestCustomRecapReceiptGate(AmbassadorsGraphQLTestCase):
         out.update(extra)
         return out
 
-    @staticmethod
-    def _file(name, slot):
-        return {"file": f"recap_files/test/{name}.jpg", "fileRecapCategoryId": slot}
+    def _file(self, slot):
+        """A photo the ambassador has just uploaded."""
+        key = upload_name(self.ba_user.pk, "recap_files/test", ".jpg")
+        return {"file": key, "fileRecapCategoryId": slot}
 
     async def _create(self, user, **kw):
         result = await self._execute_mutation_authenticated(
@@ -146,7 +148,7 @@ class TestCustomRecapReceiptGate(AmbassadorsGraphQLTestCase):
 
     @pytest.mark.asyncio
     async def test_ba_spend_without_receipt_is_refused(self):
-        payload = await self._create(self.ba_user, files=[self._file("a", "1")])
+        payload = await self._create(self.ba_user, files=[self._file("1")])
         assert payload["success"] is False, payload
         assert payload["message"] == MESSAGE
         assert await self._count() == 0
@@ -154,7 +156,7 @@ class TestCustomRecapReceiptGate(AmbassadorsGraphQLTestCase):
     @pytest.mark.asyncio
     async def test_ba_spend_with_receipt_slot_files(self):
         payload = await self._create(
-            self.ba_user, files=[self._file("a", "1"), self._file("r", "2")]
+            self.ba_user, files=[self._file("1"), self._file("2")]
         )
         assert payload["success"] is True, payload
         assert await self._count() == 1
@@ -162,7 +164,7 @@ class TestCustomRecapReceiptGate(AmbassadorsGraphQLTestCase):
     @pytest.mark.asyncio
     async def test_ba_zero_spend_needs_no_receipt(self):
         payload = await self._create(
-            self.ba_user, spend="0.00", files=[self._file("a", "1")]
+            self.ba_user, spend="0.00", files=[self._file("1")]
         )
         assert payload["success"] is True, payload
 

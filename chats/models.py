@@ -194,10 +194,8 @@ class ChatMessageAttachment(models.Model):
     client gets a signed upload URL (`getUploadUrl`), PUTs the file
     straight to the bucket, then hands the resulting blob path back to
     `sendChatMessage` / `broadcastChatMessage`. We persist only the blob
-    name in `file` and expose a NON-signed public URL through
-    `utils.gcs.public_url` (the recap-photo serving path) — this avoids
-    the "you need a private key to sign credentials" failure that
-    `generate_signed_url()` hits on Cloud Run workload-identity SAs.
+    name in `file`; the link is made on read
+    (`utils.stored_links.saved_file_url`).
 
     `kind` is a coarse render hint (image renders inline, pdf/file render
     as a tappable chip). `content_type`, `original_filename`, and
@@ -225,7 +223,7 @@ class ChatMessageAttachment(models.Model):
     )
 
     # GCS blob path (NOT a signed URL). Mirrors RecapFile.file — the
-    # public URL is derived on read via utils.gcs.public_url.
+    # public URL is derived on read via utils.stored_links.
     file = models.FileField(upload_to="chat_attachments/", max_length=1024)
 
     kind = models.CharField(

@@ -387,12 +387,12 @@ def _durable_email_photo_url(recap_file) -> str | None:
     """Durable image URL so private-media tokens never expire in email inboxes."""
     from recaps.heic_conversion import display_blob_name, is_heic_blob
     from recaps.types import _is_image_url
-    from utils.gcs import extract_blob_name_from_url
+    from utils.stored_links import recap_file_key
     from utils.private_media import media_url
 
     field_file = getattr(recap_file, "url", None)
     blob = getattr(field_file, "name", None) or (str(field_file) if field_file else "")
-    blob_name = extract_blob_name_from_url(blob)
+    blob_name = recap_file_key(blob)
     if not blob_name:
         return None
     target_blob = display_blob_name(blob_name) if is_heic_blob(blob_name) else blob_name

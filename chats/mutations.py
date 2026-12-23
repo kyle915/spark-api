@@ -28,6 +28,7 @@ from graphql import GraphQLError
 
 from chats import inputs, models, services, types  # noqa: F401
 from utils.graphql.permissions import StrictIsAuthenticated
+from utils.uploaded_files import file_sender
 
 logger = logging.getLogger(__name__)
 
@@ -169,7 +170,9 @@ class ChatMutations:
         required.
         """
         body = (input.body or "").strip()
-        attachment_rows = services._normalize_attachment_inputs(input.attachments)
+        attachment_rows = services._normalize_attachment_inputs(
+            input.attachments, await file_sender(info)
+        )
         if not body and not attachment_rows:
             raise GraphQLError("Message must have a body or an attachment.")
         if len(body) > 5000:
@@ -264,7 +267,9 @@ class ChatMutations:
             raise GraphQLError("Only admins can broadcast messages.")
 
         body = (input.body or "").strip()
-        attachment_rows = services._normalize_attachment_inputs(input.attachments)
+        attachment_rows = services._normalize_attachment_inputs(
+            input.attachments, await file_sender(info)
+        )
         if not body and not attachment_rows:
             raise GraphQLError("Message must have a body or an attachment.")
         if len(body) > 5000:

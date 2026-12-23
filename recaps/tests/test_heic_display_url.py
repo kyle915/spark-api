@@ -166,8 +166,6 @@ def _resolve_hero_image_url(blobs: list) -> str | None:
         recap_types, "_prefetched", return_value=files
     ), patch(
         "recaps.types.public_url", side_effect=lambda b: f"https://cdn/{b}" if b else None
-    ), patch(
-        "recaps.types.extract_blob_name_from_url", side_effect=lambda b: b
     ):
         return async_to_sync(inst.hero_image_url)()
 

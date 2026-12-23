@@ -157,14 +157,17 @@ def _quotes(tenant_id: int, start: date, end: date) -> list[str]:
 
 def _photos(tenant_id: int, start: date, end: date) -> list[dict]:
     from recaps.photo_gallery import tenant_photo_gallery
+    from utils.gcs import public_url
+    from utils.stored_links import own_key
 
     try:
         page = tenant_photo_gallery(tenant_id, start=start, end=end, picks_only=True, first=MAX_PHOTOS)
     except Exception:  # noqa: BLE001
         logger.exception("sales-assist: photos failed tenant=%s", tenant_id)
         return []
+    # The gallery's links last about a day; a note in Close is read for longer.
     return [
-        {"url": p["url"], "store": p.get("store") or "", "date": p.get("event_date") or ""}
+        {"url": public_url(own_key(p["url"]), durable=True) or p["url"], "store": p.get("store") or "", "date": p.get("event_date") or ""}
         for p in page.get("photos") or []
     ]
 

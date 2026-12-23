@@ -32,7 +32,9 @@ from utils.graphql.permissions import (
 )
 from utils.abuse.limiter import hit
 from utils.utils import ROLE_ID
-from utils.gcs import delete_blob, extract_blob_name_from_url
+from utils.gcs import delete_blob
+from utils.stored_links import CATALOG_PICTURE_FOLDERS, USER_PICTURE_FOLDERS
+from utils.uploaded_files import file_sender, spare_file_key
 from .models import Role, TenantedUser, Tenant, TenantTheme, PasswordResetCode
 from .types import TenantType, TenantThemeType
 from .inputs import CreateOrUpdateTenantThemeInput
@@ -158,6 +160,7 @@ class BaseRegisterInput(SparkGraphQLInput):
     email: str
     password1: str
     password2: str
+    # Read by createUser only. A sign-up stores no picture.
     image: str | None = None
 
 
@@ -430,6 +433,11 @@ async def register_user_with_role(
     client_mutation_id: strawberry.ID | None = None,
     referral_code: str | None = None,
 ) -> RegisterResponse:
+    """Create an account.
+
+    ``image`` is only for a caller who has checked it: somebody who is signing
+    up has uploaded nothing yet, and no sign-up page sends a picture.
+    """
     if password1 != password2:
         return RegisterResponse(
             success=False,
@@ -586,7 +594,6 @@ class AmbassadorsCustomRegister:
             password1=input.password1,
             password2=input.password2,
             role_id=resolved_role_id,
-            image=input.image,
             tenant_id=resolved_tenant_id,
             auto_verify=auto_verify,
             client_mutation_id=input.client_mutation_id,
@@ -646,7 +653,6 @@ class SparkCustomRegister:
             password1=input.password1,
             password2=input.password2,
             role_id=ROLE_ID.SparkAdmin,
-            image=input.image,
             auto_verify=auto_verify,
             client_mutation_id=input.client_mutation_id,
         )
@@ -1863,13 +1869,26 @@ class SparkUserMutations:
                     client_mutation_id=input.client_mutation_id,
                 )
 
+        image: str | None = None
+        if input.image:
+            try:
+                image = (await file_sender(info)).file(
+                    input.image, USER_PICTURE_FOLDERS
+                )
+            except GraphQLError as exc:
+                return RegisterResponse(
+                    success=False,
+                    message=str(exc),
+                    client_mutation_id=input.client_mutation_id,
+                )
+
         return await register_user_with_role(
             first_name=input.first_name,
             email=input.email,
             password1=input.password1,
             password2=input.password2,
             role_id=resolved_role_id,
-            image=input.image,
+            image=image,
             tenant_id=resolved_tenant_id,
             auto_verify=True,
             client_mutation_id=input.client_mutation_id,
@@ -2050,6 +2069,19 @@ class SparkUserMutations:
                     client_mutation_id=input.client_mutation_id,
                 )
 
+        image = input.image
+        if image:
+            try:
+                image = (await file_sender(info)).file(
+                    image, USER_PICTURE_FOLDERS, saved=[previous_image_name]
+                )
+            except GraphQLError as exc:
+                return UpdateUserResponse(
+                    success=False,
+                    message=str(exc),
+                    client_mutation_id=input.client_mutation_id,
+                )
+
         try:
 
             @sync_to_async
@@ -2061,20 +2093,18 @@ class SparkUserMutations:
                 if normalized_input_email is not None:
                     target_user.email = normalized_input_email
                     target_user.username = normalized_input_email
-                if input.image is not None:
-                    target_user.image = input.image
+                if image is not None:
+                    target_user.image = image
                 target_user.role = resolved_role
                 target_user.save()
                 return target_user
 
             await persist_updates()
 
-            if (
-                input.image is not None
-                and previous_image_name
-                and previous_image_name != input.image
-            ):
-                old_blob = extract_blob_name_from_url(previous_image_name)
+            if image is not None:
+                old_blob = await sync_to_async(spare_file_key)(
+                    previous_image_name, ("users/", "uploads/")
+                )
                 if old_blob:
                     await sync_to_async(delete_blob)(old_blob)
 
@@ -2325,7 +2355,6 @@ class ClientsCustomRegister:
             password1=input.password1,
             password2=input.password2,
             role_id=resolved_role_id,
-            image=input.image,
             tenant_id=resolved_tenant_id,
             auto_verify=is_admin_caller,
             client_mutation_id=input.client_mutation_id,
@@ -2799,7 +2828,10 @@ class SparkTenantMutations(LinkedSheetMutations):
         slugified_name = slugify(input.name).replace("_", "-").strip("-")
         request_url_name = f"{random_chars}-{slugified_name}".lower()
 
+        image = input.image
         try:
+            if image:
+                image = (await file_sender(info)).file(image, CATALOG_PICTURE_FOLDERS)
 
             @sync_to_async
             def create_tenant_record():
@@ -2808,7 +2840,7 @@ class SparkTenantMutations(LinkedSheetMutations):
                         name=input.name,
                         slug=slugified_name,
                         request_url_name=request_url_name,
-                        image=input.image,
+                        image=image,
                         created_by=user,
                     )
 
@@ -2965,7 +2997,12 @@ class SparkTenantMutations(LinkedSheetMutations):
 
         previous_image_name = tenant.image.name if tenant.image else None
 
+        image = input.image
         try:
+            if image:
+                image = (await file_sender(info)).file(
+                    image, CATALOG_PICTURE_FOLDERS, saved=[previous_image_name]
+                )
 
             @sync_to_async
             def update_tenant_record():
@@ -2977,8 +3014,8 @@ class SparkTenantMutations(LinkedSheetMutations):
                     )
                     slugified_name = slugify(input.name)
                     tenant.request_url_name = f"{slugified_name}-{random_chars}".lower()
-                if input.image is not None:
-                    tenant.image = input.image
+                if image is not None:
+                    tenant.image = image
 
                 tenant.updated_by = user
                 tenant.save()
@@ -2986,12 +3023,10 @@ class SparkTenantMutations(LinkedSheetMutations):
 
             updated_tenant = await update_tenant_record()
 
-            if (
-                input.image is not None
-                and previous_image_name
-                and previous_image_name != input.image
-            ):
-                old_blob = extract_blob_name_from_url(previous_image_name)
+            if image is not None:
+                old_blob = await sync_to_async(spare_file_key)(
+                    previous_image_name, CATALOG_PICTURE_FOLDERS
+                )
                 if old_blob:
                     await sync_to_async(delete_blob)(old_blob)
 

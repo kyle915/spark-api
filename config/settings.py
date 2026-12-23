@@ -381,14 +381,10 @@ if GS_CREDENTIALS_JSON:
 else:
     GS_CREDENTIALS = None
 
-# Bucket-level access is set to public (object-viewer for allUsers) on
-# sparkio-production / sparkio-new. The Cloud Run service account ships
-# with a token only — no private key — so generate_signed_url() raises
-# "you need a private key to sign credentials" and every FileField.url
-# bubbles a GraphQL error (product images, tenant logos, recap files).
-# Switching to public URL mode bypasses signing entirely: django-storages
-# returns https://storage.googleapis.com/<bucket>/<key> which the public
-# bucket serves directly.
+# The bucket is private and stays private. Never hand out FileField.url: with
+# signing off, django-storages returns the plain bucket address, which opens for
+# nobody, and with it on it raises, because the Cloud Run service account has no
+# private key. Links for readers come from utils/private_media.py.
 GS_DEFAULT_ACL = None  # Use bucket's default ACL (uniform bucket-level access)
 GS_QUERYSTRING_AUTH = env.bool("GS_QUERYSTRING_AUTH", default=False)
 # Cache static media (tenant logos, product artwork, campaign assets) for 7 days
@@ -424,21 +420,23 @@ STORAGES = {
     },
 }
 
-# Private storage with signed reads (utils/private_media.py). Default OFF:
-# with the flag off every URL is the plain public storage.googleapis.com link,
-# exactly as before. With it on, keys outside the public catalog prefixes are
-# served as /api/public/media/o/<hmac-token>/<name>, which 302s to a
-# short-lived V4 signed URL (Cloud Run SA via IAM signBlob, no key file).
-# Flip order + rollback: `manage.py private_media_audit --runbook`.
+# Private storage with signed reads (utils/private_media.py). Has to be on in
+# production, where the bucket is private: files are served as
+# /api/public/media/o/<hmac-token>/<name>, which 302s to a short-lived V4 signed
+# URL (Cloud Run SA via IAM signBlob, no key file). Off, for local work and
+# tests, every URL is the plain storage address.
+# What to check when a file does not open: `manage.py private_media_audit --runbook`.
 PRIVATE_MEDIA_ENABLED = env.bool("PRIVATE_MEDIA_ENABLED", default=False)
-# Keep direct public URLs for products/, tenants/images/,
-# receipt-campaign-images/ while the bucket still grants allUsers. Set to
-# False BEFORE removing allUsers, so catalog assets get (durable) tokens too.
+# Has to be False in production, so that products/, tenants/images/ and
+# receipt-campaign-images/ get (durable) tokens too. True hands out their plain
+# addresses, which a private bucket does not open.
 PRIVATE_MEDIA_DIRECT_PUBLIC_PREFIXES = env.bool(
     "PRIVATE_MEDIA_DIRECT_PUBLIC_PREFIXES", default=True
 )
-# "kid:secret[,kid:secret...]" — first signs, all verify. Unset → derived
-# from SECRET_KEY (kid s0). Dropping a key revokes every link it signed.
+# "kid:secret[,kid:secret...]" — first signs, all verify. Unset → the key
+# derived from SECRET_KEY (kid s0) signs. That key is always accepted for
+# checking, so lasting links it signed keep opening after a key is set here.
+# Dropping a key from this list stops every link that key signed.
 PRIVATE_MEDIA_TOKEN_KEYS = env("PRIVATE_MEDIA_TOKEN_KEYS", default="")
 # Interactive tokens are valid for 1-2 of these windows (stable URL within one).
 PRIVATE_MEDIA_URL_WINDOW_HOURS = env.int("PRIVATE_MEDIA_URL_WINDOW_HOURS", default=12)

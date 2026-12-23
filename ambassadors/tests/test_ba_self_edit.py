@@ -14,6 +14,7 @@ from django.contrib.auth import get_user_model
 
 from ambassadors.models import Ambassador, AmbassadorPhoto
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
+from utils.uploaded_files import upload_name
 
 User = get_user_model()
 
@@ -135,17 +136,17 @@ class TestBaSelfEdit(AmbassadorsGraphQLTestCase):
     @pytest.mark.asyncio
     async def test_attaches_headshot_and_event_photos(self):
         u, ba = await sync_to_async(self._make_ba)("uploader")
+        headshot = upload_name(u.pk, "ba/headshots", ".jpg")
+        resume = upload_name(u.pk, "ba/resumes", ".pdf")
+        photos = [upload_name(u.pk, "ba/photos", ".jpg") for _ in range(2)]
 
         result = await self._execute_mutation(
             MUTATION,
             {
                 "input": {
-                    "headshot": "ba/headshots/abc.jpg",
-                    "resume": "ba/resumes/cv.pdf",
-                    "eventPhotos": [
-                        "ba/photos/1.jpg",
-                        "ba/photos/2.jpg",
-                    ],
+                    "headshot": headshot,
+                    "resume": resume,
+                    "eventPhotos": photos,
                 }
             },
             self.endpoint_path,
@@ -159,8 +160,8 @@ class TestBaSelfEdit(AmbassadorsGraphQLTestCase):
         # served public URL depends on GS_BUCKET_NAME, which is unset in
         # CI, so we assert on the stored blob — the load-bearing part.)
         fresh = await sync_to_async(Ambassador.objects.get)(id=ba.id)
-        assert fresh.headshot == "ba/headshots/abc.jpg"
-        assert fresh.resume == "ba/resumes/cv.pdf"
+        assert fresh.headshot == headshot
+        assert fresh.resume == resume
         blobs = await sync_to_async(
             lambda: sorted(
                 AmbassadorPhoto.objects.filter(ambassador_id=ba.id).values_list(
@@ -168,11 +169,12 @@ class TestBaSelfEdit(AmbassadorsGraphQLTestCase):
                 )
             )
         )()
-        assert blobs == ["ba/photos/1.jpg", "ba/photos/2.jpg"]
+        assert blobs == sorted(photos)
 
     @pytest.mark.asyncio
     async def test_event_photos_replace_set(self):
         u, ba = await sync_to_async(self._make_ba)("replacer")
+        new = upload_name(u.pk, "ba/photos", ".jpg")
         # Seed one existing photo.
         await sync_to_async(AmbassadorPhoto.objects.create)(
             ambassador=ba, image="ba/photos/old.jpg"
@@ -180,7 +182,7 @@ class TestBaSelfEdit(AmbassadorsGraphQLTestCase):
 
         result = await self._execute_mutation(
             MUTATION,
-            {"input": {"eventPhotos": ["ba/photos/new.jpg"]}},
+            {"input": {"eventPhotos": [new]}},
             self.endpoint_path,
             user=u,
         )
@@ -192,7 +194,7 @@ class TestBaSelfEdit(AmbassadorsGraphQLTestCase):
                 )
             )
         )()
-        assert blobs == ["ba/photos/new.jpg"]
+        assert blobs == [new]
 
     @pytest.mark.asyncio
     async def test_ba_edits_only_own_profile(self):

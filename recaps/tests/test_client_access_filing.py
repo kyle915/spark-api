@@ -13,9 +13,16 @@ from strawberry.relay import to_base64
 
 from ambassadors.models import AmbassadorEvent
 from config.schema_mobile import schema_mobile
-from recaps.models import CustomRecap, CustomRecapTemplate, FileType, Recap
+from recaps.models import (
+    CustomRecap,
+    CustomRecapTemplate,
+    FileType,
+    Recap,
+    RecapFile,
+)
 from tenants.models import TenantedUser
 from utils.tests.client_access_base import ClientAccessCase
+from utils.uploaded_files import upload_name
 
 LEGACY = """mutation C($input: CreateRecapInput!) {
   createRecap(input: $input) {
@@ -65,7 +72,8 @@ class TestFiling(ClientAccessCase):
     async def _file(self, user, event, query=CUSTOM, **extra):
         """(success, message) of filing on ``event``, as the web and app send it."""
         if query is LEGACY:
-            extra.setdefault("files", [{"file": "recaps/photos/a.jpg"}])
+            photo = upload_name(user.pk, "recaps/photos", ".jpg")
+            extra.setdefault("files", [{"file": photo}])
         else:
             extra["customRecapTemplateId"] = to_base64(
                 "CustomRecapTemplate", self.forms[event.tenant_id].id
@@ -182,11 +190,13 @@ class TestFiling(ClientAccessCase):
                 self.ba_user, event, UPDATE_CUSTOM, id=str(custom.id)
             )
 
+        photo = str((await RecapFile.objects.aget(recap=recap)).file)
+
         async def legacy(user, event):
             data = await self.ask(user, UPDATE, input={
                 "id": str(recap.id), "name": "New", "eventId": str(event.uuid),
                 "ambassadorId": str(self.ba.id),
-                "files": [{"file": "recaps/photos/a.jpg"}],
+                "files": [{"file": photo}],
             })
             return data["updateRecap"]["success"], data["updateRecap"]["message"]
 

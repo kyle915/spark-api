@@ -57,6 +57,7 @@ from tenants.capabilities import (
 )
 from tenants.models import Tenant
 from utils.mailer import Envelope, Mailer
+from utils.stored_links import BRAND_HELP_FOLDERS, healed_link
 
 logger = logging.getLogger(__name__)
 
@@ -343,6 +344,15 @@ def confirmation_event_type(confirmation: EventConfirmation, tenant):
     return None
 
 
+def public_help_url(raw: str) -> str:
+    """``absolute_public_url`` for a training, check-in or prep link.
+
+    One of our own file addresses also becomes a link that does not expire, so
+    it opens on public pages and stays good inside an email.
+    """
+    return healed_link(absolute_public_url(raw), BRAND_HELP_FOLDERS)
+
+
 def training_url_for(tenant) -> str:
     """The tenant's primary BA reference/training URL as absolute https.
 
@@ -353,9 +363,7 @@ def training_url_for(tenant) -> str:
     always copy the URL onto the tenant, and an empty variable would render
     an unclickable button.
     """
-    stored = absolute_public_url(
-        getattr(tenant, "checkin_training_url", "") or ""
-    )
+    stored = public_help_url(getattr(tenant, "checkin_training_url", "") or "")
     if stored:
         return stored
     resources = email_training_resources(tenant, include_legacy=False)
@@ -393,7 +401,7 @@ def email_training_resources(
     ):
         if row.get("kind") not in ("pdf", "link"):
             continue
-        url = absolute_public_url(row.get("url") or "")
+        url = public_help_url(row.get("url") or "")
         if not url or url in seen:
             continue
         seen.add(url)
@@ -408,9 +416,7 @@ def email_training_resources(
         return _with_sheet_training_extras(tenant, out)
 
     # Avoid recursion through training_url_for → this helper.
-    stored = absolute_public_url(
-        getattr(tenant, "checkin_training_url", "") or ""
-    )
+    stored = public_help_url(getattr(tenant, "checkin_training_url", "") or "")
     if stored:
         return _with_sheet_training_extras(
             tenant, [{"label": "Review Training Site", "url": stored, "note": ""}]

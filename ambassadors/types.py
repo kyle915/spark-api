@@ -6,8 +6,8 @@ from asgiref.sync import sync_to_async
 from . import models
 from tenants.types import SparkUserType
 from events.types import Event, Location
-from utils.gcs import public_url
 from utils.graphql.ba_privacy import BaPrivate, MarksBaUser
+from utils.stored_links import BA_PROFILE_FOLDERS, healed_link, profile_file_url
 
 # Contact details, home location and files: staff and the ambassador
 # themselves only (see utils/graphql/ba_privacy.py). A new field here that
@@ -80,7 +80,7 @@ class Ambassador(Node):
                 blob = getattr(self, "headshot", None)
             except Exception:
                 return None
-        return public_url(blob) if blob else None
+        return profile_file_url(blob)
 
     @strawberry.field(extensions=[_ba_private])
     def resume_url(self) -> str | None:
@@ -91,7 +91,7 @@ class Ambassador(Node):
                 blob = getattr(self, "resume", None)
             except Exception:
                 return None
-        return public_url(blob) if blob else None
+        return profile_file_url(blob)
 
     @strawberry.field
     async def is_favorited(self, info: strawberry.Info) -> bool:
@@ -156,7 +156,7 @@ class AmbassadorPhotoType(Node):
                 blob = getattr(self, "image", None)
             except Exception:
                 return None
-        return public_url(blob) if blob else None
+        return profile_file_url(blob)
 
 
 @strawberry_django.type(models.AmbassadorEvent)
@@ -642,7 +642,6 @@ class DeleteAmbassadorSkillResponse:
 class AmbassadorFileType(Node):
     uuid: str
     name: str
-    url: str | None
     main_resume: bool
     profile_pic: bool
     is_public: bool
@@ -650,6 +649,11 @@ class AmbassadorFileType(Node):
     file_type: FileType | None
     created_at: str
     updated_at: str
+
+    @strawberry_django.field(name="url", only=["url"])
+    def file_url(self) -> str | None:
+        """The saved address; one in our own store becomes a fresh link."""
+        return healed_link(getattr(self, "url", None), BA_PROFILE_FOLDERS, durable=False)
 
 
 @strawberry_django.type(models.AmbassadorTrait)
@@ -751,12 +755,8 @@ class BaSelfProfileType:
             bio=bio,
             college=ambassador.college or "",
             in_college=bool(ambassador.in_college),
-            headshot_url=public_url(ambassador.headshot)
-            if ambassador.headshot
-            else None,
-            resume_url=public_url(ambassador.resume)
-            if ambassador.resume
-            else None,
+            headshot_url=profile_file_url(ambassador.headshot),
+            resume_url=profile_file_url(ambassador.resume),
             photos=photos or [],
             profile_complete=complete,
         )

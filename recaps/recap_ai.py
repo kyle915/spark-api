@@ -813,7 +813,8 @@ def _run_holistic_visual_qa_and_moderation(
     if (getattr(settings, "GS_BUCKET_NAME", "") or "").strip():
         try:
             from recaps.pdf import downscale_image_bytes
-            from utils.gcs import download_blob_bytes, extract_blob_name_from_url
+            from utils.gcs import download_blob_bytes
+            from utils.stored_links import recap_file_key
 
             urls = (
                 photo_urls
@@ -826,7 +827,7 @@ def _run_holistic_visual_qa_and_moderation(
                     break
                 if not u or not _IMAGE_EXT_RE.search(str(u)):
                     continue
-                blob = extract_blob_name_from_url(str(u))
+                blob = recap_file_key(str(u))
                 if blob:
                     blobs.append(blob)
 

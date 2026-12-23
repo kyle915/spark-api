@@ -30,6 +30,8 @@ from utils.graphql.mixins import (
 )
 from utils.graphql.permissions import IGNITE_EMAIL_REGEX
 from utils.graphql.relay import CountableConnection
+from utils.stored_links import BA_PROFILE_FOLDERS, USER_PICTURE_FOLDERS
+from utils.uploaded_files import file_sender
 
 from .models import (
     Ambassador,
@@ -1347,6 +1349,8 @@ class UpsertAmbassadorProfileService(BaseAmbassadorService):
                         input_obj=input,
                     )
 
+        sender = await file_sender(info)
+
         @sync_to_async
         @transaction.atomic
         def _persist():
@@ -1389,7 +1393,11 @@ class UpsertAmbassadorProfileService(BaseAmbassadorService):
             if input.about_me is not None:
                 ambassador.about_me = input.about_me
             if input.image is not None:
-                ambassador.user.image = input.image
+                ambassador.user.image = input.image and sender.file(
+                    input.image,
+                    USER_PICTURE_FOLDERS,
+                    saved=[ambassador.user.image.name],
+                )
                 ambassador.user.updated_by = user
                 ambassador.user.save(update_fields=["image", "updated_by", "updated_at"])
             if input.location_id is not None:
@@ -1406,14 +1414,18 @@ class UpsertAmbassadorProfileService(BaseAmbassadorService):
             ambassador.save()
 
             if input.files is not None:
-                AmbassadorFile.objects.filter(ambassador=ambassador).delete()
+                on_profile = AmbassadorFile.objects.filter(ambassador=ambassador)
+                saved_urls = list(on_profile.values_list("url", flat=True))
+                on_profile.delete()
                 new_files = []
                 for file_input in input.files:
                     new_files.append(
                         AmbassadorFile(
                             ambassador=ambassador,
                             name=file_input.name,
-                            url=file_input.url,
+                            url=sender.address(
+                                file_input.url, BA_PROFILE_FOLDERS, saved=saved_urls
+                            ),
                             main_resume=bool(file_input.main_resume),
                             profile_pic=bool(file_input.profile_pic),
                             is_public=bool(file_input.is_public),

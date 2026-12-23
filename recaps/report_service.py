@@ -46,7 +46,8 @@ from recaps.types import (
     _samples_given_from_fields,
     _sold_unit_lines,
 )
-from utils.gcs import extract_blob_name_from_url, public_url
+from utils.gcs import public_url
+from utils.stored_links import recap_file_key
 
 # Cap the photo gallery so a 200-event campaign with thousands of recap
 # files doesn't render a 400-page PDF / a multi-MB JSON payload. The web
@@ -343,7 +344,7 @@ def _file_public_url(file_obj, attr: str) -> str | None:
         blob = field_file.name
     except Exception:
         blob = str(field_file)
-    return public_url(extract_blob_name_from_url(blob))
+    return public_url(recap_file_key(blob))
 
 
 def _collect_photos(legacy_recaps, custom_recaps) -> list[CampaignReportPhoto]:

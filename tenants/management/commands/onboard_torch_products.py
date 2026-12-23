@@ -226,8 +226,8 @@ class Command(BaseCommand):
             "--report",
             action="store_true",
             help=(
-                "READ-ONLY: list every Torch product with its resolved public "
-                "image URL and whether that URL actually serves. Writes nothing."
+                "READ-ONLY: list every Torch product and whether its image file "
+                "is in the bucket. Writes nothing."
             ),
         )
         parser.add_argument(
@@ -463,14 +463,15 @@ class Command(BaseCommand):
         return True, f"image {len(blob) // 1024}KB"
 
     def _report(self, tenant: Tenant) -> None:
-        """Print each product's public image URL and whether it serves.
+        """Print whether each product has an image and whether the file is there.
 
-        The GraphQL `image` field hands the frontend `public_url(blob)` and the
-        products grid uses it as a bare `<img src>`, so a row renders broken if
-        EITHER the column is empty or the object is not publicly readable. Those
-        look identical in the browser, and only this distinguishes them.
+        A row renders broken if EITHER the column is empty or the file behind it
+        is missing. Those look identical in the browser, and only this
+        distinguishes them. The bucket is private, so it is asked with our own
+        login, not through a link.
         """
-        from utils.gcs import extract_blob_name_from_url, public_url
+        from utils.gcs import blob_status
+        from utils.stored_links import CATALOG_PICTURE_FOLDERS, saved_file_key
 
         products = list(
             Product.objects.filter(tenant=tenant)
@@ -479,38 +480,23 @@ class Command(BaseCommand):
         )
         no_column, serves, fails = [], [], []
 
-        with httpx.Client(
-            timeout=REQUEST_TIMEOUT, follow_redirects=True,
-            headers={"User-Agent": USER_AGENT},
-        ) as client:
-            for product in products:
-                raw = product.image.name if product.image else None
-                if not raw:
-                    no_column.append(product.name)
-                    self.stdout.write(f"  NO IMAGE COLUMN  {product.name}")
-                    continue
-                url = public_url(extract_blob_name_from_url(raw))
-                try:
-                    resp = client.head(url)
-                    code = resp.status_code
-                    ctype = resp.headers.get("Content-Type", "")
-                except Exception as exc:  # noqa: BLE001
-                    fails.append((product.name, f"fetch error: {exc}"))
-                    self.stdout.write(f"  FETCH ERROR      {product.name}: {exc}")
-                    continue
-                if code == 200 and ctype.startswith("image"):
-                    serves.append(product.name)
-                    size = resp.headers.get("Content-Length", "?")
-                    self.stdout.write(
-                        f"  OK {code} {ctype:<11} {int(size) // 1024 if size.isdigit() else '?':>4}KB  "
-                        f"{product.name}"
-                    )
-                else:
-                    fails.append((product.name, f"HTTP {code} {ctype}"))
-                    self.stdout.write(
-                        f"  NOT SERVING {code} {ctype or 'no-type'}  {product.name}\n"
-                        f"      {url}"
-                    )
+        for product in products:
+            raw = product.image.name if product.image else None
+            if not raw:
+                no_column.append(product.name)
+                self.stdout.write(f"  NO IMAGE COLUMN  {product.name}")
+                continue
+            key = saved_file_key(raw, CATALOG_PICTURE_FOLDERS)
+            code, ctype = blob_status(key) if key else (-1, "not a catalog picture")
+            if code == 200 and ctype.startswith("image"):
+                serves.append(product.name)
+                self.stdout.write(f"  OK {code} {ctype:<11} {product.name}")
+            else:
+                fails.append(product.name)
+                self.stdout.write(
+                    f"  NOT SERVING {code} {ctype or 'no-type'}  {product.name}\n"
+                    f"      {raw}"
+                )
 
         self.stdout.write("")
         self.stdout.write("=" * 72)
@@ -524,9 +510,10 @@ class Command(BaseCommand):
         )
         if fails:
             self.stdout.write(
-                "\nSet but not serving means the bytes uploaded and the column is "
-                "populated, but the object is not publicly readable — check that "
-                "the bucket still grants allUsers:objectViewer."
+                "\nSet but not serving means the column is populated but the file "
+                "is not in the bucket, or is not an image. Run this command again "
+                "with --force-images. The bucket stays private: links to the "
+                "files come from utils/private_media.py."
             )
         self.stdout.write("=" * 72)
 

@@ -14,7 +14,7 @@ from graphql import GraphQLError
 from events.models import Event
 from recaps import models
 from recaps.mutation_parts.file_categories import _resolve_file_recap_category
-from utils.gcs import extract_blob_name_from_url
+from utils.stored_links import recap_file_key
 from utils.graphql.mixins import resolve_id_to_int
 
 
@@ -128,7 +128,7 @@ def _assert_ba_recap_no_multiple_receipts(
     entries: list[dict] = []
     for file_input in file_inputs:
         raw_url = getattr(file_input, "file", None)
-        blob_name = extract_blob_name_from_url(raw_url)
+        blob_name = recap_file_key(raw_url)
         if not blob_name:
             continue
         raw_cat = getattr(file_input, "file_recap_category_id", None)

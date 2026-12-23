@@ -35,7 +35,8 @@ from recaps.pdf import (
     prepare_pdf_photo,
 )
 from recaps.report_charts import kpi_bar_svg
-from utils.gcs import download_blob_bytes, extract_blob_name_from_url
+from utils.gcs import download_blob_bytes
+from utils.stored_links import recap_file_key
 
 # Embedding every photo as a base64 data URI is what makes the PDF
 # portable, but each one is a GCS download + a base64 blow-up. Cap the
@@ -126,7 +127,7 @@ def _photo_grid(photos: list[report_service.CampaignReportPhoto]) -> str:
         return "<p class='empty'>No photos.</p>"
 
     def _fetch_one(photo: report_service.CampaignReportPhoto):
-        blob_name = extract_blob_name_from_url(photo.url)
+        blob_name = recap_file_key(photo.url)
         if not blob_name:
             return None
         try:

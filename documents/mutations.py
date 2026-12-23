@@ -4,10 +4,13 @@ import logging
 import strawberry
 from strawberry import relay
 from asgiref.sync import sync_to_async
+from graphql import GraphQLError
 
 from utils.graphql.permissions import StrictIsAuthenticated
 from utils.utils import build_mutation_response
-from utils.gcs import extract_blob_name_from_url, delete_blob
+from utils.gcs import delete_blob
+from utils.stored_links import DOCUMENT_FOLDERS
+from utils.uploaded_files import file_sender, spare_file_key
 from ambassadors.models import Ambassador
 from . import models, types, inputs
 
@@ -33,12 +36,13 @@ class DocumentMobileMutations:
     ) -> types.AddDocumentResponse:
         user = info.context.request.user
 
-        blob_name = extract_blob_name_from_url(input.file)
-        if not blob_name:
+        try:
+            blob_name = (await file_sender(info)).file(input.file, DOCUMENT_FOLDERS)
+        except GraphQLError as exc:
             return build_mutation_response(
                 types.AddDocumentResponse,
                 success=False,
-                message="Invalid document file path.",
+                message=str(exc),
                 input_obj=input,
             )
 
@@ -102,13 +106,9 @@ class DocumentMobileMutations:
             ).first()
             if not doc:
                 return False, None
-            blob = None
-            try:
-                blob = extract_blob_name_from_url(str(doc.file)) if doc.file else None
-            except Exception:
-                blob = None
+            stored = doc.file.name
             doc.delete()
-            return True, blob
+            return True, spare_file_key(stored, DOCUMENT_FOLDERS)
 
         ok, blob = await _delete()
         if ok is None:

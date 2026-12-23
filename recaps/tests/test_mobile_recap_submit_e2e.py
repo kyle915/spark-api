@@ -2,7 +2,8 @@
 RecapMutationService driven exactly as the createRecap wrapper drives it,
 with the input shaped exactly as RecapSubmitScreen builds it — eventId is
 the event's UUID string."""
-import io
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from asgiref.sync import async_to_sync
@@ -13,6 +14,7 @@ from events.tests.base import EventsGraphQLTestCase
 from recaps import inputs as recap_inputs
 from recaps import models as recap_models
 from recaps.mutations import RecapMutationService
+from utils.uploaded_files import upload_name
 
 
 @pytest.mark.django_db(transaction=True)
@@ -59,7 +61,11 @@ class TestMobileLegacyRecapSubmit(EventsGraphQLTestCase):
         input_obj = recap_inputs.CreateRecapInput(
             event_id=str(self.event.uuid),
             name="7-Eleven recap",
-            files=[recap_inputs.RecapFileInput(file="recaps/photos/test-blob.jpg")],
+            files=[
+                recap_inputs.RecapFileInput(
+                    file=upload_name(self.ba_user.pk, "recaps/photos", ".jpg")
+                )
+            ],
             products_sold=12,
             total_cans_sold=40,
             account_spend_amount=0.0,
@@ -72,6 +78,9 @@ class TestMobileLegacyRecapSubmit(EventsGraphQLTestCase):
         )
         service = RecapMutationService.with_input(input_obj)
         service.user = self.ba_user
+        service.info = cast(Any, SimpleNamespace)(
+            context=SimpleNamespace(request=SimpleNamespace(user=self.ba_user))
+        )
         recap = async_to_sync(service.create_recap)()
         assert recap.id is not None
         assert recap.event_id == self.event.id

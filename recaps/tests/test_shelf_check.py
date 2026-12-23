@@ -22,6 +22,8 @@ from PIL import Image
 
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
 from events import models as event_models
+from pilot.models import RegionalAlertSubscription
+from pilot.regional_alerts import dispatch_regional_shelf_alerts
 from recaps import models as recap_models
 from recaps import shelf_check
 from recaps.shelf_check import (
@@ -31,6 +33,7 @@ from recaps.shelf_check import (
     visit_answer,
 )
 from utils.ai_text import AiUnavailable
+from utils.tests.media_links import opens_for_good, turn_on
 
 # ── the web client's documents, field for field ─────────────────────
 
@@ -497,6 +500,42 @@ class TestShelfCheck(AmbassadorsGraphQLTestCase):
         await sync_to_async(read_pending_shelf_photos)(limit=10)
         assert self.post.call_count == 0
         assert (await self._summary(self.admin))["onShelf"] == 1
+
+    @pytest.mark.asyncio
+    async def test_the_alert_carries_a_photo_link_that_lasts(self, settings):
+        turn_on(settings)
+        await RegionalAlertSubscription.objects.acreate(
+            tenant=self.tenant, name="All stores", recipient_emails="rm@example.com"
+        )
+        recap = await sync_to_async(self._recap)("Kroger 12")
+        corrected = await sync_to_async(self._photo)(recap, "shelf1.jpg")
+        await sync_to_async(self._photo)(recap, "shelf2.heic")
+        self._model_says(_answer(productOnShelf="no"))
+        with patch("utils.cloud_tasks.enqueue", return_value=True) as queue:
+            await self._run(
+                CORRECT,
+                {
+                    "input": {
+                        "fileId": str(corrected.id),
+                        "productOnShelf": "no",
+                        "priceTagVisible": "no",
+                        "outOfStockGap": "yes",
+                    }
+                },
+                self.admin,
+            )
+            await sync_to_async(read_pending_shelf_photos)(limit=10)
+        queued = [
+            call.args[1] for call in queue.call_args_list
+            if call.args[0] == "/api/tasks/regional-alert-dispatch"
+        ]
+        with patch("pilot.regional_alerts._deliver_alert_email") as email:
+            for alert in queued:
+                await sync_to_async(dispatch_regional_shelf_alerts)(**alert, sync=True)
+        for sent in (queued, [call.kwargs for call in email.call_args_list]):
+            assert {opens_for_good(alert["photo_url"]) for alert in sent} == {
+                "recap_files/shelf1.jpg", "recap_files/shelf2.jpg",
+            }
 
     @pytest.mark.asyncio
     async def test_a_correction_must_be_yes_no_or_unclear(self):

@@ -863,14 +863,15 @@ def _embed_photos(photos: list[dict]) -> list[tuple[dict, str]]:
     from recaps.heic_conversion import display_blob_name, is_heic_blob
     from recaps.pdf import bytes_to_data_uri, downscale_image_bytes
     from recaps.photo_picks import _stored_path
-    from utils.gcs import download_blob_bytes, extract_blob_name_from_url
+    from utils.gcs import download_blob_bytes
+    from utils.stored_links import recap_file_key
 
     sliced = list(photos[:MAX_PHOTOS])
     if not sliced:
         return []
 
     def _fetch_one(photo: dict) -> tuple[dict, str] | None:
-        blob = extract_blob_name_from_url(_stored_path(photo["_file"])) or ""
+        blob = recap_file_key(_stored_path(photo["_file"])) or ""
         if not blob:
             return None
         try:

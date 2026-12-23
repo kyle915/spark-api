@@ -1,20 +1,19 @@
 """
 Diagnostic: dump every file attached to a CustomRecap by UUID, with
-each file's URL, type, and live GCS HTTP status. Used when "the
-pictures look broken" for one specific recap and we need to know
-whether it's missing data, bad URLs, or a render-time problem.
+each file's URL, type, and whether the store has it (asked with the
+service's own login). Used when "the pictures look broken" for one
+specific recap and we need to know whether it's missing data, bad URLs,
+or a render-time problem.
 
     python manage.py dump_custom_recap 019e46c1-4cb5-7e5f-86e7-c651de93b549
 """
 from __future__ import annotations
 
-import urllib.error
-import urllib.request
-
-from django.conf import settings
 from django.core.management.base import BaseCommand
 
 from recaps import models as recap_models
+from utils.gcs import blob_status
+from utils.stored_links import own_key
 
 
 class Command(BaseCommand):
@@ -24,9 +23,6 @@ class Command(BaseCommand):
         parser.add_argument("uuid", type=str)
 
     def handle(self, *args, **opts):
-        bucket = settings.GS_BUCKET_NAME
-        base = f"https://storage.googleapis.com/{bucket}/"
-
         try:
             cr = recap_models.CustomRecap.objects.select_related(
                 "event", "event__tenant", "ambassador", "ambassador__user"
@@ -62,25 +58,11 @@ class Command(BaseCommand):
             # path), not the FieldFile descriptor itself.
             raw = f.url
             url_stored = (str(raw) if raw else "").strip()
-            # Build the URL the same way the frontend does
-            if url_stored.startswith("http://") or url_stored.startswith("https://"):
-                public_url = url_stored
-            else:
-                public_url = base + url_stored.lstrip("/")
-            try:
-                req = urllib.request.Request(public_url, method="HEAD")
-                with urllib.request.urlopen(req, timeout=8) as resp:
-                    code = resp.status
-                    ctype = resp.headers.get("content-type", "")
-            except urllib.error.HTTPError as e:
-                code = e.code
-                ctype = "-"
-            except Exception as e:
-                code = -1
-                ctype = str(e)[:40]
+            key = own_key(url_stored) if "://" in url_stored else url_stored.lstrip("/")
+            code, ctype = blob_status(key) if key else (-1, "not in our store")
 
             self.stdout.write(
-                f"  #{f.id:>5}  [{ext_name:>5}|{cat[:8]:>8}]  {code}  {ctype:<20}  {url_stored}"
+                f"  #{f.id:>5}  [{ext_name:>5}|{cat[:8]:>8}]  {code}  {ctype or '-':<20}  {url_stored}"
             )
 
         self.stdout.write("")

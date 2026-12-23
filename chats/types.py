@@ -14,15 +14,13 @@ import strawberry_django
 from asgiref.sync import sync_to_async
 
 from chats import models
-from utils.gcs import public_url, extract_blob_name_from_url
+from utils.stored_links import CHAT_FILE_FOLDERS, saved_file_url
 
 
 @strawberry_django.type(models.ChatMessageAttachment)
 class ChatMessageAttachment:
     """A file attached to a chat message — image (rendered inline) or
-    pdf/file (rendered as a tappable chip). The `url` is the NON-signed
-    public GCS URL (recap-photo serving path) so it loads on Cloud Run
-    without the private-key signing failure."""
+    pdf/file (rendered as a tappable chip)."""
 
     uuid: str
     kind: str  # "image" | "pdf" | "file"
@@ -41,7 +39,7 @@ class ChatMessageAttachment:
     # `file` forces a per-row DB hit).
     @strawberry.field
     async def url(self) -> Optional[str]:
-        """Public (non-signed) URL for the attachment blob."""
+        """A link to the attachment that works for about a day."""
         field_file = self.__dict__.get("file")
         if field_file is None:
             def _reload():
@@ -59,8 +57,7 @@ class ChatMessageAttachment:
             blob = field_file.name
         except Exception:
             blob = str(field_file)
-        blob_name = extract_blob_name_from_url(blob)
-        return public_url(blob_name)
+        return saved_file_url(blob, CHAT_FILE_FOLDERS)
 
 
 @strawberry_django.type(models.ChatMessage)

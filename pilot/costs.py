@@ -24,6 +24,7 @@ from pilot.models import (
     SharedCostSource,
 )
 from pilot.permissions import ResolvedWorkspaceAccess, log_workspace_audit
+from pilot.proof_links import proof_to_save
 from pilot.recap_outcomes import count_open_recaps
 from pilot.visible_rows import cost_lines_counted
 from recaps.models import CustomRecapFile, ReceiptReading
@@ -607,7 +608,7 @@ def attach_receipt_evidence_to_cost_line(
         cost_line=cost_line,
         recap_file=recap_file,
         receipt_reading=receipt_reading,
-        proof_url=(proof_url or "").strip()[:500],
+        proof_url=proof_url,
         label=(label or "Receipt proof").strip()[:200],
         verified_amount=resolved_verified,
         is_itemized=resolved_itemized,
@@ -694,7 +695,7 @@ def link_receipt_evidence_to_cost_line(
         cost_line=line,
         recap_file=recap_file,
         receipt_reading=reading,
-        proof_url=proof_url,
+        proof_url=proof_to_save(access, proof_url),
         label=label,
         verified_amount=verified_amount,
         is_itemized=is_itemized,

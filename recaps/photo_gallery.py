@@ -23,7 +23,8 @@ from recaps.tenant_overview import (
     _inclusive_dates_to_window,
 )
 from recaps.types import _PAPERWORK_CATEGORY_RE, _is_image_url
-from utils.gcs import extract_blob_name_from_url, public_url
+from utils.gcs import public_url
+from utils.stored_links import recap_file_key
 
 MAX_PAGE = 120
 _IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif")
@@ -32,7 +33,7 @@ _IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif")
 def _image_url(recap_file) -> str | None:
     field_file = getattr(recap_file, "url", None)
     blob = getattr(field_file, "name", None) or (str(field_file) if field_file else "")
-    blob_name = extract_blob_name_from_url(blob)
+    blob_name = recap_file_key(blob)
     if not blob_name:
         return None
     url = public_url(blob_name)

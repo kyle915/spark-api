@@ -19,7 +19,6 @@ from recaps.pdf import (
 )
 from utils.gcs import (
     public_url,
-    extract_blob_name_from_url,
     delete_blob,
     upload_bytes,
     download_blob_bytes,
@@ -27,6 +26,8 @@ from utils.gcs import (
     get_gcs_client,
     blob_exists,
 )
+from utils.stored_links import RECAP_FILE_FOLDERS, recap_file_key
+from utils.uploaded_files import spare_file_key
 
 # Spark-rendered field/custom recap PDFs use these name prefixes. Other
 # .pdf attachments (Connecteam source, client uploads) must not count as
@@ -81,10 +82,9 @@ def _delete_spark_generated_pdfs(recap) -> None:
     blob_names: list[str] = []
     ids: list[int] = []
     for item in existing:
-        blob_val = getattr(item, "url", None) or getattr(item, "file", None)
-        blob = extract_blob_name_from_url(str(blob_val)) if blob_val else None
-        if blob:
-            blob_names.append(blob)
+        blob_names.append(
+            str(getattr(item, "url", None) or getattr(item, "file", None) or "")
+        )
         ids.append(item.id)
     if isinstance(recap, models.CustomRecap):
         models.CustomRecapFile.objects.filter(id__in=ids).delete()
@@ -92,7 +92,8 @@ def _delete_spark_generated_pdfs(recap) -> None:
         models.RecapFile.objects.filter(id__in=ids).delete()
     for blob_name in blob_names:
         try:
-            delete_blob(blob_name)
+            if key := spare_file_key(blob_name, RECAP_FILE_FOLDERS):
+                delete_blob(key)
         except Exception:
             logger.warning(
                 "Could not delete stale recap PDF blob %s for recap %s",
@@ -118,7 +119,9 @@ async def _resolve_recap_pdf_attachment(
                 return None
             # RecapFile stores the blob on ``file``; CustomRecapFile on ``url``.
             blob_val = getattr(pdf, "url", None) or getattr(pdf, "file", None)
-            blob = extract_blob_name_from_url(str(blob_val)) or str(blob_val)
+            blob = recap_file_key(str(blob_val))
+            if not blob:
+                return None
             return blob, (pdf.name or f"recap-{recap.uuid}.pdf")
         except Exception:
             return None
@@ -160,7 +163,7 @@ def _pdf_blob_name(pdf_file) -> str | None:
     blob_val = getattr(pdf_file, "url", None) or getattr(pdf_file, "file", None)
     if not blob_val:
         return None
-    return extract_blob_name_from_url(str(blob_val))
+    return recap_file_key(str(blob_val))
 
 
 def _find_existing_pdf_file(recap):
@@ -240,7 +243,7 @@ def _render_and_store_recap_pdf_sync(recap, user=None, *, force: bool = False):
         for recap_file in files:
             if not should_embed_recap_file(recap_file):
                 continue
-            blob_name = extract_blob_name_from_url(str(recap_file.url))
+            blob_name = recap_file_key(str(recap_file.url))
             if blob_name:
                 candidates.append((recap_file, blob_name))
     else:
@@ -251,7 +254,7 @@ def _render_and_store_recap_pdf_sync(recap, user=None, *, force: bool = False):
         for recap_file in files:
             if not should_embed_recap_file(recap_file):
                 continue
-            blob_name = extract_blob_name_from_url(str(recap_file.file))
+            blob_name = recap_file_key(str(recap_file.file))
             if blob_name:
                 candidates.append((recap_file, blob_name))
 

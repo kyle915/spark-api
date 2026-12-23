@@ -38,6 +38,7 @@ from recaps.signoff import assert_recap_signoff, stored_signoff_value
 from recaps.spend_amount import guard_spend_amount
 from tenants.models import Tenant
 from utils.gcs import extract_blob_name_from_url
+from utils.stored_links import answer_file_key
 
 logger = logging.getLogger(__name__)
 
@@ -403,6 +404,9 @@ def _write_slice(
         field = by_id.get(field_id)
         value = fv.get("value")
         if field is None or value is None or _section_key(field) not in per_brand:
+            continue
+        named_file = answer_file_key(value)
+        if named_file and not named_file.startswith(allowed_blob_prefix):
             continue
         given[field_id] = str(
             stored_signoff_value(
