@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 import pytest
+import requests
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.db import connection
@@ -21,6 +22,7 @@ from django.utils import timezone
 
 from brand_chat import conf as brand_chat_conf
 from digest.models import BackendErrorEvent
+from recaps import recap_precheck
 from tenants.models import Tenant
 from tenants.tests.base import ensure_role
 from utils import ai_telemetry, ai_text, anthropic_text, batch_jobs
@@ -696,6 +698,65 @@ def test_empty_credits_and_a_claude_takeover_each_email_staff_once(outbox):
         "[Spark alert] Claude is answering in place of OpenAI",
         "[Spark alert] OpenAI credits have run out",
     ]
+
+
+class _Web:
+    """OpenAI fails with ``openai``; Claude answers. Counts who was asked."""
+
+    def __init__(self, openai):
+        self.openai, self.asked = openai, []
+
+    def post(self, url, **_kwargs):
+        if "anthropic" in url:
+            self.asked.append("claude")
+            block = {"type": "tool_use", "name": "structured_json", "input": {"ok": True}}
+            return MagicMock(status_code=200, json=lambda: {"content": [block]})
+        self.asked.append("openai")
+        if isinstance(self.openai, Exception):
+            raise self.openai
+        return MagicMock(status_code=self.openai, text="", headers={})
+
+
+_NO_ANSWER_IN_TIME = requests.exceptions.ReadTimeout()
+_TAKEOVER = "[Spark alert] Claude is answering in place of OpenAI"
+
+
+@pytest.mark.parametrize(
+    "openai, timeout, takes_over",
+    [
+        (_NO_ANSWER_IN_TIME, 3.5, False),  # Spark's own short limit
+        (_NO_ANSWER_IN_TIME, 8, True),  # time enough, and the answer is used
+        (_NO_ANSWER_IN_TIME, 12, True),
+        (_NO_ANSWER_IN_TIME, None, True),  # the usual limit
+        (requests.exceptions.ConnectionError(), 3.5, True),  # really down
+        (503, 3.5, True),  # really busy
+    ],
+)
+def test_claude_takes_over_only_when_openai_is_down_or_busy(
+    outbox, settings, openai, timeout, takes_over
+):
+    settings.OPENAI_API_KEY, settings.ANTHROPIC_API_KEY = "sk-test", "sk-ant-test"
+    web = _Web(openai)
+    with (
+        patch.object(ai_text, "_http_session", lambda: web),
+        patch.object(ai_text, "_retry_delay", lambda *_: None),
+    ):
+        answer = ai_text.generate_json("s", "u", schema={"type": "object"}, timeout=timeout)
+    assert answer == ({"ok": True} if takes_over else None)
+    assert web.asked == (["openai", "claude"] if takes_over else ["openai"])
+    assert [subject for subject, _ in outbox] == ([_TAKEOVER] if takes_over else [])
+
+
+def test_the_check_before_sending_a_recap_never_hands_a_slow_answer_to_claude(outbox, settings):
+    settings.OPENAI_API_KEY, settings.ANTHROPIC_API_KEY = "sk-test", "sk-ant-test"
+    web = _Web(_NO_ANSWER_IN_TIME)
+    with (
+        patch.object(ai_text, "_http_session", lambda: web),
+        patch.object(ai_text, "_retry_delay", lambda *_: None),
+    ):
+        assert recap_precheck._ask_model("Text answers:") is None
+    assert web.asked == ["openai"]
+    assert outbox == []
 
 
 def _no_credits(*_args, **_kwargs):
