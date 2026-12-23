@@ -39,6 +39,7 @@ from events.staffing_board import _accessible_tenants
 from recaps.ai_report_briefs import ReportAiBrief
 from recaps.catalog_hygiene import clean_store_display_name
 from recaps.report_cache import bump_tenant_report_cache, cached_tenant_report
+from recaps.shared_names import SharedNames
 from utils.db import run_offthread
 from utils.graphql.ba_privacy import (
     STAFF_TEAM_NAME,
@@ -1267,6 +1268,7 @@ def _build_plan_results_uncached(
     week_map: dict[str, dict[str, int]] = {}
     venue_map: dict[str, dict[str, Any]] = {}
     market_map: dict[str, dict[str, Any]] = {}
+    names = SharedNames.for_tenant(getattr(plan, "tenant_id"))
     sku_map: dict[str, dict[str, int]] = {}
     all_legacy: list = []
     all_custom: list = []
@@ -1385,6 +1387,7 @@ def _build_plan_results_uncached(
                 prod = getattr(rp, "product", None)
                 pname = (getattr(prod, "name", None) or "").strip()
                 if pname:
+                    pname = names.label(prod.id, pname)
                     entry = sku_map.setdefault(pname, {"samples": 0, "visits": 0})
                     entry["visits"] += 1
 

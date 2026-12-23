@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import calendar
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from datetime import date, timedelta
 import logging
 
+from events.request_intake import product_catalog
 from events.retailer_aliases import accepted_alias_map, chain_key, resolve_store_name
 from utils.ai_text import AiUnavailable, generate_json
 
@@ -263,7 +265,7 @@ def compose_bulk_preview(
     *,
     today: date,
     stores: list[dict],
-    catalog: list[tuple[str, str]],
+    catalog: Sequence[tuple[str, ...]],
 ) -> tuple[bool, str, str, bool, bool, list[tuple[str, str]], list[dict]]:
     """Pure builder returning ``(ok, message, summary, truncated, time_defaulted, products, rows)``."""
     from events.request_intake import match_products, resolve_times
@@ -354,9 +356,9 @@ def compose_bulk_preview(
 
 def _load_tenant_bulk_context(
     tenant_id: int, today: date
-) -> tuple[list[dict], list[tuple[str, str]]]:
+) -> tuple[list[dict], list[tuple[str, str, str]]]:
     from events.market import parse_address_geo
-    from events.models import Product, Request
+    from events.models import Request
     from events.retailer_aliases import split_store_number
     from recaps.explain_facts import recap_facts
     from recaps.store_places import tenant_places
@@ -500,15 +502,7 @@ def _load_tenant_bulk_context(
             }
         )
 
-    catalog = [
-        (str(uuid), name)
-        for uuid, name in Product.objects.filter(
-            tenant_id=tenant_id, is_archived=False
-        )
-        .order_by("id")
-        .values_list("uuid", "name")
-    ]
-    return stores, catalog
+    return stores, product_catalog(tenant_id)
 
 
 def parse_bulk_schedule_prompt(

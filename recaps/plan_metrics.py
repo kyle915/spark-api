@@ -27,6 +27,7 @@ from recaps.drop_off_locations import (
     sku_label,
 )
 from recaps.sample_qty import sample_qty_labels
+from recaps.shared_names import SharedNames
 from recaps.tenant_overview import EMAIL_METHOD_FIELD, EMAILS_COLLECTED_FIELD
 from recaps.types import (
     _account_spend_from_fields,
@@ -195,6 +196,18 @@ def _clocked_hours(recap) -> float | None:
     return hours
 
 
+def _samples_by_product(tenant_id: int | None, samples) -> list[tuple[str, int]]:
+    """Samples per product name; a name two product lines share has its line."""
+    rows = [
+        (s.product_id, s.product.name, s.quantity)
+        for s in samples.select_related("product").order_by("id")
+    ]
+    names = SharedNames.for_tenant(tenant_id) if rows else None
+    return _sample_parts(
+        (names.label(pid, name) if names else name, quantity) for pid, name, quantity in rows
+    )
+
+
 def _sample_parts(rows) -> list[tuple[str, int]]:
     merged: dict[str, int] = {}
     for name, qty in rows:
@@ -215,10 +228,7 @@ def _custom_metrics(recap) -> list[RecapMetric]:
     if engaged is not None:
         out.append(_metric(PEOPLE_ENGAGED, "People engaged", engaged))
 
-    parts = _sample_parts(
-        (s.product.name, s.quantity)
-        for s in recap.custom_recap_product_sample.select_related("product").order_by("id")
-    )
+    parts = _samples_by_product(recap.tenant_id, recap.custom_recap_product_sample)
     if parts:
         _per_sku, total_label = sample_qty_labels(recap.custom_recap_template)
         out.append(
@@ -320,9 +330,8 @@ def _legacy_metrics(recap) -> list[RecapMetric]:
         )
     if recap.total_engagements is not None:
         out.append(_metric(PEOPLE_ENGAGED, "People engaged", recap.total_engagements))
-    parts = _sample_parts(
-        (s.product.name, s.quantity)
-        for s in recap.product_samples.select_related("product").order_by("id")
+    parts = _samples_by_product(
+        recap.event.tenant_id if recap.event_id else None, recap.product_samples
     )
     if parts:
         out.append(

@@ -258,6 +258,27 @@ def strip_recap_only_sections(template: dict | None) -> dict | None:
     }
 
 
+def _line_labelled_sold_names(tenant_id: int, sections: list[dict]) -> set[str]:
+    """The form's "Units sold: <line> — <product>" fields, lower-case. Check-in
+    writes those for a name that two product lines share."""
+    from events.event_confirmations import PRODUCT_CATEGORY_SEPARATOR
+    from recaps.shared_names import SharedNames
+
+    prefix = "units sold: "
+    found = {
+        (f.get("name") or "").strip().lower() for sec in sections for f in sec.get("fields") or []
+    }
+    found = {n for n in found if n.startswith(prefix) and PRODUCT_CATEGORY_SEPARATOR in n}
+    if not found:
+        return set()
+    names = SharedNames.for_tenant(tenant_id)
+    read = {n: names.read(n.removeprefix(prefix)) for n in found}
+    return {
+        n for n, written in read.items()
+        if written is not None and written.line is not None and written.name in names
+    }
+
+
 def serialize_template(event) -> dict | None:
     """Shape the event's custom recap template for the public page: sections in
     order, each with its fields (type / options / required) in order. Field ids
@@ -286,7 +307,7 @@ def serialize_template(event) -> dict | None:
             f"units sold: {(p.get('name') or '').strip().lower()}"
             for p in products
             if (p.get("name") or "").strip()
-        }
+        } | _line_labelled_sold_names(event.tenant_id, sections)
         filtered_sections: list[dict] = []
         for sec in sections:
             kept_fields = [
@@ -2562,6 +2583,7 @@ def submit_checkin_recap(
         sales_cfv_to_create: list[rmodels.CustomFieldValue] = []
         if product_sales:
             from events.models import Product as EventProduct
+            from recaps.shared_names import RecapLines, SharedNames
 
             dedup_sales: dict[int, int] = {}
             refused_sales: list[int] = []
@@ -2618,12 +2640,20 @@ def submit_checkin_recap(
                     (cf.name or "").strip().lower(): cf
                     for cf in template_fields_by_id.values()
                 }
+                names = SharedNames.for_tenant(event.tenant_id)
+                recap_lines = RecapLines(names, [recap.id])
                 sales_cf_ids_to_replace: list[int] = []
                 for product_id, qty_int in dedup_sales.items():
                     prod = prods_by_id.get(product_id)
                     if not prod or not (prod.name or "").strip():
                         continue
-                    field_name = f"Units sold: {prod.name.strip()}"
+                    sold_name = prod.name.strip()
+                    meant = recap_lines.products(sold_name, f"C{recap.id}")
+                    if meant is not None and product_id not in meant:
+                        # Two product lines share the name and this recap does
+                        # not lead back to the right one: write the line too.
+                        sold_name = names.label(product_id, sold_name)
+                    field_name = f"Units sold: {sold_name}"
                     cf = existing_cf_by_lower.get(field_name.lower())
                     if cf is None:
                         cf = rmodels.CustomField.objects.create(

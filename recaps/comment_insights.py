@@ -761,12 +761,18 @@ def product_lines(
     :func:`recaps.types._sold_unit_lines` sums); a template that records one
     sold total has no per-product sold. Sampled is the recap's per-product
     sample rows: what was recorded as handed out.
+
+    A name that two product lines share is shown with its line
+    (``recaps.shared_names``). A sold line that leaves the line open keeps the
+    bare name, as a product of its own, so its units still count.
     """
     from events.distributor_scope import recap_distributor_q
     from events.models import Product
     from recaps.catalog_hygiene import is_placeholder_sku_name, smart_case_shouting_sku
+    from recaps.shared_names import RecapLines, SharedNames
     from utils.graphql.territory import recap_chains_q, recap_states_q
 
+    names = SharedNames.for_tenant(tenant_id)
     window = _inclusive_dates_to_window(start, end)
     _brand, products = tenant_names(tenant_id)
     display_by_pid = dict(products)
@@ -790,7 +796,9 @@ def product_lines(
             qs = qs.filter(recap_distributor_q(distributor_ids, event_prefix=ev_prefix))
         return qs
 
-    def _add(recap: str, name: str, measure: str, units) -> None:
+    def _add(
+        recap: str, name: str, measure: str, units, product_id: int | None = None
+    ) -> None:
         name = " ".join((name or "").split())
         units = int(units or 0)
         if not name or units <= 0 or is_placeholder_sku_name(name):
@@ -798,6 +806,8 @@ def product_lines(
         resolved = catalog.get(normalise(name))
         if not resolved:
             resolved, _ = smart_case_shouting_sku(name)
+        if product_id is not None and names.shared_name(product_id):
+            resolved = names.label(product_id, display_by_pid.get(product_id))
         lines.append(
             {
                 "recap": recap,
@@ -826,9 +836,9 @@ def product_lines(
             _client_visible(queryset, f"{recap}event__", recap, window),
             is_custom=is_custom,
             recap_prefix=recap,
-        ).values_list(f"{recap}id", "product__name", "quantity")
-        for recap_id, name, quantity in rows.iterator():
-            _add(f"{prefix}{recap_id}", name, "sampled", quantity)
+        ).values_list(f"{recap}id", "product_id", "product__name", "quantity")
+        for recap_id, product_id, name, quantity in rows.iterator():
+            _add(f"{prefix}{recap_id}", name, "sampled", quantity, product_id)
 
     fields: dict[int, list[tuple[str | None, str | None]]] = {}
     sold = _scope_qs(
@@ -846,11 +856,39 @@ def product_lines(
     ).values_list("custom_recap_id", "custom_field__name", "value")
     for recap_id, name, value in sold.iterator():
         fields.setdefault(recap_id, []).append((name, value))
+    recap_lines = RecapLines(names, fields)
     for recap_id, pairs in fields.items():
         for name, units in _sold_unit_lines(pairs):
             if _SOLD_SKU_LINE_RE.search(name):
-                _add(f"C{recap_id}", name.split(":", 1)[1], "sold", units)
+                label = name.split(":", 1)[1]
+                meant = recap_lines.products(label, f"C{recap_id}")
+                if meant is None and normalise(label) not in catalog:
+                    labelled = [pid for pid in names.labelled(label) if pid in display_by_pid]
+                    label = display_by_pid[labelled[0]] if labelled else label
+                _add(f"C{recap_id}", label, "sold", units, meant[0] if meant else None)
     return lines
+
+
+def tags_by_line(tenant_id: int, tags: list[list]) -> list[list]:
+    """:func:`keep_feelings` tags with a shared product name shown with its
+    line, like :func:`product_lines` does. The bare name stays when the recap
+    does not say which line it had."""
+    from recaps.shared_names import RecapLines, SharedNames
+
+    names = SharedNames.for_tenant(tenant_id) if tags else None
+    if not names:
+        return tags
+    recaps = {tag[0] for tag in tags}
+    recap_lines = RecapLines(
+        names,
+        custom_ids=[int(key[1:]) for key in recaps if key.startswith("C")],
+        legacy_ids=[int(key[1:]) for key in recaps if key.startswith("L")],
+    )
+    out = []
+    for recap, product, feeling in tags:
+        meant = recap_lines.products(product, recap)
+        out.append([recap, names.label(meant[0], product) if meant else product, feeling])
+    return out
 
 
 def _leader(totals: dict[str, int]) -> str | None:
@@ -1048,7 +1086,7 @@ def get_product_regions(
     comments_status, tags, row = _product_feelings(
         tenant_id, start, end, legacy_ids=legacy_ids, custom_ids=custom_ids
     )
-    tags = [tag for tag in tags if tag[0] in places]
+    tags = tags_by_line(tenant_id, [tag for tag in tags if tag[0] in places])
     states = summarize_regions(lines, tags, places)
     ready = any(
         state[column]["status"] == LEAD_READY

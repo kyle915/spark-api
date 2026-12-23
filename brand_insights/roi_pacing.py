@@ -1015,6 +1015,8 @@ def compute_roi_leaderboard(
             b["store_keys"].add(visit.store_key)
 
     if group_by == "sku":
+        from recaps.shared_names import SharedNames
+
         # Who was new to the brand is asked per demo, not per product, so a row
         # here has no share or cost per new shopper.
         scorecard_items: list[Any] = []
@@ -1056,6 +1058,8 @@ def compute_roi_leaderboard(
             if sk:
                 visit_cost_by_store[sk] = visit_cost_by_store.get(sk, ZERO) + cost
 
+        # A name that two product lines share is shown with its line.
+        names = SharedNames.for_tenant(access.tenant.id if sales_rows else None)
         # Reuse already-materialized sales rows (with product selected for SKU buckets).
         sales_by_sku_store: dict[str, dict[str, Any]] = {}
         for row in sales_rows:
@@ -1065,7 +1069,11 @@ def compute_roi_leaderboard(
             bucket = sales_by_sku_store.setdefault(
                 key,
                 {
-                    "label": row.product.name if row.product else row.raw_sku,
+                    "label": (
+                        names.label(row.product.id, row.product.name)
+                        if row.product
+                        else row.raw_sku
+                    ),
                     "units": 0,
                     "dollars": ZERO,
                     "store_keys": set(),
@@ -1107,7 +1115,9 @@ def compute_roi_leaderboard(
                 fallback_rows.append(
                     LeaderboardRow(
                         group_key=key,
-                        group_label=item.product_name or key,
+                        group_label=(
+                            getattr(item, "name_with_line", "") or item.product_name or key
+                        ),
                         visit_count=demos_n,
                         demo_dollars=demo,
                         units=units_opt,

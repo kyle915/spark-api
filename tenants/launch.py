@@ -19,6 +19,7 @@ Invariants (see AGENTS.md):
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 import csv
 import io
 import json
@@ -898,6 +899,25 @@ def _download_image(url: str) -> tuple[str, bytes]:
     return filename, response.content
 
 
+def _names_in_two_lines(*lists: Iterable[tuple[str, str]]) -> set[str]:
+    """Lower-case names that one of these ``(type, name)`` lists has under two
+    product types. Those are two products, told apart by their type."""
+    out: set[str] = set()
+    for entries in lists:
+        types: dict[str, set[str]] = {}
+        for type_name, name in entries:
+            types.setdefault(name.strip().lower(), set()).add(type_name.strip().lower())
+        out |= {name for name, found in types.items() if name and len(found) > 1}
+    return out
+
+
+def _row_pairs(rows: list[dict]) -> list[tuple[str, str]]:
+    return [
+        ((row.get("product_type") or "").strip() or DEFAULT_PRODUCT_TYPE, row.get("name") or "")
+        for row in rows
+    ]
+
+
 def import_products(
     *,
     tenant: Tenant,
@@ -912,12 +932,20 @@ def import_products(
     downloader = image_downloader or _download_image
     existing = list(Product.objects.filter(tenant_id=tenant.id).select_related("product_type"))
     by_sku: dict[str, Product] = {}
-    by_name: dict[str, Product] = {}
+    by_name: dict[str | tuple[str, str], Product] = {}
+    two_lines = _names_in_two_lines(
+        [(p.product_type.name or "", p.name or "") for p in existing], _row_pairs(rows)
+    )
+
+    def _name_key(name: str, type_name: str) -> str | tuple[str, str]:
+        key = name.strip().lower()
+        return (type_name.strip().lower(), key) if key in two_lines else key
+
     for product in existing:
         sku = _extract_sku(product.description)
         if sku:
             by_sku.setdefault(sku.lower(), product)
-        by_name.setdefault((product.name or "").strip().lower(), product)
+        by_name.setdefault(_name_key(product.name or "", product.product_type.name or ""), product)
 
     type_cache: dict[str, ProductType] = {}
     for row in rows:
@@ -935,7 +963,7 @@ def import_products(
         if sku:
             product = by_sku.get(sku.lower())
         if product is None:
-            product = by_name.get(name.lower())
+            product = by_name.get(_name_key(name, type_name))
         if product is not None:
             reused += 1
             changed: list[str] = []
@@ -948,7 +976,7 @@ def import_products(
                 updated += 1
             if sku:
                 by_sku[sku.lower()] = product
-            by_name[name.lower()] = product
+            by_name[_name_key(name, type_name)] = product
         else:
             ptype = type_cache.get(type_name.lower())
             if ptype is None:
@@ -975,7 +1003,7 @@ def import_products(
             created += 1
             if sku:
                 by_sku[sku.lower()] = product
-            by_name[name.lower()] = product
+            by_name[_name_key(name, type_name)] = product
         if image_url and download_images and not product.image:
             try:
                 filename, data = downloader(image_url)
@@ -1143,17 +1171,28 @@ def preview_catalog_entries(
     name are reused (the existing name wins), names over 50 characters are
     skipped, and a row without a type lands in "Products".
     """
-    entries: dict[str, tuple[str, str]] = {}
+    entries: dict[str | tuple[str, str], tuple[str, str]] = {}
     skus: set[str] = set()
-    if existing is not None:
-        for product in Product.objects.filter(tenant_id=existing.id).select_related(
-            "product_type"
-        ):
+    held = (
+        list(Product.objects.filter(tenant_id=existing.id).select_related("product_type"))
+        if existing is not None
+        else []
+    )
+    two_lines = _names_in_two_lines(
+        [(p.product_type.name or "", p.name or "") for p in held], _row_pairs(rows)
+    )
+
+    def _name_key(name: str, type_name: str) -> str | tuple[str, str]:
+        key = name.lower()
+        return (type_name.lower(), key) if key in two_lines else key
+
+    if held:
+        for product in held:
             name = (product.name or "").strip()
             if not name:
                 continue
             type_name = (getattr(product.product_type, "name", "") or "").strip()
-            entries.setdefault(name.lower(), (type_name, name))
+            entries.setdefault(_name_key(name, type_name), (type_name, name))
             sku = _extract_sku(product.description)
             if sku:
                 skus.add(sku.lower())
@@ -1162,10 +1201,11 @@ def preview_catalog_entries(
         sku = (row.get("sku") or "").strip().lower()
         if not name or len(name) > 50:
             continue
-        if (sku and sku in skus) or name.lower() in entries:
-            continue
         type_name = (row.get("product_type") or "").strip() or DEFAULT_PRODUCT_TYPE
-        entries[name.lower()] = (type_name[:50], name)
+        key = _name_key(name, type_name)
+        if (sku and sku in skus) or key in entries:
+            continue
+        entries[key] = (type_name[:50], name)
         if sku:
             skus.add(sku)
     return list(entries.values())

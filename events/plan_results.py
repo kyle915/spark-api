@@ -13,6 +13,7 @@ labeled and kept out of the totals. Attaching never sends email.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
@@ -57,6 +58,7 @@ from events.torch_retail_routing import (
 )
 from recaps import plan_metrics as pm
 from recaps.models import CustomRecap, PlanRecapLink, Recap
+from recaps.shared_names import SharedNames
 from tenants.models import TenantedUser
 from utils.db import run_offthread
 from utils.graphql.ba_privacy import short_ba_name
@@ -463,6 +465,33 @@ def _row(total: Total | None, key: str, label: str, planned=None, note: str = ""
     )
 
 
+def skus_not_on_recaps(
+    tenant_id: int, planned: list[str], sampled: Iterable[str]
+) -> list[str]:
+    """The planned SKUs that no recap sampled. A plan that holds only the name
+    two product lines share is met by either line."""
+    have = set(sampled)
+    missed = [sku for sku in planned if sku not in have]
+    names = SharedNames.for_tenant(tenant_id) if missed and have else None
+    if not names:
+        return missed
+    read = [names.read(sku) for sku in have]
+    in_any_line = {written.name for written in read if written is not None}
+    out = []
+    for sku in missed:
+        written = names.read(sku)
+        if (
+            written is not None
+            and written.name in names
+            and written.line is None
+            and not written.wrong_line
+            and written.name in in_any_line
+        ):
+            continue
+        out.append(sku)
+    return out
+
+
 def comparison_rows(plan, counted_links: list[PlanRecapLink]) -> list[ResultRow]:
     totals = sum_metrics(selected_metrics(link) for link in counted_links)
     rows: list[ResultRow | None] = []
@@ -475,8 +504,9 @@ def comparison_rows(plan, counted_links: list[PlanRecapLink]) -> list[ResultRow]
     note = ""
     planned_skus = list(plan.sku_names or [])
     if planned_skus:
-        sampled = set((samples.parts if samples else {}).keys())
-        missed = [sku for sku in planned_skus if sku not in sampled]
+        missed = skus_not_on_recaps(
+            plan.tenant_id, planned_skus, samples.parts if samples else {}
+        )
         note = "Planned SKUs: " + ", ".join(planned_skus)
         if samples and missed:
             note += " · not on recaps: " + ", ".join(missed)

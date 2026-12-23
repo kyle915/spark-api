@@ -396,6 +396,7 @@ def detect_sku_retailer_mismatch(
         return []
 
     best = max(items, key=lambda it: float(it.conversion_pct or 0.0))
+    best_name = getattr(best, "name_with_line", "") or best.product_name
     best_conv = round(float(best.conversion_pct or 0.0), 1)
     best_demos = _rated_demos(best)
     avg_conv_r = round(avg_conv, 1)
@@ -417,12 +418,12 @@ def detect_sku_retailer_mismatch(
         ).strip()
     sold_most = f" It sold the most at {lead_name}." if lead_name else ""
     template = (
-        f"{best.product_name} converted {best_conv:.1f}% over {best_demos} demos, "
+        f"{best_name} converted {best_conv:.1f}% over {best_demos} demos, "
         f"against an average of {avg_conv_r:.1f}% for your products with "
         f"{SKU_MIN_DEMOS} or more demos.{sold_most} Demo it at more of your retailers."
     )
     facts_text = (
-        f"Product: {best.product_name}\n"
+        f"Product: {best_name}\n"
         f"Its conversion: {best_conv:.1f}% across {best_demos} demos\n"
         f"Average conversion of the products with {SKU_MIN_DEMOS} or more demos: "
         f"{avg_conv_r:.1f}%\n"
@@ -432,13 +433,13 @@ def detect_sku_retailer_mismatch(
         kind=detectors.KIND_RECOMMENDATION,
         code=CODE_SKU_RETAILER_MISMATCH,
         scope_key=f"sku:{best.product_id}",
-        subject=" at ".join(filter(None, (best.product_name, lead_name)))[:200],
+        subject=" at ".join(filter(None, (best_name, lead_name)))[:200],
         rank=1,
         template=template,
         facts_text=facts_text,
         facts={
             "product_id": best.product_id,
-            "product_name": best.product_name,
+            "product_name": best_name,
             "conversion_pct": best_conv,
             "brand_avg_conversion_pct": avg_conv_r,
             "demos_count": best_demos,

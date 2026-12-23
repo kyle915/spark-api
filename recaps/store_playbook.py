@@ -535,6 +535,7 @@ def build_store_playbook_for_event(
         ProductSamples,
         Recap,
     )
+    from recaps.shared_names import RecapLines, SharedNames, held_product
     from recaps.tenant_overview import _sku_pulse_label
     from recaps.types import (
         _SOLD_SKU_LINE_RE,
@@ -667,12 +668,19 @@ def build_store_playbook_for_event(
         p["raw_name"].casefold(): p for p in products.values() if p["raw_name"]
     }
     if by_raw_name:
-        for rows in cfv_by_recap.values():
+        recap_lines = RecapLines(SharedNames.for_tenant(tenant_id), custom_ids)
+        for recap_id, rows in cfv_by_recap.items():
             for fname, _ftype, val in rows:
                 if not fname or not _SOLD_SKU_LINE_RE.search(fname):
                     continue
                 label = _SOLD_SKU_LINE_RE.split(fname, maxsplit=1)[-1]
-                prod = by_raw_name.get(" ".join(label.split()).casefold())
+                meant = recap_lines.products(label, f"C{recap_id}")
+                if meant is None:
+                    prod = by_raw_name.get(" ".join(label.split()).casefold())
+                    if prod is None:
+                        prod = held_product(products, recap_lines.names.labelled(label))
+                else:
+                    prod = held_product(products, meant)
                 parsed = _parse_recap_int(val)
                 if prod is None or parsed is None:
                     continue

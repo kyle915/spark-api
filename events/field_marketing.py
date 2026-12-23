@@ -33,6 +33,7 @@ from events.request_soft_delete import soft_delete_request
 from events.plan_actuals import counted_recaps, result_counts, sum_metrics
 from recaps import plan_metrics as pm
 from recaps.models import CustomRecap, Recap
+from recaps.shared_names import SharedNames, catalog_products, held_product
 from tenants.capabilities import (
     matches_field_marketing,
     matches_real_american_beer,
@@ -387,14 +388,17 @@ def _quarter_window(quarter: str) -> tuple[date, date, str]:
 
 
 def sku_catalog(tenant) -> list[str]:
-    """Field-marketing SKUs that exist on this brand's Product catalog."""
+    """Field-marketing SKUs that exist on this brand's Product catalog. A name
+    that two product lines share comes with its line."""
     qs = models.Product.objects.filter(tenant=tenant, is_archived=False)
     if is_strict_torch_tenant(tenant):
         present = set(
             qs.filter(name__in=FIELD_MARKETING_SKU_NAMES).values_list("name", flat=True)
         )
         return [name for name in FIELD_MARKETING_SKU_NAMES if name in present]
-    return list(qs.order_by("name", "id").values_list("name", flat=True))
+    rows = list(qs.order_by("name", "id").values_list("id", "name", "product_type__name"))
+    names = SharedNames(rows)
+    return [names.label(pid, name) if names else name for pid, name, _line in rows]
 
 
 def _takes_cans(activity: str) -> bool:
@@ -992,7 +996,11 @@ def _clean_skus(tenant, raw, activity: str) -> list[str]:
         if strict_torch and name not in FIELD_MARKETING_SKU_NAMES:
             raise FieldMarketingError("Pick a Torch field marketing SKU.")
         if not strict_torch and name not in present:
-            raise FieldMarketingError("Pick a SKU from the brand catalog.")
+            # A plan saved before shared names came with their line has the bare one.
+            on_sale = models.Product.objects.filter(tenant=tenant, is_archived=False)
+            if not on_sale.filter(name=name).exists():
+                raise FieldMarketingError("Pick a SKU from the brand catalog.")
+            present.add(name)
         if name not in names:
             names.append(name)
     if activity in _SKU_ACTIVITIES and not names:
@@ -1215,8 +1223,16 @@ def _attach_request_products(request: models.Request, event: models.FieldMarketi
         models.Product.objects.filter(tenant=event.tenant, name__in=names)
     )
     by_name = {p.name: p for p in products}
+    shared = SharedNames.for_tenant(event.tenant.id)
+    brand_products = (
+        {p.id: p for p in models.Product.objects.filter(tenant=event.tenant).order_by("id")}
+        if shared
+        else {}
+    )
+    on_sale = [pid for pid, p in brand_products.items() if not p.is_archived]
     for name in names:
-        product = by_name.get(name)
+        meant = catalog_products(shared, on_sale, name)
+        product = by_name.get(name) if meant is None else held_product(brand_products, meant)
         if product is None:
             continue
         models.RequestProduct.objects.get_or_create(

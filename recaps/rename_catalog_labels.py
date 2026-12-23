@@ -12,9 +12,12 @@ import json
 from django.db import transaction
 from graphql import GraphQLError
 
+from events.event_confirmations import PRODUCT_CATEGORY_SEPARATOR
 from recaps.products_sampled import is_products_sampled_field
+from recaps.shared_names import RecapLines, SharedNames
 
 _SEPARATORS = (" — ", " – ", " - ", "- ")
+_SOLD_PREFIX = "units sold: "
 _NAME_MAX = 50
 
 
@@ -86,6 +89,17 @@ def _rewrite_node(node, pairs: list[tuple[str, str]]):
     return node, False
 
 
+def sold_field_name(name: str | None, pairs: list[tuple[str, str]]) -> str | None:
+    """The new name of a "Units sold: Line — Product" field, or None when it
+    stays. A field with only the product's name is left as it is."""
+    text = (name or "").strip()
+    if not text.lower().startswith(_SOLD_PREFIX):
+        return None
+    label = text[len(_SOLD_PREFIX) :].strip()
+    renamed = _swap_text(label, [pair for pair in pairs if PRODUCT_CATEGORY_SEPARATOR in pair[0]])
+    return f"{text[: len(_SOLD_PREFIX)]}{renamed}" if renamed != label else None
+
+
 def rewrite_stored_value(raw: str | None, pairs: list[tuple[str, str]]) -> tuple[str, bool]:
     """Rewrite one CustomFieldValue.value. Returns (new_text, changed)."""
     if not pairs or raw is None:
@@ -133,8 +147,16 @@ def _actor_may_edit(user, tenant_id: int) -> bool:
     ).exists()
 
 
-def _rewrite_tenant_sampled(tenant_id: int, pairs: list[tuple[str, str]]) -> int:
-    """Rewrite Products Sampled answers. Returns how many recaps changed."""
+def _rewrite_tenant_sampled(
+    tenant_id: int,
+    pairs: list[tuple[str, str]],
+    bare: tuple[tuple[str, str], RecapLines, int] | None = None,
+) -> int:
+    """Rewrite Products Sampled answers. Returns how many recaps changed.
+
+    ``bare`` is ``((old, new), recap lines, product id)`` for a name that
+    another product line has too: a bare answer moves only on the recaps that
+    lead to this product."""
     if not pairs:
         return 0
     from recaps.models import CustomField, CustomFieldValue
@@ -144,6 +166,11 @@ def _rewrite_tenant_sampled(tenant_id: int, pairs: list[tuple[str, str]]) -> int
             custom_recap_template__tenant_id=tenant_id,
         ).only("id", "name", "options")
     )
+    for field in fields:
+        renamed = sold_field_name(field.name, pairs)
+        if renamed is not None:
+            field.name = renamed
+            field.save(update_fields=["name"])
     sampled = [field for field in fields if is_products_sampled_field(field.name)]
     if not sampled:
         return 0
@@ -162,7 +189,13 @@ def _rewrite_tenant_sampled(tenant_id: int, pairs: list[tuple[str, str]]) -> int
         custom_field_id__in=[field.id for field in sampled]
     ).only("id", "value", "custom_recap_id")
     for row in values.iterator():
-        new_value, changed = rewrite_stored_value(row.value, pairs)
+        moves = pairs
+        if bare is not None:
+            move, recap_lines, product_id = bare
+            meant = recap_lines.products(move[0], f"C{getattr(row, 'custom_recap_id')}")
+            if product_id in (meant or ()):
+                moves = [*pairs, move]
+        new_value, changed = rewrite_stored_value(row.value, moves)
         if not changed:
             continue
         row.value = new_value
@@ -178,6 +211,7 @@ def rename_catalog_label(*, user, product_id: int | None, product_type_id: int |
     Returns the number of recaps whose Products Sampled answers changed.
     """
     from events.models import Product, ProductType
+    from recaps.models import CustomRecap
 
     new_name = _require_name(name)
     if bool(product_id) == bool(product_type_id):
@@ -211,13 +245,20 @@ def rename_catalog_label(*, user, product_id: int | None, product_type_id: int |
                 raise GraphQLError("Another product in this type already uses that name.")
             type_name = (getattr(product.product_type, "name", "") or "").strip()
             pairs = label_pairs(old_name, new_name, type_name=type_name)
+            names = SharedNames.for_tenant(product.tenant_id)
+            bare = None
+            if names.shared_name(product.pk):
+                pairs.remove((old_name, new_name))
+                recaps = CustomRecap.objects.filter(tenant=product.tenant)
+                recap_lines = RecapLines(names, recaps.values_list("id", flat=True))
+                bare = ((old_name, new_name), recap_lines, product.pk)
             product.name = new_name
             if user is not None and getattr(user, "id", None):
                 product.updated_by = user
                 product.save(update_fields=["name", "updated_by", "updated_at"])
             else:
                 product.save(update_fields=["name", "updated_at"])
-            return _rewrite_tenant_sampled(product.tenant_id, pairs)
+            return _rewrite_tenant_sampled(product.tenant_id, pairs, bare)
 
         product_type = (
             ProductType.objects.select_for_update().filter(pk=product_type_id).first()

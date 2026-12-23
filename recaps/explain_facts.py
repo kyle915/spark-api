@@ -339,9 +339,11 @@ def product_facts(
 
     Most templates log purchases as one total, not per product. For those
     ``sold`` is None: a per-product sales figure is never derived from a
-    total.
+    total. A sold line whose name two product lines share, on a recap that
+    does not say which (``recaps.shared_names``), is in no product's ``sold``.
     """
     from recaps.catalog_hygiene import format_sku_name_map, is_placeholder_sku_name
+    from recaps.shared_names import RecapLines, SharedNames, held_product
     from tenants.models import Tenant
 
     window = _inclusive_dates_to_window(start, end)
@@ -450,7 +452,7 @@ def product_facts(
         if p.get("raw_name"):
             by_name[p["raw_name"].casefold()] = p
     if by_name:
-        lines = (
+        lines = list(
             _scope_explain_qs(
                 _approved_only(
                     _filter_event_window(
@@ -474,14 +476,27 @@ def product_facts(
             .values_list("custom_recap_id", "custom_field__name", "value")
             .iterator()
         )
+        recap_lines = RecapLines(
+            SharedNames.for_tenant(tenant_id), {recap_id for recap_id, _name, _value in lines}
+        )
+        counted: set[tuple[int, int]] = set()
         for recap_id, name, value in lines:
             label = _SOLD_SKU_LINE_RE.split(name or "", maxsplit=1)[-1]
-            product = by_name.get(" ".join(label.split()).casefold())
+            meant = recap_lines.products(label, f"C{recap_id}")
+            if meant is None:
+                product = by_name.get(" ".join(label.split()).casefold())
+                if product is None:
+                    product = held_product(products, recap_lines.names.labelled(label))
+            else:
+                product = held_product(products, meant)
             parsed = _parse_recap_int(value)
             if product is None or parsed is None:
                 continue
             product["sold"] = (product["sold"] or 0) + max(0, parsed)
-            product["sold_recaps"] += 1
+            # A recap can name a shared product twice, with and without its line.
+            if meant is None or (recap_id, id(product)) not in counted:
+                product["sold_recaps"] += 1
+            counted.add((recap_id, id(product)))
             if ("custom_recap_id", recap_id) not in product["recap_ids"]:
                 product["unrated_sold"] += max(0, parsed)
 

@@ -1893,6 +1893,7 @@ def get_store_velocity_and_roi(ctx: ToolContext, args: dict) -> tuple[dict, int]
 
     from pilot.entitlements import PlanEntitlementError
     from pilot.pos import build_retailer_pos_measurement, monday_of_week
+    from recaps.shared_names import SharedNames
 
     access = _brand_workspace_access(ctx)
     start, end = date_range(args)
@@ -1975,6 +1976,14 @@ def get_store_velocity_and_roi(ctx: ToolContext, args: dict) -> tuple[dict, int]
     raw_store_weeks = list(data.get("store_weeks") or [])
 
     # Build compact per-SKU POS lift summary before stripping verbose sku_cells.
+    cells = [
+        cell
+        for sw in raw_store_weeks
+        for cell in sw.get("sku_cells") or []
+        if isinstance(cell, dict)
+    ]
+    named = any(cell.get("product_name") and cell.get("product_id") for cell in cells)
+    names = SharedNames.for_tenant(ctx.tenant_id if named else None)
     sku_agg: dict[str, dict] = {}
     for sw in raw_store_weeks:
         for cell in sw.get("sku_cells") or []:
@@ -1986,6 +1995,9 @@ def get_store_velocity_and_roi(ctx: ToolContext, args: dict) -> tuple[dict, int]
                 continue
             s_key = pname.casefold() if pname else f"id:{pid}"
             label = pname or f"SKU #{pid}"
+            if pid is not None and names.shared_name(pid):
+                label = names.label(pid, pname)
+                s_key = label.casefold()
             bucket = sku_agg.setdefault(
                 s_key,
                 {
@@ -2389,7 +2401,7 @@ def get_sku_scorecard(ctx: ToolContext, args: dict) -> tuple[dict, int]:
             )
         rows.append(
             {
-                "sku": it.product_name,
+                "sku": getattr(it, "name_with_line", "") or it.product_name,
                 "demos": it.demos_count,
                 "samples": it.samples_count,
                 "units_sold": it.units_sold,

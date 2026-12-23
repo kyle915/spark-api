@@ -16,6 +16,8 @@ from typing import Any
 from django.db import transaction
 from django.utils import timezone
 
+from recaps.shared_names import RecapLines, SharedNames
+
 logger = logging.getLogger(__name__)
 
 OCR_CREW_ADJUSTMENT_REF_PREFIX = "ocr-reading:"
@@ -55,7 +57,11 @@ def _match_brand_product(
     product_lookup: dict[str, Any],
     active_products: list[Any],
     normalize_fn,
+    recap_lines: RecapLines,
+    recap: str,
 ) -> Any | None:
+    """The brand product a printed name is. A name that two product lines share
+    needs the line on the receipt or on its recap, else it is no match."""
     clean_key = normalize_fn(item_name)
     if clean_key:
         exact = product_lookup.get(clean_key)
@@ -77,7 +83,10 @@ def _match_brand_product(
                 best_score = score
                 best_prod = prod
         if best_prod is not None and best_score >= 0.55:
-            return best_prod
+            right = recap_lines.right_product(item_name, best_prod.id, recap)
+            if right in (None, best_prod.id):
+                return best_prod if right else None
+            return next((p for p in active_products if p.id == right), None)
 
     # Single-SKU brand fallback when receipt prints a heavily abbreviated label.
     if len(active_products) == 1:
@@ -255,6 +264,8 @@ def stage_crew_purchase_adjustments_from_reading(reading: Any) -> list[Any]:
         Product.objects.filter(tenant=tenant, is_archived=False).order_by("id")[:200]
     )
 
+    recap_lines = RecapLines(SharedNames.for_tenant(tenant.id), [recap.id])
+
     units_by_product: dict[int, tuple[Product, int]] = {}
     for item_name, units in brand_items:
         prod = _match_brand_product(
@@ -262,6 +273,8 @@ def stage_crew_purchase_adjustments_from_reading(reading: Any) -> list[Any]:
             product_lookup=product_lookup,
             active_products=active_products,
             normalize_fn=normalize_product_key,
+            recap_lines=recap_lines,
+            recap=f"C{recap.id}",
         )
         if prod is None:
             continue
