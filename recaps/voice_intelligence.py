@@ -553,6 +553,24 @@ def build_voice_intelligence(
     )
 
 
+def custom_products(recap_ids: list[int]):
+    """``(recap id, product id, name)`` of the products sampled on web recaps."""
+    from recaps.models import CustomRecapProductSample
+
+    return CustomRecapProductSample.objects.filter(
+        custom_recap_id__in=recap_ids
+    ).values_list("custom_recap_id", "product_id", "product__name")
+
+
+def legacy_products(recap_ids: list[int]):
+    """``(recap id, product id, name)`` of the products sampled on app recaps."""
+    from recaps.models import ProductSamples
+
+    return ProductSamples.objects.filter(recap_id__in=recap_ids).values_list(
+        "recap_id", "product_id", "product__name"
+    )
+
+
 def _build_voice_intelligence_uncached(
     tenant_id: int,
     *,
@@ -566,8 +584,6 @@ def _build_voice_intelligence_uncached(
     """Uncached aggregation of approved recaps + ``RecapAiReview.feedback_extract``."""
     from recaps.models import (
         CustomRecap,
-        CustomRecapProductSample,
-        ProductSamples,
         Recap,
         RecapAiReview,
     )
@@ -576,6 +592,7 @@ def _build_voice_intelligence_uncached(
     from recaps.consumer_breakdown import place_from_walkin_title
     from recaps.feedback_themes import _client_visible
     from recaps.recap_ai import client_extracts
+    from recaps.shared_names import SharedNames
     from recaps.tenant_overview import _inclusive_dates_to_window
     from recaps.tenant_sentiment import count_comment_tone
     from utils.graphql.territory import recap_chains_q, recap_states_q
@@ -654,21 +671,19 @@ def _build_voice_intelligence_uncached(
     reviews_custom = _extracts(custom_ids, True)
     reviews_legacy = _extracts(legacy_ids, False)
 
-    custom_skus: dict[int, list[str]] = defaultdict(list)
-    if reviews_custom:
-        for rid, pname in CustomRecapProductSample.objects.filter(
-            custom_recap_id__in=list(reviews_custom.keys())
-        ).values_list("custom_recap_id", "product__name"):
-            if pname and pname not in custom_skus[int(rid)]:
-                custom_skus[int(rid)].append(str(pname))
+    # A name that two product lines share is shown with its line.
+    names = SharedNames.for_tenant(tenant_id if reviews_custom or reviews_legacy else None)
 
-    legacy_skus: dict[int, list[str]] = defaultdict(list)
-    if reviews_legacy:
-        for rid, pname in ProductSamples.objects.filter(
-            recap_id__in=list(reviews_legacy.keys())
-        ).values_list("recap_id", "product__name"):
-            if pname and pname not in legacy_skus[int(rid)]:
-                legacy_skus[int(rid)].append(str(pname))
+    def _skus(rows) -> dict[int, list[str]]:
+        out: dict[int, list[str]] = defaultdict(list)
+        for rid, product_id, pname in rows:
+            shown = names.label(product_id, str(pname)) if pname else ""
+            if shown and shown not in out[int(rid)]:
+                out[int(rid)].append(shown)
+        return out
+
+    custom_skus = _skus(custom_products(list(reviews_custom)) if reviews_custom else ())
+    legacy_skus = _skus(legacy_products(list(reviews_legacy)) if reviews_legacy else ())
 
     aliases = accepted_alias_map(tenant_id)
 

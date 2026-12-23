@@ -32,6 +32,7 @@ from django.utils import timezone
 from events.models import Event
 from recaps.models import CustomFieldValue, CustomRecap, CustomRecapProductSample
 from recaps.shared_answers import shared_answer
+from recaps.shared_names import SharedNames
 from recaps.tenant_overview import _filter_event_window
 from spark_mcp.privacy import Scrubber
 from utils.ai_text import generate_summary
@@ -219,6 +220,30 @@ def _free_text_samples(tenant_id: int, recaps) -> tuple[int, str]:
     return total, "samples_given" if given_hits >= consumer_hits else "consumers"
 
 
+def samples_by_product(recaps):
+    """Samples per product id of these recaps, most first."""
+    return (
+        CustomRecapProductSample.objects.filter(custom_recap__in=recaps)
+        .values("product_id", "product__name")
+        .annotate(total=Sum("quantity"))
+        .order_by("-total", "product_id")
+    )
+
+
+def _lines_apart(names: SharedNames, recaps) -> list[dict]:
+    """The samples of :func:`sku_breakdown` for a brand where two product lines
+    share a name: that name is counted per line and shown with it."""
+    totals: dict[str, int] = {}
+    for row in samples_by_product(recaps):
+        if row["product__name"]:
+            label = row["product__name"]
+            if names.shared_name(row["product_id"]):
+                label = names.label(row["product_id"])
+            totals[label] = totals.get(label, 0) + int(row["total"] or 0)
+    ranked = sorted(totals.items(), key=lambda item: -item[1])
+    return [{"product": label, "total": total} for label, total in ranked]
+
+
 def sku_breakdown(
     tenant_id: int,
     start: datetime,
@@ -263,17 +288,21 @@ def sku_breakdown(
         distributor_ids=distributor_ids,
     )
 
-    structured = (
-        CustomRecapProductSample.objects.filter(custom_recap__in=windowed)
-        .values("product__name")
-        .annotate(total=Sum("quantity"))
-        .order_by("-total")
-    )
-    structured_items = [
-        {"product": row["product__name"], "total": int(row["total"] or 0)}
-        for row in structured
-        if row["product__name"]
-    ]
+    shared = SharedNames.for_tenant(tenant_id)
+    if shared:
+        structured_items = _lines_apart(shared, windowed)
+    else:
+        structured = (
+            CustomRecapProductSample.objects.filter(custom_recap__in=windowed)
+            .values("product__name")
+            .annotate(total=Sum("quantity"))
+            .order_by("-total")
+        )
+        structured_items = [
+            {"product": row["product__name"], "total": int(row["total"] or 0)}
+            for row in structured
+            if row["product__name"]
+        ]
     if structured_items:
         return {"mode": "quantity", "items": structured_items}
 
@@ -710,7 +739,7 @@ def build_field_sampling_report(
         }
 
     return cached_tenant_report(
-        "tenant_field_sampling_report",
+        "tenant_field_sampling_report_v2",  # v2: names two product lines share
         int(tenant_id),
         cache_params,
         _compute,

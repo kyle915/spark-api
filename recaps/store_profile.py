@@ -464,10 +464,17 @@ def _store_recaps(event_ids) -> list[dict]:
     return out
 
 
-def _products(custom_ids: list[int], legacy_ids: list[int]) -> list[dict]:
+def _products(
+    tenant_id: int, custom_ids: list[int], legacy_ids: list[int]
+) -> list[dict]:
     """Products sampled on these recaps and, where recaps carry a
     "Units sold: <product>" line, how many of each sold."""
-    from recaps.models import CustomFieldValue, CustomRecapProductSample, ProductSamples
+    from recaps.models import (
+        CustomFieldValue,
+        CustomRecapProductSample,
+        ProductSamples,
+    )
+    from recaps.shared_names import RecapLines, SharedNames, held_product
     from recaps.tenant_overview import _sku_pulse_label
     from recaps.types import _SOLD_SKU_LINE_RE, _parse_recap_int
 
@@ -500,10 +507,17 @@ def _products(custom_ids: list[int], legacy_ids: list[int]) -> list[dict]:
         lines = CustomFieldValue.objects.filter(
             custom_recap_id__in=custom_ids,
             custom_field__name__iregex=_SOLD_SKU_LINE_RE.pattern,
-        ).values_list("custom_field__name", "value")
-        for name, value in lines.iterator():
+        ).values_list("custom_recap_id", "custom_field__name", "value")
+        recap_lines = RecapLines(SharedNames.for_tenant(tenant_id), custom_ids)
+        for recap_id, name, value in lines.iterator():
             label = _SOLD_SKU_LINE_RE.split(name or "", maxsplit=1)[-1]
-            product = by_name.get(" ".join(label.split()).casefold())
+            meant = recap_lines.products(label, f"C{recap_id}")
+            if meant is None:
+                product = by_name.get(" ".join(label.split()).casefold())
+                if product is None:
+                    product = held_product(products, recap_lines.names.labelled(label))
+            else:
+                product = held_product(products, meant)
             parsed = _parse_recap_int(value)
             if product is None or parsed is None:
                 continue
@@ -887,7 +901,7 @@ def _build_store_profile_uncached(
         "last_recap": recap_days[-1] if recap_days else None,
     }
 
-    products = _products(custom_ids, legacy_ids)
+    products = _products(tenant_id, custom_ids, legacy_ids)
     summary, source = "", "none"
     draft = summary_draft(
         header["name"], totals, products[0]["label"] if products else None
@@ -1344,7 +1358,8 @@ def build_store_profile(
     clean_key = str(raw_key or "").strip()
     return cached_tenant_report(
         # v2: adds conversion_base to the totals and visits.
-        "storeProfile_v2",
+        # v3: names two product lines share.
+        "storeProfile_v3",
         int(tenant_id),
         {
             "key": clean_key,

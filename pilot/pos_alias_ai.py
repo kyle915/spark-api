@@ -16,6 +16,7 @@ from events.retailer_aliases import alias_key as retailer_alias_key, clear_store
 from pilot.imports import normalize_product_key, store_identity
 from pilot.models import ProductAlias, RetailerSalesImport, RetailerSalesRow
 from pilot.permissions import ResolvedWorkspaceAccess, log_workspace_audit
+from recaps.shared_names import RecapLines, SharedNames
 
 logger = logging.getLogger(__name__)
 
@@ -165,6 +166,15 @@ def _fuzzy_match_product(raw_sku: str, products: list[dict]) -> tuple[dict | Non
     return None, 0.0, ""
 
 
+def _in_the_right_line(
+    names: SharedNames, raw_sku: str, found: dict, product_by_id: dict[Any, dict]
+) -> dict | None:
+    """``found``, or the product of that name in the line ``raw_sku`` names.
+    No suggestion when two lines share the name and it names neither."""
+    right = RecapLines(names).right_product(raw_sku, found["id"])
+    return product_by_id.get(right) if right else None
+
+
 def suggest_pos_aliases_with_ai(
     access: ResolvedWorkspaceAccess,
     *,
@@ -214,7 +224,11 @@ def suggest_pos_aliases_with_ai(
         Product.objects.filter(tenant=access.tenant, is_archived=False)
         .order_by("name")[:200]
     )
-    products = [{"id": int(p.id), "name": p.name or ""} for p in product_rows]
+    names = SharedNames.for_tenant(access.tenant.id)
+    products = [
+        {"id": int(p.id), "name": names.label(p.id, p.name) if names else p.name or ""}
+        for p in product_rows
+    ]
     product_by_id = {p["id"]: p for p in products}
 
     ai_map: dict[tuple[str, str], dict[str, Any]] = {}
@@ -322,7 +336,11 @@ def suggest_pos_aliases_with_ai(
     for g in product_groups:
         hit = ai_map.get(("product", g["raw_key"].lower()))
         if hit:
-            prod = product_by_id[hit["target_id"]]
+            prod = _in_the_right_line(
+                names, g["raw_key"], product_by_id[hit["target_id"]], product_by_id
+            )
+            if prod is None:
+                continue
             suggestions.append(
                 {
                     "kind": "product",
@@ -337,6 +355,8 @@ def suggest_pos_aliases_with_ai(
             )
         else:
             prod, conf, reason = _fuzzy_match_product(g["raw_key"], products)
+            if prod is not None:
+                prod = _in_the_right_line(names, g["raw_key"], prod, product_by_id)
             if prod is not None:
                 suggestions.append(
                     {

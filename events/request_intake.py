@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date
 
@@ -255,17 +256,42 @@ def _appears(value: str | None, haystack_words: str) -> bool:
     return bool(needle) and f" {needle} " in f" {haystack_words} "
 
 
+def product_catalog(tenant_id: int) -> list[tuple[str, str, str]]:
+    """``(uuid, name, product line)`` of what the brand sells, oldest first."""
+    from events.models import Product
+
+    return [
+        (str(uuid), name, line)
+        for uuid, name, line in Product.objects.filter(
+            tenant_id=tenant_id, is_archived=False
+        )
+        .order_by("id")
+        .values_list("uuid", "name", "product_type__name")
+    ]
+
+
 def match_products(
-    typed: list[str], catalog: list[tuple[str, str]]
+    typed: list[str], catalog: Sequence[tuple[str, ...]]
 ) -> tuple[list[tuple[str, str]], list[str]]:
     """``(matched [(uuid, name)], unmatched typed names)``.
 
     A typed name matches a product when they are the same once case and
     punctuation are ignored, or when exactly one product contains it (or is
     contained in it). Two candidates is not a match.
+
+    ``catalog`` rows are ``(uuid, name)`` or :func:`product_catalog`'s. A name
+    that two product lines share matches when the typed text names the line,
+    else it is unmatched.
     """
+    from recaps.shared_names import RecapLines, SharedNames
+
+    names = SharedNames(
+        (place, row[1], row[2] if len(row) > 2 else "")
+        for place, row in enumerate(catalog, 1)
+    )
+    products = [(row[0], row[1]) for row in catalog]
     by_key: dict[str, tuple[str, str]] = {}
-    for uuid, name in catalog:
+    for uuid, name in products:
         by_key.setdefault(chain_key(name), (uuid, name))
     matched: list[tuple[str, str]] = []
     unmatched: list[str] = []
@@ -273,17 +299,29 @@ def match_products(
         cleaned = " ".join(str(raw or "").split())
         if not cleaned:
             continue
+        written = names.read(cleaned) if names else None
+        if written is not None and written.name in names:
+            meant = names.product_ids(written.name, written.line)
+            if not meant:
+                if cleaned not in unmatched:
+                    unmatched.append(cleaned)
+            elif products[meant[0] - 1] not in matched:
+                matched.append(products[meant[0] - 1])
+            continue
         key = chain_key(cleaned)
         hit = by_key.get(key)
         if hit is None and len(key) >= 3:
             words = f" {_words(cleaned)} "
             near = [
                 (uuid, name)
-                for uuid, name in catalog
+                for uuid, name in products
                 if words in f" {_words(name)} " or f" {_words(name)} " in words
             ]
             if len(near) == 1:
                 hit = near[0]
+        if hit is not None and names:
+            right = RecapLines(names).right_product(cleaned, products.index(hit) + 1)
+            hit = products[right - 1] if right else None
         if hit is None:
             if cleaned not in unmatched:
                 unmatched.append(cleaned)
@@ -445,7 +483,7 @@ def build_draft(
     *,
     text_words: str,
     today: date,
-    catalog: list[tuple[str, str]],
+    catalog: Sequence[tuple[str, ...]],
     retailer_names: list[str],
     aliases: dict[str, str],
 ) -> Draft | None:
@@ -522,7 +560,7 @@ def build_draft(
 def parse_details(tenant_id: int, text: str | None, *, today: date | None = None):
     """``(ok, message, truncated, drafts)``. Reads; writes nothing."""
     from events.live_board import _ops_today
-    from events.models import Product, Retailer
+    from events.models import Retailer
 
     cleaned, truncated = clean_pasted_text(text)
     if len(cleaned) < 8:
@@ -531,14 +569,7 @@ def parse_details(tenant_id: int, text: str | None, *, today: date | None = None
     if raw is None:
         return False, UNAVAILABLE_MESSAGE, truncated, []
 
-    catalog = [
-        (str(uuid), name)
-        for uuid, name in Product.objects.filter(
-            tenant_id=tenant_id, is_archived=False
-        )
-        .order_by("id")
-        .values_list("uuid", "name")
-    ]
+    catalog = product_catalog(tenant_id)
     retailer_names = list(
         Retailer.objects.filter(tenant_id=tenant_id)
         .exclude(name="")

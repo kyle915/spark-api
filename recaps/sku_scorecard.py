@@ -81,6 +81,7 @@ from recaps.product_choice_fields import (
 from recaps.products_sampled import is_products_sampled_field
 from recaps.report_cache import REPORT_CACHE_TTL_SECONDS, cached_tenant_report
 from recaps.scoped_ai import _BA_NAME_FIELD_RE, _hide_names
+from recaps.shared_names import RecapLines, SharedNames
 from recaps.consumer_breakdown import place_from_walkin_title
 from tenants.models import TenantCommentInsight
 from recaps.tenant_overview import (
@@ -317,6 +318,7 @@ def _rate_parts(
     poured: dict[int, int],
     picked: set[int],
     sold: dict[int, int],
+    unsure: frozenset[int] = frozenset(),
 ) -> dict[int, tuple[float, float]]:
     """``{product_id: (units, base)}``: one demo's part in each product's rate.
 
@@ -332,6 +334,10 @@ def _rate_parts(
     A product sold there without samples of its own is not in the result: it
     has nothing to divide its units by, and the people sampled belong to the
     products they tried. A combined units total is shared like the base.
+
+    ``unsure`` are the products a sold line there may be about, when its name
+    belongs to two product lines and nothing says which. What they sold is not
+    known, so they are left out rather than counted as nothing sold.
     """
     if not counted:
         return {}
@@ -343,6 +349,8 @@ def _rate_parts(
     total = sum(weights.values())
     parts: dict[int, tuple[float, float]] = {}
     for pid, weight in weights.items():
+        if pid in unsure:
+            continue
         share = weight / total
         units = sold.get(pid, 0) if sold else counted["units"] * share
         parts[pid] = (float(units), counted["base"] * share)
@@ -372,15 +380,11 @@ def _is_sampled_sku_field(
     return bool(_SAMPLED_SKUS_FIELD_RE.search(fname_str))
 
 
-def _parse_sampled_sku_pids(
-    raw_val: str | None,
-    sku_matcher: "_SkuLabelMatcher",
-    valid_pids: set[int],
-) -> set[int]:
-    """Resolve a Products Sampled / flavors-tasted CustomFieldValue to catalog PIDs."""
+def _sampled_labels(raw_val: str | None) -> list[str]:
+    """The product labels in a Products Sampled / flavors-tasted answer."""
     text = str(raw_val or "").strip()
     if not text:
-        return set()
+        return []
     tokens: list[str] = []
     if text.startswith("["):
         try:
@@ -392,7 +396,7 @@ def _parse_sampled_sku_pids(
     if not tokens:
         tokens = _SAMPLED_LIST_SPLIT_RE.split(text)
 
-    out: set[int] = set()
+    labels: list[str] = []
     for raw_tok in tokens:
         tok = str(raw_tok or "").strip().lstrip("•*- ").strip()
         if not tok:
@@ -401,11 +405,32 @@ def _parse_sampled_sku_pids(
             continue
         if _is_clean_count(tok):
             continue
+        labels.append(tok)
+    return labels
+
+
+def _parse_sampled_sku_pids(
+    raw_val: str | None,
+    sku_matcher: "_SkuLabelMatcher",
+    valid_pids: set[int],
+    *,
+    recap: str = "",
+    recap_lines: RecapLines | None = None,
+) -> set[int]:
+    """Resolve a Products Sampled / flavors-tasted CustomFieldValue to catalog PIDs.
+
+    A name whose product line stays open comes back as its "line not known" id."""
+    out: set[int] = set()
+    for tok in _sampled_labels(raw_val):
         bare = option_product_name(tok)
-        pid = sku_matcher.match(bare, full_field_name=tok)
+        pid = sku_matcher.match(
+            bare, full_field_name=tok, label=tok, recap=recap, recap_lines=recap_lines
+        )
         if pid is None and bare != tok:
-            pid = sku_matcher.match(tok, full_field_name=tok)
-        if pid is not None and pid in valid_pids:
+            pid = sku_matcher.match(
+                tok, full_field_name=tok, recap=recap, recap_lines=recap_lines
+            )
+        if pid is not None and (pid in valid_pids or sku_matcher.is_open(pid)):
             out.add(pid)
     return out
 
@@ -544,9 +569,24 @@ class _SkuLabelMatcher:
       3. Unambiguous ``product_words`` match (exact word-set first, then maximal
          specific subset), narrowed strictly by numeric/size or pack/single cues
          only when that resolves to exactly one catalog SKU.
+
+    A name that two product lines share is then settled by ``recaps.shared_names``:
+    the line in the label, else the one line the recap leaves. When it stays open
+    the answer is an id that is no product (:meth:`is_open`), so what was logged
+    under that name is still there to be counted. ``catalog`` is every product of
+    the brand: a label can name a line that has none of ``products``.
     """
 
-    def __init__(self, products: list[Product], tenant_name: str) -> None:
+    def __init__(
+        self,
+        products: list[Product],
+        tenant_name: str,
+        catalog: list[Product] | None = None,
+    ) -> None:
+        self.names = SharedNames(
+            (p.id, p.name, getattr(getattr(p, "product_type", None), "name", ""))
+            for p in catalog or products
+        )
         self.tenant_name = tenant_name or ""
         self.brand_tokens = set(normalise(self.tenant_name).split())
         display_names = format_sku_name_map(
@@ -638,7 +678,40 @@ class _SkuLabelMatcher:
 
         return None
 
-    def match(self, sku_label: str, *, full_field_name: str = "") -> int | None:
+    def is_open(self, pid: int) -> bool:
+        """Whether an id stands for a shared name whose line is not known."""
+        return pid in self.names.undecided_ids()
+
+    def match(
+        self,
+        sku_label: str,
+        *,
+        full_field_name: str = "",
+        label: str | None = None,
+        recap: str = "",
+        recap_lines: RecapLines | None = None,
+    ) -> int | None:
+        """The product ``sku_label`` names on ``recap``. ``label`` is the whole
+        label, when the product line was cut off ``sku_label``."""
+        if not self.names:
+            return self._match_name(sku_label, full_field_name=full_field_name)
+        label = label or sku_label
+        written = self.names.read(label)
+        if written is None or written.name not in self.names:
+            pid = self._match_name(sku_label, full_field_name=full_field_name)
+            name = self.names.shared_name(pid)
+            if name is None:
+                return pid
+            if written is not None:
+                # The label is another product's full name: 7.5mg, not 75mg.
+                line = self.names.only_line(written.name)
+                return self.names.product_ids(written.name, line)[0]
+            written = self.names.written_line(label, name)
+        line = (recap_lines or RecapLines(self.names)).settle(written, recap)
+        in_line = self.names.product_ids(written.name, line)
+        return in_line[0] if in_line else self.names.undecided_id(written.name)
+
+    def _match_name(self, sku_label: str, *, full_field_name: str = "") -> int | None:
         cand_norm = normalise(sku_label)
         if not cand_norm:
             return None
@@ -696,6 +769,43 @@ class _SkuLabelMatcher:
             return self._disambiguate(best_pids, sku_label, full_field_name)
 
         return None
+
+
+def _in_the_right_line(
+    named: list[int],
+    comment: str,
+    recap: str,
+    on_recap: set[int],
+    recap_lines: RecapLines,
+) -> list[int]:
+    """The products a comment names, without those of another product line.
+
+    "Loved the peach" spells the Peach of every line. It is about the line the
+    comment names with it, else the one this demo had, else neither."""
+    names = recap_lines.names
+    lines: dict[str, str | None] = {}
+    kept: list[int] = []
+    for pid in named:
+        name = names.shared_name(pid)
+        if name is None:
+            kept.append(pid)
+            continue
+        if name not in lines:
+            lines[name] = names.line_beside(comment, name)
+            if lines[name] is None:
+                here = {
+                    names.line_of(other)
+                    for other in on_recap
+                    if names.shared_name(other) == name
+                }
+                if len(here) == 1:
+                    lines[name] = here.pop()
+                elif not here:
+                    lines[name] = recap_lines.line(name, recap)
+        if names.line_of(pid) == lines[name]:
+            kept.append(pid)
+    return kept
+
 
 _SKU_THEMES_SCHEMA = {
     "type": "object",
@@ -796,6 +906,9 @@ class SkuScorecardItem:
     units_delta_pct: float | None = None
     conversion_delta_pp: float | None = None
     weekly_trend: list[SkuTrendPoint] = strawberry.field(default_factory=list)
+    # ``product_name`` with its line in front when another line has the name too,
+    # for texts and lists that do not show the category. Empty when it is the same.
+    name_with_line: strawberry.Private[str] = ""
     # The ``source_hash`` of themes made from exactly the comments counted here.
     themes_key: strawberry.Private[str] = ""
     # What ``conversion_pct`` divides, and the demos behind it. Field events and
@@ -1189,7 +1302,8 @@ def _compute_scorecard_sync(
         cache_params["dist"] = norm_dist
     cache_state = {"ai_failed": False}
     return cached_tenant_report(
-        "tenant_sku_scorecard_v3",  # v3: the main dashboard's rate
+        # v3: the main dashboard's rate. v4: names two product lines share.
+        "tenant_sku_scorecard_v4",
         tenant_id,
         cache_params,
         lambda: _compute_scorecard_uncached(
@@ -1260,7 +1374,7 @@ def _compute_scorecard_uncached(
         for p in all_products
         if p.name and (not _is_placeholder_sku_name(p.name) or p.id in target_product_ids)
     ]
-    sku_matcher = _SkuLabelMatcher(active_catalog, tenant_name)
+    sku_matcher = _SkuLabelMatcher(active_catalog, tenant_name, all_products)
     catalog_keys = catalog_keys_for_products(active_catalog)
     valid_active_pids = {p.id for p in active_catalog}
     if not target_product_ids:
@@ -1459,6 +1573,9 @@ def _compute_scorecard_uncached(
             end_date=end_d.isoformat() if end_d else None,
         )
 
+    names = sku_matcher.names
+    recap_lines = RecapLines(names, custom_ids, legacy_ids)
+
     # Structured product samples per (recap_key, product_id).
     recap_sku_samples: dict[str, dict[int, int]] = {}
     if custom_ids:
@@ -1551,7 +1668,11 @@ def _compute_scorecard_uncached(
                     staged_custom_comments.append((rid_int, val))
                 if fid_int in sampled_sku_fids and val and val.strip():
                     matched_choice = _parse_sampled_sku_pids(
-                        val, sku_matcher, valid_active_pids
+                        val,
+                        sku_matcher,
+                        valid_active_pids,
+                        recap=f"C{rid_int}",
+                        recap_lines=recap_lines,
                     )
                     if matched_choice:
                         recap_choice_skus.setdefault(f"C{rid_int}", set()).update(
@@ -1584,7 +1705,12 @@ def _compute_scorecard_uncached(
                     from_sold_lines=True,
                 )
                 matched_pid = (
-                    sku_matcher.match(sku_label, full_field_name=fname_str)
+                    sku_matcher.match(
+                        sku_label,
+                        full_field_name=fname_str,
+                        recap=rkey,
+                        recap_lines=recap_lines,
+                    )
                     if sku_label
                     else None
                 )
@@ -1624,7 +1750,10 @@ def _compute_scorecard_uncached(
                     if parsed_units is None or parsed_units <= 0:
                         continue
                     matched_pid = sku_matcher.match(
-                        sku_label, full_field_name=fname_str
+                        sku_label,
+                        full_field_name=fname_str,
+                        recap=rkey,
+                        recap_lines=recap_lines,
                     )
                     if matched_pid is not None:
                         smap = recap_sku_sold.setdefault(rkey, {})
@@ -1668,7 +1797,8 @@ def _compute_scorecard_uncached(
         for pid in smap:
             recap_skus.setdefault(rkey, set()).add(pid)
     for rkey, smap in recap_sku_sold.items():
-        for pid in smap:
+        sampled = {*recap_sku_samples.get(rkey, ()), *recap_choice_skus.get(rkey, ())}
+        for pid in names.sold_beside(smap, sampled):
             recap_skus.setdefault(rkey, set()).add(pid)
     for rkey, cset in recap_choice_skus.items():
         for pid in cset:
@@ -1688,6 +1818,7 @@ def _compute_scorecard_uncached(
             poured=recap_sku_samples.get(rkey, {}),
             picked=recap_choice_skus.get(rkey, set()),
             sold=recap_sku_sold.get(rkey, {}),
+            unsure=names.unsure_beside(recap_sku_sold.get(rkey, {})),
         )
         for rkey in recap_skus
     }
@@ -1775,8 +1906,12 @@ def _compute_scorecard_uncached(
                         (rkey, recaps[rkey]["event_date"] or "", cleaned)
                     )
 
+    # A shared name whose line stays open is counted like a product, so the
+    # brand's totals keep its demos, samples and units and the products beside
+    # it get none of them. It is never shown as one: see ``active_pids``.
+    open_pids = names.undecided_ids() if product_ids is None else frozenset()
     sku_stats: dict[int, dict] = {}
-    for pid in target_product_ids:
+    for pid in (*target_product_ids, *open_pids):
         sku_stats[pid] = {
             "event_ids": set(),
             "samples": 0,
@@ -1820,6 +1955,7 @@ def _compute_scorecard_uncached(
         r_sold = recap_sold_total.get(rkey, 0)
         explicit_active_sold = sum(explicit_sold_map.get(p, 0) for p in active_on_recap)
         n_active = len(active_on_recap)
+        unsure = names.unsure_beside(explicit_sold_map)
 
         for idx, pid in enumerate(active_on_recap):
             st = sku_stats[pid]
@@ -1888,7 +2024,7 @@ def _compute_scorecard_uncached(
             if pid in rate_parts[rkey]:
                 conv_sold_add, conv_base_add = rate_parts[rkey][pid]
                 st["rated_event_ids"].add(eid)
-            elif old_sold > 0:
+            elif old_sold > 0 or pid in unsure:
                 st["unrated_event_ids"].add(eid)
             st["conv_sold"] += conv_sold_add
             st["conv_base"] += conv_base_add
@@ -1968,7 +2104,13 @@ def _compute_scorecard_uncached(
             ]
         else:
             named_all = []
-        if named_all:
+        if named_all and names:
+            named_all = _in_the_right_line(
+                named_all, norm_text, rkey, pids_on_recap, recap_lines
+            )
+            assigned = [pid for pid in named_all if pid in sku_stats]
+            explicit_match = True
+        elif named_all:
             assigned = [pid for pid in named_all if pid in sku_stats]
             explicit_match = True
         elif len(pids_on_recap) == 1:
@@ -1998,7 +2140,8 @@ def _compute_scorecard_uncached(
     active_pids = [
         pid
         for pid, st in sku_stats.items()
-        if st["event_ids"] or st["samples"] > 0 or st["sold"] > 0
+        if pid not in open_pids
+        and (st["event_ids"] or st["samples"] > 0 or st["sold"] > 0)
     ]
     display_name_by_pid = _format_sku_display_names(
         active_pids, product_by_id, tenant_name
@@ -2021,12 +2164,16 @@ def _compute_scorecard_uncached(
         all_demo_events.update(st["event_ids"])
         total_samples += st["samples"]
         total_units_sold += st["sold"]
+    for pid in open_pids:
+        # Its units go to ``unattributed_units_sold`` below.
+        all_demo_events.update(sku_stats[pid]["event_ids"])
+        total_samples += sku_stats[pid]["samples"]
 
     # Units sold logged on approved recaps in this window that could not be
     # attributed to an active SKU (e.g. multi-SKU demos with only an aggregate
     # total or recaps without per-SKU rows), so the UI can reconcile against
     # the Program report tab.
-    active_pid_set = set(active_pids)
+    active_pid_set = set(active_pids) | open_pids
     total_window_sold = 0
     for rkey in recaps:
         explicit_map = recap_sku_sold.get(rkey)
@@ -2293,6 +2440,7 @@ def _compute_scorecard_uncached(
                         sm = p_samples.setdefault(f"L{rid}", {})
                         sm[int(pid_v)] = sm.get(int(pid_v), 0) + int(qty)
 
+                p_lines = RecapLines(names, prev_c_ids, prev_l_ids)
                 p_sku_sold: dict[str, dict[int, int]] = {}
                 p_choice_skus: dict[str, set[int]] = {}
                 p_sold_tot: dict[str, int] = {}
@@ -2343,7 +2491,11 @@ def _compute_scorecard_uncached(
                                 )
                             if fid_i in sampled_fids_p and val and val.strip():
                                 matched_cp = _parse_sampled_sku_pids(
-                                    val, sku_matcher, valid_active_pids
+                                    val,
+                                    sku_matcher,
+                                    valid_active_pids,
+                                    recap=f"C{rid_i}",
+                                    recap_lines=p_lines,
                                 )
                                 if matched_cp:
                                     p_choice_skus.setdefault(f"C{rid_i}", set()).update(
@@ -2362,7 +2514,13 @@ def _compute_scorecard_uncached(
                             fn_s = str(fn or "")
                             ics = metric_mapping.confirmed_metric_of(fn) in metric_mapping.SOLD_METRICS
                             slbl = _extract_sold_sku_label(fn_s, is_confirmed_sold=ics, from_sold_lines=True)
-                            mpid = sku_matcher.match(slbl, full_field_name=fn_s) if slbl else None
+                            mpid = (
+                                sku_matcher.match(
+                                    slbl, full_field_name=fn_s, recap=rk, recap_lines=p_lines
+                                )
+                                if slbl
+                                else None
+                            )
                             if mpid is not None:
                                 sm = p_sku_sold.setdefault(rk, {})
                                 sm[mpid] = sm.get(mpid, 0) + int(u)
@@ -2387,7 +2545,9 @@ def _compute_scorecard_uncached(
                                 )
                                 if pu is None or pu <= 0:
                                     continue
-                                mpid = sku_matcher.match(slbl, full_field_name=fn_s)
+                                mpid = sku_matcher.match(
+                                    slbl, full_field_name=fn_s, recap=rk, recap_lines=p_lines
+                                )
                                 if mpid is not None:
                                     sm = p_sku_sold.setdefault(rk, {})
                                     sm[mpid] = sm.get(mpid, 0) + int(pu)
@@ -2433,7 +2593,7 @@ def _compute_scorecard_uncached(
                         "conv_sold": 0.0,
                         "conv_base": 0.0,
                     }
-                    for pid in shown_pids
+                    for pid in (*shown_pids, *open_pids)
                 }
                 all_p_rkeys = (
                     set(p_samples.keys())
@@ -2441,11 +2601,8 @@ def _compute_scorecard_uncached(
                     | set(p_choice_skus.keys())
                 )
                 for rk in all_p_rkeys:
-                    pids_here = (
-                        set(p_samples.get(rk, {}).keys())
-                        | set(p_sku_sold.get(rk, {}).keys())
-                        | set(p_choice_skus.get(rk, set()))
-                    )
+                    pids_here = set(p_samples.get(rk, {})) | p_choice_skus.get(rk, set())
+                    pids_here |= names.sold_beside(p_sku_sold.get(rk, {}), pids_here)
                     active_p = [p for p in sorted(pids_here) if p in p_acc]
                     if not active_p:
                         continue
@@ -2464,6 +2621,7 @@ def _compute_scorecard_uncached(
                         poured=raw_ps,
                         picked=p_choice_skus.get(rk, set()),
                         sold=exp_sold,
+                        unsure=names.unsure_beside(exp_sold),
                     )
                     for idx, pid in enumerate(active_p):
                         a = p_acc[pid]
@@ -2499,6 +2657,7 @@ def _compute_scorecard_uncached(
     items: list[SkuScorecardItem] = []
     for pid in shown_pids:
         product = product_by_id[pid]
+        shown_name = display_name_by_pid.get(pid, product.name or "")
         st = sku_stats[pid]
         demos_count = len(st["event_ids"])
         samples_count = st["samples"]
@@ -2589,7 +2748,7 @@ def _compute_scorecard_uncached(
         items.append(
             SkuScorecardItem(
                 product_id=strawberry.ID(str(product.id)),
-                product_name=display_name_by_pid.get(pid, product.name or ""),
+                product_name=shown_name,
                 category=getattr(product.product_type, "name", "")
                 if product.product_type_id
                 else "",
@@ -2611,6 +2770,7 @@ def _compute_scorecard_uncached(
                 units_delta_pct=units_delta_pct,
                 conversion_delta_pp=conv_delta_pp,
                 weekly_trend=weekly_trend,
+                name_with_line=names.label(pid, shown_name) if names.shared_name(pid) else "",
                 themes_key=themes_keys.get(pid, ""),
                 rated_units=st["conv_sold"],
                 rated_base=st["conv_base"],

@@ -47,6 +47,7 @@ from pilot.models import (
 )
 from pilot.permissions import ResolvedWorkspaceAccess, log_workspace_audit
 from recaps.models import CustomRecap
+from recaps.shared_names import SharedNames, catalog_products
 from tenants.models import Tenant
 from utils.tz import apply_dst_aware_offset, iana_for_us_state
 
@@ -312,13 +313,38 @@ def _retailer_city_state(r: Retailer) -> tuple[str, str]:
 
 def build_product_lookup(tenant: Tenant) -> dict[str, Product]:
     """Build normalized SKU/product lookup from canonical catalog + accepted
-    ProductAlias entries."""
+    ProductAlias entries.
+
+    A name that two product lines share is found with its line ("line name" or
+    "name line"). The bare name is left out, so a person is asked, unless only
+    one of the lines still sells it. So is a "line name" that fits two products;
+    another product's own name goes first."""
     lookup: dict[str, Product] = {}
-    products = Product.objects.filter(tenant=tenant).order_by("id")
+    with_line: dict[str, Product | None] = {}
+    products = list(
+        Product.objects.filter(tenant=tenant).select_related("product_type").order_by("id")
+    )
+    names = SharedNames(
+        (p.id, p.name, getattr(getattr(p, "product_type", None), "name", ""))
+        for p in products
+    )
+    on_sale = [p.id for p in products if not p.is_archived]
     for p in products:
         k = normalize_product_key(p.name)
-        if k:
-            lookup[k] = p
+        if not k:
+            continue
+        if names.shared_name(p.id):
+            line = normalize_product_key(p.product_type.name)
+            for key in (f"{line} {k}", f"{k} {line}") if line else ():
+                held = with_line.get(key, p)
+                same = held is not None and names.pair(held.id) == names.pair(p.id)
+                with_line[key] = p if same else None
+            if p.id not in (catalog_products(names, on_sale, p.name) or ()):
+                continue
+        lookup[k] = p
+    for key, product in with_line.items():
+        if product is not None:
+            lookup.setdefault(key, product)
 
     aliases = ProductAlias.objects.select_related("product").filter(
         tenant=tenant,
