@@ -13,7 +13,12 @@ from utils.graphql.permissions import (
 )
 from utils.graphql.relay import CountableConnection
 from utils.graphql.queries import BaseQueriesService
-from utils.graphql.mixins import resolve_id_to_int, SparkGraphQLMixin
+from utils.graphql.mixins import (
+    SparkGraphQLMixin,
+    _row_tenants,
+    _TENANT_PATHS,
+    resolve_id_to_int,
+)
 from jobs import models
 from django.db.models import QuerySet
 from django.db.models import Model
@@ -133,6 +138,7 @@ class JobsBaseQueriesService(BaseQueriesService):
     # From a row to its event, for the services whose rows belong to one job:
     # a distributor login reads only the jobs on its own events.
     event_path = ""
+    tenant_field = "tenant_id"
 
     async def own_rows(
         self,
@@ -145,6 +151,7 @@ class JobsBaseQueriesService(BaseQueriesService):
             info,
             self.get_ordered_queryset(tenant_id=tenant_id, q=q, ordering=ordering),
             self.event_path,
+            self.tenant_field,
         )
 
     async def get_single_record(self, info: strawberry.Info, **kwargs) -> Model | None:
@@ -152,7 +159,7 @@ class JobsBaseQueriesService(BaseQueriesService):
         if record is None or not self.event_path:
             return record
         rows = type(record).objects.filter(pk=record.pk)
-        visible = await own_event_rows(info, rows, self.event_path)
+        visible = await own_event_rows(info, rows, self.event_path, self.tenant_field)
         return record if visible is rows or await visible.aexists() else None
 
     async def resolve_query_tenant_id(
@@ -209,6 +216,35 @@ class JobsBaseQueriesService(BaseQueriesService):
             raise
 
 
+class _FileQueriesService(JobsBaseQueriesService):
+    """For file rows, which have no brand of their own: a brand reads the files on
+    its jobs and companies."""
+
+    def get_filtered_queryset(
+        self, tenant_id: int | None = None, q: str | None = None
+    ) -> QuerySet:
+        rows = super().get_filtered_queryset(None, q)
+        if not tenant_id:
+            return rows
+        mine = Q()
+        for path in _TENANT_PATHS[self.get_model()._meta.object_name or ""]:
+            mine |= Q(**{path: tenant_id})
+        return rows.filter(mine).distinct()
+
+    async def get_record(
+        self,
+        id: strawberry.ID | None = None,
+        tenant_id: strawberry.ID | None = None,
+        uuid: str | None = None,
+    ) -> Model | None:
+        record: Any = await super().get_record(id=id, uuid=uuid)
+        if tenant_id is not None and tenant_id not in await sync_to_async(
+            _row_tenants
+        )(type(record), record.pk):
+            raise GraphQLError("Record not found.")
+        return record
+
+
 # Status Queries
 class StatusQueriesService(JobsBaseQueriesService):
     """Service for status queries."""
@@ -260,7 +296,7 @@ class StatusQueries:
 
 
 # CompanyFile Queries
-class CompanyFileQueriesService(JobsBaseQueriesService):
+class CompanyFileQueriesService(_FileQueriesService):
     """Service for company file queries."""
 
     def get_model(self) -> Model:
@@ -836,8 +872,11 @@ class JobQueries:
 # JobFile Queries
 
 
-class JobFileQueriesService(JobsBaseQueriesService):
+class JobFileQueriesService(_FileQueriesService):
     """Service for job file queries."""
+
+    event_path = "job__event__"
+    tenant_field = "job__tenant_id"
 
     def get_model(self) -> Model:
         """Get the model for the service."""
@@ -866,6 +905,7 @@ class JobFileQueries:
             after=after,
             last=last,
             before=before,
+            queryset=await service.own_rows(info, tenant_id, q),
         )
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
@@ -989,8 +1029,11 @@ class JobRequirementQueries:
 
 
 # JobRequirementFile Queries
-class JobRequirementFileQueriesService(JobsBaseQueriesService):
+class JobRequirementFileQueriesService(_FileQueriesService):
     """Service for job requirement file queries."""
+
+    event_path = "job_requirement__job__event__"
+    tenant_field = "job_requirement__tenant_id"
 
     def get_model(self) -> Model:
         """Get the model for the service."""
@@ -1019,6 +1062,7 @@ class JobRequirementFileQueries:
             after=after,
             last=last,
             before=before,
+            queryset=await service.own_rows(info, tenant_id, q),
         )
 
     @strawberry.field(permission_classes=[StrictIsAuthenticated])

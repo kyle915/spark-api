@@ -31,6 +31,7 @@ from django.utils import timezone
 
 from utils.ai_telemetry import ai_telemetry_context
 from utils.ai_text import AiUnavailable, generate_document_json
+from utils.stored_links import DOCUMENT_FOLDERS, saved_file_key
 
 logger = logging.getLogger(__name__)
 
@@ -387,9 +388,10 @@ def analyze_ambassador_document(doc) -> dict[str, Any]:
     blob = getattr(doc.file, "name", None) if getattr(doc, "file", None) else None
     if not blob:
         return interpret_verification(None)
-    from utils.gcs import download_blob_bytes, extract_blob_name_from_url
+    from utils.gcs import download_blob_bytes
 
-    file_bytes = download_blob_bytes(extract_blob_name_from_url(blob))
+    key = saved_file_key(blob, DOCUMENT_FOLDERS)
+    file_bytes = download_blob_bytes(key) if key else None
     if not file_bytes:
         return interpret_verification(None)
     amb = getattr(doc, "ambassador", None)

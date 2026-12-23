@@ -72,7 +72,9 @@ from recaps.types import (
     _CLIENT_HIDDEN_PHOTO_CATEGORY_RE,
     _VISIBLE_PHOTO_EXTENSIONS,
 )
-from utils.gcs import extract_blob_name_from_url, public_url
+from utils.gcs import public_url
+from utils.private_media import is_media_url
+from utils.stored_links import answer_file_key, own_key, recap_file_key
 
 MAX_PHOTO_COLUMNS = 50
 
@@ -178,8 +180,6 @@ def _is_image_blob(path_or_url: str | None) -> bool:
 
 def _canonical_photo_entry(raw_ref: Any) -> tuple[str, str] | None:
     """Return ``(dedupe_key, durable_https_url)`` for an image blob/URL, or None."""
-    from utils.private_media import is_media_url
-
     raw = getattr(raw_ref, "name", None) or (str(raw_ref) if raw_ref else "")
     raw = raw.strip()
     if not raw or not _is_image_blob(raw):
@@ -192,7 +192,7 @@ def _canonical_photo_entry(raw_ref: Any) -> tuple[str, str] | None:
         or is_media_url(raw)
     )
     if is_spark_storage:
-        blob_name = extract_blob_name_from_url(raw)
+        blob_name = recap_file_key(raw)
         if blob_name:
             canonical = (
                 display_blob_name(blob_name, check_exists=False)
@@ -227,7 +227,7 @@ def _hyperlink_formula(url: str | None, label: str) -> str:
 
 
 def _extract_urls_from_value(raw: Any) -> list[str]:
-    """Pull image URLs/blob paths from a custom field value (single or JSON array)."""
+    """Every address or file name in a custom field value (single or JSON array)."""
     if raw is None:
         return []
     text = str(raw).strip()
@@ -256,6 +256,22 @@ def _extract_urls_from_value(raw: Any) -> list[str]:
     if _is_image_blob(text) and ("/" in text or text.startswith("http")):
         return [text]
     return []
+
+
+def _answer_photos(value: Any) -> list[str]:
+    """The pictures that a photo answer shows.
+
+    A file of ours counts when it is the whole answer, which is what a save
+    checks. From a longer answer only addresses on other websites are taken.
+    """
+    key = answer_file_key(value)
+    if key:
+        return [key]
+    return [
+        ref
+        for ref in _extract_urls_from_value(value)
+        if _safe_http_url(ref) and own_key(ref) is None and not is_media_url(ref)
+    ]
 
 
 def _short_r_id(raw_uuid: Any) -> str:
@@ -687,7 +703,7 @@ def build_raw_recaps_xlsx(
                             or _EXTRA_HIDDEN_PHOTO_RE.search(cf_name)
                         )
                     ):
-                        cf_image_refs.extend(_extract_urls_from_value(getattr(cfv, "value", None)))
+                        cf_image_refs.extend(_answer_photos(getattr(cfv, "value", None)))
                     continue
                 cf_type = getattr(getattr(cf, "custom_field_type", None), "name", None)
                 formatted = _format_field_value(

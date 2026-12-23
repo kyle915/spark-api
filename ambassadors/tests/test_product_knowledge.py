@@ -39,9 +39,12 @@ from ambassadors import product_qa
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
 from config.schema_client import schema_clients
 from events.checkin_tokens import make_checkin_session_token
+from jobs.models import BriefingTemplate, BriefingTemplateAttachment
 from product_knowledge import crawler, documents, extract, fetch, retrieval
 from product_knowledge.models import KnowledgeRefresh, KnowledgeSource
 from tenants.models import BaProductQuestion
+from utils.stored_links import BRAND_HELP_FOLDERS, link_to_save
+from utils.tests.media_links import STORE, turn_on
 
 PDF_FIXTURE = Path(__file__).parent / "fixtures" / "product_sheet.pdf"
 
@@ -468,7 +471,6 @@ class TestCrawlerAndDocuments(AmbassadorsGraphQLTestCase):
 
     def test_documents_read_training_pdfs_briefings_and_attachments(self, monkeypatch):
         from academy.models import TrainingHub, TrainingResource
-        from jobs.models import BriefingTemplate, BriefingTemplateAttachment
 
         hub = TrainingHub.objects.create(
             tenant=self.tenant, code="FA-DOC1", title="Famus training"
@@ -779,6 +781,63 @@ class TestProductSourcesStaffSchema(AmbassadorsGraphQLTestCase):
     async def _m(self, query, variables, user=None):
         return await self._execute_mutation_authenticated(
             query, variables, user or self.staff, self.endpoint
+        )
+
+    async def _refresh_documents(self, monkeypatch, settings, blobs):
+        """The documents after a staff refresh: title to (id, excluded)."""
+        turn_on(settings)
+        read: list[str] = []
+        monkeypatch.setattr(
+            documents, "_read_blob", lambda key: read.append(key) or blobs.get(key)
+        )
+        res = await self._m(
+            "mutation($t: ID!) { refreshBaProductSources(tenantId: $t, "
+            'scope: "documents") { sources { id title excluded } } }',
+            {"t": str(self.tenant.id)},
+        )
+        assert res.errors is None, res.errors
+        sources = res.data["refreshBaProductSources"]["sources"]
+        return {row["title"]: (row["id"], row["excluded"]) for row in sources}, read
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("saved_again", [False, True])
+    async def test_a_switched_off_file_of_ours_stays_off(
+        self, monkeypatch, settings, saved_again
+    ):
+        """A file used to be known by its address, now by its key."""
+        key = "products/training-7/guide.pdf"
+        old = await KnowledgeSource.objects.acreate(
+            tenant=self.tenant, kind=KnowledgeSource.KIND_CHECKIN_RESOURCE,
+            ref=f"checkin_resource:{documents._url_key(STORE + key)}",
+            url=STORE + key, title="Guide", text="old", excluded=True,
+        )
+        turn_on(settings)
+        link = link_to_save(STORE + key, BRAND_HELP_FOLDERS, 1024)
+        self.tenant.checkin_resources = [
+            {"label": "Guide", "kind": "pdf", "url": link if saved_again else STORE + key}
+        ]
+        await self.tenant.asave()
+        rows, read = await self._refresh_documents(monkeypatch, settings, {})
+        assert (rows, read) == ({"Guide": (str(old.id), True)}, [])
+
+    @pytest.mark.asyncio
+    async def test_briefing_files_are_read_only_when_they_may_be_opened(
+        self, monkeypatch, settings
+    ):
+        blobs = {}
+        for person in (self.staff, self.client_user):
+            template = await BriefingTemplate.objects.acreate(
+                tenant=self.tenant, name="T", created_by=person, updated_by=person
+            )
+            for form in ("", STORE):
+                key = f"briefings/{person.id}-{len(form)}.docx"
+                blobs[key] = _docx(["Serve cold."])
+                await BriefingTemplateAttachment.objects.acreate(
+                    template=template, name=key, url=form + key
+                )
+        rows, read = await self._refresh_documents(monkeypatch, settings, blobs)
+        assert sorted(rows) == sorted(read) == sorted(
+            key for key in blobs if key.startswith(f"briefings/{self.staff.id}-")
         )
 
     @pytest.mark.asyncio

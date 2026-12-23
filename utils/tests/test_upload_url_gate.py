@@ -12,6 +12,7 @@ import pytest
 
 from tenants.tests.base import BaseGraphQLTestCase
 from utils.graphql.gcs_schema import build_upload_blob_name
+from utils.uploaded_files import uploaded_by
 
 QUERY = """
 query Upload($filePath: String!, $contentType: String!) {
@@ -114,3 +115,6 @@ class TestGetUploadUrlGate(BaseGraphQLTestCase):
                 assert result.data["getUploadUrl"]["uploadUrl"]
                 # The URL was signed for the generated name, not the request.
                 assert signer.call_args[0][0] == blob
+                # The name says who uploaded it.
+                assert uploaded_by(blob, self.client_user.pk)
+                assert not uploaded_by(blob, self.client_user.pk + 1)

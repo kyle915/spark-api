@@ -23,7 +23,13 @@ from receipts.queries import (
     _enforce_client_tenant,
     _require_admin_or_client,
 )
-from utils.gcs import download_blob_bytes, extract_blob_name_from_url
+from utils.gcs import download_blob_bytes
+from utils.stored_links import (
+    CATALOG_PICTURE_FOLDERS,
+    SHOPPER_RECEIPT_FOLDERS,
+    saved_file_key,
+)
+from utils.uploaded_files import FileSender, file_sender
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import StrictIsAuthenticated
 from utils.graphql.relay import ensure_relay_mutation
@@ -60,6 +66,15 @@ def _budget_cap(value) -> Decimal | None:
     if dec is None or dec <= 0:
         return None
     return dec
+
+
+def _campaign_picture(
+    sender: FileSender, sent: str | None, saved: str | None = None
+) -> str | None:
+    """The file to store for a picture that was sent, or None when it was cleared."""
+    if not (sent or "").strip():
+        return None
+    return sender.file(sent, CATALOG_PICTURE_FOLDERS, saved=(saved,))
 
 
 @strawberry.type
@@ -207,6 +222,9 @@ class ReceiptMutations:
                 raise GraphQLError("A tenant is required to create a campaign.")
 
             reward = _to_decimal(input.reward_amount)
+            sender = await file_sender(info)
+            hero_image = _campaign_picture(sender, input.hero_image)
+            product_image = _campaign_picture(sender, input.product_image)
 
             def _create() -> models.ReceiptCampaign:
                 base = (slugify(input.slug or name) or "campaign")[:72]
@@ -228,8 +246,8 @@ class ReceiptMutations:
                     is_active=(
                         True if input.is_active is None else bool(input.is_active)
                     ),
-                    hero_image=(input.hero_image or "").strip() or None,
-                    product_image=(input.product_image or "").strip() or None,
+                    hero_image=hero_image,
+                    product_image=product_image,
                     created_by=user,
                     updated_by=user,
                 )
@@ -307,10 +325,14 @@ class ReceiptMutations:
                 campaign.is_active = bool(input.is_active)
                 update_fields.append("is_active")
             if input.hero_image is not None:
-                campaign.hero_image = input.hero_image.strip() or None
+                campaign.hero_image = _campaign_picture(
+                    await file_sender(info), input.hero_image, campaign.hero_image
+                )
                 update_fields.append("hero_image")
             if input.product_image is not None:
-                campaign.product_image = input.product_image.strip() or None
+                campaign.product_image = _campaign_picture(
+                    await file_sender(info), input.product_image, campaign.product_image
+                )
                 update_fields.append("product_image")
             if input.slug is not None and input.slug.strip():
                 base = (slugify(input.slug) or "campaign")[:72]
@@ -556,11 +578,11 @@ class ReceiptMutations:
                 if receipt.tenant_id != user_tenant.id:
                     raise GraphQLError("Receipt not found.")
 
-            blob_name = (
-                extract_blob_name_from_url(receipt.image) or receipt.image
-            )
+            blob_name = saved_file_key(receipt.image, SHOPPER_RECEIPT_FOLDERS)
+            if not blob_name:
+                raise GraphQLError("Could not read the receipt image.")
 
-            def _run_and_save() -> tuple[bool, str]:
+            def _run_and_save(blob_name: str = blob_name) -> tuple[bool, str]:
                 image_bytes = download_blob_bytes(blob_name)
                 if not image_bytes:
                     return False, "Could not read the receipt image."

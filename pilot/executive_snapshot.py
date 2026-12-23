@@ -864,7 +864,8 @@ def _prefetch_snapshot_photos_for_pdf(photos: list[dict[str, Any]]) -> list[dict
         return []
     import concurrent.futures as _cf
     from recaps.pdf import prepare_pdf_photo
-    from utils.gcs import download_blob_bytes, extract_blob_name_from_url
+    from utils.gcs import download_blob_bytes
+    from utils.stored_links import recap_file_key
 
     sliced = list(photos[:4])
 
@@ -872,7 +873,7 @@ def _prefetch_snapshot_photos_for_pdf(photos: list[dict[str, Any]]) -> list[dict
         raw_url = str(p.get("url") or "")
         if not raw_url or raw_url.startswith("data:"):
             return p
-        blob_name = extract_blob_name_from_url(raw_url)
+        blob_name = recap_file_key(raw_url)
         if not blob_name:
             return p
         try:

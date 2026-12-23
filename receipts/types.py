@@ -31,7 +31,11 @@ from strawberry.relay import Node
 from events import types as event_types
 from events.models import Product
 from tenants import types as tenant_types
-from utils.gcs import extract_blob_name_from_url, public_url
+from utils.stored_links import (
+    CATALOG_PICTURE_FOLDERS,
+    SHOPPER_RECEIPT_FOLDERS,
+    saved_file_url,
+)
 
 from . import models, precheck
 
@@ -61,7 +65,7 @@ def _resolve_blob_url(instance, key: str) -> str | None:
         blob = getattr(instance, key, None)
     if not blob:
         return None
-    return public_url(extract_blob_name_from_url(blob))
+    return saved_file_url(blob, CATALOG_PICTURE_FOLDERS)
 
 
 async def _viewer_is_staff_for_receipts(info: strawberry.Info | None) -> bool:
@@ -321,18 +325,13 @@ class ConsumerReceiptType(Node):
 
     @strawberry.field(name="publicUrl")
     def public_url_field(self) -> str | None:
-        """Public (unsigned) URL for the stored receipt image.
-
-        `image` holds the GCS blob path; resolve it to a public URL the
-        same way recap files / tenant logos do (signing fails on Cloud Run
-        service accounts, so we serve the unsigned public-bucket URL).
-        """
+        """A link to the stored receipt image. ``image`` holds the file key."""
         blob = self.__dict__.get("image", None)
         if blob is None:
             blob = getattr(self, "image", None)
         if not blob:
             return None
-        return public_url(extract_blob_name_from_url(blob))
+        return saved_file_url(blob, SHOPPER_RECEIPT_FOLDERS)
 
     @strawberry.field
     async def payout_link(self, info: strawberry.Info) -> str | None:

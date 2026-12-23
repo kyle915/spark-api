@@ -397,7 +397,11 @@ def foreign_parent(model_class, values: dict, user) -> str | None:
                 or brand_ambassadors(mine).filter(pk=row_id).exists()
             )
         else:
-            known = _row_tenants(parent, row_id) <= mine
+            tenants = _row_tenants(parent, row_id)
+            known = tenants <= mine
+            if not tenants and parent.__name__ in _TENANT_PATHS:
+                # A file that nothing points at yet is its uploader's.
+                known = parent.objects.filter(pk=row_id, created_by=user).exists()
         if not known:
             name = str(field.verbose_name)
             return f"{name[:1].upper()}{name[1:]}"

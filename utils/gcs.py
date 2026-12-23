@@ -4,7 +4,7 @@ Google Cloud Storage utilities for generating signed URLs.
 
 from datetime import timedelta
 from google.cloud import storage
-from google.api_core.exceptions import NotFound
+from google.api_core.exceptions import GoogleAPICallError, NotFound
 from django.conf import settings
 from urllib.parse import unquote, urlparse
 from typing import Optional
@@ -359,15 +359,31 @@ def blob_exists(blob_name: str | None) -> bool:
         return False
 
 
+def blob_status(blob_name: str) -> tuple[int, str]:
+    """``(status, content type)`` of a stored file, asked with our own login.
+
+    200 or 404 for a file that is there or not. Any other answer keeps its own
+    code, and -1 means the store gave none, so a failed check never reads as a
+    missing file.
+    """
+    try:
+        bucket = get_gcs_client().bucket(settings.GS_BUCKET_NAME)
+        blob = bucket.get_blob(blob_name, timeout=8)
+    except GoogleAPICallError as exc:
+        return int(exc.code or -1), ""
+    except Exception:  # noqa: BLE001
+        return -1, ""
+    return (200, blob.content_type or "") if blob else (404, "")
+
+
 def public_url(blob_name: str | None, *, durable: bool = False) -> str | None:
     """
     The URL to hand a reader for a blob.
 
-    With ``PRIVATE_MEDIA_ENABLED`` off (the default) this is the plain
-    ``https://storage.googleapis.com/<bucket>/<key>`` URL the public-read
-    bucket serves — unchanged from before. With it on, private prefixes
-    become an app URL (``/api/public/media/o/<token>/<name>``) that 302s to a
-    short-lived signed URL; see ``utils.private_media``.
+    In production (``PRIVATE_MEDIA_ENABLED`` on) this is an app URL
+    (``/api/public/media/o/<token>/<name>``) that 302s to a short-lived signed
+    URL; see ``utils.private_media``. Off, for local work and tests, it is the
+    plain storage address, which the private bucket opens for nobody.
 
     ``durable=True`` is for links written somewhere that is read later
     (client spreadsheets/CSVs, emailed or printed links): the token does not

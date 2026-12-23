@@ -26,6 +26,9 @@ from urllib.parse import urljoin, urlsplit
 
 from django.conf import settings
 
+from utils.private_media import clean_blob
+from utils.stored_links import BRAND_HELP_FOLDERS, JOB_FILE_FOLDERS, own_key
+
 from .extract import bytes_to_text, clean_text, clip, DOC_TEXT_MAX_CHARS
 from .fetch import DOC_MAX_BYTES, Deadline, Fetcher
 from .models import KnowledgeSource
@@ -80,24 +83,26 @@ def _url_key(url: str) -> str:
     return hashlib.sha1((url or "").strip().encode("utf-8")).hexdigest()[:16]
 
 
-def _attachment_location(url: str) -> tuple[str, bool]:
-    """(location, is_blob) for a briefing attachment: GCS path or URL."""
-    from utils.gcs import extract_blob_name_from_url
+def _file_location(url: str, folders: tuple[str, ...]) -> tuple[str, bool]:
+    """(location, is_blob): where to read a document from.
 
+    Our own files are read with the service's login, by key, and only from the
+    folders this kind of link is filled from. Anything else is fetched as an
+    ordinary web page. ``("", False)`` means do not read it.
+    """
     url = (url or "").strip()
-    low = url.lower()
-    if low.startswith(("http://", "https://")):
-        host = (urlsplit(url).hostname or "").lower()
-        if host.endswith("storage.googleapis.com") or "/api/public/media/" in low:
-            blob = extract_blob_name_from_url(url)
-            if blob:
-                return blob, True
+    if "://" not in url:
+        key = clean_blob(url)
+        return (key, True) if key and key.startswith(folders) else ("", False)
+    key = own_key(url)
+    if key is None:
         return url, False
-    return url.lstrip("/"), True
+    return (key, True) if key.startswith(folders) else ("", False)
 
 
 def discover(tenant) -> list[DocRef]:
     from academy.models import TrainingResource
+    from jobs.file_links import job_file_key
     from jobs.models import (
         BriefingTemplate,
         BriefingTemplateAttachment,
@@ -128,12 +133,16 @@ def discover(tenant) -> list[DocRef]:
             continue
         if res.kind == "link" and not _looks_like_doc(url):
             continue
+        location, is_blob = _file_location(url, BRAND_HELP_FOLDERS)
+        if not location:
+            continue
         add(
             DocRef(
                 kind=KnowledgeSource.KIND_TRAINING_DOC,
                 ref=f"training_resource:{res.id}",
                 title=(res.title or "Training document").strip(),
-                location=url,
+                location=location,
+                is_blob=is_blob,
             )
         )
 
@@ -147,12 +156,16 @@ def discover(tenant) -> list[DocRef]:
             continue
         if entry.get("kind") != "pdf" and not _looks_like_doc(url):
             continue
+        location, is_blob = _file_location(url, BRAND_HELP_FOLDERS)
+        if not location:
+            continue
         add(
             DocRef(
                 kind=KnowledgeSource.KIND_CHECKIN_RESOURCE,
-                ref=f"checkin_resource:{_url_key(url)}",
+                ref=f"checkin_resource:{_url_key(location)}",
                 title=entry["label"],
-                location=url,
+                location=location,
+                is_blob=is_blob,
             )
         )
 
@@ -173,17 +186,19 @@ def discover(tenant) -> list[DocRef]:
     attachments = list(
         BriefingTemplateAttachment.objects.filter(
             template__tenant_id=tenant.id, template__is_archived=False
-        ).order_by("id")
+        )
+        .select_related("template__created_by", "template__updated_by")
+        .order_by("id")
     ) + list(
-        JobBriefingAttachment.objects.filter(job__tenant_id=tenant.id).order_by("-id")[
-            :200
-        ]
+        JobBriefingAttachment.objects.filter(job__tenant_id=tenant.id)
+        .select_related("job__briefing_template")
+        .order_by("-id")[:200]
     )
     for att in attachments:
         if _is_image(att.url, att.content_type):
             continue
-        location, is_blob = _attachment_location(att.url)
-        if not location:
+        location, is_blob = _file_location(att.url, JOB_FILE_FOLDERS)
+        if not location or (is_blob and job_file_key(att) is None):
             continue
         add(
             DocRef(
@@ -197,6 +212,20 @@ def discover(tenant) -> list[DocRef]:
             )
         )
     return refs[:MAX_DOCUMENTS]
+
+
+def _prior_row(tenant_id: int, doc: DocRef) -> KnowledgeSource | None:
+    """The saved row for ``doc``. A file of ours was known by its address before
+    it was known by its key: such a row keeps its text and the staff switch."""
+    row = existing(tenant_id, doc.ref)
+    if row is not None or not doc.is_blob:
+        return row
+    for old in KnowledgeSource.objects.filter(tenant_id=tenant_id, kind=doc.kind):
+        if own_key(old.url) == doc.location:
+            old.ref, old.url = doc.ref, ""
+            old.save(update_fields=["ref", "url", "updated_at"])
+            return old
+    return None
 
 
 def _read_blob(path: str) -> bytes | None:
@@ -222,7 +251,7 @@ def refresh_documents(tenant, fetcher: Fetcher, *, deadline: Deadline) -> dict:
         if deadline.expired:
             stats["message"] = "Stopped at the time limit."
             break
-        prior = existing(tenant.id, doc.ref)
+        prior = _prior_row(tenant.id, doc)
         if prior is not None and prior.excluded:
             stats["skipped"] += 1
             continue

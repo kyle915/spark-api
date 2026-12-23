@@ -97,7 +97,7 @@ from recaps.types import (
     _sold_unit_lines,
 )
 from utils.ai_text import AiUnavailable, generate_json
-from utils.gcs import extract_blob_name_from_url, public_url
+from utils.stored_links import CATALOG_PICTURE_FOLDERS, saved_file_url
 from utils.graphql.mixins import SparkGraphQLMixin, resolve_id_to_int
 from utils.graphql.permissions import IsClientOrSparkAdmin
 from utils.graphql.territory import recap_chains_q, recap_states_q
@@ -2471,7 +2471,7 @@ def _compute_scorecard_uncached(
         ]
 
         blob = getattr(product.image, "name", None) if product.image else None
-        img_url = public_url(extract_blob_name_from_url(blob)) if blob else None
+        img_url = saved_file_url(blob, CATALOG_PICTURE_FOLDERS)
         themes_source, feedback_themes = theme_results.get(pid, ("none", []))
 
         weekly_trend = [

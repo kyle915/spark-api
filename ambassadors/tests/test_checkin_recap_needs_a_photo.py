@@ -31,6 +31,15 @@ from django.utils import timezone
 
 from ambassadors import checkin_web
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
+from recaps.models import CustomFieldValue
+from utils.tests.media_links import (
+    STORE,
+    excel_photos,
+    longer_answers,
+    old_link,
+    opens_for_good,
+    turn_on,
+)
 
 
 @pytest.mark.django_db(transaction=True)
@@ -161,6 +170,51 @@ class TestCheckinRecapNeedsAPhoto(AmbassadorsGraphQLTestCase):
         with pytest.raises(checkin_web.RecapNeedsAPhoto):
             self._submit([{}, {"blobName": ""}, {"category": "1"}])
         assert self._recaps().count() == 0
+
+    def test_an_answer_names_only_a_photo_sent_in_for_this_shift(self, settings):
+        turn_on(settings)
+        field = {"customFieldId": str(self._a_field().id)}
+        other = "recap_files/checkin/some-other-event/a.jpg"
+        for sent, stored in (
+            (other, []),
+            (STORE + other, []),
+            (old_link(other), []),
+            ("recaps/2026/receipt.pdf", []),
+            (self._blob("answer"), [self._blob("answer")]),
+            ("Great store, see recaps/notes", ["Great store, see recaps/notes"]),
+        ):
+            recap = self._submit([{"blobName": self._blob("a")}], [{**field, "value": sent}])
+            values = CustomFieldValue.objects.filter(custom_recap=recap)
+            assert [row.value for row in values] == stored, sent
+
+    def test_the_excel_opens_only_an_answer_that_was_checked(self, settings):
+        from events.checkin_tokens import make_checkin_session_token
+        from recaps.models import CustomField, CustomRecapFieldType
+
+        turn_on(settings)
+        field = self._a_field()
+        kind = CustomRecapFieldType.objects.create(name="image", created_by=self.actor)
+        CustomField.objects.filter(pk=field.pk).update(custom_field_type=kind)
+        self.event.walkup_code = "LD-EXCEL"
+        self.event.save(update_fields=["walkup_code"])
+        url = reverse("events.public_checkin_recap", kwargs={"code": "LD-EXCEL"})
+        mine, other = self._blob("a"), "recap_files/checkin/some-other-event/a.jpg"
+
+        def photos_after(value):
+            self._recaps().update(approved=False)
+            sent = {
+                "session": make_checkin_session_token(self.event.id, self.ba.id),
+                "fieldValues": [{"customFieldId": str(field.id), "value": value}],
+                "files": [{"blobName": mine}],
+            }
+            res = self.http.post(url, data=sent, content_type="application/json")
+            assert res.status_code == 200, res.content
+            return [opens_for_good(link) for link in excel_photos(self.tenant)]
+
+        for value in (*longer_answers(other), [other], {"url": other}, [{"url": other}]):
+            assert photos_after(value) == [mine], value
+        answer = self._blob("answer")
+        assert photos_after(answer) == [mine, answer]
 
     # -- what must keep working -------------------------------------------
 

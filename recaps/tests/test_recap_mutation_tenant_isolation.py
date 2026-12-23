@@ -33,6 +33,7 @@ from asgiref.sync import sync_to_async
 from ambassadors.models import FileType
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
 from recaps import models as recap_models
+from utils.uploaded_files import upload_name
 
 
 # ── Mutations under test ──────────────────────────────────────────────
@@ -415,7 +416,7 @@ class TestRecapMutationTenantIsolation(AmbassadorsGraphQLTestCase):
 
         result = await self._execute_mutation_authenticated(
             ADD_RECAP_FILE_MUTATION,
-            {"recapId": str(recap.id), "file": "recaps/x/1-photo.jpg"},
+            {"recapId": str(recap.id), "file": upload_name(self.client_user.pk, "recaps/x", ".jpg")},
             self.client_user,
             self.endpoint_path,
         )
@@ -437,7 +438,7 @@ class TestRecapMutationTenantIsolation(AmbassadorsGraphQLTestCase):
 
         result = await self._execute_mutation_authenticated(
             ADD_RECAP_FILE_MUTATION,
-            {"recapId": str(recap.id), "file": "recaps/x/1-photo.jpg"},
+            {"recapId": str(recap.id), "file": upload_name(self.client_user.pk, "recaps/x", ".jpg")},
             self.client_user,
             self.endpoint_path,
         )
@@ -457,7 +458,7 @@ class TestRecapMutationTenantIsolation(AmbassadorsGraphQLTestCase):
 
         result = await self._execute_mutation_authenticated(
             ADD_CUSTOM_RECAP_FILE_MUTATION,
-            {"customRecapId": str(recap.id), "file": "recaps/x/1-photo.jpg"},
+            {"customRecapId": str(recap.id), "file": upload_name(self.client_user.pk, "recaps/x", ".jpg")},
             self.client_user,
             self.endpoint_path,
         )

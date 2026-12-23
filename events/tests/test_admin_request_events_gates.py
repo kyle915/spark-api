@@ -263,12 +263,44 @@ class TestAdminRequestEventsGates(AmbassadorsGraphQLTestCase):
                 IMPORT,
                 {"input": {
                     "tenantId": str(self.tenant_b.id),
-                    "file": "https://storage.googleapis.com/b/requests/x.xlsx",
+                    "file": "requests/batch-uploads/x.xlsx",
                 }},
                 self.staff,
             )
         # Past the tenant gate: it reads the (empty, stubbed) file.
         download.assert_called_once()
+        assert payload["message"] == "Batch file not found.", payload
+
+    @pytest.mark.asyncio
+    async def test_import_batch_reads_only_an_upload_of_the_caller(self):
+        from utils.uploaded_files import FILE_REFUSED, upload_name
+
+        client = await sync_to_async(self.create_user)(
+            "evg-client", "evg-client@test.com", self.roles["client"]
+        )
+        await sync_to_async(self.create_tenanted_user)(client, self.tenant_a)
+        mine = upload_name(client.pk, "uploads", ".xlsx")
+        with patch(
+            "events.mutations.download_blob_bytes", return_value=b""
+        ) as download:
+            for name in (
+                "requests/batch-uploads/x.xlsx",
+                "recaps/exports/all.xlsx",
+                upload_name(self.staff.pk, "uploads", ".xlsx"),
+            ):
+                payload = await self._run(
+                    IMPORT,
+                    {"input": {"tenantId": str(self.tenant_a.id), "file": name}},
+                    client,
+                )
+                assert payload["message"] == FILE_REFUSED, payload
+            download.assert_not_called()
+            payload = await self._run(
+                IMPORT,
+                {"input": {"tenantId": str(self.tenant_a.id), "file": mine}},
+                client,
+            )
+        download.assert_called_once_with(mine)
         assert payload["message"] == "Batch file not found.", payload
 
     # ── request store manager ────────────────────────────────────────

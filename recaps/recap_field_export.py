@@ -63,7 +63,8 @@ from recaps.recap_sheet_export import (
     _store_location,
     _values_by_field_name,
 )
-from utils.gcs import extract_blob_name_from_url, public_url
+from utils.gcs import public_url
+from utils.stored_links import recap_file_key
 
 # Files have a history of landing in the WRONG category — Girl Beer receipts
 # filed themselves under a photo category until the positional-sentinel
@@ -208,7 +209,7 @@ def _file_rows_for(recap, *, resolve_heic: bool = True) -> list[dict]:
     """Every file attached to one recap, with a public URL.
 
     ``CustomRecapFile.url`` stores the blob NAME, not a full URL, so it goes
-    through ``extract_blob_name_from_url`` → ``public_url`` — the same pair the
+    through ``recap_file_key`` → ``public_url`` — the same pair the
     check-in page uses to build display URLs. Never hand-concatenate a bucket
     path; the helper owns that.
 
@@ -231,7 +232,7 @@ def _file_rows_for(recap, *, resolve_heic: bool = True) -> list[dict]:
         if not stored:
             unlinkable += 1
             continue
-        blob = extract_blob_name_from_url(stored)
+        blob = recap_file_key(stored)
         if resolve_heic:
             try:
                 blob = display_blob_name(blob) or blob

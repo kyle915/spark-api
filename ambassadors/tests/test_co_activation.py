@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 from io import BytesIO
+from typing import Any
 
 import pytest
 from django.core.management import call_command
@@ -29,7 +30,13 @@ from events.models import (
     Retailer,
 )
 from recaps import co_activation
-from recaps.models import CustomField, CustomRecap, CustomRecapTemplate, FileType
+from recaps.models import (
+    CustomField,
+    CustomFieldValue,
+    CustomRecap,
+    CustomRecapTemplate,
+    FileType,
+)
 from recaps.pdf import build_recap_pdf_html
 from recaps.queries import CustomRecapQueriesService
 from tenants.brand_groups import build_brand_group_compare, user_can_compare
@@ -189,6 +196,19 @@ class TestCoActivation(_CoActivationBase):
 
         assert co_activation.co_activation_brand_names(host) == ["FAMUS Energy"]
         assert co_activation.co_activation_brand_names(slice_recap) == ["Wook Water"]
+
+    def test_an_answer_cannot_name_a_photo_from_another_shift(self):
+        field = _field(self.fm_tpl, "single cans")
+        for sent, kept in (
+            ("recap_files/checkin/some-other-event/a.jpg", False),
+            (self._blob("answer"), True),
+        ):
+            entry: dict[str, Any] = self._famus_entry()
+            entry["fieldValues"][1]["value"] = sent
+            assert entry["fieldValues"][1]["customFieldId"] == str(field.id)
+            self._submit([entry])
+            values = CustomFieldValue.objects.filter(custom_field=field)
+            assert [row.value for row in values] == ([sent] if kept else [])
 
     def test_a_famus_slice_without_a_signature_is_refused(self):
         from recaps.signoff import SignoffIncomplete

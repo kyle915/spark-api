@@ -19,7 +19,8 @@ from ambassadors import types as ambassador_types
 from tenants import types as tenant_types
 from . import models
 from asgiref.sync import sync_to_async
-from utils.gcs import public_url, extract_blob_name_from_url
+from utils.gcs import public_url
+from utils.stored_links import answer_file_key, recap_file_key
 from .heic_conversion import display_blob_name, is_heic_blob
 from .recap_types import recap_type_key
 from . import metric_mapping
@@ -1232,7 +1233,7 @@ class RecapFile(Node):
             blob = field_file.name
         except Exception:
             blob = str(field_file)
-        blob_name = extract_blob_name_from_url(blob)
+        blob_name = recap_file_key(blob)
         return public_url(blob_name)
 
     @strawberry.field(name="displayUrl")
@@ -1261,7 +1262,7 @@ class RecapFile(Node):
             blob = field_file.name
         except Exception:
             blob = str(field_file)
-        blob_name = extract_blob_name_from_url(blob)
+        blob_name = recap_file_key(blob)
         # Rewrite HEIC → .jpg sibling in-process. Do NOT HEAD GCS here:
         # a Liquid Death recap can have dozens of HEICs and those
         # round-trips serialized the whole GraphQL response. Conversion
@@ -2355,7 +2356,7 @@ class CustomRecap(Node):
                 blob = field_file.name
             except Exception:
                 blob = str(field_file)
-            blob_name = extract_blob_name_from_url(blob)
+            blob_name = recap_file_key(blob)
             if not blob_name:
                 return None
             url = public_url(blob_name)
@@ -2702,22 +2703,11 @@ class CustomRecap(Node):
 
 # Custom-field IMAGE answers store a raw blob key in ``value`` and the web
 # app used to prepend the bucket URL itself — which stops working once the
-# bucket is private. ``mediaUrl`` resolves such a value server-side. Only
-# recap upload keys qualify, so a free-text answer (or a key pasted from
-# another prefix like documents/) never mints a media URL.
-_MEDIA_VALUE_RE = re.compile(
-    r"^(recaps|recap_files)/[A-Za-z0-9._/%-]+\.[A-Za-z0-9]{2,5}$"
-)
-
-
+# bucket is private. ``mediaUrl`` resolves such a value server-side, for the
+# same answers that a save checks (``answer_file_key``).
 def custom_field_value_media_url(value: str | None) -> str | None:
-    raw = (value or "").strip()
-    if not raw:
-        return None
-    blob = extract_blob_name_from_url(raw) if "://" in raw else raw.lstrip("/")
-    if not blob or ".." in blob or not _MEDIA_VALUE_RE.match(blob):
-        return None
-    return public_url(display_blob_name(blob))
+    blob = answer_file_key(value)
+    return public_url(display_blob_name(blob)) if blob else None
 
 
 @strawberry_django.type(models.CustomFieldValue)
@@ -2806,7 +2796,7 @@ class CustomRecapFile(Node):
             blob = field_file.name
         except Exception:
             blob = str(field_file)
-        blob_name = extract_blob_name_from_url(blob)
+        blob_name = recap_file_key(blob)
         return public_url(blob_name)
 
     @strawberry.field(name="displayUrl")
@@ -2835,7 +2825,7 @@ class CustomRecapFile(Node):
             blob = field_file.name
         except Exception:
             blob = str(field_file)
-        blob_name = extract_blob_name_from_url(blob)
+        blob_name = recap_file_key(blob)
         # Rewrite HEIC → .jpg sibling in-process. Do NOT HEAD GCS here:
         # a Liquid Death recap can have dozens of HEICs and those
         # round-trips serialized the whole GraphQL response. Conversion

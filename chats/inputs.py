@@ -11,8 +11,7 @@ class ChatAttachmentInput(SparkGraphQLInput):
 
     `file` is the GCS blob path (or full URL) the client already
     uploaded via the `getUploadUrl` → PUT flow — exactly the same
-    mechanism recap photos use. The server stores the blob name and
-    serves it back via the non-signed public URL.
+    mechanism recap photos use. It has to be the caller's own upload.
 
     `kind` is one of image | pdf | file; if omitted the server infers
     it from `content_type` / the filename extension.

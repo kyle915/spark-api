@@ -1320,7 +1320,7 @@ def _build_plan_results_uncached(
         if ch == "product_seeding":
             from events.case_drop_proof import extract_delivery_proof
 
-            drop_proof = extract_delivery_proof(getattr(req, "notes", None))
+            drop_proof = extract_delivery_proof(getattr(req, "notes", None), req.id)
             if drop_proof and drop_proof.get("photoUrl"):
                 proof_caption = (
                     drop_proof.get("note")

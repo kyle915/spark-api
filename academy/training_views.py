@@ -38,6 +38,12 @@ from academy.readiness import (
 from documents.models import AmbassadorDocument, DocumentStatus
 from utils.abuse.identity import client_ip as abuse_client_ip
 from utils.abuse.limiter import hit as abuse_hit
+from utils.stored_links import (
+    BRAND_HELP_FOLDERS,
+    CATALOG_PICTURE_FOLDERS,
+    healed_link,
+    saved_file_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -123,7 +129,7 @@ def _resource_payload(res) -> dict:
         "kind": res.kind,
         "title": res.title,
         "description": res.description,
-        "url": res.url,
+        "url": healed_link(res.url, BRAND_HELP_FOLDERS),
         "embedUrl": embed_url(res.url) if res.kind == "video" else None,
         "metaLabel": res.meta_label,
     }
@@ -134,7 +140,6 @@ def _brand_kit_payload(tenant) -> dict:
     from tenants.brand_kit import _format_msrp, effective_target_msrp
     from tenants.brand_kit_studio import extract_ideal_setup_from_tenant
     from tenants.models import normalize_shopper_faqs
-    from utils.gcs import extract_blob_name_from_url, public_url
 
     skus: list[dict] = []
     products = (
@@ -143,15 +148,13 @@ def _brand_kit_payload(tenant) -> dict:
         .order_by("product_type__name", "name", "id")[:80]
     )
     for p in products:
-        blob = getattr(p.image, "name", None) if p.image else None
-        img_url = public_url(extract_blob_name_from_url(blob)) if blob else None
         skus.append(
             {
                 "id": str(p.id),
                 "name": p.name or "",
                 "category": getattr(p.product_type, "name", None) if p.product_type_id else None,
                 "description": (p.description or "").strip(),
-                "imageUrl": img_url,
+                "imageUrl": saved_file_url(p.image, CATALOG_PICTURE_FOLDERS),
             }
         )
 

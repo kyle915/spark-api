@@ -325,7 +325,7 @@ class TestInsightsBatchSchema(AmbassadorsGraphQLTestCase):
             "recaps.photo_gallery.public_url", lambda blob: f"https://cdn.test/{blob}"
         )
         monkeypatch.setattr(
-            "recaps.photo_gallery.extract_blob_name_from_url", lambda blob: blob
+            "recaps.photo_gallery.recap_file_key", lambda blob: blob
         )
         def _seed():
             live = self._recap(day=5)

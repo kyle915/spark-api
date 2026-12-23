@@ -37,6 +37,7 @@ from sales_assist.models import (
     SalesAssistDraft,
     SalesProfile,
 )
+from utils.tests.media_links import opens_for_good, turn_on
 
 TODAY = date(2026, 11, 18)
 Q3 = (date(2026, 7, 1), date(2026, 9, 30))
@@ -354,6 +355,24 @@ class TestSalesAssist(AmbassadorsGraphQLTestCase):
             again = runner.run_renewals(apply=True, today=TODAY, client=client)
         assert again["rows"][0]["status"] == "skipped"
         assert len(session.writes) == 2
+
+    def test_photo_links_in_the_note_do_not_run_out(self):
+        turn_on(self.settings)
+        photo = recap_models.CustomRecapFile.objects.create(
+            name="table.jpg", url="recap_files/table.jpg", created_by=self.sys,
+            custom_recap=recap_models.CustomRecap.objects.filter(tenant=self.volt).first(),
+            file_type=recap_models.FileType.objects.create(name="Image", created_by=self.sys),
+        )
+        recap_models.RecapPhotoStaffPick.objects.create(
+            custom_recap_file=photo, choice="pinned"
+        )
+        client, session = self._close()
+        post, _sent = self._ai_router(renewal=self._grounded_paragraph)
+        with patch("utils.ai_text._post_json", side_effect=post):
+            runner.run_renewals(apply=True, today=TODAY, client=client)
+        note = session.writes[0][2]["note"]
+        (link,) = re.findall(r"- (https://\S+/media/o/\S+)", note)
+        assert opens_for_good(link) == "recap_files/table.jpg"
 
     def test_marker_in_close_prevents_a_duplicate_even_without_the_audit_row(self):
         key = f"renewal:{self.volt.id}:2026-07-01:2026-09-30"

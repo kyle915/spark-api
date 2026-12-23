@@ -74,12 +74,9 @@ from utils.torch_public_form_sheet import (
     append_torch_public_form_row,
     append_torch_request_row,
 )
-from utils.gcs import (
-    delete_blob,
-    download_blob_bytes,
-    extract_blob_name_from_url,
-    upload_bytes,
-)
+from utils.gcs import delete_blob, download_blob_bytes, upload_bytes
+from utils.stored_links import CATALOG_PICTURE_FOLDERS
+from utils.uploaded_files import file_sender, spare_file_key
 from tenants.models import Tenant
 from events.batch_requests import (
     build_request_batch_template_xlsx,
@@ -2363,9 +2360,11 @@ class ProductMutations:
         input: inputs.CreateProductInput,
     ) -> types.ProductDetailResponse:
         """Create a new product."""
-        if input.image:
-            input.image = extract_blob_name_from_url(input.image)
         try:
+            if input.image:
+                input.image = (await file_sender(info)).file(
+                    input.image, CATALOG_PICTURE_FOLDERS
+                )
             # Product type is optional — fall back to the tenant's default.
             if not input.product_type_id:
                 input.product_type_id = await _resolve_default_product_type_id(
@@ -2417,12 +2416,22 @@ class ProductMutations:
                 old_image_path = (
                     existing_product.image.name if existing_product.image else None
                 )
-                input.image = extract_blob_name_from_url(input.image)
+                if input.image:
+                    input.image = (await file_sender(info)).file(
+                        input.image, CATALOG_PICTURE_FOLDERS, saved=[old_image_path]
+                    )
             except models.Product.DoesNotExist:
                 return build_mutation_response(
                     types.ProductDetailResponse,
                     success=False,
                     message="Product not found.",
+                    input_obj=input,
+                )
+            except GraphQLError as e:
+                return build_mutation_response(
+                    types.ProductDetailResponse,
+                    success=False,
+                    message=str(e),
                     input_obj=input,
                 )
 
@@ -2452,7 +2461,11 @@ class ProductMutations:
 
             new_image_path = product.image.name if product.image else None
             if new_image_path and old_image_path and new_image_path != old_image_path:
-                delete_blob(old_image_path)
+                old_blob = await sync_to_async(spare_file_key)(
+                    old_image_path, CATALOG_PICTURE_FOLDERS
+                )
+                if old_blob:
+                    delete_blob(old_blob)
 
             return build_mutation_response(
                 types.ProductDetailResponse,
@@ -2633,10 +2646,13 @@ class ProductMutations:
                     )
 
             image_path = product.image.name if product.image else None
-            if image_path:
-                delete_blob(image_path)
-
             await sync_to_async(product.delete)()
+            old_blob = await sync_to_async(spare_file_key)(
+                image_path, CATALOG_PICTURE_FOLDERS
+            )
+            if old_blob:
+                delete_blob(old_blob)
+
             return build_mutation_response(
                 types.ProductDetailResponse,
                 success=True,
@@ -4431,10 +4447,9 @@ class RequestMutations:
                 else None
             )
 
-            blob_name = extract_blob_name_from_url(input.file)
-            if not blob_name:
-                raise GraphQLError("Invalid file path.")
-
+            blob_name = (await file_sender(info)).file(
+                input.file, ("uploads/", "requests/batch-uploads/")
+            )
             file_bytes = await sync_to_async(download_blob_bytes)(blob_name)
             if not file_bytes:
                 raise GraphQLError("Batch file not found.")

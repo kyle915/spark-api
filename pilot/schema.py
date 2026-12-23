@@ -105,6 +105,7 @@ from pilot.pos import (
     record_crew_purchase_adjustment,
     resolve_pos_sales_row,
 )
+from pilot.proof_links import proof_link
 from pilot.recap_outcomes import count_open_recaps
 from pilot.subscriptions import (
     approve_overage_or_volume_band,
@@ -147,6 +148,7 @@ from utils.graphql.permissions import (
     _is_admin_access,
     resolve_request_user_access,
 )
+from utils.stored_links import healed_values
 
 
 def _opt_date(val: str | None) -> date | None:
@@ -1198,41 +1200,6 @@ def _selected_subfields(info: strawberry.Info) -> frozenset[str] | None:
     return frozenset(names) if names else None
 
 
-def _resolve_evidence_proof_url(ev) -> str:
-    """Resolve a CostEvidenceLink proof URL or recap_file blob key via media_url()."""
-    from utils.gcs import extract_blob_name_from_url
-    from utils.private_media import media_url
-
-    raw = (getattr(ev, "proof_url", None) or "").strip()
-    bucket = (getattr(settings, "GS_BUCKET_NAME", "") or "").strip()
-    if raw:
-        if raw.startswith(("http://", "https://")):
-            is_app_media = "/api/public/media/" in raw
-            is_own_gcs = bool(bucket and f"storage.googleapis.com/{bucket}/" in raw)
-            if is_app_media or is_own_gcs:
-                blob = extract_blob_name_from_url(raw)
-                if blob:
-                    return media_url(blob) or raw
-            return raw
-        blob = extract_blob_name_from_url(raw)
-        if blob:
-            return media_url(blob) or raw
-        return raw
-
-    if getattr(ev, "recap_file_id", None) and getattr(ev, "recap_file", None):
-        file_field = getattr(ev.recap_file, "url", None)
-        raw_blob = (getattr(file_field, "name", None) or "").strip()
-        if not raw_blob and isinstance(file_field, str):
-            raw_blob = file_field.strip()
-        if not raw_blob:
-            return ""
-        blob = extract_blob_name_from_url(raw_blob)
-        if blob:
-            return media_url(blob) or raw_blob
-        return raw_blob
-    return ""
-
-
 @strawberry.type
 class PilotQueries:
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
@@ -1585,7 +1552,12 @@ class PilotQueries:
                         status=r.status,
                         error_code=r.error_code,
                         message=r.message,
-                        raw_row_json=json.dumps(r.raw_row or {}),
+                        raw_row_json=json.dumps(
+                            healed_values(
+                                r.raw_row or {},
+                                (f"provider-submissions/tenant-{access.tenant.id}/",),
+                            )
+                        ),
                         normalized_row_json=json.dumps(
                             r.normalized_row or {}, default=str
                         ),
@@ -1729,7 +1701,7 @@ class PilotQueries:
                                         )
                                         or "Receipt proof"
                                     ),
-                                    proof_url=_resolve_evidence_proof_url(ev),
+                                    proof_url=proof_link(ev),
                                     verified_amount=(
                                         str(ev.verified_amount)
                                         if ev.verified_amount is not None

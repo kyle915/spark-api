@@ -74,6 +74,8 @@ from utils.graphql.permissions import (
     _is_admin_access,
     resolve_request_user_access,
 )
+from utils.stored_links import BRAND_HELP_FOLDERS, healed_link, link_to_save
+from utils.uploaded_files import file_sender
 
 logger = logging.getLogger(__name__)
 
@@ -332,7 +334,7 @@ def _build_studio_sync(
             kind=r.kind or "link",
             title=r.title or "",
             description=r.description or "",
-            url=r.url or "",
+            url=healed_link(r.url, BRAND_HELP_FOLDERS) or "",
             embed_url=embed_url(r.url) if r.kind == "video" else None,
             meta_label=r.meta_label or "",
             published=bool(r.published),
@@ -675,7 +677,15 @@ class BrandTrainingStudioMutations:
                 client_mutation_id=input.client_mutation_id,
             )
         title = " ".join((input.title or "").split())[:200]
-        url = (input.url or "").strip()[:500]
+        typed_url = (input.url or "").strip()
+        if len(typed_url) > 500:
+            return TrainingStudioMutationResponse(
+                success=False,
+                message="URL must be 500 characters or fewer.",
+                client_mutation_id=input.client_mutation_id,
+            )
+        # The upload form hands us a link that lasts a day: keep a lasting one.
+        url = link_to_save(typed_url, BRAND_HELP_FOLDERS, 500)
         if not title or not url:
             return TrainingStudioMutationResponse(
                 success=False,
@@ -700,14 +710,24 @@ class BrandTrainingStudioMutations:
                     client_mutation_id=input.client_mutation_id,
                 )
 
+        sender = await file_sender(info)
+
         def _save() -> tuple[bool, str, BrandTrainingStudioDto]:
             hub = ensure_hub_for_tenant(tenant)
             desc = (input.description or "").replace("\r", "").strip()[:1000]
             meta = " ".join((input.meta_label or "").split())[:60]
+            res = None
             if res_pk is not None:
                 res = TrainingResource.objects.filter(pk=res_pk, hub_id=hub.id).first()
                 if res is None:
                     return False, "Training resource not found.", _build_studio_sync(tenant, is_admin=is_admin)
+            try:
+                sender.address(
+                    typed_url, BRAND_HELP_FOLDERS, saved=[res.url] if res else []
+                )
+            except GraphQLError as exc:
+                return False, exc.message, _build_studio_sync(tenant, is_admin=is_admin)
+            if res is not None:
                 res.kind = kind
                 res.title = title
                 res.description = desc

@@ -21,7 +21,8 @@ from recaps.tenant_overview import (
     tenant_market_performance,
 )
 from recaps.types import _is_image_url, _is_paperwork_file
-from utils.gcs import extract_blob_name_from_url, public_url
+from utils.gcs import public_url
+from utils.stored_links import recap_file_key
 
 MAX_PHOTOS = 12
 # Look at more files than we show: receipts, PDFs and videos are skipped.
@@ -31,7 +32,7 @@ _PHOTO_SCAN_LIMIT = 150
 def _photo_url(recap_file) -> str | None:
     field_file = getattr(recap_file, "url", None) or getattr(recap_file, "file", None)
     blob = getattr(field_file, "name", None) or (str(field_file) if field_file else "")
-    blob_name = extract_blob_name_from_url(blob)
+    blob_name = recap_file_key(blob)
     if not blob_name:
         return None
     url = public_url(blob_name)

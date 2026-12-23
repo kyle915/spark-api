@@ -1,16 +1,15 @@
 """Private storage with signed reads.
 
-Today the bucket is public-read (``allUsers:objectViewer``) and every
-stored-object URL the API hands out is a plain
-``https://storage.googleapis.com/<bucket>/<key>`` link: anyone holding a key
-can fetch recap photos, receipts, BA documents, chat attachments.
-
-This module lets the bucket be made private without breaking any reader.
+The bucket is private and stays private: a plain
+``https://storage.googleapis.com/<bucket>/<key>`` address opens for nobody. A
+link made here is the only way for a reader to open a file, so a caller must
+first check that the reader may see it (``utils.stored_links`` for what is
+saved, ``utils.uploaded_files`` for what is sent in).
 
 * ``media_url(blob)`` is what every serving path calls (``utils.gcs.public_url``
-  delegates here). With ``PRIVATE_MEDIA_ENABLED`` off it returns the old public
-  URL, byte for byte. With it on, any key outside ``PUBLIC_PREFIXES`` becomes an
-  opaque app URL::
+  delegates here). In production ``PRIVATE_MEDIA_ENABLED`` is on and every key
+  becomes an opaque app URL (off, for local work and tests, it returns the plain
+  address)::
 
       {PUBLIC_API_BASE_URL}/api/public/media/o/<token>/<original-filename>
 
@@ -35,11 +34,12 @@ Two token lifetimes:
   window (stable cache key for browsers and RN ``<Image>``).
 * **durable** (``durable=True``): no expiry. For links written somewhere that is
   read later — client spreadsheets/CSVs, emailed links, printed exports.
-  Revoked by retiring the signing key (see ``PRIVATE_MEDIA_TOKEN_KEYS``).
+  These must keep opening, so the key derived from SECRET_KEY always stays in
+  the keyring for checking (see ``_keyring``). To stop one link, move its file.
 
-Public catalog assets (``PUBLIC_PREFIXES``) keep direct public URLs while
-``PRIVATE_MEDIA_DIRECT_PUBLIC_PREFIXES`` is on. Turn that off before removing
-``allUsers`` from the bucket; they then get durable tokens too.
+Catalog pictures (``PUBLIC_PREFIXES``) appear on public pages and in emails, so
+they always get durable tokens. ``PRIVATE_MEDIA_DIRECT_PUBLIC_PREFIXES`` has to
+be off in production: it would hand out plain addresses, which do not open.
 """
 
 from __future__ import annotations
@@ -74,6 +74,7 @@ PUBLIC_PREFIXES: tuple[str, ...] = (
 _THUMB_PREFIX = "thumbs/"
 _WINDOW_SECONDS_DEFAULT = 12 * 3600
 _SIG_BYTES = 16  # 128-bit truncated HMAC-SHA256
+_DERIVED_KID = "s0"
 
 
 # ---------------------------------------------------------------------------
@@ -99,14 +100,28 @@ def _api_base() -> str:
     return (base or "").rstrip("/")
 
 
+def _derived_key() -> tuple[str, bytes]:
+    """The built-in key, derived from SECRET_KEY."""
+    return (
+        _DERIVED_KID,
+        hmac.new(
+            str(settings.SECRET_KEY).encode(),
+            b"spark-private-media-v1",
+            hashlib.sha256,
+        ).digest(),
+    )
+
+
 def _keyring() -> list[tuple[str, bytes]]:
     """``[(kid, key), ...]``; the first entry signs, every entry verifies.
 
     ``PRIVATE_MEDIA_TOKEN_KEYS="k2:<secret>,k1:<secret>"``. Rotation: prepend a
-    new key (old links keep working), later drop the old one (every link it
-    signed — including durable ones — stops working). When unset, a key is
-    derived from SECRET_KEY (kid ``s0``); rotating SECRET_KEY then revokes all
-    media links along with sessions.
+    new key (old links keep working); dropping a key later stops every link it
+    signed, lasting ones included.
+
+    The key derived from SECRET_KEY (kid ``s0``) signs while no dedicated key is
+    set. It is always the last entry, so links it signed keep working once a
+    dedicated key takes over. Only changing SECRET_KEY itself stops them.
     """
     raw = getattr(settings, "PRIVATE_MEDIA_TOKEN_KEYS", "") or ""
     ring: list[tuple[str, bytes]] = []
@@ -119,13 +134,7 @@ def _keyring() -> list[tuple[str, bytes]]:
         secret = secret.strip()
         if kid and secret and "." not in kid and "/" not in kid:
             ring.append((kid, secret.encode()))
-    if not ring:
-        derived = hmac.new(
-            str(settings.SECRET_KEY).encode(),
-            b"spark-private-media-v1",
-            hashlib.sha256,
-        ).digest()
-        ring.append(("s0", derived))
+    ring.append(_derived_key())
     return ring
 
 
@@ -210,10 +219,14 @@ def verify_token(
     if len(parts) != 3:
         raise TokenError("malformed")
     kid, payload, sig = parts
-    key = dict(_keyring()).get(kid)
-    if key is None:
+    # Every key with this id: a dedicated key may have been named ``s0`` too.
+    keys = [key for name, key in _keyring() if name == kid]
+    if not keys:
         raise TokenError("unknown key")
-    if not hmac.compare_digest(_sign(key, kid, payload), sig):
+    given = sig.encode()
+    if not any(
+        hmac.compare_digest(_sign(key, kid, payload).encode(), given) for key in keys
+    ):
         raise TokenError("bad signature")
     try:
         data = json.loads(_b64d(payload))
@@ -234,7 +247,10 @@ def token_from_url(url: str | None) -> str | None:
     """The token segment of a ``/api/public/media/o/<token>[/name]`` URL."""
     if not url:
         return None
-    path = urlparse(str(url)).path if "://" in str(url) else str(url)
+    try:
+        path = urlparse(str(url)).path if "://" in str(url) else str(url)
+    except ValueError:  # not an address at all, e.g. "https://[x"
+        return None
     idx = path.find(MEDIA_PATH_PREFIX)
     if idx < 0:
         return None

@@ -26,7 +26,8 @@ from django.utils import timezone
 from graphql import GraphQLError
 
 from chats import models
-from utils.gcs import extract_blob_name_from_url
+from utils.stored_links import CHAT_FILE_FOLDERS
+from utils.uploaded_files import FileSender
 from utils.graphql.permissions import (
     resolve_request_user_access,
     IGNITE_EMAIL_DOMAIN,
@@ -66,17 +67,17 @@ def infer_attachment_kind(
     return models.ChatMessageAttachment.KIND_FILE
 
 
-def _normalize_attachment_inputs(attachment_inputs) -> list[dict]:
+def _normalize_attachment_inputs(attachment_inputs, sender: FileSender) -> list[dict]:
     """Turn raw GraphQL attachment inputs into clean kwargs dicts for
-    ChatMessageAttachment rows. Strips signed-URL noise off the blob,
-    infers kind, and drops entries with no resolvable blob path.
+    ChatMessageAttachment rows. Infers kind, drops entries with no file,
+    and refuses a file that ``sender`` did not upload.
     Pure (no DB / async) so it can run inside the write transaction."""
     rows: list[dict] = []
     for a in attachment_inputs or []:
         raw = getattr(a, "file", None)
-        blob = extract_blob_name_from_url(raw) if raw else None
-        if not blob:
+        if not raw:
             continue
+        blob = sender.file(raw, CHAT_FILE_FOLDERS)
         rows.append(
             {
                 "file": blob,

@@ -25,7 +25,13 @@ from recaps.pdf import (
     is_image_bytes,
     should_embed_recap_file,
 )
-from utils.gcs import download_blob_bytes, extract_blob_name_from_url, public_url
+from utils.gcs import download_blob_bytes, public_url
+from utils.stored_links import (
+    CATALOG_PICTURE_FOLDERS,
+    answer_file_key,
+    recap_file_key,
+    saved_file_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -148,14 +154,14 @@ def _public_ba_name(recap) -> str:
 
 
 def _file_raw_public_url(blob) -> str | None:
-    blob_name = extract_blob_name_from_url(str(blob or ""))
+    blob_name = recap_file_key(str(blob or ""))
     if not blob_name:
         return None
     return public_url(blob_name)
 
 
 def _file_public_url(blob) -> str | None:
-    blob_name = extract_blob_name_from_url(str(blob or ""))
+    blob_name = recap_file_key(str(blob or ""))
     if not blob_name:
         return None
     return public_url(display_blob_name(blob_name) or blob_name)
@@ -182,10 +188,7 @@ def _tenant_logo_url(tenant) -> str | None:
         and "/api/public/media/" not in blob_str
     ):
         return blob_str
-    blob_name = extract_blob_name_from_url(blob_str)
-    if not blob_name:
-        return None
-    return public_url(blob_name)
+    return saved_file_url(blob_str, CATALOG_PICTURE_FOLDERS)
 
 
 def tenant_brand_payload(tenant) -> dict | None:
@@ -357,7 +360,7 @@ def recap_to_public_dict(kind: str, recap) -> dict[str, Any]:
                         None if is_image or signature else shared_answer(cf.name, raw)
                     ),
                     "imageUrl": signature
-                    or (_file_public_url(raw) if is_image and raw else None),
+                    or (_file_public_url(answer_file_key(raw)) if is_image else None),
                 }
             )
         sold = sampled = spend = None
@@ -466,7 +469,7 @@ def _legacy_image_candidates(recap) -> list[tuple[object, str]]:
     for rf in recap.recap_files.all():
         if not should_embed_recap_file(rf):
             continue
-        blob_name = extract_blob_name_from_url(str(rf.file))
+        blob_name = recap_file_key(str(rf.file))
         if blob_name:
             out.append((rf, blob_name))
     return out
@@ -477,7 +480,7 @@ def _custom_image_candidates(recap) -> tuple[list[tuple[object, str]], list[tupl
     for crf in recap.custom_recap_files.all():
         if not should_embed_recap_file(crf):
             continue
-        blob_name = extract_blob_name_from_url(str(crf.url))
+        blob_name = recap_file_key(str(crf.url))
         if blob_name:
             candidates.append((crf, blob_name))
 
@@ -493,7 +496,7 @@ def _custom_image_candidates(recap) -> tuple[list[tuple[object, str]], list[tupl
             continue
         if raw in seen:
             continue
-        blob_name = extract_blob_name_from_url(raw)
+        blob_name = answer_file_key(raw)
         if not blob_name:
             continue
         seen.add(raw)

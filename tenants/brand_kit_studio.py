@@ -64,12 +64,19 @@ from utils.ai_telemetry import (
 from utils.gcs import (
     IMAGE_CACHE_CONTROL,
     download_blob_bytes,
-    extract_blob_name_from_url,
     public_url,
     upload_bytes,
 )
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import user_grants_ignite_admin
+from utils.stored_links import (
+    BRAND_HELP_FOLDERS,
+    BRAND_PICTURE_FOLDERS,
+    CATALOG_PICTURE_FOLDERS,
+    healed_link,
+    saved_file_key,
+    saved_file_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -299,6 +306,20 @@ def _check_studio_availability() -> tuple[bool, str | None]:
     return True, None
 
 
+def _saved_picture_url(payload: dict[str, Any]) -> str:
+    """A lasting link for a saved studio picture, built from its file key.
+
+    The saved ``imageUrl`` is used only when there is no key: it may be a plain
+    address in our bucket, which does not open any more.
+    """
+    url = saved_file_url(
+        payload.get("blobName"), CATALOG_PICTURE_FOLDERS, durable=True
+    )
+    return url or healed_link(
+        str(payload.get("imageUrl") or "").strip(), BRAND_PICTURE_FOLDERS
+    )
+
+
 def extract_ideal_setup_from_tenant(tenant: Tenant) -> tuple[str | None, str]:
     """Return ``(image_url, note)`` for the tenant's Ideal Tasting Table Setup card."""
     rows = normalize_checkin_resources(getattr(tenant, "checkin_resources", None))
@@ -310,7 +331,7 @@ def extract_ideal_setup_from_tenant(tenant: Tenant) -> tuple[str | None, str]:
             or "tasting table" in label
             or "ideal setup" in label
         ):
-            url = (row.get("url") or "").strip()
+            url = healed_link((row.get("url") or "").strip(), BRAND_HELP_FOLDERS)
             if url:
                 return url, (row.get("note") or "").strip()
     return None, ""
@@ -367,7 +388,10 @@ def _record_previous_sku_blob(
             defaults={
                 "payload": {
                     "blobName": clean,
-                    "imageUrl": public_url(clean, durable=True) or "",
+                    "imageUrl": saved_file_url(
+                        clean, CATALOG_PICTURE_FOLDERS, durable=True
+                    )
+                    or "",
                     "savedAt": int(time.time()),
                 }
             },
@@ -389,10 +413,7 @@ def extract_previous_sku_blob(
         if row and isinstance(row.payload, dict):
             blob = str(row.payload.get("blobName") or "").strip()
             if blob:
-                url = str(row.payload.get("imageUrl") or "").strip() or (
-                    public_url(blob, durable=True) or ""
-                )
-                return blob, url
+                return blob, _saved_picture_url(row.payload)
     except Exception:  # noqa: BLE001
         logger.debug("brand_kit_studio previous SKU lookup skipped", exc_info=True)
     return None, ""
@@ -407,11 +428,7 @@ def extract_pitch_cover_from_tenant(tenant: Tenant) -> tuple[str | None, str]:
             source_hash=PITCH_COVER_SOURCE_HASH,
         ).first()
         if row and isinstance(row.payload, dict):
-            url = str(row.payload.get("imageUrl") or "").strip()
-            if not url:
-                blob = str(row.payload.get("blobName") or "").strip()
-                if blob:
-                    url = public_url(blob, durable=True) or ""
+            url = _saved_picture_url(row.payload)
             if url:
                 return url, str(row.payload.get("note") or "").strip()
     except Exception:  # noqa: BLE001
@@ -450,11 +467,7 @@ def extract_shelf_concept_from_tenant(tenant: Tenant) -> tuple[str | None, str, 
             source_hash=SHELF_CONCEPT_SOURCE_HASH,
         ).first()
         if row and isinstance(row.payload, dict):
-            url = str(row.payload.get("imageUrl") or "").strip()
-            if not url:
-                blob = str(row.payload.get("blobName") or "").strip()
-                if blob:
-                    url = public_url(blob, durable=True) or ""
+            url = _saved_picture_url(row.payload)
             if url:
                 return (
                     url,
@@ -891,7 +904,7 @@ def generate_sku_studio_packshot(
                 "Upload a phone photo of this bottle or can to generate a studio packshot.",
                 status=400,
             )
-        clean_blob = extract_blob_name_from_url(existing_blob)
+        clean_blob = saved_file_key(existing_blob, CATALOG_PICTURE_FOLDERS)
         raw_source = download_blob_bytes(clean_blob) if clean_blob else None
         if not raw_source:
             raise StudioGenerationError(
@@ -925,7 +938,8 @@ def generate_sku_studio_packshot(
     )
 
     previous_blob = (getattr(product.image, "name", None) or "").strip() if product.image else ""
-    previous_image_url = public_url(previous_blob, durable=True) if previous_blob else None
+    previous_key = saved_file_key(previous_blob, CATALOG_PICTURE_FOLDERS)
+    previous_image_url = public_url(previous_key, durable=True) if previous_key else None
 
     clean_png = _normalize_studio_packshot_png(generated_raw)
     ts = int(time.time())
@@ -1005,7 +1019,9 @@ def revert_sku_studio_packshot(
         "productId": str(product.id),
         "productName": product.name,
         "blobName": stored_blob,
-        "imageUrl": public_url(stored_blob, durable=True),
+        "imageUrl": saved_file_url(
+            stored_blob, CATALOG_PICTURE_FOLDERS, durable=True
+        ),
         "replacedBlobName": current_blob or None,
     }
 
@@ -1023,7 +1039,7 @@ def _load_sku_reference_images(
         blob = getattr(p.image, "name", None) if p.image else None
         if not blob:
             continue
-        clean_blob = extract_blob_name_from_url(blob)
+        clean_blob = saved_file_key(blob, CATALOG_PICTURE_FOLDERS)
         if not clean_blob:
             continue
         candidates.append((idx + 1, clean_blob))

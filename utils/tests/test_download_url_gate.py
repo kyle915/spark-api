@@ -1,19 +1,14 @@
 """
-getDownloadUrl: sign-in required on every schema that exposes it (it was
-open to anonymous callers). Spark admins (DB-backed) may ask for any object
-key; everyone else only for catalog/branding assets
-(``NON_ADMIN_DOWNLOAD_PREFIXES``). Keys that are URLs or carry ``.``/``..``
-segments are refused for everyone.
-
-No web or mobile screen calls getDownloadUrl today, so nothing legitimate
-loses access. No GCS call is made (the bucket is public; the resolver only
-formats a public URL).
+getDownloadUrl: sign-in required on every schema that exposes it. Staff may ask
+for any object key; everyone else only for a file they have just uploaded (the
+website asks for the address of a new training or prep file). Keys that are URLs
+or carry ``.``/``..`` segments are refused for everyone. No GCS call is made.
 """
 
 import pytest
 
 from tenants.tests.base import BaseGraphQLTestCase
-from utils.graphql.gcs_schema import normalize_download_path
+from utils.graphql.gcs_schema import build_upload_blob_name, normalize_download_path
 
 QUERY = """
 query Download($filePath: String!) {
@@ -104,11 +99,16 @@ class TestGetDownloadUrlGate(BaseGraphQLTestCase):
             "recap_files/x.pdf",
             "connecteam-imports/jobs/x.json",
             "uploads/x.png",
+            # Catalog pictures of a brand come with the brand, not by name.
+            "products/can.png",
+            "receipt-campaign-images/hero/x.webp",
+            "tenants/images/logo.png",
+            "training-assets/7/guide.pdf",
             # A traversal out of an allowed prefix is refused, not resolved.
             "products/../documents/w9.pdf",
         ],
     )
-    async def test_non_admin_refused_outside_allowlist(self, who, file_path):
+    async def test_others_are_refused_a_typed_name(self, who, file_path):
         user = self.client_user if who == "client" else self.ba_user
         for schema, path in self._schemas():
             result = await self._get(schema, path, file_path, user)
@@ -117,22 +117,19 @@ class TestGetDownloadUrlGate(BaseGraphQLTestCase):
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("who", ["client", "ba"])
-    @pytest.mark.parametrize(
-        "file_path",
-        [
-            "products/can.png",
-            "receipt-campaign-images/hero/x.webp",
-            "tenants/images/logo.png",
-        ],
-    )
-    async def test_non_admin_gets_catalog_assets(self, who, file_path):
-        user = self.client_user if who == "client" else self.ba_user
+    async def test_others_get_their_own_new_upload(self, who):
+        user, other = self.client_user, self.ba_user
+        if who == "ba":
+            user, other = other, user
+        path_sent = "products/training-7/1712-guide.pdf"
+        mine = build_upload_blob_name(path_sent, user.pk)
         for schema, path in self._schemas():
-            result = await self._get(schema, path, file_path, user)
+            result = await self._get(schema, path, mine, user)
             assert result.errors is None, (path, result.errors)
             assert result.data["getDownloadUrl"] == (
-                f"https://storage.googleapis.com/{BUCKET}/{file_path}"
+                f"https://storage.googleapis.com/{BUCKET}/{mine}"
             )
+            assert (await self._get(schema, path, mine, other)).errors, path
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

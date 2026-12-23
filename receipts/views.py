@@ -57,7 +57,8 @@ from receipts.tokens import (
 )
 from utils.abuse.identity import client_ip
 from utils.abuse.limiter import hit as limiter_hit
-from utils.gcs import extract_blob_name_from_url, public_url, upload_bytes
+from utils.gcs import upload_bytes
+from utils.stored_links import CATALOG_PICTURE_FOLDERS, saved_file_url
 
 logger = logging.getLogger(__name__)
 
@@ -585,8 +586,7 @@ def _campaign_brand_theme(campaign) -> tuple[str | None, dict[str, str] | None]:
     raw_img = getattr(tenant, "image", None) if tenant is not None else None
     if raw_img:
         try:
-            blob = extract_blob_name_from_url(str(raw_img))
-            brand_logo_url = public_url(blob) if blob else str(raw_img)
+            brand_logo_url = saved_file_url(raw_img, CATALOG_PICTURE_FOLDERS)
         except Exception:  # noqa: BLE001
             brand_logo_url = None
 
@@ -668,12 +668,8 @@ def _campaign_display_payload(campaign) -> dict[str, Any]:
         "rewardAmount": f"{reward:.2f}",
         "rewardLabel": f"${reward:.2f}",
         "isActive": campaign.is_active,
-        "heroImage": public_url(extract_blob_name_from_url(hero_image))
-        if hero_image
-        else None,
-        "productImage": public_url(extract_blob_name_from_url(product_image))
-        if product_image
-        else None,
+        "heroImage": saved_file_url(hero_image, CATALOG_PICTURE_FOLDERS),
+        "productImage": saved_file_url(product_image, CATALOG_PICTURE_FOLDERS),
     }
 
 

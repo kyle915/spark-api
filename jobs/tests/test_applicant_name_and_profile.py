@@ -85,7 +85,7 @@ class TestApplicantNameAndProfile(JobsGraphQLTestCase):
         self.ambassador = self.create_ambassador(
             user=self.ba_user,
             phone="+15551230000",
-            headshot="ambassadors/headshots/jordan.jpg",
+            headshot="ba/headshots/jordan.jpg",
         )
 
         self.event = self.create_event(

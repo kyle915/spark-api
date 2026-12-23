@@ -23,6 +23,7 @@ from events import models as event_models
 from pilot import finance as pilot_finance
 from pilot import schema as pilot_schema
 from pilot import views as pilot_views
+from pilot.proof_links import proof_link
 from recaps import models as recap_models
 from recaps import report_cache
 from receipts import queries as receipts_queries
@@ -134,51 +135,42 @@ def test_account_map_intel_and_jump_search_use_django_cache():
     assert jump_search._store_cache_gen() != gen_before
 
 
-def test_resolve_evidence_proof_url_private_and_external():
+def test_proof_link_private_and_external():
+    def evidence(proof_url="", photo=None) -> Any:
+        return SimpleNamespace(
+            proof_url=proof_url,
+            recap_file=SimpleNamespace(url=photo) if photo else None,
+            cost_line=SimpleNamespace(tenant_id=5),
+            linked_by=None,
+        )
+
     with override_settings(
         GS_BUCKET_NAME="spark-test-bucket",
         PRIVATE_MEDIA_ENABLED=True,
         PUBLIC_API_BASE_URL="https://api.igniteproductions.co",
     ):
-        ev_blob = SimpleNamespace(
-            proof_url="",
-            recap_file_id=7,
-            recap_file=SimpleNamespace(url=SimpleNamespace(name="recap_files/slip.jpg")),
-        )
-        resolved = pilot_schema._resolve_evidence_proof_url(ev_blob)
+        resolved = proof_link(evidence(photo="recap_files/slip.jpg"))
         assert "/api/public/media/o/" in resolved
         assert resolved.endswith("/slip.jpg")
 
-        ev_gcs = SimpleNamespace(
-            proof_url="https://storage.googleapis.com/spark-test-bucket/recap_files/slip2.jpg",
-            recap_file_id=None,
-            recap_file=None,
+        resolved_gcs = proof_link(
+            evidence(
+                "https://storage.googleapis.com/spark-test-bucket/"
+                "provider-submissions/tenant-5/slip2.jpg"
+            )
         )
-        resolved_gcs = pilot_schema._resolve_evidence_proof_url(ev_gcs)
         assert "/api/public/media/o/" in resolved_gcs
         assert resolved_gcs.endswith("/slip2.jpg")
 
-        ev_ext = SimpleNamespace(
-            proof_url="https://cdn.example/summary-slip.jpg",
-            recap_file_id=None,
-            recap_file=None,
-        )
-        assert (
-            pilot_schema._resolve_evidence_proof_url(ev_ext)
-            == "https://cdn.example/summary-slip.jpg"
-        )
+        external = "https://cdn.example/summary-slip.jpg"
+        assert proof_link(evidence(external)) == external
 
     with override_settings(
         GS_BUCKET_NAME="spark-test-bucket",
         PRIVATE_MEDIA_ENABLED=False,
     ):
-        ev_blob_pub = SimpleNamespace(
-            proof_url="",
-            recap_file_id=8,
-            recap_file=SimpleNamespace(url=SimpleNamespace(name="recap_files/slip3.jpg")),
-        )
         assert (
-            pilot_schema._resolve_evidence_proof_url(ev_blob_pub)
+            proof_link(evidence(photo="recap_files/slip3.jpg"))
             == "https://storage.googleapis.com/spark-test-bucket/recap_files/slip3.jpg"
         )
 

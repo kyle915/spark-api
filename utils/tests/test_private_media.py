@@ -196,6 +196,33 @@ class TestTokens:
     def test_default_key_derived_from_secret_key(self):
         assert mint_token("recaps/a.jpg").startswith("s0.")
 
+    @pytest.mark.parametrize(
+        "keys", ["k1:new", "k2:newer,k1:new", "s0:new", "s0:new,k1:other"]
+    )
+    def test_links_signed_with_the_derived_key_outlive_a_dedicated_key(self, keys):
+        with override_settings(
+            **{**ON, "PRIVATE_MEDIA_TOKEN_KEYS": ""}, SECRET_KEY="abc"
+        ):
+            old = mint_token("recaps/a.jpg", durable=True)
+            assert private_media._keyring()[0][0] == "s0"
+        with override_settings(
+            **{**ON, "PRIVATE_MEDIA_TOKEN_KEYS": keys}, SECRET_KEY="abc"
+        ):
+            assert verify_token(old, now=time.time() + 10 * 365 * 86400) == "recaps/a.jpg"
+            # The dedicated key signs, and its own links check out too.
+            new = mint_token("recaps/a.jpg", durable=True)
+            assert new.startswith(keys.split(":")[0] + ".")
+            assert new != old
+            assert verify_token(new) == "recaps/a.jpg"
+            with pytest.raises(TokenError):
+                verify_token(old[:-2] + ("AA" if not old.endswith("AA") else "BB"))
+
+    @override_settings(**{**ON, "PRIVATE_MEDIA_TOKEN_KEYS": "k1:new"}, SECRET_KEY="abc")
+    def test_non_ascii_signature_is_refused_not_an_error(self):
+        kid, payload, _sig = mint_token("recaps/a.jpg").split(".")
+        with pytest.raises(TokenError):
+            verify_token(f"{kid}.{payload}.\u00e9")
+
 
 class TestExtractBlobName:
     @override_settings(**ON)
@@ -372,4 +399,7 @@ class TestAuditCommand:
         out = StringIO()
         call_command("private_media_audit", "--runbook", stdout=out)
         text = out.getvalue()
-        assert "remove-iam-policy-binding" in text and "ROLLBACK" in text
+        assert "stays private" in text and "STOP ONE LINK" in text
+        # Nothing in it opens the bucket to the public.
+        assert "iam-policy-binding" not in text
+        assert "no-public-access-prevention" not in text

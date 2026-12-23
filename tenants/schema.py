@@ -15,7 +15,7 @@ from gqlauth.user import relay as mutations
 from gqlauth.user.resolvers import RefreshTokenMixin
 from django.core.exceptions import PermissionDenied
 from django.db.models import Exists, OuterRef, Q
-from utils.gcs import extract_blob_name_from_url, public_url
+from utils.stored_links import USER_PICTURE_FOLDERS, saved_file_url
 from utils.graphql.ba_privacy import (
     BA_USER_COLUMNS,
     BaUserPrivate,
@@ -174,8 +174,7 @@ class CustomUserType(Node):
             blob = field_file.name
         except Exception:
             blob = str(field_file)
-        blob_name = extract_blob_name_from_url(blob)
-        return public_url(blob_name)
+        return saved_file_url(blob, USER_PICTURE_FOLDERS)
 
     @strawberry.field(extensions=[BaUserPrivate(everyone=True)])
     async def ambassador(self) -> BaSelfProfileType | None:

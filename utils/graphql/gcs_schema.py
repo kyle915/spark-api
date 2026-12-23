@@ -3,17 +3,14 @@ GraphQL types and queries for Google Cloud Storage operations.
 """
 import os
 import re
-import uuid
+from typing import Any
 
 import strawberry
 from graphql import GraphQLError
 
 from utils.gcs import generate_upload_url, public_url
-from utils.graphql.permissions import (
-    StrictIsAuthenticated,
-    _is_admin_access,
-    resolve_request_user_access,
-)
+from utils.graphql.permissions import StrictIsAuthenticated
+from utils.uploaded_files import file_sender, upload_name
 
 
 # Bucket prefixes a caller may upload under. The caller's ``filePath`` is
@@ -127,14 +124,15 @@ def validate_upload_request(file_path: str | None, content_type: str | None) -> 
     return normalized_ct
 
 
-def build_upload_blob_name(file_path: str | None) -> str:
+def build_upload_blob_name(file_path: str | None, user_id: Any = None) -> str:
     """Server-chosen blob name for an upload requested as ``file_path``.
 
-    ``"{prefix}/{sub}/{uuid4}{ext}"`` where ``prefix`` is the whitelisted
+    ``"{prefix}/{sub}/{32 letters}{ext}"`` where ``prefix`` is the whitelisted
     prefix the requested path starts with (``uploads`` when none matches),
     ``sub`` is the next path segment when it is a plain token (keeps the
     existing ``receipt-campaign-images/<kind>/`` and ``ba/<folder>/``
-    layouts readable), and ``ext`` is the requested file's extension.
+    layouts readable), and ``ext`` is the requested file's extension. The 32
+    letters show who uploaded the file (``utils.uploaded_files``).
     """
     raw = (file_path or "").strip().replace("\\", "/")
     segments = [seg for seg in raw.split("/") if seg not in ("", ".", "..")]
@@ -162,23 +160,7 @@ def build_upload_blob_name(file_path: str | None) -> str:
     if not _EXT_RE.match(ext or ""):
         ext = ""
 
-    parts = [prefix] + ([sub] if sub else []) + [f"{uuid.uuid4().hex}{ext}"]
-    return "/".join(parts)
-
-
-# Prefixes a NON-admin may ask getDownloadUrl about: brand-facing catalog
-# and branding assets only (product images, receipt-campaign artwork,
-# tenant logos). Everything else in the bucket (BA documents and profile
-# files under ba/ + documents/ + users/, chat attachments, receipts,
-# Connecteam imports, recap files) is admin-only through this resolver.
-# No web or mobile screen calls getDownloadUrl today; widen this only for a
-# real caller, and prefer per-row access checks over a broader prefix.
-NON_ADMIN_DOWNLOAD_PREFIXES: tuple[str, ...] = (
-    "products/",
-    "receipt-campaign-images/",
-    "tenants/images/",
-    "training-assets/",
-)
+    return upload_name(user_id, f"{prefix}/{sub}" if sub else prefix, ext)
 
 
 def normalize_download_path(file_path: str | None) -> str | None:
@@ -192,10 +174,6 @@ def normalize_download_path(file_path: str | None) -> str | None:
     if any(seg in ("", ".", "..") for seg in segments):
         return None
     return key
-
-
-def non_admin_may_download(key: str) -> bool:
-    return key.startswith(NON_ADMIN_DOWNLOAD_PREFIXES)
 
 
 @strawberry.type
@@ -212,6 +190,7 @@ class GCSQuery:
     @strawberry.field(permission_classes=[StrictIsAuthenticated])
     def get_upload_url(
         self,
+        info: strawberry.Info,
         file_path: str,
         content_type: str = "image/jpeg"
     ) -> UploadUrlResponse:
@@ -230,7 +209,9 @@ class GCSQuery:
             blob name. Callers must store ``blobName``, not their own path.
         """
         safe_content_type = validate_upload_request(file_path, content_type)
-        blob_name = build_upload_blob_name(file_path)
+        blob_name = build_upload_blob_name(
+            file_path, info.context.request.user.pk
+        )
         upload_url = generate_upload_url(blob_name, safe_content_type)
         return UploadUrlResponse(
             upload_url=upload_url,
@@ -242,11 +223,10 @@ class GCSQuery:
         """
         URL for viewing a file in the GCS bucket.
 
-        Authenticated callers only. Spark admins (DB-backed
-        ``_is_admin_access``) may ask for any object key; everyone else only
-        for keys under ``NON_ADMIN_DOWNLOAD_PREFIXES`` (catalog/branding
-        assets). The bucket is public-read, so this returns the plain public
-        URL (signing fails on Cloud Run).
+        Authenticated callers only. Staff may ask for any object key; everyone
+        else only for a file they have just uploaded, which is how the website
+        gets the address it saves for a training or prep file. Other files are
+        opened through the record that holds them.
 
         Args:
             file_path: Object key in the bucket (e.g. "products/my-image.jpg").
@@ -254,11 +234,7 @@ class GCSQuery:
         key = normalize_download_path(file_path)
         if key is None:
             raise GraphQLError("Invalid file path.")
-        user = info.context.request.user
-        role_slug, is_staff, is_super, email = await resolve_request_user_access(
-            user, request=info.context.request
-        )
-        if not _is_admin_access(role_slug, is_staff, is_super, email):
-            if not non_admin_may_download(key):
-                raise GraphQLError("You do not have access to this file.")
+        sender = await file_sender(info)
+        if not (sender.is_staff or sender.uploaded(key)):
+            raise GraphQLError("You do not have access to this file.")
         return public_url(key) or ""

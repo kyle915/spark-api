@@ -18,6 +18,7 @@ from tenants.models import (
     Tenant,
     normalize_checkin_resources,
 )
+from utils.stored_links import BRAND_HELP_FOLDERS, link_to_save
 
 SENTINEL_CATEGORY_NAMES = ("Sampling photos", "Receipts")
 
@@ -216,7 +217,15 @@ def apply_resources(
     if resources is None:
         return []
 
-    cleaned = normalize_checkin_resources(resources)
+    # An upload form hands us links that last a day: keep lasting ones.
+    cleaned = normalize_checkin_resources(
+        [
+            {**row, "url": link_to_save(row["url"], BRAND_HELP_FOLDERS, 500)}
+            if isinstance(row, dict) and row.get("url")
+            else row
+            for row in resources
+        ]
+    )
     if len(cleaned) != len(resources):
         raise ValueError(
             f"{len(resources) - len(cleaned)} of {len(resources)} resources were "

@@ -20,7 +20,7 @@ from documents.models import (
     DocumentStatus,
     VerificationStatus,
 )
-from utils.gcs import extract_blob_name_from_url, public_url
+from utils.stored_links import DOCUMENT_FOLDERS, saved_file_url
 from utils.graphql.inputs import SparkGraphQLInput
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import (
@@ -129,7 +129,7 @@ def serialize_compliance_document(
     amb = getattr(doc, "ambassador", None)
     amb_user = getattr(amb, "user", None) if amb is not None else None
     blob = getattr(doc.file, "name", None) if doc.file else None
-    file_url = public_url(extract_blob_name_from_url(blob)) if blob else ""
+    file_url = saved_file_url(blob, DOCUMENT_FOLDERS)
     ai_raw = ai_map.get(str(doc.uuid)) if isinstance(ai_map, dict) else None
     return ComplianceDocumentDto(
         id=strawberry.ID(str(doc.id)),

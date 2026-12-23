@@ -13,13 +13,13 @@ from django.db.models import Exists, OuterRef, Q, QuerySet
 from django.utils import timezone
 from asgiref.sync import sync_to_async
 from tenants.types import SparkUserType, TenantType
-from utils.gcs import extract_blob_name_from_url, public_url
 from utils.graphql.ba_privacy import (
     BaViewer,
     resolve_ba_viewer,
     short_ba_name,
     short_ba_user_name,
 )
+from utils.stored_links import CATALOG_PICTURE_FOLDERS, saved_file_url
 
 from . import models
 from .co_brands import co_brand_lines, co_brand_rows
@@ -355,8 +355,7 @@ class Product(Node):
             blob = field_file.name
         except Exception:
             blob = str(field_file)
-        blob_name = extract_blob_name_from_url(blob)
-        return public_url(blob_name)
+        return saved_file_url(blob, CATALOG_PICTURE_FOLDERS)
 
 
 @strawberry.type
@@ -573,7 +572,7 @@ class Request(Node):
         """Structured delivery confirmation metadata from /drop/:token QR scan."""
         from events.case_drop_proof import extract_delivery_proof
 
-        proof = extract_delivery_proof(getattr(self, "notes", None))
+        proof = extract_delivery_proof(getattr(self, "notes", None), getattr(self, "id", 0))
         if not proof:
             return None
         return CaseDropDeliveryProofType(
@@ -1477,8 +1476,7 @@ class Event(Node):
             blob = image.name
         except Exception:
             blob = str(image)
-        blob_name = extract_blob_name_from_url(blob)
-        return public_url(blob_name)
+        return saved_file_url(blob, CATALOG_PICTURE_FOLDERS)
 
     @strawberry.field
     def name(self) -> str:

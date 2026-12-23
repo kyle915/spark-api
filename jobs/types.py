@@ -9,6 +9,7 @@ from typing import List
 from asgiref.sync import sync_to_async
 
 from . import models
+from .file_links import job_file_link
 from events.types import Location, Event
 from tenants.types import TenantType as Tenant
 from ambassadors.types import Ambassador, Attendance
@@ -18,8 +19,16 @@ from utils.graphql.ba_privacy import (
     resolve_ba_viewer,
     short_ba_name_parts,
 )
+from utils.stored_links import profile_file_url
 
 logger = logging.getLogger(__name__)
+
+
+def _file_field(resolver):
+    """``url``, read together with the people who saved the row."""
+    return strawberry_django.field(
+        resolver, name="url", only=["url"], select_related=["created_by", "updated_by"]
+    )
 
 
 @strawberry_django.type(models.Status)
@@ -44,10 +53,13 @@ class StatusDetailResponse:
 class CompanyFile(Node):
     uuid: str
     name: str
-    url: str | None
     file_type_id: strawberry.ID
     created_at: str
     updated_at: str
+
+    @_file_field
+    def file_url(self) -> str | None:
+        return job_file_link(self)
 
 
 @strawberry.type
@@ -332,11 +344,14 @@ class JobDetailResponse:
 class JobFile(Node):
     uuid: str
     name: str
-    url: str
     job: Job
     file_type_id: strawberry.ID
     created_at: str
     updated_at: str
+
+    @_file_field
+    def file_url(self) -> str:
+        return job_file_link(self)
 
 
 @strawberry.type
@@ -387,11 +402,14 @@ class JobRequirementDetailResponse:
 class JobRequirementFile(Node):
     uuid: str
     name: str
-    url: str
     job_requirement: JobRequirement
     file_type_id: strawberry.ID
     created_at: str
     updated_at: str
+
+    @_file_field
+    def file_url(self) -> str:
+        return job_file_link(self)
 
 
 @strawberry.type
@@ -649,8 +667,7 @@ class JobApplication:
         headshot = (getattr(a, "headshot", None) or "") if a else ""
         if not headshot:
             return None
-        from utils.gcs import public_url
-        return public_url(headshot)
+        return profile_file_url(headshot)
 
     # ----- BA-facing fields (myApplications) -----
     @strawberry.field
@@ -740,10 +757,17 @@ class JobLifecycleResponse:
 class BriefingTemplateAttachment:
     uuid: str
     name: str
-    url: str
     content_type: str
     size: int | None
     created_at: str
+
+    @strawberry_django.field(
+        name="url",
+        only=["url"],
+        select_related=["template__created_by", "template__updated_by"],
+    )
+    def file_url(self) -> str:
+        return job_file_link(self)
 
 
 @strawberry_django.type(models.BriefingTemplate)
@@ -772,10 +796,15 @@ class BriefingTemplate:
 class JobBriefingAttachment:
     uuid: str
     name: str
-    url: str
     content_type: str
     size: int | None
     created_at: str
+
+    @strawberry_django.field(
+        name="url", only=["url"], select_related=["job__briefing_template"]
+    )
+    def file_url(self) -> str:
+        return job_file_link(self)
 
 
 @strawberry.type

@@ -34,7 +34,6 @@ from tenants.models import (
     normalize_checkin_resources,
     normalize_shopper_faqs,
 )
-from utils.gcs import extract_blob_name_from_url, public_url
 from utils.graphql.inputs import SparkGraphQLInput
 from utils.graphql.mixins import resolve_id_to_int
 from utils.graphql.permissions import (
@@ -44,6 +43,14 @@ from utils.graphql.permissions import (
     is_ignite_domain_email,
     resolve_request_user_access,
 )
+from utils.stored_links import (
+    BRAND_HELP_FOLDERS,
+    CATALOG_PICTURE_FOLDERS,
+    healed_rows,
+    link_to_save,
+    saved_file_url,
+)
+from utils.uploaded_files import file_sender
 
 logger = logging.getLogger(__name__)
 
@@ -384,7 +391,10 @@ def _validate_prep_links(items: list[BrandKitPrepLinkInput] | None) -> list[dict
     raw_list: list[dict] = []
     for item in items:
         label = (item.label or "").strip()
-        url = (item.url or "").strip()
+        # An upload form hands us a link that lasts a day: keep a lasting one.
+        url = link_to_save(
+            (item.url or "").strip(), BRAND_HELP_FOLDERS, PREP_LINK_URL_MAX_CHARS
+        )
         kind = (item.kind or "link").strip().lower()
         if not label or not url:
             raise ValueError("Each prep link requires both a label and a URL.")
@@ -462,7 +472,7 @@ def _prep_link_types(raw) -> list[BrandKitPrepLinkType]:
             url=row["url"],
             note=row.get("note"),
         )
-        for row in normalize_checkin_resources(raw)
+        for row in healed_rows(normalize_checkin_resources(raw), BRAND_HELP_FOLDERS)
     ]
 
 
@@ -546,8 +556,7 @@ def _build_brand_kit_sync(tenant: Tenant, *, can_review: bool) -> BrandKitType:
     )
     skus: list[BrandKitSkuType] = []
     for p in products:
-        blob = getattr(p.image, "name", None) if p.image else None
-        img_url = public_url(extract_blob_name_from_url(blob)) if blob else None
+        img_url = saved_file_url(p.image, CATALOG_PICTURE_FOLDERS)
         skus.append(
             BrandKitSkuType(
                 id=strawberry.ID(str(p.id)),
@@ -791,6 +800,13 @@ class BrandKitMutations:
             user, tenant, is_admin = await _authorize_tenant_member_or_admin(
                 info, input.tenant_id
             )
+            sender = await file_sender(info)
+            now = [
+                row.get("url")
+                for row in normalize_checkin_resources(tenant.checkin_resources)
+            ]
+            for link in input.proposed_prep_links or []:
+                sender.address(link.url, BRAND_HELP_FOLDERS, saved=now)
         except GraphQLError as exc:
             return _fail(str(exc.message))
 

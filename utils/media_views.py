@@ -1,6 +1,6 @@
 """Inline playback URLs for recap videos.
 
-Walk-up clips land in the public bucket as ``.mov`` with
+Walk-up clips land in the bucket as ``.mov`` with
 ``Content-Type: video/quicktime``. Opening that URL in a new tab makes
 Chrome download the file. An in-page ``<video>`` still fails when the
 response type is QuickTime or ``Content-Disposition`` is ``attachment``.
@@ -12,8 +12,7 @@ lived signed URL that forces:
     (H.264-in-QuickTime plays in Chrome when labeled mp4; HEVC still will not)
   * ``Content-Disposition: inline``
 
-While the bucket is ``allUsers:objectViewer`` the signed override does not
-expose anything the public URL didn't. With ``PRIVATE_MEDIA_ENABLED`` on,
+The bucket is private. With ``PRIVATE_MEDIA_ENABLED`` on, as in production,
 ``path`` must be an app media URL with a valid token (a bare private key is
 refused). Paths are pinned to this bucket and to video extensions — this is
 not a generic file proxy.

@@ -283,7 +283,7 @@ class TestBaPrivacy(AmbassadorsGraphQLTestCase):
             address="12 Home Street", coordinates=[30.267, -97.743],
             about_me="about ana", bio="bio of ana", college="college of ana",
             in_college=True, t_shirt_size="M", location=self.location,
-            headshot="headshot-ana.jpg", resume="resume-ana.pdf",
+            headshot="ba/headshot-ana.jpg", resume="ba/resume-ana.pdf",
         )
         self.bob = self._ba(
             "bob.private", "Bob", "Betason", phone="555-0202",

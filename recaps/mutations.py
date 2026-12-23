@@ -48,10 +48,16 @@ from utils.mobile_app import NO_APP_NUDGE_MESSAGE, mobile_app_enabled
 from utils.utils import ROLE_ID, build_mutation_response
 from utils.gcs import (
     public_url,
-    extract_blob_name_from_url,
     delete_blob,
     upload_bytes,
     download_blob_bytes,
+)
+from utils.stored_links import RECAP_FILE_FOLDERS, answer_file_key, recap_file_key
+from utils.uploaded_files import (
+    FILE_REFUSED,
+    FileSender,
+    file_sender,
+    spare_file_key,
 )
 from recaps.pdf import (
     _PAPERWORK_IMAGE_RE,
@@ -149,6 +155,21 @@ def _is_on_event(user_id: int, event) -> bool:
         ).exists()
         and not works_shifts_only(user_id, event.tenant_id)
     )
+
+
+def _assert_answer_file(sender: FileSender, value: str | None, saved: str | None = None):
+    """An answer can name a photo. The rule for the recap's own photos applies."""
+    key = answer_file_key(value)
+    if key and not sender.may_use(key, RECAP_FILE_FOLDERS, saved=(saved,)):
+        raise GraphQLError(FILE_REFUSED)
+
+
+def _delete_spare_files(values: list[str | None]) -> None:
+    """Delete stored files that recap rows let go of, unless something else uses them."""
+    for value in values:
+        key = spare_file_key(value, RECAP_FILE_FOLDERS)
+        if key:
+            delete_blob(key)
 
 
 class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
@@ -710,6 +731,8 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         if not self.input.files or len(self.input.files) == 0:
             raise GraphQLError("At least one file is required.")
 
+        sender = await file_sender(self.info)
+
         # Use transaction to ensure atomicity
         @sync_to_async
         def create_recap_with_files():
@@ -717,11 +740,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 # Create RecapFile instances for each file
                 recap_files = []
                 for file_input in self.input.files:
-                    file_url = file_input.file
-                    # Extract blob name from GCS URL
-                    blob_name = extract_blob_name_from_url(file_url)
-                    if not blob_name:
-                        raise GraphQLError("Invalid recap file path.")
+                    blob_name = sender.file(file_input.file, RECAP_FILE_FOLDERS)
 
                     file_type = None
                     if file_input.file_type_id not in (None, ""):
@@ -1033,6 +1052,8 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         if not self.input.files or len(self.input.files) == 0:
             raise GraphQLError("At least one file is required.")
 
+        sender = await file_sender(self.info)
+
         @sync_to_async
         def update_recap_with_files():
             with transaction.atomic():
@@ -1040,18 +1061,21 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 existing_files = list(
                     models.RecapFile.objects.filter(recap=recap).distinct()
                 )
+                # A file that the page got no link for is not sent back. It is
+                # not in this map, so it stays on the recap.
                 blob_to_file = {
-                    extract_blob_name_from_url(str(file.file)): file
+                    key: file
                     for file in existing_files
-                    if extract_blob_name_from_url(str(file.file))
+                    if (key := recap_file_key(file.file))
                 }
+
+                saved_keys = list(blob_to_file)
 
                 final_files: list[models.RecapFile] = []
                 for file_input in self.input.files:
-                    file_url = file_input.file
-                    blob_name = extract_blob_name_from_url(file_url)
-                    if not blob_name:
-                        raise GraphQLError("Invalid recap file path.")
+                    blob_name = sender.file(
+                        file_input.file, RECAP_FILE_FOLDERS, saved=saved_keys
+                    )
 
                     if blob_name in blob_to_file:
                         # Reuse existing file; mark as kept by popping
@@ -1365,9 +1389,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                         recap_file.recap = recap
                         recap_file.save(update_fields=["recap"])
 
-                removed_blob_names = [
-                    extract_blob_name_from_url(str(file.file)) for file in removed_files
-                ]
+                removed_blob_names = [file.file.name for file in removed_files]
 
                 if removed_files:
                     models.RecapFile.objects.filter(
@@ -1392,9 +1414,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
 
         recap, removed_blob_names = await update_recap_with_files()
 
-        for blob_name in removed_blob_names:
-            if blob_name:
-                delete_blob(blob_name)
+        await sync_to_async(_delete_spare_files)(removed_blob_names)
         if edit_changes:
             await sync_to_async(metric_edits.refresh_after_edit)(recap)
         await sync_to_async(refresh_saved_text)(recap)
@@ -1597,6 +1617,8 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 user_id=getattr(self.user, "id", None),
             )
 
+        sender = await file_sender(self.info)
+
         @sync_to_async
         def create_custom_recap_transaction():
             with transaction.atomic():
@@ -1665,6 +1687,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                                 "Custom field not found for the selected template."
                             )
 
+                        _assert_answer_file(sender, custom_field_value_input.value)
                         try:
                             stored_value = guard_spend_amount(
                                 custom_field.name,
@@ -1759,10 +1782,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 if self.input.files is not None:
                     created_thumb_blobs: list[str] = []
                     for file_input in self.input.files:
-                        file_url = file_input.file
-                        blob_name = extract_blob_name_from_url(file_url)
-                        if not blob_name:
-                            raise GraphQLError("Invalid custom recap file path.")
+                        blob_name = sender.file(file_input.file, RECAP_FILE_FOLDERS)
 
                         file_type = None
                         if file_input.file_type_id not in (None, ""):
@@ -2045,6 +2065,8 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                     user_id=getattr(self.user, "id", None),
                 )
 
+        sender = await file_sender(self.info)
+
         @sync_to_async
         def update_custom_recap_transaction():
             with transaction.atomic():
@@ -2234,6 +2256,9 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                         previous_value = (
                             custom_field_value.value if custom_field_value else None
                         )
+                        _assert_answer_file(
+                            sender, custom_field_value_input.value, previous_value
+                        )
                         # Only validate values staff actually changed — legacy
                         # BA free text in untouched fields must not block a save.
                         if staff_edit and (custom_field_value_input.value or "").strip() != (
@@ -2388,8 +2413,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
 
                         if files_to_delete:
                             removed_blob_names = [
-                                extract_blob_name_from_url(str(file.url))
-                                for file in files_to_delete
+                                file.url.name for file in files_to_delete
                             ]
                             models.CustomRecapFile.objects.filter(
                                 id__in=[file.id for file in files_to_delete]
@@ -2397,10 +2421,9 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
 
                         mobile_thumb_blobs: list[str] = []
                         for file_input in files_to_add:
-                            file_url = file_input.file
-                            blob_name = extract_blob_name_from_url(file_url)
-                            if not blob_name:
-                                raise GraphQLError("Invalid custom recap file path.")
+                            blob_name = sender.file(
+                                file_input.file, RECAP_FILE_FOLDERS
+                            )
 
                             file_type = None
                             if file_input.file_type_id not in (None, ""):
@@ -2448,19 +2471,21 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
 
                             schedule_photo_thumbs(mobile_thumb_blobs)
                     else:
+                        # Same as update_recap: a file without a link stays.
                         blob_to_file = {
-                            extract_blob_name_from_url(str(file.url)): file
+                            key: file
                             for file in existing_files
-                            if extract_blob_name_from_url(str(file.url))
+                            if (key := recap_file_key(file.url))
                         }
+
+                        saved_keys = list(blob_to_file)
 
                         final_files: list[models.CustomRecapFile] = []
                         updated_thumb_blobs: list[str] = []
                         for file_input in self.input.files:
-                            file_url = file_input.file
-                            blob_name = extract_blob_name_from_url(file_url)
-                            if not blob_name:
-                                raise GraphQLError("Invalid custom recap file path.")
+                            blob_name = sender.file(
+                                file_input.file, RECAP_FILE_FOLDERS, saved=saved_keys
+                            )
 
                             if blob_name in blob_to_file:
                                 existing_file = blob_to_file.pop(blob_name)
@@ -2577,8 +2602,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                         removed_files = list(blob_to_file.values())
                         if removed_files:
                             removed_blob_names = [
-                                extract_blob_name_from_url(str(file.url))
-                                for file in removed_files
+                                file.url.name for file in removed_files
                             ]
                             models.CustomRecapFile.objects.filter(
                                 id__in=[file.id for file in removed_files]
@@ -2604,9 +2628,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 return custom_recap, removed_blob_names
 
         custom_recap, removed_blob_names = await update_custom_recap_transaction()
-        for blob_name in removed_blob_names:
-            if blob_name:
-                delete_blob(blob_name)
+        await sync_to_async(_delete_spare_files)(removed_blob_names)
         if edit_changes:
             await sync_to_async(metric_edits.refresh_after_edit)(custom_recap)
         await sync_to_async(refresh_saved_text)(custom_recap)
@@ -3595,9 +3617,9 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             recap, tenant_id, message="Recap not found."
         )
 
-        blob_name = extract_blob_name_from_url(self.input.file)
-        if not blob_name:
-            raise GraphQLError("Invalid recap file path.")
+        blob_name = (await file_sender(self.info)).file(
+            self.input.file, RECAP_FILE_FOLDERS
+        )
 
         @sync_to_async
         def create_file():
@@ -3705,9 +3727,9 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             message="Custom recap not found.",
         )
 
-        blob_name = extract_blob_name_from_url(self.input.file)
-        if not blob_name:
-            raise GraphQLError("Invalid recap file path.")
+        blob_name = (await file_sender(self.info)).file(
+            self.input.file, RECAP_FILE_FOLDERS
+        )
 
         @sync_to_async
         def create_file():
@@ -3809,7 +3831,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         @sync_to_async
         def remove():
             with transaction.atomic():
-                blob_name = extract_blob_name_from_url(str(recap_file.file))
+                blob_name = recap_file.file.name
                 recap_file.delete()
                 recap = models.Recap.objects.get(id=recap_id)
                 return recap, blob_name
@@ -3818,13 +3840,10 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
         # Delete the GCS object outside the transaction — if it fails the
         # DB row is already gone, which is the user-visible outcome they
         # asked for; an orphaned blob is harmless and swept later.
-        if blob_name:
-            try:
-                delete_blob(blob_name)
-            except Exception:
-                logger.exception(
-                    "remove_recap_file: blob delete failed for %s", blob_name
-                )
+        try:
+            await sync_to_async(_delete_spare_files)([blob_name])
+        except Exception:
+            logger.exception("remove_recap_file: blob delete failed for %s", blob_name)
         return recap
 
     async def delete_custom_recap_file(self) -> models.CustomRecap:
@@ -4072,13 +4091,12 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                         "Recap file is linked to a recap. Update the recap before deleting this file."
                     )
 
-                blob_name = extract_blob_name_from_url(str(recap_file.file))
+                blob_name = recap_file.file.name
                 recap_file.delete()
                 return blob_name
 
         blob_name = await delete_file_with_references()
-        if blob_name:
-            delete_blob(blob_name)
+        await sync_to_async(_delete_spare_files)([blob_name])
         return True
 
     async def _accept_retailer_proposal_for_event(self, event_id: int | None) -> None:
@@ -5687,7 +5705,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             for recap_file in recap.recap_files.all():
                 if not should_embed_recap_file(recap_file):
                     continue
-                blob_name = extract_blob_name_from_url(str(recap_file.file))
+                blob_name = recap_file_key(str(recap_file.file))
                 if not blob_name:
                     continue
                 candidates.append((recap_file, blob_name))
@@ -5747,7 +5765,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 models.RecapFile.objects.filter(recap=recap, file_type=file_type)
             )
             existing_blob_names = [
-                extract_blob_name_from_url(str(item.file)) for item in existing_files
+                item.file.name for item in existing_files
             ]
             if existing_files:
                 models.RecapFile.objects.filter(
@@ -5769,12 +5787,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             await run_offthread(delete_blob, blob_name)
             raise
         if any(existing_blob_names):
-            def _cleanup_old_blobs():
-                for existing_blob_name in existing_blob_names:
-                    if existing_blob_name:
-                        delete_blob(existing_blob_name)
-
-            await run_offthread(_cleanup_old_blobs)
+            await run_offthread(_delete_spare_files, existing_blob_names)
         return recap_file
 
     async def build_campaign_report_pdf_with_meta(
@@ -6046,7 +6059,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                     if not should_embed_recap_file(rf):
                         continue
                     raw_url = rf.url if kind == "CustomRecap" else rf.file
-                    blob_name = extract_blob_name_from_url(str(raw_url))
+                    blob_name = recap_file_key(str(raw_url))
                     if not blob_name:
                         continue
                     cat = getattr(rf, "file_recap_category", None)
@@ -6438,7 +6451,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             for crf in custom_recap.custom_recap_files.all():
                 if not should_embed_recap_file(crf):
                     continue
-                blob_name = extract_blob_name_from_url(str(crf.url))
+                blob_name = recap_file_key(str(crf.url))
                 if not blob_name:
                     continue
                 candidates.append((crf, blob_name))
@@ -6498,7 +6511,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                     continue
                 if raw_value in seen_field_blobs:
                     continue
-                blob_name = extract_blob_name_from_url(raw_value)
+                blob_name = answer_file_key(raw_value)
                 if not blob_name:
                     continue
                 seen_field_blobs.add(raw_value)
@@ -6549,7 +6562,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
                 )
             )
             existing_blob_names = [
-                extract_blob_name_from_url(str(item.url)) for item in existing_files
+                item.url.name for item in existing_files
             ]
             if existing_files:
                 models.CustomRecapFile.objects.filter(
@@ -6574,12 +6587,7 @@ class RecapMutationService(RecapExportMixin, SparkGraphQLMixin):
             await run_offthread(delete_blob, blob_name)
             raise
         if any(existing_blob_names):
-            def _cleanup_old_custom_blobs():
-                for existing_blob_name in existing_blob_names:
-                    if existing_blob_name:
-                        delete_blob(existing_blob_name)
-
-            await run_offthread(_cleanup_old_custom_blobs)
+            await run_offthread(_delete_spare_files, existing_blob_names)
         return custom_recap_file
 
 
@@ -6751,9 +6759,12 @@ class RecapMutations:
             )
 
         gcs_path = (getattr(input, "pdf_gcs_path", None) or "").strip()
-        # Only PDFs uploaded through getUploadUrl's import prefix may be
-        # read back here — never an arbitrary object in the bucket.
-        if gcs_path and not is_valid_connecteam_gcs_path(gcs_path):
+        # Only a PDF that this person uploaded through getUploadUrl's import
+        # prefix may be read back here.
+        if gcs_path and not (
+            is_valid_connecteam_gcs_path(gcs_path)
+            and (await file_sender(info)).may_use(gcs_path, ("connecteam-imports/",))
+        ):
             return build_mutation_response(
                 types.ImportConnecteamRecapPdfResponse,
                 success=False,

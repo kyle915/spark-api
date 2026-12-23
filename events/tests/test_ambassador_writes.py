@@ -50,6 +50,7 @@ from events.models import (
 from jobs.models import AmbassadorJob, Job, JobApplication
 from legal import versions as legal_versions
 from pilot.models import WorkspaceMembership, WorkspaceProfile
+from utils.uploaded_files import upload_name
 from pilot.permissions import resolve_workspace_access
 from recaps.models import (
     CustomRecap,
@@ -350,8 +351,8 @@ class TestOwnRecaps(AmbassadorWritesCase):
                 custom_recap=custom, created_by=filer,
             )
 
-    def _calls(self, who):
-        photo = {"file": "recaps/photos/new.jpg"}
+    def _calls(self, user, who):
+        photo = {"file": upload_name(user.pk, "recaps/photos", ".jpg")}
         return (
             (self.ADD, {"recapId": str(self.recaps[who].id), **photo}),
             (self.ADD_CUSTOM, {"customRecapId": str(self.customs[who].id), **photo}),
@@ -371,7 +372,7 @@ class TestOwnRecaps(AmbassadorWritesCase):
             patch("recaps.mutations.delete_blob"),
             patch("utils.thumb_views.schedule_photo_thumbs"),
         ):
-            for query, given in self._calls(who):
+            for query, given in self._calls(user, who):
                 data = await self.ask(user, query, input=given)
                 (answer,) = data.values()
                 out.append((answer["success"], answer["message"]))
@@ -474,7 +475,7 @@ class TestWhoseRecapItIs(AmbassadorWritesCase):
     def _calls(self, event, *, only=None, **extra):
         """Filing and editing each kind of recap for this shift."""
         shift = {"name": "New", "eventId": str(event.uuid), **extra}
-        photo = {"files": [{"file": "recaps/photos/new.jpg"}]}
+        photo = {"files": [{"file": "a new upload"}]}
         form = {"customRecapTemplateId": to_base64(
             "CustomRecapTemplate", self.template.id)}
         given = {
@@ -486,6 +487,9 @@ class TestWhoseRecapItIs(AmbassadorWritesCase):
         return {name: given[name] for name in only or given}
 
     async def _answer(self, user, name, given, **kwargs):
+        if given.get("files"):
+            photo = upload_name(user.pk, "recaps/photos", ".jpg")
+            given = {**given, "files": [{"file": photo}]}
         with (
             patch("recaps.mutations.delete_blob"),
             patch("utils.thumb_views.schedule_photo_thumbs"),
@@ -680,7 +684,7 @@ class TestTheirOwnWorkStillWorks(AmbassadorWritesCase):
                 self.ba_user, call("createRecap", "CreateRecapInput"),
                 {"input": {
                     "name": "Mine", "eventId": str(self.event_1.uuid),
-                    "files": [{"file": "recaps/photos/a.jpg"}],
+                    "files": [{"file": upload_name(self.ba_user.pk, "recaps", ".jpg")}],
                 }},
             )
         await self.works(
@@ -712,7 +716,7 @@ class TestTheirOwnWorkStillWorks(AmbassadorWritesCase):
             self.ba_user, call("updateRecap", "UpdateRecapInput"),
             {"input": {
                 "id": str(recap.id), **event,
-                "files": [{"file": "recaps/photos/a.jpg"}],
+                "files": [{"file": upload_name(self.ba_user.pk, "recaps", ".jpg")}],
             }},
         )
         await self.works(
@@ -760,7 +764,10 @@ class TestTheirOwnWorkStillWorks(AmbassadorWritesCase):
             ("updateBaProfile", {"bio": "Ten years of demos"}),
             ("setAvailability", {"slots": [
                 {"weekday": 1, "startTime": "09:00", "endTime": "17:00"}]}),
-            ("addDocument", {"docType": "other", "file": "docs/a.pdf"}),
+            ("addDocument", {
+                "docType": "other",
+                "file": upload_name(self.ba_user.pk, "documents", ".pdf"),
+            }),
             ("registerPushToken", {"token": "ExponentPushToken[x]", "platform": "ios"}),
         ):
             kind = name[0].upper() + name[1:] + "Input"

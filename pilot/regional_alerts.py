@@ -35,7 +35,10 @@ from pilot.webhooks import (
     sign_webhook_payload,
     validate_webhook_url,
 )
+from recaps.heic_conversion import display_blob_name
 from tenants.models import parse_recipient_emails
+from utils.private_media import media_url
+from utils.stored_links import recap_file_key
 
 logger = logging.getLogger(__name__)
 
@@ -591,6 +594,10 @@ def dispatch_regional_shelf_alerts(
 
     if not matches:
         return 0
+
+    # The message is read later, maybe by somebody who is not signed in.
+    photo_key = display_blob_name(recap_file_key(photo_url))
+    photo_url = media_url(photo_key, durable=True) or photo_url
 
     def _run_all() -> None:
         from utils.db import close_thread_connections

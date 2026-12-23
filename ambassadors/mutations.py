@@ -18,6 +18,8 @@ from jobs.types import AmbassadorJob as AmbassadorJobType
 
 from events.models import Event
 from recaps.store_places import tenant_places
+from utils.stored_links import BA_PROFILE_FOLDERS
+from utils.uploaded_files import file_sender
 from utils.graphql.permissions import (
     StrictIsAuthenticated,
     IsClientOrSparkAdmin,
@@ -1683,6 +1685,7 @@ class AmbassadorMobileMutations:
         and ignored (no legal ledger yet).
         """
         user = info.context.request.user
+        sender = await file_sender(info)
 
         @sync_to_async
         def _apply() -> tuple[bool, str, object | None]:
@@ -1692,6 +1695,28 @@ class AmbassadorMobileMutations:
                 ).get(user=user)
             except Ambassador.DoesNotExist:
                 return (False, "Ambassador profile not found.", None)
+
+            on_profile = [
+                ambassador.headshot,
+                ambassador.resume,
+                *AmbassadorPhoto.objects.filter(ambassador=ambassador).values_list(
+                    "image", flat=True
+                ),
+            ]
+            try:
+                sent = {
+                    raw: sender.file(raw, BA_PROFILE_FOLDERS, saved=on_profile)
+                    if raw
+                    else ""
+                    for raw in (
+                        input.headshot,
+                        input.resume,
+                        *(input.event_photos or []),
+                    )
+                    if raw is not None
+                }
+            except GraphQLError as exc:
+                return (False, str(exc), None)
 
             user_dirty = False
             if input.first_name is not None:
@@ -1747,18 +1772,10 @@ class AmbassadorMobileMutations:
                 ambassador.in_college = bool(input.in_college)
                 update_fields.append("in_college")
             if input.headshot is not None:
-                from utils.gcs import extract_blob_name_from_url
-
-                ambassador.headshot = (
-                    extract_blob_name_from_url(input.headshot) or ""
-                )
+                ambassador.headshot = sent[input.headshot]
                 update_fields.append("headshot")
             if input.resume is not None:
-                from utils.gcs import extract_blob_name_from_url
-
-                ambassador.resume = (
-                    extract_blob_name_from_url(input.resume) or ""
-                )
+                ambassador.resume = sent[input.resume]
                 update_fields.append("resume")
             if update_fields:
                 ambassador.updated_by = user
@@ -1766,11 +1783,9 @@ class AmbassadorMobileMutations:
 
             # Event photos — replace-the-set semantics when provided.
             if input.event_photos is not None:
-                from utils.gcs import extract_blob_name_from_url
-
                 AmbassadorPhoto.objects.filter(ambassador=ambassador).delete()
                 for raw in input.event_photos:
-                    blob = extract_blob_name_from_url(raw)
+                    blob = sent.get(raw)
                     if not blob:
                         continue
                     AmbassadorPhoto.objects.create(

@@ -4,14 +4,21 @@ import strawberry_django
 from asgiref.sync import sync_to_async
 from strawberry.relay import Node
 from strawberry.scalars import JSON
+from strawberry_django import DjangoImageType
 
-from utils.gcs import extract_blob_name_from_url, public_url
 from utils.graphql.ba_privacy import (
     BA_USER_COLUMNS,
     ba_user_first_name,
     ba_user_hidden,
     ba_user_hidden_text,
     ba_user_last_name,
+)
+from utils.stored_links import (
+    BRAND_HELP_FOLDERS,
+    CATALOG_PICTURE_FOLDERS,
+    USER_PICTURE_FOLDERS,
+    healed_rows,
+    saved_file_url,
 )
 
 from .models import ARCHIVED_NAME_PREFIX, Role, SupportTicket, Tenant, TenantTheme, User
@@ -67,7 +74,7 @@ def _tenant_image_url(tenant) -> str | None:
     if not field_file:
         return None
     blob = getattr(field_file, "name", None) or str(field_file)
-    return public_url(extract_blob_name_from_url(blob))
+    return saved_file_url(blob, CATALOG_PICTURE_FOLDERS)
 
 
 def _tenant_primary_color(tenant) -> str | None:
@@ -209,7 +216,10 @@ class TenantType(Node):
         """BA resource buttons (PDFs / links / images) on the standing link."""
         from tenants.models import normalize_checkin_resources
 
-        rows = normalize_checkin_resources(getattr(self, "checkin_resources", None))
+        rows = healed_rows(
+            normalize_checkin_resources(getattr(self, "checkin_resources", None)),
+            BRAND_HELP_FOLDERS,
+        )
         return [
             StandingCheckinResourceGql(
                 label=row["label"],
@@ -307,8 +317,25 @@ class TenantType(Node):
             blob = field_file.name
         except Exception:
             blob = str(field_file)
-        blob_name = extract_blob_name_from_url(blob)
-        return public_url(blob_name)
+        return saved_file_url(blob, CATALOG_PICTURE_FOLDERS)
+
+
+class UserPicture:
+    """A stored profile picture whose ``url`` is a protected link.
+
+    Only a file in the folders that pictures are uploaded to gets one. Any other
+    value has an empty ``url``.
+    """
+
+    def __init__(self, stored) -> None:
+        self._stored = stored
+
+    def __getattr__(self, name):
+        return getattr(self._stored, name)
+
+    @property
+    def url(self) -> str:
+        return saved_file_url(self._stored.name, USER_PICTURE_FOLDERS) or ""
 
 
 @strawberry_django.type(User)
@@ -329,9 +356,14 @@ class SparkUserType(Node):
     last_name: strawberry.auto = strawberry_django.field(
         only=BA_USER_COLUMNS, extensions=[ba_user_last_name]
     )
-    image: strawberry.auto = strawberry_django.field(
-        only=["image", *BA_USER_COLUMNS], extensions=[ba_user_hidden]
+
+    @strawberry_django.field(
+        name="image", only=["image", *BA_USER_COLUMNS], extensions=[ba_user_hidden]
     )
+    def picture(self) -> DjangoImageType | None:
+        """The profile picture, with a protected link in ``url``."""
+        saved = getattr(self, "image", None)
+        return UserPicture(saved) if saved else None
 
 
 @strawberry_django.type(TenantTheme)

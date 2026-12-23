@@ -5,7 +5,7 @@ import strawberry_django
 from strawberry.relay import Node
 from asgiref.sync import sync_to_async
 
-from utils.gcs import public_url, extract_blob_name_from_url
+from utils.stored_links import DOCUMENT_FOLDERS, saved_file_url
 from . import models
 
 
@@ -43,8 +43,7 @@ class AmbassadorDocument(Node):
             blob = field_file.name
         except Exception:
             blob = str(field_file)
-        blob_name = extract_blob_name_from_url(blob)
-        return public_url(blob_name)
+        return saved_file_url(blob, DOCUMENT_FOLDERS)
 
     # Convenience flags the mobile client uses for the expiry chip.
     @strawberry.field
