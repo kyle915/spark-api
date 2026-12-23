@@ -234,6 +234,10 @@ jobs:
               "OPENAI_MODEL_REASONING": "gpt-6.2-sol",
               "RECEIPT_FLAGS_ENABLED": "true",
               "BRAND_CHAT_CODE_INTERPRETER_ENABLED": "true",
+              # Lets Cloud Scheduler sign in without the cron key; see
+              # digest/cron_google_auth.py. Neither value is a secret.
+              "CRON_GOOGLE_SERVICE_ACCOUNT": "spark-scheduler@spark-479222.iam.gserviceaccount.com",
+              "CRON_GOOGLE_AUDIENCE": "https://spark-api-new-490085168610.us-central1.run.app",
           }
           if "CLOUD_TASKS_SECRET" not in by_name:
               sec = secrets.token_hex(32)
@@ -323,6 +327,10 @@ jobs:
       # 2 GiB (~$6/mo incremental) gives the 2 Hypercorn workers + Pillow /
       # WeasyPrint / photo-tagging crons headroom so concurrent jobs never
       # OOM-kill the container with HTTP 503. Attaches only `spark-db-new`.
+      #
+      # --concurrency 60: Cloud Run adds a copy at about 60% of this number.
+      # One dashboard sends about 25 requests at once, so at 30 a single page
+      # view could start a copy and wait 10 to 20 seconds for it.
       - name: Deploy to Cloud Run
         env:
           RUN_ID: ${{ github.run_id }}
@@ -342,7 +350,7 @@ jobs:
               --memory 2Gi \
               --min-instances 1 \
               --max-instances 10 \
-              --concurrency 30 \
+              --concurrency 60 \
               --timeout=900 \
               --cpu-boost \
               --set-cloudsql-instances="spark-479222:us-central1:spark-db-new" \

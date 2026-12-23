@@ -1641,7 +1641,9 @@ class BuildRecapDecksView(View):
             return JsonResponse({"ok": True, "report": report})
 
     async def get(self, request: HttpRequest) -> HttpResponse:
-        deny = _check_secret(request)
+        from utils.db import run_offthread
+
+        deny = await run_offthread(_check_secret, request)
         if deny is not None:
             return deny
         return JsonResponse({"ok": True, "endpoint": "build-recap-decks"})
@@ -5558,7 +5560,7 @@ class AutoClockOutStaleShiftsView(View):
     Fires `auto_clock_out_stale_shifts` — inserts a scheduled-end clock-out
     for approved shifts whose BA clocked in but never clocked out, once the
     event ended more than `grace_minutes` ago. Idempotent (the clock-out row
-    itself is the dedupe). Designed for an hourly GHA cron.
+    itself is the dedupe) and one run at a time. Designed for an hourly cron.
 
     Body / query params (all optional):
       - grace_minutes: int (default 120)
@@ -5601,15 +5603,19 @@ class AutoClockOutStaleShiftsView(View):
             cmd_args.append("--dry-run")
 
         out = io.StringIO()
-        try:
-            call_command("auto_clock_out_stale_shifts", *cmd_args, stdout=out)
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("Auto clock-out cron failed")
-            return JsonResponse(
-                {"ok": False, "error": "command-failed", "detail": str(exc),
-                 "log": out.getvalue()},
-                status=500,
-            )
+        # Two runs at once would both see the shift open and both close it.
+        with cron_advisory_lock("auto-clock-out") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                call_command("auto_clock_out_stale_shifts", *cmd_args, stdout=out)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Auto clock-out cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": "command-failed", "detail": str(exc),
+                     "log": out.getvalue()},
+                    status=500,
+                )
         return JsonResponse(
             {"ok": True, "grace_minutes": grace_minutes,
              "lookback_hours": lookback_hours, "dry_run": dry_run,

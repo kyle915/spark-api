@@ -391,55 +391,40 @@ def test_cloud_scheduler_check_cron_health_and_cloud_run_timeout():
 
 
 def test_cron_advisory_lock_sqlite_fail_open_and_postgres_acquire_unlock():
+    """The statements it sends; digest/tests/test_cron_advisory_lock.py has the rest."""
     # On local sqlite default backend -> fails open cleanly (yields True).
     with cron_views.cron_advisory_lock("test-sqlite-job") as acquired:
         assert acquired is True
 
-    # Simulate PostgreSQL where lock is acquired -> unlocks in finally.
-    executed: list[tuple[str, list]] = []
-
-    class _PgCursor:
-        def __init__(self, acquire_result: bool):
-            self.acquire_result = acquire_result
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-        def execute(self, sql, params):
-            executed.append((sql, list(params)))
-
-        def fetchone(self):
-            return (self.acquire_result,)
-
+    key = ["spark:cron:read-recap-receipts"]
     fake_pg = SimpleNamespace(
         vendor="postgresql",
         ensure_connection=lambda: None,
-        cursor=lambda: _PgCursor(True),
+        get_connection_params=lambda: {"dbname": "example"},
     )
-    with patch("django.db.connection", fake_pg):
-        with cron_views.cron_advisory_lock("read-recap-receipts") as acquired:
-            assert acquired is True
-    assert len(executed) == 2
-    assert "pg_try_advisory_lock" in executed[0][0]
-    assert "pg_advisory_unlock" in executed[1][0]
-    assert executed[0][1] == ["spark:cron:read-recap-receipts"]
-    assert executed[1][1] == ["spark:cron:read-recap-receipts"]
 
-    # Simulate PostgreSQL where lock is already held -> yields False, never unlocks.
-    executed.clear()
-    fake_pg_busy = SimpleNamespace(
-        vendor="postgresql",
-        ensure_connection=lambda: None,
-        cursor=lambda: _PgCursor(False),
-    )
-    with patch("django.db.connection", fake_pg_busy):
-        with cron_views.cron_advisory_lock("read-recap-receipts") as acquired:
-            assert acquired is False
-    assert len(executed) == 1
-    assert "pg_try_advisory_lock" in executed[0][0]
+    def _run(free: bool):
+        guard = MagicMock()
+        guard.execute.return_value.fetchone.return_value = (free,)
+        with (
+            patch("django.db.connection", fake_pg),
+            patch("digest.cron_core.psycopg.connect", return_value=guard) as connect,
+            cron_views.cron_advisory_lock("read-recap-receipts") as acquired,
+        ):
+            assert acquired is free
+        connect.assert_called_once_with(
+            dbname="example", application_name=key[0], autocommit=True
+        )
+        guard.close.assert_called_once_with()
+        return [call.args for call in guard.execute.call_args_list]
+
+    # Free: takes the lock on a connection of its own, unlocks and closes it.
+    assert _run(True) == [
+        ("SELECT pg_try_advisory_lock(hashtext(%s))", key),
+        ("SELECT pg_advisory_unlock(hashtext(%s))", key),
+    ]
+    # Already held: yields False, never unlocks.
+    assert _run(False) == [("SELECT pg_try_advisory_lock(hashtext(%s))", key)]
 
 
 @override_settings(INTERNAL_CRON_SECRET="lock-test-secret")

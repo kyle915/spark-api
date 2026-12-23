@@ -537,6 +537,15 @@ def recheck_recap_receipts_sync(
             file_ids=target_ids,
             limit=max(1, len(target_ids)),
         )
+        if read_report.get("locked"):
+            # Another run is reading receipts, so nothing was read here.
+            return (
+                False,
+                "Receipts are being read right now. Try again in a few minutes.",
+                0,
+                0,
+                build_recap_audit(recap_id),
+            )
         read_count = int(read_report.get("read", 0)) + int(
             read_report.get("unreadable", 0)
         ) + int(read_report.get("not_a_receipt", 0))

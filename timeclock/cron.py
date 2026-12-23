@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import logging
+from typing import Any
 
 from django.core.management import call_command
 from django.core.management.base import CommandError
@@ -16,7 +17,7 @@ from django.utils.decorators import method_decorator
 from django.views import View
 from django.views.decorators.csrf import csrf_exempt
 
-from digest.cron_views import _check_secret
+from digest.cron_views import _check_secret, cron_advisory_lock
 
 logger = logging.getLogger(__name__)
 
@@ -33,13 +34,22 @@ class ClockLinksCronView(View):
         def _get(name: str) -> str:
             return (request.GET.get(name) or request.POST.get(name) or "").strip()
 
-        kwargs = {name: _get(name) for name in _STRING_ARGS if _get(name)}
+        kwargs: dict[str, Any] = {name: _get(name) for name in _STRING_ARGS if _get(name)}
         if "rows" in kwargs:
             try:
                 kwargs["rows"] = int(kwargs["rows"])
             except ValueError:
                 return JsonResponse({"ok": False, "error": "bad-rows"}, status=400)
         kwargs["apply"] = _get("apply").lower() in ("1", "true", "yes", "on")
+        if kwargs.get("action") != "sync":
+            return self._run(kwargs)
+        # Overlapping sweeps would only repeat each other's Sheet calls.
+        with cron_advisory_lock("clock-links-sync") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            return self._run(kwargs)
+
+    def _run(self, kwargs: dict[str, Any]) -> HttpResponse:
         out = io.StringIO()
         try:
             call_command("clock_links", stdout=out, **kwargs)

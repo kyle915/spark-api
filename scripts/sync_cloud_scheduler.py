@@ -1,25 +1,33 @@
 #!/usr/bin/env python3
-"""Idempotently sync Spark's 54 scheduled cron jobs to Google Cloud Scheduler.
+"""Put named Spark cron jobs on Google Cloud Scheduler, a few at a time.
 
-Targets 51 unique `/internal/cron/*` endpoints across all scheduled automations
-(`weekly-client-summaries` and `monthly-client-drafts` share
-`/internal/cron/generate-weekly-client-summaries`; `sales-assist`,
-`sales-assist-renewals-due`, and `sales-assist-renewals-quarterly` share
-`/internal/cron/sales-assist` with distinct query params; `daily-retail-rollup`
-consolidates its 19:00, 20:00, and 21:00 UTC triggers into `0 19,20,21 * * *`;
-plus the Cloud Scheduler-native `check-pilot-lifecycle`,
-`generate-faq-proposals`, and `send-overdue-invoice-reminders` crons).
+    # what is ready, what waits, what stays on GitHub, and why
+    python3 scripts/sync_cloud_scheduler.py
 
-Defaults to `--dry-run` (safe offline/unauthenticated preview). Pass `--apply`
-with `INTERNAL_CRON_SECRET` (or `--secret-name`) to create/update live Cloud
-Scheduler HTTP POST jobs in GCP.
+    # exactly what would be created or updated (changes nothing)
+    python3 scripts/sync_cloud_scheduler.py --jobs auto-clock-out,read-recap-receipts
+
+    # do it; then stop, restart or remove them
+    python3 scripts/sync_cloud_scheduler.py --jobs auto-clock-out --apply
+    python3 scripts/sync_cloud_scheduler.py --jobs auto-clock-out --pause --apply
+    python3 scripts/sync_cloud_scheduler.py --jobs auto-clock-out --resume --apply
+    python3 scripts/sync_cloud_scheduler.py --jobs auto-clock-out --delete --apply
+
+Only jobs in ``GOOGLE_JOBS`` can be touched, and only when named: nothing here
+acts on "all jobs". ``SCHEDULED_JOBS`` stays the record of every scheduled job
+and of GitHub's schedule for it. Several of those send messages, spend on AI,
+or were stopped on purpose, so they need a decision before they get a plan.
+
+Google signs each request for one service account that has no other rights
+(``digest/cron_google_auth.py`` checks it). The ``X-Cron-Secret`` key opens
+every cron endpoint, so it is never read here or copied into a job.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
+import shlex
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -28,30 +36,20 @@ from urllib.parse import urlencode
 DEFAULT_PROJECT = "spark-479222"
 DEFAULT_LOCATION = "us-central1"
 DEFAULT_BASE_URL = "https://spark-api-new-490085168610.us-central1.run.app"
-DEFAULT_SECRET_ENV = "INTERNAL_CRON_SECRET"
+DEFAULT_SERVICE_ACCOUNT = "spark-scheduler@spark-479222.iam.gserviceaccount.com"
 DEFAULT_TIME_ZONE = "Etc/UTC"
 DEFAULT_HTTP_METHOD = "POST"
 
-# Exponential retry backoff policy for transient Cloud Run / network failures.
-DEFAULT_MAX_RETRY_ATTEMPTS = 3
-DEFAULT_MAX_RETRY_DURATION = "300s"
-DEFAULT_MIN_BACKOFF = "10s"
-DEFAULT_MAX_BACKOFF = "120s"
-DEFAULT_MAX_DOUBLINGS = 4
-
-# Candidate single-char delimiters for `gcloud` ArgDict `^<delim>^` escaping.
-# Excludes `^` (alt-delim marker), `,` (default delim), `=` (key-value op),
-# whitespace, quotes, and backslash.
-_GCLOUD_HEADER_DELIM_CANDIDATES = (
-    "@|:;~!#%&_+-*/?.<>[]{}()"
-    "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-)
+# Google retries until BOTH the count and the duration are used up, so the
+# duration equals the wait before the first retry: one retry, never more.
+RETRY_WAIT_S = 60
 
 
 @dataclass(frozen=True)
 class CronJobSpec:
     job_id: str
     slug: str
+    # GitHub's schedule. What Google uses is in GOOGLE_JOBS.
     schedule: str
     query_params: tuple[tuple[str, str], ...] = ()
     attempt_deadline_s: int = 300
@@ -641,9 +639,7 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
 )
 
 
-# Opt-in / dry-run-safe Cloud Scheduler specs kept separate from SCHEDULED_JOBS
-# so adding them never silently creates or fires live jobs without explicit
-# review (`--include-optional`).
+# Dry-run-safe specs that no scheduler runs yet, kept apart from SCHEDULED_JOBS.
 OPTIONAL_SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
     CronJobSpec(
         job_id="tag-recap-photos-batch-submit",
@@ -675,313 +671,333 @@ OPTIONAL_SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
 )
 
 
-def redact_text(text: str, secret: str | None = None) -> str:
-    """Ensure secret values never leak into stdout or stderr."""
-    cleaned = text
-    if secret:
-        cleaned = cleaned.replace(secret, "<REDACTED>")
-    return cleaned
+@dataclass(frozen=True)
+class GooglePlan:
+    """How one job runs on Google. Times are UTC."""
+
+    schedule: str
+    attempt_deadline_s: int
+    # 0 when the next run is minutes away anyway, so failures cannot pile up.
+    retries: int = 0
+    # Set while something else must happen first; needs --release to apply.
+    waits_for: str = ""
 
 
-def redact_command(cmd: list[str], secret: str | None = None) -> list[str]:
-    """Return a copy of `cmd` with `X-Cron-Secret` and any raw secret redacted."""
-    redacted: list[str] = []
-    for arg in cmd:
-        if "X-Cron-Secret=" in arg:
-            prefix, _, _ = arg.partition("X-Cron-Secret=")
-            redacted.append(f"{prefix}X-Cron-Secret=<REDACTED>")
-        else:
-            redacted.append(redact_text(arg, secret))
-    return redacted
+# Not a GitHub job of its own: there it is one step of shift-ops-tick, which
+# also sends messages. On its own it only retries clock rows a Sheet missed.
+CLOCK_LINKS_SYNC = CronJobSpec(
+    job_id="clock-links-sync",
+    slug="clock-links",
+    schedule="",
+    query_params=(("action", "sync"), ("apply", "true")),
+    description="Retry clock-in and clock-out rows a linked Sheet missed",
+)
+
+# The jobs that may run on Google. Start minutes are at least two apart, so
+# they do not all reach one server copy together. Each is safe to run twice at
+# once or back to back (digest/tests/test_scheduler_double_runs.py), so GitHub's
+# schedule can stay on as a backup.
+#
+# One of them leaves people a message: auto-clock-out puts one note in the
+# ambassador's Spark notifications for each shift it closes. It sends no text or
+# email, and no phone alert while MOBILE_APP_ENABLED is off. Also,
+# process-pos-feed-drops tells a client's own system about an import when that
+# client has set up a webhook for it.
+GOOGLE_JOBS: dict[str, GooglePlan] = {
+    "auto-clock-out": GooglePlan("14 * * * *", 120, retries=1),
+    "clock-links-sync": GooglePlan("1-59/10 * * * *", 240),
+    "read-recap-receipts": GooglePlan("4,19,34,49 * * * *", 840),
+    "reconcile-tracker-rows": GooglePlan("29,59 * * * *", 300),
+    "build-recap-decks": GooglePlan("7-59/10 * * * *", 540),
+    "process-pos-feed-drops": GooglePlan("44 * * * *", 300, retries=1),
+    "sheet-staffing-sync": GooglePlan(
+        "9,24,39,54 * * * *",
+        240,
+        waits_for="the sync's memory fix must be live first",
+    ),
+}
+
+_SENDS = "sends messages to people"
+_SPENDS = "spends on AI every run"
+_STOPPED = "stopped on purpose; starting it again is the owner's decision"
+
+# Why the other frequent jobs, and the ones that must not start by accident,
+# have no plan.
+LEFT_ON_GITHUB: dict[str, str] = {
+    "shift-ops-tick": f"{_SENDS}; its steps can send twice when runs overlap",
+    "shift-confirmations": f"{_SENDS}; can send twice when runs overlap",
+    "walkup-draft-reminders": _SENDS,
+    "recap-nudges": "app notifications only, and the app is retired",
+    "daily-retail-rollup": _SENDS,
+    "tag-recap-photos": f"{_SPENDS}, with a large backlog waiting",
+    "score-recap-photos": _SPENDS,
+    "prebuild-feedback-themes": _SPENDS,
+    "read-shelf-photos": _SPENDS,
+    "propose-recap-retailers": "suggestions only; uses paid map lookups",
+    "sync-tenant-to-sheet-incremental": "rewrites client Sheets; no overlap guard yet",
+    "sales-assist": "writes drafts in the CRM",
+    "check-cron-health": _STOPPED,
+    "daily-admin-digest": _STOPPED,
+    "daily-new-gig-digest": _STOPPED,
+    "daily-recap-reminders": _STOPPED,
+    "send-overdue-invoice-reminders": "emails clients; has never been scheduled",
+}
+_NO_PLAN = "no Google plan: runs at most a few times a day"
 
 
-def resolve_cron_secret(
-    *,
-    secret_env: str,
-    secret_name: str,
-    project: str,
-    apply: bool,
-) -> str:
-    """Resolve INTERNAL_CRON_SECRET from env or GCP Secret Manager.
+class SyncError(RuntimeError):
+    """A refusal or a failed gcloud call, shown to the user as one line."""
 
-    In `--dry-run`, missing secrets return empty string so offline previews
-    never fail. In `--apply`, a non-empty secret is mandatory.
-    """
-    env_val = (os.environ.get(secret_env) or "").strip()
-    if env_val:
-        return env_val
 
-    if not apply:
-        return ""
+def _catalogue() -> dict[str, CronJobSpec]:
+    specs = (CLOCK_LINKS_SYNC, *SCHEDULED_JOBS, *OPTIONAL_SCHEDULED_JOBS)
+    return {spec.job_id: spec for spec in specs}
 
-    if secret_name:
-        cmd = [
+
+def _run_gcloud(cmd: list[str]) -> str:
+    try:
+        return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+    except FileNotFoundError as exc:
+        raise SyncError("gcloud CLI not found on PATH") from exc
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or "").strip()
+        raise SyncError(f"{shlex.join(cmd[:5])} failed: {detail}") from exc
+
+
+def list_existing_jobs(*, project: str, location: str) -> dict[str, str]:
+    """Jobs already on Google: short job ID -> state (ENABLED, PAUSED, ...)."""
+    raw = _run_gcloud(
+        [
             "gcloud",
-            "secrets",
-            "versions",
-            "access",
-            "latest",
-            f"--secret={secret_name}",
+            "scheduler",
+            "jobs",
+            "list",
+            f"--location={location}",
             f"--project={project}",
+            "--format=json(name,state)",
             "--quiet",
         ]
-        try:
-            proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
-            val = proc.stdout.strip()
-            if val:
-                return val
-        except FileNotFoundError as exc:
-            raise RuntimeError("gcloud CLI not found while accessing Secret Manager") from exc
-        except subprocess.CalledProcessError as exc:
-            err = (exc.stderr or exc.stdout or "").strip()
-            raise RuntimeError(
-                f"Failed to read secret {secret_name!r} from Secret Manager: {err}"
-            ) from exc
-
-    raise RuntimeError(
-        f"Missing cron secret: set {secret_env} or pass --secret-name for --apply."
     )
-
-
-def list_existing_jobs(
-    *, project: str, location: str, apply: bool
-) -> dict[str, dict]:
-    """Fetch existing Cloud Scheduler jobs keyed by short job ID."""
-    cmd = [
-        "gcloud",
-        "scheduler",
-        "jobs",
-        "list",
-        f"--location={location}",
-        f"--project={project}",
-        "--format=json",
-        "--quiet",
-    ]
     try:
-        proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
-    except FileNotFoundError as exc:
-        if not apply:
-            return {}
-        raise RuntimeError("gcloud CLI not found on PATH") from exc
-    except subprocess.CalledProcessError as exc:
-        if not apply:
-            return {}
-        err = (exc.stderr or exc.stdout or "").strip()
-        raise RuntimeError(f"Failed to list Cloud Scheduler jobs: {err}") from exc
-
-    raw = (proc.stdout or "[]").strip() or "[]"
-    try:
-        items = json.loads(raw)
+        items = json.loads(raw.strip() or "[]")
     except json.JSONDecodeError as exc:
-        if not apply:
-            return {}
-        raise RuntimeError(f"Invalid JSON from gcloud scheduler jobs list: {exc}") from exc
-
-    existing: dict[str, dict] = {}
-    if isinstance(items, list):
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            full_name = str(item.get("name") or "")
-            if full_name:
-                short_id = full_name.rsplit("/", 1)[-1]
-                existing[short_id] = item
-    return existing
+        raise SyncError(f"Invalid JSON from gcloud scheduler jobs list: {exc}") from exc
+    return {
+        str(item["name"]).rsplit("/", 1)[-1]: str(item.get("state") or "")
+        for item in items
+        if item.get("name")
+    }
 
 
-def _format_gcloud_header_arg(header_name: str, secret: str) -> str:
-    """Format a `gcloud` ArgDict `key=value` entry, escaping `,` and `^`."""
-    raw = f"{header_name}={secret}"
-    if "," not in raw and "^" not in raw:
-        return raw
-    for delim in _GCLOUD_HEADER_DELIM_CANDIDATES:
-        if delim not in raw:
-            return f"^{delim}^{raw}"
-    raise ValueError(
-        "Unable to select a safe gcloud ArgDict delimiter for header value"
-    )
+def pick_jobs(names: str, *, release: str = "", creating: bool = True) -> list[str]:
+    """Validate ``--jobs``. Refuses the whole request if any name is refused."""
+
+    def split(raw: str) -> list[str]:
+        return list(dict.fromkeys(n.strip() for n in raw.split(",") if n.strip()))
+
+    wanted = split(names)
+    released = split(release)
+    if not wanted:
+        raise SyncError("Name at least one job with --jobs.")
+    if stray := [name for name in released if name not in wanted]:
+        raise SyncError(f"--release names jobs that are not in --jobs: {', '.join(stray)}")
+    known = _catalogue()
+    problems: list[str] = []
+    for name in wanted:
+        plan = GOOGLE_JOBS.get(name)
+        if name not in known:
+            problems.append(f"{name}: unknown job")
+        elif plan is None:
+            problems.append(f"{name}: {LEFT_ON_GITHUB.get(name, _NO_PLAN)}")
+        elif creating and plan.waits_for and name not in released:
+            problems.append(f"{name}: {plan.waits_for} (then add --release {name})")
+    if problems:
+        raise SyncError("Refused, nothing was changed:\n  " + "\n  ".join(problems))
+    return wanted
 
 
-def build_scheduler_command(
-    spec: CronJobSpec,
+def build_sync_command(
+    job_id: str,
     *,
     action: str,
     project: str,
     location: str,
     base_url: str,
-    secret: str,
+    service_account: str,
 ) -> list[str]:
-    """Construct `gcloud scheduler jobs (create|update) http ...` argv."""
+    """``gcloud scheduler jobs (create|update) http ...`` for one planned job."""
     if action not in ("create", "update"):
         raise ValueError(f"Unsupported scheduler action: {action}")
-
-    header_arg = _format_gcloud_header_arg("X-Cron-Secret", secret)
-    header_flag = (
-        f"--headers={header_arg}"
-        if action == "create"
-        else f"--update-headers={header_arg}"
-    )
-
-    cmd = [
+    spec = _catalogue()[job_id]
+    plan = GOOGLE_JOBS[job_id]
+    return [
         "gcloud",
         "scheduler",
         "jobs",
         action,
         "http",
-        spec.job_id,
+        job_id,
         f"--location={location}",
         f"--project={project}",
-        f"--schedule={spec.schedule}",
+        f"--schedule={plan.schedule}",
         f"--time-zone={DEFAULT_TIME_ZONE}",
         f"--uri={spec.build_uri(base_url)}",
         f"--http-method={DEFAULT_HTTP_METHOD}",
-        header_flag,
-        f"--attempt-deadline={spec.attempt_deadline_s}s",
-        f"--max-retry-attempts={DEFAULT_MAX_RETRY_ATTEMPTS}",
-        f"--max-retry-duration={DEFAULT_MAX_RETRY_DURATION}",
-        f"--min-backoff={DEFAULT_MIN_BACKOFF}",
-        f"--max-backoff={DEFAULT_MAX_BACKOFF}",
-        f"--max-doublings={DEFAULT_MAX_DOUBLINGS}",
+        f"--oidc-service-account-email={service_account}",
+        f"--oidc-token-audience={base_url.rstrip('/')}",
+        f"--attempt-deadline={plan.attempt_deadline_s}s",
+        f"--max-retry-attempts={plan.retries}",
+        f"--max-retry-duration={RETRY_WAIT_S if plan.retries else 0}s",
+        f"--min-backoff={RETRY_WAIT_S}s",
+        f"--max-backoff={RETRY_WAIT_S}s",
+        "--max-doublings=0",
+        f"--description={spec.description}",
         "--quiet",
     ]
-    if spec.description:
-        cmd.append(f"--description={spec.description}")
-    return cmd
+
+
+def print_overview(base_url: str) -> None:
+    """Every scheduled job, and whether it may move to Google."""
+    known = _catalogue()
+    print("Ready for Google (name them with --jobs):")
+    for job_id, plan in GOOGLE_JOBS.items():
+        note = f"  WAITS: {plan.waits_for}" if plan.waits_for else ""
+        print(f"  {job_id} ({plan.schedule} {DEFAULT_TIME_ZONE}){note}")
+        print(f"      {known[job_id].build_uri(base_url)}")
+    print("\nStaying where they are:")
+    for job_id, spec in known.items():
+        if job_id not in GOOGLE_JOBS:
+            print(f"  {job_id} ({spec.schedule} {DEFAULT_TIME_ZONE})")
+            print(f"      {spec.build_uri(base_url)}")
+            print(f"      {LEFT_ON_GITHUB.get(job_id, _NO_PLAN)}")
+    print("\nNothing was changed.")
 
 
 def sync_jobs(
+    names: str,
     *,
-    apply: bool,
-    project: str,
-    location: str,
-    base_url: str,
-    secret_name: str,
-    secret_env: str,
-    include_optional: bool = False,
-) -> int:
-    secret = resolve_cron_secret(
-        secret_env=secret_env,
-        secret_name=secret_name,
-        project=project,
-        apply=apply,
-    )
-    effective_secret = secret or "<REDACTED>"
-    existing = list_existing_jobs(project=project, location=location, apply=apply)
-    jobs_to_sync = (
-        SCHEDULED_JOBS + OPTIONAL_SCHEDULED_JOBS
-        if include_optional
-        else SCHEDULED_JOBS
-    )
-
-    mode_label = "APPLY" if apply else "DRY-RUN"
-    print(
-        f"Cloud Scheduler sync [{mode_label}] project={project} location={location} "
-        f"base_url={base_url.rstrip('/')} jobs={len(jobs_to_sync)} "
-        f"existing={len(existing)}"
-    )
-
-    created = 0
-    updated = 0
-    for spec in jobs_to_sync:
-        action = "update" if spec.job_id in existing else "create"
-        cmd = build_scheduler_command(
-            spec,
-            action=action,
-            project=project,
-            location=location,
-            base_url=base_url,
-            secret=effective_secret,
-        )
-        safe_cmd = redact_command(cmd, secret)
-        print(f"[{action.upper()}] {spec.job_id} ({spec.schedule} {DEFAULT_TIME_ZONE}) -> {spec.build_uri(base_url)}")
-        print("  +", " ".join(safe_cmd))
-
+    action: str = "sync",
+    apply: bool = False,
+    release: str = "",
+    project: str = DEFAULT_PROJECT,
+    location: str = DEFAULT_LOCATION,
+    base_url: str = DEFAULT_BASE_URL,
+    service_account: str = DEFAULT_SERVICE_ACCOUNT,
+) -> None:
+    """Create/update (``sync``), ``pause``, ``resume`` or ``delete`` named jobs."""
+    job_ids = pick_jobs(names, release=release, creating=action in ("sync", "resume"))
+    mode = "APPLY" if apply else "DRY-RUN"
+    print(f"Cloud Scheduler {action} [{mode}] project={project} location={location}")
+    readable = True
+    existing: dict[str, str] = {}
+    try:
+        existing = list_existing_jobs(project=project, location=location)
+    except SyncError as exc:
         if apply:
-            try:
-                subprocess.run(cmd, check=True, capture_output=True, text=True)
-            except subprocess.CalledProcessError as exc:
-                err = redact_text((exc.stderr or exc.stdout or "").strip(), secret)
-                print(
-                    f"ERROR syncing {spec.job_id}: {err}",
-                    file=sys.stderr,
-                )
-                return exc.returncode or 1
+            raise
+        readable = False
+        print(f"  Could not read which jobs exist, showing the plan only: {str(exc)[:200]}")
 
-        if action == "create":
-            created += 1
+    done = 0
+    for job_id in job_ids:
+        if action == "sync":
+            verb = "update" if job_id in existing else "create"
+            cmd = build_sync_command(
+                job_id,
+                action=verb,
+                project=project,
+                location=location,
+                base_url=base_url,
+                service_account=service_account,
+            )
+        elif readable and job_id not in existing:
+            print(f"[SKIP] {job_id}: not on Google")
+            continue
         else:
-            updated += 1
+            verb = action
+            cmd = [
+                "gcloud",
+                "scheduler",
+                "jobs",
+                action,
+                job_id,
+                f"--location={location}",
+                f"--project={project}",
+                "--quiet",
+            ]
+        state = f" (now {existing[job_id]})" if existing.get(job_id) else ""
+        print(f"[{verb.upper()}] {job_id}{state}")
+        print(f"  + {shlex.join(cmd)}")
+        if apply:
+            _run_gcloud(cmd)
+        done += 1
 
-    print(f"Summary [{mode_label}]: total={len(jobs_to_sync)} create={created} update={updated}")
-    return 0
+    outcome = "done" if apply else "would run; nothing was changed"
+    print(f"Summary [{mode}]: {done} of {len(job_ids)} {outcome}")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Idempotently sync Spark Cloud Scheduler HTTP jobs."
-    )
-    mode_group = parser.add_mutually_exclusive_group()
-    mode_group.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Preview create/update commands without mutating GCP (default).",
-    )
-    mode_group.add_argument(
-        "--apply",
-        action="store_true",
-        help="Execute gcloud scheduler create/update commands against GCP.",
+        description="Create, update, pause, resume or remove named Cloud Scheduler jobs."
     )
     parser.add_argument(
-        "--project",
-        default=DEFAULT_PROJECT,
-        help=f"GCP project ID (default: {DEFAULT_PROJECT}).",
-    )
-    parser.add_argument(
-        "--region",
-        "--location",
-        dest="location",
-        default=DEFAULT_LOCATION,
-        help=f"Cloud Scheduler location/region (default: {DEFAULT_LOCATION}).",
-    )
-    parser.add_argument(
-        "--base-url",
-        default=DEFAULT_BASE_URL,
-        help=f"Target Cloud Run base URL (default: {DEFAULT_BASE_URL}).",
-    )
-    parser.add_argument(
-        "--secret-name",
+        "--jobs",
         default="",
-        help="Optional GCP Secret Manager secret name for INTERNAL_CRON_SECRET.",
+        help="Comma-separated job names. Without it, print the overview and stop.",
     )
+    action = parser.add_mutually_exclusive_group()
+    for name, text in (
+        ("pause", "Stop the named jobs from firing; keeps their settings."),
+        ("resume", "Let the named, paused jobs fire again."),
+        ("delete", "Remove the named jobs from Google."),
+    ):
+        action.add_argument(
+            f"--{name}", dest="action", action="store_const", const=name, help=text
+        )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--dry-run", action="store_true", help="Print the commands only (default)."
+    )
+    mode.add_argument("--apply", action="store_true", help="Run the commands.")
     parser.add_argument(
-        "--secret-env",
-        default=DEFAULT_SECRET_ENV,
-        help=f"Environment variable holding X-Cron-Secret (default: {DEFAULT_SECRET_ENV}).",
+        "--release",
+        default="",
+        help="Named jobs whose waiting condition has been met.",
     )
+    parser.add_argument("--project", default=DEFAULT_PROJECT)
+    parser.add_argument("--location", default=DEFAULT_LOCATION)
+    parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
     parser.add_argument(
-        "--include-optional",
-        action="store_true",
-        help="Include dry-run-safe opt-in jobs from OPTIONAL_SCHEDULED_JOBS.",
+        "--service-account",
+        default=DEFAULT_SERVICE_ACCOUNT,
+        help="Account Google signs as; the server must be set to accept it.",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if not args.jobs.strip() and (args.apply or args.action or args.release):
+        parser.error("--apply, --pause, --resume, --delete and --release need --jobs")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    apply = bool(args.apply)
+    if not args.jobs.strip():
+        print_overview(args.base_url)
+        return 0
     try:
-        return sync_jobs(
-            apply=apply,
+        sync_jobs(
+            args.jobs,
+            action=args.action or "sync",
+            apply=args.apply,
+            release=args.release,
             project=args.project,
             location=args.location,
             base_url=args.base_url,
-            secret_name=args.secret_name,
-            secret_env=args.secret_env,
-            include_optional=bool(args.include_optional),
+            service_account=args.service_account,
         )
-    except RuntimeError as exc:
+    except SyncError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
+    return 0
 
 
 if __name__ == "__main__":

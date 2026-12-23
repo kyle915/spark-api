@@ -1,25 +1,51 @@
 name: Sync Cloud Scheduler
 
-# Manually syncs Spark's 34 `/internal/cron/*` jobs to Google Cloud Scheduler
-# (`spark-479222` / `us-central1`) via `scripts/sync_cloud_scheduler.py`.
-# Defaults to `--dry-run`; set `apply: true` to create/update live jobs.
+# Creates, updates, pauses, resumes or removes NAMED jobs on Google Cloud
+# Scheduler via `scripts/sync_cloud_scheduler.py`. Shows the exact commands and
+# changes nothing unless `apply` is ticked. With no job names it prints which
+# jobs may move and why the others stay.
+#
+# Run it from `develop` (the script lives there):
+#   gh workflow run sync-cloud-scheduler.yml --ref develop -f jobs=auto-clock-out
+#
+# The deploy account needs roles/cloudscheduler.admin for this. It never needs
+# the cron key: Google signs the requests (digest/cron_google_auth.py).
 
 on:
   workflow_dispatch:
     inputs:
+      jobs:
+        description: "Comma-separated job names (blank = overview only)"
+        required: false
+        default: ""
+        type: string
+      action:
+        description: "What to do with them"
+        required: false
+        default: sync
+        type: choice
+        options:
+          - sync
+          - pause
+          - resume
+          - delete
+      release:
+        description: "Named jobs whose waiting condition has been met"
+        required: false
+        default: ""
+        type: string
       apply:
-        description: "Apply changes to Cloud Scheduler (false = dry-run preview only)"
+        description: "Really do it (false = preview only)"
         required: false
         default: false
         type: boolean
-      base_url:
-        description: "Optional override for Cloud Run base URL"
-        required: false
-        default: "https://spark-api-new-490085168610.us-central1.run.app"
-        type: string
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
   sync-cloud-scheduler:
@@ -38,18 +64,15 @@ jobs:
 
       - name: Run Cloud Scheduler sync
         env:
-          INTERNAL_CRON_SECRET: ${{ secrets.INTERNAL_CRON_SECRET }}
+          INPUT_JOBS: ${{ inputs.jobs }}
+          INPUT_ACTION: ${{ inputs.action }}
+          INPUT_RELEASE: ${{ inputs.release }}
           INPUT_APPLY: ${{ inputs.apply }}
-          INPUT_BASE_URL: ${{ inputs.base_url }}
         run: |
           set -euo pipefail
-          MODE_FLAG="--dry-run"
-          if [ "${INPUT_APPLY}" = "true" ]; then
-            MODE_FLAG="--apply"
-          fi
-          BASE_URL="${INPUT_BASE_URL:-https://spark-api-new-490085168610.us-central1.run.app}"
-          python3 scripts/sync_cloud_scheduler.py \
-            "$MODE_FLAG" \
-            --project=spark-479222 \
-            --location=us-central1 \
-            --base-url="$BASE_URL"
+          ARGS=()
+          if [ -n "${INPUT_JOBS}" ]; then ARGS+=("--jobs=${INPUT_JOBS}"); fi
+          if [ "${INPUT_ACTION}" != "sync" ]; then ARGS+=("--${INPUT_ACTION}"); fi
+          if [ -n "${INPUT_RELEASE}" ]; then ARGS+=("--release=${INPUT_RELEASE}"); fi
+          if [ "${INPUT_APPLY}" = "true" ]; then ARGS+=("--apply"); fi
+          python3 scripts/sync_cloud_scheduler.py "${ARGS[@]}"

@@ -986,3 +986,18 @@ class TestReceiptAudit(AmbassadorsGraphQLTestCase):
         assert payload["readCount"] == 1
         assert payload["audit"]["waitingCount"] == 0
         assert payload["audit"]["totals"]["total"] == "62.70"
+
+    def test_recheck_says_so_when_another_run_is_reading(self):
+        from recaps.receipt_audit_schema import recheck_recap_receipts_sync
+
+        r = self.recap("Total Wine #903 Palm Beach Gardens", store_number="903")
+        self.file(r, "pending.jpg")
+        with patch(
+            "recaps.receipt_reader.read_pending_receipts",
+            return_value={"locked": True, "skipped_reason": "locked"},
+        ):
+            ok, message, read, repaired, audit = recheck_recap_receipts_sync(r.id)
+        assert ok is False
+        assert message == "Receipts are being read right now. Try again in a few minutes."
+        assert (read, repaired) == (0, 0)
+        assert audit is not None and audit.waiting_count == 1
