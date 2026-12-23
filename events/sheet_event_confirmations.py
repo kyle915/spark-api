@@ -1757,6 +1757,15 @@ def send_from_sheet_row(payload: SheetRowPayload) -> ActionResult:
         )
 
 
+def _is_this_sheets_booking(confirmation, sheet_id: str) -> bool:
+    """Made from this sheet, or for a brand this sheet covers."""
+    key = config_for_sheet_id(sheet_id).key
+    if confirmation.sheet_key == key:
+        return True
+    covering = sheet_automation_for_tenant(confirmation.tenant)
+    return covering is not None and covering.key == key
+
+
 def cancel_from_sheet_row(payload: SheetRowPayload) -> ActionResult:
     """Cancel path: email BA only if previously Sent; always stamp Cancelled."""
     from events.event_confirmations import send_cancellation_email
@@ -1783,6 +1792,19 @@ def cancel_from_sheet_row(payload: SheetRowPayload) -> ActionResult:
             .select_related("tenant", "timezone")
             .first()
         )
+        if confirmation is not None and not _is_this_sheets_booking(
+            confirmation, payload.sheet_id
+        ):
+            return ActionResult(
+                ok=False,
+                action="cancel",
+                status=STATUS_ERROR,
+                message=(
+                    "The Spark Confirmation UUID on this row is another "
+                    "brand's booking. Nothing was cancelled."
+                ),
+                dry_run=payload.dry_run,
+            )
 
     if payload.dry_run:
         return ActionResult(

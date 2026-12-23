@@ -19,9 +19,10 @@
  * Setup (one-time, Kyle or an Ignite sheet editor):
  *   1. Extensions → Apps Script → paste this file.
  *   2. Project Settings → Script properties:
- *        SPARK_CRON_SECRET = <same value as Cloud Run INTERNAL_CRON_SECRET>
  *        SPARK_API_BASE    = https://spark-api-new-490085168610.us-central1.run.app
  *          (optional; defaults to the prod Cloud Run URL above)
+ *      Run `createSheetKey` once and add the fingerprint it logs to
+ *      events/sheet_keys.py. The key itself is never copied anywhere.
  *   3. Share the sheet with spark-api-new-sa@spark-479222.iam.gserviceaccount.com
  *      as Editor (status write-back).
  *   4. Run `installTriggers` once (authorize as the installing Google user).
@@ -233,9 +234,10 @@ function _postedCell_(key, cell) {
 
 function _postRow_(sheet, rowNumber, action, dryRun, resend) {
   var props = PropertiesService.getScriptProperties();
-  var secret = props.getProperty('SPARK_CRON_SECRET');
+  var secret =
+    props.getProperty('SPARK_SHEET_KEY') || props.getProperty('SPARK_CRON_SECRET');
   if (!secret) {
-    SpreadsheetApp.getActive().toast('Missing SPARK_CRON_SECRET script property');
+    SpreadsheetApp.getActive().toast('This sheet has no Spark key. Run createSheetKey in Apps Script.');
     return;
   }
   var base = props.getProperty('SPARK_API_BASE') || DEFAULT_API_BASE;
@@ -263,10 +265,9 @@ function _postRow_(sheet, rowNumber, action, dryRun, resend) {
     values: values,
   };
 
-  var resp = UrlFetchApp.fetch(base.replace(/\/$/, '') + ENDPOINT_PATH, {
+  var resp = _postToSpark_(base.replace(/\/$/, '') + ENDPOINT_PATH, {
     method: 'post',
     contentType: 'application/json',
-    headers: { 'X-Cron-Secret': secret },
     payload: JSON.stringify(payload),
     muteHttpExceptions: true,
   });
@@ -357,4 +358,122 @@ function _isSameCalendarDay_(value, day) {
     d.getMonth() === day.getMonth() &&
     d.getDate() === day.getDate()
   );
+}
+
+// ---------------------------------------------------------------------------
+// This sheet's own Spark key. It is made here, stays in this script's
+// properties, and is never logged or shown. Only its fingerprint is logged,
+// and that is safe to share. Order: createSheetKey, send Ignite the
+// fingerprint, wait for the server release, testSheetKey, removeOldKey.
+// ---------------------------------------------------------------------------
+
+/** Run once. Logs the key's fingerprint; running it again changes nothing. */
+function createSheetKey() {
+  var props = PropertiesService.getScriptProperties();
+  var key = props.getProperty('SPARK_SHEET_KEY');
+  if (!key) {
+    var random = '';
+    for (var i = 0; i < 4; i++) random += Utilities.getUuid();
+    key = _sha256Hex_(random);
+    props.setProperty('SPARK_SHEET_KEY', key);
+  }
+  Logger.log(_sha256Hex_(key));
+}
+
+/** Asks Spark whether it accepts this sheet's key. Sends no email. */
+function testSheetKey() {
+  if (!_sendUsesSheetKey_()) {
+    Logger.log(
+      'Send in this script does not use the sheet key yet. _postRow_ must ' +
+        'read SPARK_SHEET_KEY and send with _postToSpark_.'
+    );
+    return false;
+  }
+  var props = PropertiesService.getScriptProperties();
+  var key = props.getProperty('SPARK_SHEET_KEY');
+  if (!key) {
+    Logger.log('This sheet has no key yet. Run createSheetKey first.');
+    return false;
+  }
+  var base = props.getProperty('SPARK_API_BASE') || DEFAULT_API_BASE;
+  var reply = UrlFetchApp.fetch(base.replace(/\/$/, '') + ENDPOINT_PATH, {
+    method: 'post',
+    contentType: 'application/json',
+    headers: { 'X-Sheet-Key': key },
+    payload: JSON.stringify({
+      action: 'cancel',
+      rowNumber: 2,
+      sheetId: SpreadsheetApp.getActive().getId(),
+      dryRun: true,
+      values: {},
+    }),
+    muteHttpExceptions: true,
+  });
+  var answer = null;
+  try {
+    answer = JSON.parse(reply.getContentText());
+  } catch (err) {
+    answer = null;
+  }
+  var accepted =
+    reply.getResponseCode() === 200 &&
+    !!answer &&
+    answer.ok === true &&
+    answer.dryRun === true;
+  Logger.log(
+    accepted
+      ? 'Spark accepts this sheet key.'
+      : 'Spark did not accept this sheet key (HTTP ' + reply.getResponseCode() + ').'
+  );
+  return accepted;
+}
+
+/**
+ * Deletes the old shared key, only once Send uses this sheet's own key and
+ * Spark accepts it.
+ */
+function removeOldKey() {
+  if (!testSheetKey()) {
+    Logger.log('Nothing was removed.');
+    return;
+  }
+  PropertiesService.getScriptProperties().deleteProperty('SPARK_CRON_SECRET');
+  Logger.log('Old key removed. This sheet now uses only its own key.');
+}
+
+/** Reads the Send code itself: testSheetKey asks Spark without going through it. */
+function _sendUsesSheetKey_() {
+  var send = typeof _postRow_ === 'function' ? _postRow_.toString() : '';
+  return (
+    send.indexOf('SPARK_SHEET_KEY') >= 0 && send.indexOf('_postToSpark_(') >= 0
+  );
+}
+
+/**
+ * Sends with this sheet's key. Falls back to the old key once, and only on a
+ * 401: Spark answers that before it reads the request, so nothing was sent.
+ */
+function _postToSpark_(url, options) {
+  var props = PropertiesService.getScriptProperties();
+  var sheetKey = props.getProperty('SPARK_SHEET_KEY');
+  var oldKey = props.getProperty('SPARK_CRON_SECRET');
+  if (sheetKey) {
+    options.headers = { 'X-Sheet-Key': sheetKey };
+    var resp = UrlFetchApp.fetch(url, options);
+    if (resp.getResponseCode() !== 401 || !oldKey) return resp;
+  }
+  options.headers = { 'X-Cron-Secret': oldKey };
+  return UrlFetchApp.fetch(url, options);
+}
+
+function _sha256Hex_(text) {
+  return Utilities.computeDigest(
+    Utilities.DigestAlgorithm.SHA_256,
+    text,
+    Utilities.Charset.UTF_8
+  )
+    .map(function (b) {
+      return ('0' + (b & 0xff).toString(16)).slice(-2);
+    })
+    .join('');
 }

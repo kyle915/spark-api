@@ -164,8 +164,9 @@ urlpatterns = [
     # Resend bounce/complaint webhook (Svix HMAC-SHA256 verified, fails closed).
     path("api/webhooks/", include("utils.resend_urls")),
     # Retail-schedule Sheet → Event Confirmation / cancel (Apps Script).
-    # X-Cron-Secret gated; sheet id allowlisted (Torch, Liquid Death,
-    # Famus / Alcohol Armor / Wook / Pivot, and Long Drink on EVENT CALENDAR).
+    # Gated by each sheet's own key (events/sheet_keys.py); sheet id allowlisted
+    # (Torch, Liquid Death, Famus / Alcohol Armor / Wook / Pivot, and Long Drink
+    # on EVENT CALENDAR).
     # See events/sheet_event_confirmation_views.py.
     path(
         "internal/torch-sheet-event-confirmation",
