@@ -8,7 +8,7 @@ schedule Google Sheet, reusing Spark’s existing Event Confirmation mailer
 **ID:** `1kAvZhy2B9HoeSS-qjKXve8JWUV1oBxDqnhs1-7dQUYw`  
 **Tenant:** `keee-torch-thc` · walk-up `/checkin/TH-2HRV3D` (do not remint)  
 **Endpoint:** `POST https://spark-api-new-490085168610.us-central1.run.app/internal/torch-sheet-event-confirmation`  
-**Auth:** `X-Cron-Secret: <INTERNAL_CRON_SECRET>`
+**Auth:** `X-Sheet-Key: <this sheet's own key>`. The key is made inside the sheet by `createSheetKey` and works only for this sheet at this endpoint (`events/sheet_keys.py`). `X-Cron-Secret` still works while `SHEET_MASTER_KEY_ACCEPTED` is on.
 
 ---
 
@@ -77,8 +77,13 @@ Tomorrow’s samplings are allowed — there is no “must be 2+ days out” gat
 1. Open the Torch sheet → **Extensions → Apps Script**.
 2. Paste [`scripts/torch_sheet_event_confirmations.gs`](../scripts/torch_sheet_event_confirmations.gs).
 3. **Project Settings → Script properties:**
-   - `SPARK_CRON_SECRET` = Cloud Run `INTERNAL_CRON_SECRET`
    - `SPARK_API_BASE` = `https://spark-api-new-490085168610.us-central1.run.app` (optional)
+
+   Then run `createSheetKey` once. It makes this sheet's key and logs only its
+   fingerprint. Add that fingerprint to `SHEET_KEYS` in `events/sheet_keys.py`,
+   release the server, and run `testSheetKey` (no email). A sheet that still has
+   `SPARK_CRON_SECRET` runs `removeOldKey` after a day of normal use. From then
+   on a server version without the fingerprint refuses the sheet.
 4. Run `ensureConfirmationColumns` (appends **Resend Confirmation** if it is missing; does not overwrite existing headers), then `installTriggers` if this is a first install. Re-pasting the script updates `onConfirmationEdit` without a new trigger name — you still must run `ensureConfirmationColumns` once so the new header exists.
 5. Reload the sheet; **Spark Confirmations** menu appears.
 

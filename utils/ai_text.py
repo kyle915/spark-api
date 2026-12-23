@@ -69,6 +69,11 @@ _LEGACY_REALTIME_MODEL = "gpt-realtime-mini"
 # tight enough that a hung upstream can't wedge the request loop.
 DEFAULT_TIMEOUT_SECONDS = 30.0
 
+# A caller that gives a call less time than this has no time left for a second
+# answer. Running out of it says nothing about how OpenAI is doing, so Claude
+# does not take over.
+_SHORT_TIMEOUT_SECONDS = 5.0
+
 # Fallback for writing and sorting when the configured model is unavailable
 # OR refuses a requested feature (e.g. structured outputs). It is OpenAI's
 # named replacement for gpt-4o-mini, which stays behind it until it closes.
@@ -395,7 +400,8 @@ class AiUnavailable(Exception):
     ``allow_fallback=False`` marks transient rate-limit / 5xx / timeout /
     auth errors so :func:`_with_model_fallback` does not silently downgrade
     a configured flagship model to :data:`_FALLBACK_MODEL`. ``code`` is the
-    provider's own error code or type, when it sent one.
+    provider's own error code or type, when it sent one. ``timed_out`` marks a
+    call that ran out of the time the caller gave it.
     """
 
     def __init__(
@@ -406,8 +412,10 @@ class AiUnavailable(Exception):
         status_code: int | None = None,
         allow_fallback: bool = True,
         code: str = "",
+        timed_out: bool = False,
     ):
         super().__init__(message)
+        self.timed_out = timed_out
         self.retryable = retryable
         self.status_code = status_code
         self.allow_fallback = allow_fallback
@@ -1080,7 +1088,8 @@ def generate_json(
             :data:`DEFAULT_TIMEOUT_SECONDS`. A caller someone is waiting on
             (the recap check on the check-in form) passes a short one. The
             model fallback can make a second attempt, so a caller with a hard
-            limit must also bound the whole call itself.
+            limit must also bound the whole call itself. When a call runs out
+            of less than :data:`_SHORT_TIMEOUT_SECONDS`, Claude is not asked.
 
     Returns:
         The parsed JSON object (a ``dict``) on success, or **None** on ANY
@@ -1192,8 +1201,13 @@ def generate_json(
             return None
         return _with_model_fallback(_ask, small=small, reasoning=reasoning)
     except Exception as exc:
+        gave_up_early = (
+            getattr(exc, "timed_out", False)
+            and (timeout or DEFAULT_TIMEOUT_SECONDS) < _SHORT_TIMEOUT_SECONDS
+        )
         if (
-            not anthropic_text.is_spend_cap_error(exc)
+            not gave_up_early
+            and not anthropic_text.is_spend_cap_error(exc)
             and models is None
             and anthropic_text.cross_provider_failover_enabled()
             and anthropic_text.anthropic_configured()
@@ -3227,7 +3241,7 @@ def _post_json(url: str, payload: dict, headers: dict, *, timeout: float) -> dic
             )
         except requests.exceptions.Timeout as exc:
             last_exc = AiUnavailable(
-                "AI service timed out.", retryable=True, allow_fallback=False
+                "AI service timed out.", retryable=True, allow_fallback=False, timed_out=True
             )
             delay = _retry_delay(attempt, None, budget_end - time.monotonic())
             if attempt < _MAX_HTTP_RETRIES and delay is not None:

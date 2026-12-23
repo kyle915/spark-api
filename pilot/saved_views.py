@@ -570,6 +570,7 @@ def send_saved_report_view_digest(
             chains=chains,
             product_ids=product_ids,
             limit=50,
+            skip_ai_themes=True,  # the digest has no comment themes
         )
         row_count = len(sc.items)
         metrics = [

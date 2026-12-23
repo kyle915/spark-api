@@ -1072,6 +1072,9 @@ def build_pitch_winning_skus(
             chains=chains,
             product_ids=None,
             limit=limit,
+            # A deck shows no comment themes, and it is made inside one
+            # transaction: asking here would keep other pages waiting for it.
+            skip_ai_themes=True,
         )
     except Exception:  # noqa: BLE001
         logger.exception("pitch_qbr_data: build_pitch_winning_skus failed tenant=%s", tenant_id)

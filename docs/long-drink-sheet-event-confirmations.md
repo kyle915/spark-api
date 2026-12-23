@@ -8,7 +8,7 @@ mailer (email-only — no Event / roster create).
 **ID:** `1eNIuGiOqkLIwgF7al5LkGvwYtmNHrKoct4qu1UnYHMc` (gid **1367810944**, tab `Long Drink`)  
 **Tenant:** `mark-anthony-brands` · walk-up `/checkin/MAB-V696HM` (do not remint)  
 **Endpoint:** `POST https://spark-api-new-490085168610.us-central1.run.app/internal/long-drink-sheet-event-confirmation`  
-**Auth:** `X-Cron-Secret: <INTERNAL_CRON_SECRET>`
+**Auth:** `X-Sheet-Key: <this sheet's own key>`. The key is made inside the sheet by `createSheetKey` and works only for this sheet at this endpoint (`events/sheet_keys.py`). `X-Cron-Secret` still works while `SHEET_MASTER_KEY_ACCEPTED` is on.
 
 Clock / recap CTAs open the Mark Anthony Brands standing check-in (Retail
 Sampling / On-Premise / Event Activation). Confirmation email also includes
@@ -83,8 +83,13 @@ expected at **R–Y**:
 1. Open the EVENT CALENDAR sheet → **Extensions → Apps Script**.
 2. Paste [`scripts/long_drink_sheet_event_confirmations.gs`](../scripts/long_drink_sheet_event_confirmations.gs).
 3. **Project Settings → Script properties:**
-   - `SPARK_CRON_SECRET` = Cloud Run `INTERNAL_CRON_SECRET`
    - `SPARK_API_BASE` = `https://spark-api-new-490085168610.us-central1.run.app` (optional)
+
+   Then run `createSheetKey` once. It makes this sheet's key and logs only its
+   fingerprint. Add that fingerprint to `SHEET_KEYS` in `events/sheet_keys.py`,
+   release the server, and run `testSheetKey` (no email). A sheet that still has
+   `SPARK_CRON_SECRET` runs `removeOldKey` after a day of normal use. From then
+   on a server version without the fingerprint refuses the sheet.
 4. Run `ensureConfirmationColumns` (Long Drink only), then `installTriggers`
    on a first install.
 5. Reload the sheet; **Spark Confirmations** menu appears.
@@ -100,7 +105,7 @@ Open the EVENT CALENDAR sheet
 https://docs.google.com/spreadsheets/d/1eNIuGiOqkLIwgF7al5LkGvwYtmNHrKoct4qu1UnYHMc
 → Extensions → Apps Script. Replace Code.gs with the contents of
 spark-api/scripts/long_drink_sheet_event_confirmations.gs.
-Set script property SPARK_CRON_SECRET to Cloud Run INTERNAL_CRON_SECRET.
+Run createSheetKey and report the fingerprint it logs. Never print the key.
 Run ensureConfirmationColumns (Long Drink tab only), then installTriggers
 if not already installed. Do not email real BAs.
 ```
