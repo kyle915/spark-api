@@ -805,11 +805,9 @@ def same_street_address(a: str | None, b: str | None) -> bool:
 
 
 _HOUSE_NUMBER_RE = re.compile(r"(?<![\w#/-])\d{1,6}(?:-\d{1,6})?(?=\s+[^\W_])")
-# "# 503", "Suite 200", "Store 412" and the year of "Oct 20, 2026".
+# "# 503", "Suite 200" and the year of "Oct 20, 2026".
 _NOT_A_HOUSE_NUMBER_RE = re.compile(
-    r"(?:#|\b(?:store|no|num|number|str|" + "|".join(sorted(_UNIT_WORDS)) + r")\b)\W*$"
-    r"|\d\s*[,.]\s*(?=20\d\d$)",
-    re.I,
+    r"(?:#|\b(?:no|num|number|str|" + "|".join(sorted(_UNIT_WORDS)) + r")\b)\W*$", re.I
 )
 _ROUTE_NUMBER_RE = re.compile(r"\b(?:highway|hwy|road|rd|route|rte|sr|us)\s+(\d{1,4})\b")
 
@@ -843,15 +841,23 @@ def street_in_text(address: str | None, *texts: str | None) -> bool:
     return False
 
 
-def is_house_number(number: str, title: str | None, address: str | None) -> bool:
-    """True when ``number``, read as a store number, is a street number in the
-    title: "King Soopers 1950 chestnut" for an event at 1920 Chestnut Place."""
+def is_house_number(number: str, text: str | None, address: str | None) -> bool:
+    """True when ``number``, read from ``text`` as a store number, may as well be
+    a street number: "King Soopers 1950 chestnut", at 1920 Chestnut Place. A
+    marked number ("#903", "Store 903") is a store number."""
     here = street_key(address)
-    found = re.search(rf"(?<![\w#])0*{re.escape(number)}\s+\S.*", title or "") if number else None
-    there = street_key(found.group()) if found and here else None
-    return bool(
-        there and there.name[0] == here.name[0] and abs(int(there.number) - int(here.number)) < 100
-    )
+    if not number or here is None:
+        return False
+    for part in re.split(r"[()·,]|\s-\s", text or ""):
+        found = re.search(rf"(?<![\w#/-])0*{re.escape(number)}(?=\s+[^\W_])", part)
+        if not found or _NOT_A_HOUSE_NUMBER_RE.search(part[: found.start()]) or re.search(
+            r"\bstore\W*$", part[: found.start()], re.I
+        ):
+            continue
+        there = street_key(part[found.start() :])
+        if there and there.name == here.name and abs(int(there.number) - int(here.number)) < 100:
+            return True
+    return False
 
 
 _TOWN_KIND_RE = re.compile(r"^(?:the\s+)?(?:village|city|town|township|borough)\s+of\s+(?=\S)", re.I)

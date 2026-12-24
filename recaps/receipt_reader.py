@@ -1563,19 +1563,21 @@ TOLERANCE_ABS = Decimal("1.00")
 TOLERANCE_PCT = Decimal("0.05")
 
 
-RECEIPT_KEYS = ("fingerprint", "ticket_key", "loose_key")
+# What ``compare_spend_to_receipts`` needs of a stored reading.
+SPEND_CHECK_FIELDS = ("status", "total", "store_number", "fingerprint", "ticket_key", "loose_key")
 
 
-def _one_per_receipt(read: list[dict]) -> list[dict]:
-    """Leave out a second photo of a receipt already in the list. A return has
-    the keys of its purchase but another total, so both stay."""
-    kept, seen = [], set()
-    for r in read:
-        keys = {(field, r[field], r["total"]) for field in RECEIPT_KEYS if r.get(field)}
-        if not keys & seen:
-            kept.append(r)
-        seen |= keys
-    return kept
+def _same_receipt(a: dict, b: dict) -> bool:
+    """True for two photos of one receipt. A return has the keys of its
+    purchase but another total. The loose key leaves the store out, so it
+    counts only when one photo does not show the store number."""
+    if a["total"] != b["total"]:
+        return False
+    if any(a.get(key) and a[key] == b.get(key) for key in ("fingerprint", "ticket_key")):
+        return True
+    return bool(a.get("loose_key")) and a["loose_key"] == b.get("loose_key") and not (
+        a.get("store_number") and b.get("store_number")
+    )
 
 
 def compare_spend_to_receipts(
@@ -1584,8 +1586,8 @@ def compare_spend_to_receipts(
     """Pure comparison → ``{"status", "label", "detail"}``.
 
     ``readings`` are the stored rows for this recap's receipt files
-    (``status``, ``total``, ``RECEIPT_KEYS``). Two photos of one receipt share
-    a key and a total, and count once; ``receipt_files`` is how many receipt-bucket
+    (``SPEND_CHECK_FIELDS``). Two photos of one receipt count once;
+    ``receipt_files`` is how many receipt-bucket
     images the recap has. ``na`` whenever the comparison would be a guess:
     no spend entered, no receipt images, or not every receipt has been read.
     """
@@ -1596,7 +1598,10 @@ def compare_spend_to_receipts(
     unreadable = sum(1 for r in readings if r.get("status") == "unreadable")
     if len(readings) < receipt_files:
         return {"status": "na", "label": label, "detail": "Receipts not read yet"}
-    read = _one_per_receipt(read)
+    photos, read = read, []
+    for photo in photos:
+        if not any(_same_receipt(photo, other) for other in read):
+            read.append(photo)
     if not read:
         return {
             "status": "na",

@@ -155,6 +155,9 @@ def test_two_photos_of_one_receipt_count_once():
             out = compare_spend_to_receipts(38.30, photos, 2)
             assert out["status"] == "pass"
             assert "1 receipt total $38.30" in out["detail"]
+    # Two stores can print one ticket number on one day.
+    stores = [{**_read(10), "loose_key": "l", "fingerprint": n, "store_number": n} for n in ("903", "412")]
+    assert compare_spend_to_receipts(20, stores, 2)["status"] == "pass"
     # A return has its purchase's keys: both count.
     returned = {**one, "total": Decimal("-38.30")}
     for photos in ([one, returned], [returned, one]):

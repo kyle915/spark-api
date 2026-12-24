@@ -177,6 +177,7 @@ class EventStore:
         addresses: tuple[str, ...] = (),
         point: tuple[float, float] | None = None,
         title: str = "",
+        number_is_sure: bool = True,
     ):
         self.chain = chain
         self.store_number = store_number
@@ -186,6 +187,8 @@ class EventStore:
         self.addresses = addresses or ((address,) if address else ())
         self.point = point
         self.title = title
+        # False for a number in the title that may be the house number.
+        self.number_is_sure = number_is_sure
 
     def all_addresses(self) -> tuple[str, ...]:
         seen: list[str] = []
@@ -304,15 +307,25 @@ def _city_point_from_db(city: str, state_code: str = "") -> tuple[float, float] 
 
 
 def _locality_in_address(city: str, address: str) -> bool:
-    """True when a part of the address starts with that town."""
-    from recaps.recap_location import same_town
+    """True when a part of the address starts with that town. With more words
+    after it than a state and a ZIP, the town must be spelled the same:
+    "Westlake" is not in "West Lake Hills"."""
+    from recaps.recap_location import same_town, state_code_of, town_name
 
-    if not city or not address:
+    def plain(text: str) -> str:
+        return " ".join(town_name(text).lower().replace(".", " ").split())
+
+    if not plain(city) or not address:
         return False
     for seg in address.split(","):
         words = seg.split()
-        if any(same_town(city, " ".join(words[:n])) for n in range(1, len(words) + 1)):
-            return True
+        for n in range(1, len(words) + 1):
+            town = " ".join(words[:n])
+            if plain(town) == plain(city) or (
+                same_town(town, city)
+                and all(w[:5].isdigit() or state_code_of(w) for w in words[n:])
+            ):
+                return True
     return False
 
 
@@ -326,27 +339,28 @@ def event_store_of(recap) -> EventStore:
     event = recap.event
     retailer = getattr(cur, "retailer", "") or ""
     chain, number = chain_in_text(retailer) if retailer else ("", "")
+    from_title = not number
     if not chain or not number:
         e_chain, e_number = chain_in_text(getattr(event, "name", "") or "", builtin_only=True)
         chain = chain or e_chain
         number = number or e_number
-    store_number = (getattr(cur, "store_number", "") or "").strip().lstrip("0") or number
+    own_number = (getattr(cur, "store_number", "") or "").strip().lstrip("0")
     point, addresses = _event_point_and_addresses(event)
     primary_address = (getattr(event, "address", "") or "").strip() or (
         addresses[0] if addresses else ""
     )
     title = getattr(event, "name", "") or ""
-    if is_house_number(store_number, title, primary_address):
-        store_number = ""
     return EventStore(
         chain=chain or retailer,
-        store_number=store_number,
+        store_number=own_number or number,
         city=getattr(cur, "city", "") or "",
         state_code=getattr(cur, "state_code", "") or "",
         address=primary_address,
         addresses=addresses,
         point=point,
         title=title,
+        number_is_sure=bool(own_number)
+        or not (from_title and is_house_number(number, title, primary_address)),
     )
 
 
@@ -542,12 +556,18 @@ def store_mismatch_flags(recap, readings, store: EventStore | None = None) -> li
         }
         if any(same_street_address(r.address, addr) for addr in known_addresses):
             continue
-        other_state = bool(r.state_code and event_state and r.state_code != event_state)
+        receipt_state = r.state_code or parse_address_geo(r.address).state_code
+        other_state = bool(receipt_state and event_state and receipt_state != event_state)
         if not (other_chain or other_state) and street_in_text(
             r.address, *known_addresses, store.title
         ):
             continue
-        if r.store_number and store.store_number and r.store_number != store.store_number:
+        if (
+            r.store_number
+            and store.store_number
+            and store.number_is_sure
+            and r.store_number != store.store_number
+        ):
             flags.append(
                 _flag(
                     "store_mismatch",

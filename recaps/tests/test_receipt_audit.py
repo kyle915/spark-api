@@ -515,6 +515,24 @@ class TestReceiptAudit(AmbassadorsGraphQLTestCase):
         printed = {"merchant": "KING SOOPERS", "city": "Fairview", "printed_store": "115"}
         assert not self.store_flags(title, at=at, town="Fairview", **printed)
         assert self.store_flags(title.replace("1950", "#1950"), at=at, town="Fairview ", **printed)
+        # The number may still be the store's: a receipt with it is from that store.
+        # (Next door, as Spark now knows store 115 at the first address.)
+        assert not self.store_flags(
+            title, at=at.replace("1920", "1940"), town="Fairview  ",
+            **{**printed, "city": "Lake Park", "printed_store": "1950", "ticketNumber": "550214"})
+        # The recap's own store number is never doubted.
+        assert self.store_flags(title, at=at, town="Fairview   ", store="1950", **printed)
+
+    def test_a_town_that_only_begins_like_the_events_is_another_town(self):
+        at = "701 Mill Ave, West Lake Hills, TX 78746"
+        for town, printed in (("West Lake Hills", "Westlake"), ("West Lake Hills ", "W LAKE")):
+            assert self.store_flags("Total Wine", at=at, town=town, printed_store="917", city=printed)
+
+    def test_the_receipts_address_can_name_its_state(self):
+        title = "10/20/2026 - Mill Rd, Fairview, GA 30001 (Kroger 1227 Rockbridge Rd)"
+        assert self.store_flags(
+            title, at="Mill Rd, Fairview, GA 30001", town="Fairview", printed_store="115",
+            merchant="KROGER", city="Millbrook", address="1227 Rockbridge Rd, Millbrook, AL 35004")
 
     def test_a_towns_place_is_found_from_a_looked_up_request_address(self):
         from recaps.receipt_flags import _city_point_from_db

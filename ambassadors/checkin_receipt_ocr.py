@@ -1047,6 +1047,8 @@ def check_store_mismatch(
         or title_store_text(event_name)
     )
     s_chain, s_num_in_name = chain_in_text(shift_store_name, index)
+    if is_house_number(s_num_in_name, shift_store_name, s_address):
+        s_num_in_name = ""
     if not s_chain and shift_store_name:
         s_chain = index.canonical(shift_store_name)
     if (not s_chain or not s_num_in_name) and event_name:
@@ -1054,10 +1056,7 @@ def check_store_mismatch(
         if not s_chain:
             s_chain = e_chain
         if not s_num_in_name and (not s_chain or e_chain == s_chain):
-            s_num_in_name = e_num
-
-    if any(is_house_number(s_num_in_name, t, s_address) for t in (shift_store_name, event_name)):
-        s_num_in_name = ""
+            s_num_in_name = "" if is_house_number(e_num, event_name, s_address) else e_num
 
     s_num = (
         parse_store_number(store_number_override)
@@ -1084,8 +1083,10 @@ def check_store_mismatch(
         }
 
     # The receipt's street is on the shift, after the store's name or in the title.
-    s_state = parse_address_geo(s_address).state_code
-    r_state = (reading.get("state_code") or "").strip().upper()
+    s_state = parse_address_geo(s_address).state_code or getattr(
+        getattr(event, "state", None), "code", ""
+    )
+    r_state = reading.get("state_code") or parse_address_geo(r_address).state_code
     if not (r_state and s_state and r_state != s_state) and street_in_text(
         r_address, s_address, event_name
     ):
