@@ -1,7 +1,7 @@
 name: Monthly scheduled client reports
 
-# Fires `/internal/cron/send-scheduled-client-reports` on Cloud Run once a
-# MONTH (1st of the month). Generates each opted-in tenant's monthly client
+# Fires `/internal/cron/send-scheduled-client-reports` on Cloud Run, by hand
+# only (see below). Generates each opted-in tenant's monthly client
 # performance-report PDF and emails it to that tenant's client contacts (see
 # tenants/management/commands/send_scheduled_client_reports.py).
 #
@@ -15,17 +15,15 @@ name: Monthly scheduled client reports
 # Secret-gated via X-Cron-Secret (shared INTERNAL_CRON_SECRET) — same setup
 # as the daily-document-expiry-reminders workflow.
 #
-# Schedule: 14:30 UTC on the 1st = 07:30 PT (DST) / 06:30 PST. 30-past avoids
-# GHA's on-the-hour cron jitter (same offset convention as the daily crons).
+# No schedule: this email has never gone out by itself, and somebody has to
+# count who would get it and ask the owner first (December 2026). To start it,
+# switch on the group "monthly" (docs/scheduled-jobs.md).
 
 on:
-  schedule:
-    # 14:30 UTC on the 1st of every month.
-    - cron: "30 14 1 * *"
   workflow_dispatch:
     inputs:
       month:
-        description: "Override reporting month as YYYY-MM (default: prior complete month)"
+        description: "Report this finished month, as YYYY-MM (default: prior complete month)"
         required: false
         default: ""
       tenant:
@@ -33,7 +31,15 @@ on:
         required: false
         default: ""
       dry_run:
-        description: "Generate + log recipients, but send no email"
+        description: "Practice run: list who would get it, send nothing. false = email clients"
+        required: false
+        default: "true"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      resend:
+        description: "Send this month's report again to the tenant above, even if it went out"
         required: false
         default: "false"
         type: choice
@@ -53,7 +59,8 @@ jobs:
           CRON_SECRET: ${{ secrets.INTERNAL_CRON_SECRET }}
           MONTH: ${{ github.event.inputs.month || '' }}
           TENANT: ${{ github.event.inputs.tenant || '' }}
-          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'true' }}
+          RESEND: ${{ github.event.inputs.resend || 'false' }}
         run: |
           set -euo pipefail
           if [ -z "$CRON_SECRET" ]; then
@@ -64,7 +71,7 @@ jobs:
           # Build the query string, only adding month/tenant when supplied so
           # an unattended run falls through to the command's defaults (prior
           # complete month, all opted-in tenants).
-          QS="dry_run=$DRY_RUN"
+          QS="dry_run=$DRY_RUN&resend=$RESEND"
           if [ -n "$MONTH" ]; then
             QS="$QS&month=$MONTH"
           fi
