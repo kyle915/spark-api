@@ -82,11 +82,11 @@ def finish() -> None:
         time.sleep(0.01)
 
 
-def ask(query: str, **variables) -> None:
+def ask(query: str) -> None:
     """Run a page request on an event loop, then let the thread finish."""
 
     async def request():
-        return await schema.execute(query, variables, context_value=page())
+        return await schema.execute(query, context_value=page())
 
     result = asyncio.run(request())
     assert result.errors
@@ -195,8 +195,9 @@ class TestPageErrors:
         assert alerts.call_count == 2
 
     def test_a_character_the_database_refuses_is_left_out(self, alerts):
-        ask("query($w: String!) { broken(words: $w) }", w="one\x00two \ud800 three")
-        assert "onetwo ? three" in BackendErrorEvent.objects.get().message
+        # Not through a page: parallel test runs cannot pass on a log with half a character.
+        log_on_the_loop("one\x00two \ud800 three")
+        assert BackendErrorEvent.objects.get().message == "onetwo ? three failed"
 
     @pytest.mark.parametrize("how", ["partner", "client", "tenant"])
     def test_a_refusal_is_not_an_error(self, alerts, how):
